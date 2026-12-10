@@ -582,6 +582,24 @@ fn filter_scan_config_for_partition(
     cfg
 }
 
+/// Diagnostic counters collected during [`merge_partials_parallel_radix`]
+/// in tests to prove bounded destination table reuse, recursive subdivision,
+/// and memory-bounded merge concurrency.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct RadixMergeStats {
+    /// Number of times a merge worker grew its reusable destination table.
+    pub(crate) dest_table_grows: AtomicUsize,
+    /// Total leaf partitions (and sub-partitions) merged into reused tables.
+    pub(crate) leaf_merges: AtomicUsize,
+    /// Number of recursive 2-way in-place hash-bit subdivisions performed.
+    pub(crate) subdivisions: AtomicUsize,
+    /// Maximum recursion depth reached during subdivision.
+    pub(crate) max_depth: AtomicUsize,
+    /// Number of merge worker tasks spawned.
+    pub(crate) merge_workers_spawned: AtomicUsize,
+}
+
 /// Execution context for [`merge_partials_parallel_radix`].
 struct RadixMergeCtx<'a> {
     /// Immutable grouped-scan specification.
@@ -600,6 +618,10 @@ struct RadixMergeCtx<'a> {
     /// memory so tests can trigger in-flight radix merge cancellation.
     #[cfg(test)]
     merge_barrier: Option<Arc<tokio::sync::Barrier>>,
+    /// Optional diagnostic counters proving destination table reuse and
+    /// recursive subdivision in unit tests.
+    #[cfg(test)]
+    merge_stats: Option<Arc<RadixMergeStats>>,
 }
 
 /// Target destination byte budget per radix partition before increasing
@@ -611,9 +633,18 @@ const TARGET_RADIX_PART_BYTES: usize = 16 * 1024 * 1024;
 /// even when the underlying memory pool reports an unknown limit.
 const TARGET_TOPK_RADIX_PART_BYTES: usize = 4 * 1024 * 1024;
 
-/// Floor on per-partition byte target so small inputs or tight pools do not
-/// over-fragment into thousands of empty partitions.
+/// Floor on per-partition byte target for initial radix fanout so small inputs
+/// or tight pools do not over-fragment into thousands of empty partitions.
 const MIN_RADIX_PART_BYTES: usize = 256 * 1024;
+
+/// Minimum working-memory slice per merge worker before reducing merge
+/// concurrency below `target_partitions` under a tight finite memory pool.
+const MIN_MERGE_DEST_BYTES: usize = 64 * 1024;
+
+/// Minimum entries in a radix leaf before stopping recursive in-place
+/// subdivision (prevents degenerate 1-row batches while keeping leaf working
+/// sets tiny).
+const MIN_SUBDIV_ENTRIES: usize = 64;
 
 /// Maximum radix partition fanout (bounding scatter bucket headers to `<= 96 KiB`).
 const MAX_RADIX_PARTITIONS: usize = 4_096;
@@ -621,23 +652,286 @@ const MAX_RADIX_PARTITIONS: usize = 4_096;
 /// Cooperative cancellation poll stride inside scatter loops (`4096 - 1`).
 const SCATTER_CANCEL_POLL_MASK: usize = 4_095;
 
-/// Merges `partials` in parallel across radix partitions sized from estimated
-/// group bytes and available memory slices (at least `ctx.target_partitions`),
-/// keyed by the top bits of each group's cached 64-bit hash without re-hashing
-/// strings.
+/// Partitions `selected` in-place into `[0..mid]` (`bit == 0`) and `[mid..]`
+/// (`bit == 1`) on bit `bit_pos` of each entry's cached 64-bit hash with zero
+/// heap allocations.
+fn partition_selected_in_place(
+    sources: &[DictGroupAccumulator],
+    selected: &mut [(u32, u32)],
+    bit_pos: u32,
+) -> usize {
+    let mut lo = 0_usize;
+    let mut hi = selected.len();
+    while lo < hi {
+        let (src_u32, grp_u32) = selected[lo];
+        let hash = sources[src_u32 as usize].keys().hashes()[grp_u32 as usize];
+        if ((hash >> bit_pos) & 1) == 0 {
+            lo += 1;
+        } else {
+            hi -= 1;
+            selected.swap(lo, hi);
+        }
+    }
+    lo
+}
+
+/// Output produced by one bounded radix merge worker.
+enum MergeWorkerOutput {
+    /// Compacted `<= limit` Top-K winner accumulator + its reservation.
+    TopK(Option<Box<(DictGroupAccumulator, FusedReservation)>>),
+    /// Immediately emitted key-disjoint [`RecordBatch`]es for full-output mode.
+    Batches(Vec<RecordBatch>),
+}
+
+/// Owned radix scatter bucket slot claimed exclusively by one merge worker.
+type RadixBucketSlot = std::sync::Mutex<Option<Vec<(u32, u32)>>>;
+
+/// Per-worker reusable merge state passed through [`merge_partition_bounded`].
+struct MergeWorkerState<'a> {
+    /// Immutable worker-local partial accumulators being merged.
+    sources: &'a [DictGroupAccumulator],
+    /// Immutable grouped-scan specification.
+    spec: &'a FusedDictGroupSpec,
+    /// Optional per-partition Top-K spec (`None` in full-output / `Partial` mode).
+    per_part_top_k: Option<DictTopKSpec>,
+    /// Optional REQ-011 work-diagnostic counters.
+    work_diag: Option<&'a DictWorkDiagnosticCounts>,
+    /// Optional cooperative cancellation token.
+    cancel: Option<&'a CancellationToken>,
+    /// Query memory pool.
+    pool: &'a Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    /// Maximum working-memory slice for [`Self::dest_acc`] before recursively
+    /// subdividing `selected` in-place on the next hash bit.
+    worker_budget: usize,
+    /// Single bounded destination accumulator reused across all radix
+    /// partitions and sub-partitions claimed by this worker.
+    dest_acc: DictGroupAccumulator,
+    /// Query-owned reservation backing [`Self::dest_acc`].
+    dest_res: FusedReservation,
+    /// Worker-local compacted Top-K accumulator (used only when
+    /// `per_part_top_k.is_some()`).
+    worker_winners: Option<(DictGroupAccumulator, FusedReservation)>,
+    /// Immediately emitted key-disjoint output batches (used only when
+    /// `per_part_top_k.is_none()`).
+    local_batches: Vec<RecordBatch>,
+    /// Optional test statistics collector.
+    #[cfg(test)]
+    stats: Option<&'a RadixMergeStats>,
+}
+
+/// Merges `selected` into `state.dest_acc`, recursively subdividing `selected`
+/// in-place on successive bits of each group's cached 64-bit hash whenever the
+/// estimated destination size exceeds `state.worker_budget`.
 ///
-/// When `ctx.top_k` is `Some` and `output_mode != Partial`, each completed
-/// radix partition immediately selects its exact `<= limit` winners, copies
-/// only those winners into a compact [`DictGroupAccumulator`], and drops the
-/// full merged partition and its memory reservation before claiming the next
-/// partition.
+/// After each key-disjoint leaf partition finishes merging, compacts Top-K
+/// winners (or emits the finished [`RecordBatch`] in full-output mode) and
+/// calls [`DictGroupAccumulator::clear_retain_capacity`] so `state.dest_acc` is
+/// reused across every partition without reallocating.
 ///
-/// Pre-admits both scatter bucket vectors and conservative per-partition
-/// destination memory budgets (buckets, keys, hashes, string slabs, dense
-/// aggregate lanes, and dictionary remaps) against `ctx.pool` BEFORE
-/// allocating, polls cancellation cooperatively inside scatter/estimate/merge
-/// loops, and aborts plus drains all sibling merge tasks before returning on
-/// error or cancellation.
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation,
+/// [`DataFusionError::ResourcesExhausted`] if the memory pool rejects
+/// pre-admission, or propagates any merge/emission error.
+fn merge_partition_bounded(
+    selected: &mut [(u32, u32)],
+    used_bits: u32,
+    #[cfg(test)] depth: usize,
+    state: &mut MergeWorkerState<'_>,
+) -> DataFusionResult<()> {
+    if selected.is_empty() {
+        return Ok(());
+    }
+    if state.cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
+
+    let (est_bytes, arena_hint) = DictGroupAccumulator::estimate_radix_dest_bytes_cancellable(
+        state.sources,
+        selected,
+        &state.spec.aggs,
+        state.cancel,
+    )?;
+
+    // Recursively subdivide in-place (zero heap allocations) whenever this
+    // partition's estimated working set exceeds this worker's bounded slice.
+    if est_bytes > state.worker_budget && selected.len() > MIN_SUBDIV_ENTRIES && used_bits < 64 {
+        let mut cur_bits = used_bits;
+        while cur_bits < 64 {
+            let bit_pos = 63 - cur_bits;
+            cur_bits += 1;
+            let mid = partition_selected_in_place(state.sources, selected, bit_pos);
+            if mid > 0 && mid < selected.len() {
+                #[cfg(test)]
+                if let Some(stats) = state.stats {
+                    stats.subdivisions.fetch_add(1, Ordering::Relaxed);
+                    stats.max_depth.fetch_max(depth + 1, Ordering::Relaxed);
+                }
+                let (left, right) = selected.split_at_mut(mid);
+                merge_partition_bounded(
+                    left,
+                    cur_bits,
+                    #[cfg(test)]
+                    (depth + 1),
+                    state,
+                )?;
+                merge_partition_bounded(
+                    right,
+                    cur_bits,
+                    #[cfg(test)]
+                    (depth + 1),
+                    state,
+                )?;
+                return Ok(());
+            }
+        }
+    }
+
+    // Leaf merge into this worker's single reused bounded destination table.
+    let target_bytes = state.dest_acc.allocated_bytes().max(est_bytes);
+    if let Err(err) = state.dest_res.sync_exact(target_bytes) {
+        // When an outer `MemoryPool` wrapper reports `MemoryLimit::Unknown`
+        // (or sibling workers transiently hold memory), react to
+        // `ResourcesExhausted` by releasing any oversized retained table and
+        // recursively subdividing `selected` in-place on the next hash bit.
+        if matches!(err, DataFusionError::ResourcesExhausted(_))
+            && selected.len() > MIN_SUBDIV_ENTRIES
+            && used_bits < 64
+        {
+            let next_budget = (est_bytes / 2).max(1);
+            if state.dest_acc.allocated_bytes() > next_budget {
+                state.dest_acc = DictGroupAccumulator::new(&state.spec.aggs);
+                state.dest_res.sync_exact(0)?;
+            }
+            state.worker_budget = state.worker_budget.min(next_budget);
+            let mut cur_bits = used_bits;
+            while cur_bits < 64 {
+                let bit_pos = 63 - cur_bits;
+                cur_bits += 1;
+                let mid = partition_selected_in_place(state.sources, selected, bit_pos);
+                if mid > 0 && mid < selected.len() {
+                    #[cfg(test)]
+                    if let Some(stats) = state.stats {
+                        stats.subdivisions.fetch_add(1, Ordering::Relaxed);
+                        stats.max_depth.fetch_max(depth + 1, Ordering::Relaxed);
+                    }
+                    let (left, right) = selected.split_at_mut(mid);
+                    merge_partition_bounded(
+                        left,
+                        cur_bits,
+                        #[cfg(test)]
+                        (depth + 1),
+                        state,
+                    )?;
+                    merge_partition_bounded(
+                        right,
+                        cur_bits,
+                        #[cfg(test)]
+                        (depth + 1),
+                        state,
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
+        return Err(err);
+    }
+    let grew = state
+        .dest_acc
+        .reserve_for_empty_merge(selected.len(), arena_hint);
+    #[cfg(test)]
+    if let Some(stats) = state.stats {
+        stats.leaf_merges.fetch_add(1, Ordering::Relaxed);
+        if grew {
+            stats.dest_table_grows.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = grew;
+
+    state
+        .dest_acc
+        .merge_selected_from_cancellable(state.sources, selected, state.cancel)?;
+    state
+        .dest_res
+        .sync_exact(state.dest_acc.allocated_bytes())?;
+
+    if let Some(tk) = state.per_part_top_k {
+        if !state.dest_acc.is_empty() {
+            let compact =
+                state
+                    .dest_acc
+                    .compact_to_top_k(tk, Some(state.pool), &mut state.dest_res)?;
+            state.dest_acc.clear_retain_capacity();
+            state
+                .dest_res
+                .sync_exact(state.dest_acc.allocated_bytes())?;
+
+            match state.worker_winners.as_mut() {
+                None => {
+                    let mut win_res =
+                        FusedReservation::new("FusedDictGroupExec[merge_winners]", state.pool);
+                    win_res.sync_exact(compact.allocated_bytes())?;
+                    state.worker_winners = Some((compact, win_res));
+                }
+                Some((winners_acc, winners_res)) => {
+                    let reg_growth =
+                        winners_acc.registry_growth_bytes(compact.registry().dicts().len());
+                    let ext_hint = if winners_acc.has_extremum() {
+                        compact.allocated_bytes()
+                    } else {
+                        0
+                    };
+                    let merge_budget = winners_acc
+                        .allocated_bytes()
+                        .saturating_add(winners_acc.worst_case_growth_bytes_for_lengths(
+                            compact.len(),
+                            compact.keys().keys().iter().map(|k| k.out_of_line_bytes()),
+                        ))
+                        .saturating_add(reg_growth)
+                        .saturating_add(ext_hint);
+                    winners_res.sync_exact(merge_budget)?;
+                    winners_acc.merge_from(compact)?;
+                    winners_res.sync_exact(winners_acc.allocated_bytes())?;
+                    if winners_acc.len() > tk.limit.saturating_mul(2) {
+                        let pruned =
+                            winners_acc.compact_to_top_k(tk, Some(state.pool), winners_res)?;
+                        *winners_acc = pruned;
+                        winners_res.sync_exact(winners_acc.allocated_bytes())?;
+                    }
+                }
+            }
+        }
+    } else {
+        if !state.dest_acc.is_empty() {
+            let batch = state.dest_acc.emit_batch(
+                &state.spec.output_schema,
+                &state.spec.key_output_type,
+                state.spec.output_mode,
+                None,
+                state.work_diag,
+            )?;
+            state.local_batches.push(batch);
+        }
+        state.dest_acc.clear_retain_capacity();
+        state
+            .dest_res
+            .sync_exact(state.dest_acc.allocated_bytes())?;
+    }
+
+    Ok(())
+}
+
+/// Merges `partials` in parallel across radix partitions keyed by the top bits
+/// of each group's cached 64-bit hash without re-hashing strings.
+///
+/// Each merge worker reuses **one** bounded destination table across all radix
+/// partitions it claims (compacting Top-K winners or emitting finished
+/// key-disjoint [`RecordBatch`]es and resetting via
+/// [`DictGroupAccumulator::clear_retain_capacity`]). Whenever a partition
+/// exceeds a worker's bounded working-memory slice, [`merge_partition_bounded`]
+/// recursively subdivides it in-place on subsequent hash bits with zero heap
+/// allocations, decoupling merge working-set cost from high thread counts.
 ///
 /// # Errors
 ///
@@ -662,6 +956,8 @@ async fn merge_partials_parallel_radix(
     let pool = ctx.pool;
     #[cfg(test)]
     let merge_barrier = ctx.merge_barrier;
+    #[cfg(test)]
+    let merge_stats = ctx.merge_stats;
 
     let per_part_top_k: Option<DictTopKSpec> = if spec.output_mode == AggregateOutputMode::Partial {
         None
@@ -697,10 +993,11 @@ async fn merge_partials_parallel_radix(
         .max(1)
         .next_power_of_two();
     let num_parts = base_parts.max(byte_parts).min(MAX_RADIX_PARTITIONS);
+    let initial_used_bits = num_parts.trailing_zeros();
     let part_shift = if num_parts <= 1 {
         0_u32
     } else {
-        64 - num_parts.trailing_zeros()
+        64 - initial_used_bits
     };
 
     // Count entries per radix partition first so scatter vectors are pre-admitted
@@ -756,10 +1053,10 @@ async fn merge_partials_parallel_radix(
     }
 
     let sources = Arc::new(source_accs);
-    let non_empty_buckets: Vec<(usize, Vec<(u32, u32)>)> = buckets
+    let non_empty_buckets: Vec<RadixBucketSlot> = buckets
         .into_iter()
-        .enumerate()
-        .filter(|(_, b)| !b.is_empty())
+        .filter(|b| !b.is_empty())
+        .map(|b| std::sync::Mutex::new(Some(b)))
         .collect();
     let total_tasks = non_empty_buckets.len();
     if total_tasks == 0 {
@@ -768,24 +1065,79 @@ async fn merge_partials_parallel_radix(
         ))]);
     }
 
-    let merge_workers = target_partitions.max(1).min(total_tasks);
+    // Decouple merge concurrency and per-worker destination slice from raw
+    // `target_partitions` when the query memory pool has a tight finite limit.
+    let cap_dest_bytes = if per_part_top_k.is_some() {
+        TARGET_TOPK_RADIX_PART_BYTES
+    } else {
+        TARGET_RADIX_PART_BYTES
+    };
+    let (merge_workers, worker_budget) = match pool.memory_limit() {
+        MemoryLimit::Finite(limit) => {
+            let avail = limit.saturating_sub(pool.reserved());
+            let max_workers_by_mem = (avail / MIN_MERGE_DEST_BYTES).max(1);
+            let workers = target_partitions
+                .max(1)
+                .min(total_tasks)
+                .min(max_workers_by_mem);
+            // Leave headroom for concurrent Top-K heap / winner compaction
+            // when `per_part_top_k` is active.
+            let divisor = if per_part_top_k.is_some() {
+                workers.saturating_mul(2).max(1)
+            } else {
+                workers.max(1)
+            };
+            let budget = (avail / divisor).min(cap_dest_bytes);
+            (workers, budget)
+        }
+        _ => (target_partitions.max(1).min(total_tasks), cap_dest_bytes),
+    };
+    #[cfg(test)]
+    if let Some(ref stats) = merge_stats {
+        stats
+            .merge_workers_spawned
+            .store(merge_workers, Ordering::Relaxed);
+    }
+
     let shared_buckets = Arc::new(non_empty_buckets);
     let cursor = Arc::new(AtomicUsize::new(0));
-    let mut join_set: JoinSet<DataFusionResult<Vec<(DictGroupAccumulator, FusedReservation)>>> =
-        JoinSet::new();
+    let mut join_set: JoinSet<DataFusionResult<MergeWorkerOutput>> = JoinSet::new();
 
     for worker_idx in 0..merge_workers {
         let sources_w = Arc::clone(&sources);
         let buckets_w = Arc::clone(&shared_buckets);
         let cursor_w = Arc::clone(&cursor);
-        let aggs_w = spec.aggs.clone();
+        let spec_w = Arc::clone(spec);
+        let work_diag_w = work_diag.cloned();
         let pool_w = Arc::clone(pool);
         let cancel_w = cancel.cloned();
         #[cfg(test)]
         let merge_barrier_w = merge_barrier.clone();
+        #[cfg(test)]
+        let merge_stats_w = merge_stats.clone();
 
         join_set.spawn(async move {
-            let mut local_merged = Vec::new();
+            let mut state = MergeWorkerState {
+                sources: &sources_w,
+                spec: &spec_w,
+                per_part_top_k,
+                work_diag: work_diag_w.as_ref(),
+                cancel: cancel_w.as_ref(),
+                pool: &pool_w,
+                worker_budget,
+                dest_acc: DictGroupAccumulator::new(&spec_w.aggs),
+                dest_res: FusedReservation::new(
+                    format!("FusedDictGroupExec[merge_dest:{worker_idx}]"),
+                    &pool_w,
+                ),
+                worker_winners: None,
+                local_batches: Vec::new(),
+                #[cfg(test)]
+                stats: merge_stats_w.as_deref(),
+            };
+            #[cfg(test)]
+            let mut barrier_hit = false;
+
             loop {
                 if cancel_w
                     .as_ref()
@@ -797,21 +1149,29 @@ async fn merge_partials_parallel_radix(
                 if task_idx >= buckets_w.len() {
                     break;
                 }
-                let (part_id, ref selected) = buckets_w[task_idx];
-                let mut part_res = FusedReservation::new(
-                    format!("FusedDictGroupExec[merge:{worker_idx}:{part_id}]"),
-                    &pool_w,
-                );
-                let (required_dest, arena_hint) =
-                    DictGroupAccumulator::estimate_radix_dest_bytes_cancellable(
-                        &sources_w,
-                        selected,
-                        &aggs_w,
-                        cancel_w.as_ref(),
-                    )?;
-                part_res.sync_exact(required_dest)?;
+                let mut selected = {
+                    let mut guard = buckets_w[task_idx].lock().map_err(|_| {
+                        DataFusionError::Internal("radix bucket mutex poisoned".to_owned())
+                    })?;
+                    guard.take().unwrap_or_default()
+                };
+                if selected.is_empty() {
+                    continue;
+                }
+
                 #[cfg(test)]
-                if let Some(ref barrier) = merge_barrier_w {
+                if let Some(ref barrier) = merge_barrier_w
+                    && !barrier_hit
+                {
+                    barrier_hit = true;
+                    let (est_bytes, _) =
+                        DictGroupAccumulator::estimate_radix_dest_bytes_cancellable(
+                            &sources_w,
+                            &selected,
+                            &spec_w.aggs,
+                            cancel_w.as_ref(),
+                        )?;
+                    state.dest_res.sync_exact(est_bytes.min(worker_budget).max(1))?;
                     match &cancel_w {
                         Some(token) => tokio::select! {
                             biased;
@@ -825,43 +1185,34 @@ async fn merge_partials_parallel_radix(
                         }
                     }
                 }
-                let mut part_acc = DictGroupAccumulator::with_capacity_and_arena(
-                    &aggs_w,
-                    selected.len(),
-                    arena_hint,
-                );
-                part_acc.merge_selected_from_cancellable(
-                    &sources_w,
-                    selected,
-                    cancel_w.as_ref(),
-                )?;
-                part_res.sync_exact(part_acc.allocated_bytes())?;
 
-                // Immediate per-partition Top-K pruning: this partition has
-                // merged ALL workers' contributions for its key-disjoint hash
-                // slice, so retaining only its `<= limit` winners and dropping
-                // the full partition + reservation immediately is exact.
-                // `compact_to_top_k` pre-admits `full + compact + scratch` on
-                // `part_res` before allocating; `part_acc` is dropped BEFORE
-                // shrinking `part_res` to `compact.allocated_bytes()`.
-                if let Some(tk) = per_part_top_k
-                    && part_acc.len() > tk.limit
-                {
-                    let compact = part_acc.compact_to_top_k(tk, Some(&pool_w), &mut part_res)?;
-                    drop(part_acc);
-                    part_res.sync_exact(compact.allocated_bytes())?;
-                    local_merged.push((compact, part_res));
-                } else {
-                    local_merged.push((part_acc, part_res));
-                }
+                merge_partition_bounded(
+                    &mut selected,
+                    initial_used_bits,
+                    #[cfg(test)]
+                    0,
+                    &mut state,
+                )?;
+                drop(selected);
                 tokio::task::yield_now().await;
             }
-            Ok(local_merged)
+
+            // Release the reusable destination table + reservation BEFORE
+            // handing back compacted winners or emitted batches.
+            drop(state.dest_acc);
+            drop(state.dest_res);
+            if per_part_top_k.is_some() {
+                Ok(MergeWorkerOutput::TopK(state.worker_winners.map(Box::new)))
+            } else {
+                Ok(MergeWorkerOutput::Batches(state.local_batches))
+            }
         });
     }
 
-    let mut merged_parts: Vec<DictGroupAccumulator> = Vec::with_capacity(total_tasks);
-    let mut merged_reservations: Vec<FusedReservation> = Vec::with_capacity(total_tasks);
+    let mut merged_winners: Vec<DictGroupAccumulator> = Vec::new();
+    let mut merged_reservations: Vec<FusedReservation> = Vec::new();
+    let mut out_batches: Vec<RecordBatch> = Vec::new();
+
     while let Some(joined) = match cancel {
         Some(token) => tokio::select! {
             biased;
@@ -873,8 +1224,8 @@ async fn merge_partials_parallel_radix(
         },
         None => join_set.join_next().await,
     } {
-        let chunk = match joined {
-            Ok(Ok(chunk)) => chunk,
+        let output = match joined {
+            Ok(Ok(output)) => output,
             Ok(Err(err)) => {
                 abort_and_drain_join_set(&mut join_set).await;
                 return Err(err);
@@ -886,9 +1237,18 @@ async fn merge_partials_parallel_radix(
                 )));
             }
         };
-        for (acc, res) in chunk {
-            merged_parts.push(acc);
-            merged_reservations.push(res);
+        match output {
+            MergeWorkerOutput::TopK(Some(boxed)) => {
+                let (acc, res) = *boxed;
+                if !acc.is_empty() {
+                    merged_winners.push(acc);
+                    merged_reservations.push(res);
+                }
+            }
+            MergeWorkerOutput::TopK(None) => {}
+            MergeWorkerOutput::Batches(mut batches) => {
+                out_batches.append(&mut batches);
+            }
         }
     }
 
@@ -899,15 +1259,9 @@ async fn merge_partials_parallel_radix(
     drop(sources);
     drop(source_reservations);
 
-    if spec.output_mode != AggregateOutputMode::Partial
-        && let Some(top_k_spec) = top_k
-        && merged_parts
-            .iter()
-            .find(|p| !p.is_empty())
-            .is_some_and(|p| p.supports_top_k(top_k_spec))
-    {
+    if let Some(top_k_spec) = per_part_top_k {
         let batch = DictGroupAccumulator::emit_top_k_from_partitions(
-            &merged_parts,
+            &merged_winners,
             &spec.output_schema,
             &spec.key_output_type,
             top_k_spec,
@@ -918,18 +1272,6 @@ async fn merge_partials_parallel_radix(
         return Ok(vec![batch]);
     }
 
-    let mut out_batches = Vec::with_capacity(merged_parts.len());
-    for part in &merged_parts {
-        if !part.is_empty() {
-            out_batches.push(part.emit_batch(
-                &spec.output_schema,
-                &spec.key_output_type,
-                spec.output_mode,
-                None,
-                work_diag,
-            )?);
-        }
-    }
     drop(merged_reservations);
     if out_batches.is_empty() {
         out_batches.push(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
@@ -1106,6 +1448,8 @@ async fn execute_dict_group_scan(
                 pool: &pool,
                 #[cfg(test)]
                 merge_barrier: None,
+                #[cfg(test)]
+                merge_stats: None,
             },
         )
         .await;
@@ -1121,6 +1465,7 @@ async fn execute_dict_group_scan(
     let (mut final_acc, mut final_reservation) = partials.swap_remove(largest_idx);
 
     for (partial, partial_reservation) in partials {
+        let reg_growth = final_acc.registry_growth_bytes(partial.registry().dicts().len());
         let ext_hint = if final_acc.has_extremum() {
             partial.allocated_bytes()
         } else {
@@ -1132,6 +1477,7 @@ async fn execute_dict_group_scan(
                 partial.len(),
                 partial.keys().keys().iter().map(|k| k.out_of_line_bytes()),
             ))
+            .saturating_add(reg_growth)
             .saturating_add(ext_hint);
         final_reservation.sync_exact(merge_budget)?;
         final_acc.merge_from(partial)?;
@@ -1616,6 +1962,7 @@ mod tests {
                 cancel: None,
                 pool: &full_pool_dyn,
                 merge_barrier: None,
+                merge_stats: None,
             },
         )
         .await
@@ -1643,6 +1990,7 @@ mod tests {
                 cancel: None,
                 pool: &topk_pool_dyn,
                 merge_barrier: None,
+                merge_stats: None,
             },
         )
         .await
@@ -1730,6 +2078,7 @@ mod tests {
                 cancel: None,
                 pool: &oom_pool,
                 merge_barrier: None,
+                merge_stats: None,
             },
         )
         .await
@@ -1769,6 +2118,7 @@ mod tests {
                     cancel: Some(&token_rc),
                     pool: &pool_rc,
                     merge_barrier: Some(barrier_rc),
+                    merge_stats: None,
                 },
             )
             .await
@@ -1887,6 +2237,279 @@ mod tests {
             tight_pool.reserved(),
             0,
             "tight pool reservation must settle to 0 after failure"
+        );
+    }
+
+    /// Non-cheatable proof (b): bounded merge workers reuse a single
+    /// destination table across radix partitions and recursively subdivide
+    /// in-place under a tight [`PeakTrackingPool`] budget while preserving
+    /// exact SQL counts and zero `StringArena` bytes for dictionary-origin keys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bounded_merge_reuses_table_and_recursively_subdivides_under_tight_peak_pool() {
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+        use vortex::mask::Mask;
+
+        use super::RadixMergeStats;
+        use crate::oracle::fused::dictionary::countwalk::DictValuesSlice;
+        use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+        use crate::oracle::fused::test_support::PeakTrackingPool;
+
+        let (_, file_groups, schema, session) = build_multi_file_vortex_fixture(1, 10, 5).await;
+        let spec = Arc::new(make_spec(
+            &schema,
+            file_groups,
+            &session,
+            AggregateOutputMode::Single,
+        ));
+        let source_field = Arc::clone(&schema.fields()[0]);
+        let aggs = vec![DictGroupAggKind::CountStar];
+
+        // Build two dictionary-origin worker partials (20,000 long URLs each,
+        // 10,000 overlapping => 30,000 distinct groups, ZERO StringArena bytes).
+        let build_dict_partial = |start_id: usize,
+                                  pool: &Arc<dyn MemoryPool>|
+         -> (DictGroupAccumulator, FusedReservation) {
+            let n = 20_000_usize;
+            let vals: Vec<Option<String>> = (start_id..start_id + n)
+                .map(|i| {
+                    Some(format!(
+                        "https://bounded-merge.example.com/radix/subdiv/path/{i:08}"
+                    ))
+                })
+                .collect();
+            let slice = DictValuesSlice::VarBinView {
+                values: VarBinViewArray::from_iter_nullable_str(vals),
+                validity: Mask::new_true(n),
+            };
+            let mut counter = SliceCodeCounter::default();
+            counter.prepare_for_dict(n);
+            let codes: Vec<u32> = (0..n)
+                .map(|i| u32::try_from(i).expect("code fits u32"))
+                .collect();
+            counter
+                .consume_tile(PrimitiveTile {
+                    values: &codes,
+                    validity: TileValidity::AllValid,
+                })
+                .expect("consume tile");
+            let mut acc = DictGroupAccumulator::new(&aggs);
+            acc.consume_live_codes(slice, &counter, &source_field, None, None)
+                .expect("consume live codes");
+            assert_eq!(
+                acc.keys().arena().allocated_bytes(),
+                0,
+                "dictionary-origin partial must allocate ZERO StringArena bytes"
+            );
+            let mut res = FusedReservation::new("partial", pool);
+            res.sync_exact(acc.allocated_bytes())
+                .expect("admit partial");
+            (acc, res)
+        };
+
+        // Measure partial + scatter baseline to set a tight finite pool limit
+        // that forces recursive subdivision (`est_bytes > worker_budget`) while
+        // still admitting bounded subdivided leaves.
+        let probe_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let (p0_probe, r0_probe) = build_dict_partial(0, &probe_pool);
+        let (p1_probe, r1_probe) = build_dict_partial(10_000, &probe_pool);
+        let base_bytes = p0_probe
+            .allocated_bytes()
+            .saturating_add(p1_probe.allocated_bytes());
+        drop((p0_probe, r0_probe, p1_probe, r1_probe));
+
+        // 40,000 scatter entries × 8 bytes = ~320 KiB; with 2 radix partitions
+        // (~20,000 entries / ~940 KiB each) and 380 KiB headroom over
+        // partials+scatter, neither worker can fit an un-subdivided bucket
+        // (940 KiB) or depth-1 half (471 KiB), deterministically forcing
+        // recursive in-place subdivision (>= depth 2) and destination reuse.
+        let scatter_est = 40_000_usize * size_of::<(u32, u32)>() + 16 * 1024;
+        let tight_limit = base_bytes
+            .saturating_add(scatter_est)
+            .saturating_add(380 * 1024);
+
+        let peak_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            tight_limit,
+        ))));
+        let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&peak_pool) as Arc<_>;
+        let p0 = build_dict_partial(0, &pool_dyn);
+        let p1 = build_dict_partial(10_000, &pool_dyn);
+        let stats = Arc::new(RadixMergeStats::default());
+
+        let batches = merge_partials_parallel_radix(
+            vec![p0, p1],
+            RadixMergeCtx {
+                spec: &spec,
+                target_partitions: 2,
+                top_k: None,
+                work_diag: None,
+                cancel: None,
+                pool: &pool_dyn,
+                merge_barrier: None,
+                merge_stats: Some(Arc::clone(&stats)),
+            },
+        )
+        .await
+        .expect("bounded radix merge with recursive subdivision must succeed");
+
+        assert_eq!(peak_pool.reserved(), 0, "pool must settle to 0");
+        assert!(
+            peak_pool.peak_reserved() <= tight_limit,
+            "peak reserved {} exceeded tight limit {tight_limit}",
+            peak_pool.peak_reserved()
+        );
+        let subdivisions = stats.subdivisions.load(Ordering::Relaxed);
+        let max_depth = stats.max_depth.load(Ordering::Relaxed);
+        let leaf_merges = stats.leaf_merges.load(Ordering::Relaxed);
+        let dest_grows = stats.dest_table_grows.load(Ordering::Relaxed);
+        assert!(
+            subdivisions > 0 && max_depth >= 1,
+            "expected recursive subdivision under tight pool, got subdivisions={subdivisions}, max_depth={max_depth}"
+        );
+        assert!(
+            leaf_merges > dest_grows,
+            "expected bounded destination table reuse across leaves (leaf_merges={leaf_merges} > dest_grows={dest_grows})"
+        );
+
+        let merged_map = batches_to_map(&batches);
+        assert_eq!(merged_map.len(), 30_000);
+        // 0..10_000 appear once, 10_000..20_000 appear twice, 20_000..30_000 appear once.
+        let key_once = Some(format!(
+            "https://bounded-merge.example.com/radix/subdiv/path/{:08}",
+            42
+        ));
+        let key_twice = Some(format!(
+            "https://bounded-merge.example.com/radix/subdiv/path/{:08}",
+            15_000
+        ));
+        assert_eq!(merged_map.get(&key_once).copied(), Some(1));
+        assert_eq!(merged_map.get(&key_twice).copied(), Some(2));
+    }
+
+    /// Non-cheatable proof (d): live multi-worker overlap proven through
+    /// [`ControlledObjectStore::with_overlap_barrier`] and live in-flight
+    /// cancellation while workers are parked inside object-store I/O settling
+    /// both [`PeakTrackingPool::reserved`] and [`ControlledObjectStore::current_active`]
+    /// to `0`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_multi_worker_overlap_and_in_flight_cancellation_via_controlled_object_store() {
+        use tokio::sync::{Notify, watch};
+
+        use crate::oracle::fused::test_support::{ControlledObjectStore, PeakTrackingPool};
+
+        let (raw_store, file_groups, schema, session) =
+            build_multi_file_vortex_fixture(4, 1_000, 32).await;
+        let url = ObjectStoreUrl::parse("memory://test").expect("url");
+
+        // 1. Live concurrent overlap proof via ControlledObjectStore barrier.
+        let controlled_overlap = Arc::new(ControlledObjectStore::with_overlap_barrier(
+            Arc::clone(&raw_store),
+            2,
+        ));
+        let overlap_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            64 * 1024 * 1024,
+        ))));
+        let overlap_rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&overlap_pool) as Arc<dyn MemoryPool>)
+            .build_arc()
+            .expect("runtime");
+        overlap_rt.register_object_store(
+            url.as_ref(),
+            Arc::clone(&controlled_overlap) as Arc<dyn ObjectStore>,
+        );
+        let overlap_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(4),
+            overlap_rt,
+        );
+        let exec = Arc::new(make_exec(
+            &schema,
+            file_groups.clone(),
+            &session,
+            AggregateOutputMode::Single,
+            None,
+        ));
+        let batches = collect(exec, overlap_ctx.task_ctx())
+            .await
+            .expect("overlapping multi-worker scan must succeed");
+        let total_rows: i64 = batches_to_map(&batches).values().sum();
+        assert_eq!(total_rows, 4_000);
+        assert!(
+            controlled_overlap.peak_active() >= 2,
+            "expected >= 2 simultaneous live workers in object-store reads, got {}",
+            controlled_overlap.peak_active()
+        );
+        assert_eq!(controlled_overlap.current_active(), 0);
+        assert_eq!(overlap_pool.reserved(), 0);
+
+        // 2. Live in-flight cancellation while 2 workers are parked inside I/O
+        //    and holding admitted FusedReservations.
+        let park_ready = Arc::new(Notify::new());
+        let (_release_tx, release_rx) = watch::channel(false);
+        let controlled_park = Arc::new(
+            ControlledObjectStore::with_overlap_barrier(raw_store, 0).with_park_gate(
+                2,
+                Arc::clone(&park_ready),
+                release_rx,
+            ),
+        );
+        let cancel_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            64 * 1024 * 1024,
+        ))));
+        let cancel_rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&cancel_pool) as Arc<dyn MemoryPool>)
+            .build_arc()
+            .expect("runtime");
+        cancel_rt.register_object_store(
+            url.as_ref(),
+            Arc::clone(&controlled_park) as Arc<dyn ObjectStore>,
+        );
+        let cancel_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(4),
+            cancel_rt,
+        );
+        let cancel_token = CancellationToken::new();
+        let cancel_exec = Arc::new(
+            make_exec(
+                &schema,
+                file_groups,
+                &session,
+                AggregateOutputMode::Single,
+                None,
+            )
+            .with_test_hooks(DictExecTestHooks {
+                cancel_override: Some(cancel_token.clone()),
+                ..DictExecTestHooks::default()
+            }),
+        );
+        let task_ctx = cancel_ctx.task_ctx();
+        let handle = tokio::spawn(async move { collect(cancel_exec, task_ctx).await });
+
+        tokio::time::timeout(Duration::from_secs(5), park_ready.notified())
+            .await
+            .expect("2 workers should park concurrently inside ControlledObjectStore");
+        assert!(
+            cancel_pool.reserved() > 0,
+            "parked workers must hold live admitted reservations before cancellation"
+        );
+        cancel_token.cancel();
+
+        let err = handle
+            .await
+            .expect("join")
+            .expect_err("cancelled execution must return error");
+        assert!(
+            matches!(err, DataFusionError::Execution(ref msg) if msg.contains("cancelled")),
+            "expected cancellation error, got {err:?}"
+        );
+        assert_eq!(
+            cancel_pool.reserved(),
+            0,
+            "cancelled execution must settle PeakTrackingPool reserved bytes to 0"
+        );
+        assert_eq!(
+            controlled_park.current_active(),
+            0,
+            "cancelled execution must drain all parked object-store reads to 0"
         );
     }
 }

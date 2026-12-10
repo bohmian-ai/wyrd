@@ -241,12 +241,152 @@ impl StringArena {
             .saturating_add(chunks_vec_cap.saturating_mul(size_of::<Vec<u8>>()))
     }
 
+    /// Resets the arena for reuse across bounded merge partitions, dropping any
+    /// overflow slabs beyond the first slab and clearing the retained first
+    /// slab so capacity stays strictly bounded.
+    #[inline]
+    pub(crate) fn clear_retain_first_slab(&mut self) {
+        if self.chunks.len() > 1 {
+            self.chunks.truncate(1);
+        }
+        if let Some(first) = self.chunks.first_mut() {
+            first.clear();
+            self.slab_capacity_bytes = first.capacity();
+        } else {
+            self.slab_capacity_bytes = 0;
+        }
+    }
+
+    /// Ensures the arena has at least `bytes` of initial slab capacity when
+    /// currently empty, avoiding mid-merge slab reallocations.
+    #[inline]
+    pub(crate) fn reserve_empty(&mut self, bytes: usize) {
+        debug_assert!(self.chunks.iter().all(Vec::is_empty));
+        if bytes == 0 {
+            return;
+        }
+        let target_first = bytes.min(STRING_ARENA_SLAB_BYTES);
+        if let Some(first) = self.chunks.first_mut() {
+            if first.capacity() < target_first {
+                first.reserve_exact(target_first - first.capacity());
+                self.slab_capacity_bytes = first.capacity();
+            }
+        } else {
+            let expected_chunks = bytes.div_ceil(STRING_ARENA_SLAB_BYTES).max(1);
+            if self.chunks.capacity() < expected_chunks {
+                self.chunks
+                    .reserve_exact(expected_chunks - self.chunks.capacity());
+            }
+            let first = Vec::with_capacity(target_first);
+            self.slab_capacity_bytes = first.capacity();
+            self.chunks.push(first);
+        }
+    }
+
     /// Estimates heap bytes currently allocated by this arena in `O(1)`.
     #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.slab_capacity_bytes
             .saturating_add(self.chunks.capacity().saturating_mul(size_of::<Vec<u8>>()))
+    }
+}
+
+/// Compact 16-byte zero-copy handle for a dictionary-origin string key
+/// referencing a pinned dictionary entry `(dict_slot, code)` in the owning
+/// [`crate::oracle::fused::dictionary::countwalk::DictRegistry`].
+///
+/// Stores `(len, prefix4)` inline for `O(1)` mismatch rejection on hash
+/// collisions without touching the pinned dictionary buffer, and resolves exact
+/// bytes via `(dict_slot, code)` so dictionary-origin strings are never copied
+/// into [`StringArena`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DictStringKey {
+    /// Exact byte length of the dictionary string.
+    len: u32,
+    /// First 4 bytes of the string (zero-padded when shorter than 4 bytes).
+    prefix4: [u8; 4],
+    /// Slot index in the owning dictionary registry.
+    dict_slot: u32,
+    /// Local dictionary code within the registered dictionary slice.
+    code: u32,
+}
+
+impl DictStringKey {
+    /// Constructs a zero-copy dictionary string key from its borrowed `bytes`
+    /// and pinned `(dict_slot, code)` locator.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes.len()` exceeds `u32::MAX`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_bytes_and_loc(bytes: &[u8], dict_slot: u32, code: u32) -> Self {
+        let len = u32::try_from(bytes.len()).expect("dictionary string length fits in u32");
+        let mut prefix4 = [0u8; 4];
+        let p_len = bytes.len().min(4);
+        prefix4[..p_len].copy_from_slice(&bytes[..p_len]);
+        Self {
+            len,
+            prefix4,
+            dict_slot,
+            code,
+        }
+    }
+
+    /// Returns the exact byte length of this dictionary string key.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn len(self) -> usize {
+        self.len as usize
+    }
+
+    /// Returns the owning registry `dict_slot`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn dict_slot(self) -> u32 {
+        self.dict_slot
+    }
+
+    /// Returns the local dictionary `code`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn code(self) -> u32 {
+        self.code
+    }
+
+    /// Returns a copy of this handle rebound to `new_dict_slot` in a target
+    /// dictionary registry without copying string bytes.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_dict_slot(self, new_dict_slot: u32) -> Self {
+        Self {
+            dict_slot: new_dict_slot,
+            ..self
+        }
+    }
+
+    /// Compares this dictionary string key against raw `bytes` using `O(1)`
+    /// `(len, prefix4)` fast rejection followed by exact byte equality via
+    /// `resolve_bytes`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn eq_raw_bytes_with<'a>(
+        self,
+        bytes: &[u8],
+        resolve_bytes: impl FnOnce(u32, u32) -> &'a [u8],
+    ) -> bool {
+        if self.len() != bytes.len() {
+            return false;
+        }
+        let p_len = bytes.len().min(4);
+        if self.prefix4[..p_len] != bytes[..p_len] {
+            return false;
+        }
+        if bytes.len() <= 4 {
+            return true;
+        }
+        resolve_bytes(self.dict_slot, self.code) == bytes
     }
 }
 

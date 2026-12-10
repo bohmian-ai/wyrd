@@ -356,7 +356,8 @@ impl GroupKeyTable {
 
     /// Returns the exact heap byte allocation of a [`FlatTagTable<u32>`] sized
     /// for `expected_groups` distinct entries (`5 * buckets + 16`, `0` when
-    /// `expected_groups == 0`).
+    /// `expected_groups == 0`), matching `FlatTagTable::with_capacity`'s 75%
+    /// load factor (`ceil(expected_groups * 4 / 3)`).
     #[inline]
     #[must_use]
     pub(crate) fn estimate_table_bytes(expected_groups: usize) -> usize {
@@ -364,8 +365,8 @@ impl GroupKeyTable {
             return 0;
         }
         let buckets = expected_groups
-            .saturating_mul(8)
-            .div_ceil(7)
+            .saturating_mul(4)
+            .div_ceil(3)
             .max(16)
             .next_power_of_two();
         buckets

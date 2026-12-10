@@ -37,7 +37,7 @@ use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, RunningClaim
 
 use super::aggregate::output::emit_scalar_batch;
 use super::aggregate::{ScalarAggAccumulator, ScalarAggState};
-use super::memory::FusedReservation;
+use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
 use super::scan::{
     MIN_SCRATCH_RESERVATION_BYTES, ScalarScanBatchCtx, TypedTileScratch, WorkDiagnosticCounts,
     consume_scan_batch, reserve_high_water,
@@ -305,17 +305,6 @@ struct ScalarWorkerShared {
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 }
 
-/// RAII guard that cancels an execution-local [`CancellationToken`] when the
-/// coordinator future exits or is dropped, ensuring spawned workers observe
-/// cancellation inside synchronous CPU loops immediately.
-struct CancelOnDrop(CancellationToken);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 /// Computes `(worker_budget, needs_cross_partition_gate)` for one execution of
 /// [`FusedScalarAggregateExec`] so `Partial` partitions share one
 /// execution-wide worker budget `target_partitions` instead of multiplying
@@ -543,8 +532,7 @@ async fn abort_and_drain<T: 'static>(
     join_set: &mut tokio::task::JoinSet<T>,
 ) {
     exec_cancel.cancel();
-    join_set.abort_all();
-    while join_set.join_next().await.is_some() {}
+    abort_and_drain_join_set(join_set).await;
 }
 
 /// Runs the scalar scan across bounded parallel [`MorselScheduler`] +
@@ -586,7 +574,7 @@ async fn execute_scalar_scan(
     let exec_cancel = attempt_cancel
         .as_ref()
         .map_or_else(CancellationToken::new, CancellationToken::child_token);
-    let _cancel_guard = CancelOnDrop(exec_cancel.clone());
+    let _cancel_guard = CancelOnDropGuard(exec_cancel.clone());
 
     if exec_cancel.is_cancelled() {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));

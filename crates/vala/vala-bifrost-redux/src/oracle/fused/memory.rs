@@ -10,11 +10,34 @@ use std::sync::Arc;
 
 use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 /// Sync granularity (`1 MiB`) used for steady-state growth/shrink updates so
 /// hot loops avoid global pool lock contention while still catching tight OOM
 /// limits on first allocation.
 pub(crate) const MEMORY_SYNC_GRANULARITY: usize = 1024 * 1024;
+
+/// RAII cancellation guard that cancels a child [`CancellationToken`] on drop
+/// when a fused stream or task is aborted early.
+///
+/// Every fused operator attaches this guard to its child worker token so
+/// dropping an active stream immediately stops in-flight workers without
+/// relying on an external parent token.
+pub(crate) struct CancelOnDropGuard(pub(crate) CancellationToken);
+
+impl Drop for CancelOnDropGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Aborts every remaining task in `join_set` and drains their handles so all
+/// worker-owned [`FusedReservation`]s drop before returning to the caller.
+pub(crate) async fn abort_and_drain_join_set<T: 'static>(join_set: &mut JoinSet<T>) {
+    join_set.abort_all();
+    while join_set.join_next().await.is_some() {}
+}
 
 /// Query-owned memory reservation tracking scratch and accumulator bytes for
 /// one fused operator execution.

@@ -372,6 +372,9 @@ fn try_fuse_scalar_aggregate(
     }
 
     let leaf = match_vortex_leaf(bottom_agg.input())?;
+    if leaf.file_scan_config.limit.is_some() {
+        return None;
+    }
 
     let mut needed_scan_cols: Vec<usize> = Vec::new();
     let mut aggs: Vec<ScalarAggKind> = Vec::with_capacity(bottom_agg.aggr_expr().len());
@@ -1916,17 +1919,51 @@ fn resolve_direct_scan_col(
     Some((pos, field))
 }
 
+/// Built-in DataFusion aggregate implementation identity matched by concrete
+/// `AggregateUDFImpl` type (never by string name alone) so custom UDAFs that
+/// merely share `count`/`sum`/`avg`/`min`/`max` are rejected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuiltinScalarAggr {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+/// Identifies the concrete built-in DataFusion aggregate implementation for
+/// `aggr`, returning `None` for custom or unsupported UDAFs even when they
+/// share a built-in function name.
+fn identify_builtin_scalar_aggr(
+    aggr: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
+) -> Option<BuiltinScalarAggr> {
+    let any = aggr.fun().inner().as_ref() as &dyn Any;
+    if any.is::<datafusion::functions_aggregate::count::Count>() {
+        Some(BuiltinScalarAggr::Count)
+    } else if any.is::<datafusion::functions_aggregate::sum::Sum>() {
+        Some(BuiltinScalarAggr::Sum)
+    } else if any.is::<datafusion::functions_aggregate::average::Avg>() {
+        Some(BuiltinScalarAggr::Avg)
+    } else if any.is::<datafusion::functions_aggregate::min_max::Min>() {
+        Some(BuiltinScalarAggr::Min)
+    } else if any.is::<datafusion::functions_aggregate::min_max::Max>() {
+        Some(BuiltinScalarAggr::Max)
+    } else {
+        None
+    }
+}
+
 /// Converts one DataFusion [`AggregateFunctionExpr`] into a [`ScalarAggKind`].
 fn match_scalar_aggr(
     aggr: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
     leaf: &MatchedLeaf,
     needed_scan_cols: &mut Vec<usize>,
 ) -> Option<ScalarAggKind> {
-    let name = aggr.fun().name();
+    let builtin = identify_builtin_scalar_aggr(aggr)?;
     let args = aggr.expressions();
 
-    match name {
-        "count" => {
+    match builtin {
+        BuiltinScalarAggr::Count => {
             if args.is_empty() {
                 return Some(ScalarAggKind::CountStar);
             }
@@ -1943,7 +1980,7 @@ fn match_scalar_aggr(
             }
             None
         }
-        "sum" => {
+        BuiltinScalarAggr::Sum => {
             if args.len() != 1 {
                 return None;
             }
@@ -1967,7 +2004,7 @@ fn match_scalar_aggr(
                 input_nullable: field.is_nullable(),
             })
         }
-        "avg" => {
+        BuiltinScalarAggr::Avg => {
             if args.len() != 1 || *aggr.field().data_type() != DataType::Float64 {
                 return None;
             }
@@ -1987,14 +2024,14 @@ fn match_scalar_aggr(
                 input_nullable: field.is_nullable(),
             })
         }
-        "min" | "max" => {
+        BuiltinScalarAggr::Min | BuiltinScalarAggr::Max => {
             if args.len() != 1 {
                 return None;
             }
             let (col_idx, field) = resolve_direct_scan_col(&args[0], leaf, None, needed_scan_cols)?;
             let dt = field.data_type().clone();
             if is_str_or_bin_type(&dt) {
-                Some(if name == "min" {
+                Some(if builtin == BuiltinScalarAggr::Min {
                     ScalarAggKind::MinBytes {
                         col_idx,
                         data_type: dt,
@@ -2006,7 +2043,7 @@ fn match_scalar_aggr(
                     }
                 })
             } else if is_minmax_numeric_type(&dt) {
-                Some(if name == "min" {
+                Some(if builtin == BuiltinScalarAggr::Min {
                     ScalarAggKind::Min {
                         col_idx,
                         data_type: dt,
@@ -2023,7 +2060,6 @@ fn match_scalar_aggr(
                 None
             }
         }
-        _ => None,
     }
 }
 

@@ -23,7 +23,9 @@ use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::{DType, PType};
 use vortex::encodings::fastlanes::{
-    FL_CHUNK_SIZE, FastLanesChunkUnpack, PreparedPrimitive, PrimitiveTileScratch,
+    BitPacked, BitPackedArrayExt as _, FL_CHUNK_SIZE, FastLanesChunkUnpack, FoR, FoRArrayExt as _,
+    FoRArraySlotsExt as _, FoRReferences, PreparedPrimitive, PrimitiveTileScratch, RLE,
+    RLEArraySlotsExt as _,
 };
 use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex_datafusion::VortexScanBatch;
@@ -277,54 +279,165 @@ fn reserve_lazy_slot<T: FastLanesChunkUnpack>(
     Ok(base_bytes)
 }
 
+/// Peels any outer [`Slice`] wrappers from `array`, returning a reference to
+/// the underlying encoded array.
+fn peel_slices(mut array: &VortexArrayRef) -> &VortexArrayRef {
+    while let Some(sliced) = array.as_opt::<Slice>() {
+        array = sliced.child();
+    }
+    array
+}
+
+/// Estimates auxiliary heap bytes materialized when preparing a [`BitPacked`]
+/// array (per-block bit-width/offset metadata plus host-materialized patch
+/// indices and values when patches are present).
+fn estimate_bitpacked_aux_bytes<T: FastLanesChunkUnpack>(
+    bp: &vortex::array::ArrayView<'_, BitPacked>,
+) -> usize {
+    let num_chunks = bp.len().div_ceil(FL_CHUNK_SIZE);
+    let mut bytes = num_chunks
+        .saturating_add(1)
+        .saturating_mul(size_of::<u64>())
+        .saturating_add(num_chunks);
+    if let Some(patches) = bp.patches() {
+        let idx_width = match patches.indices().dtype() {
+            DType::Primitive(ptype, _) => ptype.byte_width(),
+            _ => size_of::<u64>(),
+        };
+        let patch_indices_bytes = patches.indices().len().saturating_mul(idx_width);
+        let patch_values_bytes = patches.values().len().saturating_mul(size_of::<T>());
+        bytes = bytes
+            .saturating_add(patch_indices_bytes)
+            .saturating_add(patch_values_bytes);
+    }
+    bytes
+}
+
 /// Estimates the auxiliary heap bytes materialized by
-/// [`PreparedPrimitive::try_new`] (descriptor struct, conjoined validity
-/// bitmasks, per-chunk block metadata, and any materialized RLE child buffers)
-/// so they are reserved against [`FusedReservation`] before preparation and
-/// released when dropped.
+/// [`PreparedPrimitive::try_new`] for the actual selected encoding tree
+/// (descriptor struct, validity bitmasks including conjunction peak, per-block
+/// bit-width/offset metadata, materialized patch children, blocked FoR
+/// references, and RLE run values/offsets/indices) so they are pre-admitted
+/// against [`FusedReservation`] before preparation allocates them.
 fn prepared_aux_bytes<T: FastLanesChunkUnpack>(
     array: &VortexArrayRef,
     ancestor: &Validity,
 ) -> usize {
     let len = array.len();
     let mask_bytes = len.div_ceil(8);
+    let ancestor_mixed = !matches!(ancestor, Validity::NonNullable | Validity::AllValid);
+    let array_nullable = array.dtype().is_nullable();
     let mut bytes = size_of::<PreparedPrimitive<T>>();
-    if !matches!(ancestor, Validity::NonNullable | Validity::AllValid) {
+    if ancestor_mixed {
         bytes = bytes.saturating_add(mask_bytes);
     }
-    if array.dtype().is_nullable() {
+    if array_nullable {
         bytes = bytes.saturating_add(mask_bytes);
     }
-    let num_chunks = len.div_ceil(FL_CHUNK_SIZE);
-    let chunk_meta_bytes = num_chunks
-        .saturating_add(1)
-        .saturating_mul(size_of::<u64>());
-    bytes = bytes.saturating_add(chunk_meta_bytes);
-    // Compressed RLE inputs materialize decoded values, per-row u16 run indices,
-    // and per-chunk u64 offsets inside `PreparedPrimitive::try_new`. Peel any
-    // outer Slice wrappers to detect RLE and admit its worst-case child buffers
-    // before preparation allocates them.
-    let mut inner = array.clone();
-    while let Some(sliced) = inner.as_opt::<Slice>() {
-        inner = sliced.child().clone();
+    // Conjoining two mixed validity masks can hold both inputs and the
+    // newly allocated conjunction bitmap simultaneously.
+    if ancestor_mixed && array_nullable {
+        bytes = bytes.saturating_add(mask_bytes);
     }
-    if inner
-        .as_opt::<vortex::encodings::fastlanes::RLE>()
-        .is_some()
-    {
-        let rle_child_bytes = inner
+
+    let inner = peel_slices(array);
+    if let Some(bp) = inner.as_opt::<BitPacked>() {
+        bytes = bytes.saturating_add(estimate_bitpacked_aux_bytes::<T>(&bp));
+    } else if let Some(for_arr) = inner.as_opt::<FoR>() {
+        if let FoRReferences::Blocked(refs_arr) = for_arr.references() {
+            bytes = bytes.saturating_add(refs_arr.len().saturating_mul(size_of::<T>()));
+        }
+        let encoded = peel_slices(for_arr.encoded());
+        if let Some(bp) = encoded.as_opt::<BitPacked>() {
+            bytes = bytes.saturating_add(estimate_bitpacked_aux_bytes::<T>(&bp));
+        }
+    } else if let Some(rle) = inner.as_opt::<RLE>() {
+        // Run values are materialized to PrimitiveArray<T>.
+        let values_bytes = rle.values().len().saturating_mul(size_of::<T>());
+        // Offsets are widened to Vec<u64> (plus transient raw offsets).
+        let raw_offset_width = match rle.values_idx_offsets().dtype() {
+            DType::Primitive(ptype, _) => ptype.byte_width(),
+            _ => size_of::<u64>(),
+        };
+        let offsets_bytes = rle
+            .values_idx_offsets()
             .len()
-            .saturating_mul(size_of::<T>().saturating_add(size_of::<u16>()))
-            .saturating_add(
-                inner
-                    .len()
-                    .div_ceil(FL_CHUNK_SIZE)
-                    .saturating_add(1)
-                    .saturating_mul(size_of::<u64>()),
-            );
-        bytes = bytes.saturating_add(rle_child_bytes);
+            .saturating_mul(size_of::<u64>().saturating_add(raw_offset_width));
+
+        // Indices remain compressed when eligible host-resident U8/U16 BitPacked
+        // without patches or offset; only non-eligible indices materialize to
+        // PrimitiveArray.
+        let indices_raw = peel_slices(rle.indices());
+        let indices_bytes = if let Some(bp) = indices_raw.as_opt::<BitPacked>()
+            && bp.offset() == 0
+            && bp.patches().is_none()
+            && bp.packed().is_on_host()
+            && matches!(bp.dtype().as_ptype(), PType::U8 | PType::U16)
+        {
+            let idx_chunks = bp.len().div_ceil(FL_CHUNK_SIZE);
+            idx_chunks
+                .saturating_add(1)
+                .saturating_mul(size_of::<u64>())
+                .saturating_add(idx_chunks)
+        } else {
+            let idx_width = match indices_raw.dtype() {
+                DType::Primitive(ptype, _) => ptype.byte_width(),
+                _ => size_of::<u16>(),
+            };
+            indices_raw.len().saturating_mul(idx_width)
+        };
+        let indices_validity_bytes = if indices_raw.dtype().is_nullable() {
+            indices_raw.len().div_ceil(8)
+        } else {
+            0
+        };
+        bytes = bytes
+            .saturating_add(values_bytes)
+            .saturating_add(offsets_bytes)
+            .saturating_add(indices_bytes)
+            .saturating_add(indices_validity_bytes);
     }
     bytes
+}
+
+/// Estimates a decoded-size upper bound in bytes for `array.execute_arrow(...)`
+/// BEFORE decoding allocates Arrow buffers, accounting for decoded fixed-width
+/// payloads, validity bitmaps, variable-width views/offsets plus payload, and
+/// `ancestor_mask_bytes`.
+fn estimate_arrow_fallback_bytes(
+    array: &VortexArrayRef,
+    span_len: usize,
+    ancestor_mask_bytes: usize,
+) -> usize {
+    let encoded_bytes = usize::try_from(array.nbytes()).unwrap_or(0);
+    let decoded_payload = estimate_dtype_decoded_bytes(array.dtype(), span_len, encoded_bytes);
+    decoded_payload
+        .max(encoded_bytes)
+        .saturating_add(ancestor_mask_bytes)
+}
+
+/// Recursively estimates decoded Arrow buffer bytes for `dtype` over `span_len`
+/// rows (including validity bitmap when nullable).
+fn estimate_dtype_decoded_bytes(dtype: &DType, span_len: usize, encoded_bytes: usize) -> usize {
+    let validity_bytes = if dtype.is_nullable() {
+        span_len.div_ceil(8)
+    } else {
+        0
+    };
+    let payload_bytes = match dtype {
+        DType::Primitive(ptype, _) => span_len.saturating_mul(ptype.byte_width()),
+        DType::Bool(_) => span_len.div_ceil(8),
+        DType::Utf8(_) | DType::Binary(_) => {
+            // Arrow StringView/BinaryView allocates 16-byte view headers per row
+            // plus owned byte buffers (bounded below by encoded bytes).
+            span_len.saturating_mul(16).saturating_add(encoded_bytes)
+        }
+        DType::Extension(ext) => {
+            return estimate_dtype_decoded_bytes(ext.storage_dtype(), span_len, encoded_bytes);
+        }
+        _ => encoded_bytes.max(span_len.saturating_mul(size_of::<u64>())),
+    };
+    payload_bytes.saturating_add(validity_bytes)
 }
 
 /// Checks `cancel` and returns a cancellation execution error if triggered.
@@ -479,6 +592,7 @@ pub(crate) fn consume_scan_batch(
                     agg_indices,
                     rb.column(raw_col_idx),
                     None,
+                    scan_ctx.cancel,
                     |extra_bytes| {
                         if extra_bytes > 0 {
                             live_bytes = live_bytes.saturating_add(extra_bytes);
@@ -789,9 +903,9 @@ fn consume_column_span(
     }
 
     // Generic fallback for unsupported encodings, floats, strings, or legacy
-    // editions: reserve estimated decode + ancestor mask buffers before
-    // materializing, refine to actual Arrow buffer bytes while live, and
-    // release when dropped.
+    // editions: pre-admit a decoded-size bound BEFORE `execute_arrow` allocates
+    // buffers, refine to actual Arrow memory while live, and release on drop.
+    check_cancelled(scan_ctx.cancel)?;
     let base_bytes = scan_ctx
         .scratch
         .reserved_bytes()
@@ -801,9 +915,7 @@ fn consume_column_span(
     } else {
         span_len.div_ceil(8)
     };
-    let est_fallback_bytes = usize::try_from(sliced.nbytes())
-        .unwrap_or(0)
-        .saturating_add(ancestor_mask_bytes);
+    let est_fallback_bytes = estimate_arrow_fallback_bytes(&sliced, span_len, ancestor_mask_bytes);
     reserve_high_water(
         scan_ctx.reservation,
         base_bytes.saturating_add(est_fallback_bytes),
@@ -812,6 +924,7 @@ fn consume_column_span(
     let arrow_arr = sliced
         .execute_arrow(None, scan_ctx.ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    check_cancelled(scan_ctx.cancel)?;
     let ancestor_mask = match &ancestor {
         Validity::NonNullable | Validity::AllValid => None,
         _ => Some(
@@ -831,6 +944,7 @@ fn consume_column_span(
         agg_indices,
         &arrow_arr,
         ancestor_mask.as_ref(),
+        scan_ctx.cancel,
         |extra_bytes| {
             if extra_bytes > 0 {
                 live_bytes = live_bytes.saturating_add(extra_bytes);
@@ -963,4 +1077,67 @@ fn try_consume_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
     }
     drop(prepared);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex::array::arrays::{ConstantArray, PrimitiveArray};
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    use vortex::scalar::Scalar;
+
+    use super::*;
+    use crate::oracle::vortex_scan::oracle_vortex_session;
+
+    /// Verifies that `estimate_arrow_fallback_bytes` pre-admits the decoded
+    /// Arrow buffer bound (e.g. `N * 8` for `Float64`) BEFORE `execute_arrow`,
+    /// even when the encoded Vortex input is a tiny `ConstantArray`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pre-admission estimate is smaller than the decoded
+    /// fixed-width buffer size.
+    #[test]
+    fn arrow_fallback_estimate_pre_admits_decoded_bound_for_constant_float() {
+        let len = 100_000_usize;
+        let const_arr = ConstantArray::new(Scalar::from(42.5_f64), len).into_array();
+        assert!(
+            const_arr.nbytes() < 128,
+            "constant array encoded size should be tiny"
+        );
+        let est = estimate_arrow_fallback_bytes(&const_arr, len, 0);
+        assert!(
+            est >= len * size_of::<f64>(),
+            "expected decoded Float64 bound >= {} B, got {} B",
+            len * size_of::<f64>(),
+            est
+        );
+    }
+
+    /// Verifies that `prepared_aux_bytes` does NOT over-reserve `N * (sizeof(T) + 2)`
+    /// for compressed RLE inputs with few runs and compressed `BitPacked`
+    /// indices.
+    ///
+    /// # Panics
+    ///
+    /// Panics if RLE preparation estimation exceeds a small fraction of the
+    /// uncompressed `N * (sizeof(i64) + 2)` bound.
+    #[test]
+    fn rle_preparation_estimate_does_not_over_reserve_full_decoded_indices() {
+        let len = 65_536_usize;
+        let values: Vec<i64> = (0..len)
+            .map(|i| i64::try_from(i / 1024).expect("run index fits i64"))
+            .collect();
+        let prim = PrimitiveArray::from_iter(values);
+        let vx_session = oracle_vortex_session();
+        let mut ctx = vx_session.create_execution_ctx();
+        let rle = RLE::encode(prim.as_view(), &mut ctx)
+            .expect("rle encode")
+            .into_array();
+        let est = prepared_aux_bytes::<i64>(&rle, &Validity::NonNullable);
+        let naive_over_reserve = len * (size_of::<i64>() + size_of::<u16>());
+        assert!(
+            est < naive_over_reserve / 4,
+            "RLE estimate {est} B should be far below naive {naive_over_reserve} B"
+        );
+    }
 }

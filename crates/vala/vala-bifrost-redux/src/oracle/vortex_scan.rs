@@ -2893,15 +2893,16 @@ fn stat_scalar_from_vortex(scalar: &vortex::array::scalar::Scalar) -> Option<Sta
         return None;
     }
     if let Some(prim) = scalar.as_primitive_opt() {
-        if let Some(v) = prim.as_::<i64>() {
-            return Some(StatScalar::I64(v));
-        }
-        if let Some(v) = prim.as_::<u64>() {
-            return Some(StatScalar::U64(v));
-        }
-        if let Some(v) = prim.as_::<f64>() {
-            return Some(StatScalar::F64(v));
-        }
+        use vortex::dtype::PType;
+        return match prim.ptype() {
+            PType::I8 | PType::I16 | PType::I32 | PType::I64 => {
+                prim.as_::<i64>().map(StatScalar::I64)
+            }
+            PType::U8 | PType::U16 | PType::U32 | PType::U64 => {
+                prim.as_::<u64>().map(StatScalar::U64)
+            }
+            PType::F16 | PType::F32 | PType::F64 => prim.as_::<f64>().map(StatScalar::F64),
+        };
     }
     if let Some(b) = scalar.as_bool_opt().and_then(|b| b.value()) {
         return Some(StatScalar::Bool(b));

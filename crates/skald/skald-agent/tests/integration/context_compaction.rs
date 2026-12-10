@@ -957,6 +957,75 @@ async fn scenario_5_ineffective_compaction_fails_once_without_loop_or_session_co
     );
 }
 
+/// Compaction that returns equal or larger token counts (even while still
+/// fitting within `max_context_tokens`) is rejected as ineffective without
+/// checkpointing or dispatching the next normal call.
+#[tokio::test]
+async fn non_reducing_compaction_within_budget_is_rejected_without_checkpoint_or_dispatch() {
+    for recounted_input in [750u64, 800u64] {
+        let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
+        provider.push_count(InputTokenCount {
+            input_tokens: 300,
+            accounting_method: AccountingMethod::Exact,
+        });
+        provider.push_response(responses_tool_call_response(
+            "c1",
+            "inspect",
+            r#"{"target":"a"}"#,
+        ));
+        // Iteration 1 triggers compaction (750 + 100 = 850 >= 800 trigger, still <= 1000).
+        provider.push_count(InputTokenCount {
+            input_tokens: 750,
+            accounting_method: AccountingMethod::Exact,
+        });
+        provider.push_compact(Some(NativeCompactionResult {
+            continuation: vec![MessageNum::OpenAiResponses(vec![
+                OpenAiResponseItem::Compaction {
+                    id: Some("cmp_non_reducing".to_owned()),
+                    encrypted_content: "not_smaller".to_owned(),
+                },
+            ])],
+            usage: None,
+        }));
+        // Recount is equal (750) or larger (800), both still <= 1000 total with 100 reserved.
+        provider.push_count(InputTokenCount {
+            input_tokens: recounted_input,
+            accounting_method: AccountingMethod::Exact,
+        });
+
+        let session = Arc::new(InMemorySession::new());
+        let agent = Agent::from_resolved("non-reducing-agent", responses_prompt(Some(100)))
+            .with_tool(Arc::new(FixedTool::new("inspect", json!({"ok": true}))))
+            .with_session(session.clone())
+            .with_run_config(RunConfig {
+                max_context_tokens: 1_000,
+                context_overflow: ContextOverflow::Compact,
+                compact_at_percent: 80,
+                ..Default::default()
+            });
+
+        let err = agent
+            .run_with(
+                &registry(provider.clone()),
+                Some(SessionId::new("sess-non-reducing")),
+                "go",
+            )
+            .await
+            .expect_err("non-reducing compaction must fail explicitly");
+        assert_eq!(err.code(), "SKALD_AGENT_422_CONTEXT_COMPACTION_FAILED");
+        assert_eq!(provider.compact_requests().len(), 1);
+        assert_eq!(
+            provider.sent_requests().len(),
+            1,
+            "next normal call must not be dispatched after ineffective compaction"
+        );
+        assert!(
+            session.turns().iter().all(|t| t.compaction.is_none()),
+            "ineffective compaction must not checkpoint to session"
+        );
+    }
+}
+
 #[tokio::test]
 async fn scenario_5_compaction_transient_retry_is_bounded() {
     // 1 transient 503 followed by success -> recovers within retry bound.

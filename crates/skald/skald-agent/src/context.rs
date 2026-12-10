@@ -378,14 +378,16 @@ impl ContextAccounting {
     /// the replacement conversation.
     ///
     /// Commits `after` as the current usage and increments `compaction_count`
-    /// only when the rebuilt request fits within `max_context_tokens`.
+    /// only when the rebuilt request fits within `max_context_tokens` and
+    /// strictly reduces both `input_tokens` and `total_tokens()` relative to
+    /// the pre-compaction usage.
     ///
     /// # Errors
     ///
     /// Returns [`AgentError::InvalidArgument`] when the rebuilt request's
     /// reserved output budget is impossible, and
     /// [`AgentError::ContextCompactionFailed`] when the recounted request still
-    /// exceeds `max_context_tokens`.
+    /// exceeds `max_context_tokens` or fails to strictly reduce context size.
     pub fn validate_compacted(&mut self, agent: &str, after: ContextUsage) -> AgentResult<()> {
         if after.reserved_output_tokens >= self.policy.max_context_tokens {
             return Err(AgentError::InvalidArgument {
@@ -405,6 +407,21 @@ impl ContextAccounting {
                     after.input_tokens,
                     after.reserved_output_tokens,
                     self.policy.max_context_tokens
+                ),
+            });
+        }
+        if let Some(before) = self.current_usage
+            && (after.input_tokens >= before.input_tokens || total >= before.total_tokens())
+        {
+            return Err(AgentError::ContextCompactionFailed {
+                agent: agent.to_owned(),
+                detail: format!(
+                    "compaction was ineffective: recounted request ({total} tokens: {} input + {} reserved output) did not strictly reduce pre-compaction usage ({} tokens: {} input + {} reserved output)",
+                    after.input_tokens,
+                    after.reserved_output_tokens,
+                    before.total_tokens(),
+                    before.input_tokens,
+                    before.reserved_output_tokens
                 ),
             });
         }
@@ -682,6 +699,28 @@ mod tests {
             .expect("compaction usage recorded");
         assert_eq!(recorded.input_tokens, 600);
         assert_eq!(recorded.output_tokens, 120);
+
+        // Ineffective compaction that still fits <= max_context_tokens but fails
+        // to strictly reduce input_tokens and total_tokens is also rejected.
+        for non_reducing in [
+            ContextUsage {
+                input_tokens: 750,
+                reserved_output_tokens: 100,
+                accounting_method: AccountingMethod::Conservative,
+            },
+            ContextUsage {
+                input_tokens: 800,
+                reserved_output_tokens: 100,
+                accounting_method: AccountingMethod::Conservative,
+            },
+        ] {
+            let err = accounting
+                .validate_compacted("agent", non_reducing)
+                .expect_err("non-reducing compaction must fail even when <= max_context_tokens");
+            assert_eq!(err.code(), "SKALD_AGENT_422_CONTEXT_COMPACTION_FAILED");
+            assert_eq!(accounting.compaction_count(), 0);
+            assert_eq!(accounting.current_usage(), Some(before));
+        }
 
         // Effective compaction commits and updates current_usage + compaction_count.
         let after = ContextUsage {

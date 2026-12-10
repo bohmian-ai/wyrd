@@ -1108,7 +1108,8 @@ async fn execute_two_pass_top_k(
             }
         }
 
-        let (winning_refs, _winning_acc) = topk.finish(&mut output_reservation, 0)?;
+        let (winning_refs, _winning_acc) =
+            topk.finish_cancellable(&mut output_reservation, 0, attempt_cancel.as_ref())?;
         if offset >= winning_refs.len() {
             return Ok((
                 RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
@@ -1672,44 +1673,47 @@ fn finalize_pass1_bytes_owner(
     }
     let heap_cap = retention_bound.min(singleton_count);
     let base_bytes = dst.allocated_bytes();
-    let sel_bytes = singleton_count
-        .saturating_mul(size_of::<usize>())
-        .saturating_add(
-            repeated_count
-                .saturating_add(heap_cap)
-                .saturating_mul(size_of::<HashedStringKey>()),
-        );
+    let sel_bytes = heap_cap.saturating_mul(size_of::<usize>()).saturating_add(
+        repeated_count
+            .saturating_add(heap_cap)
+            .saturating_mul(size_of::<HashedStringKey>()),
+    );
     dst.reservation
         .sync_exact(base_bytes.saturating_add(sel_bytes))?;
 
-    let mut singleton_indices = Vec::with_capacity(singleton_count);
     let mut repeated = Vec::with_capacity(repeated_count);
+    let mut top_singleton_heap: Vec<usize> = Vec::with_capacity(heap_cap);
+    let cmp_idx = |&a: &usize, &b: &usize| -> Ordering {
+        let mut buf_a = [0u8; INLINE_STR_MAX];
+        let mut buf_b = [0u8; INLINE_STR_MAX];
+        let ba = dst.keys[a].as_bytes(&dst.arena, &mut buf_a);
+        let bb = dst.keys[b].as_bytes(&dst.arena, &mut buf_b);
+        match order {
+            SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => ba.cmp(bb),
+            SecondaryScalarOrder::Desc { .. } => bb.cmp(ba),
+        }
+    };
     for (idx, &k) in dst.keys.iter().enumerate() {
         if (idx & CANCEL_POLL_MASK) == 0 {
             check_cancelled(Some(cancel))?;
         }
         if dst.dup_bits.is_dup(idx) {
             repeated.push(k);
-        } else {
-            singleton_indices.push(idx);
+        } else if heap_cap > 0 {
+            bounded_max_heap_push(&mut top_singleton_heap, heap_cap, idx, &cmp_idx);
         }
     }
-    let selected_singletons = select_top_bytes_singletons(
-        &mut singleton_indices,
-        &dst.keys,
-        &dst.arena,
-        heap_cap,
-        order,
-    );
-    let mut singletons = Vec::with_capacity(selected_singletons.len());
-    for &idx in selected_singletons {
+    let mut singletons = Vec::with_capacity(top_singleton_heap.len());
+    for (i, idx) in top_singleton_heap.into_iter().enumerate() {
+        if (i & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(Some(cancel))?;
+        }
         singletons.push(dst.keys[idx]);
     }
     let eliminated_rows = (singleton_count - singletons.len()) as u64;
     let has_null = dst.has_null;
     let arena = dst.arena;
     let mut reservation = dst.reservation;
-    drop(singleton_indices);
     drop(dst.table);
     drop(dst.keys);
     drop(dst.dup_bits);
@@ -1839,6 +1843,16 @@ fn combine_pass1_bytes_owners(
     if owners.len() == 1 {
         let mut o = owners.into_iter().next().expect("checked len == 1");
         let total = o.repeated.len().saturating_add(o.singletons.len());
+        let existing_bytes = o
+            .repeated
+            .capacity()
+            .saturating_add(o.singletons.capacity())
+            .saturating_mul(size_of::<HashedStringKey>())
+            .saturating_add(o.arena.allocated_bytes());
+        let combined_vec_bytes = total.saturating_mul(size_of::<HashedStringKey>());
+        // Pre-admit combined key vector while `o.repeated` + `o.singletons` coexist.
+        o.reservation
+            .sync_exact(existing_bytes.saturating_add(combined_vec_bytes))?;
         let mut keys = Vec::with_capacity(total);
         keys.extend(o.repeated);
         keys.extend(o.singletons);
@@ -1870,14 +1884,13 @@ fn combine_pass1_bytes_owners(
     }
     let keep_singletons = retention_bound.min(total_singletons);
 
-    // Select top `keep_singletons` across `(owner_idx, singleton_idx)` pairs.
-    let mut singleton_refs: Vec<(usize, usize)> = Vec::with_capacity(total_singletons);
-    for (o_idx, o) in owners.iter().enumerate() {
-        for s_idx in 0..o.singletons.len() {
-            singleton_refs.push((o_idx, s_idx));
-        }
-    }
-    if keep_singletons < singleton_refs.len() && keep_singletons > 0 {
+    // Pre-admit bounded top-K singleton heap BEFORE allocating, then scan all
+    // owners' singletons while polling `cancel` every 4,096 items.
+    let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool);
+    let heap_bytes = keep_singletons.saturating_mul(size_of::<(usize, usize)>());
+    reservation.sync_exact(heap_bytes)?;
+    let mut top_singletons: Vec<(usize, usize)> = Vec::with_capacity(keep_singletons);
+    if keep_singletons > 0 {
         let cmp_ref = |&(oa, sa): &(usize, usize), &(ob, sb): &(usize, usize)| -> Ordering {
             let mut buf_a = [0u8; INLINE_STR_MAX];
             let mut buf_b = [0u8; INLINE_STR_MAX];
@@ -1888,23 +1901,46 @@ fn combine_pass1_bytes_owners(
                 SecondaryScalarOrder::Desc { .. } => bb.cmp(ba),
             }
         };
-        singleton_refs.select_nth_unstable_by(keep_singletons.saturating_sub(1), cmp_ref);
+        let mut scan_idx = 0usize;
+        for (o_idx, o) in owners.iter().enumerate() {
+            for s_idx in 0..o.singletons.len() {
+                if (scan_idx & CANCEL_POLL_MASK) == 0 {
+                    check_cancelled(cancel)?;
+                }
+                scan_idx += 1;
+                bounded_max_heap_push(
+                    &mut top_singletons,
+                    keep_singletons,
+                    (o_idx, s_idx),
+                    &cmp_ref,
+                );
+            }
+        }
     }
-    let chosen_singletons = &singleton_refs[..keep_singletons];
     eliminated_rows = eliminated_rows.saturating_add((total_singletons - keep_singletons) as u64);
 
-    // Compute exact arena bytes needed for combined admitted keys.
+    // Compute exact arena bytes needed for combined admitted keys, polling
+    // `cancel` every 4,096 keys.
     let mut arena_needed = 0usize;
     let mut inline_buf = [0u8; INLINE_STR_MAX];
+    let mut size_idx = 0usize;
     for o in &owners {
         for &k in &o.repeated {
+            if (size_idx & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            size_idx += 1;
             let b = k.as_bytes(&o.arena, &mut inline_buf);
             if b.len() > INLINE_STR_MAX {
                 arena_needed = arena_needed.saturating_add(b.len());
             }
         }
     }
-    for &(o_idx, s_idx) in chosen_singletons {
+    for &(o_idx, s_idx) in &top_singletons {
+        if (size_idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        size_idx += 1;
         let k = owners[o_idx].singletons[s_idx];
         let b = k.as_bytes(&owners[o_idx].arena, &mut inline_buf);
         if b.len() > INLINE_STR_MAX {
@@ -1913,12 +1949,10 @@ fn combine_pass1_bytes_owners(
     }
 
     let total_admitted = total_repeated.saturating_add(keep_singletons);
-    let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool);
-    reservation.sync_exact(
-        total_admitted
-            .saturating_mul(size_of::<HashedStringKey>())
-            .saturating_add(arena_needed),
-    )?;
+    let combined_bytes = total_admitted
+        .saturating_mul(size_of::<HashedStringKey>())
+        .saturating_add(arena_needed);
+    reservation.sync_exact(heap_bytes.saturating_add(combined_bytes))?;
     let mut combined_arena = StringArena::with_capacity(arena_needed);
     let mut combined_keys = Vec::with_capacity(total_admitted);
     let mut seen_idx = 0usize;
@@ -1936,7 +1970,7 @@ fn combine_pass1_bytes_owners(
             ));
         }
     }
-    for &(o_idx, s_idx) in chosen_singletons {
+    for &(o_idx, s_idx) in &top_singletons {
         if (seen_idx & CANCEL_POLL_MASK) == 0 {
             check_cancelled(cancel)?;
         }
@@ -1949,8 +1983,9 @@ fn combine_pass1_bytes_owners(
             &mut combined_arena,
         ));
     }
-    drop(singleton_refs);
+    drop(top_singletons);
     drop(owners);
+    reservation.sync_exact(combined_bytes)?;
 
     FlatBytesAdmitSet::try_from_owned_keys(
         combined_keys,
@@ -2057,32 +2092,56 @@ fn select_bare_prim_candidates_split<T: Copy + Ord>(
     Ok((repeated, singletons, eliminated_rows))
 }
 
-/// Selects the top `cap` singleton byte-key indices in place in exact `order`.
-fn select_top_bytes_singletons<'a>(
-    singleton_indices: &'a mut [usize],
-    keys: &[HashedStringKey],
-    arena: &StringArena,
+/// Maintains a bounded binary max-heap of at most `cap` elements under `cmp`
+/// (retaining the `cap` smallest elements according to `cmp` so the worst kept
+/// element sits at index `0`).
+fn bounded_max_heap_push<T>(
+    heap: &mut Vec<T>,
     cap: usize,
-    order: SecondaryScalarOrder,
-) -> &'a [usize] {
-    if cap == 0 || singleton_indices.is_empty() {
-        return &[];
+    item: T,
+    cmp: &impl Fn(&T, &T) -> Ordering,
+) {
+    if cap == 0 {
+        return;
     }
-    let cmp_idx = |&a: &usize, &b: &usize| -> Ordering {
-        let mut buf_a = [0u8; INLINE_STR_MAX];
-        let mut buf_b = [0u8; INLINE_STR_MAX];
-        let ba = keys[a].as_bytes(arena, &mut buf_a);
-        let bb = keys[b].as_bytes(arena, &mut buf_b);
-        match order {
-            SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => ba.cmp(bb),
-            SecondaryScalarOrder::Desc { .. } => bb.cmp(ba),
+    if heap.len() < cap {
+        let mut idx = heap.len();
+        heap.push(item);
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if cmp(&heap[idx], &heap[parent]) == Ordering::Greater {
+                heap.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
         }
-    };
-    let take = cap.min(singleton_indices.len());
-    if take < singleton_indices.len() {
-        singleton_indices.select_nth_unstable_by(take.saturating_sub(1), cmp_idx);
+        return;
     }
-    &singleton_indices[..take]
+    if cmp(&item, &heap[0]) != Ordering::Less {
+        return;
+    }
+    heap[0] = item;
+    let len = heap.len();
+    let mut idx = 0usize;
+    loop {
+        let left = idx * 2 + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let largest = if right < len && cmp(&heap[right], &heap[left]) == Ordering::Greater {
+            right
+        } else {
+            left
+        };
+        if cmp(&heap[largest], &heap[idx]) == Ordering::Greater {
+            heap.swap(idx, largest);
+            idx = largest;
+        } else {
+            break;
+        }
+    }
 }
 
 /// Reusable per-worker primitive tile scratch for Pass 1 and Pass 2.
@@ -3676,21 +3735,26 @@ impl WinningRows {
 
     /// Copies ONLY `winning_slots` from `table` into a compact [`WinningRows`]
     /// governed by its own [`FusedReservation`] so the caller can drop `table`
-    /// immediately afterwards.
+    /// immediately afterwards, polling `cancel` every 4,096 entries.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
-    /// refuses the compact winner storage.
+    /// refuses the compact winner storage, or [`DataFusionError::Execution`] on
+    /// cancellation.
     fn try_from_table_slots(
         table: &CompositeGroupTable,
         winning_slots: &[usize],
         winning_acc: &[AccSlot],
         pool: &Arc<dyn MemoryPool>,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Self> {
         let n = winning_slots.len();
         let mut arena_needed = 0usize;
-        for &slot in winning_slots {
+        for (i, &slot) in winning_slots.iter().enumerate() {
+            if (i & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
             for col in &table.cols {
                 arena_needed =
                     arena_needed.saturating_add(col.extra_arena_bytes_at(slot, &table.arena));
@@ -3715,7 +3779,10 @@ impl WinningRows {
             .collect();
         let mut counts = Vec::with_capacity(n);
         let mut arena = StringArena::with_capacity(arena_needed);
-        for (&slot, acc) in winning_slots.iter().zip(winning_acc) {
+        for (i, (&slot, acc)) in winning_slots.iter().zip(winning_acc).enumerate() {
+            if (i & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
             for (dst_col, src_col) in cols.iter_mut().zip(&table.cols) {
                 dst_col.push_from_other(&mut arena, src_col, slot, &table.arena)?;
             }
@@ -3740,17 +3807,21 @@ impl WinningRows {
     /// projected column in `spec.output_col_map`.
     fn estimate_emit_bytes(&self, spec: &FusedTwoPassTopKSpec, indices: &[usize]) -> usize {
         estimate_output_batch_bytes_inner(spec, indices.len(), |group_pos| {
-            let mut payload = 0usize;
+            let mut total_payload = 0usize;
+            let mut out_of_line = 0usize;
             if let CompactKeyCol::Bytes(v) = &self.cols[group_pos] {
                 let mut inline_buf = [0u8; INLINE_STR_MAX];
                 for &idx in indices {
                     if let Some(k) = v[idx] {
-                        payload =
-                            payload.saturating_add(k.as_bytes(&self.arena, &mut inline_buf).len());
+                        let len = k.as_bytes(&self.arena, &mut inline_buf).len();
+                        total_payload = total_payload.saturating_add(len);
+                        if len > INLINE_STR_MAX {
+                            out_of_line = out_of_line.saturating_add(len);
+                        }
                     }
                 }
             }
-            payload
+            (total_payload, out_of_line)
         })
     }
 }
@@ -3764,27 +3835,45 @@ fn estimate_multi_partition_emit_bytes(
     refs: &[(usize, usize)],
 ) -> usize {
     estimate_output_batch_bytes_inner(spec, refs.len(), |group_pos| {
-        let mut payload = 0usize;
+        let mut total_payload = 0usize;
+        let mut out_of_line = 0usize;
         let mut inline_buf = [0u8; INLINE_STR_MAX];
         for &(p_idx, row_idx) in refs {
             if let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[group_pos]
                 && let Some(k) = v[row_idx]
             {
-                payload =
-                    payload.saturating_add(k.as_bytes(&parts[p_idx].arena, &mut inline_buf).len());
+                let len = k.as_bytes(&parts[p_idx].arena, &mut inline_buf).len();
+                total_payload = total_payload.saturating_add(len);
+                if len > INLINE_STR_MAX {
+                    out_of_line = out_of_line.saturating_add(len);
+                }
             }
         }
-        payload
+        (total_payload, out_of_line)
     })
+}
+
+/// Computes the explicit fixed data-block size (`16 KiB..=2 MiB`) for Arrow
+/// `StringViewBuilder` / `BinaryViewBuilder` when out-of-line (`> 12 B`)
+/// strings exist, or `None` when all values fit inline.
+#[inline]
+#[must_use]
+fn view_builder_fixed_block_size(out_of_line_bytes: usize) -> Option<u32> {
+    if out_of_line_bytes == 0 {
+        None
+    } else {
+        let clamped = out_of_line_bytes.clamp(16 * 1024, 2 * 1024 * 1024);
+        Some(u32::try_from(clamped).expect("clamped block size fits in u32"))
+    }
 }
 
 /// Shared accurate output Arrow allocation estimator covering every unique
 /// projected column in `spec.output_col_map` (buffers, offsets, null bitmaps,
-/// alignment, and temporary conversion vectors).
+/// alignment, fixed view-builder blocks, and temporary conversion vectors).
 fn estimate_output_batch_bytes_inner(
     spec: &FusedTwoPassTopKSpec,
     num_rows: usize,
-    mut bytes_payload_for_group: impl FnMut(usize) -> usize,
+    mut bytes_payload_for_group: impl FnMut(usize) -> (usize, usize),
 ) -> usize {
     let mut total = spec
         .output_col_map
@@ -3814,7 +3903,7 @@ fn estimate_output_batch_bytes_inner(
                 let dt = spec.output_schema.field(out_idx).data_type();
                 let col_est = match dt {
                     DataType::Utf8 | DataType::Binary => {
-                        let payload = bytes_payload_for_group(pos);
+                        let (payload, _) = bytes_payload_for_group(pos);
                         payload
                             .saturating_add(
                                 num_rows.saturating_add(1).saturating_mul(size_of::<i32>()),
@@ -3823,7 +3912,7 @@ fn estimate_output_batch_bytes_inner(
                             .saturating_add(64)
                     }
                     DataType::LargeUtf8 | DataType::LargeBinary => {
-                        let payload = bytes_payload_for_group(pos);
+                        let (payload, _) = bytes_payload_for_group(pos);
                         payload
                             .saturating_add(
                                 num_rows.saturating_add(1).saturating_mul(size_of::<i64>()),
@@ -3832,8 +3921,18 @@ fn estimate_output_batch_bytes_inner(
                             .saturating_add(64)
                     }
                     DataType::Utf8View | DataType::BinaryView => {
-                        let payload = bytes_payload_for_group(pos);
-                        payload
+                        let (_, out_of_line) = bytes_payload_for_group(pos);
+                        let block_bytes =
+                            if let Some(bs) = view_builder_fixed_block_size(out_of_line) {
+                                let bs_usize = bs as usize;
+                                out_of_line
+                                    .div_ceil(bs_usize)
+                                    .saturating_add(1)
+                                    .saturating_mul(bs_usize)
+                            } else {
+                                0
+                            };
+                        block_bytes
                             .saturating_add(num_rows.saturating_mul(16))
                             .saturating_add(null_bitmap_bytes)
                             .saturating_add(128)
@@ -3937,8 +4036,10 @@ fn finalize_pass2_owner_partition(
         )?;
     }
 
-    let (winning_slots, winning_acc) = topk.finish(&mut dst.reservation, base_bytes)?;
-    let winners = WinningRows::try_from_table_slots(&dst, &winning_slots, &winning_acc, &pool)?;
+    let (winning_slots, winning_acc) =
+        topk.finish_cancellable(&mut dst.reservation, base_bytes, Some(cancel))?;
+    let winners =
+        WinningRows::try_from_table_slots(&dst, &winning_slots, &winning_acc, &pool, Some(cancel))?;
     // Drop the full composite group table and its reservation immediately!
     drop(winning_slots);
     drop(winning_acc);
@@ -5178,24 +5279,29 @@ fn emit_multi_partition_winners_batch(
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
 
-/// Computes exact total byte length of all non-null byte values for group
-/// column `col_pos` across `refs` so Arrow string/binary builders can be sized
-/// explicitly without over-allocating default 1,024-entry capacities.
-fn winning_bytes_total_len(
+/// Computes exact total byte length and out-of-line (`> 12 B`) byte length of
+/// all non-null byte values for group column `col_pos` across `refs` so Arrow
+/// string/binary and view builders can be sized explicitly matching pre-admission.
+fn winning_bytes_lengths(
     parts: &[WinningRows],
     col_pos: usize,
     refs: &[(usize, usize)],
-) -> usize {
+) -> (usize, usize) {
     let mut total = 0usize;
+    let mut out_of_line = 0usize;
     let mut inline_buf = [0u8; INLINE_STR_MAX];
     for &(p_idx, row_idx) in refs {
         if let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos]
             && let Some(k) = v[row_idx]
         {
-            total = total.saturating_add(k.as_bytes(&parts[p_idx].arena, &mut inline_buf).len());
+            let len = k.as_bytes(&parts[p_idx].arena, &mut inline_buf).len();
+            total = total.saturating_add(len);
+            if len > INLINE_STR_MAX {
+                out_of_line = out_of_line.saturating_add(len);
+            }
         }
     }
-    total
+    (total, out_of_line)
 }
 
 /// Encodes one [`CompactKeyCol`] across `parts` at `col_pos` for `refs` into an
@@ -5215,7 +5321,7 @@ fn emit_compact_key_column(
     let mut inline_buf = [0u8; INLINE_STR_MAX];
     match dt {
         DataType::Utf8 => {
-            let total_bytes = winning_bytes_total_len(parts, col_pos, refs);
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
             let mut b = StringBuilder::with_capacity(n, total_bytes);
             for &(p_idx, row_idx) in refs {
                 let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
@@ -5237,7 +5343,7 @@ fn emit_compact_key_column(
             Ok(Arc::new(b.finish()))
         }
         DataType::LargeUtf8 => {
-            let total_bytes = winning_bytes_total_len(parts, col_pos, refs);
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
             let mut b = LargeStringBuilder::with_capacity(n, total_bytes);
             for &(p_idx, row_idx) in refs {
                 let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
@@ -5259,7 +5365,11 @@ fn emit_compact_key_column(
             Ok(Arc::new(b.finish()))
         }
         DataType::Utf8View => {
-            let mut b = StringViewBuilder::with_capacity(n);
+            let (_, out_of_line) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = match view_builder_fixed_block_size(out_of_line) {
+                Some(bs) => StringViewBuilder::with_capacity(n).with_fixed_block_size(bs),
+                None => StringViewBuilder::with_capacity(n),
+            };
             for &(p_idx, row_idx) in refs {
                 let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
                     return Err(DataFusionError::Internal(
@@ -5280,7 +5390,7 @@ fn emit_compact_key_column(
             Ok(Arc::new(b.finish()))
         }
         DataType::Binary => {
-            let total_bytes = winning_bytes_total_len(parts, col_pos, refs);
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
             let mut b = BinaryBuilder::with_capacity(n, total_bytes);
             for &(p_idx, row_idx) in refs {
                 let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
@@ -5296,7 +5406,7 @@ fn emit_compact_key_column(
             Ok(Arc::new(b.finish()))
         }
         DataType::LargeBinary => {
-            let total_bytes = winning_bytes_total_len(parts, col_pos, refs);
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
             let mut b = LargeBinaryBuilder::with_capacity(n, total_bytes);
             for &(p_idx, row_idx) in refs {
                 let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
@@ -5312,7 +5422,11 @@ fn emit_compact_key_column(
             Ok(Arc::new(b.finish()))
         }
         DataType::BinaryView => {
-            let mut b = BinaryViewBuilder::with_capacity(n);
+            let (_, out_of_line) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = match view_builder_fixed_block_size(out_of_line) {
+                Some(bs) => BinaryViewBuilder::with_capacity(n).with_fixed_block_size(bs),
+                None => BinaryViewBuilder::with_capacity(n),
+            };
             for &(p_idx, row_idx) in refs {
                 let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
                     return Err(DataFusionError::Internal(
@@ -7231,29 +7345,30 @@ mod tests {
         let fixture = ParityFixture::new();
         let tenant = DataTenantId::new_v7();
 
+        // Write 4 separate persisted Vortex files so `W = 4` genuinely spawns
+        // 4 concurrent scan workers across 4 seed morsels.
         let mut files = Vec::new();
-        for f_idx in 0..2_i64 {
+        let a_per_file = [3_i64, 3, 2, 2]; // total 10 distinct composite keys for scalar 100
+        let bc_per_file = [2_usize, 2, 1, 1]; // total 6 identical composite keys each for 200 & 300
+        let mut a_id = 0_i64;
+        for f_idx in 0..4_usize {
             let mut rows: Vec<(Option<i64>, String, String)> = Vec::new();
-            // Scalar key 100: 5 distinct composite rows per file -> total scalar
-            // frequency 10, every composite group count == 1.
-            for j in 0..5_i64 {
-                let id = f_idx * 5 + j;
+            for _ in 0..a_per_file[f_idx] {
                 rows.push((
                     Some(100),
-                    format!("https://split.example/u{id}"),
-                    format!("split_p{id}"),
+                    format!("https://split.example/u{a_id}"),
+                    format!("split_p{a_id}"),
                 ));
+                a_id += 1;
             }
-            // Scalar key 200: 3 identical composite rows per file -> total count 6.
-            for _ in 0..3 {
+            for _ in 0..bc_per_file[f_idx] {
                 rows.push((
                     Some(200),
                     "https://win-b.example/b".to_owned(),
                     "win_b".to_owned(),
                 ));
             }
-            // Scalar key 300: 3 identical composite rows per file -> total count 6.
-            for _ in 0..3 {
+            for _ in 0..bc_per_file[f_idx] {
                 rows.push((
                     Some(300),
                     "https://win-c.example/c".to_owned(),
@@ -7261,8 +7376,9 @@ mod tests {
                 ));
             }
             // 200 losing singleton scalar keys per file.
+            let f_i64 = i64::try_from(f_idx).expect("file idx fits i64");
             for s in 0..200_i64 {
-                let uid = 10_000 + f_idx * 10_000 + s;
+                let uid = 10_000 + f_i64 * 10_000 + s;
                 rows.push((
                     Some(uid),
                     format!("https://single.example/{uid}"),
@@ -7277,7 +7393,7 @@ mod tests {
                 &fixture,
                 tenant,
                 &format!("tenant/thresh_10_6_6_{f_idx}.vortex"),
-                1_700_000_000_000_000 + f_idx * 100_000,
+                1_700_000_000_000_000 + f_i64 * 100_000,
                 &borrowed,
             )
             .await;
@@ -7860,6 +7976,55 @@ mod tests {
             ],
         )
         .await;
+
+        // Verify an actual Arrow `DataType::Dictionary` physical plan declines
+        // `FusedTwoPassTopKExec` at planner admission rather than failing later.
+        let dict_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("user_id", DataType::Int64, true),
+            Field::new(
+                "dict_url",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+            Field::new("phrase", DataType::Utf8, false),
+        ]));
+        let dict_ctx = SessionContext::new();
+        dict_ctx
+            .register_table(
+                "dict_t",
+                Arc::new(MultiFileTable {
+                    schema: dict_schema,
+                    warehouse: Arc::clone(&fixture.warehouse),
+                    tenant,
+                    files: vec![file.clone()],
+                    max_partitions: Some(1),
+                }),
+            )
+            .expect("register dict table");
+        let dict_plan = dict_ctx
+            .sql(
+                "SELECT user_id, dict_url, phrase, COUNT(*) AS c \
+                 FROM dict_t \
+                 GROUP BY user_id, dict_url, phrase \
+                 ORDER BY c DESC, user_id ASC \
+                 LIMIT 2",
+            )
+            .await
+            .expect("dict sql")
+            .create_physical_plan()
+            .await
+            .expect("dict plan");
+        let dict_fused = fuse_vortex_plans(dict_plan);
+        let dict_display = format!("{}", displayable(dict_fused.as_ref()).indent(true));
+        assert!(
+            !dict_display.contains("FusedTwoPassTopKExec"),
+            "Arrow Dictionary-typed group column must decline FusedTwoPassTopKExec at planner admission, got:\n{dict_display}"
+        );
         let ctx = SessionContext::new();
         ctx.register_table(
             "t",

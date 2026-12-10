@@ -1523,13 +1523,34 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
     // `VortexAggregateExec`.
     let scan_stats = leaf.file_scan_config.statistics();
     let estimated_rows = scan_stats.num_rows.get_value().copied();
+    let avg_row_bytes = estimated_rows.and_then(|rows| {
+        scan_stats
+            .total_byte_size
+            .get_value()
+            .copied()
+            .filter(|_| rows > 0)
+            .map(|bytes| (bytes / rows).max(1))
+    });
+    let num_raw_cols = leaf.raw_schema.fields().len().max(1);
     let cost_columns: Vec<super::admission::TwoPassColumnCostInput> = group_scan_cols
         .iter()
         .map(|(scan_idx, dt)| {
             let col_stats = scan_stats.column_statistics.get(*scan_idx);
             let distinct_count = col_stats.and_then(|c| c.distinct_count.get_value().copied());
             let null_count = col_stats.and_then(|c| c.null_count.get_value().copied());
-            let avg_byte_width = super::admission::default_column_byte_width(dt);
+            let default_width = super::admission::default_column_byte_width(dt);
+            let avg_byte_width = match (avg_row_bytes, dt) {
+                (
+                    Some(row_bytes),
+                    DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View
+                    | DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView,
+                ) => (row_bytes / num_raw_cols).clamp(8, 256),
+                _ => default_width,
+            };
             super::admission::TwoPassColumnCostInput {
                 data_type: dt.clone(),
                 distinct_count,

@@ -2074,7 +2074,9 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                     None => None,
                                 };
                                 let mut local_groups = Vec::new();
-                                let mut local_groups_bytes = 0usize;
+                                let mut local_groups_bytes = local_heap
+                                    .as_ref()
+                                    .map_or(0, BoundedTopKHeap::allocated_bytes);
                                 #[cfg(test)]
                                 let mut w_diag = MergeSplitDiagnostics::default();
                                 loop {
@@ -2262,7 +2264,9 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         None => None,
     };
     let mut all_groups = Vec::new();
-    let mut all_groups_bytes = 0usize;
+    let mut all_groups_bytes = serial_heap
+        .as_ref()
+        .map_or(0, BoundedTopKHeap::allocated_bytes);
     for bucket in buckets.drain(..) {
         if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -2836,6 +2840,161 @@ mod tests {
                     "MergeTable::estimate_capacity_bytes({cap}, collect_values={collect_values}) must match actual allocated_bytes"
                 );
             }
+        }
+    }
+
+    /// Tight-pool regression test combining recursive radix splitting
+    /// (`radix_splits > 0`) with [`DistinctTopKSpec`] Top-K across both serial
+    /// and parallel radix-merge paths.
+    ///
+    /// Verifies that leaf admission includes the live [`BoundedTopKHeap`]'s
+    /// allocated bytes from the very first bucket (never initialized to `0`),
+    /// returning `ResourcesExhausted` with 0 residual reservation when the pool
+    /// cannot fit both the live Top-K heap and leaf merge structures.
+    #[test]
+    fn radix_split_with_top_k_includes_heap_bytes_in_leaf_admission_under_tight_pool() {
+        use crate::oracle::fused::test_support::PeakTrackingPool;
+
+        use super::{BoundedTopKHeap, DistinctTopKOrderBy, DistinctTopKSpec};
+
+        let arena = ByteArena::new();
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+        // Build 256 groups in partition 0 with distinct counts 1..=256 so Top-K
+        // order is strictly deterministic and `direct_threshold = 32` triggers
+        // radix splitting (`radix_splits > 0`).
+        let build_part0 = || {
+            let mut stream: DistinctWorkerStream<Int64GroupKey, i64> =
+                DistinctWorkerStream::new(false);
+            let mut stage = DistinctSwwcStage::new();
+            let mut expected: Vec<(i64, u64)> = Vec::new();
+            let mut group_id = 0_i64;
+            let mut emitted_groups = 0usize;
+            while emitted_groups < 256 {
+                let gk = Int64GroupKey(Some(group_id));
+                let gh = gk.hash_key(&arena, &hasher);
+                if gh.trailing_zeros() >= 5 {
+                    let uniq = (emitted_groups % 32) + 1;
+                    for v in 0..uniq {
+                        let v_i64 = i64::try_from(v).expect("fits");
+                        let vh = super::mix_u64(v_i64.cast_unsigned());
+                        stage.push(gk, gh, v_i64, vh, &arena, &mut stream);
+                    }
+                    expected.push((group_id, u64::try_from(uniq).expect("fits")));
+                    emitted_groups += 1;
+                }
+                group_id += 1;
+            }
+            stage.flush(&mut stream);
+            let mut parts = stream.finish();
+            let part0 = std::mem::take(&mut parts[0]);
+            assert!(!part0.is_empty());
+            (
+                vec![(0usize, DistinctPartitionChunks::I64(part0))],
+                expected,
+            )
+        };
+
+        // Large-enough Top-K limit so `BoundedTopKHeap::initial_container_bytes`
+        // is a meaningful fraction of the merge peak (~20+ KiB).
+        let top_k = DistinctTopKSpec {
+            limit: 128,
+            offset: 0,
+            order_by: DistinctTopKOrderBy::DistinctCount(0),
+            descending: true,
+            nulls_first: false,
+            key_tie_break: None,
+        };
+        let heap_init_bytes = BoundedTopKHeap::<Int64GroupKey>::initial_container_bytes(top_k);
+        assert!(
+            heap_init_bytes > 0,
+            "Top-K heap initial container bytes must be non-zero"
+        );
+
+        // 1. Generous pool: both serial (`max_dedup_threads = 1`) and parallel
+        //    (`max_dedup_threads = 2`) radix-merge paths must trigger
+        //    `radix_splits > 0`, return exact Top-K winners, and settle to 0.
+        let mut serial_peak = 0usize;
+        for &threads in &[1usize, 2usize] {
+            let tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+                64 * 1024 * 1024,
+            ))));
+            let pool: Arc<dyn MemoryPool> = tracker.clone();
+            let (distinct_chunks, mut expected) = build_part0();
+            expected.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            expected.truncate(top_k.limit);
+
+            let ctx = PartitionMergeContext {
+                rider_kinds: &[],
+                num_distincts: 1,
+                mode: AggregateOutputMode::Single,
+                arena: &arena,
+                hasher: &hasher,
+                memory_pool: &pool,
+                ingest_res: None,
+                max_dedup_threads: threads,
+                cancel: None,
+                top_k: Some(top_k),
+            };
+            let merged = merge_partition_with_threshold(Vec::new(), distinct_chunks, &ctx, 32)
+                .expect("radix split + Top-K merge must succeed on generous pool");
+            let diag = merged.split_diagnostics();
+            assert!(
+                diag.radix_splits > 0,
+                "threads={threads}: expected radix_splits > 0, got {diag:?}"
+            );
+            let (groups, reservations) = merged.into_parts();
+            assert_eq!(groups.len(), top_k.limit);
+            let actual: Vec<(i64, u64)> = groups
+                .iter()
+                .map(|g| (g.key.0.expect("non-null key"), g.distinct_counts[0]))
+                .collect();
+            assert_eq!(actual, expected, "threads={threads}: Top-K output mismatch");
+            if threads == 1 {
+                serial_peak = tracker.peak_reserved();
+            }
+            drop(reservations);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // 2. Tight pool strictly below `serial_peak` (specifically by half of
+        //    `heap_init_bytes`, so omitting the live heap from leaf admission
+        //    would falsely slip under the limit): BOTH serial and parallel
+        //    radix-merge paths must refuse with `ResourcesExhausted` and settle
+        //    to 0.
+        assert!(
+            serial_peak > heap_init_bytes,
+            "serial_peak ({serial_peak}) must exceed heap_init_bytes ({heap_init_bytes})"
+        );
+        let tight_limit = serial_peak.saturating_sub(heap_init_bytes / 2);
+        for &threads in &[1usize, 2usize] {
+            let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+            let (distinct_chunks, _) = build_part0();
+            let ctx = PartitionMergeContext {
+                rider_kinds: &[],
+                num_distincts: 1,
+                mode: AggregateOutputMode::Single,
+                arena: &arena,
+                hasher: &hasher,
+                memory_pool: &tight_pool,
+                ingest_res: None,
+                max_dedup_threads: threads,
+                cancel: None,
+                top_k: Some(top_k),
+            };
+            let err = merge_partition_with_threshold(Vec::new(), distinct_chunks, &ctx, 32)
+                .expect_err(
+                    "tight pool below heap + leaf merge peak must return ResourcesExhausted",
+                );
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "threads={threads}: expected ResourcesExhausted, got {err:?}"
+            );
+            assert_eq!(
+                tight_pool.reserved(),
+                0,
+                "threads={threads}: all reservations must settle to 0 after tight-pool OOM"
+            );
         }
     }
 }

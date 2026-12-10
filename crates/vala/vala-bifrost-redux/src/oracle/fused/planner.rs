@@ -1318,9 +1318,9 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
         PrimaryOrderKind::Other
     };
 
-    // Identify pass-1 scalar key position and secondary tie-break order.
-    let (scalar_group_pos, secondary_scalar_order) = match sort_exprs.len() {
-        1 => (0_usize, Some(SecondaryScalarOrder::Unspecified)),
+    // Identify secondary tie-break order and any pinned pass-1 scalar key position.
+    let (pinned_scalar_pos, secondary_scalar_order) = match sort_exprs.len() {
+        1 => (None, Some(SecondaryScalarOrder::Unspecified)),
         2 => {
             let sec_se = &sort_exprs[1];
             match map_sort_col_to_agg(sec_se) {
@@ -1334,12 +1334,12 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
                             nulls_first: sec_se.options.nulls_first,
                         }
                     };
-                    (pos, Some(order))
+                    (Some(pos), Some(order))
                 }
-                _ => (0_usize, None),
+                _ => (None, None),
             }
         }
-        _ => (0_usize, None),
+        _ => (None, None),
     };
 
     // Shared check: no FILTER, no DISTINCT, no GROUPING SETS, single COUNT(*) aggregate.
@@ -1435,6 +1435,17 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
         }
         group_scan_cols.push((col.index(), dt));
     }
+
+    // Profitability & scalar-key selection gate (`second_read_pays`): decline
+    // all-fixed-width shapes (e.g., Q40/Q41), single-varlen `FixedPlusStr`
+    // shapes (e.g., Q14/Q16), and low-cardinality scalar keys cleanly back to
+    // parallel `VortexAggregateExec`.
+    let group_types: Vec<DataType> = group_scan_cols.iter().map(|(_, dt)| dt.clone()).collect();
+    let Ok(scalar_group_pos) =
+        super::admission::select_profitable_scalar_key(&group_types, pinned_scalar_pos)
+    else {
+        return decline();
+    };
 
     // Build output column mapping from `outer_agg` through `between_proj` and `outer_proj_map`.
     let agg_col_count = group_len + 1;

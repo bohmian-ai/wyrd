@@ -83,7 +83,6 @@ use vortex::encodings::fastlanes::{
     BitPackedArrayExt as _, FL_CHUNK_SIZE, FastLanesChunkUnpack, FoRArraySlotsExt as _,
     PreparedPrimitive, PrimitiveTileScratch, TileValidity,
 };
-use vortex::file::OpenOptionsSessionExt as _;
 use vortex::mask::Mask;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
@@ -3129,19 +3128,20 @@ async fn fetch_phase2_file(
     // compressible wide payloads (tiny on-disk file, huge decoded strings) are
     // refused before payload materialization.
     let est_payload_bytes = if !phase2_varlen_col_names.is_empty() && !row_ranks.is_empty() {
-        let open_footer_fut = vortex_session
-            .open_options()
-            .with_file_size(base_file.object_meta.size)
-            .open_object_store(object_store, base_file.object_meta.location.clone());
-        let vortex_file = tokio::select! {
+        let open_footer_fut = crate::oracle::vortex_scan::open_session_footer(
+            vortex_session,
+            object_store,
+            base_file,
+        );
+        let footer = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            opened = open_footer_fut => opened.map_err(|e| DataFusionError::External(Box::new(e)))?,
+            opened = open_footer_fut => opened?,
         };
         let Some(uncompressed_bytes) =
-            footer_varlen_uncompressed_bytes(vortex_file.footer(), phase2_varlen_col_names)
+            footer_varlen_uncompressed_bytes(&footer, phase2_varlen_col_names)
         else {
             return Err(DataFusionError::ResourcesExhausted(format!(
                 "VortexTopKScanExec[phase2_fetch]: refusing Phase-2 payload materialization for {} because footer lacks exact UncompressedSizeInBytes statistics for all projected variable-length/nested columns ({phase2_varlen_col_names:?})",
@@ -5106,7 +5106,7 @@ mod tests {
     use datafusion::physical_plan::metrics::MetricValue;
     use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
     use vortex::array::validity::Validity;
-    use vortex::file::WriteOptionsSessionExt as _;
+    use vortex::file::{OpenOptionsSessionExt as _, WriteOptionsSessionExt as _};
     use vortex::io::object_store::ObjectStoreWrite;
     use vortex_datafusion::VortexFormat;
 
@@ -9705,7 +9705,7 @@ mod tests {
         use vortex::VortexSessionDefault as _;
         use vortex::arrow::ArrowSessionExt as _;
         use vortex::dtype::FieldPath;
-        use vortex::file::{OpenOptionsSessionExt as _, WriteOptionsSessionExt as _};
+        use vortex::file::WriteOptionsSessionExt as _;
 
         let struct_fields = Fields::from(vec![
             Field::new("meta", DataType::Utf8, false),

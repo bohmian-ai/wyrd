@@ -73,6 +73,8 @@
 //!   admitted candidate.
 
 use std::mem::size_of;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use arrow::datatypes::DataType;
 use datafusion::common::hash_utils::LocalByteHasher;
@@ -445,7 +447,8 @@ pub(crate) fn select_profitable_scalar_key_with_cost(
             let est_admitted_keys = est_repeated_keys.saturating_add(retained_singletons);
             let min_state_bytes = est_admitted_keys
                 .saturating_mul(per_admitted_key)
-                .saturating_add(estimate_flat_tag_table_bytes(est_admitted_keys));
+                .saturating_add(estimate_flat_tag_table_bytes(est_admitted_keys))
+                .saturating_add(estimate_prefilter_bytes(est_admitted_keys));
             if min_state_bytes.saturating_mul(2) > budget {
                 return None;
             }
@@ -617,27 +620,147 @@ pub(crate) const fn mix_u64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Computes the backing `u64` word count for a [`TwoBitPrefilter`] sized for
+/// `num_keys` admitted entries (`8` bits per key, rounded up to a power of two
+/// of at least `64` bits; `0` when `num_keys == 0`).
+#[inline]
+#[must_use]
+pub(crate) fn prefilter_word_count(num_keys: usize) -> usize {
+    if num_keys == 0 {
+        return 0;
+    }
+    let num_bits = num_keys.saturating_mul(8).max(64).next_power_of_two();
+    num_bits / 64
+}
+
+/// Exact byte-size formula for a [`TwoBitPrefilter`] sized for `num_keys`
+/// admitted entries, used to pre-admit memory before allocation.
+#[inline]
+#[must_use]
+pub(crate) fn estimate_prefilter_bytes(num_keys: usize) -> usize {
+    prefilter_word_count(num_keys).saturating_mul(size_of::<u64>())
+}
+
+/// Compact power-of-two 2-bit negative-probe prefilter attached to
+/// [`FlatU64AdmitSet`] and [`FlatBytesAdmitSet`].
+///
+/// Each admitted key sets two independent bit positions derived from its 64-bit
+/// hash (`h` and `h.rotate_right(32)`). Non-admitted rows fail in L1/L2 on a
+/// single branchless bit check without probing [`FlatTagTable`].
+pub(crate) struct TwoBitPrefilter {
+    /// Backing bit-array words (`len * 64` is a power of two when non-empty).
+    words: Vec<u64>,
+    /// Bit index mask (`(words.len() * 64) - 1`, or `0` when empty).
+    bit_mask: u64,
+}
+
+impl TwoBitPrefilter {
+    /// Allocates a zero-initialized [`TwoBitPrefilter`] sized for `num_keys`
+    /// admitted entries.
+    #[must_use]
+    pub(crate) fn with_capacity(num_keys: usize) -> Self {
+        let word_count = prefilter_word_count(num_keys);
+        if word_count == 0 {
+            return Self {
+                words: Vec::new(),
+                bit_mask: 0,
+            };
+        }
+        let bit_mask = (word_count.saturating_mul(64) - 1) as u64;
+        Self {
+            words: vec![0u64; word_count],
+            bit_mask,
+        }
+    }
+
+    /// Records the two bit positions of 64-bit hash `h` in this prefilter.
+    #[inline]
+    pub(crate) fn insert_hash(&mut self, h: u64) {
+        if self.words.is_empty() {
+            return;
+        }
+        let b0 = usize::try_from(h & self.bit_mask).expect("prefilter bit index fits in usize");
+        let b1 = usize::try_from(h.rotate_right(32) & self.bit_mask)
+            .expect("prefilter bit index fits in usize");
+        self.words[b0 >> 6] |= 1_u64 << (b0 & 63);
+        self.words[b1 >> 6] |= 1_u64 << (b1 & 63);
+    }
+
+    /// Returns `true` if both prefilter bits for 64-bit hash `h` are set.
+    ///
+    /// A `false` return is an exact negative proof that `h` is not in the
+    /// admission set.
+    #[inline]
+    #[must_use]
+    pub(crate) fn may_contain_hash(&self, h: u64) -> bool {
+        Self::may_contain_hoisted(&self.words, self.bit_mask, h)
+    }
+
+    /// Branchless 2-bit prefilter check using caller-hoisted `(words, bit_mask)`
+    /// registers so inner Pass-2 loops avoid reloading header fields per row.
+    #[inline]
+    #[must_use]
+    pub(crate) fn may_contain_hoisted(words: &[u64], bit_mask: u64, h: u64) -> bool {
+        if words.is_empty() {
+            return false;
+        }
+        let b0 = usize::try_from(h & bit_mask).expect("prefilter bit index fits in usize");
+        let b1 = usize::try_from(h.rotate_right(32) & bit_mask)
+            .expect("prefilter bit index fits in usize");
+        let w0 = words[b0 >> 6] >> (b0 & 63);
+        let w1 = words[b1 >> 6] >> (b1 & 63);
+        ((w0 & w1) & 1) != 0
+    }
+
+    /// Returns the backing `u64` words slice for hoisting out of row loops.
+    #[inline]
+    #[must_use]
+    pub(crate) fn words(&self) -> &[u64] {
+        &self.words
+    }
+
+    /// Returns the bit-index mask for hoisting out of row loops.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn bit_mask(&self) -> u64 {
+        self.bit_mask
+    }
+
+    /// Returns heap bytes currently allocated by this prefilter.
+    #[inline]
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.words.capacity().saturating_mul(size_of::<u64>())
+    }
+}
+
 /// Compact open-addressed Pass-1 admission set for 64-bit integer scalar keys
-/// (`u64` directly, or `i64` bit-cast via `i64::cast_unsigned`).
+/// (`u64` directly, or `i64` bit-cast via `i64::cast_unsigned`) with a hoisted
+/// 2-bit negative-probe prefilter.
 pub(crate) struct FlatU64AdmitSet {
+    prefilter: TwoBitPrefilter,
     table: FlatTagTable<u32>,
     keys: Vec<u64>,
     admit_null: bool,
     eliminated_rows: u64,
+    #[cfg(test)]
+    prefilter_rejects: AtomicU64,
+    #[cfg(test)]
+    exact_probes: AtomicU64,
     _reservation: FusedReservation,
 }
 
 impl FlatU64AdmitSet {
     /// Builds a [`FlatU64AdmitSet`] from already-deduplicated `keys`,
-    /// pre-admitting the projected table footprint before allocating, polling
-    /// `cancel` every 4,096 keys, and reconciling the reservation to exact live
-    /// bytes before returning.
+    /// pre-admitting the projected table and 2-bit prefilter footprint before
+    /// allocating, polling `cancel` every 4,096 keys, and reconciling the
+    /// reservation to exact live bytes before returning.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` cannot
-    /// admit the table storage, or [`DataFusionError::Execution`] if `cancel`
-    /// is triggered.
+    /// admit the table and prefilter storage, or [`DataFusionError::Execution`]
+    /// if `cancel` is triggered.
     pub(crate) fn try_from_keys(
         keys: Vec<u64>,
         admit_null: bool,
@@ -649,41 +772,87 @@ impl FlatU64AdmitSet {
         let est_bytes = keys
             .capacity()
             .saturating_mul(size_of::<u64>())
-            .saturating_add(estimate_flat_tag_table_bytes(keys.len()));
+            .saturating_add(estimate_flat_tag_table_bytes(keys.len()))
+            .saturating_add(estimate_prefilter_bytes(keys.len()));
         reservation.sync_exact(est_bytes)?;
+        let mut prefilter = TwoBitPrefilter::with_capacity(keys.len());
         let mut table = FlatTagTable::with_capacity(keys.len());
         for (slot, &key) in keys.iter().enumerate() {
             if (slot & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
             let h = mix_u64(key);
+            prefilter.insert_hash(h);
             let idx = u32::try_from(slot).expect("admitted key slot fits in u32");
             table.insert_unique(h, idx, |&s| mix_u64(keys[s as usize]));
         }
         let actual_bytes = table
             .allocation_size()
+            .saturating_add(prefilter.allocated_bytes())
             .saturating_add(keys.capacity().saturating_mul(size_of::<u64>()));
         reservation.sync_exact(actual_bytes)?;
         Ok(Self {
+            prefilter,
             table,
             keys,
             admit_null,
             eliminated_rows,
+            #[cfg(test)]
+            prefilter_rejects: AtomicU64::new(0),
+            #[cfg(test)]
+            exact_probes: AtomicU64::new(0),
             _reservation: reservation,
         })
+    }
+
+    /// Returns the 2-bit prefilter backing words for hoisting out of Pass-2
+    /// tight loops.
+    #[inline]
+    #[must_use]
+    pub(crate) fn prefilter_words(&self) -> &[u64] {
+        self.prefilter.words()
+    }
+
+    /// Returns the 2-bit prefilter bit mask for hoisting out of Pass-2 tight
+    /// loops.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn prefilter_bit_mask(&self) -> u64 {
+        self.prefilter.bit_mask()
+    }
+
+    /// Returns `true` when `key` is admitted into Pass 2, checking the
+    /// caller-hoisted `(filter_words, filter_mask)` 2-bit prefilter before
+    /// probing [`FlatTagTable`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_admitted_hoisted(
+        &self,
+        key: u64,
+        filter_words: &[u64],
+        filter_mask: u64,
+    ) -> bool {
+        if filter_words.is_empty() {
+            return false;
+        }
+        let h = mix_u64(key);
+        if !TwoBitPrefilter::may_contain_hoisted(filter_words, filter_mask, h) {
+            #[cfg(test)]
+            self.prefilter_rejects.fetch_add(1, AtomicOrdering::Relaxed);
+            return false;
+        }
+        #[cfg(test)]
+        self.exact_probes.fetch_add(1, AtomicOrdering::Relaxed);
+        self.table
+            .find(h, |&slot| self.keys[slot as usize] == key)
+            .is_some()
     }
 
     /// Returns `true` when `key` is admitted into Pass 2.
     #[inline]
     #[must_use]
     pub(crate) fn is_admitted(&self, key: u64) -> bool {
-        if self.keys.is_empty() {
-            return false;
-        }
-        let h = mix_u64(key);
-        self.table
-            .find(h, |&slot| self.keys[slot as usize] == key)
-            .is_some()
+        self.is_admitted_hoisted(key, self.prefilter.words(), self.prefilter.bit_mask())
     }
 
     /// Returns total admitted keys (including `NULL` when admitted).
@@ -691,6 +860,22 @@ impl FlatU64AdmitSet {
     #[must_use]
     pub(crate) fn admitted_key_count(&self) -> usize {
         self.keys.len() + usize::from(self.admit_null)
+    }
+
+    /// Returns the number of probes rejected by the 2-bit prefilter before
+    /// touching [`FlatTagTable`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn prefilter_reject_count(&self) -> u64 {
+        self.prefilter_rejects.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Returns the number of probes that passed the 2-bit prefilter and
+    /// executed an exact [`FlatTagTable`] lookup.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn exact_probe_count(&self) -> u64 {
+        self.exact_probes.load(AtomicOrdering::Relaxed)
     }
 }
 
@@ -742,15 +927,20 @@ impl FlatBoolAdmitSet {
 }
 
 /// Compact open-addressed Pass-1 admission set for UTF-8 / binary scalar keys
-/// supporting zero-allocation borrowed `&[u8]` probes via [`HashedStringKey`]
-/// and [`StringArena`].
+/// supporting zero-allocation borrowed `&[u8]` probes via [`HashedStringKey`],
+/// [`StringArena`], and a hoisted 2-bit negative-probe prefilter.
 pub(crate) struct FlatBytesAdmitSet {
+    prefilter: TwoBitPrefilter,
     table: FlatTagTable<u32>,
     keys: Vec<HashedStringKey>,
     arena: StringArena,
     hasher: LocalByteHasher,
     admit_null: bool,
     eliminated_rows: u64,
+    #[cfg(test)]
+    prefilter_rejects: AtomicU64,
+    #[cfg(test)]
+    exact_probes: AtomicU64,
     _reservation: FusedReservation,
 }
 
@@ -813,10 +1003,12 @@ impl FlatBytesAdmitSet {
             .len()
             .saturating_mul(size_of::<HashedStringKey>())
             .saturating_add(estimate_flat_tag_table_bytes(source_keys.len()))
+            .saturating_add(estimate_prefilter_bytes(source_keys.len()))
             .saturating_add(arena_est);
         reservation.sync_exact(source_bytes.saturating_add(est_bytes))?;
 
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let mut prefilter = TwoBitPrefilter::with_capacity(source_keys.len());
         let mut arena = StringArena::with_capacity(arena_needed);
         let mut keys = Vec::with_capacity(source_keys.len());
         let mut table = FlatTagTable::with_capacity(source_keys.len());
@@ -827,6 +1019,7 @@ impl FlatBytesAdmitSet {
             let b = src.as_bytes(&source_arena, &mut inline_buf);
             let k = HashedStringKey::from_bytes_with_hash(b, src.hash(), &mut arena);
             let h = k.hash();
+            prefilter.insert_hash(h);
             keys.push(k);
             let idx = u32::try_from(slot).expect("admitted bytes slot fits in u32");
             table.insert_unique(h, idx, |&s| keys[s as usize].hash());
@@ -836,22 +1029,29 @@ impl FlatBytesAdmitSet {
 
         let actual_bytes = table
             .allocation_size()
+            .saturating_add(prefilter.allocated_bytes())
             .saturating_add(keys.capacity().saturating_mul(size_of::<HashedStringKey>()))
             .saturating_add(arena.allocated_bytes());
         reservation.sync_exact(actual_bytes)?;
         Ok(Self {
+            prefilter,
             table,
             keys,
             arena,
             hasher,
             admit_null,
             eliminated_rows,
+            #[cfg(test)]
+            prefilter_rejects: AtomicU64::new(0),
+            #[cfg(test)]
+            exact_probes: AtomicU64::new(0),
             _reservation: reservation,
         })
     }
 
     /// Returns `true` when borrowed `bytes` is admitted into Pass 2 with zero
-    /// heap allocation.
+    /// heap allocation, checking the 2-bit prefilter before probing
+    /// [`FlatTagTable`].
     #[inline]
     #[must_use]
     pub(crate) fn is_admitted(&self, bytes: &[u8]) -> bool {
@@ -859,6 +1059,13 @@ impl FlatBytesAdmitSet {
             return false;
         }
         let h = HashedStringKey::hash_bytes(bytes, &self.hasher);
+        if !self.prefilter.may_contain_hash(h) {
+            #[cfg(test)]
+            self.prefilter_rejects.fetch_add(1, AtomicOrdering::Relaxed);
+            return false;
+        }
+        #[cfg(test)]
+        self.exact_probes.fetch_add(1, AtomicOrdering::Relaxed);
         self.table
             .find(h, |&slot| {
                 let k = self.keys[slot as usize];
@@ -872,6 +1079,22 @@ impl FlatBytesAdmitSet {
     #[must_use]
     pub(crate) fn admitted_key_count(&self) -> usize {
         self.keys.len() + usize::from(self.admit_null)
+    }
+
+    /// Returns the number of probes rejected by the 2-bit prefilter before
+    /// touching [`FlatTagTable`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn prefilter_reject_count(&self) -> u64 {
+        self.prefilter_rejects.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Returns the number of probes that passed the 2-bit prefilter and
+    /// executed an exact [`FlatTagTable`] lookup.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn exact_probe_count(&self) -> u64 {
+        self.exact_probes.load(AtomicOrdering::Relaxed)
     }
 }
 
@@ -948,6 +1171,30 @@ impl CompactAdmitSet {
     #[must_use]
     pub(crate) fn is_admitted_bytes(&self, bytes: &[u8]) -> bool {
         matches!(self, Self::Bytes(s) if s.is_admitted(bytes))
+    }
+
+    /// Returns total probes rejected by the 2-bit prefilter before touching
+    /// [`FlatTagTable`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn prefilter_reject_count(&self) -> u64 {
+        match self {
+            Self::I64(s) | Self::U64(s) => s.prefilter_reject_count(),
+            Self::Bytes(s) => s.prefilter_reject_count(),
+            Self::Bool(_) => 0,
+        }
+    }
+
+    /// Returns total probes that passed the 2-bit prefilter and executed an
+    /// exact [`FlatTagTable`] lookup.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn exact_probe_count(&self) -> u64 {
+        match self {
+            Self::I64(s) | Self::U64(s) => s.exact_probe_count(),
+            Self::Bytes(s) => s.exact_probe_count(),
+            Self::Bool(_) => 0,
+        }
     }
 }
 
@@ -1547,5 +1794,96 @@ mod tests {
             }),
             Err(TwoPassDeclineReason::UnprofitableShape)
         );
+    }
+
+    /// Proves that [`FlatU64AdmitSet`] and [`FlatBytesAdmitSet`] attach a
+    /// pre-admitted 2-bit prefilter that rejects non-admitted keys before
+    /// touching [`FlatTagTable`] (zero false negatives and >= 90% prefilter
+    /// rejection rate on misses).
+    #[test]
+    fn two_bit_prefilter_rejects_misses_before_exact_table_probe() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+
+        // 1. FlatU64AdmitSet proof.
+        {
+            let admitted_keys: Vec<u64> = (0..512_u64).map(|i| i * 3 + 7).collect();
+            let set = FlatU64AdmitSet::try_from_keys(
+                admitted_keys.clone(),
+                false,
+                10_000,
+                FusedReservation::new("test_u64_prefilter", &pool),
+                None,
+            )
+            .expect("build FlatU64AdmitSet");
+
+            // Exact reservation includes table + keys + prefilter.
+            let expected_prefilter = estimate_prefilter_bytes(admitted_keys.len());
+            assert!(expected_prefilter > 0);
+            assert!(pool.reserved() >= expected_prefilter);
+
+            // Zero false negatives on all admitted keys.
+            for &k in &admitted_keys {
+                assert!(set.is_admitted(k), "admitted key {k} must not be rejected");
+            }
+            assert_eq!(set.prefilter_reject_count(), 0);
+            assert_eq!(set.exact_probe_count(), admitted_keys.len() as u64);
+
+            // Probe 10,000 non-admitted keys: >= 90% must fail in prefilter
+            // before touching FlatTagTable.
+            let misses = 10_000_u64;
+            for i in 0..misses {
+                let k = 1_000_000 + i;
+                assert!(!set.is_admitted(k));
+            }
+            let rejects = set.prefilter_reject_count();
+            let exact = set.exact_probe_count();
+            assert_eq!(rejects + exact, admitted_keys.len() as u64 + misses);
+            assert!(
+                rejects >= (misses * 90) / 100,
+                "expected >= 90% prefilter rejection on misses, got {rejects}/{misses}"
+            );
+        }
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. FlatBytesAdmitSet proof.
+        {
+            let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+            let mut arena = StringArena::default();
+            let raw_admitted: Vec<String> =
+                (0..256).map(|i| format!("admitted_key_{i:04}")).collect();
+            let keys: Vec<HashedStringKey> = raw_admitted
+                .iter()
+                .map(|s| HashedStringKey::from_bytes(s.as_bytes(), &mut arena, &hasher))
+                .collect();
+            let set = FlatBytesAdmitSet::try_from_owned_keys(
+                keys,
+                arena,
+                false,
+                5_000,
+                FusedReservation::new("test_bytes_prefilter", &pool),
+                None,
+            )
+            .expect("build FlatBytesAdmitSet");
+
+            for s in &raw_admitted {
+                assert!(set.is_admitted(s.as_bytes()));
+            }
+            assert_eq!(set.prefilter_reject_count(), 0);
+            assert_eq!(set.exact_probe_count(), raw_admitted.len() as u64);
+
+            let misses = 5_000_u64;
+            for i in 0..misses {
+                let probe = format!("absent_candidate_key_{i:06}");
+                assert!(!set.is_admitted(probe.as_bytes()));
+            }
+            let rejects = set.prefilter_reject_count();
+            let exact = set.exact_probe_count();
+            assert_eq!(rejects + exact, raw_admitted.len() as u64 + misses);
+            assert!(
+                rejects >= (misses * 90) / 100,
+                "expected >= 90% bytes prefilter rejection on misses, got {rejects}/{misses}"
+            );
+        }
+        assert_eq!(pool.reserved(), 0);
     }
 }

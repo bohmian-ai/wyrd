@@ -82,10 +82,7 @@ impl RunConfig {
         if !(1..=100).contains(&self.compact_at_percent) {
             return Err(AgentError::InvalidArgument {
                 name: "run_config.compact_at_percent".to_owned(),
-                detail: format!(
-                    "must be between 1 and 100, got {}",
-                    self.compact_at_percent
-                ),
+                detail: format!("must be between 1 and 100, got {}", self.compact_at_percent),
             });
         }
         Ok(())

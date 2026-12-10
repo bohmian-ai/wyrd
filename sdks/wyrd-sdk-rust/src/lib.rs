@@ -191,6 +191,14 @@ pub use wyrd_spec::ToolSource;
 /// name. A `tool:invoke` grant is scoped to the same identity.
 pub use wyrd_spec::card::agent::{BuiltinTool, ExternalTool, ToolId};
 
+/// Durable Agent run configuration and context-overflow policy, plus the
+/// default context budget (`300_000` tokens), overflow mode (`compact`), and
+/// compaction trigger (`90%`).
+pub use wyrd_spec::{
+    AgentRunConfigSpec, ContextOverflow, DEFAULT_COMPACT_AT_PERCENT, DEFAULT_CONTEXT_OVERFLOW,
+    DEFAULT_MAX_CONTEXT_TOKENS,
+};
+
 /// The compact result `observe().verify` and `Execution::wait` return: the
 /// decided verdict and one judgment per requirement. `Execution::details`
 /// returns [`VerificationDetails`]: the same judgments with each exact
@@ -356,6 +364,85 @@ mod tests {
             .expect("a one-column JSON schema is a valid table config")
             .with_compaction_type(kind);
             assert_eq!(config.compaction_type(), Some(kind));
+        }
+    }
+
+    /// A Rust SDK user authors default and overridden Agent context budgets
+    /// through `wyrd_ai` alone and sees invalid settings rejected.
+    ///
+    /// # Panics
+    ///
+    /// Panics when defaults, round-trip spec values, or invalid rejections
+    /// disagree with REQ-018.
+    #[test]
+    fn sdk_root_exposes_agent_context_budget_config_and_validation() {
+        use super::verify::{Agent, OpenAiChatOptions, openai_chat};
+        use super::{
+            AgentRunConfigSpec, ContextOverflow, DEFAULT_COMPACT_AT_PERCENT,
+            DEFAULT_CONTEXT_OVERFLOW, DEFAULT_MAX_CONTEXT_TOKENS, ExecutionRoute,
+        };
+
+        assert_eq!(DEFAULT_MAX_CONTEXT_TOKENS, 300_000);
+        assert_eq!(DEFAULT_CONTEXT_OVERFLOW, ContextOverflow::Compact);
+        assert_eq!(DEFAULT_COMPACT_AT_PERCENT, 90);
+
+        let prompt = openai_chat(
+            "gpt-4o-mini",
+            OpenAiChatOptions {
+                messages: vec!["Review {{item}}".to_owned()],
+                ..Default::default()
+            },
+        )
+        .expect("static prompt is valid");
+
+        let default_agent = Agent::new("default-ctx", Some("1.0.0"))
+            .prompt(prompt.clone())
+            .execution_route(ExecutionRoute::Native {});
+        assert!(default_agent.spec().get("run_config").is_none());
+        default_agent.validate().expect("default agent validates");
+
+        let override_config = AgentRunConfigSpec {
+            max_context_tokens: Some(64_000),
+            context_overflow: Some(ContextOverflow::Stop),
+            compact_at_percent: Some(80),
+            ..Default::default()
+        };
+        override_config.validate().expect("valid override passes");
+
+        let overridden = Agent::new("stop-ctx", Some("1.0.0"))
+            .prompt(prompt.clone())
+            .execution_route(ExecutionRoute::Native {})
+            .run_config(override_config);
+        assert_eq!(
+            overridden.spec()["run_config"],
+            serde_json::json!({
+                "max_context_tokens": 64_000,
+                "context_overflow": "stop",
+                "compact_at_percent": 80,
+            })
+        );
+        overridden.validate().expect("overridden agent validates");
+
+        for invalid in [
+            AgentRunConfigSpec {
+                max_context_tokens: Some(0),
+                ..Default::default()
+            },
+            AgentRunConfigSpec {
+                compact_at_percent: Some(0),
+                ..Default::default()
+            },
+            AgentRunConfigSpec {
+                compact_at_percent: Some(101),
+                ..Default::default()
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+            let broken = Agent::new("invalid-ctx", Some("1.0.0"))
+                .prompt(prompt.clone())
+                .execution_route(ExecutionRoute::Native {})
+                .run_config(invalid);
+            assert!(broken.validate().is_err());
         }
     }
 }

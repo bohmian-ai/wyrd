@@ -1124,8 +1124,7 @@ spec:
         );
         assert_eq!(overridden.run_config.compact_at_percent, 80);
 
-        let invalid_yaml =
-            format!("{BASE_AGENT_YAML}  run_config:\n    max_context_tokens: 0\n");
+        let invalid_yaml = format!("{BASE_AGENT_YAML}  run_config:\n    max_context_tokens: 0\n");
         assert!(
             Agent::from_yaml_str(&invalid_yaml, &tools, default_prompt_resolver()).is_err(),
             "zero max_context_tokens must be rejected on YAML load"

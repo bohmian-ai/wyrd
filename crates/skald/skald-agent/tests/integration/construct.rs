@@ -402,6 +402,7 @@ fn run_config_spec_converts_to_engine_config() {
         tool_concurrency_cap: Some(1),
         session_recent_limit: Some(2),
         timeout_ms: Some(50),
+        ..AgentRunConfigSpec::default()
     };
     let config = run_config_from_agent_run_config_spec(&spec);
 

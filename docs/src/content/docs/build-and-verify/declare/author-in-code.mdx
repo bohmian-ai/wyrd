@@ -170,7 +170,7 @@ Report quality: passed
 Release controls: passed
 ```
 
-`ComparisonOperator` and `ExecutionRoute` are typed forms of the YAML values, and `AgentRunConfig`, also from `wyrd.verify`, sets an Agent's run limits through `run_config`:
+`ComparisonOperator` and `ExecutionRoute` are typed forms of the YAML values, and `AgentRunConfig`, also from `wyrd.verify`, sets an Agent's run limits through `run_config` (including active context budget defaults of `max_context_tokens: 300000`, `context_overflow: "compact"` or `"stop"`, and `compact_at_percent: 90`):
 
 <CodeFromFile file="examples/finance-release/finance_service.py" region="run-config" lang="python" title="finance_service.py" />
 

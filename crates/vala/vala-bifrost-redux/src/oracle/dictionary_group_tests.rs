@@ -1345,3 +1345,335 @@ async fn dictionary_group_multi_file_memory_reservation_pressure_and_settlement(
         "tight pool must settle to 0 bytes after refusal"
     );
 }
+
+/// Walks an `ExecutionPlan` tree to find the first [`FusedDictGroupExec`].
+fn find_fused_dict_group_exec(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Option<&crate::oracle::fused::FusedDictGroupExec> {
+    if let Some(exec) = plan.downcast_ref::<crate::oracle::fused::FusedDictGroupExec>() {
+        return Some(exec);
+    }
+    for child in plan.children() {
+        if let Some(found) = find_fused_dict_group_exec(child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Real-file SQL proof for Q33 (`SELECT url, COUNT(*) AS c ... ORDER BY c DESC LIMIT 10`)
+/// and Q34 (`SELECT 1, url, COUNT(*) AS c ... GROUP BY 1, url ORDER BY c DESC LIMIT 10`):
+///
+/// 1. Asserts the executed `FusedDictGroupExec` carries the exact
+///    `DictTopKSpec` (including through `ProjectionExec` for Q34 and in `Final`
+///    mode across multiple files).
+/// 2. Verifies exact ordered output against an independent oracle (preserving
+///    `ORDER BY` order, NOT sorted lines).
+/// 3. Verifies bounded string materialization and 0-byte pool settlement via
+///    `oracle/fused/test_support::PeakTrackingPool`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
+    use crate::oracle::fused::dictionary::countwalk::DictTopKSpec;
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+
+    // 150 distinct 120-byte URLs across two files; the top 15 URLs have
+    // strictly distinct counts so ORDER BY c DESC is uniquely ordered.
+    let urls: Vec<String> = (0..150_usize)
+        .map(|i| format!("https://example.com/q33-q34/url/{i:04}/{}", "u".repeat(80)))
+        .collect();
+    let mut rows_f1: Vec<(bool, Option<&str>)> = Vec::new();
+    let mut rows_f2: Vec<(bool, Option<&str>)> = Vec::new();
+    let mut oracle: HashMap<String, i64> = HashMap::new();
+    for (i, url) in urls.iter().enumerate() {
+        let c1 = if i < 15 { 30 - i } else { 1 };
+        let c2 = if i < 15 { 20 - i } else { 1 };
+        for _ in 0..c1 {
+            rows_f1.push((true, Some(url.as_str())));
+        }
+        for _ in 0..c2 {
+            rows_f2.push((true, Some(url.as_str())));
+        }
+        *oracle.entry(url.clone()).or_insert(0) += i64::try_from(c1 + c2).expect("count fits i64");
+    }
+    let mut expected_ordered: Vec<(String, i64)> = oracle.into_iter().collect();
+    expected_ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let expected_top10 = &expected_ordered[..10];
+
+    let batch1 = build_keep_val_batch(1_700_000_060_000_000, &rows_f1, "keep", "url");
+    let batch2 = build_keep_val_batch(1_700_000_070_000_000, &rows_f2, "keep", "url");
+    let schema = batch1.schema();
+    let bytes1 = write_two_layer_vortex(&batch1, tenant, "q33-q34-part1");
+    let bytes2 = write_two_layer_vortex(&batch2, tenant, "q33-q34-part2");
+
+    let rel1 = "data/q33_q34_part1.vortex";
+    let rel2 = "data/q33_q34_part2.vortex";
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel1), bytes1.clone().into())
+        .await
+        .expect("put part1");
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel2), bytes2.clone().into())
+        .await
+        .expect("put part2");
+    let files = vec![
+        (rel1.to_owned(), bytes1.len()),
+        (rel2.to_owned(), bytes2.len()),
+    ];
+
+    // 1. Q33: `SELECT url, COUNT(*) AS c FROM t GROUP BY url ORDER BY c DESC LIMIT 10`
+    let q33_sql = "SELECT url, COUNT(*) AS c FROM t GROUP BY url ORDER BY c DESC LIMIT 10";
+    let q33_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        64 * 1024 * 1024,
+    ))));
+    let (q33_plan, q33_batches) = execute_fused_multi_file_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        files.clone(),
+        q33_sql,
+        Arc::clone(&q33_pool) as Arc<dyn MemoryPool>,
+        2,
+    )
+    .await
+    .expect("Q33 must succeed");
+    let q33_exec =
+        find_fused_dict_group_exec(&q33_plan).expect("Q33 plan must contain FusedDictGroupExec");
+    assert_eq!(
+        q33_exec.top_k(),
+        Some(DictTopKSpec {
+            limit: 10,
+            count_agg_idx: 0,
+            key_tie_break: None,
+        }),
+        "Q33 must push exact DictTopKSpec(limit=10, count_agg_idx=0, key_tie_break=None)"
+    );
+    let mut q33_actual: Vec<(String, i64)> = Vec::new();
+    let mut q33_emitted_str_bytes = 0_usize;
+    for b in &q33_batches {
+        let urls = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("url");
+        let cnts = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("c");
+        q33_emitted_str_bytes += urls.value_data().len();
+        for r in 0..b.num_rows() {
+            q33_actual.push((urls.value(r).to_owned(), cnts.value(r)));
+        }
+    }
+    assert_eq!(
+        q33_actual.as_slice(),
+        expected_top10,
+        "Q33 output must match oracle in exact ORDER BY c DESC order"
+    );
+    let expected_top10_str_bytes: usize = expected_top10.iter().map(|(u, _)| u.len()).sum();
+    assert_eq!(
+        q33_emitted_str_bytes, expected_top10_str_bytes,
+        "Q33 must materialize only the 10 winning strings"
+    );
+    assert_eq!(q33_pool.reserved(), 0);
+
+    // 2. Q34: `SELECT 1, url, COUNT(*) AS c FROM t GROUP BY 1, url ORDER BY c DESC LIMIT 10`
+    let q34_sql = "SELECT 1, url, COUNT(*) AS c FROM t GROUP BY 1, url ORDER BY c DESC LIMIT 10";
+    let q34_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        64 * 1024 * 1024,
+    ))));
+    let (q34_plan, q34_batches) = execute_fused_multi_file_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        files.clone(),
+        q34_sql,
+        Arc::clone(&q34_pool) as Arc<dyn MemoryPool>,
+        2,
+    )
+    .await
+    .expect("Q34 must succeed");
+    let q34_exec =
+        find_fused_dict_group_exec(&q34_plan).expect("Q34 plan must contain FusedDictGroupExec");
+    assert_eq!(
+        q34_exec.top_k(),
+        Some(DictTopKSpec {
+            limit: 10,
+            count_agg_idx: 0,
+            key_tie_break: None,
+        }),
+        "Q34 must push exact DictTopKSpec(limit=10) through ProjectionExec"
+    );
+    let mut q34_actual: Vec<(i64, String, i64)> = Vec::new();
+    let mut q34_emitted_str_bytes = 0_usize;
+    for b in &q34_batches {
+        let ones = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("literal 1");
+        let urls = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("url");
+        let cnts = b
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("c");
+        q34_emitted_str_bytes += urls.value_data().len();
+        for r in 0..b.num_rows() {
+            q34_actual.push((ones.value(r), urls.value(r).to_owned(), cnts.value(r)));
+        }
+    }
+    let expected_q34: Vec<(i64, String, i64)> = expected_top10
+        .iter()
+        .map(|(u, c)| (1, u.clone(), *c))
+        .collect();
+    assert_eq!(
+        q34_actual, expected_q34,
+        "Q34 output must match oracle in exact ORDER BY c DESC order"
+    );
+    assert_eq!(
+        q34_emitted_str_bytes, expected_top10_str_bytes,
+        "Q34 must materialize only the 10 winning strings"
+    );
+    assert_eq!(q34_pool.reserved(), 0);
+
+    // 3. Q34 with secondary tie-break `ORDER BY c DESC, url ASC LIMIT 10`:
+    //    must remap secondary sort column through `ProjectionExec` to group key.
+    let q34_tie_sql =
+        "SELECT 1, url, COUNT(*) AS c FROM t GROUP BY 1, url ORDER BY c DESC, url ASC LIMIT 10";
+    let q34_tie_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        64 * 1024 * 1024,
+    ))));
+    let (q34_tie_plan, _) = execute_fused_multi_file_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        schema,
+        files,
+        q34_tie_sql,
+        Arc::clone(&q34_tie_pool) as Arc<dyn MemoryPool>,
+        2,
+    )
+    .await
+    .expect("Q34 tie-break must succeed");
+    let q34_tie_exec = find_fused_dict_group_exec(&q34_tie_plan)
+        .expect("Q34 tie-break plan must contain FusedDictGroupExec");
+    assert_eq!(
+        q34_tie_exec.top_k(),
+        Some(DictTopKSpec {
+            limit: 10,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        }),
+        "Q34 tie-break must remap secondary key sort through ProjectionExec"
+    );
+    assert_eq!(q34_tie_pool.reserved(), 0);
+}
+
+/// Real-file SQL proof for large-offset dictionary Top-K
+/// (`LIMIT 10 OFFSET 1000` -> retention bound `1010`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_offset_dict_sql_pushes_limit_plus_offset_retention_bound() {
+    use crate::oracle::fused::dictionary::countwalk::DictTopKSpec;
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+
+    let urls: Vec<String> = (0..1_200_usize)
+        .map(|i| format!("https://example.com/offset/url/{i:05}"))
+        .collect();
+    let mut rows: Vec<(bool, Option<&str>)> = Vec::with_capacity(2_400);
+    let mut oracle: HashMap<String, i64> = HashMap::new();
+    for (i, url) in urls.iter().enumerate() {
+        let count = if i % 3 == 0 {
+            3
+        } else if i % 2 == 0 {
+            2
+        } else {
+            1
+        };
+        for _ in 0..count {
+            rows.push((true, Some(url.as_str())));
+        }
+        oracle.insert(url.clone(), i64::from(count));
+    }
+    let mut expected_ordered: Vec<(String, i64)> = oracle.into_iter().collect();
+    expected_ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let expected_slice = &expected_ordered[1000..1010];
+
+    let batch = build_keep_val_batch(1_700_000_080_000_000, &rows, "keep", "url");
+    let schema = batch.schema();
+    let bytes = write_two_layer_vortex(&batch, tenant, "large-offset-dict");
+    let rel = "data/large_offset_dict.vortex";
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel), bytes.clone().into())
+        .await
+        .expect("put large_offset_dict");
+
+    let sql = "SELECT url, COUNT(*) AS c FROM t GROUP BY url ORDER BY c DESC, url ASC LIMIT 10 OFFSET 1000";
+    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        64 * 1024 * 1024,
+    ))));
+    let (plan, batches) = execute_fused_multi_file_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        schema,
+        vec![(rel.to_owned(), bytes.len())],
+        sql,
+        Arc::clone(&pool) as Arc<dyn MemoryPool>,
+        2,
+    )
+    .await
+    .expect("large-offset dict SQL must succeed");
+
+    let exec = find_fused_dict_group_exec(&plan)
+        .expect("large-offset SQL must contain FusedDictGroupExec");
+    assert_eq!(
+        exec.top_k(),
+        Some(DictTopKSpec {
+            limit: 1010,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        }),
+        "LIMIT 10 OFFSET 1000 must push retention bound 1010 into FusedDictGroupExec"
+    );
+
+    let mut actual: Vec<(String, i64)> = Vec::new();
+    for b in &batches {
+        let urls = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("url");
+        let cnts = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("c");
+        for r in 0..b.num_rows() {
+            actual.push((urls.value(r).to_owned(), cnts.value(r)));
+        }
+    }
+    assert_eq!(
+        actual.as_slice(),
+        expected_slice,
+        "LIMIT 10 OFFSET 1000 output must match oracle slice 1000..1010 in exact order"
+    );
+    assert_eq!(pool.reserved(), 0);
+}

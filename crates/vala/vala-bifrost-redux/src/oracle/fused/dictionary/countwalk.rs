@@ -29,12 +29,13 @@ use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr::PhysicalExpr;
+use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::mask::Mask;
 
 use super::DictWorkDiagnosticCounts;
 use super::front_light::SliceCodeCounter;
-use crate::oracle::fused::keys::strings::StringArena;
+use crate::oracle::fused::keys::strings::{STRING_ARENA_SLAB_BYTES, StringArena};
 use crate::oracle::fused::keys::{GroupKey, GroupKeyTable};
 use crate::oracle::fused::spec::AggregateOutputMode;
 use crate::storage::file_cache::RetainedFlatDict;
@@ -465,98 +466,176 @@ impl DeferredStringExtremum {
     }
 }
 
-/// Per-group aggregate state for one [`DictGroupAggKind`].
-#[derive(Clone, Debug)]
-enum DictGroupAggState {
-    /// Accumulated `COUNT(*)` or `COUNT(col)` value.
-    Count(u64),
-    /// Accumulated deferred `MIN(col)` / `MAX(col)` value.
-    Extremum(DeferredStringExtremum),
-}
+/// Cooperative cancellation check stride inside synchronous radix estimation
+/// and merge loops (power-of-two mask `4096 - 1`).
+const RADIX_CANCEL_POLL_MASK: usize = 4_095;
 
-impl DictGroupAggState {
-    /// Initializes an empty state matching `kind`.
-    fn new(kind: &DictGroupAggKind) -> Self {
-        match kind {
-            DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol => Self::Count(0),
-            DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. } => {
-                Self::Extremum(DeferredStringExtremum::Empty)
-            }
-        }
-    }
+/// Columnar storage lane index for one aggregate slot in
+/// [`DictGroupAccumulator`].
+#[derive(Clone, Copy, Debug)]
+enum AggLaneSlot {
+    /// Dense contiguous `u64` count lane at `count_lanes[lane_idx]`.
+    Count(usize),
+    /// Dense contiguous [`DeferredStringExtremum`] lane at
+    /// `extremum_lanes[lane_idx]`.
+    Extremum(usize),
 }
 
 /// Cross-file dictionary-domain grouped aggregate accumulator.
+///
+/// Stores `COUNT(*)` / `COUNT(col)` states in dense contiguous `Vec<u64>`
+/// column lanes (8 bytes/group, zero per-group heap allocations) and allocates
+/// [`DeferredStringExtremum`] lanes only when `MIN`/`MAX` aggregates are
+/// present.
 pub(crate) struct DictGroupAccumulator {
     /// Cross-file group key identity table (`64-bit hash + exact byte equality`).
     keys: GroupKeyTable,
-    /// Per-group aggregate states (`groups[group_id][agg_idx]`).
-    groups: Vec<Vec<DictGroupAggState>>,
+    /// Dense contiguous `u64` count lanes (`count_lanes[lane][group_id]`).
+    count_lanes: Vec<Vec<u64>>,
+    /// Dense contiguous extremum lanes (`extremum_lanes[lane][group_id]`),
+    /// empty for COUNT-only plans.
+    extremum_lanes: Vec<Vec<DeferredStringExtremum>>,
+    /// Mapping from aggregate index `0..aggs.len()` to its dense storage lane.
+    agg_slots: Vec<AggLaneSlot>,
     /// Pinned [`RetainedFlatDict`] registry backing deferred `MIN`/`MAX` locators.
     registry: DictRegistry,
     /// Ordered aggregate descriptors.
     aggs: Vec<DictGroupAggKind>,
-    /// Incremental heap byte total for per-group state vectors and owned
-    /// fallback extremum buffers, keeping [`Self::allocated_bytes`] `O(1)`.
-    group_state_bytes: usize,
+    /// Precomputed flag indicating whether any aggregate is `CountSameCol`.
+    has_count_same_col: bool,
+    /// Incremental heap byte total for [`DeferredStringExtremum::Owned`]
+    /// fallback buffers, keeping [`Self::allocated_bytes`] `O(1)`.
+    owned_extremum_bytes: usize,
 }
 
 impl DictGroupAccumulator {
+    /// Builds the `(agg_slots, count_lane_count, extremum_lane_count, has_count_same_col)`
+    /// layout metadata for `aggs`.
+    fn build_lane_layout(aggs: &[DictGroupAggKind]) -> (Vec<AggLaneSlot>, usize, usize, bool) {
+        let mut agg_slots = Vec::with_capacity(aggs.len());
+        let mut count_lanes = 0_usize;
+        let mut extremum_lanes = 0_usize;
+        let mut has_count_same_col = false;
+        for kind in aggs {
+            match kind {
+                DictGroupAggKind::CountStar => {
+                    agg_slots.push(AggLaneSlot::Count(count_lanes));
+                    count_lanes += 1;
+                }
+                DictGroupAggKind::CountSameCol => {
+                    agg_slots.push(AggLaneSlot::Count(count_lanes));
+                    count_lanes += 1;
+                    has_count_same_col = true;
+                }
+                DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. } => {
+                    agg_slots.push(AggLaneSlot::Extremum(extremum_lanes));
+                    extremum_lanes += 1;
+                }
+            }
+        }
+        (agg_slots, count_lanes, extremum_lanes, has_count_same_col)
+    }
+
     /// Conservative worst-case heap byte growth when inserting up to
-    /// `additional_groups` non-null groups plus one possible `NULL` group,
-    /// covering existing container capacity doubling (`groups` + `keys` hash
-    /// table/vectors) plus per-group state allocations BEFORE any container
-    /// grows.
+    /// `additional_groups` non-null groups plus one possible `NULL` group and
+    /// up to `additional_payload_bytes` of out-of-line string key bytes.
+    ///
+    /// Computes impending metadata capacity growth (`keys`, `hashes`,
+    /// `buckets`, dense count/extremum lanes) separately from impending
+    /// [`StringArena`] slab allocations so existing arena payload bytes are
+    /// never double-charged as doubling metadata and small long-key
+    /// allocations never under-admit an impending 1 MiB slab.
     #[must_use]
-    pub(crate) fn worst_case_growth_bytes(&self, additional_groups: usize) -> usize {
+    pub(crate) fn worst_case_growth_bytes(
+        &self,
+        additional_groups: usize,
+        additional_payload_bytes: usize,
+    ) -> usize {
         let max_new = additional_groups.saturating_add(1);
         let new_len = self.keys.len().saturating_add(max_new);
-        let groups_doubling = if new_len > self.groups.capacity() {
-            let next_cap = new_len
-                .next_power_of_two()
-                .max(self.groups.capacity().saturating_mul(2))
-                .max(4);
-            next_cap
-                .saturating_sub(self.groups.capacity())
-                .saturating_mul(std::mem::size_of::<Vec<DictGroupAggState>>())
-        } else {
-            0
-        };
-        let keys_doubling = self.keys.allocated_bytes();
-        let per_group = std::mem::size_of::<u64>()
-            .saturating_add(64)
-            .saturating_add(
-                self.aggs
-                    .len()
-                    .saturating_mul(std::mem::size_of::<DictGroupAggState>()),
-            );
-        groups_doubling
-            .saturating_add(keys_doubling)
-            .saturating_add(max_new.saturating_mul(per_group))
+        let mut lane_growth = 0_usize;
+        for lane in &self.count_lanes {
+            if new_len > lane.capacity() {
+                let next_cap = new_len
+                    .next_power_of_two()
+                    .max(lane.capacity().saturating_mul(2))
+                    .max(4);
+                lane_growth = lane_growth.saturating_add(
+                    next_cap
+                        .saturating_sub(lane.capacity())
+                        .saturating_mul(size_of::<u64>()),
+                );
+            }
+        }
+        for lane in &self.extremum_lanes {
+            if new_len > lane.capacity() {
+                let next_cap = new_len
+                    .next_power_of_two()
+                    .max(lane.capacity().saturating_mul(2))
+                    .max(4);
+                lane_growth = lane_growth.saturating_add(
+                    next_cap
+                        .saturating_sub(lane.capacity())
+                        .saturating_mul(size_of::<DeferredStringExtremum>()),
+                );
+            }
+        }
+        let keys_meta_growth = self.keys.worst_case_meta_growth_bytes(max_new);
+        let arena_growth = self
+            .keys
+            .arena()
+            .worst_case_growth_bytes(additional_payload_bytes);
+        lane_growth
+            .saturating_add(keys_meta_growth)
+            .saturating_add(arena_growth)
     }
 
     /// Creates an empty accumulator for `aggs`.
     #[must_use]
     pub(crate) fn new(aggs: &[DictGroupAggKind]) -> Self {
+        let (agg_slots, num_count, num_ext, has_count_same_col) = Self::build_lane_layout(aggs);
         Self {
             keys: GroupKeyTable::new(),
-            groups: Vec::new(),
+            count_lanes: (0..num_count).map(|_| Vec::new()).collect(),
+            extremum_lanes: (0..num_ext).map(|_| Vec::new()).collect(),
+            agg_slots,
             registry: DictRegistry::default(),
             aggs: aggs.to_vec(),
-            group_state_bytes: 0,
+            has_count_same_col,
+            owned_extremum_bytes: 0,
         }
     }
 
     /// Creates an empty accumulator pre-sized for `expected_groups` distinct
-    /// groups so parallel radix merges avoid repeated table rehashes.
+    /// groups (test helper).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_capacity(aggs: &[DictGroupAggKind], expected_groups: usize) -> Self {
+        Self::with_capacity_and_arena(aggs, expected_groups, expected_groups.saturating_mul(16))
+    }
+
+    /// Creates an empty accumulator pre-sized for `expected_groups` distinct
+    /// groups and `arena_bytes` of out-of-line string key payload.
+    #[must_use]
+    pub(crate) fn with_capacity_and_arena(
+        aggs: &[DictGroupAggKind],
+        expected_groups: usize,
+        arena_bytes: usize,
+    ) -> Self {
+        let (agg_slots, num_count, num_ext, has_count_same_col) = Self::build_lane_layout(aggs);
         Self {
-            keys: GroupKeyTable::with_capacity(expected_groups),
-            groups: Vec::with_capacity(expected_groups),
+            keys: GroupKeyTable::with_capacity_and_arena(expected_groups, arena_bytes),
+            count_lanes: (0..num_count)
+                .map(|_| Vec::with_capacity(expected_groups))
+                .collect(),
+            extremum_lanes: (0..num_ext)
+                .map(|_| Vec::with_capacity(expected_groups))
+                .collect(),
+            agg_slots,
             registry: DictRegistry::default(),
             aggs: aggs.to_vec(),
-            group_state_bytes: 0,
+            has_count_same_col,
+            owned_extremum_bytes: 0,
         }
     }
 
@@ -585,13 +664,8 @@ impl DictGroupAccumulator {
     /// extremum (`MIN` or `MAX`) requiring [`DictRegistry`] pinning.
     #[inline]
     #[must_use]
-    fn has_extremum(&self) -> bool {
-        self.aggs.iter().any(|a| {
-            matches!(
-                a,
-                DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. }
-            )
-        })
+    pub(crate) fn has_extremum(&self) -> bool {
+        !self.extremum_lanes.is_empty()
     }
 
     /// Validates that `spec.count_agg_idx` names a `COUNT(*)` or `COUNT(col)`
@@ -599,64 +673,95 @@ impl DictGroupAccumulator {
     #[inline]
     #[must_use]
     pub(crate) fn supports_top_k(&self, spec: DictTopKSpec) -> bool {
-        self.aggs.get(spec.count_agg_idx).is_some_and(|a| {
-            matches!(
-                a,
-                DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
-            )
-        })
+        matches!(
+            self.agg_slots.get(spec.count_agg_idx),
+            Some(AggLaneSlot::Count(_))
+        )
     }
 
     /// Computes a conservative upper bound on heap bytes required by a
     /// destination [`DictGroupAccumulator`] constructed via
-    /// [`Self::with_capacity`] and populated via [`Self::merge_selected_from`],
-    /// including open-addressing buckets, key/hash vectors, exact out-of-line
-    /// string payloads, per-group state rows, owned fallback extremums, and
-    /// dictionary registry remaps.
-    #[must_use]
-    pub(crate) fn estimate_radix_dest_bytes(
+    /// [`Self::with_capacity_and_arena`] and populated via
+    /// [`Self::merge_selected_from_cancellable`], returning
+    /// `(estimated_total_bytes, exact_payload_bytes)`.
+    ///
+    /// Polls `cancel` cooperatively every 4,096 selected entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    pub(crate) fn estimate_radix_dest_bytes_cancellable(
         sources: &[Self],
         selected: &[(u32, u32)],
         aggs: &[DictGroupAggKind],
-    ) -> usize {
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<(usize, usize)> {
         let n = selected.len();
         if n == 0 {
-            return 0;
+            return Ok((0, 0));
         }
-        let has_extremum = aggs.iter().any(|a| {
-            matches!(
-                a,
-                DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. }
-            )
-        });
+        let mut num_count = 0_usize;
+        let mut num_ext = 0_usize;
+        for kind in aggs {
+            match kind {
+                DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol => num_count += 1,
+                DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. } => {
+                    num_ext += 1;
+                }
+            }
+        }
+        let has_extremum = num_ext > 0;
         let min_buckets = GroupKeyTable::bucket_capacity_for_groups(n);
         let table_meta = min_buckets
             .saturating_mul(size_of::<u32>())
             .saturating_add(n.saturating_mul(size_of::<GroupKey>()))
             .saturating_add(n.saturating_mul(size_of::<u64>()));
 
-        let mut payload_bytes = 0_usize;
+        let mut regular_payload_bytes = 0_usize;
+        let mut regular_count = 0_usize;
+        let mut max_regular_len = 0_usize;
+        let mut oversized_bytes = 0_usize;
+        let mut oversized_count = 0_usize;
         let mut owned_ext_bytes = 0_usize;
-        for &(src_u32, grp_u32) in selected {
+        for (idx, &(src_u32, grp_u32)) in selected.iter().enumerate() {
+            if (idx & RADIX_CANCEL_POLL_MASK) == 0
+                && cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let src = &sources[src_u32 as usize];
             let g = grp_u32 as usize;
-            payload_bytes = payload_bytes.saturating_add(src.keys.keys()[g].out_of_line_bytes());
+            let key_bytes = src.keys.keys()[g].out_of_line_bytes();
+            if key_bytes > 0 {
+                if key_bytes > STRING_ARENA_SLAB_BYTES {
+                    oversized_bytes = oversized_bytes.saturating_add(key_bytes);
+                    oversized_count = oversized_count.saturating_add(1);
+                } else {
+                    regular_payload_bytes = regular_payload_bytes.saturating_add(key_bytes);
+                    regular_count = regular_count.saturating_add(1);
+                    max_regular_len = max_regular_len.max(key_bytes);
+                }
+            }
             if has_extremum {
-                for state in &src.groups[g] {
-                    if let DictGroupAggState::Extremum(ext) = state {
-                        owned_ext_bytes = owned_ext_bytes.saturating_add(ext.allocated_bytes());
-                    }
+                for lane in &src.extremum_lanes {
+                    owned_ext_bytes = owned_ext_bytes.saturating_add(lane[g].allocated_bytes());
                 }
             }
         }
-        // Account for `StringArena::with_capacity(n * 16)` floor as well as
-        // worst-case Vec growth doubling when long keys exceed the initial floor.
-        let arena_bytes = payload_bytes.saturating_mul(2).max(n.saturating_mul(16));
-        let group_rows = n
-            .saturating_mul(size_of::<Vec<DictGroupAggState>>())
+        let exact_payload_bytes = regular_payload_bytes.saturating_add(oversized_bytes);
+        let arena_bytes = StringArena::estimate_fresh_slab_bytes(
+            regular_payload_bytes,
+            regular_count,
+            max_regular_len,
+            oversized_bytes,
+            oversized_count,
+        );
+        let lane_bytes = n
+            .saturating_mul(num_count)
+            .saturating_mul(size_of::<u64>())
             .saturating_add(
-                n.saturating_mul(aggs.len())
-                    .saturating_mul(size_of::<DictGroupAggState>()),
+                n.saturating_mul(num_ext)
+                    .saturating_mul(size_of::<DeferredStringExtremum>()),
             )
             .saturating_add(owned_ext_bytes);
         let registry_bytes = if has_extremum {
@@ -673,22 +778,22 @@ impl DictGroupAccumulator {
         } else {
             0
         };
-        table_meta
+        let total = table_meta
             .saturating_add(arena_bytes)
-            .saturating_add(group_rows)
-            .saturating_add(registry_bytes)
+            .saturating_add(lane_bytes)
+            .saturating_add(registry_bytes);
+        Ok((total, exact_payload_bytes))
     }
 
-    /// Appends a freshly initialized per-group state row and updates
-    /// [`Self::group_state_bytes`] in `O(1)`.
+    /// Appends one zero-initialized group slot across all dense aggregate lanes.
     #[inline]
     fn push_new_group(&mut self) {
-        let row: Vec<DictGroupAggState> = self.aggs.iter().map(DictGroupAggState::new).collect();
-        self.group_state_bytes = self.group_state_bytes.saturating_add(
-            row.capacity()
-                .saturating_mul(size_of::<DictGroupAggState>()),
-        );
-        self.groups.push(row);
+        for lane in &mut self.count_lanes {
+            lane.push(0);
+        }
+        for lane in &mut self.extremum_lanes {
+            lane.push(DeferredStringExtremum::Empty);
+        }
     }
 
     /// Pass 2 live-code countwalk: evaluates `key_expr` ONLY on
@@ -778,30 +883,31 @@ impl DictGroupAccumulator {
         if is_new {
             self.push_new_group();
         }
-        let states = &mut self.groups[group_id];
-        for (state, kind) in states.iter_mut().zip(self.aggs.iter()) {
-            match (state, kind) {
-                (
-                    DictGroupAggState::Count(c),
-                    DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol,
-                ) => {
-                    *c = c.saturating_add(count);
-                }
-                (DictGroupAggState::Extremum(ext), DictGroupAggKind::MinSameCol { .. }) => {
+        for lane in &mut self.count_lanes {
+            lane[group_id] = lane[group_id].saturating_add(count);
+        }
+        if !self.extremum_lanes.is_empty() {
+            for (agg_idx, kind) in self.aggs.iter().enumerate() {
+                if let AggLaneSlot::Extremum(lane_idx) = self.agg_slots[agg_idx] {
+                    let is_min = match kind {
+                        DictGroupAggKind::MinSameCol { .. } => true,
+                        DictGroupAggKind::MaxSameCol { .. } => false,
+                        _ => continue,
+                    };
                     let slot = dict_slot.ok_or_else(|| {
-                        DataFusionError::Internal("missing dict_slot for deferred MIN".to_owned())
+                        DataFusionError::Internal(
+                            "missing dict_slot for deferred extremum".to_owned(),
+                        )
                     })?;
                     let flat = self.registry.get(slot);
-                    ext.update_dict_code(slot, code, flat, &self.registry, true)?;
+                    self.extremum_lanes[lane_idx][group_id].update_dict_code(
+                        slot,
+                        code,
+                        flat,
+                        &self.registry,
+                        is_min,
+                    )?;
                 }
-                (DictGroupAggState::Extremum(ext), DictGroupAggKind::MaxSameCol { .. }) => {
-                    let slot = dict_slot.ok_or_else(|| {
-                        DataFusionError::Internal("missing dict_slot for deferred MAX".to_owned())
-                    })?;
-                    let flat = self.registry.get(slot);
-                    ext.update_dict_code(slot, code, flat, &self.registry, false)?;
-                }
-                _ => {}
             }
         }
         Ok(())
@@ -828,10 +934,11 @@ impl DictGroupAccumulator {
         if is_new {
             self.push_new_group();
         }
-        for (state, kind) in self.groups[group_id].iter_mut().zip(self.aggs.iter()) {
+        for (agg_idx, kind) in self.aggs.iter().enumerate() {
             if matches!(kind, DictGroupAggKind::CountStar)
-                && let DictGroupAggState::Count(c) = state
+                && let AggLaneSlot::Count(lane_idx) = self.agg_slots[agg_idx]
             {
+                let c = &mut self.count_lanes[lane_idx][group_id];
                 *c = c.saturating_add(null_count);
             }
         }
@@ -840,6 +947,9 @@ impl DictGroupAccumulator {
 
     /// Consumes a non-dictionary fallback Arrow string/binary array with
     /// optional `ancestor_mask`, recording `full_string_fallback_rows`.
+    ///
+    /// Skips reading source bytes on `CountStar`-only plans, and checks only
+    /// Arrow null validity when only `CountSameCol` needs nullness.
     ///
     /// # Errors
     ///
@@ -868,46 +978,76 @@ impl DictGroupAccumulator {
             Arc::clone(&masked_source)
         };
 
+        let needs_src_bytes = self.has_extremum();
+        let needs_src_valid = self.has_count_same_col;
+
+        if !needs_src_bytes && !needs_src_valid {
+            // Fast path (`COUNT(*)`-only): avoid unneeded second source read.
+            for row in 0..len {
+                let (group_id, is_new) = self.keys.intern_arrow_value(key_array.as_ref(), row)?;
+                if is_new {
+                    self.push_new_group();
+                }
+                for lane in &mut self.count_lanes {
+                    lane[group_id] = lane[group_id].saturating_add(1);
+                }
+            }
+            return Ok(());
+        }
+
         for row in 0..len {
             let (group_id, is_new) = self.keys.intern_arrow_value(key_array.as_ref(), row)?;
-            let src_bytes = read_arrow_opt_bytes(masked_source.as_ref(), row)?;
             if is_new {
                 self.push_new_group();
             }
-            let states = &mut self.groups[group_id];
-            for (state, kind) in states.iter_mut().zip(self.aggs.iter()) {
-                match (state, kind) {
-                    (DictGroupAggState::Count(c), DictGroupAggKind::CountStar) => {
-                        *c = c.saturating_add(1);
-                    }
-                    (DictGroupAggState::Count(c), DictGroupAggKind::CountSameCol) => {
-                        if src_bytes.is_some() {
+            if needs_src_bytes {
+                let src_bytes = read_arrow_opt_bytes(masked_source.as_ref(), row)?;
+                for (agg_idx, kind) in self.aggs.iter().enumerate() {
+                    match (self.agg_slots[agg_idx], kind) {
+                        (AggLaneSlot::Count(lane_idx), DictGroupAggKind::CountStar) => {
+                            let c = &mut self.count_lanes[lane_idx][group_id];
                             *c = c.saturating_add(1);
                         }
-                    }
-                    (DictGroupAggState::Extremum(ext), DictGroupAggKind::MinSameCol { .. }) => {
-                        if let Some(b) = src_bytes {
-                            let before = ext.allocated_bytes();
-                            ext.update_owned_bytes(b, &self.registry, true)?;
-                            let after = ext.allocated_bytes();
-                            self.group_state_bytes = self
-                                .group_state_bytes
-                                .saturating_sub(before)
-                                .saturating_add(after);
+                        (AggLaneSlot::Count(lane_idx), DictGroupAggKind::CountSameCol) => {
+                            if src_bytes.is_some() {
+                                let c = &mut self.count_lanes[lane_idx][group_id];
+                                *c = c.saturating_add(1);
+                            }
                         }
-                    }
-                    (DictGroupAggState::Extremum(ext), DictGroupAggKind::MaxSameCol { .. }) => {
-                        if let Some(b) = src_bytes {
-                            let before = ext.allocated_bytes();
-                            ext.update_owned_bytes(b, &self.registry, false)?;
-                            let after = ext.allocated_bytes();
-                            self.group_state_bytes = self
-                                .group_state_bytes
-                                .saturating_sub(before)
-                                .saturating_add(after);
+                        (
+                            AggLaneSlot::Extremum(lane_idx),
+                            DictGroupAggKind::MinSameCol { .. }
+                            | DictGroupAggKind::MaxSameCol { .. },
+                        ) => {
+                            if let Some(b) = src_bytes {
+                                let is_min = matches!(kind, DictGroupAggKind::MinSameCol { .. });
+                                let ext = &mut self.extremum_lanes[lane_idx][group_id];
+                                let before = ext.allocated_bytes();
+                                ext.update_owned_bytes(b, &self.registry, is_min)?;
+                                let after = ext.allocated_bytes();
+                                self.owned_extremum_bytes = self
+                                    .owned_extremum_bytes
+                                    .saturating_sub(before)
+                                    .saturating_add(after);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                }
+            } else {
+                // `CountSameCol` (and optional `CountStar`), no extremums:
+                // check validity bitmap only without reading string bytes.
+                let is_valid = !masked_source.is_null(row);
+                for (agg_idx, kind) in self.aggs.iter().enumerate() {
+                    if let AggLaneSlot::Count(lane_idx) = self.agg_slots[agg_idx] {
+                        let inc = match kind {
+                            DictGroupAggKind::CountStar => 1,
+                            DictGroupAggKind::CountSameCol => u64::from(is_valid),
+                            _ => 0,
+                        };
+                        let c = &mut self.count_lanes[lane_idx][group_id];
+                        *c = c.saturating_add(inc);
+                    }
                 }
             }
         }
@@ -924,7 +1064,8 @@ impl DictGroupAccumulator {
     /// Returns [`DataFusionError::Internal`] if a deferred dictionary code is
     /// out of bounds.
     pub(crate) fn merge_from(&mut self, other: Self) -> DataFusionResult<()> {
-        let slot_remap: Vec<u32> = if self.has_extremum() {
+        let needs_extremum = self.has_extremum();
+        let slot_remap: Vec<u32> = if needs_extremum {
             other
                 .registry
                 .dicts()
@@ -935,24 +1076,22 @@ impl DictGroupAccumulator {
             Vec::new()
         };
 
-        for ((&other_key, &other_hash), other_states) in other
-            .keys
-            .keys()
-            .iter()
-            .zip(other.keys.hashes().iter())
-            .zip(other.groups)
-        {
+        let other_len = other.keys.len();
+        for src_gid in 0..other_len {
+            let other_key = other.keys.keys()[src_gid];
+            let other_hash = other.keys.hashes()[src_gid];
             let (group_id, is_new) =
                 self.keys
                     .intern_from_other(other_key, other_hash, other.keys.arena());
             if is_new {
                 self.push_new_group();
             }
-            self.merge_group_states(
-                group_id,
-                other_states.into_iter().map(Cow::Owned),
-                &slot_remap,
-            )?;
+            for (dst_lane, src_lane) in self.count_lanes.iter_mut().zip(other.count_lanes.iter()) {
+                dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[src_gid]);
+            }
+            if needs_extremum {
+                self.merge_group_extremums_from(group_id, &other, src_gid, &slot_remap)?;
+            }
         }
         Ok(())
     }
@@ -965,10 +1104,29 @@ impl DictGroupAccumulator {
     ///
     /// Returns [`DataFusionError::Internal`] if a deferred dictionary code is
     /// out of bounds.
+    #[cfg(test)]
     pub(crate) fn merge_selected_from(
         &mut self,
         sources: &[Self],
         selected: &[(u32, u32)],
+    ) -> DataFusionResult<()> {
+        self.merge_selected_from_cancellable(sources, selected, None)
+    }
+
+    /// Merges a radix-partitioned slice of `(source_idx, group_idx)` entries
+    /// from `sources` into `self`, reusing precomputed 64-bit hashes and
+    /// polling `cancel` cooperatively every 4,096 entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered, or
+    /// [`DataFusionError::Internal`] if a deferred dictionary code is out of
+    /// bounds.
+    pub(crate) fn merge_selected_from_cancellable(
+        &mut self,
+        sources: &[Self],
+        selected: &[(u32, u32)],
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
         let needs_extremum = self.has_extremum();
         let mut slot_remaps: Vec<Option<Vec<u32>>> = if needs_extremum {
@@ -977,7 +1135,12 @@ impl DictGroupAccumulator {
             Vec::new()
         };
 
-        for &(src_idx_u32, grp_idx_u32) in selected {
+        for (idx, &(src_idx_u32, grp_idx_u32)) in selected.iter().enumerate() {
+            if (idx & RADIX_CANCEL_POLL_MASK) == 0
+                && cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let src_idx = src_idx_u32 as usize;
             let grp_idx = grp_idx_u32 as usize;
             let src = &sources[src_idx];
@@ -987,8 +1150,11 @@ impl DictGroupAccumulator {
             if is_new {
                 self.push_new_group();
             }
-            let remap_slice: &[u32] = if needs_extremum {
-                slot_remaps[src_idx]
+            for (dst_lane, src_lane) in self.count_lanes.iter_mut().zip(src.count_lanes.iter()) {
+                dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[grp_idx]);
+            }
+            if needs_extremum {
+                let remap_slice: &[u32] = slot_remaps[src_idx]
                     .get_or_insert_with(|| {
                         src.registry
                             .dicts()
@@ -996,84 +1162,141 @@ impl DictGroupAccumulator {
                             .map(|d| self.registry.register(d.clone()))
                             .collect()
                     })
-                    .as_slice()
-            } else {
-                &[]
-            };
-            self.merge_group_states(
-                group_id,
-                src.groups[grp_idx].iter().map(Cow::Borrowed),
-                remap_slice,
-            )?;
+                    .as_slice();
+                self.merge_group_extremums_from(group_id, src, grp_idx, remap_slice)?;
+            }
         }
         Ok(())
     }
 
-    /// Folds owned or borrowed `other_states` into `self.groups[group_id]`,
+    /// Folds extremum lanes of `src` at `src_gid` into `self` at `group_id`,
     /// remapping deferred dictionary slots and updating
-    /// [`Self::group_state_bytes`] in `O(1)`.
+    /// [`Self::owned_extremum_bytes`] in `O(1)`.
+    fn merge_group_extremums_from(
+        &mut self,
+        group_id: usize,
+        src: &Self,
+        src_gid: usize,
+        slot_remap: &[u32],
+    ) -> DataFusionResult<()> {
+        for (agg_idx, kind) in self.aggs.iter().enumerate() {
+            let AggLaneSlot::Extremum(lane_idx) = self.agg_slots[agg_idx] else {
+                continue;
+            };
+            let is_min = match kind {
+                DictGroupAggKind::MinSameCol { .. } => true,
+                DictGroupAggKind::MaxSameCol { .. } => false,
+                _ => continue,
+            };
+            let remapped = match &src.extremum_lanes[lane_idx][src_gid] {
+                DeferredStringExtremum::Empty => continue,
+                DeferredStringExtremum::DictRef { dict_slot, code } => {
+                    DeferredStringExtremum::DictRef {
+                        dict_slot: slot_remap[*dict_slot as usize],
+                        code: *code,
+                    }
+                }
+                DeferredStringExtremum::Owned(bytes) => {
+                    DeferredStringExtremum::Owned(bytes.clone())
+                }
+            };
+            let dst = &mut self.extremum_lanes[lane_idx][group_id];
+            let before = dst.allocated_bytes();
+            dst.merge_from(remapped, &self.registry, is_min)?;
+            let after = dst.allocated_bytes();
+            self.owned_extremum_bytes = self
+                .owned_extremum_bytes
+                .saturating_sub(before)
+                .saturating_add(after);
+        }
+        Ok(())
+    }
+
+    /// Selects the exact `<= spec.limit` winning groups from `self` and copies
+    /// ONLY those winners (and any dictionaries referenced by their deferred
+    /// extremums) into a tiny compact [`DictGroupAccumulator`].
+    ///
+    /// Used after a key-disjoint radix partition has merged ALL workers'
+    /// contributions so the full partition and its memory reservation can be
+    /// dropped immediately before moving to the next partition.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Internal`] if a deferred dictionary code is
-    /// out of bounds during extremum comparison.
-    fn merge_group_states<'a, I>(
-        &mut self,
-        group_id: usize,
-        other_states: I,
-        slot_remap: &[u32],
-    ) -> DataFusionResult<()>
-    where
-        I: IntoIterator<Item = Cow<'a, DictGroupAggState>>,
-    {
-        let target_states = &mut self.groups[group_id];
-        for ((dst, src), kind) in target_states
-            .iter_mut()
-            .zip(other_states)
-            .zip(self.aggs.iter())
-        {
-            match (dst, src, kind) {
-                (
-                    DictGroupAggState::Count(a),
-                    src_state,
-                    DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol,
-                ) => {
-                    if let DictGroupAggState::Count(b) = *src_state {
-                        *a = a.saturating_add(b);
-                    }
-                }
-                (
-                    DictGroupAggState::Extremum(a),
-                    src_state,
-                    DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. },
-                ) => {
-                    let is_min = matches!(kind, DictGroupAggKind::MinSameCol { .. });
-                    let remapped = match src_state {
-                        Cow::Owned(DictGroupAggState::Extremum(
-                            DeferredStringExtremum::DictRef { dict_slot, code },
-                        ))
-                        | Cow::Borrowed(&DictGroupAggState::Extremum(
-                            DeferredStringExtremum::DictRef { dict_slot, code },
-                        )) => DeferredStringExtremum::DictRef {
-                            dict_slot: slot_remap[dict_slot as usize],
-                            code,
-                        },
-                        Cow::Owned(DictGroupAggState::Extremum(other_ext)) => other_ext,
-                        Cow::Borrowed(DictGroupAggState::Extremum(other_ext)) => other_ext.clone(),
-                        _ => continue,
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` rejects the
+    /// Top-K heap reservation, or [`DataFusionError::Internal`] if
+    /// `spec.count_agg_idx` is not a `COUNT` aggregate.
+    pub(crate) fn compact_to_top_k(
+        &self,
+        spec: DictTopKSpec,
+        pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+    ) -> DataFusionResult<Self> {
+        if !self.supports_top_k(spec) {
+            return Err(DataFusionError::Internal(format!(
+                "compact_to_top_k count_agg_idx={} is not a COUNT aggregate",
+                spec.count_agg_idx
+            )));
+        }
+        let single = std::slice::from_ref(self);
+        let winners = Self::select_top_k_from_partitions(single, spec, pool)?;
+        if winners.is_empty() {
+            return Ok(Self::new(&self.aggs));
+        }
+        let payload_bytes: usize = winners
+            .iter()
+            .map(|&(_, g)| self.keys.keys()[g].out_of_line_bytes())
+            .sum();
+        let mut compact = Self::with_capacity_and_arena(&self.aggs, winners.len(), payload_bytes);
+        let needs_extremum = self.has_extremum();
+        let mut lazy_remap: Vec<Option<u32>> = if needs_extremum {
+            vec![None; self.registry.dicts().len()]
+        } else {
+            Vec::new()
+        };
+
+        for &(_, src_gid) in &winners {
+            let key = self.keys.keys()[src_gid];
+            let hash = self.keys.hashes()[src_gid];
+            let (dst_gid, is_new) = compact.keys.intern_from_other(key, hash, self.keys.arena());
+            if is_new {
+                compact.push_new_group();
+            }
+            for (dst_lane, src_lane) in compact.count_lanes.iter_mut().zip(self.count_lanes.iter())
+            {
+                dst_lane[dst_gid] = src_lane[src_gid];
+            }
+            if needs_extremum {
+                for (dst_lane, src_lane) in compact
+                    .extremum_lanes
+                    .iter_mut()
+                    .zip(self.extremum_lanes.iter())
+                {
+                    let copied = match &src_lane[src_gid] {
+                        DeferredStringExtremum::Empty => DeferredStringExtremum::Empty,
+                        DeferredStringExtremum::DictRef { dict_slot, code } => {
+                            let new_slot =
+                                *lazy_remap[*dict_slot as usize].get_or_insert_with(|| {
+                                    compact
+                                        .registry
+                                        .register(self.registry.get(*dict_slot).clone())
+                                });
+                            DeferredStringExtremum::DictRef {
+                                dict_slot: new_slot,
+                                code: *code,
+                            }
+                        }
+                        DeferredStringExtremum::Owned(bytes) => {
+                            let owned = DeferredStringExtremum::Owned(bytes.clone());
+                            compact.owned_extremum_bytes = compact
+                                .owned_extremum_bytes
+                                .saturating_add(owned.allocated_bytes());
+                            owned
+                        }
                     };
-                    let before = a.allocated_bytes();
-                    a.merge_from(remapped, &self.registry, is_min)?;
-                    let after = a.allocated_bytes();
-                    self.group_state_bytes = self
-                        .group_state_bytes
-                        .saturating_sub(before)
-                        .saturating_add(after);
+                    dst_lane[dst_gid] = copied;
                 }
-                _ => {}
             }
         }
-        Ok(())
+        Ok(compact)
     }
 
     /// Selects up to `spec.limit` winning `(part_idx, group_idx)` pairs across
@@ -1126,11 +1349,11 @@ impl DictGroupAccumulator {
         let mut threshold_count: u64 = 0;
 
         for (part_idx, part) in parts.iter().enumerate() {
-            for group_idx in 0..part.keys.len() {
-                let count = match part.groups[group_idx][spec.count_agg_idx] {
-                    DictGroupAggState::Count(c) => c,
-                    DictGroupAggState::Extremum(_) => 0,
-                };
+            let count_lane = match part.agg_slots.get(spec.count_agg_idx) {
+                Some(AggLaneSlot::Count(lane_idx)) => &part.count_lanes[*lane_idx],
+                _ => continue,
+            };
+            for (group_idx, &count) in count_lane.iter().enumerate() {
                 if heap.len() == limit && count < threshold_count {
                     continue;
                 }
@@ -1207,34 +1430,37 @@ impl DictGroupAccumulator {
 
         let mut deferred_mat_count = 0_usize;
         for (agg_idx, kind) in aggs.iter().enumerate() {
-            match kind {
-                DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol => {
+            match (parts[0].agg_slots[agg_idx], kind) {
+                (
+                    AggLaneSlot::Count(lane_idx),
+                    DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol,
+                ) => {
                     let mut builder = Int64Builder::with_capacity(num_rows);
                     for (p_idx, g_idx) in rows.clone() {
-                        match &parts[p_idx].groups[g_idx][agg_idx] {
-                            DictGroupAggState::Count(c) => {
-                                builder.append_value(i64::try_from(*c).unwrap_or(i64::MAX));
-                            }
-                            DictGroupAggState::Extremum(_) => {
-                                return Err(DataFusionError::Internal(
-                                    "state mismatch emitting Count".to_owned(),
-                                ));
-                            }
-                        }
+                        let c = parts[p_idx].count_lanes[lane_idx][g_idx];
+                        builder.append_value(i64::try_from(c).unwrap_or(i64::MAX));
                     }
                     columns.push(Arc::new(builder.finish()));
                 }
-                DictGroupAggKind::MinSameCol { data_type }
-                | DictGroupAggKind::MaxSameCol { data_type } => {
+                (
+                    AggLaneSlot::Extremum(lane_idx),
+                    DictGroupAggKind::MinSameCol { data_type }
+                    | DictGroupAggKind::MaxSameCol { data_type },
+                ) => {
                     let (col, mat_count) = emit_extremum_column_from_refs(
                         rows.clone().map(|(p_idx, g_idx)| {
                             let part = &parts[p_idx];
-                            (&part.groups[g_idx][agg_idx], &part.registry)
+                            (&part.extremum_lanes[lane_idx][g_idx], &part.registry)
                         }),
                         data_type,
                     )?;
                     deferred_mat_count = deferred_mat_count.saturating_add(mat_count);
                     columns.push(col);
+                }
+                _ => {
+                    return Err(DataFusionError::Internal(
+                        "aggregate lane layout mismatch during emission".to_owned(),
+                    ));
                 }
             }
         }
@@ -1370,14 +1596,24 @@ impl DictGroupAccumulator {
     #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
+        let count_bytes: usize = self
+            .count_lanes
+            .iter()
+            .map(|lane| lane.capacity().saturating_mul(size_of::<u64>()))
+            .sum();
+        let ext_bytes: usize = self
+            .extremum_lanes
+            .iter()
+            .map(|lane| {
+                lane.capacity()
+                    .saturating_mul(size_of::<DeferredStringExtremum>())
+            })
+            .sum();
         self.keys
             .allocated_bytes()
-            .saturating_add(
-                self.groups
-                    .capacity()
-                    .saturating_mul(size_of::<Vec<DictGroupAggState>>()),
-            )
-            .saturating_add(self.group_state_bytes)
+            .saturating_add(count_bytes)
+            .saturating_add(ext_bytes)
+            .saturating_add(self.owned_extremum_bytes)
             .saturating_add(self.registry.allocated_bytes())
     }
 }
@@ -1550,31 +1786,26 @@ fn build_live_codes_batch(
 }
 
 /// Emits one deferred `MIN`/`MAX` output column from an iterator of
-/// `(state, registry)` pairs, returning `(array, deferred_count)`.
+/// `(extremum, registry)` pairs, returning `(array, deferred_count)`.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::Internal`] on state mismatch or invalid UTF-8
-/// extremum bytes, or [`DataFusionError::NotImplemented`] for an unsupported
-/// extremum output [`DataType`].
+/// Returns [`DataFusionError::Internal`] on invalid UTF-8 extremum bytes, or
+/// [`DataFusionError::NotImplemented`] for an unsupported extremum output
+/// [`DataType`].
 fn emit_extremum_column_from_refs<'a, I>(
     items: I,
     data_type: &DataType,
 ) -> DataFusionResult<(ArrayRef, usize)>
 where
-    I: ExactSizeIterator<Item = (&'a DictGroupAggState, &'a DictRegistry)>,
+    I: ExactSizeIterator<Item = (&'a DeferredStringExtremum, &'a DictRegistry)>,
 {
     let len = items.len();
     let mut deferred_count = 0_usize;
     let array: ArrayRef = match data_type {
         DataType::Utf8 => {
             let mut builder = StringBuilder::with_capacity(len, len.saturating_mul(8));
-            for (state, registry) in items {
-                let DictGroupAggState::Extremum(ext) = state else {
-                    return Err(DataFusionError::Internal(
-                        "state mismatch emitting Extremum".to_owned(),
-                    ));
-                };
+            for (ext, registry) in items {
                 let (opt_bytes, was_deferred) = ext.resolve(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
@@ -1593,12 +1824,7 @@ where
         }
         DataType::Utf8View => {
             let mut builder = StringViewBuilder::with_capacity(len);
-            for (state, registry) in items {
-                let DictGroupAggState::Extremum(ext) = state else {
-                    return Err(DataFusionError::Internal(
-                        "state mismatch emitting Extremum".to_owned(),
-                    ));
-                };
+            for (ext, registry) in items {
                 let (opt_bytes, was_deferred) = ext.resolve(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
@@ -1617,12 +1843,7 @@ where
         }
         DataType::LargeUtf8 => {
             let mut builder = LargeStringBuilder::with_capacity(len, len.saturating_mul(8));
-            for (state, registry) in items {
-                let DictGroupAggState::Extremum(ext) = state else {
-                    return Err(DataFusionError::Internal(
-                        "state mismatch emitting Extremum".to_owned(),
-                    ));
-                };
+            for (ext, registry) in items {
                 let (opt_bytes, was_deferred) = ext.resolve(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
@@ -1641,12 +1862,7 @@ where
         }
         DataType::Binary => {
             let mut builder = BinaryBuilder::with_capacity(len, len.saturating_mul(8));
-            for (state, registry) in items {
-                let DictGroupAggState::Extremum(ext) = state else {
-                    return Err(DataFusionError::Internal(
-                        "state mismatch emitting Extremum".to_owned(),
-                    ));
-                };
+            for (ext, registry) in items {
                 let (opt_bytes, was_deferred) = ext.resolve(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
@@ -1660,12 +1876,7 @@ where
         }
         DataType::BinaryView => {
             let mut builder = BinaryViewBuilder::with_capacity(len);
-            for (state, registry) in items {
-                let DictGroupAggState::Extremum(ext) = state else {
-                    return Err(DataFusionError::Internal(
-                        "state mismatch emitting Extremum".to_owned(),
-                    ));
-                };
+            for (ext, registry) in items {
                 let (opt_bytes, was_deferred) = ext.resolve(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
@@ -1679,12 +1890,7 @@ where
         }
         DataType::LargeBinary => {
             let mut builder = LargeBinaryBuilder::with_capacity(len, len.saturating_mul(8));
-            for (state, registry) in items {
-                let DictGroupAggState::Extremum(ext) = state else {
-                    return Err(DataFusionError::Internal(
-                        "state mismatch emitting Extremum".to_owned(),
-                    ));
-                };
+            for (ext, registry) in items {
                 let (opt_bytes, was_deferred) = ext.resolve(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
@@ -2057,8 +2263,12 @@ mod tests {
                     })
                 })
                 .collect();
-            let est = DictGroupAccumulator::estimate_radix_dest_bytes(slice, &sel, &ext_aggs);
-            let mut dst = DictGroupAccumulator::with_capacity(&ext_aggs, sel.len());
+            let (est, arena_hint) = DictGroupAccumulator::estimate_radix_dest_bytes_cancellable(
+                slice, &sel, &ext_aggs, None,
+            )
+            .expect("estimate");
+            let mut dst =
+                DictGroupAccumulator::with_capacity_and_arena(&ext_aggs, sel.len(), arena_hint);
             dst.merge_selected_from(slice, &sel).expect("merge ext");
             assert!(
                 est >= dst.allocated_bytes(),

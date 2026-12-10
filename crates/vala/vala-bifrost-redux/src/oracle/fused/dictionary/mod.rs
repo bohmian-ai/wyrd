@@ -146,10 +146,17 @@ impl RetainedDictState {
             return Ok(());
         };
         let touched_len = self.counter.touched().len();
-        let growth_headroom = bound
-            .dict_slice
-            .payload_bytes()
-            .saturating_add(acc.worst_case_growth_bytes(touched_len));
+        let payload_bytes = bound.dict_slice.payload_bytes();
+        let expr_scratch = if key_expr.is_some() {
+            payload_bytes
+                .saturating_mul(2)
+                .saturating_add(touched_len.saturating_mul(20))
+        } else {
+            0
+        };
+        let growth_headroom = acc
+            .worst_case_growth_bytes(touched_len, payload_bytes)
+            .saturating_add(expr_scratch);
         let target = scratch
             .reserved_bytes()
             .saturating_add(acc.allocated_bytes())
@@ -373,9 +380,22 @@ pub(crate) fn consume_dict_scan_batch(
                 return Ok(());
             }
             let col = rb.column(scan_ctx.source_scan_col);
-            let fallback_headroom = col
-                .get_array_memory_size()
-                .saturating_add(rb.num_rows().saturating_mul(64));
+            let col_bytes = col.get_array_memory_size();
+            let expr_scratch = if scan_ctx.key_expr.is_some() {
+                col_bytes
+            } else {
+                0
+            };
+            let ext_scratch = if scan_ctx.acc.has_extremum() {
+                col_bytes
+            } else {
+                0
+            };
+            let fallback_headroom = scan_ctx
+                .acc
+                .worst_case_growth_bytes(rb.num_rows(), col_bytes)
+                .saturating_add(expr_scratch)
+                .saturating_add(ext_scratch);
             scan_ctx.sync_reservation(fallback_headroom)?;
             let res = scan_ctx.acc.consume_fallback_arrow(
                 col,
@@ -587,11 +607,28 @@ pub(crate) fn consume_dict_scan_batch(
                                 .map_err(|e| DataFusionError::External(Box::new(e)))?,
                         ),
                     };
-                    scan_ctx.sync_reservation(
-                        arrow_arr
-                            .get_array_memory_size()
-                            .saturating_add(span_len.saturating_mul(64)),
-                    )?;
+                    let arr_bytes = arrow_arr.get_array_memory_size();
+                    let expr_scratch = if scan_ctx.key_expr.is_some() {
+                        arr_bytes
+                    } else {
+                        0
+                    };
+                    let ext_scratch = if scan_ctx.acc.has_extremum() {
+                        arr_bytes
+                    } else {
+                        0
+                    };
+                    let mask_scratch = if ancestor_mask.is_some() {
+                        arr_bytes
+                    } else {
+                        0
+                    };
+                    let fallback_headroom = arr_bytes
+                        .saturating_add(scan_ctx.acc.worst_case_growth_bytes(span_len, arr_bytes))
+                        .saturating_add(expr_scratch)
+                        .saturating_add(ext_scratch)
+                        .saturating_add(mask_scratch);
+                    scan_ctx.sync_reservation(fallback_headroom)?;
                     scan_ctx.acc.consume_fallback_arrow(
                         &arrow_arr,
                         ancestor_mask.as_ref(),

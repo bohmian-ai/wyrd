@@ -23,6 +23,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
@@ -601,15 +602,42 @@ struct RadixMergeCtx<'a> {
     merge_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
 
-/// Merges `partials` in parallel across radix partitions derived from the
-/// configured `ctx.target_partitions` worker budget, keyed by the top bits of
-/// each group's cached 64-bit hash without re-hashing strings.
+/// Target destination byte budget per radix partition before increasing
+/// partition fanout beyond `target_partitions` for full-output merges.
+const TARGET_RADIX_PART_BYTES: usize = 16 * 1024 * 1024;
+
+/// Tighter per-partition byte target when immediate per-partition Top-K
+/// pruning is active, keeping simultaneous worker destination memory small
+/// even when the underlying memory pool reports an unknown limit.
+const TARGET_TOPK_RADIX_PART_BYTES: usize = 4 * 1024 * 1024;
+
+/// Floor on per-partition byte target so small inputs or tight pools do not
+/// over-fragment into thousands of empty partitions.
+const MIN_RADIX_PART_BYTES: usize = 256 * 1024;
+
+/// Maximum radix partition fanout (bounding scatter bucket headers to `<= 96 KiB`).
+const MAX_RADIX_PARTITIONS: usize = 4_096;
+
+/// Cooperative cancellation poll stride inside scatter loops (`4096 - 1`).
+const SCATTER_CANCEL_POLL_MASK: usize = 4_095;
+
+/// Merges `partials` in parallel across radix partitions sized from estimated
+/// group bytes and available memory slices (at least `ctx.target_partitions`),
+/// keyed by the top bits of each group's cached 64-bit hash without re-hashing
+/// strings.
+///
+/// When `ctx.top_k` is `Some` and `output_mode != Partial`, each completed
+/// radix partition immediately selects its exact `<= limit` winners, copies
+/// only those winners into a compact [`DictGroupAccumulator`], and drops the
+/// full merged partition and its memory reservation before claiming the next
+/// partition.
 ///
 /// Pre-admits both scatter bucket vectors and conservative per-partition
-/// destination memory budgets (buckets, keys, hashes, string payloads, group
-/// states, and dictionary remaps) against `ctx.pool` BEFORE allocating, and
-/// aborts plus drains all sibling merge tasks before returning on error or
-/// cancellation.
+/// destination memory budgets (buckets, keys, hashes, string slabs, dense
+/// aggregate lanes, and dictionary remaps) against `ctx.pool` BEFORE
+/// allocating, polls cancellation cooperatively inside scatter/estimate/merge
+/// loops, and aborts plus drains all sibling merge tasks before returning on
+/// error or cancellation.
 ///
 /// # Errors
 ///
@@ -634,7 +662,41 @@ async fn merge_partials_parallel_radix(
     let pool = ctx.pool;
     #[cfg(test)]
     let merge_barrier = ctx.merge_barrier;
-    let num_parts = target_partitions.max(1).next_power_of_two();
+
+    let per_part_top_k: Option<DictTopKSpec> = if spec.output_mode == AggregateOutputMode::Partial {
+        None
+    } else {
+        top_k.filter(|tk| {
+            spec.aggs.get(tk.count_agg_idx).is_some_and(|a| {
+                matches!(
+                    a,
+                    DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
+                )
+            })
+        })
+    };
+    if per_part_top_k.is_some_and(|tk| tk.limit == 0) {
+        return Ok(vec![RecordBatch::new_empty(Arc::clone(
+            &spec.output_schema,
+        ))]);
+    }
+
+    let base_parts = target_partitions.max(1).next_power_of_two();
+    let est_total_bytes: usize = partials.iter().map(|(acc, _)| acc.allocated_bytes()).sum();
+    let target_part_bytes = match (per_part_top_k.is_some(), pool.memory_limit()) {
+        (true, MemoryLimit::Finite(limit)) => {
+            let avail = limit.saturating_sub(pool.reserved());
+            let slice = avail / target_partitions.max(1).saturating_mul(2);
+            TARGET_TOPK_RADIX_PART_BYTES.min(slice.max(MIN_RADIX_PART_BYTES))
+        }
+        (true, _) => TARGET_TOPK_RADIX_PART_BYTES,
+        (false, _) => TARGET_RADIX_PART_BYTES,
+    };
+    let byte_parts = est_total_bytes
+        .div_ceil(target_part_bytes)
+        .max(1)
+        .next_power_of_two();
+    let num_parts = base_parts.max(byte_parts).min(MAX_RADIX_PARTITIONS);
     let part_shift = if num_parts <= 1 {
         0_u32
     } else {
@@ -647,7 +709,12 @@ async fn merge_partials_parallel_radix(
     let mut total_entries = 0_usize;
     for (acc, _) in &partials {
         total_entries = total_entries.saturating_add(acc.len());
-        for &hash in acc.keys().hashes() {
+        for (idx, &hash) in acc.keys().hashes().iter().enumerate() {
+            if (idx & SCATTER_CANCEL_POLL_MASK) == 0
+                && cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let p = if num_parts <= 1 {
                 0
             } else {
@@ -671,6 +738,11 @@ async fn merge_partials_parallel_radix(
     for (src_idx, (acc, res)) in partials.into_iter().enumerate() {
         let src_u32 = u32::try_from(src_idx).expect("worker index fits in u32");
         for (grp_idx, &hash) in acc.keys().hashes().iter().enumerate() {
+            if (grp_idx & SCATTER_CANCEL_POLL_MASK) == 0
+                && cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let p = if num_parts <= 1 {
                 0
             } else {
@@ -730,8 +802,13 @@ async fn merge_partials_parallel_radix(
                     format!("FusedDictGroupExec[merge:{worker_idx}:{part_id}]"),
                     &pool_w,
                 );
-                let required_dest =
-                    DictGroupAccumulator::estimate_radix_dest_bytes(&sources_w, selected, &aggs_w);
+                let (required_dest, arena_hint) =
+                    DictGroupAccumulator::estimate_radix_dest_bytes_cancellable(
+                        &sources_w,
+                        selected,
+                        &aggs_w,
+                        cancel_w.as_ref(),
+                    )?;
                 part_res.sync_exact(required_dest)?;
                 #[cfg(test)]
                 if let Some(ref barrier) = merge_barrier_w {
@@ -748,10 +825,33 @@ async fn merge_partials_parallel_radix(
                         }
                     }
                 }
-                let mut part_acc = DictGroupAccumulator::with_capacity(&aggs_w, selected.len());
-                part_acc.merge_selected_from(&sources_w, selected)?;
+                let mut part_acc = DictGroupAccumulator::with_capacity_and_arena(
+                    &aggs_w,
+                    selected.len(),
+                    arena_hint,
+                );
+                part_acc.merge_selected_from_cancellable(
+                    &sources_w,
+                    selected,
+                    cancel_w.as_ref(),
+                )?;
                 part_res.sync_exact(part_acc.allocated_bytes())?;
-                local_merged.push((part_acc, part_res));
+
+                // Immediate per-partition Top-K pruning: this partition has
+                // merged ALL workers' contributions for its key-disjoint hash
+                // slice, so retaining only its `<= limit` winners and dropping
+                // the full partition + reservation immediately is exact.
+                if let Some(tk) = per_part_top_k
+                    && part_acc.len() > tk.limit
+                {
+                    let compact = part_acc.compact_to_top_k(tk, Some(&pool_w))?;
+                    drop(part_acc);
+                    part_res.sync_exact(compact.allocated_bytes())?;
+                    local_merged.push((compact, part_res));
+                } else {
+                    local_merged.push((part_acc, part_res));
+                }
+                tokio::task::yield_now().await;
             }
             Ok(local_merged)
         });
@@ -1018,9 +1118,16 @@ async fn execute_dict_group_scan(
     let (mut final_acc, mut final_reservation) = partials.swap_remove(largest_idx);
 
     for (partial, partial_reservation) in partials {
+        let payload_hint = partial.keys().arena().allocated_bytes();
+        let ext_hint = if final_acc.has_extremum() {
+            partial.allocated_bytes()
+        } else {
+            0
+        };
         let merge_budget = final_acc
             .allocated_bytes()
-            .saturating_add(partial.allocated_bytes());
+            .saturating_add(final_acc.worst_case_growth_bytes(partial.len(), payload_hint))
+            .saturating_add(ext_hint);
         final_reservation.sync_exact(merge_budget)?;
         final_acc.merge_from(partial)?;
         drop(partial_reservation);
@@ -1385,7 +1492,20 @@ mod tests {
             .await
             .expect("radix full");
         let full_map = batches_to_map(&full_batches);
-        assert_eq!(full_map.len(), 20_000);
+        let mut expected_map: BTreeMap<Option<String>, i64> = BTreeMap::new();
+        for file_idx in 0..2_usize {
+            for r in 0..10_000_usize {
+                let key_id = (file_idx * 10_000 + r) % 20_000;
+                let key = Some(format!(
+                    "https://example.com/vortex/dict/group/long-payload-segment/{key_id:06}"
+                ));
+                *expected_map.entry(key).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(
+            full_map, expected_map,
+            "high-cardinality radix merge must match independent oracle for all 20,000 groups"
+        );
         assert_eq!(pool.reserved(), 0);
 
         let top_k = DictTopKSpec {
@@ -1410,11 +1530,148 @@ mod tests {
             .as_any()
             .downcast_ref::<StringArray>()
             .expect("keys");
+        let top_cnt_col = top_batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("counts");
+        let actual_top: Vec<(Option<String>, i64)> = (0..top_key_col.len())
+            .map(|i| {
+                let k = (!top_key_col.is_null(i)).then(|| top_key_col.value(i).to_owned());
+                (k, top_cnt_col.value(i))
+            })
+            .collect();
+        let mut expected_top: Vec<(Option<String>, i64)> = expected_map.into_iter().collect();
+        expected_top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected_top.truncate(15);
+        assert_eq!(
+            actual_top, expected_top,
+            "radix Top-K winners must match independent oracle in exact (count DESC, key ASC) order"
+        );
         let expected_bytes: usize = (0..top_key_col.len())
             .map(|i| top_key_col.value(i).len())
             .sum();
         assert_eq!(top_key_col.value_data().len(), expected_bytes);
         assert_eq!(pool.reserved(), 0);
+
+        // 1b. Immediate per-partition Top-K pruning drops each completed radix
+        //     partition's full destination memory before moving to the next
+        //     partition, keeping peak reserved memory strictly below full-merge
+        //     retention while producing exact oracle winners.
+        let spec_topk = Arc::new(make_spec(
+            &schema,
+            file_groups.clone(),
+            &session,
+            AggregateOutputMode::Single,
+        ));
+        let source_field_topk = Arc::clone(&schema.fields()[0]);
+        let build_skewed_partial = |worker_id: usize, mem_pool: &Arc<dyn MemoryPool>| {
+            let mut vals: Vec<String> = Vec::with_capacity(20_500);
+            // 10 hot keys with distinct cross-worker counts (worker 0 + worker 1).
+            for hot in 0..10_usize {
+                let repeats = 20 + hot + worker_id;
+                for _ in 0..repeats {
+                    vals.push(format!(
+                        "https://example.com/radix/topk/hot-winner-payload/{hot:06}/{}",
+                        "h".repeat(80)
+                    ));
+                }
+            }
+            // 20,000 disjoint cold long-URL keys per worker (40,000 cold total).
+            let base = worker_id * 20_000;
+            for cold in base..base + 20_000 {
+                vals.push(format!(
+                    "https://example.com/radix/topk/cold-loser-payload/{cold:06}/{}",
+                    "c".repeat(80)
+                ));
+            }
+            let arr: arrow::array::ArrayRef = Arc::new(StringArray::from(vals));
+            let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+            acc.consume_fallback_arrow(&arr, None, &source_field_topk, None, None)
+                .expect("consume skewed");
+            let mut res = FusedReservation::new("test-radix-skewed-src", mem_pool);
+            res.sync_exact(acc.allocated_bytes())
+                .expect("admit skewed src");
+            (acc, res)
+        };
+
+        let full_peak_pool = Arc::new(crate::oracle::fused::test_support::PeakTrackingPool::new(
+            Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)),
+        ));
+        let full_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&full_peak_pool) as Arc<dyn MemoryPool>;
+        let fp0 = build_skewed_partial(0, &full_pool_dyn);
+        let fp1 = build_skewed_partial(1, &full_pool_dyn);
+        let _full_merged = merge_partials_parallel_radix(
+            vec![fp0, fp1],
+            RadixMergeCtx {
+                spec: &spec_topk,
+                target_partitions: 1,
+                top_k: None,
+                work_diag: None,
+                cancel: None,
+                pool: &full_pool_dyn,
+                merge_barrier: None,
+            },
+        )
+        .await
+        .expect("full skewed merge");
+        let full_peak = full_peak_pool.peak_reserved();
+        assert_eq!(full_pool_dyn.reserved(), 0);
+
+        let topk_peak_pool = Arc::new(crate::oracle::fused::test_support::PeakTrackingPool::new(
+            Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024)),
+        ));
+        let topk_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&topk_peak_pool) as Arc<dyn MemoryPool>;
+        let tp0 = build_skewed_partial(0, &topk_pool_dyn);
+        let tp1 = build_skewed_partial(1, &topk_pool_dyn);
+        let topk_merged = merge_partials_parallel_radix(
+            vec![tp0, tp1],
+            RadixMergeCtx {
+                spec: &spec_topk,
+                target_partitions: 1,
+                top_k: Some(DictTopKSpec {
+                    limit: 10,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((false, false)),
+                }),
+                work_diag: None,
+                cancel: None,
+                pool: &topk_pool_dyn,
+                merge_barrier: None,
+            },
+        )
+        .await
+        .expect("top-k skewed merge");
+        let topk_peak = topk_peak_pool.peak_reserved();
+        assert_eq!(topk_pool_dyn.reserved(), 0);
+        assert!(
+            topk_peak < full_peak,
+            "immediate per-partition Top-K drop must keep peak reservation ({topk_peak}) strictly below full merge peak ({full_peak})"
+        );
+        // Verify exact ordered winners against independent oracle.
+        assert_eq!(topk_merged.len(), 1);
+        assert_eq!(topk_merged[0].num_rows(), 10);
+        let win_keys = topk_merged[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("win keys");
+        let win_cnts = topk_merged[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("win cnts");
+        for rank in 0..10_usize {
+            let expected_hot = 9 - rank;
+            let expected_key = format!(
+                "https://example.com/radix/topk/hot-winner-payload/{expected_hot:06}/{}",
+                "h".repeat(80)
+            );
+            let expected_cnt = i64::try_from((20 + expected_hot) + (20 + expected_hot + 1))
+                .expect("count fits i64");
+            assert_eq!(win_keys.value(rank), expected_key);
+            assert_eq!(win_cnts.value(rank), expected_cnt);
+        }
 
         // 2. Radix merge OOM pre-admission refusal settles all reservations to 0.
         let spec = Arc::new(make_spec(

@@ -246,6 +246,21 @@ impl ExecutionPlan for FusedTwoPassTopKExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
+        enum TwoPassStreamState {
+            Pending {
+                spec: Arc<FusedTwoPassTopKSpec>,
+                context: Arc<TaskContext>,
+                baseline: BaselineMetrics,
+                diag_metrics: Option<(
+                    datafusion::physical_plan::metrics::Count,
+                    datafusion::physical_plan::metrics::Count,
+                )>,
+            },
+            Emitted {
+                _output_reservation: Option<FusedReservation>,
+            },
+        }
+
         if partition != 0 {
             return Err(DataFusionError::Internal(format!(
                 "FusedTwoPassTopKExec partition {partition} out of bounds for 1 partition"
@@ -263,17 +278,48 @@ impl ExecutionPlan for FusedTwoPassTopKExec {
             )
         });
 
-        let fut = async move {
-            let _timer = baseline.elapsed_compute().timer();
-            let batch = execute_two_pass_top_k(spec, context, diag_metrics).await?;
-            baseline.record_output(batch.num_rows());
-            Ok(batch)
-        };
+        let stream = stream::unfold(
+            TwoPassStreamState::Pending {
+                spec,
+                context,
+                baseline,
+                diag_metrics,
+            },
+            |state| async move {
+                match state {
+                    TwoPassStreamState::Pending {
+                        spec,
+                        context,
+                        baseline,
+                        diag_metrics,
+                    } => {
+                        let _timer = baseline.elapsed_compute().timer();
+                        match execute_two_pass_top_k(spec, context, diag_metrics).await {
+                            Ok((batch, output_reservation)) => {
+                                baseline.record_output(batch.num_rows());
+                                Some((
+                                    Ok(batch),
+                                    TwoPassStreamState::Emitted {
+                                        _output_reservation: output_reservation,
+                                    },
+                                ))
+                            }
+                            Err(err) => Some((
+                                Err(err),
+                                TwoPassStreamState::Emitted {
+                                    _output_reservation: None,
+                                },
+                            )),
+                        }
+                    }
+                    TwoPassStreamState::Emitted {
+                        _output_reservation,
+                    } => None,
+                }
+            },
+        );
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            stream::once(fut),
-        )))
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 }
 
@@ -526,9 +572,12 @@ async fn execute_two_pass_top_k(
         datafusion::physical_plan::metrics::Count,
         datafusion::physical_plan::metrics::Count,
     )>,
-) -> DataFusionResult<RecordBatch> {
+) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
     if spec.admission_spec.limit() == 0 {
-        return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+            None,
+        ));
     }
 
     let pool = Arc::clone(context.memory_pool());
@@ -557,7 +606,10 @@ async fn execute_two_pass_top_k(
         .collect();
 
     if files.is_empty() {
-        return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+            None,
+        ));
     }
 
     let object_store = context
@@ -574,7 +626,10 @@ async fn execute_two_pass_top_k(
     }
 
     if admission.admitted_key_count() == 0 {
-        return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+            None,
+        ));
     }
 
     // Pass 2: aggregate ALL rows belonging to admitted scalar keys into full
@@ -591,20 +646,22 @@ async fn execute_two_pass_top_k(
     .await?;
 
     // Pass 2 is complete; drop the Pass-1 candidate set and release its
-    // reservation before reserving sort scratch and output-batch buffers.
+    // reservation before selecting the top `offset + limit` winners in place.
     drop(admission);
 
-    // Reserve worst-case `slice::sort_by` merge scratch before sorting while
-    // `composite_counts` remains live.
-    let live_vec_bytes = pass2_reservation.reserved();
-    let sort_scratch_bytes = composite_counts
-        .len()
-        .saturating_mul(std::mem::size_of::<(Vec<CompositeKeyVal>, i64)>());
-    pass2_reservation.sync_exact(live_vec_bytes.saturating_add(sort_scratch_bytes))?;
-
+    let offset = spec.admission_spec.offset();
+    let limit = spec.admission_spec.limit();
+    if offset >= composite_counts.len() || limit == 0 {
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+            None,
+        ));
+    }
+    let end = offset.saturating_add(limit).min(composite_counts.len());
     let scalar_pos = spec.scalar_group_pos;
     let secondary = spec.admission_spec.secondary_order();
-    composite_counts.sort_by(|(a_key, a_cnt), (b_key, b_cnt)| {
+    let cmp_entry = |(a_key, a_cnt): &(Vec<CompositeKeyVal>, i64),
+                     (b_key, b_cnt): &(Vec<CompositeKeyVal>, i64)| {
         b_cnt
             .cmp(a_cnt)
             .then_with(|| match secondary {
@@ -617,17 +674,16 @@ async fn execute_two_pass_top_k(
                 SecondaryScalarOrder::Unspecified => Ordering::Equal,
             })
             .then_with(|| a_key.cmp(b_key))
-    });
-
-    // Sort scratch is freed; release it and reserve the Arrow output buffers
-    // before materializing the winning slice.
-    let offset = spec.admission_spec.offset();
-    let limit = spec.admission_spec.limit();
-    if offset >= composite_counts.len() {
-        return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+    };
+    // Bounded in-place Top-K selection (`O(G)` average, zero merge-sort scratch
+    // allocation) followed by sorting only the `end` winning entries.
+    if end < composite_counts.len() {
+        composite_counts.select_nth_unstable_by(end.saturating_sub(1), cmp_entry);
     }
-    let end = offset.saturating_add(limit).min(composite_counts.len());
+    composite_counts[..end].sort_unstable_by(cmp_entry);
+
     let winners = &composite_counts[offset..end];
+    let live_vec_bytes = pass2_reservation.reserved();
     let output_batch_bytes: usize = winners
         .iter()
         .map(|(keys, _)| {
@@ -639,10 +695,12 @@ async fn execute_two_pass_top_k(
         .sum();
     pass2_reservation.sync_exact(live_vec_bytes.saturating_add(output_batch_bytes))?;
 
-    // `_pass2_reservation` remains held through sorting and output batch
-    // emission, settling back to zero when `composite_counts` and this future
-    // drop on return or stream cancellation.
-    emit_two_pass_batch(&spec, winners)
+    let batch = emit_two_pass_batch(&spec, winners)?;
+    drop(composite_counts);
+    // Shrink reservation to the emitted Arrow batch's live buffers and hand it
+    // to the output stream so the charge stays pinned until consumption.
+    pass2_reservation.sync_exact(batch.get_array_memory_size())?;
+    Ok((batch, Some(pass2_reservation)))
 }
 
 /// Runs Pass 1 across all selected files, populating a typed
@@ -851,25 +909,48 @@ async fn run_pass2_composite_agg(
                 continue;
             };
             let scalar_col = rb.column(scalar_scan_col);
+            let mut key_buf: Vec<CompositeKeyVal> = Vec::with_capacity(spec.group_scan_cols.len());
+            let entry_bytes = std::mem::size_of::<(Vec<CompositeKeyVal>, i64)>().saturating_add(16);
+            let probe_vec_bytes = spec
+                .group_scan_cols
+                .len()
+                .saturating_mul(std::mem::size_of::<CompositeKeyVal>());
+            // Pre-admit probe buffer + worst-case single-row string/binary
+            // payload headroom ONCE per batch (instead of per row).
+            let batch_probe_varlen: usize = spec
+                .group_scan_cols
+                .iter()
+                .map(|&(scan_col, _)| rb.column(scan_col).get_array_memory_size())
+                .sum();
+            let batch_base_bytes = counts
+                .capacity()
+                .saturating_mul(entry_bytes)
+                .saturating_add(key_heap_bytes);
+            reservation.sync_exact(
+                batch_base_bytes
+                    .saturating_add(probe_vec_bytes)
+                    .saturating_add(batch_probe_varlen),
+            )?;
             for row in 0..rb.num_rows() {
                 let scalar_val = extract_composite_key_val(scalar_col.as_ref(), row)?;
                 if !admission.is_admitted(&scalar_val) {
                     continue;
                 }
-                let mut key = Vec::with_capacity(spec.group_scan_cols.len());
+                key_buf.clear();
                 for (pos, &(scan_col, _)) in spec.group_scan_cols.iter().enumerate() {
                     if pos == spec.scalar_group_pos {
-                        key.push(scalar_val.clone());
+                        key_buf.push(scalar_val.clone());
                     } else {
-                        key.push(extract_composite_key_val(
+                        key_buf.push(extract_composite_key_val(
                             rb.column(scan_col).as_ref(),
                             row,
                         )?);
                     }
                 }
-                if let Some(cnt) = counts.get_mut(&key) {
+                if let Some(cnt) = counts.get_mut(&key_buf) {
                     *cnt = cnt.saturating_add(1);
                 } else {
+                    let key = key_buf.clone();
                     let extra: usize = key
                         .capacity()
                         .saturating_mul(std::mem::size_of::<CompositeKeyVal>())
@@ -879,8 +960,6 @@ async fn run_pass2_composite_agg(
                     } else {
                         counts.capacity()
                     };
-                    let entry_bytes =
-                        std::mem::size_of::<(Vec<CompositeKeyVal>, i64)>().saturating_add(16);
                     let projected_bytes = projected_capacity
                         .saturating_mul(entry_bytes)
                         .saturating_add(key_heap_bytes)
@@ -890,6 +969,11 @@ async fn run_pass2_composite_agg(
                     counts.insert(key, 1);
                 }
             }
+            let live_table_bytes = counts
+                .capacity()
+                .saturating_mul(entry_bytes)
+                .saturating_add(key_heap_bytes);
+            reservation.sync_exact(live_table_bytes)?;
         }
     }
 

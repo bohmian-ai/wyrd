@@ -305,10 +305,12 @@ pub(crate) fn consume_dict_scan_batch(
                                         .min(span_len)
                                         .saturating_mul(std::mem::size_of::<u32>()),
                                 );
-                            let growth_headroom = dict_slice
-                                .len()
-                                .min(span_len)
-                                .saturating_mul(std::mem::size_of::<u64>().saturating_add(64));
+                            let growth_headroom = dict_slice.payload_bytes().saturating_add(
+                                dict_slice
+                                    .len()
+                                    .min(span_len)
+                                    .saturating_mul(std::mem::size_of::<u64>().saturating_add(64)),
+                            );
                             scan_ctx
                                 .sync_reservation(counter_bytes.saturating_add(growth_headroom))?;
                             let mut counter = SliceCodeCounter::new(dict_slice.len(), span_len);

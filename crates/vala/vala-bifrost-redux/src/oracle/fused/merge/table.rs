@@ -38,6 +38,10 @@ pub(crate) struct MergeTable<K: MergeGroupKey> {
     num_distincts: usize,
     /// Whether this table collects per-group deduplicated value lists (`Partial` mode).
     collect_distinct_values: bool,
+    /// Incremental heap byte total for inner `distinct_values` vectors and
+    /// their [`DistinctScalar`] payloads, keeping [`Self::allocated_bytes`]
+    /// `O(1)`.
+    distinct_val_bytes: usize,
 }
 
 impl<K: MergeGroupKey> MergeTable<K> {
@@ -58,6 +62,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
             num_riders: rider_kinds.len(),
             num_distincts,
             collect_distinct_values,
+            distinct_val_bytes: 0,
         }
     }
 
@@ -126,6 +131,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
             num_riders,
             num_distincts,
             collect_distinct_values,
+            distinct_val_bytes: 0,
         }
     }
 
@@ -138,25 +144,14 @@ impl<K: MergeGroupKey> MergeTable<K> {
         self.riders.clear();
         self.distinct_counts.clear();
         self.distinct_values.clear();
+        self.distinct_val_bytes = 0;
     }
 
     /// Estimates heap bytes currently retained by this table and its key,
-    /// rider, and distinct storage vectors.
+    /// rider, and distinct storage vectors in `O(1)`.
+    #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let distinct_val_bytes: usize = self
-            .distinct_values
-            .iter()
-            .map(|vals| {
-                vals.capacity()
-                    .saturating_mul(size_of::<DistinctScalar>())
-                    .saturating_add(
-                        vals.iter()
-                            .map(DistinctScalar::extra_heap_bytes)
-                            .sum::<usize>(),
-                    )
-            })
-            .sum();
         self.table
             .allocation_size()
             .saturating_add(self.keys.capacity().saturating_mul(size_of::<K>()))
@@ -176,7 +171,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
                     .capacity()
                     .saturating_mul(size_of::<Vec<DistinctScalar>>()),
             )
-            .saturating_add(distinct_val_bytes)
+            .saturating_add(self.distinct_val_bytes)
     }
 
     /// Probes or inserts `(key, hash)`, initializing empty rider and distinct
@@ -324,7 +319,15 @@ impl<K: MergeGroupKey> MergeTable<K> {
         val: DistinctScalar,
     ) {
         let idx = slot * self.num_distincts + distinct_idx;
-        self.distinct_values[idx].push(val);
+        let payload = val.extra_heap_bytes();
+        let vals = &mut self.distinct_values[idx];
+        let cap_before = vals.capacity();
+        vals.push(val);
+        let cap_growth = vals.capacity().saturating_sub(cap_before);
+        self.distinct_val_bytes = self
+            .distinct_val_bytes
+            .saturating_add(cap_growth.saturating_mul(size_of::<DistinctScalar>()))
+            .saturating_add(payload);
         self.distinct_counts[idx] = self.distinct_counts[idx].saturating_add(1);
     }
 

@@ -4,6 +4,7 @@
 
 pub mod adapter;
 pub mod authoring;
+pub mod context;
 pub mod convert;
 pub mod error;
 pub mod media;
@@ -17,6 +18,10 @@ pub use adapter::{ResponseAdapter, ToolCallView, UsageView};
 pub use authoring::{
     AuthoredPrompt, BlockSource, ContentBlock, NamedResponseFormat, PortableContent,
     PortableMessage, PortableRole, PortableSettings, PromptFormat, ReasoningEffort, ResponseFormat,
+};
+pub use context::{
+    AccountingMethod, ContextAccountingError, ContextUsage, DEFAULT_RESERVED_OUTPUT_TOKENS,
+    InputTokenCount, NativeCompactionResult,
 };
 pub use convert::{ProviderMessageConversion, convert_message_dyn};
 pub use error::{SkaldError, SkaldResult};
@@ -55,8 +60,9 @@ pub use wire::openai_embeddings::{
     OpenAiEmbeddingVector, OpenAiEmbeddingsInput, OpenAiEmbeddingsRequest, OpenAiEmbeddingsResponse,
 };
 pub use wire::openai_responses::{
-    OpenAiResponseItem, OpenAiResponsesInput, OpenAiResponsesRequest, OpenAiResponsesResponse,
-    OpenAiResponsesSettings, OpenAiResponsesStreamEvent,
+    OpenAiResponseItem, OpenAiResponsesCompactRequest, OpenAiResponsesCompactResponse,
+    OpenAiResponsesInput, OpenAiResponsesRequest, OpenAiResponsesResponse, OpenAiResponsesSettings,
+    OpenAiResponsesStreamEvent,
 };
 pub use wire::vertex_predict::{VertexPredictRequest, VertexPredictResponse, VertexPrediction};
 

@@ -569,6 +569,15 @@ crate::wire_contract! {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             detail: Option<String>,
         },
+        /// Opaque provider-native compaction item returned by `/v1/responses/compact`
+        /// and replayed verbatim in subsequent Responses requests.
+        Compaction {
+            /// Provider item identifier, when supplied.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            id: Option<String>,
+            /// Opaque encrypted continuation state preserved and replayed verbatim.
+            encrypted_content: String,
+        },
     }
 }
 
@@ -713,6 +722,54 @@ crate::wire_contract! {
 pub enum OpenAiResponsesGrammarSyntax {
     Lark,
     Regex,
+}
+
+/// `POST /v1/responses/compact` request body.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OpenAiResponsesCompactRequest {
+    /// Model identifier used for native compaction.
+    pub model: String,
+    /// Conversation input items or text to compact.
+    pub input: OpenAiResponsesInput,
+    /// Authoritative instructions preserved during compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Optional previous response identifier when chaining server-managed state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_response_id: Option<String>,
+}
+
+impl From<&OpenAiResponsesRequest> for OpenAiResponsesCompactRequest {
+    /// Builds a native compaction request from a prepared Responses request,
+    /// preserving its model, input items, instructions, and response chain id.
+    fn from(request: &OpenAiResponsesRequest) -> Self {
+        Self {
+            model: request.model.clone(),
+            input: request.input.clone(),
+            instructions: request.instructions.clone(),
+            previous_response_id: request.previous_response_id.clone(),
+        }
+    }
+}
+
+/// `POST /v1/responses/compact` response body.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct OpenAiResponsesCompactResponse {
+    /// Provider compaction response identifier.
+    pub id: String,
+    /// Object discriminator (typically `"response.compaction"`).
+    #[serde(default)]
+    pub object: String,
+    /// Unix timestamp when the compaction response was created.
+    #[serde(default)]
+    pub created_at: u64,
+    /// Compacted output items to replay verbatim in subsequent Responses requests.
+    pub output: Vec<OpenAiResponseItem>,
+    /// Provider-reported token usage for the compaction call.
+    #[serde(default)]
+    pub usage: Option<OpenAiResponsesUsage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -735,98 +735,53 @@ fn update_signed_arrow<T: Copy>(
             }
         }
         ScalarAggState::SumF64 { sum, has_value } => {
-            if all_valid {
-                *sum += sum_f64_unrolled(values, |v| to_i64(v) as f64);
-                *has_value = true;
-            } else {
-                let (tile_sum, valid) = sum_f64_unrolled_masked(
-                    values,
-                    |i| row_is_valid(array, ancestor, i),
-                    |v| to_i64(v) as f64,
-                );
-                if valid > 0 {
-                    *sum += tile_sum;
-                    *has_value = true;
-                }
-            }
+            update_f64_sum_arrow(
+                sum,
+                has_value,
+                None,
+                values,
+                all_valid,
+                array,
+                ancestor,
+                |v| to_i64(v) as f64,
+            );
         }
         ScalarAggState::Avg { sum, count } => {
-            if all_valid {
-                *sum += sum_f64_unrolled(values, |v| to_i64(v) as f64);
-                *count = count.saturating_add(values.len() as u64);
-            } else {
-                let (tile_sum, valid) = sum_f64_unrolled_masked(
-                    values,
-                    |i| row_is_valid(array, ancestor, i),
-                    |v| to_i64(v) as f64,
-                );
-                if valid > 0 {
-                    *sum += tile_sum;
-                    *count = count.saturating_add(valid);
-                }
-            }
+            let mut unused = false;
+            update_f64_sum_arrow(
+                sum,
+                &mut unused,
+                Some(count),
+                values,
+                all_valid,
+                array,
+                ancestor,
+                |v| to_i64(v) as f64,
+            );
         }
         ScalarAggState::MinI64 { value, has_value } => {
-            if all_valid {
-                let mut cur = if *has_value {
-                    *value
-                } else {
-                    to_i64(values[0])
-                };
-                for &v in values {
-                    let x = to_i64(v);
-                    if x < cur {
-                        cur = x;
-                    }
-                }
-                *value = cur;
-                *has_value = true;
-            } else {
-                let mut cur = *value;
-                let mut any = *has_value;
-                for (i, &v) in values.iter().enumerate() {
-                    if row_is_valid(array, ancestor, i) {
-                        let x = to_i64(v);
-                        if !any || x < cur {
-                            cur = x;
-                            any = true;
-                        }
-                    }
-                }
-                *value = cur;
-                *has_value = any;
-            }
+            update_extremum_arrow(
+                value,
+                has_value,
+                values,
+                all_valid,
+                array,
+                ancestor,
+                to_i64,
+                |a, b| a < b,
+            );
         }
         ScalarAggState::MaxI64 { value, has_value } => {
-            if all_valid {
-                let mut cur = if *has_value {
-                    *value
-                } else {
-                    to_i64(values[0])
-                };
-                for &v in values {
-                    let x = to_i64(v);
-                    if x > cur {
-                        cur = x;
-                    }
-                }
-                *value = cur;
-                *has_value = true;
-            } else {
-                let mut cur = *value;
-                let mut any = *has_value;
-                for (i, &v) in values.iter().enumerate() {
-                    if row_is_valid(array, ancestor, i) {
-                        let x = to_i64(v);
-                        if !any || x > cur {
-                            cur = x;
-                            any = true;
-                        }
-                    }
-                }
-                *value = cur;
-                *has_value = any;
-            }
+            update_extremum_arrow(
+                value,
+                has_value,
+                values,
+                all_valid,
+                array,
+                ancestor,
+                to_i64,
+                |a, b| a > b,
+            );
         }
         _ => {}
     }
@@ -890,98 +845,53 @@ fn update_unsigned_arrow<T: Copy>(
             }
         }
         ScalarAggState::SumF64 { sum, has_value } => {
-            if all_valid {
-                *sum += sum_f64_unrolled(values, |v| to_u64(v) as f64);
-                *has_value = true;
-            } else {
-                let (tile_sum, valid) = sum_f64_unrolled_masked(
-                    values,
-                    |i| row_is_valid(array, ancestor, i),
-                    |v| to_u64(v) as f64,
-                );
-                if valid > 0 {
-                    *sum += tile_sum;
-                    *has_value = true;
-                }
-            }
+            update_f64_sum_arrow(
+                sum,
+                has_value,
+                None,
+                values,
+                all_valid,
+                array,
+                ancestor,
+                |v| to_u64(v) as f64,
+            );
         }
         ScalarAggState::Avg { sum, count } => {
-            if all_valid {
-                *sum += sum_f64_unrolled(values, |v| to_u64(v) as f64);
-                *count = count.saturating_add(values.len() as u64);
-            } else {
-                let (tile_sum, valid) = sum_f64_unrolled_masked(
-                    values,
-                    |i| row_is_valid(array, ancestor, i),
-                    |v| to_u64(v) as f64,
-                );
-                if valid > 0 {
-                    *sum += tile_sum;
-                    *count = count.saturating_add(valid);
-                }
-            }
+            let mut unused = false;
+            update_f64_sum_arrow(
+                sum,
+                &mut unused,
+                Some(count),
+                values,
+                all_valid,
+                array,
+                ancestor,
+                |v| to_u64(v) as f64,
+            );
         }
         ScalarAggState::MinU64 { value, has_value } => {
-            if all_valid {
-                let mut cur = if *has_value {
-                    *value
-                } else {
-                    to_u64(values[0])
-                };
-                for &v in values {
-                    let x = to_u64(v);
-                    if x < cur {
-                        cur = x;
-                    }
-                }
-                *value = cur;
-                *has_value = true;
-            } else {
-                let mut cur = *value;
-                let mut any = *has_value;
-                for (i, &v) in values.iter().enumerate() {
-                    if row_is_valid(array, ancestor, i) {
-                        let x = to_u64(v);
-                        if !any || x < cur {
-                            cur = x;
-                            any = true;
-                        }
-                    }
-                }
-                *value = cur;
-                *has_value = any;
-            }
+            update_extremum_arrow(
+                value,
+                has_value,
+                values,
+                all_valid,
+                array,
+                ancestor,
+                to_u64,
+                |a, b| a < b,
+            );
         }
         ScalarAggState::MaxU64 { value, has_value } => {
-            if all_valid {
-                let mut cur = if *has_value {
-                    *value
-                } else {
-                    to_u64(values[0])
-                };
-                for &v in values {
-                    let x = to_u64(v);
-                    if x > cur {
-                        cur = x;
-                    }
-                }
-                *value = cur;
-                *has_value = true;
-            } else {
-                let mut cur = *value;
-                let mut any = *has_value;
-                for (i, &v) in values.iter().enumerate() {
-                    if row_is_valid(array, ancestor, i) {
-                        let x = to_u64(v);
-                        if !any || x > cur {
-                            cur = x;
-                            any = true;
-                        }
-                    }
-                }
-                *value = cur;
-                *has_value = any;
-            }
+            update_extremum_arrow(
+                value,
+                has_value,
+                values,
+                all_valid,
+                array,
+                ancestor,
+                to_u64,
+                |a, b| a > b,
+            );
         }
         _ => {}
     }
@@ -1003,92 +913,46 @@ fn update_float_arrow<T: Copy>(
     let all_valid = array.null_count() == 0 && matches!(ancestor, None | Some(Mask::AllTrue(_)));
     match state {
         ScalarAggState::SumF64 { sum, has_value } => {
-            if all_valid {
-                *sum += sum_f64_unrolled(values, to_f64);
-                *has_value = true;
-            } else {
-                let (tile_sum, valid) =
-                    sum_f64_unrolled_masked(values, |i| row_is_valid(array, ancestor, i), to_f64);
-                if valid > 0 {
-                    *sum += tile_sum;
-                    *has_value = true;
-                }
-            }
+            update_f64_sum_arrow(
+                sum, has_value, None, values, all_valid, array, ancestor, to_f64,
+            );
         }
         ScalarAggState::Avg { sum, count } => {
-            if all_valid {
-                *sum += sum_f64_unrolled(values, to_f64);
-                *count = count.saturating_add(values.len() as u64);
-            } else {
-                let (tile_sum, valid) =
-                    sum_f64_unrolled_masked(values, |i| row_is_valid(array, ancestor, i), to_f64);
-                if valid > 0 {
-                    *sum += tile_sum;
-                    *count = count.saturating_add(valid);
-                }
-            }
+            let mut unused = false;
+            update_f64_sum_arrow(
+                sum,
+                &mut unused,
+                Some(count),
+                values,
+                all_valid,
+                array,
+                ancestor,
+                to_f64,
+            );
         }
         ScalarAggState::MinF64 { value, has_value } => {
-            if all_valid {
-                let mut cur = if *has_value {
-                    *value
-                } else {
-                    to_f64(values[0])
-                };
-                for &v in values {
-                    let x = to_f64(v);
-                    if x.total_cmp(&cur).is_lt() {
-                        cur = x;
-                    }
-                }
-                *value = cur;
-                *has_value = true;
-            } else {
-                let mut cur = *value;
-                let mut any = *has_value;
-                for (i, &v) in values.iter().enumerate() {
-                    if row_is_valid(array, ancestor, i) {
-                        let x = to_f64(v);
-                        if !any || x.total_cmp(&cur).is_lt() {
-                            cur = x;
-                            any = true;
-                        }
-                    }
-                }
-                *value = cur;
-                *has_value = any;
-            }
+            update_extremum_arrow(
+                value,
+                has_value,
+                values,
+                all_valid,
+                array,
+                ancestor,
+                to_f64,
+                |a, b| a.total_cmp(&b).is_lt(),
+            );
         }
         ScalarAggState::MaxF64 { value, has_value } => {
-            if all_valid {
-                let mut cur = if *has_value {
-                    *value
-                } else {
-                    to_f64(values[0])
-                };
-                for &v in values {
-                    let x = to_f64(v);
-                    if x.total_cmp(&cur).is_gt() {
-                        cur = x;
-                    }
-                }
-                *value = cur;
-                *has_value = true;
-            } else {
-                let mut cur = *value;
-                let mut any = *has_value;
-                for (i, &v) in values.iter().enumerate() {
-                    if row_is_valid(array, ancestor, i) {
-                        let x = to_f64(v);
-                        if !any || x.total_cmp(&cur).is_gt() {
-                            cur = x;
-                            any = true;
-                        }
-                    }
-                }
-                *value = cur;
-                *has_value = any;
-            }
+            update_extremum_arrow(
+                value,
+                has_value,
+                values,
+                all_valid,
+                array,
+                ancestor,
+                to_f64,
+                |a, b| a.total_cmp(&b).is_gt(),
+            );
         }
         _ => {}
     }
@@ -1128,6 +992,90 @@ fn replace_owned_bytes(
     Ok(())
 }
 
+/// Accumulates `SumF64` or `Avg` from an Arrow primitive slice using Arrow's
+/// 4-lane tree reduction for both all-valid and nullable slices.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared inline helper eliminating 6 duplicate SumF64/Avg Arrow branches"
+)]
+#[inline]
+fn update_f64_sum_arrow<T: Copy>(
+    sum: &mut f64,
+    has_value: &mut bool,
+    count: Option<&mut u64>,
+    values: &[T],
+    all_valid: bool,
+    array: &dyn Array,
+    ancestor: Option<&Mask>,
+    to_f64: impl Fn(T) -> f64,
+) {
+    if all_valid {
+        *sum += sum_f64_unrolled(values, to_f64);
+        *has_value = true;
+        if let Some(c) = count {
+            *c = c.saturating_add(values.len() as u64);
+        }
+    } else {
+        let (tile_sum, valid) =
+            sum_f64_unrolled_masked(values, |i| row_is_valid(array, ancestor, i), to_f64);
+        if valid > 0 {
+            *sum += tile_sum;
+            *has_value = true;
+            if let Some(c) = count {
+                *c = c.saturating_add(valid);
+            }
+        }
+    }
+}
+
+/// Accumulates a `MIN` or `MAX` scalar extremum from an Arrow primitive slice,
+/// parameterized by `is_better(candidate, current)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared inline helper eliminating 6 duplicate Min/Max Arrow branches"
+)]
+#[inline]
+fn update_extremum_arrow<T: Copy, V: Copy>(
+    value: &mut V,
+    has_value: &mut bool,
+    values: &[T],
+    all_valid: bool,
+    array: &dyn Array,
+    ancestor: Option<&Mask>,
+    convert: impl Fn(T) -> V,
+    is_better: impl Fn(V, V) -> bool,
+) {
+    if all_valid {
+        let mut cur = if *has_value {
+            *value
+        } else {
+            convert(values[0])
+        };
+        for &v in values {
+            let x = convert(v);
+            if is_better(x, cur) {
+                cur = x;
+            }
+        }
+        *value = cur;
+        *has_value = true;
+    } else {
+        let mut cur = *value;
+        let mut any = *has_value;
+        for (i, &v) in values.iter().enumerate() {
+            if row_is_valid(array, ancestor, i) {
+                let x = convert(v);
+                if !any || is_better(x, cur) {
+                    cur = x;
+                    any = true;
+                }
+            }
+        }
+        *value = cur;
+        *has_value = any;
+    }
+}
+
 /// Updates one `MIN`/`MAX` byte-slice accumulator from an Arrow string/binary array.
 ///
 /// Dispatches on `state` once per batch/column rather than per element, and
@@ -1150,42 +1098,34 @@ fn update_bytes_arrow<'a>(
         return Ok(());
     }
     let all_valid = array.null_count() == 0 && matches!(ancestor, None | Some(Mask::AllTrue(_)));
-    match state {
-        ScalarAggState::MinBytes(cur) => {
-            let mut best: Option<&[u8]> = None;
-            for i in 0..len {
-                if !all_valid && !row_is_valid(array, ancestor, i) {
-                    continue;
-                }
-                let bytes = get_bytes(i);
-                if best.is_none_or(|b| bytes < b) {
-                    best = Some(bytes);
-                }
-            }
-            if let Some(winner) = best
-                && cur.as_deref().is_none_or(|existing| winner < existing)
-            {
-                replace_owned_bytes(cur, winner, admit_growth)?;
-            }
+    let (cur, is_max) = match state {
+        ScalarAggState::MinBytes(cur) => (cur, false),
+        ScalarAggState::MaxBytes(cur) => (cur, true),
+        _ => return Ok(()),
+    };
+    let is_better = |cand: &[u8], existing: &[u8]| {
+        if is_max {
+            cand > existing
+        } else {
+            cand < existing
         }
-        ScalarAggState::MaxBytes(cur) => {
-            let mut best: Option<&[u8]> = None;
-            for i in 0..len {
-                if !all_valid && !row_is_valid(array, ancestor, i) {
-                    continue;
-                }
-                let bytes = get_bytes(i);
-                if best.is_none_or(|b| bytes > b) {
-                    best = Some(bytes);
-                }
-            }
-            if let Some(winner) = best
-                && cur.as_deref().is_none_or(|existing| winner > existing)
-            {
-                replace_owned_bytes(cur, winner, admit_growth)?;
-            }
+    };
+    let mut best: Option<&[u8]> = None;
+    for i in 0..len {
+        if !all_valid && !row_is_valid(array, ancestor, i) {
+            continue;
         }
-        _ => {}
+        let bytes = get_bytes(i);
+        if best.is_none_or(|b| is_better(bytes, b)) {
+            best = Some(bytes);
+        }
+    }
+    if let Some(winner) = best
+        && cur
+            .as_deref()
+            .is_none_or(|existing| is_better(winner, existing))
+    {
+        replace_owned_bytes(cur, winner, admit_growth)?;
     }
     Ok(())
 }

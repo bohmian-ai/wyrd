@@ -206,6 +206,16 @@ impl HashedStringKey {
         hasher.hash_bytes(bytes)
     }
 
+    /// Hashes `bytes` with `hasher` and interns them into `arena`.
+    #[inline]
+    pub(crate) fn from_bytes(
+        bytes: &[u8],
+        arena: &mut StringArena,
+        hasher: &LocalByteHasher,
+    ) -> Self {
+        Self::from_bytes_with_hash(bytes, Self::hash_bytes(bytes, hasher), arena)
+    }
+
     /// Interns `bytes` into `arena` using a precomputed 64-bit `hash`.
     #[inline]
     pub(crate) fn from_bytes_with_hash(bytes: &[u8], hash: u64, arena: &mut StringArena) -> Self {

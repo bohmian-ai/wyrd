@@ -177,6 +177,28 @@ impl FusedDictGroupExec {
         self.top_k
     }
 
+    /// Returns a reference to the immutable specification of this operator.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn spec(&self) -> &Arc<FusedDictGroupSpec> {
+        &self.spec
+    }
+
+    /// Clones this operator with a new [`DictTopKSpec`] while reusing the
+    /// underlying [`Arc<FusedDictGroupSpec>`] and plan properties.
+    #[must_use]
+    pub(crate) fn with_top_k_cloned(&self, top_k: Option<DictTopKSpec>) -> Self {
+        Self {
+            spec: Arc::clone(&self.spec),
+            top_k,
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+            metric_topology_child: self.metric_topology_child.clone(),
+            #[cfg(test)]
+            test_hooks: self.test_hooks.clone(),
+        }
+    }
+
     /// Attaches execution-local test hooks for deterministic worker-overlap and
     /// cancellation-settlement proofs.
     #[cfg(test)]

@@ -445,6 +445,7 @@ mod tests {
             ingest_res: None,
             max_dedup_threads: 1,
             cancel: None,
+            top_k: None,
         };
 
         // Force radix sub-bucketing with threshold = 1 so EVERY non-empty partition exercises scatter.
@@ -530,6 +531,7 @@ mod tests {
             ingest_res: None,
             max_dedup_threads: 1,
             cancel: None,
+            top_k: None,
         };
 
         let mut saw_oom = false;

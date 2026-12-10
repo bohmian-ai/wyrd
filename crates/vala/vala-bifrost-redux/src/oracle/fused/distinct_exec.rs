@@ -50,8 +50,8 @@ use crate::oracle::vortex_engine::morsel::MorselScheduler;
 use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
 
 use super::distinct::{
-    FUSED_DISTINCT_RIDER_ROWS_METRIC, FusedDistinctAggregator, FusedDistinctSpec, TileColumn,
-    merge_workers_parallel,
+    DistinctTopKSpec, FUSED_DISTINCT_RIDER_ROWS_METRIC, FusedDistinctAggregator, FusedDistinctSpec,
+    TileColumn, merge_workers_parallel,
 };
 use super::memory::FusedReservation;
 use super::scan::MIN_SCRATCH_RESERVATION_BYTES;
@@ -144,6 +144,9 @@ impl ParallelScanProbe {
 pub(crate) struct FusedDistinctRidersExec {
     /// Immutable physical specification for this distinct+rider aggregate.
     spec: Arc<FusedDistinctRidersSpec>,
+    /// Optional pushed-down Top-K ordering contract (`Single`/`Final` mode
+    /// only; ignored in `Partial` mode).
+    top_k: Option<DistinctTopKSpec>,
     /// DataFusion physical plan properties.
     properties: Arc<PlanProperties>,
     /// Per-execution metrics registry.
@@ -173,12 +176,70 @@ impl FusedDistinctRidersExec {
         ));
         Self {
             spec: Arc::new(spec),
+            top_k: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: None,
             #[cfg(test)]
             scan_probe: None,
         }
+    }
+
+    /// Configures an optional Top-K ordering contract pushed into the
+    /// distinct-fold merge so each completed partition retains at most
+    /// `limit + offset` winning groups and only `<= limit` winning rows are
+    /// materialized into the final output batch.
+    ///
+    /// Ignored when `output_mode == AggregateOutputMode::Partial`.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by planner Top-K pushdown on integration")
+    )]
+    pub(crate) fn with_top_k(mut self, top_k: Option<DistinctTopKSpec>) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    /// Clones this operator with a new [`DistinctTopKSpec`] while reusing the
+    /// underlying [`Arc<FusedDistinctRidersSpec>`] and plan properties.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by planner Top-K pushdown on integration")
+    )]
+    pub(crate) fn with_top_k_cloned(&self, top_k: Option<DistinctTopKSpec>) -> Self {
+        Self {
+            spec: Arc::clone(&self.spec),
+            top_k,
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+            metric_topology_child: self.metric_topology_child.clone(),
+            #[cfg(test)]
+            scan_probe: self.scan_probe.clone(),
+        }
+    }
+
+    /// Returns the configured optional Top-K ordering contract.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by planner Top-K pushdown on integration")
+    )]
+    pub(crate) const fn top_k(&self) -> Option<DistinctTopKSpec> {
+        self.top_k
+    }
+
+    /// Returns a reference to the immutable specification of this operator.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by planner Top-K pushdown on integration")
+    )]
+    pub(crate) const fn spec(&self) -> &Arc<FusedDistinctRidersSpec> {
+        &self.spec
     }
 
     /// Attaches a query-local [`ParallelScanProbe`] for testing concurrent
@@ -188,6 +249,7 @@ impl FusedDistinctRidersExec {
     fn with_scan_probe(&self, probe: Arc<ParallelScanProbe>) -> Arc<Self> {
         Arc::new(Self {
             spec: Arc::clone(&self.spec),
+            top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
@@ -237,6 +299,7 @@ impl FusedDistinctRidersExec {
         spec.vortex_source = bound;
         Arc::new(Self {
             spec: Arc::new(spec),
+            top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
@@ -254,6 +317,7 @@ impl Debug for FusedDistinctRidersExec {
             .field("distincts", &self.spec.distinct_spec.distincts.len())
             .field("riders", &self.spec.distinct_spec.riders.len())
             .field("has_filter", &self.spec.has_filter)
+            .field("top_k", &self.top_k)
             .finish_non_exhaustive()
     }
 }
@@ -268,7 +332,14 @@ impl DisplayAs for FusedDistinctRidersExec {
             self.spec.distinct_spec.distincts.len(),
             self.spec.distinct_spec.riders.len(),
             self.spec.has_filter,
-        )
+        )?;
+        if let Some(tk) = self.top_k {
+            write!(f, ", top_k=limit:{}", tk.limit)?;
+            if tk.offset > 0 {
+                write!(f, "+offset:{}", tk.offset)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -310,6 +381,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
         };
         Ok(Arc::new(Self {
             spec: Arc::clone(&self.spec),
+            top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child,
@@ -321,6 +393,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
     fn reset_state(self: Arc<Self>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self {
             spec: Arc::clone(&self.spec),
+            top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
@@ -346,6 +419,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
         }
 
         let spec = Arc::clone(&self.spec);
+        let top_k = self.top_k;
         let schema = Arc::clone(&spec.output_schema);
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let partition_filter =
@@ -364,6 +438,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
             let _timer = baseline.elapsed_compute().timer();
             let batch = execute_distinct_riders_scan(
                 spec,
+                top_k,
                 context,
                 partition_filter,
                 diag_rider_rows,
@@ -435,6 +510,7 @@ pub(super) fn scan_batch_to_record_batch(
 /// error, memory pool exhaustion, or Arrow batch construction error.
 async fn execute_distinct_riders_scan(
     spec: Arc<FusedDistinctRidersSpec>,
+    top_k: Option<DistinctTopKSpec>,
     context: Arc<TaskContext>,
     partition_filter: Option<usize>,
     diag_rider_rows: Option<datafusion::physical_plan::metrics::Count>,
@@ -471,6 +547,13 @@ async fn execute_distinct_riders_scan(
 
     let target_partitions = context.session_config().target_partitions().max(1);
     let merge_mode = spec.distinct_spec.output_mode;
+    let effective_top_k = if merge_mode.is_partial() { None } else { top_k };
+
+    if let Some(tk) = effective_top_k
+        && tk.limit == 0
+    {
+        return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+    }
 
     let scheduler = Arc::new(MorselScheduler::new(effective_fsc, target_partitions));
     // Seed exactly `W = target_partitions.max(1).min(actual_morsels)` workers
@@ -668,6 +751,7 @@ async fn execute_distinct_riders_scan(
             Arc::clone(&pool),
             target_partitions,
             Some(&invocation_cancel),
+            effective_top_k,
         )
         .await?
     };
@@ -675,6 +759,7 @@ async fn execute_distinct_riders_scan(
     if raw_batch.num_rows() == 0
         && spec.distinct_spec.group_col.is_none()
         && !spec.distinct_spec.output_mode.is_partial()
+        && !effective_top_k.is_some_and(|tk| tk.limit == 0 || tk.offset >= 1)
     {
         return emit_empty_global_distinct_batch(&spec);
     }
@@ -2380,5 +2465,440 @@ mod tests {
             "1-morsel scan with target_partitions=4 must spawn exactly W=1 worker"
         );
         assert_eq!(single_pool.reserved(), 0);
+    }
+
+    /// Finds the first [`FusedDistinctRidersExec`] node in `plan`.
+    fn find_fused_distinct(
+        plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    ) -> Option<&FusedDistinctRidersExec> {
+        if let Some(exec) = plan.downcast_ref::<FusedDistinctRidersExec>() {
+            return Some(exec);
+        }
+        for child in plan.children() {
+            if let Some(found) = find_fused_distinct(child) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Proves [`FusedDistinctRidersExec::with_top_k`] (and `with_top_k_cloned`,
+    /// `top_k`, `spec`) emits `output_rows == limit` in exact ordering and
+    /// tie-break order over real Vortex files (covering specialized primitive
+    /// `Int32`/`Int64` keys, `COUNT(*)`/`SUM`/`AVG` riders, and `OFFSET`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fused_distinct_riders_exec_with_top_k_emits_exact_limit_and_preserves_order() {
+        use arrow::array::Int32Array;
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::{ExecutionPlan, collect};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use url::Url;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex_datafusion::VortexFormat;
+
+        use crate::oracle::fused::merge::{DistinctTopKOrderBy, DistinctTopKSpec};
+        use crate::oracle::fused::planner::fuse_vortex_plans;
+        use crate::oracle::fused::test_support::PeakTrackingPool;
+
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Int32, false),
+            Field::new("uid", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+
+        // Write 4 Vortex files covering 200 primitive Int32 groups with known
+        // distinct counts and rider sums.
+        for file_idx in 0..4usize {
+            let mut grps = Vec::new();
+            let mut uids = Vec::new();
+            let mut vals = Vec::new();
+            for g in (file_idx * 50)..((file_idx + 1) * 50) {
+                let uniq = (g % 13) + 1;
+                for u in 0..uniq {
+                    grps.push(i32::try_from(g).expect("fits"));
+                    uids.push(i64::try_from(u).expect("fits"));
+                    vals.push(i64::try_from((g % 5) + 1).expect("fits"));
+                }
+                // Duplicate distinct pair to verify rider multiplicity.
+                grps.push(i32::try_from(g).expect("fits"));
+                uids.push(0);
+                vals.push(10);
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(grps)) as ArrayRef,
+                    Arc::new(Int64Array::from(uids)) as ArrayRef,
+                    Arc::new(Int64Array::from(vals)) as ArrayRef,
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from(format!("topk/part-{file_idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown");
+        }
+
+        let inner_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let tracker = Arc::new(PeakTrackingPool::new(inner_pool));
+        let pool: Arc<dyn MemoryPool> = tracker.clone();
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("rt");
+        rt.register_object_store(
+            &Url::parse("memory://topk-exec/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx =
+            SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(4), rt);
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(
+                    ListingTableUrl::parse("memory://topk-exec/topk/").expect("url"),
+                )
+                .with_listing_options(
+                    ListingOptions::new(Arc::new(VortexFormat::new(session)))
+                        .with_file_extension(".vortex"),
+                )
+                .with_schema(schema),
+            )
+            .expect("table"),
+        );
+        ctx.register_table("t", table).expect("register");
+
+        let plan = ctx
+            .sql("SELECT grp, COUNT(DISTINCT uid) AS d, SUM(val) AS s, COUNT(*) AS c, AVG(val) AS a FROM t GROUP BY grp")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = fuse_vortex_plans(plan);
+        let exec = find_fused_distinct(&fused).expect("fused into FusedDistinctRidersExec");
+        assert!(exec.top_k().is_none());
+        assert_eq!(exec.spec().distinct_spec.distincts.len(), 1);
+        assert_eq!(exec.spec().distinct_spec.riders.len(), 3);
+
+        let tk = DistinctTopKSpec {
+            limit: 5,
+            offset: 2,
+            order_by: DistinctTopKOrderBy::DistinctCount(0),
+            descending: true,
+            nulls_first: false,
+            key_tie_break: Some((false, false)),
+        };
+        let cloned_exec = exec.with_top_k_cloned(Some(tk));
+        assert_eq!(cloned_exec.top_k(), Some(tk));
+        let exec_with_tk: Arc<dyn ExecutionPlan> = Arc::new(cloned_exec.with_top_k(Some(tk)));
+        let batches = collect(exec_with_tk, ctx.task_ctx())
+            .await
+            .expect("execute with top_k");
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 5, "fused Top-K must emit exactly limit=5 rows");
+
+        // Groups with max distinct count (13) are g = 12, 25, 38, 51, 64, 77, 90, ...
+        // With OFFSET 2, LIMIT 5 and grp ASC tie-break, winners are 38, 51, 64, 77, 90.
+        let batch = &batches[0];
+        let g_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("grp");
+        let d_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("distinct");
+        let c_col = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count(*)");
+        let got_groups: Vec<i32> = (0..5).map(|r| g_col.value(r)).collect();
+        assert_eq!(got_groups, vec![38, 51, 64, 77, 90]);
+        for r in 0..5 {
+            assert_eq!(d_col.value(r), 13);
+            assert_eq!(c_col.value(r), 14);
+        }
+        assert!(tracker.peak_reserved() > 0);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Proves live in-flight cancellation (while `>= 2` workers are actively
+    /// overlapping inside [`ControlledObjectStore`] holding live reservations)
+    /// and live boundary OOM under fused Top-K both settle `current_active == 0`
+    /// and `pool.reserved() == 0`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fused_distinct_riders_exec_top_k_live_oom_and_in_flight_cancel_settle_to_zero() {
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::{ExecutionPlan, collect};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use tokio::sync::{Notify, watch};
+        use url::Url;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex_datafusion::VortexFormat;
+
+        use crate::oracle::fused::merge::{DistinctTopKOrderBy, DistinctTopKSpec};
+        use crate::oracle::fused::planner::fuse_vortex_plans;
+        use crate::oracle::fused::test_support::{ControlledObjectStore, PeakTrackingPool};
+
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let raw_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Utf8, false),
+            Field::new("uid", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+
+        for file_idx in 0..4usize {
+            let mut grps = Vec::new();
+            let mut uids = Vec::new();
+            let mut vals = Vec::new();
+            for i in 0..500usize {
+                grps.push(format!("g-{:04}", (file_idx * 100) + (i % 100)));
+                uids.push(i64::try_from(i).expect("fits"));
+                vals.push(i64::try_from(i % 17).expect("fits"));
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(grps)) as ArrayRef,
+                    Arc::new(Int64Array::from(uids)) as ArrayRef,
+                    Arc::new(Int64Array::from(vals)) as ArrayRef,
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from(format!("live_cancel/part-{file_idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&raw_store), &path)
+                .await
+                .expect("writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown");
+        }
+
+        let tk = DistinctTopKSpec {
+            limit: 10,
+            offset: 0,
+            order_by: DistinctTopKOrderBy::DistinctCount(0),
+            descending: true,
+            nulls_first: false,
+            key_tie_break: Some((false, false)),
+        };
+
+        // Plan against raw_store first so footer reads during planning never
+        // trip ControlledObjectStore's execution-time barrier or park gate.
+        let plan_rt = RuntimeEnvBuilder::new().build_arc().expect("plan rt");
+        plan_rt.register_object_store(
+            &Url::parse("memory://live-cancel/").expect("url"),
+            Arc::clone(&raw_store),
+        );
+        let plan_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(4),
+            plan_rt,
+        );
+        let table_plan = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(
+                    ListingTableUrl::parse("memory://live-cancel/live_cancel/").expect("url"),
+                )
+                .with_listing_options(
+                    ListingOptions::new(Arc::new(VortexFormat::new(session.clone())))
+                        .with_file_extension(".vortex"),
+                )
+                .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        plan_ctx.register_table("t", table_plan).expect("register");
+        let plan_cancel = plan_ctx
+            .sql("SELECT grp, COUNT(DISTINCT uid), SUM(val) FROM t GROUP BY grp")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused_cancel = fuse_vortex_plans(plan_cancel);
+        let exec_cancel = find_fused_distinct(&fused_cancel)
+            .expect("FusedDistinctRidersExec")
+            .with_top_k_cloned(Some(tk));
+        let exec_cancel_arc: Arc<dyn ExecutionPlan> = Arc::new(exec_cancel);
+
+        // --- Part 1: Live in-flight cancellation while >= 2 workers are parked inside I/O ---
+        let park_ready = Arc::new(Notify::new());
+        let (park_tx, park_rx) = watch::channel(false);
+        let controlled =
+            Arc::new(
+                ControlledObjectStore::with_overlap_barrier(Arc::clone(&raw_store), 2)
+                    .with_park_gate(2, Arc::clone(&park_ready), park_rx),
+            );
+        let cancel_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let rt_cancel = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&cancel_pool))
+            .build_arc()
+            .expect("rt");
+        rt_cancel.register_object_store(
+            &Url::parse("memory://live-cancel/").expect("url"),
+            Arc::clone(&controlled) as Arc<dyn ObjectStore>,
+        );
+        let ctx_cancel = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(4),
+            rt_cancel,
+        );
+        let task_ctx_cancel = ctx_cancel.task_ctx();
+
+        let handle = tokio::spawn(async move { collect(exec_cancel_arc, task_ctx_cancel).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), park_ready.notified())
+            .await
+            .expect("at least 2 workers must overlap and park inside ControlledObjectStore");
+        assert!(
+            controlled.peak_active() >= 2,
+            "expected >= 2 overlapping workers, got {}",
+            controlled.peak_active()
+        );
+        assert!(
+            cancel_pool.reserved() > 0,
+            "parked workers must hold live reservations before cancellation"
+        );
+
+        // Abort the running query task (simulating in-flight stream drop/cancellation)
+        // and release the park gate so any unwinding I/O completes promptly.
+        handle.abort();
+        let _ = park_tx.send(true);
+        let _ = handle.await;
+
+        // Wait briefly for aborted worker Drop impls to finish unwinding.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (controlled.current_active() > 0 || cancel_pool.reserved() > 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            controlled.current_active(),
+            0,
+            "in-flight cancellation must drain all active store reads to 0"
+        );
+        assert_eq!(
+            cancel_pool.reserved(),
+            0,
+            "in-flight cancellation must settle memory pool to 0"
+        );
+
+        // --- Part 2: Live boundary OOM under fused Top-K settles to 0 ---
+        let baseline_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let baseline_tracker = Arc::new(PeakTrackingPool::new(baseline_inner));
+        let baseline_pool: Arc<dyn MemoryPool> = baseline_tracker.clone();
+        let run_topk_with_pool = |pool: Arc<dyn MemoryPool>| {
+            let store = Arc::clone(&raw_store);
+            let schema = Arc::clone(&schema);
+            let session = session.clone();
+            async move {
+                let rt = RuntimeEnvBuilder::new()
+                    .with_memory_pool(Arc::clone(&pool))
+                    .build_arc()
+                    .expect("rt");
+                rt.register_object_store(&Url::parse("memory://live-oom/").expect("url"), store);
+                let ctx = SessionContext::new_with_config_rt(
+                    SessionConfig::new().with_target_partitions(2),
+                    rt,
+                );
+                let table = Arc::new(
+                    ListingTable::try_new(
+                        ListingTableConfig::new(
+                            ListingTableUrl::parse("memory://live-oom/live_cancel/").expect("url"),
+                        )
+                        .with_listing_options(
+                            ListingOptions::new(Arc::new(VortexFormat::new(session)))
+                                .with_file_extension(".vortex"),
+                        )
+                        .with_schema(schema),
+                    )
+                    .expect("table"),
+                );
+                ctx.register_table("t", table).expect("register");
+                let plan = ctx
+                    .sql("SELECT grp, COUNT(DISTINCT uid), SUM(val) FROM t GROUP BY grp")
+                    .await
+                    .expect("sql")
+                    .create_physical_plan()
+                    .await
+                    .expect("plan");
+                let fused = fuse_vortex_plans(plan);
+                let exec: Arc<dyn ExecutionPlan> = Arc::new(
+                    find_fused_distinct(&fused)
+                        .expect("FusedDistinctRidersExec")
+                        .with_top_k_cloned(Some(tk)),
+                );
+                collect(exec, ctx.task_ctx()).await
+            }
+        };
+
+        let ok_batches = run_topk_with_pool(Arc::clone(&baseline_pool))
+            .await
+            .expect("baseline top-k run");
+        assert_eq!(ok_batches[0].num_rows(), 10);
+        assert_eq!(baseline_pool.reserved(), 0);
+        let peak = baseline_tracker.peak_reserved();
+        assert!(
+            peak > 1024,
+            "expected non-trivial peak reservation, got {peak}"
+        );
+
+        // Cap pool at peak / 4 to force live ResourcesExhausted mid-execution.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(peak / 4));
+        let err = run_topk_with_pool(Arc::clone(&tight_pool))
+            .await
+            .expect_err("tight pool must trigger ResourcesExhausted");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "live OOM must settle all reservations to 0"
+        );
     }
 }

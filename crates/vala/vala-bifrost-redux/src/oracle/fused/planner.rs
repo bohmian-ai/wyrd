@@ -49,7 +49,7 @@ use super::admission::{
     SecondaryScalarOrder, TwoPassAdmissionSpec, TwoPassEligibilityInput,
 };
 use super::aggregate_exec::FusedScalarAggregateExec;
-use super::dictionary::countwalk::DictGroupAggKind;
+use super::dictionary::countwalk::{DictGroupAggKind, DictTopKSpec};
 use super::distinct::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec};
 use super::distinct_exec::{FusedDistinctRidersExec, FusedDistinctRidersSpec};
 use super::grouped_exec::{FusedDictGroupExec, FusedDictGroupSpec};
@@ -112,6 +112,12 @@ fn rewrite_fused_plans(
         }
         // Journey 3.6b: unordered grouped LIMIT K completion.
         if let Some(rewritten) = try_fuse_unordered_grouped_limit(&node) {
+            return rewritten;
+        }
+        // Journey 3.3 Top-K pushdown: `SortExec(ORDER BY count DESC, fetch=N)`
+        // over a fused dictionary-group aggregate materializes only `<= N`
+        // winning output strings while keeping the outer `SortExec` intact.
+        if let Some(rewritten) = try_push_dict_group_top_k(&node) {
             return rewritten;
         }
     }
@@ -565,6 +571,78 @@ fn try_fuse_dict_group_aggregate(
         exec
     };
     Some(Arc::new(exec))
+}
+
+/// Pushes a bounded `ORDER BY count DESC [key ASC/DESC] LIMIT N` bound into a
+/// local [`FusedDictGroupExec`] when `node` is a `SortExec(fetch=Some(N))`
+/// sitting directly over an eligible dictionary-group `AggregateExec` (with
+/// optional pass-through exchanges peeled), preserving the outer `SortExec`
+/// so `OFFSET`, tie-ordering, and schema contracts remain unchanged while
+/// materializing at most `N` winning output strings.
+fn try_push_dict_group_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    let sort = node.downcast_ref::<SortExec>()?;
+    let limit = sort.fetch()?;
+    if limit == 0 {
+        return None;
+    }
+
+    let sort_exprs = sort.expr();
+    if sort_exprs.is_empty() || sort_exprs.len() > 2 {
+        return None;
+    }
+
+    // Primary sort key must be a descending count aggregate column (`col_idx >= 1`).
+    let primary = sort_exprs.first();
+    if !primary.options.descending {
+        return None;
+    }
+    let primary_col = (primary.expr.as_ref() as &dyn Any)
+        .downcast_ref::<Column>()?
+        .index();
+    if primary_col == 0 {
+        return None;
+    }
+    let count_agg_idx = primary_col - 1;
+
+    // Optional secondary sort key must be the single group key (`Column(0)`).
+    let key_tie_break = if let Some(sec) = sort_exprs.get(1) {
+        let sec_col = (sec.expr.as_ref() as &dyn Any)
+            .downcast_ref::<Column>()?
+            .index();
+        if sec_col != 0 {
+            return None;
+        }
+        Some((sec.options.descending, sec.options.nulls_first))
+    } else {
+        None
+    };
+
+    let agg = peel_exchange(sort.input()).downcast_ref::<AggregateExec>()?;
+    let fused = try_fuse_dict_group_aggregate(agg, false)?;
+    let dict_exec = fused.downcast_ref::<FusedDictGroupExec>()?;
+    if !matches!(dict_exec.spec().output_mode, AggregateOutputMode::Single) {
+        return None;
+    }
+    let agg_kind = dict_exec.spec().aggs.get(count_agg_idx)?;
+    if !matches!(
+        agg_kind,
+        DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
+    ) {
+        return None;
+    }
+
+    let bounded: Arc<dyn ExecutionPlan> =
+        Arc::new(dict_exec.with_top_k_cloned(Some(DictTopKSpec {
+            limit,
+            count_agg_idx,
+            key_tie_break,
+        })));
+    node.clone()
+        .replace_children(
+            vec![bounded],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .ok()
 }
 
 // ---------------------------------------------------------------------------

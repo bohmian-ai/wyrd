@@ -19,6 +19,8 @@ pub(crate) mod merge;
 pub(crate) mod planner;
 pub(crate) mod scan;
 pub(crate) mod spec;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub(crate) mod top_k;
 pub(crate) mod top_k_scan;
 pub(crate) mod two_pass_exec;

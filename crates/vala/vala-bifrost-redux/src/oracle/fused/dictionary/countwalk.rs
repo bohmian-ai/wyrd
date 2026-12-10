@@ -711,9 +711,7 @@ impl DictGroupAccumulator {
             }
         }
         let has_extremum = num_ext > 0;
-        let min_buckets = GroupKeyTable::bucket_capacity_for_groups(n);
-        let table_meta = min_buckets
-            .saturating_mul(size_of::<u32>())
+        let table_meta = GroupKeyTable::estimate_table_bytes(n)
             .saturating_add(n.saturating_mul(size_of::<GroupKey>()))
             .saturating_add(n.saturating_mul(size_of::<u64>()));
 
@@ -1279,9 +1277,7 @@ impl DictGroupAccumulator {
             }
         }
         let payload_bytes = regular_payload_bytes.saturating_add(oversized_bytes);
-        let min_buckets = GroupKeyTable::bucket_capacity_for_groups(w);
-        let table_meta = min_buckets
-            .saturating_mul(size_of::<u32>())
+        let table_meta = GroupKeyTable::estimate_table_bytes(w)
             .saturating_add(w.saturating_mul(size_of::<GroupKey>()))
             .saturating_add(w.saturating_mul(size_of::<u64>()));
         let arena_est = StringArena::estimate_fresh_slab_bytes(

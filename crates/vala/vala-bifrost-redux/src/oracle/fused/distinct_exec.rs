@@ -896,20 +896,24 @@ impl PreparedDistinctCol {
     }
 
     /// Decodes `tile_start..tile_start + tile_len` into a borrowed
-    /// [`TileColumn`] using `scratch` (tiling Arrow fallbacks to `<= FL_CHUNK_SIZE`
-    /// rows inside `scratch.fallback_arrow`).
+    /// [`TileColumn`] using `scratch`.
+    ///
+    /// For [`Self::ArrowFallback`], the caller has already materialized the
+    /// enclosing `<= 65_536`-row fallback chunk into `scratch.fallback_arrow`
+    /// (pre-admitted against `scratch_res`), so `decode_tile` borrows a
+    /// zero-copy offset slice at `tile_start - fallback_chunk_start` without
+    /// re-decoding Pco/FSST pages per 1,024-row tile.
     ///
     /// # Errors
     ///
-    /// Returns a [`DataFusionError`] if Vortex tile decoding or Arrow fallback
-    /// conversion fails.
+    /// Returns a [`DataFusionError`] if Vortex tile decoding fails.
     fn decode_tile<'a>(
         &'a self,
         tile_start: usize,
         tile_len: usize,
+        fallback_chunk_start: usize,
         scratch: &'a mut ColTileScratch,
         ancestor_mask: Option<&'a Mask>,
-        ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<TileColumn<'a>> {
         let range = tile_start..tile_start + tile_len;
         let map_err = |e: vortex::error::VortexError| DataFusionError::External(Box::new(e));
@@ -967,30 +971,57 @@ impl PreparedDistinctCol {
                     codes: codes.decode_tile(range, buf).map_err(map_err)?,
                 })
             }
-            Self::ArrowFallback {
-                array,
-                base_offset,
-                target_field,
-            } => {
-                let abs_start = base_offset + tile_start;
-                let abs_end = abs_start + tile_len;
-                let slice_arr = if abs_start == 0 && abs_end == array.len() {
-                    array.clone()
-                } else {
-                    array.slice(abs_start..abs_end).map_err(map_err)?
-                };
-                let arrow_arr = slice_arr
-                    .execute_arrow(Some(target_field), ctx)
-                    .map_err(map_err)?;
-                let arr_ref: &'a ArrayRef = scratch.fallback_arrow.insert(arrow_arr);
+            Self::ArrowFallback { .. } => {
+                let arr_ref: &'a ArrayRef = scratch.fallback_arrow.as_ref().ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "ArrowFallback chunk not materialized before decode_tile".to_owned(),
+                    )
+                })?;
                 Ok(TileColumn::Arrow {
                     array: arr_ref.as_ref(),
-                    offset: 0,
+                    offset: tile_start - fallback_chunk_start,
                     mask_offset: tile_start,
                     ancestor_mask,
                 })
             }
         }
+    }
+
+    /// Materializes `chunk_start..chunk_start + chunk_len` once into
+    /// `scratch.fallback_arrow` when `self` is [`Self::ArrowFallback`],
+    /// avoiding 64x per-tile Pco/FSST re-decompression.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Vortex slicing or Arrow conversion fails.
+    fn materialize_fallback_chunk(
+        &self,
+        chunk_start: usize,
+        chunk_len: usize,
+        scratch: &mut ColTileScratch,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<()> {
+        let Self::ArrowFallback {
+            array,
+            base_offset,
+            target_field,
+        } = self
+        else {
+            return Ok(());
+        };
+        let map_err = |e: vortex::error::VortexError| DataFusionError::External(Box::new(e));
+        let abs_start = base_offset + chunk_start;
+        let abs_end = abs_start + chunk_len;
+        let slice_arr = if abs_start == 0 && abs_end == array.len() {
+            array.clone()
+        } else {
+            array.slice(abs_start..abs_end).map_err(map_err)?
+        };
+        let arrow_arr = slice_arr
+            .execute_arrow(Some(target_field), ctx)
+            .map_err(map_err)?;
+        scratch.fallback_arrow = Some(arrow_arr);
+        Ok(())
     }
 }
 
@@ -1300,6 +1331,11 @@ fn prepare_column_span(
     })
 }
 
+/// Maximum rows materialized per Arrow fallback chunk in
+/// [`consume_distinct_scan_batch`], matching Vortex Pco page granularity so
+/// Pco-encoded columns decode once per chunk instead of 64x per 1,024-row tile.
+const FALLBACK_CHUNK_ROWS: usize = 65_536;
+
 /// Consumes one [`VortexScanBatch`] into `aggregator` using Journey 2
 /// [`PreparedPrimitive`] tiles (`<= 1,024` rows) and Journey 3
 /// [`extract_retained_flat_dict`] dictionary owners, falling back per-column
@@ -1413,66 +1449,79 @@ fn consume_distinct_scan_batch(
                     None
                 };
 
-                let mut tile_start = 0usize;
-                while tile_start < base_len {
+                let mut chunk_start = 0usize;
+                while chunk_start < base_len {
                     if cancel.is_some_and(CancellationToken::is_cancelled) {
                         return Err(DataFusionError::Execution("query cancelled".to_owned()));
                     }
-                    let tile_len = (base_len - tile_start).min(FL_CHUNK_SIZE);
-                    let pre_tile_scratch: usize = col_scratches
-                        .iter()
-                        .map(ColTileScratch::allocated_bytes)
-                        .sum();
+                    let chunk_len = if any_arrow_fallback {
+                        (base_len - chunk_start).min(FALLBACK_CHUNK_ROWS)
+                    } else {
+                        base_len - chunk_start
+                    };
+                    let chunk_end = chunk_start + chunk_len;
                     if any_arrow_fallback {
+                        let pre_chunk_scratch: usize = col_scratches
+                            .iter()
+                            .map(ColTileScratch::allocated_bytes)
+                            .sum();
                         let est_fallback_bytes: usize = prepared_cols
                             .iter()
-                            .map(|(_, prep)| prep.estimate_fallback_tile_bytes(tile_len))
+                            .map(|(_, prep)| prep.estimate_fallback_tile_bytes(chunk_len))
                             .sum();
-                        let pre_admit_bytes = pre_tile_scratch
+                        let pre_admit_bytes = pre_chunk_scratch
                             .saturating_add(est_fallback_bytes)
                             .saturating_add(ancestor_mask_bytes)
                             .max(MIN_SCRATCH_RESERVATION_BYTES);
                         if pre_admit_bytes > scratch_res.reserved() {
                             scratch_res.sync_exact(pre_admit_bytes)?;
                         }
-                    }
-                    {
-                        let mut tile_cols: Vec<Option<TileColumn<'_>>> =
-                            (0..num_raw_cols).map(|_| None).collect();
-                        let mut fallback_bytes = 0usize;
-                        for ((col_idx, prep), scratch) in
+                        for ((_, prep), scratch) in
                             prepared_cols.iter().zip(col_scratches.iter_mut())
                         {
-                            let tc = prep.decode_tile(
-                                tile_start,
-                                tile_len,
-                                scratch,
-                                ancestor_mask.as_ref(),
-                                ctx,
-                            )?;
-                            if let TileColumn::Arrow { array, .. } = &tc {
-                                fallback_bytes =
-                                    fallback_bytes.saturating_add(array.get_array_memory_size());
-                            }
-                            tile_cols[*col_idx] = Some(tc);
+                            prep.materialize_fallback_chunk(chunk_start, chunk_len, scratch, ctx)?;
                         }
-                        if fallback_bytes > 0 {
-                            let cur_scratch = pre_tile_scratch
-                                .saturating_add(fallback_bytes)
-                                .saturating_add(ancestor_mask_bytes)
-                                .max(MIN_SCRATCH_RESERVATION_BYTES);
-                            if cur_scratch > scratch_res.reserved() {
-                                scratch_res.sync_exact(cur_scratch)?;
-                            }
-                        }
-                        aggregator.ingest_tile(tile_len, &tile_cols)?;
+                        let post_chunk_scratch: usize = col_scratches
+                            .iter()
+                            .map(ColTileScratch::allocated_bytes)
+                            .sum::<usize>()
+                            .saturating_add(ancestor_mask_bytes)
+                            .max(MIN_SCRATCH_RESERVATION_BYTES);
+                        scratch_res.sync_exact(post_chunk_scratch)?;
                     }
+
+                    let mut tile_start = chunk_start;
+                    while tile_start < chunk_end {
+                        if cancel.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        let tile_len = (chunk_end - tile_start).min(FL_CHUNK_SIZE);
+                        {
+                            let mut tile_cols: Vec<Option<TileColumn<'_>>> =
+                                (0..num_raw_cols).map(|_| None).collect();
+                            for ((col_idx, prep), scratch) in
+                                prepared_cols.iter().zip(col_scratches.iter_mut())
+                            {
+                                let tc = prep.decode_tile(
+                                    tile_start,
+                                    tile_len,
+                                    chunk_start,
+                                    scratch,
+                                    ancestor_mask.as_ref(),
+                                )?;
+                                tile_cols[*col_idx] = Some(tc);
+                            }
+                            aggregator.ingest_tile(tile_len, &tile_cols)?;
+                        }
+                        tile_start += tile_len;
+                    }
+
                     if any_arrow_fallback {
                         for s in col_scratches.iter_mut() {
                             s.fallback_arrow = None;
                         }
                     }
-                    tile_start += tile_len;
+                    chunk_start = chunk_end;
                 }
 
                 let actual_scratch_bytes: usize = col_scratches

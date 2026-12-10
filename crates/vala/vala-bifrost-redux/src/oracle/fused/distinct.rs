@@ -2592,6 +2592,28 @@ impl TileColumn<'_> {
         }
     }
 
+    /// Returns a contiguous non-null `&[i64]` slice covering `0..num_rows` when
+    /// this column is an all-valid `i64` tile or non-null Arrow `Int64Array`
+    /// without an ancestor mask, eliminating per-row dynamic downcasts.
+    #[inline]
+    fn as_contiguous_i64_slice(&self, num_rows: usize) -> Option<&[i64]> {
+        match self {
+            Self::I64(t) if matches!(t.validity, TileValidity::AllValid) => {
+                t.values.get(..num_rows)
+            }
+            Self::Arrow {
+                array,
+                offset,
+                ancestor_mask: None,
+                ..
+            } if array.null_count() == 0 => array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .and_then(|a| a.values().get(*offset..(*offset + num_rows))),
+            _ => None,
+        }
+    }
+
     /// Extracts a non-null `i64` value at `row`.
     #[inline]
     fn extract_i64(&self, row: usize) -> DataFusionResult<Option<i64>> {
@@ -3231,16 +3253,24 @@ impl FusedDistinctAggregator {
                         }
                         TypedGlobalDistinctStream::I64(stream) => {
                             let mut stage = DistinctSwwcStage::from_stream(stream);
-                            for r in 0..num_rows {
-                                if let Some(val) = col.extract_i64(r)? {
-                                    let vh = val.hash_val(&self.arena, &self.hasher);
-                                    stage.try_push(
-                                        ((), 0),
-                                        (val, vh),
-                                        &self.arena,
-                                        stream,
-                                        &mut budget,
-                                    )?;
+                            let mut prev: Option<i64> = None;
+                            let mut push_val = |val: i64| -> DataFusionResult<()> {
+                                if prev == Some(val) {
+                                    return Ok(());
+                                }
+                                prev = Some(val);
+                                let vh = val.hash_val(&self.arena, &self.hasher);
+                                stage.try_push(((), 0), (val, vh), &self.arena, stream, &mut budget)
+                            };
+                            if let Some(vals) = col.as_contiguous_i64_slice(num_rows) {
+                                for &val in vals {
+                                    push_val(val)?;
+                                }
+                            } else {
+                                for r in 0..num_rows {
+                                    if let Some(val) = col.extract_i64(r)? {
+                                        push_val(val)?;
+                                    }
                                 }
                             }
                             stage.try_flush(stream, &mut budget)?;
@@ -3377,27 +3407,57 @@ impl FusedDistinctAggregator {
                         }
                         TypedDistinctStream::I64(stream) => {
                             let mut stage = DistinctSwwcStage::from_stream(stream);
-                            for r in 0..num_rows {
-                                if let Some(val) = col.extract_i64(r)? {
-                                    let vh = val.hash_val(&self.arena, &self.hasher);
-                                    stage.try_push(
-                                        (self.row_keys_scratch[r], self.row_hashes_scratch[r]),
-                                        (val, vh),
-                                        &self.arena,
-                                        stream,
-                                        &mut budget,
-                                    )?;
-                                    if track_multi_null_presence {
-                                        self.row_any_distinct_scratch[r] = true;
+                            let mut prev: Option<(FusedGroupKey, u64, i64)> = None;
+                            let mut push_pair =
+                                |gk: FusedGroupKey,
+                                 gh: u64,
+                                 val: i64,
+                                 budget: &mut IngestBudget<'_>|
+                                 -> DataFusionResult<()> {
+                                    if let Some((pk, ph, pv)) = prev
+                                        && pv == val
+                                        && ph == gh
+                                        && gk.eq_key(pk, &self.arena)
+                                    {
+                                        return Ok(());
                                     }
-                                } else if track_single_null_presence {
-                                    let _ = groups.try_probe_or_insert(
+                                    prev = Some((gk, gh, val));
+                                    let vh = val.hash_val(&self.arena, &self.hasher);
+                                    stage.try_push((gk, gh), (val, vh), &self.arena, stream, budget)
+                                };
+                            if let Some(vals) = col.as_contiguous_i64_slice(num_rows) {
+                                if track_multi_null_presence {
+                                    self.row_any_distinct_scratch[..num_rows].fill(true);
+                                }
+                                for (r, &val) in vals.iter().enumerate() {
+                                    push_pair(
                                         self.row_keys_scratch[r],
                                         self.row_hashes_scratch[r],
-                                        &[],
-                                        &self.arena,
+                                        val,
                                         &mut budget,
                                     )?;
+                                }
+                            } else {
+                                for r in 0..num_rows {
+                                    if let Some(val) = col.extract_i64(r)? {
+                                        if track_multi_null_presence {
+                                            self.row_any_distinct_scratch[r] = true;
+                                        }
+                                        push_pair(
+                                            self.row_keys_scratch[r],
+                                            self.row_hashes_scratch[r],
+                                            val,
+                                            &mut budget,
+                                        )?;
+                                    } else if track_single_null_presence {
+                                        let _ = groups.try_probe_or_insert(
+                                            self.row_keys_scratch[r],
+                                            self.row_hashes_scratch[r],
+                                            &[],
+                                            &self.arena,
+                                            &mut budget,
+                                        )?;
+                                    }
                                 }
                             }
                             stage.try_flush(stream, &mut budget)?;

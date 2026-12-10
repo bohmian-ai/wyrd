@@ -13,6 +13,7 @@ pub(crate) mod radix;
 pub(crate) mod table;
 
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
@@ -463,18 +464,18 @@ impl ByteArena {
         doubled.max(needed_len).saturating_sub(buf.capacity())
     }
 
-    /// Appends `slice` into the active buffer and returns its compact
-    /// [`ArenaStr`] handle with a precomputed 64-bit hash.
+    /// Appends `slice` into the active buffer using a precomputed 64-bit `hash`
+    /// and returns its compact [`ArenaStr`] handle.
     ///
     /// # Errors
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
     /// the full append extent overflows `usize`/`u64` or if a single slice
     /// length exceeds `u32::MAX`.
-    pub(crate) fn push_bytes(
+    pub(crate) fn push_bytes_with_hash(
         &mut self,
         slice: &[u8],
-        hasher: &LocalByteHasher,
+        hash: u64,
     ) -> DataFusionResult<ArenaStr> {
         let buf = &mut self.buffers[0];
         let end = buf.len().checked_add(slice.len()).ok_or_else(|| {
@@ -498,13 +499,29 @@ impl ByteArena {
             )
         })?;
         buf.extend_from_slice(slice);
-        let hash = hasher.hash_bytes(slice);
         Ok(ArenaStr {
             offset,
             hash,
             len,
             arena_id: self.base_id,
         })
+    }
+
+    /// Appends `slice` into the active buffer and returns its compact
+    /// [`ArenaStr`] handle with a precomputed 64-bit hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
+    /// the full append extent overflows `usize`/`u64` or if a single slice
+    /// length exceeds `u32::MAX`.
+    pub(crate) fn push_bytes(
+        &mut self,
+        slice: &[u8],
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<ArenaStr> {
+        let hash = hasher.hash_bytes(slice);
+        self.push_bytes_with_hash(slice, hash)
     }
 
     /// Returns the borrowed byte slice referenced by `handle`.
@@ -544,6 +561,39 @@ impl ByteArena {
     }
 }
 
+/// Compares two optional values with SQL `(descending, nulls_first)` semantics.
+#[inline]
+#[must_use]
+pub(crate) fn cmp_option_sql<T>(
+    a: Option<T>,
+    b: Option<T>,
+    descending: bool,
+    nulls_first: bool,
+    cmp_some: impl FnOnce(T, T) -> Ordering,
+) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Some(_), None) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (Some(va), Some(vb)) => {
+            let ord = cmp_some(va, vb);
+            if descending { ord.reverse() } else { ord }
+        }
+    }
+}
+
 /// Group-key contract shared by `oracle/fused/distinct.rs` and
 /// `oracle/fused/merge/`.
 pub(crate) trait MergeGroupKey: Copy + Send + Sync + 'static {
@@ -559,6 +609,16 @@ pub(crate) trait MergeGroupKey: Copy + Send + Sync + 'static {
     /// Returns `true` when `self` and `other` represent the same SQL group key
     /// (treating `NULL == NULL` for grouping).
     fn eq_key(self, other: Self, arena: &ByteArena) -> bool;
+
+    /// Orders `self` against `other` using SQL `(descending, nulls_first)`
+    /// semantics for deterministic Top-K tie-breaking.
+    fn cmp_key(
+        self,
+        other: Self,
+        arena: &ByteArena,
+        descending: bool,
+        nulls_first: bool,
+    ) -> Ordering;
 }
 
 impl MergeGroupKey for () {
@@ -572,6 +632,60 @@ impl MergeGroupKey for () {
     #[inline]
     fn eq_key(self, _other: Self, _arena: &ByteArena) -> bool {
         true
+    }
+
+    #[inline]
+    fn cmp_key(
+        self,
+        _other: Self,
+        _arena: &ByteArena,
+        _descending: bool,
+        _nulls_first: bool,
+    ) -> Ordering {
+        Ordering::Equal
+    }
+}
+
+/// Compact specialized signed 64-bit integer group key (`None` = SQL `NULL`)
+/// eliminating [`FusedGroupKey`] enum tag dispatch and shrinking per-pair
+/// distinct buffers for `Int8`/`Int16`/`Int32`/`Int64`/`UInt8`/`UInt16`/
+/// `UInt32`/`Date32`/`Date64`/`Timestamp` group columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Int64GroupKey(pub(crate) Option<i64>);
+
+impl From<Int64GroupKey> for FusedGroupKey {
+    #[inline]
+    fn from(k: Int64GroupKey) -> Self {
+        Self::Int64(k.0)
+    }
+}
+
+impl MergeGroupKey for Int64GroupKey {
+    const STORES_HASH: bool = false;
+    const ZERO: Self = Self(None);
+
+    #[inline]
+    fn hash_key(self, _arena: &ByteArena, _hasher: &LocalByteHasher) -> u64 {
+        match self.0 {
+            Some(v) => mix_u64(v.cast_unsigned()),
+            None => NULL_KEY_HASH,
+        }
+    }
+
+    #[inline]
+    fn eq_key(self, other: Self, _arena: &ByteArena) -> bool {
+        self.0 == other.0
+    }
+
+    #[inline]
+    fn cmp_key(
+        self,
+        other: Self,
+        _arena: &ByteArena,
+        descending: bool,
+        nulls_first: bool,
+    ) -> Ordering {
+        cmp_option_sql(self.0, other.0, descending, nulls_first, |a, b| a.cmp(&b))
     }
 }
 
@@ -612,6 +726,30 @@ impl MergeGroupKey for FusedGroupKey {
             (Self::Str(Some(a)), Self::Str(Some(b))) => arena.eq_str(a, b),
             (Self::Empty, Self::Empty) | (Self::Str(None), Self::Str(None)) => true,
             _ => false,
+        }
+    }
+
+    #[inline]
+    fn cmp_key(
+        self,
+        other: Self,
+        arena: &ByteArena,
+        descending: bool,
+        nulls_first: bool,
+    ) -> Ordering {
+        match (self, other) {
+            (Self::Int64(a), Self::Int64(b)) => {
+                cmp_option_sql(a, b, descending, nulls_first, |x, y| x.cmp(&y))
+            }
+            (Self::UInt64(a), Self::UInt64(b)) => {
+                cmp_option_sql(a, b, descending, nulls_first, |x, y| x.cmp(&y))
+            }
+            (Self::Str(a), Self::Str(b)) => {
+                cmp_option_sql(a, b, descending, nulls_first, |x, y| {
+                    arena.as_bytes(x).cmp(arena.as_bytes(y))
+                })
+            }
+            _ => Ordering::Equal,
         }
     }
 }
@@ -1104,6 +1242,375 @@ impl<K: MergeGroupKey> MergedPartition<K> {
     }
 }
 
+/// Target aggregate column driving primary ordering in [`DistinctTopKSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired by planner Top-K pushdown on integration")
+)]
+pub(crate) enum DistinctTopKOrderBy {
+    /// Order by `distinct_counts[idx]` (`COUNT(DISTINCT col)`).
+    DistinctCount(usize),
+    /// Order by finalized `riders[idx]` (`COUNT(*)`, `COUNT(col)`, `SUM`, `AVG`, `MIN`, `MAX`).
+    Rider(usize),
+}
+
+/// Bounded Top-K ordering specification pushed into fused `COUNT(DISTINCT)` +
+/// rider merge (`Single`/`Final` mode only; never applied in `Partial` mode).
+///
+/// Feeds each completed radix partition's folded groups directly into a bounded
+/// per-partition Top-K heap of capacity `limit + offset`, immediately drops the
+/// full partition's group vector and reservation, merges the bounded
+/// per-partition heaps, and emits only the winning `<= limit` rows in exact SQL
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DistinctTopKSpec {
+    /// Maximum number of winning rows to emit (`LIMIT K`).
+    pub(crate) limit: usize,
+    /// Number of leading winning rows to skip (`OFFSET O`).
+    pub(crate) offset: usize,
+    /// Primary sort column (distinct count or ordinary rider aggregate).
+    pub(crate) order_by: DistinctTopKOrderBy,
+    /// Primary sort direction (`true` = `DESC`, `false` = `ASC`).
+    pub(crate) descending: bool,
+    /// Primary sort `NULLS FIRST` (`true`) vs `NULLS LAST` (`false`).
+    pub(crate) nulls_first: bool,
+    /// Optional secondary group-key tie-break `(descending, nulls_first)`.
+    /// `None` uses deterministic `(false, false)` (`key ASC NULLS LAST`).
+    pub(crate) key_tie_break: Option<(bool, bool)>,
+}
+
+impl DistinctTopKSpec {
+    /// Returns the total heap retention count `limit + offset` (saturated).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn keep_count(self) -> usize {
+        self.limit.saturating_add(self.offset)
+    }
+}
+
+/// Compares two [`RiderState`] values using finalized SQL semantics with
+/// `(descending, nulls_first)` ordering.
+#[inline]
+fn cmp_rider_state_sql(
+    a: &RiderState,
+    b: &RiderState,
+    descending: bool,
+    nulls_first: bool,
+) -> Ordering {
+    match (a, b) {
+        (RiderState::Count(va), RiderState::Count(vb)) => {
+            let ord = va.cmp(vb);
+            if descending { ord.reverse() } else { ord }
+        }
+        (
+            RiderState::SumI64 {
+                sum: sa,
+                has_value: ha,
+            },
+            RiderState::SumI64 {
+                sum: sb,
+                has_value: hb,
+            },
+        ) => cmp_option_sql(
+            ha.then_some(*sa),
+            hb.then_some(*sb),
+            descending,
+            nulls_first,
+            |x, y| x.cmp(&y),
+        ),
+        (
+            RiderState::SumU64 {
+                sum: sa,
+                has_value: ha,
+            },
+            RiderState::SumU64 {
+                sum: sb,
+                has_value: hb,
+            },
+        ) => cmp_option_sql(
+            ha.then_some(*sa),
+            hb.then_some(*sb),
+            descending,
+            nulls_first,
+            |x, y| x.cmp(&y),
+        ),
+        (
+            RiderState::SumF64 {
+                sum: sa,
+                has_value: ha,
+            },
+            RiderState::SumF64 {
+                sum: sb,
+                has_value: hb,
+            },
+        ) => cmp_option_sql(
+            ha.then_some(*sa),
+            hb.then_some(*sb),
+            descending,
+            nulls_first,
+            |x, y| x.total_cmp(&y),
+        ),
+        (RiderState::Avg { sum: sa, count: ca }, RiderState::Avg { sum: sb, count: cb }) => {
+            cmp_option_sql(
+                (*ca > 0).then(|| *sa / (*ca as f64)),
+                (*cb > 0).then(|| *sb / (*cb as f64)),
+                descending,
+                nulls_first,
+                |x, y| x.total_cmp(&y),
+            )
+        }
+        (
+            RiderState::MinI64 {
+                value: va,
+                has_value: ha,
+            },
+            RiderState::MinI64 {
+                value: vb,
+                has_value: hb,
+            },
+        )
+        | (
+            RiderState::MaxI64 {
+                value: va,
+                has_value: ha,
+            },
+            RiderState::MaxI64 {
+                value: vb,
+                has_value: hb,
+            },
+        ) => cmp_option_sql(
+            ha.then_some(*va),
+            hb.then_some(*vb),
+            descending,
+            nulls_first,
+            |x, y| x.cmp(&y),
+        ),
+        (
+            RiderState::MinU64 {
+                value: va,
+                has_value: ha,
+            },
+            RiderState::MinU64 {
+                value: vb,
+                has_value: hb,
+            },
+        )
+        | (
+            RiderState::MaxU64 {
+                value: va,
+                has_value: ha,
+            },
+            RiderState::MaxU64 {
+                value: vb,
+                has_value: hb,
+            },
+        ) => cmp_option_sql(
+            ha.then_some(*va),
+            hb.then_some(*vb),
+            descending,
+            nulls_first,
+            |x, y| x.cmp(&y),
+        ),
+        (
+            RiderState::MinF64 {
+                value: va,
+                has_value: ha,
+            },
+            RiderState::MinF64 {
+                value: vb,
+                has_value: hb,
+            },
+        )
+        | (
+            RiderState::MaxF64 {
+                value: va,
+                has_value: ha,
+            },
+            RiderState::MaxF64 {
+                value: vb,
+                has_value: hb,
+            },
+        ) => cmp_option_sql(
+            ha.then_some(*va),
+            hb.then_some(*vb),
+            descending,
+            nulls_first,
+            |x, y| x.total_cmp(&y),
+        ),
+        _ => Ordering::Equal,
+    }
+}
+
+/// Compares two [`MergedGroup`]s according to `spec` (`Ordering::Less` means
+/// `a` ranks earlier / better in the final SQL output than `b`).
+#[inline]
+#[must_use]
+pub(crate) fn cmp_merged_group<K: MergeGroupKey>(
+    a: &MergedGroup<K>,
+    b: &MergedGroup<K>,
+    spec: DistinctTopKSpec,
+    arena: &ByteArena,
+) -> Ordering {
+    let primary = match spec.order_by {
+        DistinctTopKOrderBy::DistinctCount(idx) => {
+            let ca = a.distinct_counts.get(idx).copied().unwrap_or(0);
+            let cb = b.distinct_counts.get(idx).copied().unwrap_or(0);
+            let ord = ca.cmp(&cb);
+            if spec.descending { ord.reverse() } else { ord }
+        }
+        DistinctTopKOrderBy::Rider(idx) => match (a.riders.get(idx), b.riders.get(idx)) {
+            (Some(ra), Some(rb)) => cmp_rider_state_sql(ra, rb, spec.descending, spec.nulls_first),
+            _ => Ordering::Equal,
+        },
+    };
+    if primary != Ordering::Equal {
+        return primary;
+    }
+    let (key_desc, key_nulls_first) = spec.key_tie_break.unwrap_or((false, false));
+    a.key.cmp_key(b.key, arena, key_desc, key_nulls_first)
+}
+
+/// Heap element wrapping one [`MergedGroup<K>`] ordered so the WORST current
+/// winner sits at the top of a max-[`BinaryHeap`] (`a < b` means `a` ranks
+/// earlier / better in SQL output order).
+struct TopKHeapEntry<'a, K: MergeGroupKey> {
+    /// Candidate merged group.
+    group: MergedGroup<K>,
+    /// Ordering specification shared across entries in the heap.
+    spec: DistinctTopKSpec,
+    /// Shared byte arena for string/binary group-key tie-breaking.
+    arena: &'a ByteArena,
+}
+
+impl<K: MergeGroupKey> PartialEq for TopKHeapEntry<'_, K> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl<K: MergeGroupKey> Eq for TopKHeapEntry<'_, K> {}
+
+impl<K: MergeGroupKey> PartialOrd for TopKHeapEntry<'_, K> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<K: MergeGroupKey> Ord for TopKHeapEntry<'_, K> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_merged_group(&self.group, &other.group, self.spec, self.arena)
+    }
+}
+
+/// Bounded Top-K max-heap retaining at most `spec.keep_count()` (`limit + offset`)
+/// winning [`MergedGroup<K>`]s while tracking exact retained heap bytes in `O(1)`.
+pub(crate) struct BoundedTopKHeap<'a, K: MergeGroupKey> {
+    /// Ordering specification (`limit`, `offset`, primary key, tie-break).
+    spec: DistinctTopKSpec,
+    /// Maximum number of winning groups retained (`limit + offset`).
+    keep: usize,
+    /// Shared byte arena for string/binary group-key tie-breaking.
+    arena: &'a ByteArena,
+    /// Max-heap whose top is the worst retained winner.
+    heap: BinaryHeap<TopKHeapEntry<'a, K>>,
+    /// Running sum of `MergedGroup::allocated_bytes` for all entries in `heap`.
+    group_bytes: usize,
+}
+
+impl<'a, K: MergeGroupKey> BoundedTopKHeap<'a, K> {
+    /// Estimates upfront heap container bytes required by [`Self::new`] so
+    /// callers can pre-admit the container allocation BEFORE constructing the
+    /// heap.
+    #[inline]
+    #[must_use]
+    pub(crate) fn initial_container_bytes(spec: DistinctTopKSpec) -> usize {
+        spec.keep_count()
+            .min(4_096)
+            .saturating_mul(size_of::<TopKHeapEntry<'a, K>>())
+    }
+
+    /// Creates an empty [`BoundedTopKHeap`] bounded to `spec.keep_count()`.
+    #[must_use]
+    pub(crate) fn new(spec: DistinctTopKSpec, arena: &'a ByteArena) -> Self {
+        let keep = spec.keep_count();
+        Self {
+            spec,
+            keep,
+            arena,
+            heap: BinaryHeap::with_capacity(keep.min(4_096)),
+            group_bytes: 0,
+        }
+    }
+
+    /// Offers `group` to this bounded heap, evicting the current worst winner
+    /// if the heap is full and `group` ranks strictly earlier.
+    #[inline]
+    pub(crate) fn offer(&mut self, group: MergedGroup<K>) {
+        if self.keep == 0 {
+            return;
+        }
+        if self.heap.len() < self.keep {
+            self.group_bytes = self.group_bytes.saturating_add(group.allocated_bytes());
+            self.heap.push(TopKHeapEntry {
+                group,
+                spec: self.spec,
+                arena: self.arena,
+            });
+            return;
+        }
+        if let Some(mut worst) = self.heap.peek_mut()
+            && cmp_merged_group(&group, &worst.group, self.spec, self.arena) == Ordering::Less
+        {
+            let old_bytes = worst.group.allocated_bytes();
+            let new_bytes = group.allocated_bytes();
+            self.group_bytes = self
+                .group_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            worst.group = group;
+        }
+    }
+
+    /// Estimates heap bytes currently retained by this bounded Top-K heap.
+    #[inline]
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.group_bytes.saturating_add(
+            self.heap
+                .capacity()
+                .saturating_mul(size_of::<TopKHeapEntry<'a, K>>()),
+        )
+    }
+
+    /// Consumes this heap and returns all retained `<= limit + offset` groups
+    /// in exact SQL output order.
+    #[must_use]
+    pub(crate) fn into_sorted_groups(self) -> Vec<MergedGroup<K>> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|e| e.group)
+            .collect()
+    }
+
+    /// Consumes this heap, sorts retained winners into exact SQL output order,
+    /// skips `spec.offset`, and returns at most `spec.limit` winning groups.
+    #[must_use]
+    pub(crate) fn into_final_groups(self) -> Vec<MergedGroup<K>> {
+        let offset = self.spec.offset;
+        let limit = self.spec.limit;
+        self.into_sorted_groups()
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect()
+    }
+}
+
 /// Shared immutable context for merging one radix partition.
 pub(crate) struct PartitionMergeContext<'a> {
     /// Ordinary rider aggregate kinds.
@@ -1125,6 +1632,10 @@ pub(crate) struct PartitionMergeContext<'a> {
     pub(crate) max_dedup_threads: usize,
     /// Optional query cancellation token checked across merge and dedup granules.
     pub(crate) cancel: Option<&'a CancellationToken>,
+    /// Optional Top-K ordering contract applied during `Single`/`Final` merge
+    /// so each completed sub-bucket/partition retains at most `limit + offset`
+    /// winning groups. Ignored in `Partial` mode.
+    pub(crate) top_k: Option<DistinctTopKSpec>,
 }
 
 /// Merges one radix partition's rider chunks and co-routed `COUNT(DISTINCT)`
@@ -1170,6 +1681,31 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
     }
 
     let collect_values = ctx.mode.is_partial();
+    let effective_top_k = if collect_values { None } else { ctx.top_k };
+    if let Some(tk) = effective_top_k
+        && tk.limit == 0
+    {
+        // Drain ingest reservations for skipped chunks and return empty.
+        let freed: usize = rider_chunks
+            .iter()
+            .map(RiderChunk::allocated_bytes)
+            .sum::<usize>()
+            .saturating_add(
+                distinct_chunks
+                    .iter()
+                    .map(|(_, c)| c.allocated_bytes())
+                    .sum(),
+            );
+        drop(rider_chunks);
+        drop(distinct_chunks);
+        if let Some(ingest) = ctx.ingest_res {
+            ingest.release(freed);
+        }
+        return Ok(MergedPartition {
+            groups: Vec::new(),
+            reservations: vec![tracked],
+        });
+    }
 
     if total_rows <= direct_threshold {
         let init_cap = total_rows.min(16_384);
@@ -1201,9 +1737,23 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         apply_distinct_chunks(&mut table, distinct_chunks, ctx, &mut tracked, 0)?;
         let out = table.try_drain_groups(&mut tracked, 0, ctx.cancel)?;
         drop(table);
-        tracked.sync_exact(merged_groups_bytes(&out))?;
+        let final_groups = if let Some(tk) = effective_top_k {
+            tracked.try_grow_to(
+                tracked
+                    .reserved_bytes()
+                    .saturating_add(BoundedTopKHeap::<K>::initial_container_bytes(tk)),
+            )?;
+            let mut heap = BoundedTopKHeap::new(tk, ctx.arena);
+            for g in out {
+                heap.offer(g);
+            }
+            heap.into_sorted_groups()
+        } else {
+            out
+        };
+        tracked.sync_exact(merged_groups_bytes(&final_groups))?;
         return Ok(MergedPartition {
-            groups: out,
+            groups: final_groups,
             reservations: vec![tracked],
         });
     }
@@ -1267,6 +1817,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             ingest_res: None,
             max_dedup_threads: 1,
             cancel: Some(&local_cancel),
+            top_k: effective_top_k,
         };
         let worker_results: Vec<DataFusionResult<(Vec<MergedGroup<K>>, TrackedReservation)>> =
             std::thread::scope(|s| {
@@ -1288,6 +1839,15 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                     sub_ctx.num_distincts,
                                     collect_values,
                                 );
+                                let mut local_heap = match effective_top_k {
+                                    Some(tk) => {
+                                        w_tracked.try_grow_to(
+                                            BoundedTopKHeap::<K>::initial_container_bytes(tk),
+                                        )?;
+                                        Some(BoundedTopKHeap::new(tk, sub_ctx.arena))
+                                    }
+                                    None => None,
+                                };
                                 let mut local_groups = Vec::new();
                                 let mut local_groups_bytes = 0usize;
                                 loop {
@@ -1346,9 +1906,16 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                             local_groups_bytes,
                                             sub_ctx.cancel,
                                         )?;
-                                        local_groups_bytes = local_groups_bytes
-                                            .saturating_add(merged_groups_bytes(&drained));
-                                        local_groups.extend(drained);
+                                        if let Some(ref mut heap) = local_heap {
+                                            for g in drained {
+                                                heap.offer(g);
+                                            }
+                                            local_groups_bytes = heap.allocated_bytes();
+                                        } else {
+                                            local_groups_bytes = local_groups_bytes
+                                                .saturating_add(merged_groups_bytes(&drained));
+                                            local_groups.extend(drained);
+                                        }
                                     }
                                     if bucket_bytes > 0 {
                                         let mut guard = sb_tracked.lock().map_err(|_| {
@@ -1363,6 +1930,9 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                     }
                                 }
                                 drop(table);
+                                if let Some(heap) = local_heap {
+                                    local_groups = heap.into_sorted_groups();
+                                }
                                 w_tracked.sync_exact(merged_groups_bytes(&local_groups))?;
                                 Ok((local_groups, w_tracked))
                             })();
@@ -1389,6 +1959,28 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             DataFusionError::Execution("merge sub-bucket reservation lock poisoned".to_owned())
         })?;
         tracked.sync_exact(0)?;
+
+        if let Some(tk) = effective_top_k {
+            tracked.try_grow_to(BoundedTopKHeap::<K>::initial_container_bytes(tk))?;
+            let mut merged_heap = BoundedTopKHeap::new(tk, ctx.arena);
+            let mut worker_reservations = Vec::with_capacity(worker_results.len());
+            for res in worker_results {
+                let (groups, w_res) = res?;
+                for g in groups {
+                    merged_heap.offer(g);
+                }
+                if w_res.reserved_bytes() > 0 {
+                    worker_reservations.push(w_res);
+                }
+            }
+            let out_groups = merged_heap.into_sorted_groups();
+            tracked.sync_exact(merged_groups_bytes(&out_groups))?;
+            drop(worker_reservations);
+            return Ok(MergedPartition {
+                groups: out_groups,
+                reservations: vec![tracked],
+            });
+        }
 
         let mut all_groups = Vec::new();
         let mut worker_reservations = Vec::with_capacity(worker_results.len());
@@ -1418,9 +2010,20 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         ingest_res: None,
         max_dedup_threads: ctx.max_dedup_threads,
         cancel: ctx.cancel,
+        top_k: effective_top_k,
     };
 
     let mut table = MergeTable::new(ctx.rider_kinds, ctx.num_distincts, collect_values);
+    let mut serial_heap = match effective_top_k {
+        Some(tk) => {
+            tracked.try_grow_to(
+                remaining_bucket_bytes
+                    .saturating_add(BoundedTopKHeap::<K>::initial_container_bytes(tk)),
+            )?;
+            Some(BoundedTopKHeap::new(tk, ctx.arena))
+        }
+        None => None,
+    };
     let mut all_groups = Vec::new();
     let mut all_groups_bytes = 0usize;
     for bucket in buckets.drain(..) {
@@ -1463,8 +2066,15 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             base_bytes,
         )?;
         let drained = table.try_drain_groups(&mut tracked, base_bytes, scattered_ctx.cancel)?;
-        all_groups_bytes = all_groups_bytes.saturating_add(merged_groups_bytes(&drained));
-        all_groups.extend(drained);
+        if let Some(ref mut heap) = serial_heap {
+            for g in drained {
+                heap.offer(g);
+            }
+            all_groups_bytes = heap.allocated_bytes();
+        } else {
+            all_groups_bytes = all_groups_bytes.saturating_add(merged_groups_bytes(&drained));
+            all_groups.extend(drained);
+        }
         remaining_bucket_bytes = remaining_bucket_bytes.saturating_sub(bucket_bytes);
         tracked.sync(
             remaining_bucket_bytes
@@ -1473,6 +2083,9 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         )?;
     }
     drop(table);
+    if let Some(heap) = serial_heap {
+        all_groups = heap.into_sorted_groups();
+    }
     tracked.sync_exact(merged_groups_bytes(&all_groups))?;
     Ok(MergedPartition {
         groups: all_groups,

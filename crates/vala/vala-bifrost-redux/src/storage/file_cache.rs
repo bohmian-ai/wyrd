@@ -333,6 +333,28 @@ impl FlatDict {
         usize::try_from(end.checked_sub(start)?).ok()
     }
 
+    /// Computes per-entry 64-bit hashes using the canonical fused byte hasher
+    /// (`LocalByteHasher::with_seed(BYTE_HASHER_SEED)`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::len`] exceeds `u32::MAX` (unreachable because offsets
+    /// are indexed by `u32`).
+    #[must_use]
+    pub fn compute_entry_hashes(&self) -> Box<[u64]> {
+        let hasher = datafusion::common::hash_utils::LocalByteHasher::with_seed(
+            crate::oracle::fused::keys::strings::BYTE_HASHER_SEED,
+        );
+        let len = self.len();
+        let mut hashes = Vec::with_capacity(len);
+        for idx in 0..len {
+            let code = u32::try_from(idx).expect("FlatDict entry index fits in u32");
+            let bytes = self.get_bytes(code).unwrap_or(&[]);
+            hashes.push(hasher.hash_bytes(bytes));
+        }
+        hashes.into_boxed_slice()
+    }
+
     /// Estimates retained heap bytes for this flat dictionary.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
@@ -388,6 +410,18 @@ impl RetainedFlatDict {
     pub fn as_cached(&self) -> Option<&Arc<ChargedEntry<FlatDict>>> {
         match self {
             Self::Cached(entry) => Some(entry),
+            Self::Uncached(_) => None,
+        }
+    }
+
+    /// Returns the lazily cached per-entry 64-bit hash slice when this
+    /// dictionary is cache-resident in [`ImmutableFileCache`], or `None` when
+    /// uncached.
+    #[inline]
+    #[must_use]
+    pub fn entry_hashes(&self) -> Option<&[u64]> {
+        match self {
+            Self::Cached(entry) => Some(entry.entry_hashes()),
             Self::Uncached(_) => None,
         }
     }
@@ -722,6 +756,9 @@ struct ChargedEntryCore<V> {
     retained_bytes: usize,
     /// Pool reservation released only when the final `Arc` drops.
     reservation: Option<MetadataReservation>,
+    /// Lazily computed per-entry 64-bit hashes for [`FlatDict`] entries,
+    /// shared across all borrowers and zero-copy leaf views.
+    entry_hashes: OnceLock<Box<[u64]>>,
 }
 
 /// Cached payload coupled with its borrower-held [`MetadataReservation`].
@@ -751,6 +788,7 @@ impl<V> ChargedEntry<V> {
                 value,
                 retained_bytes,
                 reservation,
+                entry_hashes: OnceLock::new(),
             }),
             flat_dict_views: FlatDictVarBinViews::default(),
         }
@@ -772,6 +810,30 @@ impl<V> ChargedEntry<V> {
     #[must_use]
     pub fn is_reserved(&self) -> bool {
         self.core.reservation.is_some()
+    }
+}
+
+impl ChargedEntry<FlatDict> {
+    /// Returns the lazily computed per-entry 64-bit hashes for this cached
+    /// [`FlatDict`], initializing them once per cache entry using
+    /// [`FlatDict::compute_entry_hashes`].
+    #[inline]
+    #[must_use]
+    pub fn entry_hashes(&self) -> &[u64] {
+        self.core
+            .entry_hashes
+            .get_or_init(|| self.core.value.compute_entry_hashes())
+    }
+
+    /// Returns the heap bytes currently retained by the initialized
+    /// [`Self::entry_hashes`] table (`0` before first access).
+    #[inline]
+    #[must_use]
+    pub fn entry_hashes_bytes(&self) -> usize {
+        self.core
+            .entry_hashes
+            .get()
+            .map_or(0, |h| h.len().saturating_mul(size_of::<u64>()))
     }
 }
 
@@ -3887,5 +3949,79 @@ mod tests {
         assert!(freed >= 200 << 10);
         let (resident_after, _) = cache.accounted_bytes();
         assert_eq!(resident_after, resident_before - freed);
+    }
+
+    /// Verifies [`ChargedEntry<FlatDict>::entry_hashes`] lazily computes exact
+    /// canonical 64-bit hashes once, shares the same slice across clones and
+    /// zero-copy `VarBinArray` leaf views, and reports its retained byte size.
+    #[test]
+    fn flat_dict_entry_hashes_cached_and_shared_across_views() {
+        use super::{
+            DType, Nullability, RetainedFlatDict, extract_retained_flat_dict,
+            varbin_array_from_retained_flat_dict,
+        };
+
+        let cache = ImmutableFileCache::new(1 << 20, None);
+        let key = FlatDictKey {
+            tenant_id: tenant(),
+            object: ObjectIdentity::from_path("warehouse/hits/hash_cache.vortex", None),
+            col_id: 11,
+            dict_slice_id: 0,
+        };
+        let entries = ["", "https://example.com/a", "https://example.com/b"];
+        let mut offsets = vec![0_u32];
+        let mut bytes = Vec::new();
+        for s in &entries {
+            bytes.extend_from_slice(s.as_bytes());
+            offsets.push(u32::try_from(bytes.len()).expect("offset fits u32"));
+        }
+        let outcome = cache
+            .get_or_insert_flat_dict_cancellable(key, 512, None, || {
+                Ok::<_, ()>(FlatDict {
+                    offsets: vortex::buffer::Buffer::from(offsets),
+                    bytes,
+                    is_sorted: true,
+                    empty_code: Some(0),
+                    is_binary: false,
+                })
+            })
+            .expect("insert flat dict");
+        let CacheOutcome::Cached(entry) = outcome else {
+            panic!("expected cached FlatDict");
+        };
+        assert_eq!(
+            entry.entry_hashes_bytes(),
+            0,
+            "entry_hashes must remain uninitialized until first access"
+        );
+
+        let hashes = entry.entry_hashes();
+        assert_eq!(hashes.len(), entries.len());
+        assert_eq!(
+            entry.entry_hashes_bytes(),
+            entries.len() * size_of::<u64>(),
+            "entry_hashes_bytes must account for initialized hash slice"
+        );
+        let hasher = datafusion::common::hash_utils::LocalByteHasher::with_seed(
+            crate::oracle::fused::keys::strings::BYTE_HASHER_SEED,
+        );
+        for (idx, s) in entries.iter().enumerate() {
+            assert_eq!(hashes[idx], hasher.hash_bytes(s.as_bytes()));
+        }
+
+        // Zero-copy VarBinArray leaf views extracted via `extract_retained_flat_dict`
+        // must share the exact same `entry_hashes` slice pointer without recomputing.
+        let retained = RetainedFlatDict::Cached(Arc::clone(&entry));
+        let vb =
+            varbin_array_from_retained_flat_dict(retained, DType::Utf8(Nullability::NonNullable));
+        let extracted = extract_retained_flat_dict(&vb).expect("extract retained flat dict");
+        let extracted_hashes = extracted
+            .entry_hashes()
+            .expect("cached extracted view must expose entry_hashes");
+        assert_eq!(
+            hashes.as_ptr(),
+            extracted_hashes.as_ptr(),
+            "cached leaf view must share exact entry_hashes allocation"
+        );
     }
 }

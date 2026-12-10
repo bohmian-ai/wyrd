@@ -230,6 +230,22 @@ fn is_high_cardinality_fixed_type(dt: &DataType) -> bool {
     )
 }
 
+/// Returns `true` when `dt` is a 64-bit high-cardinality fixed-width primitive
+/// (`Int64`/`UInt64`/`Date64`/`Timestamp`) suitable for uncosted Pass-1
+/// singleton elimination on `FixedPlusStr` shapes (such as `UserID + SearchPhrase`)
+/// when per-column NDV statistics are absent.
+#[inline]
+fn is_wide_high_cardinality_fixed_type(dt: &DataType) -> bool {
+    matches!(
+        logical_key_type(dt),
+        DataType::Int64 | DataType::UInt64 | DataType::Date64 | DataType::Timestamp(_, _)
+    )
+}
+
+/// Minimum estimated input row count required before admitting a `FixedPlusStr`
+/// shape into two-pass execution without explicit per-column NDV statistics.
+const FIXED_PLUS_STR_MIN_ESTIMATED_ROWS: usize = 10_000;
+
 /// Returns the fixed-width bit size of a non-variable-length key type (used to
 /// detect shapes already handled by single-pass `FixedPlusStr` in
 /// `VortexAggregateExec`).
@@ -334,7 +350,10 @@ pub(crate) struct TwoPassCostInput<'a> {
 /// - All group keys are fixed-width primitives (single-pass packed fixed-key
 ///   `VortexAggregateExec` is strictly cheaper than two scans).
 /// - The group keys fit single-pass `FixedPlusStr` (fixed-width key(s) fitting
-///   in `<= 128` bits plus a single variable-length column).
+///   in `<= 128` bits plus a single variable-length column) and neither
+///   explicit NDV/row statistics nor a large-scan 64-bit high-cardinality fixed
+///   key (`UserID`, `Int64`/`UInt64`/`Date64`/`Timestamp`) establishes that
+///   Pass-1 singleton elimination pays for the second scan.
 /// - Known row/NDV/null/retention statistics show Pass 1 cannot eliminate
 ///   enough rows to pay for the second scan.
 /// - Known `memory_budget_bytes` cannot fit the minimum Pass-1 admission and
@@ -372,9 +391,13 @@ pub(crate) fn select_profitable_scalar_key_with_cost(
     }
 
     // Single variable-length key + fixed-width key(s) fitting in `FixedPlusStr`
-    // (<= 128 bits, e.g., Q14, Q16): single-pass `VortexAggregateExec` handles
-    // empty strings and dictionaries in one pass without a second scan.
-    if varlen_count == 1 && all_non_varlen_fit_fixed && fixed_bits <= 128 {
+    // (<= 128 bits, e.g., Q14, Q16): single-pass `VortexAggregateExec` is
+    // cheaper on small/uncosted scans and low-cardinality keys (e.g., Q14
+    // `SearchEngineID + SearchPhrase`), whereas high-cardinality 64-bit keys
+    // (e.g., Q16 `UserID + SearchPhrase`) or NDV-proven shapes benefit from
+    // Pass-1 singleton elimination before materializing the variable-length key.
+    let is_fixed_plus_str = varlen_count == 1 && all_non_varlen_fit_fixed && fixed_bits <= 128;
+    if is_fixed_plus_str && input.estimated_rows.is_none() {
         return Err(TwoPassDeclineReason::UnprofitableShape);
     }
 
@@ -406,6 +429,18 @@ pub(crate) fn select_profitable_scalar_key_with_cost(
         let other_varlen = varlen_count.saturating_sub(usize::from(is_varlen));
         if other_varlen == 0 {
             return None;
+        }
+        if is_fixed_plus_str && col.distinct_count.is_none() {
+            // Without NDV statistics, only admit 64-bit high-cardinality fixed
+            // keys (e.g., Q16 `UserID`) on sufficiently large scans; narrower
+            // 32-bit fixed keys (e.g., Q14 `SearchEngineID`) stay on single-pass
+            // `FixedPlusStr` unless NDV proves singleton elimination pays.
+            let est_rows = input.estimated_rows?;
+            if est_rows < FIXED_PLUS_STR_MIN_ESTIMATED_ROWS
+                || !is_wide_high_cardinality_fixed_type(&col.data_type)
+            {
+                return None;
+            }
         }
 
         // Fixed-width prepared tiles are cheaper per row in Pass 1 than varlen
@@ -1901,6 +1936,121 @@ mod tests {
                 memory_budget_bytes: Some(64 * 1024),
             }),
             Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+    }
+
+    /// Verifies `FixedPlusStr` (`Q16` `UserID: Int64 + SearchPhrase: Utf8`)
+    /// admission when high-cardinality singleton elimination pays, while
+    /// preserving conservative declines for small/uncosted scans, low-NDV
+    /// distributions, and narrow low-cardinality fixed keys (`Q14`).
+    #[test]
+    fn fixed_plus_str_admits_high_cardinality_q16_and_declines_q14_and_low_ndv() {
+        let q16_uncosted_ndv = [
+            TwoPassColumnCostInput::from_data_type(DataType::Int64),
+            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
+        ];
+        // Large scan without NDV stats (Q16 on 100M rows) -> admits Int64 UserID (pos 0).
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &q16_uncosted_ndv,
+                pinned_scalar_pos: None,
+                retention_bound: 10,
+                estimated_rows: Some(100_000_000),
+                has_filter: false,
+                memory_budget_bytes: None,
+            }),
+            Ok(0)
+        );
+        // Tiny scan without NDV stats -> declines to single-pass FixedPlusStr.
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &q16_uncosted_ndv,
+                pinned_scalar_pos: None,
+                retention_bound: 10,
+                estimated_rows: Some(500),
+                has_filter: false,
+                memory_budget_bytes: None,
+            }),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+        // Explicit high-NDV Q16 -> admits Int64 UserID (pos 0).
+        let q16_high_ndv = [
+            TwoPassColumnCostInput {
+                data_type: DataType::Int64,
+                distinct_count: Some(90_000),
+                null_count: Some(0),
+                avg_byte_width: 8,
+            },
+            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
+        ];
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &q16_high_ndv,
+                pinned_scalar_pos: None,
+                retention_bound: 10,
+                estimated_rows: Some(100_000),
+                has_filter: false,
+                memory_budget_bytes: Some(64 * 1024 * 1024),
+            }),
+            Ok(0)
+        );
+        // Explicit low-NDV Q16 -> declines (all keys repeat heavily).
+        let q16_low_ndv = [
+            TwoPassColumnCostInput {
+                data_type: DataType::Int64,
+                distinct_count: Some(500),
+                null_count: Some(0),
+                avg_byte_width: 8,
+            },
+            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
+        ];
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &q16_low_ndv,
+                pinned_scalar_pos: None,
+                retention_bound: 10,
+                estimated_rows: Some(100_000),
+                has_filter: false,
+                memory_budget_bytes: Some(64 * 1024 * 1024),
+            }),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+        // Q14 (SearchEngineID: Int32, SearchPhrase: Utf8) without NDV stats -> declines.
+        let q14_int32 = [
+            TwoPassColumnCostInput::from_data_type(DataType::Int32),
+            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
+        ];
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &q14_int32,
+                pinned_scalar_pos: None,
+                retention_bound: 10,
+                estimated_rows: Some(100_000_000),
+                has_filter: true,
+                memory_budget_bytes: None,
+            }),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+        // Int32 + Utf8 with explicit high-NDV stats proving profitability -> admits pos 0.
+        let int32_high_ndv = [
+            TwoPassColumnCostInput {
+                data_type: DataType::Int32,
+                distinct_count: Some(90_000),
+                null_count: Some(0),
+                avg_byte_width: 4,
+            },
+            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
+        ];
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &int32_high_ndv,
+                pinned_scalar_pos: None,
+                retention_bound: 10,
+                estimated_rows: Some(100_000),
+                has_filter: false,
+                memory_budget_bytes: Some(64 * 1024 * 1024),
+            }),
+            Ok(0)
         );
     }
 

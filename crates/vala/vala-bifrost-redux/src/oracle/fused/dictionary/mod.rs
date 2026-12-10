@@ -340,13 +340,22 @@ fn slice_validity(validity: &Validity, start: usize, len: usize) -> DataFusionRe
 /// Resolves an unwrapped Vortex dictionary `values` array into a zero-copy
 /// [`DictValuesSlice`], returning `Ok(None)` for non-string/binary value types.
 ///
+/// When a compressed string/binary dictionary (`OnPair` / `FSST`) is bound on a
+/// [`vortex::session::VortexSession`] carrying a node-wide
+/// [`crate::storage::DecodedOnPairCache`], looks up or populates the cached
+/// decoded dictionary (preferring a single-owner [`crate::storage::file_cache::FlatDict`]
+/// in [`crate::storage::file_cache::ImmutableFileCache`]) so warm queries reuse
+/// cached decoded dictionaries without re-decompressing payloads.
+///
 /// # Errors
 ///
-/// Returns [`DataFusionError::External`] if Vortex fails to execute the
-/// dictionary values into a [`VarBinViewArray`] or materialize its validity mask.
+/// Returns [`DataFusionError::Execution`] if `cancel` is triggered while
+/// waiting on a cache leader, or [`DataFusionError::External`] if Vortex fails
+/// to decode the dictionary values or materialize their validity mask.
 fn resolve_dict_values_slice(
     values: &VortexArrayRef,
     ctx: &mut ExecutionCtx,
+    cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<Option<DictValuesSlice>> {
     if let Some(retained) = extract_retained_flat_dict(values) {
         Ok(Some(DictValuesSlice::Flat(retained)))
@@ -364,6 +373,20 @@ fn resolve_dict_values_slice(
         values.dtype(),
         vortex::dtype::DType::Utf8(_) | vortex::dtype::DType::Binary(_)
     ) {
+        if let Some(onpair_cache) =
+            crate::oracle::vortex_scan::session_decoded_onpair_cache(ctx.session())
+        {
+            let cached =
+                onpair_cache.get_or_decode_varbinview_with_context(values, ctx, None, cancel)?;
+            if let Some(retained) = cached.retained_flat_dict() {
+                return Ok(Some(DictValuesSlice::Flat(retained.clone())));
+            }
+            let validity = cached.validity_mask(ctx)?;
+            return Ok(Some(DictValuesSlice::VarBinView {
+                values: cached.array().clone(),
+                validity,
+            }));
+        }
         let vbv_owned = values
             .clone()
             .execute::<VarBinViewArray>(ctx)
@@ -514,7 +537,8 @@ pub(crate) fn consume_dict_scan_batch(
                             }
                             true
                         } else {
-                            let dict_slice = resolve_dict_values_slice(&values, scan_ctx.ctx)?;
+                            let dict_slice =
+                                resolve_dict_values_slice(&values, scan_ctx.ctx, scan_ctx.cancel)?;
                             if let Some(dict_slice) = dict_slice {
                                 let same_identity =
                                     scan_ctx.dict_state.bound.as_ref().is_some_and(|b| {
@@ -940,7 +964,7 @@ mod tests {
             VarBinViewArray::from_iter_str((0..64).map(|i| format!("k{i:02}"))).into_array();
         let next_vals =
             VarBinViewArray::from_iter_str((0..100).map(|i| format!("m{i:02}"))).into_array();
-        let next_owned_bytes = super::resolve_dict_values_slice(&next_vals, &mut ctx)
+        let next_owned_bytes = super::resolve_dict_values_slice(&next_vals, &mut ctx, None)
             .expect("resolve next")
             .expect("some dict slice")
             .owned_heap_bytes();
@@ -1115,7 +1139,7 @@ mod tests {
         //     elements = `+16` bytes) on the EXACT SAME bound dictionary
         //     (`fast_same_dict == true`, so 0 dictionary header growth and 0
         //     `cnt` growth).
-        let small_owned_bytes = super::resolve_dict_values_slice(&small_vals, &mut ctx)
+        let small_owned_bytes = super::resolve_dict_values_slice(&small_vals, &mut ctx, None)
             .expect("resolve small")
             .expect("some small slice")
             .owned_heap_bytes();
@@ -1396,5 +1420,104 @@ mod tests {
         reg.clear_retain_capacity();
         assert_eq!(reg.varbinview_bytes(), 0);
         assert!(reg.allocated_bytes() < expected_owned);
+    }
+
+    /// Verifies [`resolve_dict_values_slice`] routes compressed (`OnPair`)
+    /// string dictionaries carrying storage provenance through the
+    /// [`crate::storage::DecodedOnPairCache`] + [`crate::storage::file_cache::ImmutableFileCache`]
+    /// attached to `VortexSession`, admitting a single-owner `FlatDict` on miss
+    /// and reusing it with zero re-decompression on warm calls.
+    #[test]
+    fn resolve_dict_values_slice_reuses_decoded_onpair_cache_for_compressed_dicts() {
+        use vortex::array::buffer::BufferHandle;
+        use vortex::buffer::ByteBuffer;
+        use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
+
+        use crate::oracle::vortex_scan::with_session_decoded_onpair_cache;
+        use crate::storage::file_cache::{ImmutableFileCache, ObjectIdentity, path_hash_of};
+        use crate::storage::{DecodedOnPairCache, SegmentExternalOwner, SegmentIdentity};
+
+        let file_cache = Arc::new(ImmutableFileCache::new(16 << 20, None));
+        let onpair_cache = Arc::new(
+            DecodedOnPairCache::new(16 << 20, None)
+                .with_immutable_file_cache(Arc::clone(&file_cache)),
+        );
+        let obj = ObjectIdentity::from_path("warehouse/hits/onpair_dict_test.vortex", None);
+        onpair_cache.register_dict_slices(&[((obj, 7), (42, 0))]);
+
+        let mut session = vortex::session::VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        session = with_session_decoded_onpair_cache(session, Arc::clone(&onpair_cache));
+        let mut ctx = session.create_execution_ctx();
+
+        let strings: Vec<String> = (0..128)
+            .map(|i| format!("https://cache-hit.example.com/resource/item/{i:04}/payload"))
+            .collect();
+        let vbv = VarBinViewArray::from_iter_str(strings.iter().map(String::as_str)).into_array();
+        let raw_onpair =
+            vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut ctx)
+                .expect("compress onpair")
+                .into_array();
+        let view = raw_onpair.as_opt::<OnPair>().expect("onpair array");
+        let seg_id = SegmentIdentity {
+            tenant_id: wyrd_spec::DataTenantId::new_v7(),
+            object: obj,
+            segment_id: 7,
+        };
+        let path_hash = path_hash_of("warehouse/hits/onpair_dict_test.vortex");
+        let tag_buf = |bytes: &[u8]| {
+            SegmentExternalOwner::tag_buffer(ByteBuffer::copy_from(bytes), seg_id, path_hash)
+        };
+        let tagged_dict_bytes = BufferHandle::new_host(tag_buf(view.dict_bytes().as_slice()));
+        let mut tag_prim = |child: &vortex::array::ArrayRef| -> vortex::array::ArrayRef {
+            let prim = child
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)
+                .expect("execute primitive child");
+            let tagged = tag_buf(prim.buffer_handle().as_host().as_slice());
+            PrimitiveArray::from_byte_buffer(tagged, prim.ptype(), Validity::NonNullable)
+                .into_array()
+        };
+        let compressed = OnPair::try_new(
+            view.dtype().clone(),
+            tagged_dict_bytes,
+            tag_prim(view.dict_offsets()),
+            tag_prim(view.codes()),
+            tag_prim(view.codes_offsets()),
+            tag_prim(view.uncompressed_lengths()),
+            view.array().validity().expect("validity"),
+        )
+        .expect("rebuild tagged onpair")
+        .into_array();
+
+        // First resolve builds and admits FlatDict into ImmutableFileCache (1 build).
+        let first = super::resolve_dict_values_slice(&compressed, &mut ctx, None)
+            .expect("first resolve")
+            .expect("string dictionary resolves");
+        assert!(
+            first.entry_hashes().is_some(),
+            "ImmutableFileCache-backed OnPair decode must produce cached FlatDict with entry_hashes"
+        );
+        assert_eq!(file_cache.dict_hot_path_stats().flat_dict_builds, 1);
+
+        // Second resolve on the same compressed values hits ImmutableFileCache
+        // with zero additional FlatDict builds and identical slice identity.
+        let second = super::resolve_dict_values_slice(&compressed, &mut ctx, None)
+            .expect("second resolve")
+            .expect("string dictionary resolves on warm hit");
+        let hot_stats = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            hot_stats.flat_dict_builds, 1,
+            "warm resolve must reuse cached FlatDict without re-decompressing OnPair"
+        );
+        assert!(
+            hot_stats.flat_dict_hits >= 1,
+            "warm resolve must record an ImmutableFileCache FlatDict hit"
+        );
+        assert_eq!(first.identity_key(), second.identity_key());
+        assert_eq!(
+            second.get_opt_bytes(7).expect("valid code"),
+            Some(strings[7].as_bytes())
+        );
     }
 }

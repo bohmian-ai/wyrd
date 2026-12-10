@@ -13,9 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use skald_providers::{ProviderError, ProviderStream};
 use skald_runtime::{Provider, ProviderRegistry, SkaldRuntimeError};
-use skald_spec::{
-    NativeCompactionResult, Prompt, ProviderName, ProviderRequest, ProviderResponse,
-};
+use skald_spec::{NativeCompactionResult, Prompt, ProviderName, ProviderRequest, ProviderResponse};
 use tokio_util::sync::CancellationToken;
 use wyrd_spec::gateway::ModelRef;
 use wyrd_spec::ids::{ModelId, ProviderDeploymentName};

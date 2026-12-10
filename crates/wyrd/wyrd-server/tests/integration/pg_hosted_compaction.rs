@@ -21,7 +21,9 @@ use skald_agent::{
     Agent, CompactionMethod, Journal, JournalError, JournalEvent, RunConfig, SessionError,
     SessionId, SessionMemory, SessionTurn, WyrdGatewayCall, WyrdGatewayCaller,
 };
-use skald_prompt::{OpenAiChatOptions, OpenAiResponsesOptions, Prompt, openai_chat, openai_responses};
+use skald_prompt::{
+    OpenAiChatOptions, OpenAiResponsesOptions, Prompt, openai_chat, openai_responses,
+};
 use skald_providers::ProviderError;
 use skald_runtime::ProviderRegistry;
 use skald_spec::wire::common::TokenUsage;
@@ -30,12 +32,10 @@ use skald_spec::wire::openai_chat::{
     OpenAiMessageContent, OpenAiToolCall, OpenAiToolFunctionCall, OpenAiUsage,
 };
 use skald_spec::wire::openai_responses::{
-    OpenAiFunctionCallOutput, OpenAiResponseContentPart, OpenAiResponseItem,
-    OpenAiResponsesInput, OpenAiResponsesResponse, OpenAiResponsesSettings,
+    OpenAiFunctionCallOutput, OpenAiResponseContentPart, OpenAiResponseItem, OpenAiResponsesInput,
+    OpenAiResponsesResponse, OpenAiResponsesSettings,
 };
-use skald_spec::{
-    MessageNum, NativeCompactionResult, ProviderRequest, ProviderResponse,
-};
+use skald_spec::{MessageNum, NativeCompactionResult, ProviderRequest, ProviderResponse};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use vala_verify::blocks::{
@@ -88,12 +88,10 @@ const VISIBLE: Duration = Duration::from_secs(60);
 const EXPERIMENT: &str = "churn_compaction_journey";
 
 /// Valid 1x1 PNG (Run A ROC plot — red pixel).
-const ROC_A_PNG_B64: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+const ROC_A_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
 /// Valid 1x1 PNG (Run B decoy ROC plot — blue pixel, distinct bytes from Run A).
-const ROC_B_PNG_B64: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg==";
+const ROC_B_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg==";
 
 /// Run A multi-page prediction table CSV (6 rows so limit=2 yields pages 1 and 2).
 const PREDICTIONS_A_CSV: &str = "\
@@ -140,12 +138,7 @@ fn client(base_url: &str, jwt: &str) -> WyrdClient {
 ///
 /// # Panics
 /// Panics when writing fixture files or declaring the Artifact fails.
-async fn declare_run_artifact(
-    cards: &Cards,
-    name: &str,
-    png_b64: &str,
-    csv: &str,
-) -> CardRef {
+async fn declare_run_artifact(cards: &Cards, name: &str, png_b64: &str, csv: &str) -> CardRef {
     let temp = tempfile::tempdir().expect("tempdir creates");
     let png = base64::engine::general_purpose::STANDARD
         .decode(png_b64)
@@ -265,11 +258,7 @@ impl SessionMemory for RecordingSession {
         Ok(turns[start..].to_vec())
     }
 
-    async fn append(
-        &self,
-        _session_id: &SessionId,
-        turn: SessionTurn,
-    ) -> Result<(), SessionError> {
+    async fn append(&self, _session_id: &SessionId, turn: SessionTurn) -> Result<(), SessionError> {
         self.turns.lock().expect("unpoisoned").push(turn);
         Ok(())
     }
@@ -299,7 +288,8 @@ impl PromptCardResolver for InlineOnlyRegistry {
 /// Dynamic scripted [`WyrdGatewayCaller`] whose response handler inspects each
 /// outgoing [`ProviderRequest`] so tests can follow real runtime cursors and
 /// verify actual media/table bytes delivered to the model.
-type CallHandler = Box<dyn FnMut(&ProviderRequest) -> Result<ProviderResponse, ProviderError> + Send>;
+type CallHandler =
+    Box<dyn FnMut(&ProviderRequest) -> Result<ProviderResponse, ProviderError> + Send>;
 
 /// Scripted [`WyrdGatewayCaller`] supporting both normal calls and native
 /// compaction through [`WyrdGatewayCaller::compact`].
@@ -639,10 +629,7 @@ async fn scenario_6_inspect_a_compact_recover_reread_a_native_and_summary() {
     else {
         panic!("expected user bootstrap");
     };
-    let http_client = client(
-        server.base_url().expect("bound server base url"),
-        &jwt,
-    );
+    let http_client = client(server.base_url().expect("bound server base url"), &jwt);
     let cards = Cards::connect_with(&http_client)
         .await
         .expect("cards connects");
@@ -651,13 +638,8 @@ async fn scenario_6_inspect_a_compact_recover_reread_a_native_and_summary() {
         .expect("experiments connects");
 
     // 1. Record Run A with real ROC plot PNG + multi-page prediction CSV.
-    let artifact_a = declare_run_artifact(
-        &cards,
-        "run-a-evidence",
-        ROC_A_PNG_B64,
-        PREDICTIONS_A_CSV,
-    )
-    .await;
+    let artifact_a =
+        declare_run_artifact(&cards, "run-a-evidence", ROC_A_PNG_B64, PREDICTIONS_A_CSV).await;
     let run_a = finish_run(&experiments, "run-a", "A", 0.91, artifact_a.clone()).await;
     let run_a_id = run_a.summary.run_id.to_string();
 
@@ -922,7 +904,8 @@ async fn scenario_6_inspect_a_compact_recover_reread_a_native_and_summary() {
                     "gpt-test",
                     OpenAiResponsesOptions {
                         instructions: Some(
-                            "Inspect Run A evidence and retain exact Artifact citations.".to_owned(),
+                            "Inspect Run A evidence and retain exact Artifact citations."
+                                .to_owned(),
                         ),
                         messages: Vec::new(),
                         settings: OpenAiResponsesSettings {
@@ -938,7 +921,8 @@ async fn scenario_6_inspect_a_compact_recover_reread_a_native_and_summary() {
                     "gpt-test",
                     OpenAiChatOptions {
                         system: Some(
-                            "Inspect Run A evidence and retain exact Artifact citations.".to_owned(),
+                            "Inspect Run A evidence and retain exact Artifact citations."
+                                .to_owned(),
                         ),
                         messages: Vec::new(),
                         settings: skald_spec::wire::openai_chat::OpenAiChatSettings {
@@ -1029,7 +1013,10 @@ async fn scenario_6_inspect_a_compact_recover_reread_a_native_and_summary() {
                 }
             );
             assert!(compacted_event.2.total_tokens() < compacted_event.1.total_tokens());
-            assert!(compacted_event.3.is_some(), "compaction usage must be recorded");
+            assert!(
+                compacted_event.3.is_some(),
+                "compaction usage must be recorded"
+            );
             assert!(
                 session_store
                     .snapshot()
@@ -1216,7 +1203,8 @@ async fn scenario_6_inspect_a_compact_recover_reread_a_native_and_summary() {
                     "gpt-test",
                     OpenAiResponsesOptions {
                         instructions: Some(
-                            "Inspect Run A evidence and retain exact Artifact citations.".to_owned(),
+                            "Inspect Run A evidence and retain exact Artifact citations."
+                                .to_owned(),
                         ),
                         messages: Vec::new(),
                         settings: OpenAiResponsesSettings {
@@ -1232,7 +1220,8 @@ async fn scenario_6_inspect_a_compact_recover_reread_a_native_and_summary() {
                     "gpt-test",
                     OpenAiChatOptions {
                         system: Some(
-                            "Inspect Run A evidence and retain exact Artifact citations.".to_owned(),
+                            "Inspect Run A evidence and retain exact Artifact citations."
+                                .to_owned(),
                         ),
                         messages: Vec::new(),
                         settings: skald_spec::wire::openai_chat::OpenAiChatSettings {
@@ -1245,21 +1234,23 @@ async fn scenario_6_inspect_a_compact_recover_reread_a_native_and_summary() {
                 .expect("chat prompt")
             };
 
-            let recovered_agent =
-                Agent::from_resolved(format!("scenario6-{mode}-recovered"), Arc::new(prompt))
-                    .with_tools(tools)
-                    .with_execution_route(ExecutionRoute::WyrdGateway {
-                        deployment: deployment.clone(),
-                    })
-                    .with_gateway_caller(Arc::clone(&recovery_gateway) as Arc<dyn WyrdGatewayCaller>)
-                    .with_session(Arc::clone(&session_store) as Arc<dyn SessionMemory>)
-                    .with_run_config(RunConfig {
-                        max_iterations: 10,
-                        max_context_tokens: 20_000,
-                        context_overflow: ContextOverflow::Compact,
-                        compact_at_percent: 90,
-                        ..RunConfig::default()
-                    });
+            let recovered_agent = Agent::from_resolved(
+                format!("scenario6-{mode}-recovered"),
+                Arc::new(prompt),
+            )
+            .with_tools(tools)
+            .with_execution_route(ExecutionRoute::WyrdGateway {
+                deployment: deployment.clone(),
+            })
+            .with_gateway_caller(Arc::clone(&recovery_gateway) as Arc<dyn WyrdGatewayCaller>)
+            .with_session(Arc::clone(&session_store) as Arc<dyn SessionMemory>)
+            .with_run_config(RunConfig {
+                max_iterations: 10,
+                max_context_tokens: 20_000,
+                context_overflow: ContextOverflow::Compact,
+                compact_at_percent: 90,
+                ..RunConfig::default()
+            });
 
             let recovered_run = recovered_agent
                 .run_with(
@@ -1474,14 +1465,9 @@ async fn scenario_1_and_4_real_governed_gateway_summary_fallback_and_stop() {
         ..HostedLimits::default()
     };
     let scratch = tempfile::tempdir().expect("scratch tempdir");
-    let blocks = HostedBlocks::start(
-        worker(),
-        limits,
-        &roomy(),
-        scratch.path().to_path_buf(),
-    )
-    .await
-    .expect("hosted blocks start");
+    let blocks = HostedBlocks::start(worker(), limits, &roomy(), scratch.path().to_path_buf())
+        .await
+        .expect("hosted blocks start");
 
     let route = ExecutionRoute::WyrdGateway {
         deployment: deployment_name.clone(),
@@ -1677,9 +1663,7 @@ async fn scenario_1_and_4_real_governed_gateway_summary_fallback_and_stop() {
     let summary_body = &recorded_http[2];
     assert!(
         summary_body.get("tools").is_none()
-            || summary_body["tools"]
-                .as_array()
-                .is_some_and(Vec::is_empty),
+            || summary_body["tools"].as_array().is_some_and(Vec::is_empty),
         "summary compaction request through real gateway must disable tools: {summary_body}"
     );
 }
@@ -1773,8 +1757,8 @@ async fn scenario_5_authority_boundaries_grant_revocation_and_external_source_re
                 ));
             }
             step += 1;
-            match step {
-                1 => Ok(chat_tool_calls(&[
+            if step == 1 {
+                Ok(chat_tool_calls(&[
                     (
                         "c_logs",
                         "wyrd_tool",
@@ -1791,18 +1775,19 @@ async fn scenario_5_authority_boundaries_grant_revocation_and_external_source_re
                             "arguments": {"sql": "SELECT name FROM bifrost.traces.spans LIMIT 1"}
                         }),
                     ),
-                ])),
-                _ => {
-                    for (call_id, val) in extract_tool_outputs(req) {
-                        if call_id == "c_spans" && val.to_string().contains("DENIED")
-                            || val.to_string().contains("denied")
-                            || val.to_string().contains("error")
-                        {
-                            spans_denied_cb.fetch_add(1, Ordering::SeqCst);
-                        }
+                ]))
+            } else {
+                for (call_id, val) in extract_tool_outputs(req) {
+                    let rendered = val.to_string();
+                    if call_id == "c_spans"
+                        && (rendered.contains("DENIED")
+                            || rendered.contains("denied")
+                            || rendered.contains("error"))
+                    {
+                        spans_denied_cb.fetch_add(1, Ordering::SeqCst);
                     }
-                    Ok(chat_text("authority-preserved", 90, 10))
                 }
+                Ok(chat_text("authority-preserved", 90, 10))
             }
         },
         [Ok(None)],
@@ -1870,14 +1855,10 @@ async fn scenario_5_authority_boundaries_grant_revocation_and_external_source_re
     );
     let revoked_accepted =
         AcceptedAuthority::new(&revoked_principal, &[]).expect("revoked authority accepts");
-    let revoked_caller = Caller::accepted(&revoked_accepted, PrincipalId::new(uuid::Uuid::now_v7()));
-    let (_revoked_session, revoked_tools, _revoked_calls) = open_hosted_tools(
-        &server,
-        revoked_caller,
-        &[BuiltinTool::BifrostQuery],
-        &[],
-    )
-    .await;
+    let revoked_caller =
+        Caller::accepted(&revoked_accepted, PrincipalId::new(uuid::Uuid::now_v7()));
+    let (_revoked_session, revoked_tools, _revoked_calls) =
+        open_hosted_tools(&server, revoked_caller, &[BuiltinTool::BifrostQuery], &[]).await;
     let wyrd_tool = revoked_tools
         .iter()
         .find(|t| t.name() == "wyrd_tool")
@@ -1916,10 +1897,7 @@ async fn scenario_5_authority_boundaries_grant_revocation_and_external_source_re
     else {
         panic!("expected user bootstrap");
     };
-    let http_client = client(
-        server.base_url().expect("bound server base url"),
-        &jwt,
-    );
+    let http_client = client(server.base_url().expect("bound server base url"), &jwt);
     let cards = Cards::connect_with(&http_client)
         .await
         .expect("cards connects");
@@ -1934,8 +1912,8 @@ async fn scenario_5_authority_boundaries_grant_revocation_and_external_source_re
         ),
     )
     .expect("mcp yaml writes");
-    let mcp_input = build_declaration_input(load(&mcp_yaml).expect("loader"))
-        .expect("mcp declaration input");
+    let mcp_input =
+        build_declaration_input(load(&mcp_yaml).expect("loader")).expect("mcp declaration input");
     let mcp_card = Box::pin(cards.declare(&mcp_input))
         .await
         .expect("Mcp Card declares")

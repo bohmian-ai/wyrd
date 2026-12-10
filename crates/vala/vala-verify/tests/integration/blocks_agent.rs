@@ -5120,7 +5120,11 @@ async fn hosted_agent_executor_compacts_natively_and_journals_events() {
     );
 
     let seen_calls = provider.seen_calls();
-    assert_eq!(seen_calls.len(), 2, "two normal model calls (no summary fallback)");
+    assert_eq!(
+        seen_calls.len(),
+        2,
+        "two normal model calls (no summary fallback)"
+    );
     let ProviderRequest::OpenAiResponses(second_req) = &seen_calls[1] else {
         panic!("expected OpenAiResponses second request");
     };
@@ -5217,8 +5221,7 @@ async fn hosted_agent_executor_falls_back_to_summary_compaction_with_tools_disab
             message: OpenAiChatMessage {
                 role: "assistant".to_owned(),
                 content: Some(OpenAiMessageContent::Text(
-                    "Findings: inspected art-run-a. Completed: fs.read. Next: finalize."
-                        .to_owned(),
+                    "Findings: inspected art-run-a. Completed: fs.read. Next: finalize.".to_owned(),
                 )),
                 ..Default::default()
             },

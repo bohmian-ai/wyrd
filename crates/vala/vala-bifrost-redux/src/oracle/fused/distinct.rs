@@ -7077,19 +7077,47 @@ fn estimate_view_data_block_bytes(out_of_line: usize) -> usize {
     rounded.saturating_mul(2)
 }
 
+/// Sums string/binary group-key byte lengths across `groups`, polling `cancel`
+/// every 4,096 groups.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation.
+fn sum_group_str_payload_bytes(
+    arena: &ByteArena,
+    groups: &[MergedGroup<FusedGroupKey>],
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<usize> {
+    let mut payload = 0usize;
+    for (i, g) in groups.iter().enumerate() {
+        if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        if let FusedGroupKey::Str(Some(s)) = g.key {
+            payload = payload.saturating_add(arena.as_bytes(s).len());
+        }
+    }
+    Ok(payload)
+}
+
 /// Estimates output Arrow builder memory required by [`emit_merged_batch`] so
 /// output construction overlap with live `groups` and `arena` is strictly
 /// pre-admitted against `memory_pool` before allocating pre-sized Arrow
-/// builders.
+/// builders, polling `cancel` every 4,096 groups.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation.
 fn estimate_merged_batch_bytes(
     spec: &FusedDistinctSpec,
     mode: AggregateOutputMode,
     arena: &ByteArena,
     groups: &[MergedGroup<FusedGroupKey>],
-) -> usize {
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<usize> {
     let n = groups.len();
     if n == 0 {
-        return 0;
+        return Ok(0);
     }
     let bitmap_bytes = n.div_ceil(8);
     let mut total = 0usize;
@@ -7101,30 +7129,23 @@ fn estimate_merged_batch_bytes(
         };
         let key_bytes = match logical_dt {
             DataType::Utf8 | DataType::Binary => {
-                let payload: usize = groups
-                    .iter()
-                    .map(|g| match g.key {
-                        FusedGroupKey::Str(Some(s)) => arena.as_bytes(s).len(),
-                        _ => 0,
-                    })
-                    .sum();
+                let payload = sum_group_str_payload_bytes(arena, groups, cancel)?;
                 let offsets = n.saturating_add(1).saturating_mul(size_of::<i32>());
                 payload.saturating_add(offsets).saturating_add(bitmap_bytes)
             }
             DataType::LargeUtf8 | DataType::LargeBinary => {
-                let payload: usize = groups
-                    .iter()
-                    .map(|g| match g.key {
-                        FusedGroupKey::Str(Some(s)) => arena.as_bytes(s).len(),
-                        _ => 0,
-                    })
-                    .sum();
+                let payload = sum_group_str_payload_bytes(arena, groups, cancel)?;
                 let offsets = n.saturating_add(1).saturating_mul(size_of::<i64>());
                 payload.saturating_add(offsets).saturating_add(bitmap_bytes)
             }
             DataType::Utf8View | DataType::BinaryView => {
                 let mut out_of_line = 0usize;
-                for g in groups {
+                for (i, g) in groups.iter().enumerate() {
+                    if i.is_multiple_of(4_096)
+                        && cancel.is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
                     if let FusedGroupKey::Str(Some(s)) = g.key {
                         let len = arena.as_bytes(s).len();
                         if len > 12 {
@@ -7144,6 +7165,9 @@ fn estimate_merged_batch_bytes(
     }
 
     for (d_idx, d_spec) in spec.distincts.iter().enumerate() {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
         if mode.is_partial() {
             let item_dt = match &d_spec.data_type {
                 DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
@@ -7177,7 +7201,12 @@ fn estimate_merged_batch_bytes(
                 }
                 DataType::Utf8View | DataType::BinaryView => {
                     let mut out_of_line = 0usize;
-                    for g in groups {
+                    for (i, g) in groups.iter().enumerate() {
+                        if i.is_multiple_of(4_096)
+                            && cancel.is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
                         for s in &g.distinct_values[d_idx] {
                             let len = s.extra_heap_bytes();
                             if len > 12 {
@@ -7214,7 +7243,7 @@ fn estimate_merged_batch_bytes(
         total = total.saturating_add(col_bytes);
     }
 
-    total
+    Ok(total)
 }
 
 /// Emits one Arrow [`RecordBatch`] from merged groups in either `Single`/`Final`
@@ -7237,7 +7266,7 @@ fn emit_merged_batch(
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
     let mut output_res = TrackedReservation::new("FusedDistinct::emit_output", memory_pool);
-    let est_bytes = estimate_merged_batch_bytes(spec, mode, arena, groups);
+    let est_bytes = estimate_merged_batch_bytes(spec, mode, arena, groups, cancel)?;
     output_res.try_grow_to(est_bytes)?;
 
     let mut fields: Vec<Field> = Vec::new();
@@ -7314,18 +7343,12 @@ fn emit_group_key_column(
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<ArrayRef> {
     let n = groups.len();
-    let str_payload_bytes = || -> usize {
-        groups
-            .iter()
-            .map(|g| match g.key {
-                FusedGroupKey::Str(Some(s)) => arena.as_bytes(s).len(),
-                _ => 0,
-            })
-            .sum()
-    };
     match dt {
         DataType::Utf8 => {
-            let mut builder = StringBuilder::with_capacity(n, str_payload_bytes());
+            let mut builder = StringBuilder::with_capacity(
+                n,
+                sum_group_str_payload_bytes(arena, groups, cancel)?,
+            );
             for (i, g) in groups.iter().enumerate() {
                 if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -7348,7 +7371,10 @@ fn emit_group_key_column(
             Ok(Arc::new(builder.finish()))
         }
         DataType::LargeUtf8 => {
-            let mut builder = LargeStringBuilder::with_capacity(n, str_payload_bytes());
+            let mut builder = LargeStringBuilder::with_capacity(
+                n,
+                sum_group_str_payload_bytes(arena, groups, cancel)?,
+            );
             for (i, g) in groups.iter().enumerate() {
                 if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -7417,12 +7443,14 @@ fn emit_group_key_column(
                 }};
             }
             match dt {
-                DataType::Binary => {
-                    build_binary_keys!(BinaryBuilder::with_capacity(n, str_payload_bytes()))
-                }
-                DataType::LargeBinary => {
-                    build_binary_keys!(LargeBinaryBuilder::with_capacity(n, str_payload_bytes()))
-                }
+                DataType::Binary => build_binary_keys!(BinaryBuilder::with_capacity(
+                    n,
+                    sum_group_str_payload_bytes(arena, groups, cancel)?
+                )),
+                DataType::LargeBinary => build_binary_keys!(LargeBinaryBuilder::with_capacity(
+                    n,
+                    sum_group_str_payload_bytes(arena, groups, cancel)?
+                )),
                 DataType::BinaryView => build_binary_keys!(BinaryViewBuilder::with_capacity(n)),
                 _ => unreachable!("matched binary group key variants"),
             }

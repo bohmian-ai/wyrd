@@ -809,6 +809,7 @@ async fn merge_partials_parallel_radix(
             &spec.key_output_type,
             top_k_spec,
             work_diag,
+            Some(pool),
         )?;
         drop(merged_reservations);
         return Ok(vec![batch]);
@@ -978,12 +979,13 @@ async fn execute_dict_group_scan(
             .into_iter()
             .next()
             .expect("single partial branch has one element");
-        let batch = acc.emit_batch(
+        let batch = acc.emit_batch_with_pool(
             &spec.output_schema,
             &spec.key_output_type,
             spec.output_mode,
             top_k,
             work_diag.as_ref(),
+            Some(&pool),
         )?;
         return Ok(vec![batch]);
     }
@@ -1025,12 +1027,13 @@ async fn execute_dict_group_scan(
         final_reservation.sync_exact(final_acc.allocated_bytes())?;
     }
 
-    let batch = final_acc.emit_batch(
+    let batch = final_acc.emit_batch_with_pool(
         &spec.output_schema,
         &spec.key_output_type,
         spec.output_mode,
         top_k,
         work_diag.as_ref(),
+        Some(&pool),
     )?;
     Ok(vec![batch])
 }

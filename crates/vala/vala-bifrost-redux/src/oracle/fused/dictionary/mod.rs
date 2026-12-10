@@ -146,11 +146,10 @@ impl RetainedDictState {
             return Ok(());
         };
         let touched_len = self.counter.touched().len();
-        let growth_headroom = bound.dict_slice.payload_bytes().saturating_add(
-            touched_len
-                .saturating_add(1)
-                .saturating_mul(acc.per_group_growth_bytes()),
-        );
+        let growth_headroom = bound
+            .dict_slice
+            .payload_bytes()
+            .saturating_add(acc.worst_case_growth_bytes(touched_len));
         let target = scratch
             .reserved_bytes()
             .saturating_add(acc.allocated_bytes())

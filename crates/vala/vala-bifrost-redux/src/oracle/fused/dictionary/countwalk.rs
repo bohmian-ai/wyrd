@@ -502,17 +502,42 @@ pub(crate) struct DictGroupAccumulator {
 }
 
 impl DictGroupAccumulator {
-    /// Conservative per-group heap byte budget for pre-admitting one newly
-    /// inserted group (hash-table slot + key metadata + per-group aggregate
-    /// state slots).
+    /// Conservative worst-case heap byte growth when inserting up to
+    /// `additional_groups` new groups, covering existing container capacity
+    /// doubling (`groups` + `keys` hash table/vectors) plus per-group state
+    /// allocations BEFORE any container grows.
     #[must_use]
-    pub(crate) fn per_group_growth_bytes(&self) -> usize {
-        std::mem::size_of::<u64>()
+    pub(crate) fn worst_case_growth_bytes(&self, additional_groups: usize) -> usize {
+        let new_len = self.keys.len().saturating_add(additional_groups);
+        let groups_doubling = if new_len > self.groups.capacity() {
+            let next_cap = new_len
+                .next_power_of_two()
+                .max(self.groups.capacity().saturating_mul(2))
+                .max(4);
+            next_cap
+                .saturating_sub(self.groups.capacity())
+                .saturating_mul(std::mem::size_of::<Vec<DictGroupAggState>>())
+        } else {
+            0
+        };
+        let keys_doubling = if additional_groups > 0 {
+            self.keys.allocated_bytes()
+        } else {
+            0
+        };
+        let per_group = std::mem::size_of::<u64>()
             .saturating_add(64)
             .saturating_add(
                 self.aggs
                     .len()
                     .saturating_mul(std::mem::size_of::<DictGroupAggState>()),
+            );
+        groups_doubling
+            .saturating_add(keys_doubling)
+            .saturating_add(
+                additional_groups
+                    .saturating_add(1)
+                    .saturating_mul(per_group),
             )
     }
 
@@ -1061,16 +1086,49 @@ impl DictGroupAccumulator {
     /// key-disjoint `parts` ordered by `(count DESC, key_tie_break)` using a
     /// bounded max-heap of size `spec.limit` with an `O(1)` minimum-count
     /// fast-reject threshold so non-winning groups never touch `StringArena`.
-    fn select_top_k_from_partitions(parts: &[Self], spec: DictTopKSpec) -> Vec<(usize, usize)> {
+    ///
+    /// Pre-admits the heap and winner-index buffer against `pool` (when
+    /// supplied) and reserves the heap backing fallibly before allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` rejects the
+    /// heap reservation or fallible allocation fails.
+    fn select_top_k_from_partitions(
+        parts: &[Self],
+        spec: DictTopKSpec,
+        pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+    ) -> DataFusionResult<Vec<(usize, usize)>> {
         let limit = spec.limit;
         let total_groups: usize = parts.iter().map(|p| p.keys.len()).sum();
         if limit == 0 || total_groups == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let effective_limit = limit.min(total_groups);
+        let heap_cap = effective_limit.saturating_add(1);
         let (key_descending, key_nulls_first) = spec.key_tie_break.unwrap_or((false, false));
-        let mut heap: BinaryHeap<TopKHeapEntry<'_>> =
-            BinaryHeap::with_capacity(effective_limit.saturating_add(1));
+
+        let heap_res = if let Some(pool) = pool {
+            let mut res = crate::oracle::fused::memory::FusedReservation::new(
+                "FusedDictGroupExec::top_k_heap",
+                pool,
+            );
+            let heap_bytes = heap_cap
+                .saturating_mul(std::mem::size_of::<TopKHeapEntry<'_>>())
+                .saturating_add(
+                    effective_limit.saturating_mul(std::mem::size_of::<(usize, usize)>()),
+                );
+            res.sync_exact(heap_bytes)?;
+            Some(res)
+        } else {
+            None
+        };
+
+        let mut heap_buf: Vec<TopKHeapEntry<'_>> = Vec::new();
+        heap_buf.try_reserve_exact(heap_cap).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!("DictTopK heap allocation failed: {e}"))
+        })?;
+        let mut heap: BinaryHeap<TopKHeapEntry<'_>> = BinaryHeap::from(heap_buf);
         let mut threshold_count: u64 = 0;
 
         for (part_idx, part) in parts.iter().enumerate() {
@@ -1112,10 +1170,12 @@ impl DictGroupAccumulator {
 
         let mut winners: Vec<TopKHeapEntry<'_>> = heap.into_vec();
         winners.sort_unstable_by(TopKHeapEntry::cmp_best_first);
-        winners
+        let out: Vec<(usize, usize)> = winners
             .into_iter()
             .map(|e| (e.part_idx, e.group_idx))
-            .collect()
+            .collect();
+        drop(heap_res);
+        Ok(out)
     }
 
     /// Emits `rows` (an ordered sequence of `(part_idx, group_idx)` pairs into
@@ -1213,6 +1273,32 @@ impl DictGroupAccumulator {
         top_k: Option<DictTopKSpec>,
         work_diag: Option<&DictWorkDiagnosticCounts>,
     ) -> DataFusionResult<RecordBatch> {
+        self.emit_batch_with_pool(
+            output_schema,
+            key_output_type,
+            output_mode,
+            top_k,
+            work_diag,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::emit_batch`] that pre-admits any Top-K selection
+    /// heap against `pool` before allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on memory exhaustion, UTF-8 validation
+    /// failure, or `RecordBatch::try_new` failure.
+    pub(crate) fn emit_batch_with_pool(
+        &self,
+        output_schema: &SchemaRef,
+        key_output_type: &DataType,
+        output_mode: AggregateOutputMode,
+        top_k: Option<DictTopKSpec>,
+        work_diag: Option<&DictWorkDiagnosticCounts>,
+        pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+    ) -> DataFusionResult<RecordBatch> {
         let num_groups = self.keys.len();
         if num_groups == 0 {
             return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
@@ -1227,7 +1313,7 @@ impl DictGroupAccumulator {
                 return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
             }
             if num_groups > spec.limit {
-                let winners = Self::select_top_k_from_partitions(single, spec);
+                let winners = Self::select_top_k_from_partitions(single, spec, pool)?;
                 return Self::emit_rows_from_partitions(
                     single,
                     winners.iter().copied(),
@@ -1262,6 +1348,7 @@ impl DictGroupAccumulator {
         key_output_type: &DataType,
         spec: DictTopKSpec,
         work_diag: Option<&DictWorkDiagnosticCounts>,
+        pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> DataFusionResult<RecordBatch> {
         if spec.limit == 0 || parts.is_empty() {
             return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
@@ -1275,7 +1362,7 @@ impl DictGroupAccumulator {
                 spec.count_agg_idx
             )));
         }
-        let winners = Self::select_top_k_from_partitions(parts, spec);
+        let winners = Self::select_top_k_from_partitions(parts, spec, pool)?;
         Self::emit_rows_from_partitions(
             parts,
             winners.iter().copied(),
@@ -2146,6 +2233,7 @@ mod tests {
             &schema,
             &DataType::Utf8,
             asc_spec,
+            None,
             None,
         )
         .expect("emit_top_k_from_partitions");

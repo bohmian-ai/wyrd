@@ -72,6 +72,11 @@ pub(crate) struct FusedDistinctRidersSpec {
     /// Maps each column position in [`Self::output_schema`] to the column index
     /// in the batch emitted by [`FusedDistinctAggregator`].
     pub(crate) output_col_remap: Vec<usize>,
+    /// Per-rider flag (parallel to `distinct_spec.riders`) indicating whether an
+    /// empty global aggregate must emit SQL `NULL` instead of `0` (used for
+    /// two-level `SUM(COUNT(...))` where outer SQL `SUM` is `NULL` on empty
+    /// input).
+    pub(crate) rider_empty_is_null: Vec<bool>,
     /// Exact Arrow output schema emitted by this operator.
     pub(crate) output_schema: SchemaRef,
     /// Whether [`Self::vortex_source`] carries a pushed-down filter predicate.
@@ -505,6 +510,10 @@ async fn execute_distinct_riders_scan(
                 .store(worker_count, AtomicOrdering::SeqCst);
         }
 
+        let invocation_cancel = match &attempt_cancel {
+            Some(parent) => parent.child_token(),
+            None => CancellationToken::new(),
+        };
         let mut join_set: tokio::task::JoinSet<DataFusionResult<FusedDistinctAggregator>> =
             tokio::task::JoinSet::new();
 
@@ -515,7 +524,7 @@ async fn execute_distinct_riders_scan(
             let store_w = Arc::clone(&object_store);
             let pool_w = Arc::clone(&pool);
             let sess_w = vx_session.clone();
-            let cancel_w = attempt_cancel.clone();
+            let cancel_w = Some(invocation_cancel.clone());
             let diag_w = diag_rider_rows.clone();
             #[cfg(test)]
             let probe_w = scan_probe.clone();
@@ -624,6 +633,7 @@ async fn execute_distinct_riders_scan(
             Some(token) => tokio::select! {
                 biased;
                 () = token.cancelled() => {
+                    invocation_cancel.cancel();
                     join_set.abort_all();
                     while join_set.join_next().await.is_some() {}
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -635,11 +645,13 @@ async fn execute_distinct_riders_scan(
             match joined {
                 Ok(Ok(agg)) => workers.push(agg),
                 Ok(Err(err)) => {
+                    invocation_cancel.cancel();
                     join_set.abort_all();
                     while join_set.join_next().await.is_some() {}
                     return Err(err);
                 }
                 Err(join_err) => {
+                    invocation_cancel.cancel();
                     join_set.abort_all();
                     while join_set.join_next().await.is_some() {}
                     return Err(DataFusionError::Execution(format!(
@@ -655,7 +667,7 @@ async fn execute_distinct_riders_scan(
             merge_mode,
             Arc::clone(&pool),
             target_partitions,
-            attempt_cancel.as_ref(),
+            Some(&invocation_cancel),
         )
         .await?
     };
@@ -696,18 +708,24 @@ fn emit_empty_global_distinct_batch(
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(spec.output_schema.fields().len());
     for (out_idx, &src_idx) in spec.output_col_remap.iter().enumerate() {
         let field = spec.output_schema.field(out_idx);
-        let is_count = if src_idx < num_distincts {
+        let is_zero_count = if src_idx < num_distincts {
             true
         } else {
             let rider_idx = src_idx - num_distincts;
-            spec.distinct_spec.riders.get(rider_idx).is_some_and(|r| {
-                matches!(
-                    r.kind,
-                    super::merge::RiderKind::CountStar | super::merge::RiderKind::Count { .. }
-                )
-            })
+            let empty_is_null = spec
+                .rider_empty_is_null
+                .get(rider_idx)
+                .copied()
+                .unwrap_or(false);
+            !empty_is_null
+                && spec.distinct_spec.riders.get(rider_idx).is_some_and(|r| {
+                    matches!(
+                        r.kind,
+                        super::merge::RiderKind::CountStar | super::merge::RiderKind::Count { .. }
+                    )
+                })
         };
-        if is_count {
+        if is_zero_count {
             columns.push(Arc::new(arrow::array::Int64Array::from(vec![0_i64])));
         } else {
             columns.push(new_null_array(field.data_type(), 1));
@@ -737,10 +755,14 @@ struct ColTileScratch {
     u32: Option<Box<PrimitiveTileScratch<u32>>>,
     /// Scratch for `u64` primitive tiles.
     u64: Option<Box<PrimitiveTileScratch<u64>>>,
+    /// Tile-bounded (`<= FL_CHUNK_SIZE` rows) Arrow fallback array for
+    /// unsupported encodings, explicitly charged against `scratch_res`.
+    fallback_arrow: Option<ArrayRef>,
 }
 
 impl ColTileScratch {
-    /// Returns heap bytes currently allocated by this column's scratch buffers.
+    /// Returns heap bytes currently allocated by this column's scratch buffers
+    /// (including any active tile-bounded Arrow fallback array).
     fn allocated_bytes(&self) -> usize {
         let mut bytes = 0usize;
         if self.i8.is_some() {
@@ -766,6 +788,9 @@ impl ColTileScratch {
         }
         if self.u64.is_some() {
             bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u64>>());
+        }
+        if let Some(ref arr) = self.fallback_arrow {
+            bytes = bytes.saturating_add(arr.get_array_memory_size());
         }
         bytes
     }
@@ -818,23 +843,73 @@ enum PreparedDistinctCol {
         /// Prepared `u8` codes with ancestor validity conjoined.
         codes: PreparedPrimitive<u8>,
     },
-    /// Generic Arrow fallback for unsupported encodings or floating-point columns.
-    Arrow(ArrayRef),
+    /// Generic Arrow fallback for unsupported encodings or floating-point
+    /// columns, tiled into `<= FL_CHUNK_SIZE`-row Arrow slices so fallback
+    /// conversion never materializes a whole span outside scratch accounting.
+    ArrowFallback {
+        /// Underlying Vortex array covering `base_offset..base_offset + span_len`.
+        array: VortexArrayRef,
+        /// Starting row offset inside `array`.
+        base_offset: usize,
+        /// Target Arrow field for `execute_arrow`.
+        target_field: arrow::datatypes::Field,
+    },
 }
 
 impl PreparedDistinctCol {
+    /// Estimates an upper bound on Arrow fallback buffer bytes for one
+    /// `<= FL_CHUNK_SIZE` tile so callers can pre-admit fallback memory BEFORE
+    /// invoking `execute_arrow`, returning `0` for prepared primitive/dict
+    /// columns.
+    fn estimate_fallback_tile_bytes(&self, tile_len: usize) -> usize {
+        let Self::ArrowFallback {
+            array,
+            target_field,
+            ..
+        } = self
+        else {
+            return 0;
+        };
+        let encoded_bytes = usize::try_from(array.nbytes()).unwrap_or(usize::MAX);
+        let bitmap_bytes = tile_len.div_ceil(8);
+        let logical_dt = match target_field.data_type() {
+            DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
+            other => other,
+        };
+        match logical_dt {
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView => {
+                // Conservative unscaled upper bound: up to 8x FSST expansion
+                // across the span (safe even for skewed tiles with long strings)
+                // plus 16 B/row views/offsets and validity bitmap.
+                encoded_bytes
+                    .saturating_mul(8)
+                    .saturating_add(tile_len.saturating_mul(16))
+                    .saturating_add(bitmap_bytes)
+            }
+            _ => tile_len.saturating_mul(16).saturating_add(bitmap_bytes),
+        }
+    }
+
     /// Decodes `tile_start..tile_start + tile_len` into a borrowed
-    /// [`TileColumn`] using `scratch` with zero per-tile heap allocation.
+    /// [`TileColumn`] using `scratch` (tiling Arrow fallbacks to `<= FL_CHUNK_SIZE`
+    /// rows inside `scratch.fallback_arrow`).
     ///
     /// # Errors
     ///
-    /// Returns a [`DataFusionError`] if Vortex tile decoding fails.
+    /// Returns a [`DataFusionError`] if Vortex tile decoding or Arrow fallback
+    /// conversion fails.
     fn decode_tile<'a>(
         &'a self,
         tile_start: usize,
         tile_len: usize,
         scratch: &'a mut ColTileScratch,
         ancestor_mask: Option<&'a Mask>,
+        ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<TileColumn<'a>> {
         let range = tile_start..tile_start + tile_len;
         let map_err = |e: vortex::error::VortexError| DataFusionError::External(Box::new(e));
@@ -892,11 +967,29 @@ impl PreparedDistinctCol {
                     codes: codes.decode_tile(range, buf).map_err(map_err)?,
                 })
             }
-            Self::Arrow(arr) => Ok(TileColumn::Arrow {
-                array: arr.as_ref(),
-                offset: tile_start,
-                ancestor_mask,
-            }),
+            Self::ArrowFallback {
+                array,
+                base_offset,
+                target_field,
+            } => {
+                let abs_start = base_offset + tile_start;
+                let abs_end = abs_start + tile_len;
+                let slice_arr = if abs_start == 0 && abs_end == array.len() {
+                    array.clone()
+                } else {
+                    array.slice(abs_start..abs_end).map_err(map_err)?
+                };
+                let arrow_arr = slice_arr
+                    .execute_arrow(Some(target_field), ctx)
+                    .map_err(map_err)?;
+                let arr_ref: &'a ArrayRef = scratch.fallback_arrow.insert(arrow_arr);
+                Ok(TileColumn::Arrow {
+                    array: arr_ref.as_ref(),
+                    offset: 0,
+                    mask_offset: tile_start,
+                    ancestor_mask,
+                })
+            }
         }
     }
 }
@@ -1190,32 +1283,21 @@ fn prepare_column_span(
             }
         }
 
-        // 3. Fallback for unsupported encodings on this single leaf.
-        let span_arr = if leaf_off == 0 && leaf_len == unwrapped.len() {
-            unwrapped
-        } else {
-            unwrapped
-                .slice(leaf_off..leaf_off + leaf_len)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-        };
-        let arrow_arr = span_arr
-            .execute_arrow(Some(target_field), ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        return Ok(PreparedDistinctCol::Arrow(arrow_arr));
+        // 3. Fallback for unsupported encodings on this single leaf: retain
+        //    the lazy Vortex slice and convert in `<= FL_CHUNK_SIZE` tiles.
+        return Ok(PreparedDistinctCol::ArrowFallback {
+            array: unwrapped,
+            base_offset: leaf_off,
+            target_field: target_field.clone(),
+        });
     }
 
-    // Multi-chunk field fallback: slice and convert this column only.
-    let sliced = if base_off == 0 && base_len == field_arr.len() {
-        field_arr.clone()
-    } else {
-        field_arr
-            .slice(base_off..base_off + base_len)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-    };
-    let arrow_arr = sliced
-        .execute_arrow(Some(target_field), ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    Ok(PreparedDistinctCol::Arrow(arrow_arr))
+    // Multi-chunk field fallback: retain lazy slice and convert per tile.
+    Ok(PreparedDistinctCol::ArrowFallback {
+        array: field_arr.clone(),
+        base_offset: base_off,
+        target_field: target_field.clone(),
+    })
 }
 
 /// Consumes one [`VortexScanBatch`] into `aggregator` using Journey 2
@@ -1250,7 +1332,7 @@ fn consume_distinct_scan_batch(
     match batch {
         VortexScanBatch::Arrow(rb) => {
             if rb.num_rows() > 0 {
-                aggregator.ingest_batch(&rb)?;
+                aggregator.ingest_batch_with_cancel(&rb, cancel)?;
             }
             Ok(())
         }
@@ -1293,10 +1375,28 @@ fn consume_distinct_scan_batch(
                         raw_schema.field(col_idx),
                         ctx,
                     )?;
-                    if matches!(prep, PreparedDistinctCol::Arrow(_)) {
+                    if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
                         any_arrow_fallback = true;
                     }
                     prepared_cols.push((col_idx, prep));
+                }
+
+                let ancestor_mask_bytes =
+                    if any_arrow_fallback && matches!(base_ancestor, Validity::Array(_)) {
+                        base_len.div_ceil(8)
+                    } else {
+                        0
+                    };
+                if ancestor_mask_bytes > 0 {
+                    let base_scratch: usize = col_scratches
+                        .iter()
+                        .map(ColTileScratch::allocated_bytes)
+                        .sum();
+                    scratch_res.sync_exact(
+                        base_scratch
+                            .saturating_add(ancestor_mask_bytes)
+                            .max(MIN_SCRATCH_RESERVATION_BYTES),
+                    )?;
                 }
 
                 let ancestor_mask: Option<Mask> = if any_arrow_fallback {
@@ -1319,20 +1419,59 @@ fn consume_distinct_scan_batch(
                         return Err(DataFusionError::Execution("query cancelled".to_owned()));
                     }
                     let tile_len = (base_len - tile_start).min(FL_CHUNK_SIZE);
-                    let mut tile_cols: Vec<Option<TileColumn<'_>>> =
-                        (0..num_raw_cols).map(|_| None).collect();
-                    for ((col_idx, prep), scratch) in
-                        prepared_cols.iter().zip(col_scratches.iter_mut())
-                    {
-                        let tc = prep.decode_tile(
-                            tile_start,
-                            tile_len,
-                            scratch,
-                            ancestor_mask.as_ref(),
-                        )?;
-                        tile_cols[*col_idx] = Some(tc);
+                    let pre_tile_scratch: usize = col_scratches
+                        .iter()
+                        .map(ColTileScratch::allocated_bytes)
+                        .sum();
+                    if any_arrow_fallback {
+                        let est_fallback_bytes: usize = prepared_cols
+                            .iter()
+                            .map(|(_, prep)| prep.estimate_fallback_tile_bytes(tile_len))
+                            .sum();
+                        let pre_admit_bytes = pre_tile_scratch
+                            .saturating_add(est_fallback_bytes)
+                            .saturating_add(ancestor_mask_bytes)
+                            .max(MIN_SCRATCH_RESERVATION_BYTES);
+                        if pre_admit_bytes > scratch_res.reserved() {
+                            scratch_res.sync_exact(pre_admit_bytes)?;
+                        }
                     }
-                    aggregator.ingest_tile(tile_len, &tile_cols)?;
+                    {
+                        let mut tile_cols: Vec<Option<TileColumn<'_>>> =
+                            (0..num_raw_cols).map(|_| None).collect();
+                        let mut fallback_bytes = 0usize;
+                        for ((col_idx, prep), scratch) in
+                            prepared_cols.iter().zip(col_scratches.iter_mut())
+                        {
+                            let tc = prep.decode_tile(
+                                tile_start,
+                                tile_len,
+                                scratch,
+                                ancestor_mask.as_ref(),
+                                ctx,
+                            )?;
+                            if let TileColumn::Arrow { array, .. } = &tc {
+                                fallback_bytes =
+                                    fallback_bytes.saturating_add(array.get_array_memory_size());
+                            }
+                            tile_cols[*col_idx] = Some(tc);
+                        }
+                        if fallback_bytes > 0 {
+                            let cur_scratch = pre_tile_scratch
+                                .saturating_add(fallback_bytes)
+                                .saturating_add(ancestor_mask_bytes)
+                                .max(MIN_SCRATCH_RESERVATION_BYTES);
+                            if cur_scratch > scratch_res.reserved() {
+                                scratch_res.sync_exact(cur_scratch)?;
+                            }
+                        }
+                        aggregator.ingest_tile(tile_len, &tile_cols)?;
+                    }
+                    if any_arrow_fallback {
+                        for s in col_scratches.iter_mut() {
+                            s.fallback_arrow = None;
+                        }
+                    }
                     tile_start += tile_len;
                 }
 
@@ -1341,9 +1480,7 @@ fn consume_distinct_scan_batch(
                     .map(ColTileScratch::allocated_bytes)
                     .sum::<usize>()
                     .max(MIN_SCRATCH_RESERVATION_BYTES);
-                if actual_scratch_bytes > scratch_res.reserved() {
-                    scratch_res.sync_exact(actual_scratch_bytes)?;
-                }
+                scratch_res.sync_exact(actual_scratch_bytes)?;
             }
             Ok(())
         }
@@ -1827,9 +1964,38 @@ mod tests {
             "Q22 string MIN rider must be declined by FusedDistinctRidersExec"
         );
 
+        // Independent oracle computed directly from the 4 files' raw rows
+        // (never relying solely on W=1 self-comparison).
+        let mut expected_oracle: HashMap<i64, (i64, i64, i64, u64)> = HashMap::new();
+        {
+            let mut distinct_sets: HashMap<i64, std::collections::HashSet<i64>> = HashMap::new();
+            let mut sums: HashMap<i64, (i64, i64)> = HashMap::new();
+            for file_idx in 0..4usize {
+                for i in 0..500usize {
+                    let g = i64::try_from(i % 6).expect("0..6");
+                    let v = i64::try_from((i % 11) + 1).expect("1..11");
+                    let entry = sums.entry(g).or_insert((0, 0));
+                    entry.0 += v;
+                    entry.1 += 1;
+                    if g != 5 {
+                        distinct_sets
+                            .entry(g)
+                            .or_default()
+                            .insert(i64::try_from((file_idx * 17 + i) % 40).expect("fits"));
+                    }
+                }
+            }
+            for (g, (sum, cnt)) in sums {
+                let d = distinct_sets
+                    .get(&g)
+                    .map_or(0, |s| i64::try_from(s.len()).expect("fits"));
+                let avg_bits = ((sum as f64) / (cnt as f64)).to_bits();
+                expected_oracle.insert(g, (d, sum, cnt, avg_bits));
+            }
+        }
+
         // Class B: Live multi-worker concurrency (genuine overlap via barrier)
-        // & width-invariance across W = 1, 2, 4.
-        let mut baseline: Option<HashMap<i64, (i64, i64, i64, u64)>> = None;
+        // & width-invariance across W = 1, 2, 4 against the independent oracle.
         for width in [1usize, 2, 4] {
             let (ctx, pool) = make_ctx(width);
             let plan = ctx
@@ -1906,11 +2072,10 @@ mod tests {
                 Some(0),
                 "all-null distinct group 5 must be preserved with count 0"
             );
-            if let Some(ref base) = baseline {
-                assert_eq!(&results, base, "width={width} must match W=1 output");
-            } else {
-                baseline = Some(results);
-            }
+            assert_eq!(
+                results, expected_oracle,
+                "width={width} must match independent oracle"
+            );
         }
 
         // Real fused Partial -> Final execution: fuse ONLY the worker-stage
@@ -1981,10 +2146,112 @@ mod tests {
             }
         }
         assert_eq!(
-            Some(&pf_results),
-            baseline.as_ref(),
-            "fused Partial->Final execution must match Single mode identically"
+            pf_results, expected_oracle,
+            "fused Partial->Final execution must match independent oracle identically"
         );
+
+        // Class C: Q08/Q09 SQL with ORDER BY / LIMIT wrappers, Q11/Q22 fallback
+        // execution parity, and empty-input nested SUM(COUNT(...)) NULL semantics.
+        let (ctx_sql, pool_sql) = make_ctx(4);
+        let run_parity = |sql: &'static str, expect_fused: bool| {
+            let ctx_ref = &ctx_sql;
+            async move {
+                let base_plan = ctx_ref
+                    .sql(sql)
+                    .await
+                    .expect("base sql")
+                    .create_physical_plan()
+                    .await
+                    .expect("base plan");
+                let fused_plan = fuse_vortex_plans(Arc::clone(&base_plan));
+                assert_eq!(
+                    plan_contains_fused_distinct(&fused_plan),
+                    expect_fused,
+                    "unexpected fusion admission for SQL: {sql}\nbase plan:\n{}",
+                    datafusion::physical_plan::displayable(base_plan.as_ref()).indent(true)
+                );
+                let expected = collect(base_plan, ctx_ref.task_ctx())
+                    .await
+                    .expect("collect unfused");
+                let actual = collect(fused_plan, ctx_ref.task_ctx())
+                    .await
+                    .expect("collect fused");
+                let exp_fmt = arrow::util::pretty::pretty_format_batches(&expected)
+                    .expect("format expected")
+                    .to_string();
+                let act_fmt = arrow::util::pretty::pretty_format_batches(&actual)
+                    .expect("format actual")
+                    .to_string();
+                assert_eq!(act_fmt, exp_fmt, "exact ordered output mismatch for: {sql}");
+                actual
+            }
+        };
+
+        // Q08 with ORDER BY / LIMIT wrapper (admitted by FusedDistinctRidersExec).
+        let _ = run_parity(
+            "SELECT region, COUNT(DISTINCT uid) AS d FROM t GROUP BY region ORDER BY d DESC, region ASC LIMIT 3",
+            true,
+        )
+        .await;
+
+        // Q09 with ORDER BY / LIMIT wrapper (admitted by FusedDistinctRidersExec).
+        let _ = run_parity(
+            "SELECT region, SUM(val) AS s, COUNT(*) AS c, AVG(val) AS a, COUNT(DISTINCT uid) AS d FROM t GROUP BY region ORDER BY c DESC, region ASC LIMIT 4",
+            true,
+        )
+        .await;
+
+        // Q11 declined shape fallback execution parity.
+        let _ = run_parity(
+            "SELECT region, uid, COUNT(DISTINCT phrase) AS d FROM t GROUP BY region, uid ORDER BY region ASC, uid ASC",
+            false,
+        )
+        .await;
+
+        // Q22 declined shape fallback execution parity.
+        let _ = run_parity(
+            "SELECT region, COUNT(DISTINCT uid) AS d, MIN(phrase) AS m FROM t GROUP BY region ORDER BY region ASC",
+            false,
+        )
+        .await;
+
+        // Empty-input nested SUM(COUNT(...)) (two-level SingleDistinctToGroupBy
+        // shape: outer COUNT(uid), SUM(count(*)) over inner GROUP BY uid, COUNT(*))
+        // must be admitted by FusedDistinctRidersExec and preserve SQL NULL
+        // (not 0), while direct COUNT(*) still emits 0.
+        let nested_empty = run_parity(
+            "SELECT COUNT(uid), SUM(\"count(*)\") FROM (SELECT uid, COUNT(*) FROM t WHERE region = 999 GROUP BY uid) sub",
+            true,
+        )
+        .await;
+        assert_eq!(nested_empty.len(), 1);
+        assert_eq!(nested_empty[0].num_rows(), 1);
+        assert!(
+            !nested_empty[0].column(0).is_null(0),
+            "COUNT(DISTINCT uid) on empty input must be non-null 0"
+        );
+        assert!(
+            nested_empty[0].column(1).is_null(0),
+            "nested SUM(COUNT(*)) on empty input must be SQL NULL, not 0"
+        );
+
+        let direct_empty = run_parity(
+            "SELECT COUNT(DISTINCT uid), COUNT(*) FROM t WHERE region = 999",
+            true,
+        )
+        .await;
+        assert_eq!(direct_empty.len(), 1);
+        assert_eq!(direct_empty[0].num_rows(), 1);
+        assert_eq!(
+            direct_empty[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count(*)")
+                .value(0),
+            0
+        );
+        assert_eq!(pool_sql.reserved(), 0);
 
         // Exact worker bound: 1 small file (1 morsel) with target_partitions=4
         // must spawn exactly 1 worker, never idle workers.

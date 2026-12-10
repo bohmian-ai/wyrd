@@ -20,13 +20,11 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream,
 };
 use futures_util::StreamExt as _;
-use futures_util::stream;
 use object_store::ObjectStore;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -37,7 +35,9 @@ use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, RunningClaim
 
 use super::aggregate::output::emit_scalar_batch;
 use super::aggregate::{ScalarAggAccumulator, ScalarAggState};
-use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
+use super::memory::{
+    CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
+};
 use super::scan::{
     MIN_SCRATCH_RESERVATION_BYTES, ScalarScanBatchCtx, TypedTileScratch, WorkDiagnosticCounts,
     consume_scan_batch, reserve_high_water,
@@ -262,38 +262,8 @@ impl ExecutionPlan for FusedScalarAggregateExec {
             Ok((batch, output_reservation))
         };
 
-        let out_stream = stream::unfold(ScalarStreamState::Pending(Box::pin(fut)), |state| async {
-            match state {
-                ScalarStreamState::Pending(fut) => match fut.await {
-                    Ok((batch, output_reservation)) => Some((
-                        Ok(batch),
-                        ScalarStreamState::Emitted(Some(output_reservation)),
-                    )),
-                    Err(err) => Some((Err(err), ScalarStreamState::Done)),
-                },
-                ScalarStreamState::Emitted(output_reservation) => {
-                    drop(output_reservation);
-                    None
-                }
-                ScalarStreamState::Done => None,
-            }
-        });
-
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out_stream)))
+        Ok(Box::pin(RetainedBatchStream::from_single(schema, fut)))
     }
-}
-
-/// Stream state machine for [`FusedScalarAggregateExec::execute`] that retains
-/// the emitted single-row [`arrow::record_batch::RecordBatch`] reservation
-/// across yielding the batch until stream completion (`None`) or early drop.
-enum ScalarStreamState<F> {
-    /// Scan future has not yet produced the single-row aggregate batch.
-    Pending(F),
-    /// Single-row batch has been yielded; retains its output
-    /// [`FusedReservation`] until the stream completes or is dropped.
-    Emitted(Option<FusedReservation>),
-    /// Terminal state after error emission.
-    Done,
 }
 
 /// Builds a [`FileScanConfig`] restricted to `partition_filter` when in

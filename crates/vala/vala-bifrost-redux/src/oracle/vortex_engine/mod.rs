@@ -80,6 +80,7 @@ use self::partitions::{
 use self::top_k::TopKSpec;
 use self::unordered_limit::{PilotContext, run_unordered_limit_pilot};
 use self::vector::{DictValuesCache, WorkerScratch, peel_scan_batch};
+use super::fused::memory::FusedReservation;
 
 #[cfg(test)]
 pub(crate) use super::fused::fuse_vortex_plans;
@@ -268,7 +269,16 @@ impl VortexAggregateExec {
             .object_store(&spec.file_scan_config.object_store_url)
             .map_err(IngestError::from_df)?;
         let worker_count = context.session_config().target_partitions().max(1);
-        let scheduler = Arc::new(MorselScheduler::new(&spec.file_scan_config, worker_count));
+        let mut scheduler_res = FusedReservation::new("VortexAggregateExec[scheduler]", pool);
+        let scheduler = Arc::new(
+            MorselScheduler::try_new_reserved(
+                &spec.file_scan_config,
+                worker_count,
+                0,
+                &mut scheduler_res,
+            )
+            .map_err(IngestError::from_df)?,
+        );
         let allow_compressed_onpair = spec.unordered_limit.is_none()
             && !matches!(spec.layout, KeyLayout::RowBytes(_))
             && !spec
@@ -336,6 +346,8 @@ impl VortexAggregateExec {
         if let Some(locked) = &locked_keys
             && matches!(locked.as_ref(), unordered_limit::LockedKeys::Empty)
         {
+            drop(scheduler);
+            drop(scheduler_res);
             drop(pilot_res);
             let registry = Arc::try_unwrap(shared_dicts).map_err(|_| {
                 IngestError::Execution(
@@ -542,9 +554,12 @@ impl VortexAggregateExec {
             worker_saw_compressed.push(saw_comp);
             total_rows = total_rows.saturating_add(wrows);
         }
-        // All replayed pilot batches and shared dict-eval caches are no longer
-        // needed after Phase 1 ingest completes; drop them before Phase 2 merge
-        // so their memory reservations are returned to the pool immediately.
+        // All replayed pilot batches, scheduler state, and shared dict-eval
+        // caches are no longer needed after Phase 1 ingest completes; drop them
+        // before Phase 2 merge so their memory reservations are returned to the
+        // pool immediately.
+        drop(scheduler);
+        drop(scheduler_res);
         drop(pilot_res);
         drop(shared_eval);
 

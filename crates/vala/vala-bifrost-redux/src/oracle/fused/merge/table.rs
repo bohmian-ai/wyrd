@@ -8,11 +8,12 @@ use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_s
 use tokio_util::sync::CancellationToken;
 
 use crate::oracle::fused::distinct::DistinctScalar;
+use crate::oracle::fused::memory::estimate_flat_tag_table_bytes;
 
 use super::{
     ByteArena, MergeGroupKey, MergedGroup, PartitionMergeContext, RiderChunk, RiderKind,
-    RiderState, TrackedReservation, flat_tag_table_allocation_bytes,
-    flat_tag_table_next_growth_peak, table_hash, vec_growth_bytes_for,
+    RiderState, TrackedReservation, flat_tag_table_next_growth_peak, table_hash,
+    vec_growth_bytes_for,
 };
 
 /// Software prefetch lookahead distance for merge hash probes.
@@ -77,7 +78,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
         num_distincts: usize,
         collect_distinct_values: bool,
     ) -> usize {
-        let table_est = flat_tag_table_allocation_bytes(cap);
+        let table_est = estimate_flat_tag_table_bytes(cap);
         let key_bytes = cap.saturating_mul(size_of::<K>());
         let hash_bytes = if K::STORES_HASH {
             cap.saturating_mul(size_of::<u64>())

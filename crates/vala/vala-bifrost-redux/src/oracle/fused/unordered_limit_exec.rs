@@ -45,13 +45,12 @@ use datafusion::object_store::ObjectStore;
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream,
 };
 use futures_util::StreamExt as _;
-use futures_util::stream::{self, BoxStream};
+use futures_util::stream::BoxStream;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::chunked::ChunkedArrayExt as _;
@@ -68,7 +67,9 @@ use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use super::distinct_exec::scan_batch_to_record_batch;
-use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
+use super::memory::{
+    CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
+};
 use super::top_k_scan::{
     SharedProbeDictCache, SpanProbeDictResolver, check_cancelled, prepared_primitive_aux_bytes,
     view_builder_ool_block_bytes,
@@ -260,19 +261,6 @@ impl ExecutionPlan for FusedUnorderedLimitExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        enum UnorderedLimitStreamState {
-            Pending {
-                spec: Arc<FusedUnorderedLimitSpec>,
-                context: Arc<TaskContext>,
-                metrics: ExecutionPlanMetricsSet,
-                baseline: BaselineMetrics,
-                partition: usize,
-            },
-            Emitted {
-                reservation: Option<FusedReservation>,
-            },
-        }
-
         if partition != 0 {
             return Err(DataFusionError::Internal(format!(
                 "FusedUnorderedLimitExec partition {partition} out of bounds for 1 partition"
@@ -280,46 +268,21 @@ impl ExecutionPlan for FusedUnorderedLimitExec {
         }
 
         let schema = Arc::clone(&self.spec.output_schema);
-        let init = UnorderedLimitStreamState::Pending {
-            spec: Arc::clone(&self.spec),
-            context,
-            metrics: self.metrics.clone(),
-            baseline: BaselineMetrics::new(&self.metrics, partition),
-            partition,
+        let spec = Arc::clone(&self.spec);
+        let metrics = self.metrics.clone();
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
+
+        let fut = async move {
+            let _timer = baseline.elapsed_compute().timer();
+            let (batch, reservation) =
+                execute_unordered_limit(spec, context, &metrics, partition).await?;
+            baseline.record_output(batch.num_rows());
+            Ok((batch, reservation))
         };
 
-        let out_stream = stream::unfold(init, |state| async move {
-            match state {
-                UnorderedLimitStreamState::Pending {
-                    spec,
-                    context,
-                    metrics,
-                    baseline,
-                    partition,
-                } => {
-                    let _timer = baseline.elapsed_compute().timer();
-                    match execute_unordered_limit(spec, context, &metrics, partition).await {
-                        Ok((batch, reservation)) => {
-                            baseline.record_output(batch.num_rows());
-                            Some((
-                                Ok(batch),
-                                UnorderedLimitStreamState::Emitted { reservation },
-                            ))
-                        }
-                        Err(err) => Some((
-                            Err(err),
-                            UnorderedLimitStreamState::Emitted { reservation: None },
-                        )),
-                    }
-                }
-                UnorderedLimitStreamState::Emitted { reservation } => {
-                    drop(reservation);
-                    None
-                }
-            }
-        });
-
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out_stream)))
+        Ok(Box::pin(RetainedBatchStream::from_single_optional(
+            schema, fut,
+        )))
     }
 }
 

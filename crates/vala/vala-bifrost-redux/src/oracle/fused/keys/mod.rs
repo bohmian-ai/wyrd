@@ -372,18 +372,8 @@ impl GroupKeyTable {
     /// load factor (`ceil(expected_groups * 4 / 3)`).
     #[inline]
     #[must_use]
-    pub(crate) fn estimate_table_bytes(expected_groups: usize) -> usize {
-        if expected_groups == 0 {
-            return 0;
-        }
-        let buckets = expected_groups
-            .saturating_mul(4)
-            .div_ceil(3)
-            .max(16)
-            .next_power_of_two();
-        buckets
-            .saturating_mul(size_of::<u32>() + 1)
-            .saturating_add(16)
+    pub(crate) const fn estimate_table_bytes(expected_groups: usize) -> usize {
+        crate::oracle::fused::memory::estimate_flat_tag_table_bytes(expected_groups)
     }
 
     /// Creates an empty [`GroupKeyTable`] pre-sized for `expected_groups`

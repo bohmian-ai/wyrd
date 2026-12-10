@@ -589,23 +589,12 @@ pub(crate) fn select_profitable_scalar_key(
 }
 
 /// Exact byte-size formula for a [`FlatTagTable<u32>`] sized for `cap`
-/// entries, used to pre-admit memory before allocation.
-///
-/// DataFusion's `FlatTagTable<u32>` allocates `buckets = max(16, ceil(4*cap/3)).next_power_of_two()`,
-/// `ctrl: Vec<u8>` of length `buckets + 16`, and `slots: Vec<u32>` of length
-/// `buckets`, totaling `5 * buckets + 16` bytes.
+/// entries, delegated to the single-owner implementation in
+/// [`crate::oracle::fused::memory::estimate_flat_tag_table_bytes`].
 #[inline]
 #[must_use]
-pub(crate) fn estimate_flat_tag_table_bytes(cap: usize) -> usize {
-    if cap == 0 {
-        return 0;
-    }
-    let buckets = cap
-        .saturating_mul(4)
-        .div_ceil(3)
-        .max(16)
-        .next_power_of_two();
-    buckets.saturating_mul(5).saturating_add(16)
+pub(crate) const fn estimate_flat_tag_table_bytes(cap: usize) -> usize {
+    crate::oracle::fused::memory::estimate_flat_tag_table_bytes(cap)
 }
 
 /// Fast 64-bit integer hash mixer (splitmix64 finalizer) used by compact

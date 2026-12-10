@@ -23,13 +23,11 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream,
 };
 use futures_util::StreamExt as _;
-use futures_util::stream;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::chunked::ChunkedArrayExt as _;
 use vortex::array::arrays::dict::DictArraySlotsExt as _;
@@ -57,7 +55,9 @@ use super::distinct::{
     DistinctTopKSpec, FUSED_DISTINCT_RIDER_ROWS_METRIC, FusedDistinctAggregator, FusedDistinctSpec,
     TileColumn, merge_workers_parallel,
 };
-use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
+use super::memory::{
+    CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
+};
 use super::scan::{MIN_SCRATCH_RESERVATION_BYTES, reserve_high_water};
 use super::spec::AggregateOutputMode;
 use super::work_diagnostics_enabled;
@@ -407,22 +407,6 @@ impl ExecutionPlan for FusedDistinctRidersExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        enum DistinctRidersStreamState {
-            Pending {
-                spec: Arc<FusedDistinctRidersSpec>,
-                top_k: Option<DistinctTopKSpec>,
-                context: Arc<TaskContext>,
-                partition_filter: Option<usize>,
-                baseline: BaselineMetrics,
-                diag_rider_rows: Option<datafusion::physical_plan::metrics::Count>,
-                #[cfg(test)]
-                scan_probe: Option<Arc<ParallelScanProbe>>,
-            },
-            Emitted {
-                _output_reservation: Option<FusedReservation>,
-            },
-        }
-
         let partition_count = self.properties.partitioning.partition_count();
         if partition >= partition_count {
             return Err(DataFusionError::Internal(format!(
@@ -446,66 +430,25 @@ impl ExecutionPlan for FusedDistinctRidersExec {
         #[cfg(test)]
         let scan_probe = self.scan_probe.clone();
 
-        let stream = stream::unfold(
-            DistinctRidersStreamState::Pending {
+        let fut = async move {
+            let _timer = baseline.elapsed_compute().timer();
+            let (batch, output_reservation) = execute_distinct_riders_scan(
                 spec,
                 top_k,
                 context,
                 partition_filter,
-                baseline,
                 diag_rider_rows,
                 #[cfg(test)]
                 scan_probe,
-            },
-            |state| async move {
-                match state {
-                    DistinctRidersStreamState::Pending {
-                        spec,
-                        top_k,
-                        context,
-                        partition_filter,
-                        baseline,
-                        diag_rider_rows,
-                        #[cfg(test)]
-                        scan_probe,
-                    } => {
-                        let _timer = baseline.elapsed_compute().timer();
-                        match execute_distinct_riders_scan(
-                            spec,
-                            top_k,
-                            context,
-                            partition_filter,
-                            diag_rider_rows,
-                            #[cfg(test)]
-                            scan_probe,
-                        )
-                        .await
-                        {
-                            Ok((batch, output_reservation)) => {
-                                baseline.record_output(batch.num_rows());
-                                Some((
-                                    Ok(batch),
-                                    DistinctRidersStreamState::Emitted {
-                                        _output_reservation: output_reservation,
-                                    },
-                                ))
-                            }
-                            Err(err) => Some((
-                                Err(err),
-                                DistinctRidersStreamState::Emitted {
-                                    _output_reservation: None,
-                                },
-                            )),
-                        }
-                    }
-                    DistinctRidersStreamState::Emitted {
-                        _output_reservation,
-                    } => None,
-                }
-            },
-        );
+            )
+            .await?;
+            baseline.record_output(batch.num_rows());
+            Ok((batch, output_reservation))
+        };
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        Ok(Box::pin(RetainedBatchStream::from_single_optional(
+            schema, fut,
+        )))
     }
 }
 

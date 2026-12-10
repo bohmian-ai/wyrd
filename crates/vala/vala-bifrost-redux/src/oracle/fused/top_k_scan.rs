@@ -66,7 +66,6 @@ use datafusion::physical_expr::{
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     execution_plan::{Boundedness, EmissionType},
@@ -89,7 +88,9 @@ use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_datafusion::{VortexAccessPlan, VortexSource};
 
-use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
+use super::memory::{
+    CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
+};
 use super::work_diagnostics_enabled;
 use crate::oracle::vortex_engine::dict_eval::COMPACT_NULL_ID;
 use crate::oracle::vortex_engine::morsel::MorselScheduler;
@@ -4647,18 +4648,6 @@ impl ExecutionPlan for VortexTopKScanExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        enum TopKStreamState {
-            Pending {
-                spec: Arc<TopKScanSpec>,
-                context: Arc<TaskContext>,
-                metrics: ExecutionPlanMetricsSet,
-                #[cfg(test)]
-                phase2_started: Arc<AtomicBool>,
-            },
-            Emitted {
-                reservation: Option<FusedReservation>,
-            },
-        }
         let partition_count = self.properties.partitioning.partition_count();
         if partition >= partition_count {
             return Err(DataFusionError::Execution(format!(
@@ -4667,48 +4656,25 @@ impl ExecutionPlan for VortexTopKScanExec {
         }
         let schema = Arc::clone(&self.spec.output_schema);
         if partition > 0 {
-            let empty = RecordBatch::new_empty(Arc::clone(&schema));
-            return Ok(Box::pin(RecordBatchStreamAdapter::new(
-                schema,
-                futures_util::stream::once(async move { Ok(empty) }),
-            )));
+            return Ok(Box::pin(RetainedBatchStream::empty(schema)));
         }
-        let init = TopKStreamState::Pending {
-            spec: Arc::clone(&self.spec),
-            context,
-            metrics: self.metrics.clone(),
-            #[cfg(test)]
-            phase2_started: Arc::clone(&self.phase2_started),
+        let spec = Arc::clone(&self.spec);
+        let metrics = self.metrics.clone();
+        #[cfg(test)]
+        let phase2_started = Arc::clone(&self.phase2_started);
+        let fut = async move {
+            Self::run_top_k(
+                spec,
+                context,
+                metrics,
+                #[cfg(test)]
+                phase2_started,
+            )
+            .await
         };
-        let stream = futures_util::stream::unfold(init, |state| async move {
-            match state {
-                TopKStreamState::Pending {
-                    spec,
-                    context,
-                    metrics,
-                    #[cfg(test)]
-                    phase2_started,
-                } => match Self::run_top_k(
-                    spec,
-                    context,
-                    metrics,
-                    #[cfg(test)]
-                    phase2_started,
-                )
-                .await
-                {
-                    Ok((batch, reservation)) => {
-                        Some((Ok(batch), TopKStreamState::Emitted { reservation }))
-                    }
-                    Err(err) => Some((Err(err), TopKStreamState::Emitted { reservation: None })),
-                },
-                TopKStreamState::Emitted { reservation } => {
-                    drop(reservation);
-                    None
-                }
-            }
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        Ok(Box::pin(RetainedBatchStream::from_single_optional(
+            schema, fut,
+        )))
     }
 }
 

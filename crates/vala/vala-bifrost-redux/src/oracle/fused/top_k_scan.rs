@@ -3465,7 +3465,7 @@ fn extract_row_indices<'a>(
         .saturating_mul(size_of::<u64>())
         .saturating_add(valid_buf.capacity());
     if transient_decode_bytes > 0 {
-        tracked.sync(base_bytes.saturating_add(live_buf_bytes))?;
+        tracked.sync_exact(base_bytes.saturating_add(live_buf_bytes))?;
     }
     Ok((buf.as_slice(), live_buf_bytes))
 }
@@ -5562,17 +5562,21 @@ mod tests {
         // - Phase 2 payload-gather OOM: sort on narrow `Int64` `event_time` with
         //   a pool that completes Phase 1 completely (narrow scan + heap) and
         //   fails specifically inside `VortexTopKScanExec[phase2_fetch]`.
-        for (label, sql, pool_bytes, expected_consumer) in [
+        for (label, sql, target_partitions, pool_bytes, min_expected_peak, expected_consumer) in [
             (
                 "phase1_worker_heap_growth",
                 "SELECT event_time, payload_a, payload_b FROM t ORDER BY payload_a ASC LIMIT 16",
+                1_usize,
                 16 * 1024_usize,
+                2 * 17 * size_of::<HeapEntry>() + 4096,
                 "VortexTopKScanExec[phase1_worker]",
             ),
             (
                 "phase2_payload_gather",
                 "SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 16",
+                2_usize,
                 48 * 1024_usize,
+                17 * size_of::<HeapEntry>() + 1,
                 "VortexTopKScanExec[phase2_fetch]",
             ),
         ] {
@@ -5589,7 +5593,7 @@ mod tests {
                 Arc::clone(&inner_store),
             );
             let ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-                datafusion::prelude::SessionConfig::new().with_target_partitions(2),
+                datafusion::prelude::SessionConfig::new().with_target_partitions(target_partitions),
                 runtime,
             );
             let format = Arc::new(vortex_datafusion::VortexFormat::new(session.clone()));
@@ -5632,8 +5636,8 @@ mod tests {
                 "{label}: expected ResourcesExhausted from {expected_consumer}, got {res:?}"
             );
             assert!(
-                peak_pool.peak_reserved() > 17 * size_of::<HeapEntry>(),
-                "{label}: peak reservation must exceed global heap init (proving live worker/phase2 execution), got {}",
+                peak_pool.peak_reserved() >= min_expected_peak,
+                "{label}: peak reservation ({}) must reach at least {min_expected_peak} (proving live worker heap growth / phase2 execution)",
                 peak_pool.peak_reserved()
             );
             assert_eq!(

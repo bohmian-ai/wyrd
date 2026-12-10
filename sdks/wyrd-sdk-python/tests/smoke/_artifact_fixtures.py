@@ -69,13 +69,42 @@ def _load_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
         return ImageFont.load_default()
 
 
+_BAND_CELLS = 16
+_BAND_X_START = 0.10
+_BAND_X_END = 0.90
+_BAND_Y_TOP = 0.76
+_BAND_Y_BOTTOM = 0.90
+
+
+def _encode_fact_bits(label: str) -> list[int]:
+    """Encode a ``SIG-###`` fact into 16 visual marker bits with sentinels and checksum."""
+    match = FACT_PATTERN.fullmatch(label)
+    if match is None:
+        raise ValueError(f"visual marker requires SIG-### label, got {label!r}")
+    value = int(label[4:])
+    data_bits = [(value >> shift) & 1 for shift in range(9, -1, -1)]
+    checksum = (value % 4) ^ 0b10
+    check_bits = [(checksum >> 1) & 1, checksum & 1]
+    return [1, 0, *data_bits, *check_bits, 0, 1]
+
+
 def _render_label_image(label: str, *, width: int = 200, height: int = 72) -> Image.Image:
-    """Render high-contrast black text on a white canvas for visual inspection."""
+    """Render high-contrast black text and a visual marker band on a white canvas."""
     img = Image.new("RGB", (width, height), (255, 255, 255))
     draw = ImageDraw.Draw(img)
-    font = _load_font(32)
+    font = _load_font(30)
     draw.rectangle([(2, 2), (width - 3, height - 3)], outline=(0, 0, 0), width=2)
-    draw.text((22, 18), label, fill=(0, 0, 0), font=font)
+    draw.text((22, 10), label, fill=(0, 0, 0), font=font)
+
+    bits = _encode_fact_bits(label)
+    cell_width = (_BAND_X_END - _BAND_X_START) / _BAND_CELLS
+    y0 = round(_BAND_Y_TOP * height)
+    y1 = round(_BAND_Y_BOTTOM * height)
+    for idx, bit in enumerate(bits):
+        if bit:
+            x0 = round((_BAND_X_START + idx * cell_width) * width)
+            x1 = round((_BAND_X_START + (idx + 1) * cell_width) * width)
+            draw.rectangle([(x0, y0), (x1 - 1, y1 - 1)], fill=(0, 0, 0))
     return img
 
 
@@ -93,14 +122,30 @@ def _encode_image(img: Image.Image, fmt: str) -> bytes:
 
 
 def _build_pdf(text: str) -> bytes:
-    """Build a tiny valid single-page PDF with Type1 Courier text.
+    """Build a tiny valid single-page PDF with Type1 Courier text and visual marker band.
 
     Both text extraction (``lopdf``) and page image rendering produce the exact
-    ``text`` string cleanly without external PDF libraries.
+    ``text`` string and visual marker pixels cleanly without external PDF libraries.
     """
+    page_w = 240.0
+    page_h = 100.0
     escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    bits = _encode_fact_bits(text)
+    cell_w = (_BAND_X_END - _BAND_X_START) * page_w / _BAND_CELLS
+    # PDF origin is bottom-left (y increases upward), matching top-down _BAND_Y_TOP.._BAND_Y_BOTTOM.
+    band_y = (1.0 - _BAND_Y_BOTTOM) * page_h
+    band_h = (_BAND_Y_BOTTOM - _BAND_Y_TOP) * page_h
+    bar_ops = "\n".join(
+        f"0 0 0 rg {_BAND_X_START * page_w + idx * cell_w:.2f} {band_y:.2f} "
+        f"{cell_w:.2f} {band_h:.2f} re f"
+        for idx, bit in enumerate(bits)
+        if bit
+    )
     stream = (
-        f"q 1 1 1 rg 0 0 240 100 re f Q\nBT /F1 28 Tf 0 0 0 rg 36 40 Td ({escaped}) Tj ET\n"
+        f"q 1 1 1 rg 0 0 {page_w:.0f} {page_h:.0f} re f Q\n"
+        f"BT /F1 28 Tf 0 0 0 rg 36 46 Td ({escaped}) Tj ET\n"
+        f"q\n{bar_ops}\nQ\n"
     ).encode("ascii")
 
     objects: list[bytes] = [
@@ -310,20 +355,84 @@ def _image_signature(raw: bytes) -> tuple[int, int, list[int]]:
         return width, height, list(thumb.tobytes())
 
 
+def _decode_visual_fact(raw: bytes) -> str | None:
+    """Decode the ``SIG-###`` fact directly from the rendered visual marker band pixels."""
+    with Image.open(io.BytesIO(raw)) as img:
+        gray = img.convert("L")
+        width, height = gray.size
+        if width < 32 or height < 24:
+            return None
+
+        # Verify the upper text region actually contains visible dark ink on a light background.
+        text_box = gray.crop(
+            (
+                int(width * 0.05),
+                int(height * 0.05),
+                int(width * 0.95),
+                int(height * 0.72),
+            )
+        )
+        text_pixels = list(text_box.tobytes())
+        if not text_pixels:
+            return None
+        dark_ratio = sum(1 for p in text_pixels if p < 140) / len(text_pixels)
+        light_ratio = sum(1 for p in text_pixels if p > 210) / len(text_pixels)
+        if dark_ratio < 0.01 or light_ratio < 0.50:
+            return None
+
+        cell_w = (_BAND_X_END - _BAND_X_START) / _BAND_CELLS
+        y0 = _BAND_Y_TOP * height
+        y1 = _BAND_Y_BOTTOM * height
+        margin_y = (y1 - y0) * 0.30
+        sample_y0 = max(0, int(y0 + margin_y))
+        sample_y1 = min(height, max(sample_y0 + 1, int(y1 - margin_y)))
+
+        bits: list[int] = []
+        for idx in range(_BAND_CELLS):
+            x0 = (_BAND_X_START + idx * cell_w) * width
+            x1 = (_BAND_X_START + (idx + 1) * cell_w) * width
+            margin_x = (x1 - x0) * 0.30
+            sample_x0 = max(0, int(x0 + margin_x))
+            sample_x1 = min(width, max(sample_x0 + 1, int(x1 - margin_x)))
+            cell_bytes = gray.crop((sample_x0, sample_y0, sample_x1, sample_y1)).tobytes()
+            if not cell_bytes:
+                return None
+            mean_luma = sum(cell_bytes) / len(cell_bytes)
+            if mean_luma < 80.0:
+                bits.append(1)
+            elif mean_luma > 175.0:
+                bits.append(0)
+            else:
+                return None
+
+    if bits[0] != 1 or bits[1] != 0 or bits[14] != 0 or bits[15] != 1:
+        return None
+    value = 0
+    for bit in bits[2:12]:
+        value = (value << 1) | bit
+    if value > 999:
+        return None
+    checksum = (bits[12] << 1) | bits[13]
+    if checksum != ((value % 4) ^ 0b10):
+        return None
+    return f"SIG-{value:03d}"
+
+
 def _match_image_fact(delivered_bytes: bytes, fixture: ArtifactFixtureSpec) -> str | None:
     """Verify ``delivered_bytes`` are real rendered pixels matching ``fixture``.
 
-    For PNG/JPEG/GIF/TIFF, compares decoded grayscale pixels directly against
-    the fixture image (rejecting blank, corrupted, or mismatched images).
-    For PDF image mode, verifies the rendered PNG has non-empty dimensions and
-    visible dark ink pixels on a light page matching the PDF page aspect ratio.
+    Decodes the ``SIG-###`` visual marker band directly from rendered pixels for
+    every image format (including rendered PDF pages) so a wrong-content image
+    such as ``SIG-999`` is always rejected. For raster formats (PNG/JPEG/GIF/TIFF),
+    also verifies full-resolution pixel agreement and text-region dark-ink IoU
+    against the fixture image.
     """
-    width, height, pixels = _image_signature(delivered_bytes)
+    width, height, _ = _image_signature(delivered_bytes)
     if width <= 0 or height <= 0:
         return None
-    dark_pixels = sum(1 for p in pixels if p < 180)
-    light_pixels = sum(1 for p in pixels if p > 220)
-    if dark_pixels < 10 or light_pixels < 100:
+
+    decoded_fact = _decode_visual_fact(delivered_bytes)
+    if decoded_fact is None or decoded_fact != fixture.expected_fact:
         return None
 
     if fixture.fmt == "pdf":
@@ -331,13 +440,38 @@ def _match_image_fact(delivered_bytes: bytes, fixture: ArtifactFixtureSpec) -> s
         aspect = width / height
         if not (2.0 <= aspect <= 2.8):
             return None
-        return fixture.expected_fact
+        return decoded_fact
 
-    _, _, expected_pixels = _image_signature(fixture.content_bytes)
-    mean_diff = sum(abs(a - b) for a, b in zip(pixels, expected_pixels, strict=True)) / len(pixels)
-    if mean_diff > 18.0:
-        return None
-    return fixture.expected_fact
+    with (
+        Image.open(io.BytesIO(delivered_bytes)) as delivered_img,
+        Image.open(io.BytesIO(fixture.content_bytes)) as expected_img,
+    ):
+        if delivered_img.size != expected_img.size:
+            return None
+        d_gray = delivered_img.convert("L")
+        e_gray = expected_img.convert("L")
+        d_pixels = d_gray.tobytes()
+        e_pixels = e_gray.tobytes()
+        mean_diff = sum(abs(a - b) for a, b in zip(d_pixels, e_pixels, strict=True)) / len(d_pixels)
+        if mean_diff > 5.0:
+            return None
+
+        # Verify text-region ink agreement so altering text pixels while keeping
+        # the bottom marker band is also rejected.
+        text_rect = (
+            int(width * 0.05),
+            int(height * 0.05),
+            int(width * 0.95),
+            int(height * 0.72),
+        )
+        d_text = d_gray.crop(text_rect).tobytes()
+        e_text = e_gray.crop(text_rect).tobytes()
+        intersection = sum(1 for a, b in zip(d_text, e_text, strict=True) if a < 140 and b < 140)
+        union = sum(1 for a, b in zip(d_text, e_text, strict=True) if a < 140 or b < 140)
+        if union == 0 or (intersection / union) < 0.95:
+            return None
+
+    return decoded_fact
 
 
 @dataclass

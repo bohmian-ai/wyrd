@@ -15,16 +15,20 @@ credentials (Vertex, Jev, and Gemini Decisions remain excluded).
 
 from __future__ import annotations
 
+import base64
+import io
+import json
 import os
 import secrets
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 import pytest
+from PIL import Image, ImageDraw
 from wyrd.cards import CardRef, Cards
 from wyrd.client import WyrdClient
 from wyrd.gateway_admin import Gateway, GatewayOperation, ProviderAuth, ProviderDeployment
@@ -53,10 +57,15 @@ from ._artifact_fixtures import (
     ALL_CASES,
     ALL_DIALECTS,
     ALL_FIXTURES,
+    CONTROLS,
     ArtifactFixtureSpec,
     ArtifactMockReceiver,
     Dialect,
     ReadKind,
+    _decide_next_action,
+    _encode_image,
+    _match_image_fact,
+    _render_label_image,
     artifact_mock_upstream,
 )
 from ._bifrost_capture import (
@@ -194,6 +203,59 @@ def resolve_selection(env: Mapping[str, str] | None = None) -> SelectionPlan:
     return SelectionPlan(cases=cases, is_partial=is_partial, label=label)
 
 
+def format_check_report(record: CheckTelemetry) -> str:
+    """Format one structured per-check Artifact telemetry report line."""
+    payload = {
+        "event": "artifact_check_report",
+        "outcome": record.status,
+        "format": record.fmt,
+        "read_kind": record.read_kind,
+        "dialect": record.dialect,
+        "model": record.model,
+        "requests": record.requests,
+        "input_tokens": record.input_tokens,
+        "output_tokens": record.output_tokens,
+        "reasoning_tokens": record.reasoning_tokens,
+        "elapsed_seconds": round(record.elapsed_seconds, 3),
+        "coverage": record.coverage,
+    }
+    return json.dumps(payload, sort_keys=True)
+
+
+def emit_check_reports(records: Sequence[CheckTelemetry]) -> None:
+    """Emit one structured report line per format/read-kind/dialect check to stdout."""
+    for record in records:
+        print(format_check_report(record))
+
+
+def format_coverage_summary(
+    records: Sequence[CheckTelemetry],
+    selection: SelectionPlan,
+) -> str:
+    """Format one structured Artifact coverage summary line with full/partial label."""
+    counts = {"pass": 0, "fail": 0, "unperformed": 0}
+    for record in records:
+        counts[record.status] += 1
+    payload = {
+        "event": "artifact_coverage_summary",
+        "coverage": "partial" if selection.is_partial else "full",
+        "coverage_label": selection.label,
+        "selected_cases": len(selection.cases),
+        "total_cases": len(ALL_CASES),
+        "checks_reported": len(records),
+        "outcomes": counts,
+    }
+    return json.dumps(payload, sort_keys=True)
+
+
+def emit_coverage_summary(
+    records: Sequence[CheckTelemetry],
+    selection: SelectionPlan,
+) -> None:
+    """Emit the Artifact coverage summary line to stdout."""
+    print(format_coverage_summary(records, selection))
+
+
 @dataclass
 class ArtifactSmokeEnv:
     """Shared verifying server, admin client, scoped reviewer client, and optional mock."""
@@ -289,14 +351,17 @@ def artifact_env() -> Iterator[ArtifactSmokeEnv]:
             credential=reviewer_key,
             grpc_url=server.grpc_url,
         )
-        yield ArtifactSmokeEnv(
-            server=server,
-            admin=admin,
-            reviewer=reviewer,
-            config=config,
-            mock=mock,
-            telemetry=telemetry,
-        )
+        try:
+            yield ArtifactSmokeEnv(
+                server=server,
+                admin=admin,
+                reviewer=reviewer,
+                config=config,
+                mock=mock,
+                telemetry=telemetry,
+            )
+        finally:
+            emit_coverage_summary(telemetry, resolve_selection())
 
 
 def _agent_prompt_text(artifact_ref: CardRef, read_kind: ReadKind) -> str:
@@ -487,6 +552,7 @@ def _run_format_case(
         coverage="partial" if selection.is_partial else "full",
     )
     env.telemetry.extend(records)
+    emit_check_reports(records)
     assert len(records) == 4
     assert all(rec.status == "pass" and rec.requests >= 2 for rec in records)
 
@@ -644,3 +710,187 @@ def test_artifact_fixture_facts_live_only_in_content_not_filenames_or_prompts() 
             prompt = _agent_prompt_text(ref, rk)
             assert spec.expected_fact not in prompt
             assert spec.filename not in prompt
+
+
+def test_artifact_mock_rejects_wrong_content_and_altered_pixel_images() -> None:
+    # Genuine raster fixtures match their own expected fact.
+    for fmt in ("png", "jpeg", "gif", "tiff"):
+        spec = ALL_FIXTURES[fmt]
+        assert _match_image_fact(spec.content_bytes, spec) == spec.expected_fact
+
+    # Wrong-content decoy (SIG-999) of identical dimensions is rejected for raster and PDF.
+    decoy_raster = _encode_image(_render_label_image("SIG-999"), "PNG")
+    assert _match_image_fact(decoy_raster, ALL_FIXTURES["png"]) is None
+    assert _match_image_fact(decoy_raster, ALL_FIXTURES["gif"]) is None
+    assert _match_image_fact(decoy_raster, ALL_FIXTURES["tiff"]) is None
+    decoy_jpeg = _encode_image(_render_label_image("SIG-999"), "JPEG")
+    assert _match_image_fact(decoy_jpeg, ALL_FIXTURES["jpeg"]) is None
+
+    decoy_pdf_img = _encode_image(_render_label_image("SIG-999", width=240, height=100), "PNG")
+    assert _match_image_fact(decoy_pdf_img, ALL_FIXTURES["pdf"]) is None
+
+    # A plain text-only decoy without a valid marker band is also rejected for PDF.
+    plain_decoy = Image.new("RGB", (240, 100), (255, 255, 255))
+    ImageDraw.Draw(plain_decoy).text((36, 30), "SIG-999", fill=(0, 0, 0))
+    plain_buf = io.BytesIO()
+    plain_decoy.save(plain_buf, format="PNG")
+    assert _match_image_fact(plain_buf.getvalue(), ALL_FIXTURES["pdf"]) is None
+
+    # Altering text pixels while preserving dimensions and the bottom marker band is rejected.
+    with Image.open(io.BytesIO(ALL_FIXTURES["png"].content_bytes)) as img:
+        altered = img.copy()
+    ImageDraw.Draw(altered).rectangle([(20, 10), (180, 44)], fill=(255, 255, 255))
+    ImageDraw.Draw(altered).text((22, 10), "SIG-999", fill=(0, 0, 0))
+    altered_buf = io.BytesIO()
+    altered.save(altered_buf, format="PNG")
+    assert _match_image_fact(altered_buf.getvalue(), ALL_FIXTURES["png"]) is None
+
+    # Full mock decision path rejects a decoy SIG-999 image for PDF instead of returning SIG-852.
+    pdf_spec = ALL_FIXTURES["pdf"]
+    b64_decoy = base64.b64encode(decoy_pdf_img).decode("ascii")
+    open_result = {
+        "source": {"workspace": {"path": "/work/inspected/sample.pdf"}},
+        "original": {
+            "card": {"uid": "uid-1", "kind": "Artifact", "name": "smoke-pdf", "version": "1.0.0"},
+            "path": "sample.pdf",
+        },
+        "sha256": pdf_spec.sha256,
+        "content": {
+            "image": {
+                "mime_type": "image/png",
+                "width": 240,
+                "height": 100,
+                "reference": "page:1",
+            }
+        },
+    }
+    download_result = {
+        "path": "/work/inspected/sample.pdf",
+        "artifact_path": "sample.pdf",
+        "card": {"uid": "uid-1"},
+        "sha256": pdf_spec.sha256,
+    }
+    body = {
+        "tools": [{"type": "function", "function": {"name": name}} for name in CONTROLS],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "ARTIFACT_CARD=Artifact/smoke-pdf@1.0.0 READ_KIND=image",
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{b64_decoy}"},
+                    },
+                ],
+            },
+            {"role": "tool", "content": json.dumps({"tools": []})},
+            {"role": "tool", "content": json.dumps({})},
+            {"role": "tool", "content": json.dumps({})},
+            {"role": "tool", "content": json.dumps({})},
+            {"role": "tool", "content": json.dumps({"files": [{"path": "sample.pdf"}]})},
+            {"role": "tool", "content": json.dumps(download_result)},
+            {"role": "tool", "content": json.dumps(open_result)},
+        ],
+    }
+    action_kind, payload = _decide_next_action("openai_chat", body, pdf_spec)
+    assert action_kind == "verdict"
+    assert payload["outcome"] == "failed"
+    assert pdf_spec.expected_fact not in payload["reason"]
+
+
+def test_artifact_reporting_emits_per_case_fields_and_coverage_summary(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    records = [
+        CheckTelemetry(
+            fmt="pdf",
+            read_kind="image",
+            dialect="openai_chat",
+            status="pass",
+            model="gpt-5-mini",
+            requests=6,
+            input_tokens=140,
+            output_tokens=72,
+            reasoning_tokens=24,
+            elapsed_seconds=1.2345,
+            coverage="partial",
+        ),
+        CheckTelemetry(
+            fmt="png",
+            read_kind="image",
+            dialect="anthropic_messages",
+            status="fail",
+            model="claude-haiku-4-5",
+            requests=5,
+            input_tokens=110,
+            output_tokens=55,
+            reasoning_tokens=0,
+            elapsed_seconds=0.9876,
+            coverage="partial",
+        ),
+        CheckTelemetry(
+            fmt="csv",
+            read_kind="table",
+            dialect="gemini_generate_content",
+            status="unperformed",
+            model="gemini-2.5-flash",
+            requests=0,
+            input_tokens=0,
+            output_tokens=0,
+            reasoning_tokens=0,
+            elapsed_seconds=0.0,
+            coverage="partial",
+        ),
+    ]
+    partial_selection = resolve_selection({ARTIFACT_FORMATS_ENV: "pdf,png"})
+    full_selection = resolve_selection({})
+
+    emit_check_reports(records)
+    emit_coverage_summary(records, partial_selection)
+    emit_coverage_summary(records[:1], full_selection)
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(lines) == 5
+
+    required_fields = {
+        "outcome",
+        "format",
+        "read_kind",
+        "dialect",
+        "model",
+        "requests",
+        "input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "elapsed_seconds",
+        "coverage",
+    }
+    parsed_checks = [json.loads(line) for line in lines[:3]]
+    for rec, parsed in zip(records, parsed_checks, strict=True):
+        assert required_fields <= set(parsed)
+        assert parsed["outcome"] == rec.status
+        assert parsed["format"] == rec.fmt
+        assert parsed["read_kind"] == rec.read_kind
+        assert parsed["dialect"] == rec.dialect
+        assert parsed["model"] == rec.model
+        assert parsed["requests"] == rec.requests
+        assert parsed["input_tokens"] == rec.input_tokens
+        assert parsed["output_tokens"] == rec.output_tokens
+        assert parsed["reasoning_tokens"] == rec.reasoning_tokens
+        assert parsed["elapsed_seconds"] == round(rec.elapsed_seconds, 3)
+        assert parsed["coverage"] == rec.coverage
+
+    partial_summary = json.loads(lines[3])
+    assert partial_summary["event"] == "artifact_coverage_summary"
+    assert partial_summary["coverage"] == "partial"
+    assert partial_summary["coverage_label"].startswith("partial (")
+    assert partial_summary["outcomes"] == {"pass": 1, "fail": 1, "unperformed": 1}
+
+    full_summary = json.loads(lines[4])
+    assert full_summary["event"] == "artifact_coverage_summary"
+    assert full_summary["coverage"] == "full"
+    assert full_summary["coverage_label"] == "full (16/16 cases)"
+    assert full_summary["outcomes"] == {"pass": 1, "fail": 0, "unperformed": 0}

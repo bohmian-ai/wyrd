@@ -2112,6 +2112,7 @@ impl VortexTopKScanExec {
 
         let mut total_payload_rows_gathered = 0usize;
         let gather_concurrency = target_partitions.min(file_tasks.len()).max(1);
+        let mut worker_reservations: Vec<FusedReservation> = Vec::new();
         if gather_concurrency == 1 {
             for task in file_tasks {
                 let rank_bytes = task
@@ -2128,10 +2129,6 @@ impl VortexTopKScanExec {
                 )
                 .await?;
                 let batch_bytes = combined.get_array_memory_size();
-                retained_bytes = retained_bytes
-                    .saturating_sub(rank_bytes)
-                    .saturating_add(batch_bytes);
-                phase2_res.sync_exact(retained_bytes)?;
                 total_payload_rows_gathered =
                     total_payload_rows_gathered.saturating_add(combined.num_rows());
                 let batch_idx = fetched_batches.len();
@@ -2139,6 +2136,10 @@ impl VortexTopKScanExec {
                     interleave_idx[rank_pos] = (batch_idx, local_row);
                 }
                 drop(row_ranks);
+                retained_bytes = retained_bytes
+                    .saturating_sub(rank_bytes)
+                    .saturating_add(batch_bytes);
+                phase2_res.sync_exact(retained_bytes)?;
                 fetched_batches.push(combined);
             }
             retained_bytes = retained_bytes.saturating_sub(file_tasks_vec_bytes);
@@ -2146,17 +2147,26 @@ impl VortexTopKScanExec {
         } else {
             let shared_slots_bytes =
                 num_files.saturating_mul(size_of::<std::sync::Mutex<Option<Phase2FileTask>>>());
-            phase2_res.sync_exact(retained_bytes.saturating_add(shared_slots_bytes))?;
+            let worker_res_vec_bytes =
+                gather_concurrency.saturating_mul(size_of::<FusedReservation>());
+            phase2_res.sync_exact(
+                retained_bytes
+                    .saturating_add(shared_slots_bytes)
+                    .saturating_add(worker_res_vec_bytes),
+            )?;
+            worker_reservations.reserve_exact(gather_concurrency);
             let unique_files = Arc::new(unique_files);
             let mut slots = Vec::with_capacity(num_files);
             for task in file_tasks {
                 slots.push(std::sync::Mutex::new(Some(task)));
             }
             // Ownership of `file_tasks` moved into `slots`; adjust coordinator
-            // charge from `file_tasks_vec_bytes` to `shared_slots_bytes`.
+            // charge from `file_tasks_vec_bytes` to `shared_slots_bytes` +
+            // `worker_res_vec_bytes`.
             retained_bytes = retained_bytes
                 .saturating_sub(file_tasks_vec_bytes)
-                .saturating_add(shared_slots_bytes);
+                .saturating_add(shared_slots_bytes)
+                .saturating_add(worker_res_vec_bytes);
             phase2_res.sync_exact(retained_bytes)?;
 
             let shared_tasks: Arc<Vec<std::sync::Mutex<Option<Phase2FileTask>>>> = Arc::new(slots);
@@ -2175,6 +2185,9 @@ impl VortexTopKScanExec {
                 });
             }
 
+            // Retain each worker's `FusedReservation` inside `worker_reservations`
+            // so fetched batch payloads stay continuously charged with zero gap
+            // and zero 2x double-charging until `fetched_batches` drops.
             let gather_result: DataFusionResult<()> = async {
                 while let Some(joined) = p2_join_set.join_next().await {
                     let (worker_batches, mut worker_retained_bytes, mut worker_res) = joined
@@ -2183,12 +2196,7 @@ impl VortexTopKScanExec {
                                 "top-k phase2 gather worker join error: {e}"
                             ))
                         })??;
-                    let worker_vec_bytes =
-                        worker_batches
-                            .capacity()
-                            .saturating_mul(size_of::<(RecordBatch, Vec<(u64, usize)>)>());
                     for (combined, row_ranks) in worker_batches {
-                        let batch_bytes = combined.get_array_memory_size();
                         let rank_bytes = row_ranks
                             .capacity()
                             .saturating_mul(size_of::<(u64, usize)>());
@@ -2197,20 +2205,17 @@ impl VortexTopKScanExec {
                             interleave_idx[rank_pos] = (batch_idx, local_row);
                         }
                         drop(row_ranks);
-                        worker_retained_bytes = worker_retained_bytes
-                            .saturating_sub(batch_bytes)
-                            .saturating_sub(rank_bytes);
-                        worker_res
-                            .sync_exact(worker_vec_bytes.saturating_add(worker_retained_bytes))?;
-                        retained_bytes = retained_bytes
-                            .saturating_sub(rank_bytes)
-                            .saturating_add(batch_bytes);
+                        worker_retained_bytes = worker_retained_bytes.saturating_sub(rank_bytes);
+                        retained_bytes = retained_bytes.saturating_sub(rank_bytes);
                         phase2_res.sync_exact(retained_bytes)?;
                         total_payload_rows_gathered =
                             total_payload_rows_gathered.saturating_add(combined.num_rows());
                         fetched_batches.push(combined);
                     }
-                    drop(worker_res);
+                    // `worker_batches` container is now dropped; shrink `worker_res`
+                    // to the exact retained payload bytes of its fetched batches.
+                    worker_res.sync_exact(worker_retained_bytes)?;
+                    worker_reservations.push(worker_res);
                 }
                 Ok(())
             }
@@ -2231,18 +2236,25 @@ impl VortexTopKScanExec {
         }
 
         // Pre-charge peak memory for `batch_refs` and interleaved output
-        // alongside `fetched_batches`.
+        // alongside `fetched_batches` (whose bytes are held in `phase2_res`
+        // for `gather_concurrency == 1` or in `worker_reservations` for
+        // `gather_concurrency > 1`).
+        let total_fetched_bytes: usize = fetched_batches
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
         let batch_refs_bytes = fetched_batches
             .len()
             .saturating_mul(size_of::<&RecordBatch>());
         phase2_res.sync_exact(
             retained_bytes
-                .saturating_mul(2)
+                .saturating_add(total_fetched_bytes)
                 .saturating_add(batch_refs_bytes),
         )?;
         let batch_refs: Vec<&RecordBatch> = fetched_batches.iter().collect();
         let interleaved = interleave_record_batch(&batch_refs, &interleave_idx)?;
         drop(fetched_batches);
+        drop(worker_reservations);
         drop(interleave_idx);
         let result = if let Some(remap) = &spec.phase2_col_remap {
             let cols: Vec<ArrayRef> = remap
@@ -6092,6 +6104,31 @@ mod tests {
                 "{label}: expected VortexTopKScanExec"
             );
 
+            // For the Phase-2 boundary OOM case, swap in a Phase-2-only barrier
+            // store across distinct winning files so concurrent Phase-2 gather
+            // overlap (`peak_active >= 2`) is proven before OOM fires and
+            // drains (`current_active == 0`).
+            let p2_oom_controlled = (label == "phase2_payload_gather").then(|| {
+                let controlled = Arc::new(ControlledObjectStore::with_overlap_barrier(
+                    Arc::clone(&inner_store),
+                    2,
+                ));
+                let signal = find_top_k_exec(&fused)
+                    .expect("VortexTopKScanExec")
+                    .phase2_started_signal();
+                let wrapped = Arc::new(Phase2OnlyControlledStore::new(
+                    Arc::clone(&inner_store),
+                    Arc::clone(&controlled),
+                    signal,
+                    2,
+                ));
+                ctx.runtime_env().register_object_store(
+                    &url::Url::parse("memory://topk-oom/").expect("url"),
+                    wrapped as Arc<dyn object_store::ObjectStore>,
+                );
+                controlled
+            });
+
             let res = collect(fused, ctx.task_ctx()).await;
             assert!(
                 matches!(
@@ -6106,6 +6143,22 @@ mod tests {
                 "{label}: peak reservation ({}) must reach at least {min_expected_peak} (proving live worker heap growth / phase2 execution)",
                 peak_pool.peak_reserved()
             );
+            if let Some(controlled) = p2_oom_controlled {
+                assert!(
+                    controlled.peak_active() >= 2,
+                    "{label}: concurrent Phase-2 gather must overlap >= 2 workers before OOM (peak={})",
+                    controlled.peak_active()
+                );
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+                while controlled.current_active() != 0 && tokio::time::Instant::now() < deadline {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    controlled.current_active(),
+                    0,
+                    "{label}: all concurrent Phase-2 gather workers must drain after OOM"
+                );
+            }
             assert_eq!(
                 pool.reserved(),
                 0,

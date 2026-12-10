@@ -12,11 +12,9 @@
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_plan::metrics::Count;
 use tokio_util::sync::CancellationToken;
-use vortex::array::arrays::chunked::ChunkedArrayExt as _;
-use vortex::array::arrays::extension::ExtensionArrayExt as _;
 use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{Chunked, Extension, Primitive, Slice, StructArray};
+use vortex::array::arrays::{Primitive, Slice, StructArray};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::arrow::ExecuteArrowExt as _;
@@ -26,7 +24,6 @@ use vortex::encodings::fastlanes::{
     FoRArraySlotsExt as _, FoRReferences, PreparedPrimitive, PrimitiveTile, PrimitiveTileScratch,
     RLE, RLEArraySlotsExt as _, TileValidity,
 };
-use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex::mask::Mask;
 use vortex_datafusion::VortexScanBatch;
 
@@ -37,6 +34,9 @@ use super::aggregate::update::{
 };
 use super::memory::FusedReservation;
 use super::spec::FusedScalarSpec;
+use crate::oracle::vortex_engine::vector::{
+    peel_chunked_and_slice, slice_validity, unwrap_prim_extension, unwrap_shared,
+};
 
 /// Minimum governed scratch reservation floor (`4 KiB`) so every active scalar
 /// execution retains a nonzero query memory charge even when no integer
@@ -357,87 +357,6 @@ fn check_cancelled(cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
     Ok(())
-}
-
-/// Unwraps any outer `vortex.shared` wrappers on `array`.
-fn unwrap_shared(mut array: VortexArrayRef) -> VortexArrayRef {
-    while let Some(shared) = array.as_opt::<Shared>() {
-        array = shared.current_array_ref().clone();
-    }
-    array
-}
-
-/// Unwraps primitive-backed `vortex.ext` wrappers (e.g., `Date32`, `Date64`,
-/// `Timestamp`) to their underlying primitive integer storage array.
-fn unwrap_prim_extension(mut array: VortexArrayRef) -> VortexArrayRef {
-    while let Some(ext) = array.as_opt::<Extension>() {
-        let storage = ext.storage_array().clone();
-        if storage.dtype().is_primitive() {
-            array = storage;
-        } else {
-            break;
-        }
-    }
-    array
-}
-
-/// Recursively peels `vortex.chunked` and `vortex.slice` wrappers over window
-/// `offset..offset + len` into `(leaf_array, leaf_offset, span_len, local_start)`
-/// tuples without copying data.
-fn peel_chunked_and_slice(
-    arr: &VortexArrayRef,
-    offset: usize,
-    len: usize,
-    local_start: usize,
-    out: &mut Vec<(VortexArrayRef, usize, usize, usize)>,
-) {
-    if len == 0 {
-        return;
-    }
-    if let Some(shared) = arr.as_opt::<Shared>() {
-        peel_chunked_and_slice(shared.current_array_ref(), offset, len, local_start, out);
-        return;
-    }
-    if let Some(sliced) = arr.as_opt::<Slice>() {
-        let range = sliced.slice_range();
-        peel_chunked_and_slice(sliced.child(), range.start + offset, len, local_start, out);
-        return;
-    }
-    if let Some(chunked) = arr.as_opt::<Chunked>() {
-        let mut remaining = len;
-        let mut skip = offset;
-        let mut cur_local = local_start;
-        for chunk in chunked.iter_chunks() {
-            let clen = chunk.len();
-            if skip >= clen {
-                skip -= clen;
-                continue;
-            }
-            let take = remaining.min(clen - skip);
-            peel_chunked_and_slice(chunk, skip, take, cur_local, out);
-            skip = 0;
-            remaining -= take;
-            cur_local += take;
-            if remaining == 0 {
-                break;
-            }
-        }
-        return;
-    }
-    out.push((arr.clone(), offset, len, local_start));
-}
-
-/// Slices a [`Validity`] to `start..start + len` without allocating for
-/// `NonNullable`, `AllValid`, or `AllInvalid`.
-fn slice_validity(validity: &Validity, start: usize, len: usize) -> DataFusionResult<Validity> {
-    match validity {
-        Validity::NonNullable => Ok(Validity::NonNullable),
-        Validity::AllValid => Ok(Validity::AllValid),
-        Validity::AllInvalid => Ok(Validity::AllInvalid),
-        Validity::Array(_) => validity
-            .slice(start..start + len)
-            .map_err(|e| DataFusionError::External(Box::new(e))),
-    }
 }
 
 /// Borrowed per-file execution context passed into [`consume_scan_batch`] and

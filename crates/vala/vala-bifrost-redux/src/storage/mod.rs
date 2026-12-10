@@ -5,6 +5,7 @@ pub mod file_cache;
 mod footer_cache;
 mod policy;
 mod range_cache;
+pub(crate) mod single_flight;
 
 use std::sync::Arc;
 
@@ -28,6 +29,7 @@ pub(crate) use crate::storage::range_cache::{
 pub use crate::storage::error::BifrostStorageError;
 pub(crate) use crate::storage::error::error_chain_contains_not_found;
 pub use crate::storage::policy::{BifrostStorageConfig, BifrostStoragePolicy};
+pub(crate) use crate::storage::single_flight::SingleFlightGate;
 
 /// The node's one Bifrost object store and its Parquet footer and byte-range caches.
 ///

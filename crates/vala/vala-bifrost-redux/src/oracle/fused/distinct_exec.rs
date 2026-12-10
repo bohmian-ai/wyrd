@@ -51,12 +51,14 @@ use vortex::encodings::fastlanes::{
     FoRReferences, PreparedPrimitive, PrimitiveTileScratch, RLE, RLEArraySlotsExt as _,
 };
 use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt as _};
-use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex::mask::Mask;
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
 
 use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
+use crate::oracle::vortex_engine::vector::{
+    peel_chunked_and_slice, slice_validity, unwrap_prim_extension, unwrap_shared,
+};
 use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
 
 use super::distinct::{
@@ -1852,84 +1854,6 @@ fn estimate_tile_scratch_bytes(needed_cols: &[usize], raw_schema: &SchemaRef) ->
     bytes.max(MIN_SCRATCH_RESERVATION_BYTES)
 }
 
-/// Unwraps any outer `vortex.shared` wrappers on `array`.
-fn unwrap_shared(mut array: VortexArrayRef) -> VortexArrayRef {
-    while let Some(shared) = array.as_opt::<Shared>() {
-        array = shared.current_array_ref().clone();
-    }
-    array
-}
-
-/// Unwraps primitive-backed `vortex.ext` wrappers (`Date32`, `Date64`,
-/// `Timestamp`) to their underlying primitive integer storage array.
-fn unwrap_prim_extension(mut array: VortexArrayRef) -> VortexArrayRef {
-    while let Some(ext) = array.as_opt::<Extension>() {
-        let storage = ext.storage_array().clone();
-        if storage.dtype().is_primitive() {
-            array = storage;
-        } else {
-            break;
-        }
-    }
-    array
-}
-
-/// Recursively peels `vortex.shared`, `vortex.slice`, and `vortex.chunked`
-/// wrappers over `offset..offset + len` into `(leaf, leaf_offset, span_len)`
-/// tuples without copying data.
-fn peel_chunked_and_slice(
-    arr: &VortexArrayRef,
-    offset: usize,
-    len: usize,
-    out: &mut Vec<(VortexArrayRef, usize, usize)>,
-) {
-    if len == 0 {
-        return;
-    }
-    if let Some(shared) = arr.as_opt::<Shared>() {
-        peel_chunked_and_slice(shared.current_array_ref(), offset, len, out);
-        return;
-    }
-    if let Some(sliced) = arr.as_opt::<Slice>() {
-        let range = sliced.slice_range();
-        peel_chunked_and_slice(sliced.child(), range.start + offset, len, out);
-        return;
-    }
-    if let Some(chunked) = arr.as_opt::<Chunked>() {
-        let mut remaining = len;
-        let mut skip = offset;
-        for chunk in chunked.iter_chunks() {
-            let clen = chunk.len();
-            if skip >= clen {
-                skip -= clen;
-                continue;
-            }
-            let take = remaining.min(clen - skip);
-            peel_chunked_and_slice(chunk, skip, take, out);
-            skip = 0;
-            remaining -= take;
-            if remaining == 0 {
-                break;
-            }
-        }
-        return;
-    }
-    out.push((arr.clone(), offset, len));
-}
-
-/// Slices a [`Validity`] to `start..start + len` without allocating for
-/// `NonNullable`, `AllValid`, or `AllInvalid`.
-fn slice_validity(validity: &Validity, start: usize, len: usize) -> DataFusionResult<Validity> {
-    match validity {
-        Validity::NonNullable => Ok(Validity::NonNullable),
-        Validity::AllValid => Ok(Validity::AllValid),
-        Validity::AllInvalid => Ok(Validity::AllInvalid),
-        Validity::Array(_) => validity
-            .slice(start..start + len)
-            .map_err(|e| DataFusionError::External(Box::new(e))),
-    }
-}
-
 /// Peels any outer [`Slice`] wrappers from `array`, returning a reference to
 /// the underlying encoded array.
 fn peel_slices(mut array: &VortexArrayRef) -> &VortexArrayRef {
@@ -2131,10 +2055,10 @@ fn prepare_column_span(
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<PreparedDistinctCol> {
     let mut peeled = Vec::new();
-    peel_chunked_and_slice(field_arr, base_off, base_len, &mut peeled);
+    peel_chunked_and_slice(field_arr, base_off, base_len, 0, &mut peeled);
 
     if peeled.len() == 1 {
-        let (leaf, leaf_off, leaf_len) = peeled.pop().expect("len checked to be 1");
+        let (leaf, leaf_off, leaf_len, _) = peeled.pop().expect("len checked to be 1");
         let unwrapped = unwrap_shared(leaf);
 
         // 1. Dictionary-encoded string/binary column via Journey 3 retained
@@ -2349,11 +2273,11 @@ fn try_extract_full_referenced_flat_dict(
     base_len: usize,
 ) -> Option<RetainedFlatDict> {
     let mut peeled = Vec::new();
-    peel_chunked_and_slice(field_arr, base_off, base_len, &mut peeled);
+    peel_chunked_and_slice(field_arr, base_off, base_len, 0, &mut peeled);
     if peeled.len() != 1 {
         return None;
     }
-    let (leaf, leaf_off, leaf_len) = peeled.pop().expect("len checked to be 1");
+    let (leaf, leaf_off, leaf_len, _) = peeled.pop().expect("len checked to be 1");
     let unwrapped = unwrap_shared(leaf);
     let dict = unwrapped.as_opt::<Dict>()?;
     if !dict.has_all_values_referenced() {
@@ -2456,9 +2380,9 @@ fn consume_distinct_scan_batch_inner(
             let num_raw_cols = raw_schema.fields().len();
             let initial_scratch_floor = estimate_tile_scratch_bytes(needed_cols, raw_schema);
             let mut outer_spans = Vec::new();
-            peel_chunked_and_slice(&chunk, 0, chunk.len(), &mut outer_spans);
+            peel_chunked_and_slice(&chunk, 0, chunk.len(), 0, &mut outer_spans);
 
-            for (leaf, base_off, base_len) in outer_spans {
+            for (leaf, base_off, base_len, _) in outer_spans {
                 if base_len == 0 {
                     continue;
                 }

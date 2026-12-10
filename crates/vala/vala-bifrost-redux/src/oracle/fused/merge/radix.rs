@@ -11,22 +11,15 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use tokio_util::sync::CancellationToken;
 
 use crate::oracle::fused::distinct::DistinctPartitionChunks;
+pub(crate) use crate::oracle::vortex_engine::partitions::SWWC_MAX_BUCKETS;
+use crate::oracle::vortex_engine::partitions::{
+    RadixSplitSpec as EngineRadixSplitSpec, SWWC_BURST_NARROW, SWWC_BURST_WIDE,
+    scatter_swwc_staged as canonical_scatter_swwc_staged,
+};
 
 use super::{
     ByteArena, MergeGroupKey, RadixSplitSpec, RiderChunk, ScatterAccounting, vec_growth_bytes_for,
 };
-
-/// SWWC stack-staging burst width for narrow keys (`size_of::<K>() <= 16 B`)
-/// at `<= 64` buckets.
-const SWWC_BURST_NARROW: usize = 8;
-
-/// SWWC stack-staging burst width for wider keys (`size_of::<K>() > 16 B`)
-/// at `<= 64` buckets.
-const SWWC_BURST_WIDE: usize = 4;
-
-/// Maximum 1-pass radix sub-bucket fanout supported by stack-resident SWWC
-/// staging (within L1 DTLB capacity).
-pub(crate) const SWWC_MAX_BUCKETS: usize = 64;
 
 /// Per-bucket grouped `COUNT(DISTINCT)` chunks `(distinct_idx, chunks, total_pairs)`.
 pub(crate) type DistinctBucketList<K> = Vec<(usize, DistinctPartitionChunks<K>, usize)>;
@@ -64,60 +57,6 @@ impl<K: MergeGroupKey> RadixBucket<K> {
 #[must_use]
 pub(crate) fn estimate_buckets_bytes<K: MergeGroupKey>(buckets: &[RadixBucket<K>]) -> usize {
     buckets.iter().map(RadixBucket::allocated_bytes).sum()
-}
-
-/// Safe stack-staged SWWC scatter loop over `keys`, staging `(key, row_idx)`
-/// bursts per destination radix bucket before flushing into `flush_bucket`,
-/// polling `cancel` every 4,096 rows.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] on cancellation or propagates any
-/// error from `flush_bucket`.
-///
-/// # Panics
-///
-/// Panics if `spec.num_buckets > MAX_BUCKETS` or if `keys` is empty.
-#[inline]
-fn scatter_swwc_staged<K: MergeGroupKey, const MAX_BUCKETS: usize, const BURST: usize>(
-    keys: &[K],
-    spec: RadixSplitSpec,
-    arena: &ByteArena,
-    hasher: &LocalByteHasher,
-    cancel: Option<&CancellationToken>,
-    mut flush_bucket: impl FnMut(usize, &[K], &[usize]) -> DataFusionResult<()>,
-) -> DataFusionResult<()> {
-    debug_assert!(!keys.is_empty());
-    debug_assert!(spec.num_buckets <= MAX_BUCKETS);
-    let init_k = keys[0];
-    let mut stage_k = [[init_k; BURST]; MAX_BUCKETS];
-    let mut stage_idx = [[0usize; BURST]; MAX_BUCKETS];
-    let mut stage_len = [0u8; MAX_BUCKETS];
-
-    for (row_idx, &k) in keys.iter().enumerate() {
-        if row_idx.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        let h = k.hash_key(arena, hasher);
-        let sb = spec.bucket_for_hash(h);
-        let cur = usize::from(stage_len[sb]);
-        stage_k[sb][cur] = k;
-        stage_idx[sb][cur] = row_idx;
-        if cur + 1 == BURST {
-            flush_bucket(sb, &stage_k[sb], &stage_idx[sb])?;
-            stage_len[sb] = 0;
-        } else {
-            stage_len[sb] = u8::try_from(cur + 1).expect("SWWC burst length fits in u8");
-        }
-    }
-
-    for (sb, &cnt) in stage_len.iter().enumerate().take(spec.num_buckets) {
-        let n = usize::from(cnt);
-        if n > 0 {
-            flush_bucket(sb, &stage_k[sb][..n], &stage_idx[sb][..n])?;
-        }
-    }
-    Ok(())
 }
 
 /// Scatters one [`RiderChunk`] into `buckets` using stack-resident SWWC staging,
@@ -167,23 +106,48 @@ fn scatter_rider_chunk<K: MergeGroupKey>(
         *bucket_bytes = bucket_bytes.saturating_add(after.saturating_sub(before));
         Ok(())
     };
+    let engine_spec = EngineRadixSplitSpec {
+        num_buckets: spec.num_buckets,
+        shift: spec.shift,
+    };
+    let check_cancel = || -> DataFusionResult<()> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            Err(DataFusionError::Execution("query cancelled".to_owned()))
+        } else {
+            Ok(())
+        }
+    };
     if spec.num_buckets <= SWWC_MAX_BUCKETS {
         if size_of::<K>() <= 16 {
-            scatter_swwc_staged::<K, SWWC_MAX_BUCKETS, SWWC_BURST_NARROW>(
+            canonical_scatter_swwc_staged::<
+                K,
+                usize,
+                DataFusionError,
+                SWWC_MAX_BUCKETS,
+                SWWC_BURST_NARROW,
+            >(
                 &chunk.keys,
-                spec,
-                arena,
-                hasher,
-                cancel,
+                engine_spec,
+                None,
+                |k| k.hash_key(arena, hasher),
+                |row_idx| row_idx,
+                check_cancel,
                 flush,
             )?;
         } else {
-            scatter_swwc_staged::<K, SWWC_MAX_BUCKETS, SWWC_BURST_WIDE>(
+            canonical_scatter_swwc_staged::<
+                K,
+                usize,
+                DataFusionError,
+                SWWC_MAX_BUCKETS,
+                SWWC_BURST_WIDE,
+            >(
                 &chunk.keys,
-                spec,
-                arena,
-                hasher,
-                cancel,
+                engine_spec,
+                None,
+                |k| k.hash_key(arena, hasher),
+                |row_idx| row_idx,
+                check_cancel,
                 flush,
             )?;
         }

@@ -1194,113 +1194,15 @@ fn decode_front_coded_default_charged(
     Ok(array)
 }
 
-/// Single-flight coordination slot for cold front-coded dictionary estimation
-/// and decompression inside [`FrontCodedDictCache`], ensuring concurrent
-/// workers hitting the same uncached [`FlatDictKey`] wait on one leader
-/// instead of redundantly decompressing and prefix-scanning the dictionary.
-struct ColdFrontCodedFlight {
-    /// Completion flag guarded by a mutex for both synchronous `Condvar` waits
-    /// and race-free async `Notify` registration.
-    done: std::sync::Mutex<bool>,
-    /// Condition variable waking synchronous follower threads on completion.
-    condvar: std::sync::Condvar,
-    /// Async notifier waking asynchronous follower tasks on completion.
-    notify: tokio::sync::Notify,
-}
-
-impl ColdFrontCodedFlight {
-    /// Creates an incomplete single-flight slot.
-    fn new() -> Self {
-        Self {
-            done: std::sync::Mutex::new(false),
-            condvar: std::sync::Condvar::new(),
-            notify: tokio::sync::Notify::new(),
-        }
-    }
-
-    /// Marks the leader finished and wakes all waiting sync and async followers.
-    fn complete(&self) {
-        {
-            let mut done = self
-                .done
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *done = true;
-        }
-        self.condvar.notify_all();
-        self.notify.notify_waiters();
-    }
-
-    /// Blocks the current thread until the leader completes or `cancel` fires.
-    ///
-    /// # Errors
-    ///
-    /// Returns a Vortex error if `cancel` is triggered before leader completion.
-    fn wait_sync(&self, cancel: &CancellationToken) -> VortexResult<()> {
-        let mut done = self
-            .done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !*done {
-            if cancel.is_cancelled() {
-                return Err(vortex::error::vortex_err!(
-                    "front-coded dictionary preparation cancelled"
-                ));
-            }
-            let (guard, _) = self
-                .condvar
-                .wait_timeout(done, std::time::Duration::from_millis(5))
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            done = guard;
-        }
-        Ok(())
-    }
-
-    /// Asynchronously awaits leader completion without blocking a worker thread,
-    /// returning promptly if `cancel` fires.
-    ///
-    /// # Errors
-    ///
-    /// Returns a Vortex error if `cancel` is triggered before leader completion.
-    async fn wait_async(&self, cancel: &CancellationToken) -> VortexResult<()> {
-        loop {
-            let notified = self.notify.notified();
-            {
-                let done = self
-                    .done
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *done {
-                    return Ok(());
-                }
-            }
-            if cancel.is_cancelled() {
-                return Err(vortex::error::vortex_err!(
-                    "front-coded dictionary preparation cancelled"
-                ));
-            }
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    return Err(vortex::error::vortex_err!(
-                        "front-coded dictionary preparation cancelled"
-                    ));
-                }
-                () = notified => {}
-            }
-        }
-    }
-}
-
 /// RAII guard releasing a [`FlatDictKey`] single-flight slot and waking all
 /// waiting followers on leader completion, error, cancellation, or panic.
 struct ColdFrontCodedLeaderGuard<'a> {
     /// Owning in-flight map on [`FrontCodedDictCache`].
-    map: &'a std::sync::Mutex<HashMap<FlatDictKey, Arc<ColdFrontCodedFlight>>>,
+    map: &'a std::sync::Mutex<HashMap<FlatDictKey, Arc<crate::storage::SingleFlightGate>>>,
     /// Dictionary key owned by this leader.
     key: FlatDictKey,
     /// Shared slot waited on by followers.
-    slot: Arc<ColdFrontCodedFlight>,
+    slot: Arc<crate::storage::SingleFlightGate>,
 }
 
 impl Drop for ColdFrontCodedLeaderGuard<'_> {
@@ -1342,7 +1244,7 @@ struct FrontCodedDictCache {
     dict_slices: Arc<RwLock<HashMap<DictSliceSegmentKey, DictSliceCoords>>>,
     /// Single-flight gate coalescing concurrent cold misses BEFORE
     /// decompression and prefix-scanning inside [`Self::estimate_cold_miss`].
-    cold_in_flight: std::sync::Mutex<HashMap<FlatDictKey, Arc<ColdFrontCodedFlight>>>,
+    cold_in_flight: std::sync::Mutex<HashMap<FlatDictKey, Arc<crate::storage::SingleFlightGate>>>,
 }
 
 impl fmt::Debug for FrontCodedDictCache {
@@ -1426,7 +1328,7 @@ impl FrontCodedDictCache {
                 if let Some(slot) = flights.get(&key) {
                     Some(Arc::clone(slot))
                 } else {
-                    let slot = Arc::new(ColdFrontCodedFlight::new());
+                    let slot = Arc::new(crate::storage::SingleFlightGate::new());
                     flights.insert(key, Arc::clone(&slot));
                     return Ok(ColdFlightAcquire::Leader(ColdFrontCodedLeaderGuard {
                         map: &self.cold_in_flight,
@@ -1436,7 +1338,9 @@ impl FrontCodedDictCache {
                 }
             };
             if let Some(slot) = wait_slot {
-                slot.wait_sync(cancel)?;
+                slot.wait(Some(cancel)).map_err(|_| {
+                    vortex::error::vortex_err!("front-coded dictionary preparation cancelled")
+                })?;
             }
         }
     }
@@ -1473,7 +1377,7 @@ impl FrontCodedDictCache {
                 if let Some(slot) = flights.get(&key) {
                     Some(Arc::clone(slot))
                 } else {
-                    let slot = Arc::new(ColdFrontCodedFlight::new());
+                    let slot = Arc::new(crate::storage::SingleFlightGate::new());
                     flights.insert(key, Arc::clone(&slot));
                     return Ok(ColdFlightAcquire::Leader(ColdFrontCodedLeaderGuard {
                         map: &self.cold_in_flight,
@@ -1483,7 +1387,9 @@ impl FrontCodedDictCache {
                 }
             };
             if let Some(slot) = wait_slot {
-                slot.wait_async(cancel).await?;
+                slot.wait_async(Some(cancel)).await.map_err(|_| {
+                    vortex::error::vortex_err!("front-coded dictionary preparation cancelled")
+                })?;
             }
         }
     }

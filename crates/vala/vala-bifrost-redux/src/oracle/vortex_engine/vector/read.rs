@@ -1,12 +1,16 @@
 //! Typed row and segment access over [`VortexColumn`] representations.
 
 use arrow::array::{
-    Date32Array, Date64Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeBinaryArray, LargeStringArray, StringArray, StringViewArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, Date32Array, Date64Array, DictionaryArray, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
+    StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
 };
-use arrow::datatypes::DataType;
+use arrow::datatypes::{
+    ArrowDictionaryKeyType, DataType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
+};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
@@ -32,6 +36,67 @@ static SPARSE_STR_DICT_TAKE_CALLS: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 pub(crate) fn sparse_str_dict_take_calls() -> usize {
     SPARSE_STR_DICT_TAKE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Resolves a dictionary-encoded Arrow array entry at `row` into its borrowed
+/// values array and optional values index (`None` when the key at `row` is null).
+///
+/// Dispatches across all 8 Arrow integer dictionary key types (`Int8`..`Int64`,
+/// `UInt8`..`UInt64`) without cloning the underlying values `Arc`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] if `array` does not match its declared
+/// dictionary key type, or [`DataFusionError::Execution`] if `array` is not a
+/// dictionary array, uses an unsupported key type, or holds a negative key index.
+#[inline]
+pub(crate) fn resolve_arrow_dict_entry(
+    array: &dyn Array,
+    row: usize,
+) -> DataFusionResult<(&dyn Array, Option<usize>)> {
+    fn resolve_typed<K: ArrowDictionaryKeyType>(
+        array: &dyn Array,
+        row: usize,
+    ) -> DataFusionResult<(&dyn Array, Option<usize>)>
+    where
+        K::Native: TryInto<usize>,
+    {
+        let dict = array
+            .as_any()
+            .downcast_ref::<DictionaryArray<K>>()
+            .ok_or_else(|| {
+                DataFusionError::Internal("dictionary array key-type mismatch".to_owned())
+            })?;
+        let values = dict.values().as_ref();
+        if dict.is_null(row) {
+            return Ok((values, None));
+        }
+        let idx =
+            dict.keys().value(row).try_into().map_err(|_| {
+                DataFusionError::Execution("negative dictionary key index".to_owned())
+            })?;
+        Ok((values, Some(idx)))
+    }
+
+    let DataType::Dictionary(key_type, _) = array.data_type() else {
+        return Err(DataFusionError::Execution(format!(
+            "expected dictionary array, got {:?}",
+            array.data_type()
+        )));
+    };
+    match key_type.as_ref() {
+        DataType::Int8 => resolve_typed::<Int8Type>(array, row),
+        DataType::Int16 => resolve_typed::<Int16Type>(array, row),
+        DataType::Int32 => resolve_typed::<Int32Type>(array, row),
+        DataType::Int64 => resolve_typed::<Int64Type>(array, row),
+        DataType::UInt8 => resolve_typed::<UInt8Type>(array, row),
+        DataType::UInt16 => resolve_typed::<UInt16Type>(array, row),
+        DataType::UInt32 => resolve_typed::<UInt32Type>(array, row),
+        DataType::UInt64 => resolve_typed::<UInt64Type>(array, row),
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported dictionary key type: {other:?}"
+        ))),
+    }
 }
 
 /// Visits dictionary codes `codes[offset..offset + len]` as `(row_idx, code)`.
@@ -1961,5 +2026,60 @@ mod flat_dict_read_tests {
             assert_eq!(h, expected_hashes[code as usize]);
             assert_eq!(h, hash_opt_bytes(&hasher, Some(expected_bytes)));
         }
+    }
+
+    #[test]
+    fn resolve_arrow_dict_entry_covers_all_eight_integer_key_types_and_nulls() {
+        use arrow::array::{
+            Array, DictionaryArray, PrimitiveArray as ArrowPrimitiveArray, StringArray,
+        };
+        use arrow::datatypes::{
+            ArrowDictionaryKeyType, DataType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
+            UInt16Type, UInt32Type, UInt64Type,
+        };
+
+        fn check_key_type<K: ArrowDictionaryKeyType>()
+        where
+            K::Native: TryFrom<usize>,
+            <K::Native as TryFrom<usize>>::Error: std::fmt::Debug,
+        {
+            let values: Arc<dyn Array> =
+                Arc::new(StringArray::from(vec!["alpha", "beta", "gamma"]));
+            let k0 = K::Native::try_from(0).expect("0 fits");
+            let k2 = K::Native::try_from(2).expect("2 fits");
+            let keys = ArrowPrimitiveArray::<K>::from_iter([Some(k2), None, Some(k0)]);
+            let dict = DictionaryArray::<K>::try_new(keys, values).expect("dict");
+
+            let (vals0, idx0) = super::resolve_arrow_dict_entry(&dict, 0).expect("row 0");
+            assert_eq!(idx0, Some(2));
+            assert_eq!(
+                vals0
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("str")
+                    .value(2),
+                "gamma"
+            );
+
+            let (vals1, idx1) = super::resolve_arrow_dict_entry(&dict, 1).expect("row 1 null");
+            assert_eq!(idx1, None);
+            assert_eq!(vals1.data_type(), &DataType::Utf8);
+
+            let (_vals2, idx2) = super::resolve_arrow_dict_entry(&dict, 2).expect("row 2");
+            assert_eq!(idx2, Some(0));
+        }
+
+        check_key_type::<Int8Type>();
+        check_key_type::<Int16Type>();
+        check_key_type::<Int32Type>();
+        check_key_type::<Int64Type>();
+        check_key_type::<UInt8Type>();
+        check_key_type::<UInt16Type>();
+        check_key_type::<UInt32Type>();
+        check_key_type::<UInt64Type>();
+
+        // Non-dictionary array must return an execution error.
+        let plain = StringArray::from(vec!["plain"]);
+        assert!(super::resolve_arrow_dict_entry(&plain, 0).is_err());
     }
 }

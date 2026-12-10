@@ -38,16 +38,13 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, BinaryViewBuilder, BooleanArray,
-    BooleanBuilder, Date32Array, Date64Array, DictionaryArray, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeBinaryArray, LargeBinaryBuilder, LargeStringArray, LargeStringBuilder,
-    RecordBatch, StringArray, StringBuilder, StringViewArray, StringViewBuilder,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    BooleanBuilder, Date32Array, Date64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeBinaryArray, LargeBinaryBuilder, LargeStringArray, LargeStringBuilder, RecordBatch,
+    StringArray, StringBuilder, StringViewArray, StringViewBuilder, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow::datatypes::{
-    ArrowDictionaryKeyType, DataType, Int8Type, Int16Type, Int32Type, Int64Type, SchemaRef,
-    TimeUnit, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
-};
+use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileSource};
@@ -72,14 +69,9 @@ use futures_util::StreamExt as _;
 use object_store::ObjectStore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use vortex::array::arrays::chunked::ChunkedArrayExt as _;
 use vortex::array::arrays::dict::DictArraySlotsExt as _;
-use vortex::array::arrays::extension::ExtensionArrayExt as _;
-use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{
-    Chunked, Dict, Extension, PrimitiveArray, Slice, StructArray, VarBinView, VarBinViewArray,
-};
+use vortex::array::arrays::{Dict, PrimitiveArray, StructArray, VarBinView, VarBinViewArray};
 use vortex::array::validity::Validity;
 use vortex::array::{
     ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _, VortexSessionExecute as _,
@@ -89,7 +81,6 @@ use vortex::dtype::{DType, PType};
 use vortex::encodings::fastlanes::{
     FL_CHUNK_SIZE, FastLanesChunkUnpack, PreparedPrimitive, PrimitiveTileScratch, TileValidity,
 };
-use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use super::admission::{
@@ -98,7 +89,7 @@ use super::admission::{
     TwoPassAdmissionSpec, estimate_flat_tag_table_bytes, mix_u64,
 };
 use super::aggregate::update::{SignedTileInt, UnsignedTileInt};
-use super::dictionary::countwalk::DictValuesSlice;
+use super::dictionary::countwalk::{DictRegistry, DictValuesSlice};
 use super::keys::strings::{
     BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, STRING_ARENA_SLAB_BYTES,
     StringArena,
@@ -111,6 +102,10 @@ use super::work_diagnostics_enabled;
 use crate::oracle::vortex_engine::agg_state::{AccSlot, AggKind};
 use crate::oracle::vortex_engine::german_str::StrStore;
 use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
+use crate::oracle::vortex_engine::vector::{
+    peel_chunked_and_slice, resolve_arrow_dict_entry, slice_validity, unwrap_prim_extension,
+    unwrap_shared,
+};
 use crate::storage::file_cache::extract_retained_flat_dict;
 
 /// Metric name recording Pass-1 projected column count (always `1` because
@@ -3453,142 +3448,6 @@ fn estimate_hashmap_bytes<K, V>(cap: usize) -> usize {
         .saturating_add(16)
 }
 
-/// O(1)-deduplicating pinned dictionary registry backing zero-copy
-/// [`CompactBytesKey::Dict`] handles across Pass-2 workers, group tables, and
-/// [`WinningRows`].
-///
-/// Returns the owned decoded heap bytes for a non-`FlatDict`
-/// [`DictValuesSlice::VarBinView`] (out-of-line data buffers, 16-byte view
-/// headers, and explicit validity bitmap when present), or `0` for cache-shared
-/// [`DictValuesSlice::Flat`] slices.
-#[inline]
-#[must_use]
-fn non_flat_dict_payload_bytes(dict: &DictValuesSlice) -> usize {
-    match dict {
-        DictValuesSlice::Flat(_) => 0,
-        DictValuesSlice::VarBinView { values, validity } => {
-            let data_bytes: usize = values
-                .data_buffers()
-                .iter()
-                .map(vortex::array::buffer::BufferHandle::len)
-                .sum();
-            let view_bytes = values.len().saturating_mul(16);
-            let validity_bytes = match validity {
-                vortex::mask::Mask::AllTrue(_) | vortex::mask::Mask::AllFalse(_) => 0,
-                vortex::mask::Mask::Values(_) => values.len().div_ceil(8),
-            };
-            data_bytes
-                .saturating_add(view_bytes)
-                .saturating_add(validity_bytes)
-        }
-    }
-}
-
-/// Deduplicates identical [`DictValuesSlice`] buffers in O(1) via an
-/// identity-keyed [`HashMap`] so merging many chunks or partitions is never
-/// quadratic, and exposes exact/projected byte accounting (including decoded
-/// non-`FlatDict` [`VarBinViewArray`] payload bytes) for strict
-/// [`FusedReservation`] pre-admission.
-#[derive(Default)]
-struct IndexedDictRegistry {
-    dicts: Vec<DictValuesSlice>,
-    index: HashMap<(u8, usize, usize), u32>,
-    /// Retained decoded payload bytes across all unique non-`FlatDict`
-    /// [`DictValuesSlice::VarBinView`] entries pinned in this registry.
-    non_flat_payload_bytes: usize,
-}
-
-impl IndexedDictRegistry {
-    /// Returns `true` if a [`DictValuesSlice`] with the same identity key is
-    /// already pinned in this registry.
-    #[inline]
-    fn contains(&self, dict: &DictValuesSlice) -> bool {
-        self.index.contains_key(&dict.identity_key())
-    }
-
-    /// Returns total retained decoded payload bytes across all pinned
-    /// non-`FlatDict` [`DictValuesSlice::VarBinView`] entries.
-    #[inline]
-    const fn non_flat_payload_bytes(&self) -> usize {
-        self.non_flat_payload_bytes
-    }
-
-    /// Registers `dict` in O(1) expected time, reusing an existing slot when
-    /// the identical buffer identity is already pinned and charging decoded
-    /// non-`FlatDict` payload bytes once per unique entry.
-    #[inline]
-    fn register(&mut self, dict: DictValuesSlice) -> u32 {
-        let id = dict.identity_key();
-        if let Some(&slot) = self.index.get(&id) {
-            return slot;
-        }
-        let payload = non_flat_dict_payload_bytes(&dict);
-        self.non_flat_payload_bytes = self.non_flat_payload_bytes.saturating_add(payload);
-        let slot = u32::try_from(self.dicts.len()).expect("dict slot fits in u32");
-        self.dicts.push(dict);
-        self.index.insert(id, slot);
-        slot
-    }
-
-    /// Borrows the pinned [`DictValuesSlice`] at `dict_slot`.
-    #[inline]
-    fn get(&self, dict_slot: u32) -> &DictValuesSlice {
-        &self.dicts[dict_slot as usize]
-    }
-
-    /// Returns the slice of pinned dictionaries.
-    #[inline]
-    fn dicts(&self) -> &[DictValuesSlice] {
-        &self.dicts
-    }
-
-    /// Returns live allocated heap bytes for the slice vector, O(1) identity
-    /// map (using conservative physical SwissTable bucket sizing), and decoded
-    /// non-`FlatDict` [`VarBinViewArray`] payload bytes.
-    #[inline]
-    fn allocated_bytes(&self) -> usize {
-        self.dicts
-            .capacity()
-            .saturating_mul(size_of::<DictValuesSlice>())
-            .saturating_add(estimate_hashmap_bytes::<(u8, usize, usize), u32>(
-                self.index.capacity(),
-            ))
-            .saturating_add(self.non_flat_payload_bytes)
-    }
-
-    /// Estimates worst-case bytes needed to grow this registry by up to
-    /// `additional` new entries (covering coexisting old + new buffers on
-    /// reallocation).
-    #[inline]
-    fn estimate_growth_bytes(&self, additional: usize) -> usize {
-        if additional == 0 {
-            return 0;
-        }
-        let needed = self.dicts.len().saturating_add(additional);
-        let next_vec_cap = if needed > self.dicts.capacity() {
-            needed
-                .next_power_of_two()
-                .max(self.dicts.capacity().saturating_mul(2))
-                .max(4)
-        } else {
-            0
-        };
-        let next_map_bytes = if needed > self.index.capacity() {
-            let next_map_cap = needed
-                .saturating_mul(2)
-                .next_power_of_two()
-                .max(self.index.capacity().saturating_mul(2))
-                .max(8);
-            estimate_hashmap_bytes::<(u8, usize, usize), u32>(next_map_cap)
-        } else {
-            0
-        };
-        next_vec_cap
-            .saturating_mul(size_of::<DictValuesSlice>())
-            .saturating_add(next_map_bytes)
-    }
-}
-
 /// Bitmask for polling cancellation every 256 dictionary registrations during
 /// cross-worker and winner compaction merges.
 const DICT_CANCEL_POLL_MASK: usize = 255;
@@ -3644,7 +3503,7 @@ impl CompactBytesKey {
     fn as_bytes<'a>(
         self,
         arena: &'a StringArena,
-        dicts: &'a IndexedDictRegistry,
+        dicts: &'a DictRegistry,
         inline_buf: &'a mut [u8; INLINE_STR_MAX],
     ) -> &'a [u8] {
         match self {
@@ -3662,7 +3521,7 @@ impl CompactBytesKey {
 
     /// Returns `true` when this stored key equals raw `bytes`.
     #[inline]
-    fn eq_raw_bytes(self, bytes: &[u8], arena: &StringArena, dicts: &IndexedDictRegistry) -> bool {
+    fn eq_raw_bytes(self, bytes: &[u8], arena: &StringArena, dicts: &DictRegistry) -> bool {
         match self {
             Self::Arena(k) => k.eq_raw_bytes(bytes, arena),
             Self::Dict {
@@ -3685,13 +3544,13 @@ enum CompactKeyCol {
     Bytes(Vec<Option<CompactBytesKey>>),
 }
 
-/// Borrowed backing stores (`StringArena` + `IndexedDictRegistry`) for
+/// Borrowed backing stores (`StringArena` + `DictRegistry`) for
 /// resolving [`CompactBytesKey`] values during cross-table equality
 /// comparisons.
 #[derive(Clone, Copy)]
 struct KeyBacking<'a> {
     arena: &'a StringArena,
-    dicts: &'a IndexedDictRegistry,
+    dicts: &'a DictRegistry,
 }
 
 impl CompactKeyCol {
@@ -3758,8 +3617,8 @@ impl CompactKeyCol {
         slot: usize,
         val: BorrowedKeyVal<'_>,
         arena: &StringArena,
-        dicts: &IndexedDictRegistry,
-        worker_dicts: Option<&IndexedDictRegistry>,
+        dicts: &DictRegistry,
+        worker_dicts: Option<&DictRegistry>,
     ) -> bool {
         match (self, val) {
             (Self::Int64(v), BorrowedKeyVal::Null) => v[slot].is_none(),
@@ -3929,8 +3788,8 @@ impl CompactKeyCol {
         &mut self,
         val: BorrowedKeyVal<'_>,
         arena: &mut StringArena,
-        dicts: &mut IndexedDictRegistry,
-        worker_dicts: Option<&IndexedDictRegistry>,
+        dicts: &mut DictRegistry,
+        worker_dicts: Option<&DictRegistry>,
         hasher: &LocalByteHasher,
     ) -> DataFusionResult<()> {
         match (self, val) {
@@ -3993,7 +3852,7 @@ struct CompositeGroupTable {
     arena_used_bytes: usize,
     /// Pinned [`DictValuesSlice`] entries referenced by zero-copy
     /// [`CompactBytesKey::Dict`] handles in [`Self::cols`].
-    dicts: IndexedDictRegistry,
+    dicts: DictRegistry,
     hasher: LocalByteHasher,
     pool: Arc<dyn MemoryPool>,
     reservation: FusedReservation,
@@ -4021,7 +3880,7 @@ impl CompositeGroupTable {
             cols,
             arena: StringArena::default(),
             arena_used_bytes: 0,
-            dicts: IndexedDictRegistry::default(),
+            dicts: DictRegistry::default(),
             hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
             pool: Arc::clone(pool),
             reservation: FusedReservation::new("FusedTwoPassTopK::pass2", pool),
@@ -4103,7 +3962,7 @@ impl CompositeGroupTable {
         let dict_est = self
             .dicts
             .allocated_bytes()
-            .saturating_add(self.dicts.estimate_growth_bytes(extra_dict_slots))
+            .saturating_add(self.dicts.worst_case_growth_bytes(extra_dict_slots))
             .saturating_add(extra_dict_payload_bytes);
         let projected = table_est
             .saturating_add(vecs_est)
@@ -4127,7 +3986,7 @@ impl CompositeGroupTable {
     fn add_group_with_hash(
         &mut self,
         vals: &[BorrowedKeyVal<'_>],
-        worker_dicts: Option<&IndexedDictRegistry>,
+        worker_dicts: Option<&DictRegistry>,
         hash: u64,
         delta: u64,
     ) -> DataFusionResult<()> {
@@ -4161,8 +4020,8 @@ impl CompositeGroupTable {
                         let d = wd.get(dict_slot);
                         if !self.dicts.contains(d) {
                             extra_dict_slots = extra_dict_slots.saturating_add(1);
-                            extra_dict_payload_bytes = extra_dict_payload_bytes
-                                .saturating_add(non_flat_dict_payload_bytes(d));
+                            extra_dict_payload_bytes =
+                                extra_dict_payload_bytes.saturating_add(d.owned_heap_bytes());
                         }
                     } else if let BorrowedKeyVal::DictBytes { bytes, .. } = val
                         && bytes.len() > INLINE_STR_MAX
@@ -4222,7 +4081,7 @@ impl CompositeGroupTable {
     /// or [`DataFusionError::Execution`] on cancellation.
     fn merge_dict_registry(
         &mut self,
-        src_dicts: &IndexedDictRegistry,
+        src_dicts: &DictRegistry,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<(Vec<u32>, Option<FusedReservation>)> {
         let src_len = src_dicts.dicts().len();
@@ -4234,8 +4093,8 @@ impl CompositeGroupTable {
         map_res.sync_exact(slot_map_bytes)?;
         let extra_dict_bytes = self
             .dicts
-            .estimate_growth_bytes(src_len)
-            .saturating_add(src_dicts.non_flat_payload_bytes());
+            .worst_case_growth_bytes(src_len)
+            .saturating_add(src_dicts.varbinview_bytes());
         self.reservation
             .sync(self.allocated_bytes().saturating_add(extra_dict_bytes))?;
         let mut slot_map = Vec::with_capacity(src_len);
@@ -4391,7 +4250,7 @@ fn hash_composite_probe(vals: &[BorrowedKeyVal<'_>], hasher: &LocalByteHasher) -
 struct Pass2WorkerShards {
     shards: Vec<CompositeGroupTable>,
     part_mask: usize,
-    worker_dicts: IndexedDictRegistry,
+    worker_dicts: DictRegistry,
     worker_dict_reservation: FusedReservation,
     hasher: LocalByteHasher,
 }
@@ -4416,7 +4275,7 @@ impl Pass2WorkerShards {
         Ok(Self {
             shards,
             part_mask: p - 1,
-            worker_dicts: IndexedDictRegistry::default(),
+            worker_dicts: DictRegistry::default(),
             worker_dict_reservation: FusedReservation::new("FusedTwoPassTopK::pass2_dicts", pool),
             hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
         })
@@ -4435,11 +4294,11 @@ impl Pass2WorkerShards {
         let extra_payload = if self.worker_dicts.contains(&dict) {
             0
         } else {
-            non_flat_dict_payload_bytes(&dict)
+            dict.owned_heap_bytes()
         };
         let growth = self
             .worker_dicts
-            .estimate_growth_bytes(1)
+            .worst_case_growth_bytes(1)
             .saturating_add(extra_payload);
         if growth > 0 {
             self.worker_dict_reservation
@@ -4477,7 +4336,7 @@ struct WinningRows {
     cols: Vec<CompactKeyCol>,
     counts: Vec<u64>,
     arena: StringArena,
-    dicts: IndexedDictRegistry,
+    dicts: DictRegistry,
     _reservation: FusedReservation,
 }
 
@@ -4533,16 +4392,16 @@ impl WinningRows {
             .iter()
             .enumerate()
             .filter(|&(_, &used)| used)
-            .map(|(idx, _)| non_flat_dict_payload_bytes(&table.dicts.dicts()[idx]))
+            .map(|(idx, _)| table.dicts.dicts()[idx].owned_heap_bytes())
             .sum();
         let col_vec_bytes: usize = table
             .cols
             .iter()
             .map(|c| n.saturating_mul(c.elem_bytes()))
             .sum();
-        let mut dicts = IndexedDictRegistry::default();
+        let mut dicts = DictRegistry::default();
         let dict_growth = dicts
-            .estimate_growth_bytes(dict_count)
+            .worst_case_growth_bytes(dict_count)
             .saturating_add(dict_payload_bytes);
         let slot_map_bytes = src_dict_len.saturating_mul(size_of::<u32>());
         let est_bytes = n
@@ -4641,7 +4500,7 @@ impl WinningRows {
                 {
                     raw_ref_count = raw_ref_count.saturating_add(1);
                     dict_payload_upper_bound = dict_payload_upper_bound
-                        .saturating_add(non_flat_dict_payload_bytes(part.dicts.get(dict_slot)));
+                        .saturating_add(part.dicts.get(dict_slot).owned_heap_bytes());
                 }
             }
         }
@@ -4654,9 +4513,9 @@ impl WinningRows {
                 .map(|c| n.saturating_mul(c.elem_bytes()))
                 .sum()
         });
-        let mut dicts = IndexedDictRegistry::default();
+        let mut dicts = DictRegistry::default();
         let dict_growth = dicts
-            .estimate_growth_bytes(raw_ref_count)
+            .worst_case_growth_bytes(raw_ref_count)
             .saturating_add(dict_payload_upper_bound);
         let remap_bytes = estimate_hashmap_bytes::<(usize, u32), u32>(raw_ref_count);
         let est_bytes = n
@@ -5318,7 +5177,7 @@ fn finalize_pass2_owner_partition(
 fn borrowed_col_sort_val<'a>(
     col: &'a CompactKeyCol,
     arena: &'a StringArena,
-    dicts: &'a IndexedDictRegistry,
+    dicts: &'a DictRegistry,
     slot: usize,
     inline_buf: &'a mut [u8; INLINE_STR_MAX],
 ) -> BorrowedSortVal<'a> {
@@ -6384,7 +6243,7 @@ fn extract_dict_code_u32(codes: &dyn Array, row: usize) -> DataFusionResult<Opti
 #[inline]
 fn extract_pass2_col_val<'a>(
     col: &'a Pass2ColData,
-    worker_dicts: &'a IndexedDictRegistry,
+    worker_dicts: &'a DictRegistry,
     row: usize,
 ) -> DataFusionResult<BorrowedKeyVal<'a>> {
     match col {
@@ -6545,88 +6404,6 @@ fn ancestor_is_valid(ancestor_mask: Option<&vortex::mask::Mask>, row: usize) -> 
     ancestor_mask.is_none_or(|m| m.value(row))
 }
 
-/// Unwraps any outer `vortex.shared` wrappers on `array`.
-fn unwrap_shared(mut array: VortexArrayRef) -> VortexArrayRef {
-    while let Some(shared) = array.as_opt::<Shared>() {
-        array = shared.current_array_ref().clone();
-    }
-    array
-}
-
-/// Unwraps primitive-backed `vortex.ext` wrappers (`Date32`/`Date64`/`Timestamp`).
-fn unwrap_prim_extension(mut array: VortexArrayRef) -> VortexArrayRef {
-    while let Some(ext) = array.as_opt::<Extension>() {
-        let storage = ext.storage_array().clone();
-        if storage.dtype().is_primitive() {
-            array = storage;
-        } else {
-            break;
-        }
-    }
-    array
-}
-
-/// Recursively peels `vortex.chunked` and `vortex.slice` wrappers over window
-/// `offset..offset + len` into `(leaf_array, leaf_offset, span_len, local_start)`.
-fn peel_chunked_and_slice(
-    arr: &VortexArrayRef,
-    offset: usize,
-    len: usize,
-    local_start: usize,
-    out: &mut Vec<(VortexArrayRef, usize, usize, usize)>,
-) {
-    if len == 0 {
-        return;
-    }
-    if let Some(shared) = arr.as_opt::<Shared>() {
-        peel_chunked_and_slice(shared.current_array_ref(), offset, len, local_start, out);
-        return;
-    }
-    if let Some(sliced) = arr.as_opt::<Slice>() {
-        let range = sliced.slice_range();
-        peel_chunked_and_slice(sliced.child(), range.start + offset, len, local_start, out);
-        return;
-    }
-    if let Some(chunked) = arr.as_opt::<Chunked>() {
-        let mut remaining = len;
-        let mut skip = offset;
-        let mut cur_local = local_start;
-        for chunk in chunked.iter_chunks() {
-            let clen = chunk.len();
-            if skip >= clen {
-                skip -= clen;
-                continue;
-            }
-            let take = remaining.min(clen - skip);
-            peel_chunked_and_slice(chunk, skip, take, cur_local, out);
-            skip = 0;
-            remaining -= take;
-            cur_local += take;
-            if remaining == 0 {
-                break;
-            }
-        }
-        return;
-    }
-    out.push((arr.clone(), offset, len, local_start));
-}
-
-/// Slices a [`Validity`] to `start..start + len`.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::External`] if Vortex validity slicing fails.
-fn slice_validity(validity: &Validity, start: usize, len: usize) -> DataFusionResult<Validity> {
-    match validity {
-        Validity::NonNullable => Ok(Validity::NonNullable),
-        Validity::AllValid => Ok(Validity::AllValid),
-        Validity::AllInvalid => Ok(Validity::AllInvalid),
-        Validity::Array(_) => validity
-            .slice(start..start + len)
-            .map_err(|e| DataFusionError::External(Box::new(e))),
-    }
-}
-
 /// Extracts a zero-allocation [`BorrowedKeyVal`] from `array` at `row`.
 ///
 /// # Errors
@@ -6634,8 +6411,11 @@ fn slice_validity(validity: &Validity, start: usize, len: usize) -> DataFusionRe
 /// Returns [`DataFusionError::Execution`] on unsupported Arrow data types or
 /// invalid dictionary indices.
 fn extract_borrowed_val(array: &dyn Array, row: usize) -> DataFusionResult<BorrowedKeyVal<'_>> {
-    if let DataType::Dictionary(key_type, _) = array.data_type() {
-        return extract_dict_borrowed_val(array, key_type, row);
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        let (values, Some(idx)) = resolve_arrow_dict_entry(array, row)? else {
+            return Ok(BorrowedKeyVal::Null);
+        };
+        return extract_borrowed_val(values, idx);
     }
     if array.is_null(row) {
         return Ok(BorrowedKeyVal::Null);
@@ -6711,50 +6491,6 @@ fn extract_borrowed_val(array: &dyn Array, row: usize) -> DataFusionResult<Borro
         )),
         other => Err(DataFusionError::Execution(format!(
             "unsupported two-pass composite key type: {other:?}"
-        ))),
-    }
-}
-
-/// Resolves a dictionary-encoded array entry at `row` into a borrowed value.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] on unsupported dictionary key types
-/// or negative dictionary indices.
-fn extract_dict_borrowed_val<'a>(
-    array: &'a dyn Array,
-    key_type: &DataType,
-    row: usize,
-) -> DataFusionResult<BorrowedKeyVal<'a>> {
-    fn resolve<K: ArrowDictionaryKeyType>(
-        array: &dyn Array,
-        row: usize,
-    ) -> DataFusionResult<BorrowedKeyVal<'_>>
-    where
-        K::Native: TryInto<usize>,
-    {
-        let dict = downcast_arr::<DictionaryArray<K>>(array)?;
-        if dict.is_null(row) {
-            return Ok(BorrowedKeyVal::Null);
-        }
-        let idx =
-            dict.keys().value(row).try_into().map_err(|_| {
-                DataFusionError::Execution("negative dictionary key index".to_owned())
-            })?;
-        extract_borrowed_val(dict.values().as_ref(), idx)
-    }
-
-    match key_type {
-        DataType::Int8 => resolve::<Int8Type>(array, row),
-        DataType::Int16 => resolve::<Int16Type>(array, row),
-        DataType::Int32 => resolve::<Int32Type>(array, row),
-        DataType::Int64 => resolve::<Int64Type>(array, row),
-        DataType::UInt8 => resolve::<UInt8Type>(array, row),
-        DataType::UInt16 => resolve::<UInt16Type>(array, row),
-        DataType::UInt32 => resolve::<UInt32Type>(array, row),
-        DataType::UInt64 => resolve::<UInt64Type>(array, row),
-        other => Err(DataFusionError::Execution(format!(
-            "unsupported dictionary key type: {other:?}"
         ))),
     }
 }
@@ -7230,8 +6966,11 @@ pub(super) fn extract_composite_key_val(
     array: &dyn Array,
     row: usize,
 ) -> DataFusionResult<CompositeKeyVal> {
-    if let DataType::Dictionary(key_type, _) = array.data_type() {
-        return extract_dict_composite_key_val(array, key_type, row);
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        let (values, Some(idx)) = resolve_arrow_dict_entry(array, row)? else {
+            return Ok(CompositeKeyVal::Null);
+        };
+        return extract_composite_key_val(values, idx);
     }
     if array.is_null(row) {
         return Ok(CompositeKeyVal::Null);
@@ -7310,45 +7049,6 @@ pub(super) fn extract_composite_key_val(
         )),
         other => Err(DataFusionError::Execution(format!(
             "unsupported two-pass composite key type: {other:?}"
-        ))),
-    }
-}
-
-/// Resolves a dictionary-encoded array entry at `row` into a [`CompositeKeyVal`].
-fn extract_dict_composite_key_val(
-    array: &dyn Array,
-    key_type: &DataType,
-    row: usize,
-) -> DataFusionResult<CompositeKeyVal> {
-    fn resolve<K: ArrowDictionaryKeyType>(
-        array: &dyn Array,
-        row: usize,
-    ) -> DataFusionResult<CompositeKeyVal>
-    where
-        K::Native: TryInto<usize>,
-    {
-        let dict = downcast_arr::<DictionaryArray<K>>(array)?;
-        if dict.is_null(row) {
-            return Ok(CompositeKeyVal::Null);
-        }
-        let idx =
-            dict.keys().value(row).try_into().map_err(|_| {
-                DataFusionError::Execution("negative dictionary key index".to_owned())
-            })?;
-        extract_composite_key_val(dict.values().as_ref(), idx)
-    }
-
-    match key_type {
-        DataType::Int8 => resolve::<Int8Type>(array, row),
-        DataType::Int16 => resolve::<Int16Type>(array, row),
-        DataType::Int32 => resolve::<Int32Type>(array, row),
-        DataType::Int64 => resolve::<Int64Type>(array, row),
-        DataType::UInt8 => resolve::<UInt8Type>(array, row),
-        DataType::UInt16 => resolve::<UInt16Type>(array, row),
-        DataType::UInt32 => resolve::<UInt32Type>(array, row),
-        DataType::UInt64 => resolve::<UInt64Type>(array, row),
-        other => Err(DataFusionError::Execution(format!(
-            "unsupported dictionary key type: {other:?}"
         ))),
     }
 }
@@ -10756,7 +10456,7 @@ mod tests {
         );
     }
 
-    /// Non-cheatable proof that `IndexedDictRegistry` charges decoded
+    /// Non-cheatable proof that `DictRegistry` charges decoded
     /// non-`FlatDict` `VarBinViewArray` payload bytes on registration,
     /// deduplicates identical slices without double-charging, rejects
     /// registration on tight OOM before allocation, and settles to 0 on drop.
@@ -10784,7 +10484,7 @@ mod tests {
             values: vbv,
             validity,
         };
-        let payload = non_flat_dict_payload_bytes(&slice);
+        let payload = slice.owned_heap_bytes();
         assert!(
             payload > 16 * 1024,
             "VarBinView non-FlatDict slice must report substantial payload bytes (got {payload})"

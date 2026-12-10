@@ -20,16 +20,18 @@ use std::sync::{Arc, Mutex};
 use arrow::datatypes::DataType;
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
-use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+use datafusion::execution::memory_pool::MemoryPool;
 use tokio_util::sync::CancellationToken;
 
 use crate::oracle::fused::distinct::{
     DISTINCT_PARALLEL_THRESHOLD, DISTINCT_PARTITIONS, DedupContext, DistinctPartitionChunks,
     DistinctScalar,
 };
-use crate::oracle::fused::memory::MEMORY_SYNC_GRANULARITY;
 use crate::oracle::fused::spec::AggregateOutputMode;
+pub(crate) use crate::oracle::memory::{
+    IngestReservationPool, ScatterAccounting, TrackedReservation, flat_tag_table_next_growth_peak,
+    vec_growth_bytes_for,
+};
 
 use self::radix::scatter_partition_into_buckets;
 use self::table::MergeTable;
@@ -125,281 +127,13 @@ pub(crate) const fn table_hash(h: u64) -> u64 {
 }
 
 /// Computes the exact heap byte size allocated by
-/// [`FlatTagTable::<u32>::with_capacity(cap)`](FlatTagTable::with_capacity),
-/// delegated to [`crate::oracle::fused::memory::estimate_flat_tag_table_bytes`].
+/// `FlatTagTable::<u32>::with_capacity(cap)`, delegated to
+/// [`crate::oracle::memory::estimate_flat_tag_table_bytes`].
 #[cfg(test)]
 #[inline]
 #[must_use]
 pub(crate) const fn flat_tag_table_allocation_bytes(cap: usize) -> usize {
-    crate::oracle::fused::memory::estimate_flat_tag_table_bytes(cap)
-}
-
-/// Computes the peak additional heap bytes [`FlatTagTable<u32>`] will allocate
-/// if one more entry is inserted and triggers its 75% (`cap - cap / 4`)
-/// load-factor resize (`allocation_size = cap * 5 + 16`), or `0` if no resize
-/// will occur.
-///
-/// During `FlatTagTable::grow`, the new control+slot allocation (`next_bytes`)
-/// is allocated while the old allocation remains live, so callers must admit
-/// the full `next_bytes` peak before insertion and reconcile after the old
-/// allocation is dropped.
-#[inline]
-#[must_use]
-pub(crate) fn flat_tag_table_next_growth_peak(table: &FlatTagTable<u32>) -> usize {
-    const GROUP_WIDTH: usize = 16;
-    const BYTES_PER_SLOT: usize = size_of::<u8>() + size_of::<u32>();
-    let cur_bytes = table.allocation_size();
-    let cap = cur_bytes.saturating_sub(GROUP_WIDTH) / BYTES_PER_SLOT;
-    let growth_limit = cap.saturating_sub(cap >> 2);
-    if cap == 0 || table.len() >= growth_limit {
-        let next_cap = cap.saturating_mul(2).max(GROUP_WIDTH);
-        next_cap
-            .saturating_mul(BYTES_PER_SLOT)
-            .saturating_add(GROUP_WIDTH)
-    } else {
-        0
-    }
-}
-
-/// Computes the additional heap bytes required if `add` elements are pushed
-/// into `vec`, independently of any sibling vectors, or `0` if existing
-/// capacity suffices.
-#[inline]
-#[must_use]
-pub(crate) fn vec_growth_bytes_for<T>(vec: &Vec<T>, add: usize) -> usize {
-    if add == 0 {
-        return 0;
-    }
-    let needed = vec.len().saturating_add(add);
-    if needed <= vec.capacity() {
-        return 0;
-    }
-    let min_cap = if size_of::<T>() == 1 {
-        8
-    } else if size_of::<T>() <= 1_024 {
-        4
-    } else {
-        1
-    };
-    let next_cap = vec.capacity().saturating_mul(2).max(min_cap).max(needed);
-    next_cap
-        .saturating_sub(vec.capacity())
-        .saturating_mul(size_of::<T>())
-}
-
-/// Tracks partition or operator heap usage and syncs against a DataFusion
-/// [`MemoryReservation`] at [`MEMORY_SYNC_GRANULARITY`], releasing all bytes
-/// automatically on drop.
-pub(crate) struct TrackedReservation {
-    /// Underlying DataFusion pool reservation released on drop.
-    reservation: MemoryReservation,
-    /// Bytes currently reserved against [`Self::reservation`].
-    reserved: usize,
-}
-
-impl TrackedReservation {
-    /// Registers a new zero-byte reservation named `name` against `pool`.
-    #[must_use]
-    pub(crate) fn new(name: impl Into<String>, pool: &Arc<dyn MemoryPool>) -> Self {
-        Self {
-            reservation: MemoryConsumer::new(name.into()).register(pool),
-            reserved: 0,
-        }
-    }
-
-    /// Returns the number of bytes currently reserved against the pool.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn reserved_bytes(&self) -> usize {
-        self.reserved
-    }
-
-    /// Admits any positive growth above [`Self::reserved`] immediately against
-    /// the memory pool, and shrinks when freed bytes reach
-    /// [`MEMORY_SYNC_GRANULARITY`].
-    ///
-    /// Positive growth is never deferred so retained operator state cannot
-    /// exceed admitted memory before reconciliation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// the query memory pool cannot admit the growth delta.
-    pub(crate) fn sync(&mut self, current_bytes: usize) -> DataFusionResult<()> {
-        if current_bytes > self.reserved {
-            let delta = current_bytes - self.reserved;
-            self.reservation.try_grow(delta)?;
-            self.reserved = current_bytes;
-        } else if self.reserved - current_bytes >= MEMORY_SYNC_GRANULARITY {
-            let delta = self.reserved - current_bytes;
-            self.reservation.shrink(delta);
-            self.reserved = current_bytes;
-        }
-        Ok(())
-    }
-
-    /// Forces an exact sync to `current_bytes` (used at stage boundaries and
-    /// cleanup).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// the query memory pool cannot admit `current_bytes`.
-    pub(crate) fn sync_exact(&mut self, current_bytes: usize) -> DataFusionResult<()> {
-        if current_bytes > self.reserved {
-            self.reservation.try_grow(current_bytes - self.reserved)?;
-            self.reserved = current_bytes;
-        } else if current_bytes < self.reserved {
-            self.reservation.shrink(self.reserved - current_bytes);
-            self.reserved = current_bytes;
-        }
-        Ok(())
-    }
-
-    /// Pre-admits growth so at least `needed_bytes` are reserved without
-    /// shrinking existing headroom when `needed_bytes <= self.reserved`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// the query memory pool cannot admit the growth delta.
-    pub(crate) fn try_grow_to(&mut self, needed_bytes: usize) -> DataFusionResult<()> {
-        if needed_bytes > self.reserved {
-            self.reservation.try_grow(needed_bytes - self.reserved)?;
-            self.reserved = needed_bytes;
-        }
-        Ok(())
-    }
-
-    /// Shrinks up to `bytes` from this reservation, returning the actual number
-    /// of bytes shrunk.
-    pub(crate) fn shrink_up_to(&mut self, bytes: usize) -> usize {
-        let delta = self.reserved.min(bytes);
-        if delta > 0 {
-            self.reservation.shrink(delta);
-            self.reserved -= delta;
-        }
-        delta
-    }
-}
-
-/// Thread-safe holder for ingest [`TrackedReservation`]s that shrinks
-/// incrementally as the merge stage drains and drops ingest chunks.
-pub(crate) struct IngestReservationPool {
-    /// Per-worker ingest reservations awaiting release.
-    reservations: Mutex<Vec<TrackedReservation>>,
-}
-
-impl IngestReservationPool {
-    /// Creates a new [`IngestReservationPool`] owning all ingest reservations.
-    #[must_use]
-    pub(crate) fn new(reservations: Vec<TrackedReservation>) -> Self {
-        Self {
-            reservations: Mutex::new(reservations),
-        }
-    }
-
-    /// Releases up to `bytes` from the remaining ingest reservations as the
-    /// merge stage stream-frees drained chunks.
-    pub(crate) fn release(&self, mut bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        if let Ok(mut guard) = self.reservations.lock() {
-            for res in guard.iter_mut() {
-                if bytes == 0 {
-                    break;
-                }
-                bytes -= res.shrink_up_to(bytes);
-            }
-        }
-    }
-
-    /// Shrinks excess reserved bytes down to `target_bytes` while keeping at
-    /// least `target_bytes` continuously charged with zero release/reacquire gap.
-    pub(crate) fn shrink_to(&self, target_bytes: usize) {
-        if let Ok(mut guard) = self.reservations.lock() {
-            let total: usize = guard.iter().map(TrackedReservation::reserved_bytes).sum();
-            let mut excess = total.saturating_sub(target_bytes);
-            for res in guard.iter_mut() {
-                if excess == 0 {
-                    break;
-                }
-                excess -= res.shrink_up_to(excess);
-            }
-        }
-    }
-
-    /// Appends a live [`TrackedReservation`] into this pool so handoff buffers
-    /// remain continuously governed until consumed by merge partitions.
-    pub(crate) fn push_reservation(&self, res: TrackedReservation) {
-        if res.reserved_bytes() == 0 {
-            return;
-        }
-        if let Ok(mut guard) = self.reservations.lock() {
-            guard.push(res);
-        }
-    }
-}
-
-/// Borrowed reservation provenance for radix repartitioning.
-///
-/// Releases drained ingest chunks against [`Self::ingest_res`] when present, or
-/// subtracts local retained bytes from [`Self::base_bytes`] otherwise.
-pub(crate) struct ScatterAccounting<'a> {
-    /// Live merge-stage reservation receiving bucket growth/shrink syncs.
-    pub(crate) tracked: &'a mut TrackedReservation,
-    /// Retained local bytes held outside the destination buckets being built.
-    pub(crate) base_bytes: usize,
-    /// Optional ingest reservation pool drained as ingest chunks are freed.
-    pub(crate) ingest_res: Option<&'a IngestReservationPool>,
-}
-
-impl ScatterAccounting<'_> {
-    /// Accounts for `freed` bytes from a drained input chunk.
-    #[inline]
-    pub(crate) fn release_drained(&mut self, freed: usize) {
-        if let Some(ingest) = self.ingest_res {
-            ingest.release(freed);
-        } else {
-            self.base_bytes = self.base_bytes.saturating_sub(freed);
-        }
-    }
-
-    /// Syncs `self.base_bytes + active_bytes` against [`Self::tracked`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] on OOM.
-    #[inline]
-    pub(crate) fn sync_with(&mut self, active_bytes: usize) -> DataFusionResult<()> {
-        self.tracked
-            .sync(self.base_bytes.saturating_add(active_bytes))
-    }
-
-    /// Forces an exact sync of `self.base_bytes + active_bytes` against
-    /// [`Self::tracked`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] on OOM.
-    #[inline]
-    pub(crate) fn sync_exact_with(&mut self, active_bytes: usize) -> DataFusionResult<()> {
-        self.tracked
-            .sync_exact(self.base_bytes.saturating_add(active_bytes))
-    }
-
-    /// Pre-admits growth so at least `self.base_bytes + needed_active_bytes`
-    /// are reserved against [`Self::tracked`] before mutating scatter buffers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] on OOM.
-    #[inline]
-    pub(crate) fn try_grow_with(&mut self, needed_active_bytes: usize) -> DataFusionResult<()> {
-        self.tracked
-            .try_grow_to(self.base_bytes.saturating_add(needed_active_bytes))
-    }
+    crate::oracle::memory::estimate_flat_tag_table_bytes(cap)
 }
 
 /// Power-of-two radix bit-slice specification shared by merge sub-bucketing and

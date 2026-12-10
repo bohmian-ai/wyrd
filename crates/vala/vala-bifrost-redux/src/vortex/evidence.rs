@@ -984,6 +984,260 @@ pub(crate) fn exact_vortex_statistics(
     })
 }
 
+/// One contiguous `Zoned` leaf span discovered during canonical layout
+/// traversal by [`visit_zoned_spans`] or [`visit_zoned_spans_async`].
+pub(crate) struct ZonedSpan<'a> {
+    /// Cumulative file-relative row offset where this span begins.
+    pub(crate) row_offset: u64,
+    /// Exact row count covered by this `Zoned` layout span.
+    pub(crate) row_count: u64,
+    /// Number of zones in this `Zoned` layout (`> 0`).
+    pub(crate) nzones: usize,
+    /// Configured zone length in rows (`> 0`).
+    pub(crate) zone_len: usize,
+    /// Borrowed handle to the `Zoned` layout node itself.
+    pub(crate) layout: &'a LayoutRef,
+}
+
+/// Structural classification of one layout node during canonical `Zoned`
+/// geometry traversal.
+enum ZonedNode {
+    /// Empty `Zoned` or empty `Chunked` node (`row_count == 0`); valid with
+    /// zero spans.
+    Empty,
+    /// Validated `Zoned` leaf with `zone_len > 0` and `nzones > 0`.
+    Leaf {
+        /// Exact row count of the leaf span.
+        row_count: u64,
+        /// Number of zones (`> 0`).
+        nzones: usize,
+        /// Configured zone length (`> 0`).
+        zone_len: usize,
+    },
+    /// Non-empty `Chunked` composite whose child slots must contiguously cover
+    /// `layout.row_count()`.
+    Chunked {
+        /// Number of child slots to traverse via `layout.slot(slot)`.
+        nslots: usize,
+    },
+    /// Single-data-child wrapper (for example `Bloom(Zoned, filter)` or
+    /// `Bloom(Chunked(..), filter)`) whose slot 0 covers the exact same row
+    /// count as `layout`.
+    Wrapper(LayoutRef),
+}
+
+/// Classifies `layout` for canonical `Zoned` traversal, returning `None` if
+/// `layout` is malformed, non-`Zoned`, or has a row-count mismatch.
+fn classify_zoned_node(layout: &LayoutRef) -> Option<ZonedNode> {
+    if let Some(zoned) = layout.as_opt::<Zoned>() {
+        let zone_len = zoned.zone_len();
+        let nzones = zoned.nzones();
+        let row_count = layout.row_count();
+        if zone_len == 0 || nzones == 0 {
+            return (row_count == 0).then_some(ZonedNode::Empty);
+        }
+        return Some(ZonedNode::Leaf {
+            row_count,
+            nzones,
+            zone_len,
+        });
+    }
+
+    if layout.is::<Chunked>() {
+        let nslots = layout.nslots();
+        if nslots == 0 {
+            return (layout.row_count() == 0).then_some(ZonedNode::Empty);
+        }
+        return Some(ZonedNode::Chunked { nslots });
+    }
+
+    // Single-data-child wrappers (e.g. `Bloom(Zoned, filter)` or
+    // `Bloom(Chunked(Zoned..), filter)`): descend ONLY into slot 0 when slot 0
+    // covers the exact same row count as `layout`.
+    let data_child = layout.slot(0).ok().flatten()?;
+    if data_child.row_count() != layout.row_count() {
+        return None;
+    }
+    Some(ZonedNode::Wrapper(data_child))
+}
+
+/// Recursive implementation of [`visit_zoned_spans`] starting at `row_offset`.
+fn visit_zoned_spans_at(
+    layout: &LayoutRef,
+    row_offset: u64,
+    visit: &mut impl FnMut(ZonedSpan<'_>) -> bool,
+) -> bool {
+    match classify_zoned_node(layout) {
+        None => false,
+        Some(ZonedNode::Empty) => true,
+        Some(ZonedNode::Leaf {
+            row_count,
+            nzones,
+            zone_len,
+        }) => visit(ZonedSpan {
+            row_offset,
+            row_count,
+            nzones,
+            zone_len,
+            layout,
+        }),
+        Some(ZonedNode::Chunked { nslots }) => {
+            let mut cursor = row_offset;
+            for slot in 0..nslots {
+                let Ok(maybe_child) = layout.slot(slot) else {
+                    return false;
+                };
+                let Some(child) = maybe_child else {
+                    continue;
+                };
+                let child_rows = child.row_count();
+                if child_rows == 0 {
+                    continue;
+                }
+                if !visit_zoned_spans_at(&child, cursor, visit) {
+                    return false;
+                }
+                let Some(next_cursor) = cursor.checked_add(child_rows) else {
+                    return false;
+                };
+                cursor = next_cursor;
+            }
+            let Some(expected_end) = row_offset.checked_add(layout.row_count()) else {
+                return false;
+            };
+            cursor == expected_end
+        }
+        Some(ZonedNode::Wrapper(data_child)) => {
+            visit_zoned_spans_at(&data_child, row_offset, visit)
+        }
+    }
+}
+
+/// Walks every `Zoned` leaf span beneath `layout` in exact row order with
+/// cumulative file-relative row offsets and zero intermediate `Vec` allocation.
+///
+/// Validates contiguous coverage of `0..layout.row_count()`, traverses
+/// non-empty `Chunked` children via `nslots()`/`slot()`, and descends
+/// single-data-child wrappers (such as `Bloom`) only when slot 0's row count
+/// matches `layout.row_count()`. Returns `false` if any branch lacks `Zoned`
+/// coverage, has a row-count gap, or `visit` returns `false` to stop early.
+pub(crate) fn visit_zoned_spans(
+    layout: &LayoutRef,
+    mut visit: impl FnMut(ZonedSpan<'_>) -> bool,
+) -> bool {
+    visit_zoned_spans_at(layout, 0, &mut visit)
+}
+
+/// Zero-allocation pre-pass that counts `(span_count, total_nzones)` beneath
+/// `layout` and validates complete contiguous `Zoned` coverage of
+/// `0..layout.row_count()`.
+#[must_use]
+pub(crate) fn count_zoned_spans(layout: &LayoutRef) -> Option<(usize, usize)> {
+    let mut spans = 0_usize;
+    let mut nzones = 0_usize;
+    let ok = visit_zoned_spans(layout, |span| {
+        spans = spans.saturating_add(1);
+        nzones = nzones.saturating_add(span.nzones);
+        true
+    });
+    ok.then_some((spans, nzones))
+}
+
+/// Recursive async implementation of [`visit_zoned_spans_async`] starting at
+/// `row_offset`.
+fn visit_zoned_spans_async_at<'a, C, E, F>(
+    layout: &'a LayoutRef,
+    row_offset: u64,
+    ctx: &'a mut C,
+    visit: &'a F,
+) -> futures_util::future::BoxFuture<'a, Result<bool, E>>
+where
+    C: Send + 'a,
+    E: Send + 'a,
+    F: for<'b> Fn(&'b mut C, ZonedSpan<'b>) -> futures_util::future::BoxFuture<'b, Result<bool, E>>
+        + Sync
+        + 'a,
+{
+    Box::pin(async move {
+        match classify_zoned_node(layout) {
+            None => Ok(false),
+            Some(ZonedNode::Empty) => Ok(true),
+            Some(ZonedNode::Leaf {
+                row_count,
+                nzones,
+                zone_len,
+            }) => {
+                visit(
+                    ctx,
+                    ZonedSpan {
+                        row_offset,
+                        row_count,
+                        nzones,
+                        zone_len,
+                        layout,
+                    },
+                )
+                .await
+            }
+            Some(ZonedNode::Chunked { nslots }) => {
+                let mut cursor = row_offset;
+                for slot in 0..nslots {
+                    let Ok(maybe_child) = layout.slot(slot) else {
+                        return Ok(false);
+                    };
+                    let Some(child) = maybe_child else {
+                        continue;
+                    };
+                    let child_rows = child.row_count();
+                    if child_rows == 0 {
+                        continue;
+                    }
+                    if !visit_zoned_spans_async_at(&child, cursor, ctx, visit).await? {
+                        return Ok(false);
+                    }
+                    let Some(next_cursor) = cursor.checked_add(child_rows) else {
+                        return Ok(false);
+                    };
+                    cursor = next_cursor;
+                }
+                let Some(expected_end) = row_offset.checked_add(layout.row_count()) else {
+                    return Ok(false);
+                };
+                Ok(cursor == expected_end)
+            }
+            Some(ZonedNode::Wrapper(data_child)) => {
+                visit_zoned_spans_async_at(&data_child, row_offset, ctx, visit).await
+            }
+        }
+    })
+}
+
+/// Async counterpart to [`visit_zoned_spans`] for callers that read per-span
+/// `Zoned` stats asynchronously without pre-allocating a `Vec` of spans.
+///
+/// Shares the exact same node classification, contiguous `0..row_count`
+/// validation, `Chunked` slot traversal, and single-data-child wrapper descent
+/// as [`visit_zoned_spans`].
+///
+/// # Errors
+///
+/// Propagates any error `E` returned by `visit` (for example query
+/// cancellation).
+pub(crate) fn visit_zoned_spans_async<'a, C, E, F>(
+    layout: &'a LayoutRef,
+    ctx: &'a mut C,
+    visit: &'a F,
+) -> futures_util::future::BoxFuture<'a, Result<bool, E>>
+where
+    C: Send + 'a,
+    E: Send + 'a,
+    F: for<'b> Fn(&'b mut C, ZonedSpan<'b>) -> futures_util::future::BoxFuture<'b, Result<bool, E>>
+        + Sync
+        + 'a,
+{
+    visit_zoned_spans_async_at(layout, 0, ctx, visit)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1692,5 +1946,154 @@ mod tests {
             expected_total,
             "estimated_heap_bytes must count boxed slices once and each distinct Arc<str> (with 2-word header + alignment) once without size_of::<Self>()"
         );
+    }
+
+    #[tokio::test]
+    async fn visit_and_count_zoned_spans_multi_chunk_bloom_and_rejection() {
+        use arrow::array::Int64Array;
+        use vortex::VortexSessionDefault as _;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::ChunkedArray;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::layout::layouts::chunked::ChunkedLayout;
+        use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex::layout::layouts::table::TableStrategy;
+        use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+        use vortex::layout::{LayoutStrategy, layout_children};
+        use vortex::session::VortexSession;
+
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id("tag", DataType::Utf8, false, 2),
+        ]));
+        let make_batch = |start: i64, len: i64| -> RecordBatch {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(start..(start + len))) as ArrayRef,
+                    Arc::new(StringArray::from_iter_values(
+                        (start..(start + len)).map(|i| format!("v{i}")),
+                    )) as ArrayRef,
+                ],
+            )
+            .expect("batch")
+        };
+
+        // 1. Multi-chunk `Chunked(Zoned, Zoned)` with unequal chunk sizes.
+        let session = VortexSession::default();
+        let chunk0 = session
+            .arrow()
+            .from_arrow_record_batch(make_batch(0, 12), &schema)
+            .expect("chunk0");
+        let chunk1 = session
+            .arrow()
+            .from_arrow_record_batch(make_batch(100, 7), &schema)
+            .expect("chunk1");
+        let dtype = chunk0.dtype().clone();
+        let chunked = ChunkedArray::try_new(vec![chunk0, chunk1], dtype)
+            .expect("chunked")
+            .into_array();
+
+        let zoned = ZonedStrategy::new(
+            FlatLayoutStrategy::default(),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions {
+                block_size: std::num::NonZeroUsize::new(1024).expect("nonzero"),
+                ..ZonedLayoutOptions::default()
+            },
+        );
+        let col_strategy: Arc<dyn LayoutStrategy> = Arc::new(ChunkedLayoutStrategy::new(zoned));
+        let strategy = TableStrategy::new(Arc::clone(&col_strategy), col_strategy);
+        let mut bytes = Vec::new();
+        session
+            .write_options()
+            .with_strategy(Arc::new(strategy))
+            .write(&mut bytes, chunked.to_array_stream())
+            .await
+            .expect("write multi-chunk zoned file");
+        let multi_file = open(bytes);
+        let id_col = multi_file
+            .footer()
+            .layout()
+            .slot(1)
+            .expect("slot 1")
+            .expect("id column layout");
+
+        assert_eq!(super::count_zoned_spans(&id_col), Some((2, 2)));
+        let mut collected = Vec::new();
+        assert!(super::visit_zoned_spans(&id_col, |span| {
+            collected.push((span.row_offset, span.row_count, span.nzones, span.zone_len));
+            true
+        }));
+        assert_eq!(collected, vec![(0, 12, 1, 1024), (12, 7, 1, 1024)]);
+
+        // Async walker must visit the exact same spans in order.
+        let mut async_collected: Vec<(u64, u64, usize, usize)> = Vec::new();
+        let async_ok: Result<bool, ()> =
+            super::visit_zoned_spans_async(&id_col, &mut async_collected, &|out, span| {
+                out.push((span.row_offset, span.row_count, span.nzones, span.zone_len));
+                Box::pin(async { Ok(true) })
+            })
+            .await;
+        assert_eq!(async_ok, Ok(true));
+        assert_eq!(async_collected, collected);
+
+        // 2. Bloom wrapper around Zoned column must descend slot 0 cleanly.
+        let bloom_batch = make_batch(0, 16);
+        let bloom_file = open(write_sealed(&bloom_batch, &["tag"], DataTenantId::new_v7()));
+        let tag_col = bloom_file
+            .footer()
+            .layout()
+            .slot(2)
+            .expect("slot 2")
+            .expect("tag column layout");
+        let (bloom_spans, bloom_zones) =
+            super::count_zoned_spans(&tag_col).expect("Bloom(Zoned) must be accepted");
+        assert!(bloom_spans >= 1 && bloom_zones >= 1);
+        let mut bloom_rows = 0_u64;
+        assert!(super::visit_zoned_spans(&tag_col, |span| {
+            assert_eq!(span.row_offset, bloom_rows);
+            bloom_rows += span.row_count;
+            true
+        }));
+        assert_eq!(bloom_rows, 16);
+
+        // 3. Non-zoned (`Flat`) layout must be rejected.
+        let flat_col_strategy: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+        let flat_strategy = TableStrategy::new(Arc::clone(&flat_col_strategy), flat_col_strategy);
+        let flat_arr = session
+            .arrow()
+            .from_arrow_record_batch(make_batch(0, 8), &schema)
+            .expect("flat_arr");
+        let mut flat_bytes = Vec::new();
+        session
+            .write_options()
+            .with_strategy(Arc::new(flat_strategy))
+            .write(&mut flat_bytes, flat_arr.to_array_stream())
+            .await
+            .expect("write flat file");
+        let flat_file = open(flat_bytes);
+        let flat_id_col = flat_file
+            .footer()
+            .layout()
+            .slot(1)
+            .expect("slot 1")
+            .expect("flat id layout");
+        assert_eq!(super::count_zoned_spans(&flat_id_col), None);
+        assert!(!super::visit_zoned_spans(&flat_id_col, |_| true));
+
+        // 4. Mixed `Chunked(Zoned, Flat)` where one branch lacks `Zoned`
+        //    coverage must be rejected instead of dropping chunks.
+        let zoned_child = id_col.slot(0).expect("chunk 0").expect("zoned chunk 0");
+        let mixed_chunked = ChunkedLayout::new(
+            zoned_child.row_count() + flat_id_col.row_count(),
+            zoned_child.dtype().clone(),
+            layout_children(vec![zoned_child, flat_id_col]),
+        )
+        .into_layout();
+        assert_eq!(super::count_zoned_spans(&mixed_chunked), None);
+        assert!(!super::visit_zoned_spans(&mixed_chunked, |_| true));
     }
 }

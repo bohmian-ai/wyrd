@@ -503,12 +503,14 @@ pub(crate) struct DictGroupAccumulator {
 
 impl DictGroupAccumulator {
     /// Conservative worst-case heap byte growth when inserting up to
-    /// `additional_groups` new groups, covering existing container capacity
-    /// doubling (`groups` + `keys` hash table/vectors) plus per-group state
-    /// allocations BEFORE any container grows.
+    /// `additional_groups` non-null groups plus one possible `NULL` group,
+    /// covering existing container capacity doubling (`groups` + `keys` hash
+    /// table/vectors) plus per-group state allocations BEFORE any container
+    /// grows.
     #[must_use]
     pub(crate) fn worst_case_growth_bytes(&self, additional_groups: usize) -> usize {
-        let new_len = self.keys.len().saturating_add(additional_groups);
+        let max_new = additional_groups.saturating_add(1);
+        let new_len = self.keys.len().saturating_add(max_new);
         let groups_doubling = if new_len > self.groups.capacity() {
             let next_cap = new_len
                 .next_power_of_two()
@@ -520,11 +522,7 @@ impl DictGroupAccumulator {
         } else {
             0
         };
-        let keys_doubling = if additional_groups > 0 {
-            self.keys.allocated_bytes()
-        } else {
-            0
-        };
+        let keys_doubling = self.keys.allocated_bytes();
         let per_group = std::mem::size_of::<u64>()
             .saturating_add(64)
             .saturating_add(
@@ -534,11 +532,7 @@ impl DictGroupAccumulator {
             );
         groups_doubling
             .saturating_add(keys_doubling)
-            .saturating_add(
-                additional_groups
-                    .saturating_add(1)
-                    .saturating_mul(per_group),
-            )
+            .saturating_add(max_new.saturating_mul(per_group))
     }
 
     /// Creates an empty accumulator for `aggs`.

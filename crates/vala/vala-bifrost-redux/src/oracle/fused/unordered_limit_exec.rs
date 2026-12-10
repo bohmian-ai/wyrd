@@ -54,13 +54,10 @@ use futures_util::stream::BoxStream;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::chunked::ChunkedArrayExt as _;
-use vortex::array::arrays::dict::DictArraySlotsExt as _;
 use vortex::array::arrays::extension::ExtensionArrayExt as _;
 use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{
-    Chunked, Constant, Dict, Extension, Slice, Struct, StructArray, VarBinView,
-};
+use vortex::array::arrays::{Chunked, Extension, Slice, Struct, StructArray};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, VortexSessionExecute as _};
 use vortex::encodings::fastlanes::{
@@ -2232,59 +2229,10 @@ fn composite_key_owned_bytes(key: &[CompositeKeyVal], cap: usize) -> usize {
         .saturating_add(key.iter().map(CompositeKeyVal::heap_bytes).sum())
 }
 
-/// Computes a sound `O(dict_len)` upper bound on the maximum single-element
-/// decoded byte length across `dict_vals` without allocating decoded buffers.
-fn max_dict_value_bytes(dict_vals: &VortexArrayRef) -> usize {
-    if dict_vals.is_empty() {
-        return 0;
-    }
-    let unwrapped = unwrap_shared(dict_vals.clone());
-    if let Some(vbv) = unwrapped.as_opt::<VarBinView>() {
-        return vbv
-            .views()
-            .iter()
-            .map(|v| usize::try_from(v.len()).unwrap_or(usize::MAX))
-            .max()
-            .unwrap_or(0);
-    }
-    if let Some(constant) = unwrapped.as_opt::<Constant>() {
-        let scalar = constant.scalar();
-        return scalar
-            .as_utf8_opt()
-            .and_then(|u| u.value().map(|b| b.len()))
-            .or_else(|| {
-                scalar
-                    .as_binary_opt()
-                    .and_then(|b| b.value().map(vortex::buffer::Buffer::len))
-            })
-            .unwrap_or(0);
-    }
-    if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
-        return chunked
-            .chunks()
-            .iter()
-            .map(max_dict_value_bytes)
-            .max()
-            .unwrap_or(0);
-    }
-    if let Some(sliced) = unwrapped.as_opt::<Slice>() {
-        return max_dict_value_bytes(sliced.child());
-    }
-    // For compressed or opaque dictionary value encodings (e.g. FSST, VarBin),
-    // no single decoded element can exceed the total uncompressed dictionary
-    // payload, conservatively bounded by 8x `nbytes()`.
-    usize::try_from(unwrapped.nbytes())
-        .unwrap_or(usize::MAX)
-        .saturating_mul(8)
-}
-
 /// Estimates a decoded Arrow buffer byte upper bound for one Vortex column
-/// array `arr` targeting `field`, BEFORE `execute_arrow` allocates buffers.
-///
-/// Accounts for fixed-width decoded buffers, validity bitmaps, variable-width
-/// offsets/views, `Constant` scalar replication, `Dict` expansion into non-dict
-/// Arrow columns, `Chunked` recursion, and up to 8x FSST string expansion,
-/// floored by `arr.nbytes()`.
+/// array `arr` targeting `field`, BEFORE `execute_arrow` allocates buffers,
+/// delegating to the single-owner decoded-size estimator in
+/// [`super::distinct_exec::estimate_vortex_decoded_array_bytes`].
 fn estimate_vortex_col_decoded_bytes(
     arr: &VortexArrayRef,
     field: &arrow::datatypes::Field,
@@ -2293,80 +2241,7 @@ fn estimate_vortex_col_decoded_bytes(
     if row_count == 0 {
         return 0;
     }
-    let unwrapped = unwrap_shared(arr.clone());
-    if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
-        return chunked.chunks().iter().fold(0_usize, |acc, chunk| {
-            acc.saturating_add(estimate_vortex_col_decoded_bytes(chunk, field))
-        });
-    }
-    if let Some(sliced) = unwrapped.as_opt::<Slice>() {
-        // Re-evaluate against the slice's row count while keeping encoded floor.
-        let encoded_bytes = usize::try_from(unwrapped.nbytes()).unwrap_or(usize::MAX);
-        return estimate_field_decoded_bytes(field, row_count, encoded_bytes).max(
-            estimate_vortex_col_decoded_bytes(sliced.child(), field).min(
-                estimate_field_decoded_bytes(
-                    field,
-                    row_count,
-                    usize::try_from(sliced.child().nbytes()).unwrap_or(usize::MAX),
-                ),
-            ),
-        );
-    }
-
-    let validity_bytes = if field.is_nullable() {
-        row_count.div_ceil(8)
-    } else {
-        0
-    };
-    if let Some(constant) = unwrapped.as_opt::<Constant>() {
-        let scalar = constant.scalar();
-        let elem_len = scalar
-            .as_utf8_opt()
-            .and_then(|u| u.value().map(|b| b.len()))
-            .or_else(|| {
-                scalar
-                    .as_binary_opt()
-                    .and_then(|b| b.value().map(vortex::buffer::Buffer::len))
-            })
-            .unwrap_or(0);
-        let payload_bytes = match field.data_type() {
-            DataType::Utf8 | DataType::Binary => row_count
-                .saturating_mul(elem_len)
-                .saturating_add(row_count.saturating_add(1).saturating_mul(size_of::<i32>())),
-            DataType::LargeUtf8 | DataType::LargeBinary => row_count
-                .saturating_mul(elem_len)
-                .saturating_add(row_count.saturating_add(1).saturating_mul(size_of::<i64>())),
-            DataType::Utf8View | DataType::BinaryView => {
-                row_count.saturating_mul(16).saturating_add(elem_len)
-            }
-            _ => estimate_field_decoded_bytes(field, row_count, 0),
-        };
-        return payload_bytes.saturating_add(validity_bytes);
-    }
-
-    let encoded_bytes = usize::try_from(unwrapped.nbytes()).unwrap_or(usize::MAX);
-    if let Some(dict) = unwrapped.as_opt::<Dict>() {
-        let dict_vals = dict.values();
-        let vals_nbytes = usize::try_from(dict_vals.nbytes()).unwrap_or(usize::MAX);
-        let max_val_bytes = max_dict_value_bytes(dict_vals);
-        let worst_payload = row_count
-            .saturating_mul(max_val_bytes)
-            .max(vals_nbytes.saturating_mul(8));
-        let expanded_varlen = match field.data_type() {
-            DataType::Utf8 | DataType::Binary => worst_payload
-                .saturating_add(row_count.saturating_add(1).saturating_mul(size_of::<i32>())),
-            DataType::LargeUtf8 | DataType::LargeBinary => worst_payload
-                .saturating_add(row_count.saturating_add(1).saturating_mul(size_of::<i64>())),
-            DataType::Utf8View | DataType::BinaryView => {
-                worst_payload.saturating_add(row_count.saturating_mul(16))
-            }
-            _ => 0,
-        };
-        return estimate_field_decoded_bytes(field, row_count, encoded_bytes)
-            .max(expanded_varlen.saturating_add(validity_bytes));
-    }
-
-    estimate_field_decoded_bytes(field, row_count, encoded_bytes)
+    super::distinct_exec::estimate_vortex_decoded_array_bytes(arr, field.data_type(), row_count)
 }
 
 /// Estimates decoded Arrow buffer bytes for a single column `field` over

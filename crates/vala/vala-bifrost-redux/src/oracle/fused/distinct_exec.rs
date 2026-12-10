@@ -838,7 +838,7 @@ fn max_vortex_value_bytes(
 /// than their decoded Arrow representation (`Constant`, `Dict`, `BitPacked`,
 /// `RLE`, `FoR`, `FSST`, `Chunked`, `Struct`), returning at least
 /// `array.nbytes()`.
-fn estimate_vortex_decoded_array_bytes(
+pub(super) fn estimate_vortex_decoded_array_bytes(
     array: &VortexArrayRef,
     target_dt: &DataType,
     row_count: usize,

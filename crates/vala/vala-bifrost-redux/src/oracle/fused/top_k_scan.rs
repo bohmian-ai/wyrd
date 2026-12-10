@@ -1947,44 +1947,15 @@ impl VortexTopKScanExec {
                     .map(|m| partitioned_file_owned_bytes(&m.file))
                     .max()
                     .unwrap_or(0);
-                let mut split_morsels: Vec<TopKMorsel> = Vec::new();
-                let mut split_owned_bytes = 0_usize;
-                loop {
-                    let next_cap = if split_morsels.len() == split_morsels.capacity() {
-                        split_morsels.capacity().saturating_mul(2).max(16)
-                    } else {
-                        split_morsels.capacity()
-                    };
-                    // Pre-admit both any `Vec` growth and the next materialized
-                    // `PartitionedFile` clone's owned heap bytes (path, partition
-                    // values, extensions) BEFORE `pop_pilot()` allocates it.
-                    sched_res.sync_exact(
-                        live_base_bytes
-                            .saturating_add(next_cap.saturating_mul(size_of::<TopKMorsel>()))
-                            .saturating_add(split_owned_bytes)
-                            .saturating_add(max_morsel_owned_bytes),
-                    )?;
-                    let Some(m) = scheduler.pop_pilot() else {
-                        break;
-                    };
-                    let loc = m.file.object_meta.location.to_string();
-                    let file_idx = *path_to_idx.get(&loc).ok_or_else(|| {
-                        DataFusionError::Execution(format!(
-                            "missing physical file index for split morsel {loc}"
-                        ))
-                    })?;
-                    split_owned_bytes =
-                        split_owned_bytes.saturating_add(partitioned_file_owned_bytes(&m.file));
-                    split_morsels.push(TopKMorsel {
-                        group_idx: m.group_idx,
-                        file: m.file,
-                        file_idx,
-                        granule_stats: None,
-                        ordered_prunable: false,
-                    });
-                }
+                let expanded = expand_split_morsels(
+                    &scheduler,
+                    &path_to_idx,
+                    live_base_bytes,
+                    max_morsel_owned_bytes,
+                    &mut sched_res,
+                )?;
                 drop(scheduler);
-                (split_morsels, split_owned_bytes)
+                expanded
             };
         drop(raw_morsels);
         drop(file_caches);
@@ -2955,6 +2926,57 @@ fn footer_varlen_uncompressed_bytes(
         }
     }
     all_covered.then(|| usize::try_from(total).unwrap_or(usize::MAX))
+}
+
+/// Expands split morsels from `scheduler` while pre-admitting both `Vec`
+/// growth and each cloned [`PartitionedFile`]'s owned heap bytes against
+/// `sched_res` BEFORE `pop_pilot()` allocates the clone.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if admitting the next
+/// morsel exceeds the query memory pool, or [`DataFusionError::Execution`] if
+/// a split morsel references an unknown physical file path.
+fn expand_split_morsels(
+    scheduler: &MorselScheduler,
+    path_to_idx: &std::collections::HashMap<String, u32>,
+    live_base_bytes: usize,
+    max_morsel_owned_bytes: usize,
+    sched_res: &mut FusedReservation,
+) -> DataFusionResult<(Vec<TopKMorsel>, usize)> {
+    let mut split_morsels: Vec<TopKMorsel> = Vec::new();
+    let mut split_owned_bytes = 0_usize;
+    loop {
+        let next_cap = if split_morsels.len() == split_morsels.capacity() {
+            split_morsels.capacity().saturating_mul(2).max(16)
+        } else {
+            split_morsels.capacity()
+        };
+        sched_res.sync_exact(
+            live_base_bytes
+                .saturating_add(next_cap.saturating_mul(size_of::<TopKMorsel>()))
+                .saturating_add(split_owned_bytes)
+                .saturating_add(max_morsel_owned_bytes),
+        )?;
+        let Some(m) = scheduler.pop_pilot() else {
+            break;
+        };
+        let loc = m.file.object_meta.location.to_string();
+        let file_idx = *path_to_idx.get(&loc).ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "missing physical file index for split morsel {loc}"
+            ))
+        })?;
+        split_owned_bytes = split_owned_bytes.saturating_add(partitioned_file_owned_bytes(&m.file));
+        split_morsels.push(TopKMorsel {
+            group_idx: m.group_idx,
+            file: m.file,
+            file_idx,
+            granule_stats: None,
+            ordered_prunable: false,
+        });
+    }
+    Ok((split_morsels, split_owned_bytes))
 }
 
 /// Footer-derived uncompressed-size state for Phase 2 payload pre-admission.
@@ -8825,45 +8847,56 @@ mod tests {
             ),
             "expected ResourcesExhausted from VortexTopKScanExec[morsel_schedule] at morsel-expansion boundary, got {res:?}"
         );
-        // Tight-at-first-expansion sub-case: allow scheduler construction
-        // (`pre_expand_bytes`) + 1 byte, refusing BEFORE the very first
-        // `pop_pilot()` admits or materializes a split morsel.
-        let first_peak_pool = Arc::new(crate::oracle::fused::test_support::PeakTrackingPool::new(
+        // Tight-at-first-expansion sub-case: prove directly via
+        // `count_thread_allocations` that `expand_split_morsels` performs ZERO
+        // heap allocations beyond the reservation refusal baseline when
+        // pre-admission refuses right at `pre_expand_bytes + 1` (so moving
+        // `pop_pilot()` ahead of `sync_exact` fails immediately).
+        let direct_pool: Arc<dyn MemoryPool> =
             Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(
                 pre_expand_bytes.saturating_add(1),
-            )),
-        ));
-        let first_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&first_peak_pool) as Arc<dyn MemoryPool>)
-            .build_arc()
-            .expect("first runtime");
-        first_runtime.register_object_store(
-            &url::Url::parse("memory://topk-exp-bound/").expect("url"),
-            Arc::clone(&controlled) as Arc<dyn object_store::ObjectStore>,
-        );
-        let first_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
-            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
-            first_runtime,
-        );
-        let first_res = collect(expanded_exec, first_ctx.task_ctx()).await;
+            ));
+        let mut direct_res =
+            FusedReservation::new("VortexTopKScanExec[morsel_schedule]", &direct_pool);
+        direct_res
+            .sync_exact(raw_sched_bytes)
+            .expect("raw_sched_bytes must fit");
+        let direct_scheduler =
+            MorselScheduler::try_new_reserved(&expanded_cfg, 4, 0, &mut direct_res)
+                .expect("scheduler construction must fit");
+        let mut direct_path_to_idx = std::collections::HashMap::new();
+        let mut direct_max_owned = 0_usize;
+        for fg in &expanded_cfg.file_groups {
+            for f in fg.files() {
+                direct_path_to_idx.insert(f.object_meta.location.to_string(), 0_u32);
+                direct_max_owned = direct_max_owned.max(partitioned_file_owned_bytes(f));
+            }
+        }
+        let (expand_err, expand_allocs) =
+            crate::oracle::fused::test_support::count_thread_allocations(|| {
+                expand_split_morsels(
+                    &direct_scheduler,
+                    &direct_path_to_idx,
+                    pre_expand_bytes,
+                    direct_max_owned,
+                    &mut direct_res,
+                )
+            });
         assert!(
-            matches!(
-                first_res,
-                Err(DataFusionError::ResourcesExhausted(ref msg))
-                    if msg.contains("VortexTopKScanExec[morsel_schedule]")
-            ),
-            "expected ResourcesExhausted on first morsel expansion, got {first_res:?}"
+            matches!(expand_err, Err(DataFusionError::ResourcesExhausted(_))),
+            "expand_split_morsels must refuse at pre_expand_bytes + 1, got {:?}",
+            expand_err.err()
         );
+        let ((), baseline_refusal_allocs) =
+            crate::oracle::fused::test_support::count_thread_allocations(|| {
+                let _ = direct_res.sync_exact(pre_expand_bytes.saturating_add(direct_max_owned));
+            });
         assert_eq!(
-            first_peak_pool.peak_reserved(),
-            pre_expand_bytes,
-            "first-morsel expansion OOM must refuse right at pre_expand_bytes before admitting any split morsel"
+            expand_allocs, baseline_refusal_allocs,
+            "refused expand_split_morsels must perform zero allocations beyond the reservation error baseline (got {expand_allocs} vs baseline {baseline_refusal_allocs})"
         );
-        assert_eq!(
-            first_peak_pool.reserved(),
-            0,
-            "first_peak_pool must settle to 0"
-        );
+        drop(direct_res);
+        assert_eq!(direct_pool.reserved(), 0, "direct_pool must settle to 0");
         assert!(
             peak_pool.peak_reserved() > pre_expand_bytes,
             "peak_reserved ({}) must exceed pre_expand_bytes ({pre_expand_bytes}), proving scheduler construction PASSED and refusal occurred during morsel expansion",
@@ -9667,41 +9700,33 @@ mod tests {
     /// Phase-2 payload materialization.
     #[tokio::test]
     async fn topk_phase2_nested_struct_without_leaf_stats_refuses_before_materialization() {
-        use arrow::array::{ListArray, StructArray};
-        use arrow::buffer::OffsetBuffer;
+        use arrow::array::StructArray;
         use arrow::datatypes::{Field, Fields};
         use vortex::VortexSessionDefault as _;
         use vortex::arrow::ArrowSessionExt as _;
+        use vortex::dtype::FieldPath;
         use vortex::file::{OpenOptionsSessionExt as _, WriteOptionsSessionExt as _};
 
         let struct_fields = Fields::from(vec![
             Field::new("meta", DataType::Utf8, false),
             Field::new("wide_utf8", DataType::Utf8, false),
         ]);
-        let list_item = Arc::new(Field::new(
-            "item",
-            DataType::Struct(struct_fields.clone()),
-            false,
-        ));
         let schema = Arc::new(Schema::new(vec![
             Field::new("event_time", DataType::Int64, false),
-            Field::new("nested", DataType::List(Arc::clone(&list_item)), false),
+            Field::new("nested", DataType::Struct(struct_fields.clone()), false),
         ]));
         let n = 16_usize;
         let meta = Arc::new(StringArray::from(vec!["m"; n])) as ArrayRef;
         let wide = Arc::new(StringArray::from(vec!["A".repeat(4096); n])) as ArrayRef;
         let struct_arr =
             StructArray::try_new(struct_fields, vec![meta, wide], None).expect("struct");
-        let offsets = OffsetBuffer::from_lengths(vec![1; n]);
-        let list_arr =
-            ListArray::try_new(list_item, offsets, Arc::new(struct_arr), None).expect("list");
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
                 Arc::new(Int64Array::from_iter_values(
                     0..i64::try_from(n).expect("n"),
                 )) as ArrayRef,
-                Arc::new(list_arr) as ArrayRef,
+                Arc::new(struct_arr) as ArrayRef,
             ],
         )
         .expect("batch");
@@ -9711,10 +9736,20 @@ mod tests {
             .arrow()
             .from_arrow_record_batch(batch.clone(), &batch.schema())
             .expect("from_arrow");
+        let uncompressed_stat = vortex::array::stats::Stat::UncompressedSizeInBytes
+            .aggregate_fn()
+            .expect("uncompressed_size aggregate_fn");
         let mut bytes = Vec::new();
         session
             .write_options()
-            .with_file_statistics(vec![])
+            .with_file_statistics(vec![uncompressed_stat])
+            .with_field_file_statistics(
+                FieldPath::from_iter([
+                    vortex::dtype::Field::from("nested"),
+                    vortex::dtype::Field::from("wide_utf8"),
+                ]),
+                vec![],
+            )
             .write(&mut bytes, vortex_arr.to_array_stream())
             .await
             .expect("write vortex");
@@ -9722,11 +9757,21 @@ mod tests {
             .open_options()
             .open_buffer(vortex::buffer::ByteBuffer::from(bytes))
             .expect("open vortex");
+        assert!(
+            vfile.footer().statistics().is_some(),
+            "file must retain footer statistics on `event_time` and `nested.meta` so `footer.statistics()?` does not short-circuit before nested coverage validation"
+        );
+        let layout_fallback_bytes =
+            crate::vortex::evidence::column_bytes(vfile.footer(), |n| n == "nested");
+        assert!(
+            layout_fallback_bytes > 0,
+            "nested column must have positive partial `column_bytes` ({layout_fallback_bytes}) from `nested.meta` while `nested.wide_utf8` lacks stats"
+        );
         let projected = vec!["nested".to_string()];
         assert_eq!(
             footer_varlen_uncompressed_bytes(vfile.footer(), &projected),
             None,
-            "nested List<Struct<meta, wide_utf8>> without complete exact leaf stats must fail closed (None)"
+            "nested Struct<meta, wide_utf8> with partial leaf stats (`wide_utf8` missing) must fail closed (None)"
         );
     }
 }

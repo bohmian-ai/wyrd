@@ -1169,16 +1169,29 @@ mod tests {
 
         // Non-circular check: `estimated_bytes` must cover the real owned
         // allocations (vector backings + per-file `PartitionedFile` structs +
-        // long object paths + partition values).
+        // long object paths + partition values + `workers` live materialized
+        // seed `PartitionedFile` clones).
+        let min_single_file_bytes = size_of::<PartitionedFile>()
+            + (total_path_bytes / file_count)
+            + (total_partition_bytes / file_count);
         let independent_min_bytes = size_of::<MorselScheduler>()
             + expected_segments * size_of::<ClaimSegment>()
             + workers * size_of::<ActiveClaimSlot>()
             + file_count * size_of::<PartitionedFile>()
             + total_path_bytes
-            + total_partition_bytes;
+            + total_partition_bytes
+            + workers * min_single_file_bytes;
         assert!(
             sched_bytes >= independent_min_bytes,
-            "estimated_bytes ({sched_bytes}) must cover owned path/partition/vector allocations ({independent_min_bytes})"
+            "estimated_bytes ({sched_bytes}) must cover owned path/partition/vector + worker seed-clone allocations ({independent_min_bytes})"
+        );
+        let single_worker_bytes = MorselScheduler::estimated_bytes(&cfg, 1);
+        assert!(
+            sched_bytes.saturating_sub(single_worker_bytes)
+                >= (workers - 1) * min_single_file_bytes,
+            "estimated_bytes must scale by >= (workers - 1) * min_single_file_bytes ({} vs {})",
+            sched_bytes.saturating_sub(single_worker_bytes),
+            (workers - 1) * min_single_file_bytes
         );
         assert!(
             total_path_bytes >= file_count * 512,

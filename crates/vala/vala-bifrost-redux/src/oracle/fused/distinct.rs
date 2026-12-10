@@ -476,6 +476,10 @@ struct LocalDedupFront<K: MergeGroupKey, V: DistinctValue> {
     /// insertion into this front.
     #[cfg(test)]
     bypass_misses: usize,
+    /// Number of lookups that completely skipped probing the hash table because
+    /// [`Self::bypassed`] was active.
+    #[cfg(test)]
+    probes_skipped: usize,
 }
 
 impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
@@ -494,6 +498,8 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
             hits: 0,
             #[cfg(test)]
             bypass_misses: 0,
+            #[cfg(test)]
+            probes_skipped: 0,
         }
     }
 
@@ -525,6 +531,7 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
             #[cfg(test)]
             {
                 self.bypass_misses = self.bypass_misses.saturating_add(1);
+                self.probes_skipped = self.probes_skipped.saturating_add(1);
             }
             return Ok(false);
         }
@@ -2317,6 +2324,18 @@ impl<K: MergeGroupKey> TypedDistinctStream<K> {
             Self::I64(s) => s.dedup_front.bypass_misses,
             Self::U64(s) => s.dedup_front.bypass_misses,
             Self::Bytes(s) => s.dedup_front.bypass_misses,
+        }
+    }
+
+    /// Returns total hash-table probes completely skipped after [`LocalDedupFront`]
+    /// entered bypassed mode.
+    #[cfg(test)]
+    fn dedup_front_probes_skipped(&self) -> usize {
+        match self {
+            Self::I32(s) => s.dedup_front.probes_skipped,
+            Self::I64(s) => s.dedup_front.probes_skipped,
+            Self::U64(s) => s.dedup_front.probes_skipped,
+            Self::Bytes(s) => s.dedup_front.probes_skipped,
         }
     }
 
@@ -4175,6 +4194,27 @@ impl FusedDistinctAggregator {
             DistinctStreamSet::Grouped { streams, .. } => streams
                 .iter()
                 .map(TypedDistinctStream::dedup_front_bypass_misses)
+                .sum(),
+        }
+    }
+
+    /// Returns total hash-table probes skipped after bypass activation across
+    /// all [`LocalDedupFront`] instances in this aggregator.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn total_dedup_front_probes_skipped(&self) -> usize {
+        match &self.stream_set {
+            DistinctStreamSet::Global { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_probes_skipped)
+                .sum(),
+            DistinctStreamSet::GroupedInt64 { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_probes_skipped)
+                .sum(),
+            DistinctStreamSet::Grouped { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_probes_skipped)
                 .sum(),
         }
     }
@@ -11182,6 +11222,20 @@ mod tests {
             big_agg.total_dedup_front_bypass_misses(),
             big_n - super::LOCAL_DEDUP_FRONT_MAX_ENTRIES,
             "every unique pair beyond LOCAL_DEDUP_FRONT_MAX_ENTRIES must take the saturation/bypass path"
+        );
+        let expected_probes_skipped = big_n
+            .saturating_sub(super::LOCAL_DEDUP_FRONT_MAX_ENTRIES)
+            .saturating_sub(
+                usize::try_from(super::LOCAL_DEDUP_BYPASS_MISS_STREAK).expect("streak fits usize"),
+            );
+        assert!(
+            expected_probes_skipped > 0,
+            "fixture must exceed saturation + bypass streak threshold"
+        );
+        assert_eq!(
+            big_agg.total_dedup_front_probes_skipped(),
+            expected_probes_skipped,
+            "once LOCAL_DEDUP_BYPASS_MISS_STREAK consecutive misses occur, subsequent lookups must skip probing the front table entirely"
         );
         assert_eq!(big_agg.total_scattered_pairs(), big_n);
         let big_out = big_agg.finish_final().expect("finish saturated");

@@ -74,6 +74,9 @@ impl SliceCodeCounter {
             "clear_touched must be called before binding a new dictionary"
         );
         if dict_len > self.cnt.len() {
+            if dict_len > self.cnt.capacity() {
+                self.cnt.reserve_exact(dict_len - self.cnt.len());
+            }
             self.cnt.resize(dict_len, 0);
             #[cfg(test)]
             {
@@ -154,8 +157,31 @@ impl SliceCodeCounter {
         self.live_code_count > 0 || self.null_count > 0
     }
 
+    /// Computes the worst-case [`Vec<u32>`] capacity after growing from
+    /// `current_cap` to hold `needed` elements under Rust's amortized doubling
+    /// strategy (`max(4, current_cap * 2)` repeated until `>= needed`).
+    #[inline]
+    #[must_use]
+    fn next_doubling_cap(current_cap: usize, needed: usize) -> usize {
+        if needed <= current_cap {
+            return current_cap;
+        }
+        let mut cap = current_cap.max(4);
+        while cap < needed {
+            let doubled = cap.saturating_mul(2);
+            if doubled == cap {
+                return needed;
+            }
+            cap = doubled;
+        }
+        cap
+    }
+
     /// Estimates heap bytes required by `cnt` and `touched` if grown to cover
     /// `dict_len` entries and up to `extra_touched` newly touched codes.
+    ///
+    /// Matches [`Self::prepare_for_dict`]'s exact `reserve_exact` sizing for
+    /// `cnt` and Rust [`Vec::push`]'s exact doubling capacity for `touched`.
     #[inline]
     #[must_use]
     pub(crate) fn required_bytes_for_dict(&self, dict_len: usize, extra_touched: usize) -> usize {
@@ -163,13 +189,13 @@ impl SliceCodeCounter {
             .max(self.cnt.capacity())
             .saturating_mul(size_of::<u32>());
         let max_sparse_touched = dict_len.div_ceil(DENSE_WALK_DENSITY_DENOM);
-        let touched_bytes = self
+        let needed_touched = self
             .touched
             .len()
             .saturating_add(extra_touched)
-            .min(max_sparse_touched)
-            .max(self.touched.capacity())
-            .saturating_mul(size_of::<u32>());
+            .min(max_sparse_touched);
+        let touched_cap = Self::next_doubling_cap(self.touched.capacity(), needed_touched);
+        let touched_bytes = touched_cap.saturating_mul(size_of::<u32>());
         cnt_bytes.saturating_add(touched_bytes)
     }
 

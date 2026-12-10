@@ -537,19 +537,19 @@ impl DictGroupAccumulator {
     }
 
     /// Conservative worst-case heap byte growth when inserting up to
-    /// `additional_groups` non-null groups plus one possible `NULL` group and
-    /// up to `additional_payload_bytes` of out-of-line string key bytes.
+    /// `additional_groups` non-null groups plus one possible `NULL` group with
+    /// candidate string key byte lengths `string_lengths`.
     ///
     /// Computes impending metadata capacity growth (`keys`, `hashes`,
-    /// `buckets`, dense count/extremum lanes) separately from impending
-    /// [`StringArena`] slab allocations so existing arena payload bytes are
-    /// never double-charged as doubling metadata and small long-key
-    /// allocations never under-admit an impending 1 MiB slab.
+    /// `buckets`, dense count/extremum lanes) separately from exact Next-Fit
+    /// [`StringArena`] slab growth so existing arena payload bytes are never
+    /// double-charged, fragmented mid-sized strings never under-admit, and
+    /// multi-slab URL batches avoid `2 * payload` over-reservation.
     #[must_use]
-    pub(crate) fn worst_case_growth_bytes(
+    pub(crate) fn worst_case_growth_bytes_for_lengths(
         &self,
         additional_groups: usize,
-        additional_payload_bytes: usize,
+        string_lengths: impl IntoIterator<Item = usize>,
     ) -> usize {
         let max_new = additional_groups.saturating_add(1);
         let new_len = self.keys.len().saturating_add(max_new);
@@ -584,7 +584,7 @@ impl DictGroupAccumulator {
         let arena_growth = self
             .keys
             .arena()
-            .worst_case_growth_bytes(additional_payload_bytes);
+            .estimate_growth_for_lengths(string_lengths);
         lane_growth
             .saturating_add(keys_meta_growth)
             .saturating_add(arena_growth)

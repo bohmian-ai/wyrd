@@ -2946,19 +2946,10 @@ fn footer_varlen_uncompressed_bytes(
         if !all_covered {
             break;
         }
-        if col_leaves_seen == 0 && expected_leaves > 0 {
-            // `wyrd.variant.v1` columns do not emit leaf entries in
-            // `footer.statistics()`; accept their exact layout byte total when
-            // present, otherwise fail closed.
-            let variant_bytes =
-                crate::vortex::evidence::column_bytes(footer, |name| name == col_name.as_str());
-            if variant_bytes > 0 {
-                total = total.saturating_add(variant_bytes);
-            } else {
-                all_covered = false;
-                break;
-            }
-        } else if col_exact_leaves < expected_leaves {
+        if col_leaves_seen == 0 || col_exact_leaves < expected_leaves {
+            // Fail closed whenever any projected variable-length or nested
+            // column (including Struct/List descendants) lacks complete
+            // `Precision::Exact(UncompressedSizeInBytes)` across every leaf.
             all_covered = false;
             break;
         }
@@ -8785,12 +8776,13 @@ mod tests {
         // Independently calculate a pool ceiling from the known long path +
         // partition value footprint (without calling `estimate_raw_schedule_bytes`):
         // - `unique_files` + `raw_morsels` + `path_to_idx` + `MorselScheduler`
-        //   (1 shared file) need ~4 copies of `unit_file_bytes` (~145 KiB).
-        // - `6 * unit_file_bytes` (~220 KiB) comfortably passes scheduler
+        //   (1 shared file + 4 live worker seed clones) need ~8 copies of
+        //   `unit_file_bytes` (~284 KiB).
+        // - `10 * unit_file_bytes` (~369 KiB) comfortably passes scheduler
         //   construction while refusing during multi-morsel `pop_pilot()`
-        //   expansion (which clones >36 KiB per pilot morsel).
+        //   expansion (which clones >36 KiB per pilot morsel across 16 morsels).
         let unit_file_bytes = path_len + part_val_len;
-        let pool_limit = unit_file_bytes * 6;
+        let pool_limit = unit_file_bytes * 10;
 
         let (_, raw_sched_bytes) = estimate_raw_schedule_bytes(&expanded_cfg);
         let scheduler_bytes = MorselScheduler::estimated_bytes(&expanded_cfg, 4);
@@ -8824,7 +8816,7 @@ mod tests {
             exec_runtime,
         );
 
-        let res = collect(expanded_exec, exec_ctx.task_ctx()).await;
+        let res = collect(Arc::clone(&expanded_exec), exec_ctx.task_ctx()).await;
         assert!(
             matches!(
                 res,
@@ -8832,6 +8824,45 @@ mod tests {
                     if msg.contains("VortexTopKScanExec[morsel_schedule]")
             ),
             "expected ResourcesExhausted from VortexTopKScanExec[morsel_schedule] at morsel-expansion boundary, got {res:?}"
+        );
+        // Tight-at-first-expansion sub-case: allow scheduler construction
+        // (`pre_expand_bytes`) + 1 byte, refusing BEFORE the very first
+        // `pop_pilot()` admits or materializes a split morsel.
+        let first_peak_pool = Arc::new(crate::oracle::fused::test_support::PeakTrackingPool::new(
+            Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(
+                pre_expand_bytes.saturating_add(1),
+            )),
+        ));
+        let first_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&first_peak_pool) as Arc<dyn MemoryPool>)
+            .build_arc()
+            .expect("first runtime");
+        first_runtime.register_object_store(
+            &url::Url::parse("memory://topk-exp-bound/").expect("url"),
+            Arc::clone(&controlled) as Arc<dyn object_store::ObjectStore>,
+        );
+        let first_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+            first_runtime,
+        );
+        let first_res = collect(expanded_exec, first_ctx.task_ctx()).await;
+        assert!(
+            matches!(
+                first_res,
+                Err(DataFusionError::ResourcesExhausted(ref msg))
+                    if msg.contains("VortexTopKScanExec[morsel_schedule]")
+            ),
+            "expected ResourcesExhausted on first morsel expansion, got {first_res:?}"
+        );
+        assert_eq!(
+            first_peak_pool.peak_reserved(),
+            pre_expand_bytes,
+            "first-morsel expansion OOM must refuse right at pre_expand_bytes before admitting any split morsel"
+        );
+        assert_eq!(
+            first_peak_pool.reserved(),
+            0,
+            "first_peak_pool must settle to 0"
         );
         assert!(
             peak_pool.peak_reserved() > pre_expand_bytes,
@@ -9626,6 +9657,76 @@ mod tests {
             pool.reserved(),
             0,
             "MemoryPool must settle to 0 after missing-stats Phase-2 refusal"
+        );
+    }
+
+    /// Verifies that `footer_varlen_uncompressed_bytes` fails closed (`None`)
+    /// for nested `List<Struct<...>>` / `Struct { nested_variant, wide_utf8 }`
+    /// payloads when leaf `UncompressedSizeInBytes` statistics are absent or
+    /// `Precision::Inexact`, preventing partial nested bounds from authorizing
+    /// Phase-2 payload materialization.
+    #[tokio::test]
+    async fn topk_phase2_nested_struct_without_leaf_stats_refuses_before_materialization() {
+        use arrow::array::{ListArray, StructArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::{Field, Fields};
+        use vortex::VortexSessionDefault as _;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::{OpenOptionsSessionExt as _, WriteOptionsSessionExt as _};
+
+        let struct_fields = Fields::from(vec![
+            Field::new("meta", DataType::Utf8, false),
+            Field::new("wide_utf8", DataType::Utf8, false),
+        ]);
+        let list_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(struct_fields.clone()),
+            false,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("nested", DataType::List(Arc::clone(&list_item)), false),
+        ]));
+        let n = 16_usize;
+        let meta = Arc::new(StringArray::from(vec!["m"; n])) as ArrayRef;
+        let wide = Arc::new(StringArray::from(vec!["A".repeat(4096); n])) as ArrayRef;
+        let struct_arr =
+            StructArray::try_new(struct_fields, vec![meta, wide], None).expect("struct");
+        let offsets = OffsetBuffer::from_lengths(vec![1; n]);
+        let list_arr =
+            ListArray::try_new(list_item, offsets, Arc::new(struct_arr), None).expect("list");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(
+                    0..i64::try_from(n).expect("n"),
+                )) as ArrayRef,
+                Arc::new(list_arr) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+
+        let session = vortex::session::VortexSession::default();
+        let vortex_arr = session
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &batch.schema())
+            .expect("from_arrow");
+        let mut bytes = Vec::new();
+        session
+            .write_options()
+            .with_file_statistics(vec![])
+            .write(&mut bytes, vortex_arr.to_array_stream())
+            .await
+            .expect("write vortex");
+        let vfile = session
+            .open_options()
+            .open_buffer(vortex::buffer::ByteBuffer::from(bytes))
+            .expect("open vortex");
+        let projected = vec!["nested".to_string()];
+        assert_eq!(
+            footer_varlen_uncompressed_bytes(vfile.footer(), &projected),
+            None,
+            "nested List<Struct<meta, wide_utf8>> without complete exact leaf stats must fail closed (None)"
         );
     }
 }

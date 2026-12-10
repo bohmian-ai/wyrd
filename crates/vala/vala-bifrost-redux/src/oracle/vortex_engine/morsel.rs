@@ -327,21 +327,25 @@ impl MorselScheduler {
     /// Estimates the retained scheduling-structure heap footprint (in bytes)
     /// for [`MorselScheduler`] (`segments`, `slots`, shared per-file
     /// [`Arc<PartitionedFile>`] clones with their owned path/partition/extension
-    /// heap bytes and `ScanCache`, and the scheduler struct) without allocating
+    /// heap bytes and `ScanCache`, plus `worker_count` live materialized seed
+    /// [`PartitionedFile`] clones, and the scheduler struct) without allocating
     /// any vectors or cloning [`PartitionedFile`]s.
     #[must_use]
     pub(crate) fn estimated_bytes(file_scan_config: &FileScanConfig, worker_count: usize) -> usize {
         let workers = worker_count.max(1);
-        let (segment_count, owned_file_bytes) = count_segments_and_file_bytes(file_scan_config);
+        let (segment_count, owned_file_bytes, max_single_file_bytes) =
+            count_segments_and_file_bytes(file_scan_config);
         size_of::<Self>()
             .saturating_add(segment_count.saturating_mul(size_of::<ClaimSegment>()))
             .saturating_add(workers.saturating_mul(size_of::<ActiveClaimSlot>()))
             .saturating_add(owned_file_bytes)
+            .saturating_add(workers.saturating_mul(max_single_file_bytes))
     }
 
     /// Pre-admits the exact byte footprint of [`MorselScheduler`]'s scheduling
     /// vectors (`segments` and `slots`), shared per-file [`Arc<PartitionedFile>`]
-    /// heap storage, plus caller-owned `extra_seed_bytes` against `reservation`
+    /// heap storage, `worker_count` live materialized seed [`PartitionedFile`]
+    /// clones, plus caller-owned `extra_seed_bytes` against `reservation`
     /// BEFORE allocating or populating them, then builds the scheduler with
     /// exact pre-sized capacity.
     ///
@@ -357,11 +361,13 @@ impl MorselScheduler {
         reservation: &mut FusedReservation,
     ) -> DataFusionResult<Self> {
         let workers = worker_count.max(1);
-        let (segment_count, owned_file_bytes) = count_segments_and_file_bytes(file_scan_config);
+        let (segment_count, owned_file_bytes, max_single_file_bytes) =
+            count_segments_and_file_bytes(file_scan_config);
         let scheduler_bytes = size_of::<Self>()
             .saturating_add(segment_count.saturating_mul(size_of::<ClaimSegment>()))
             .saturating_add(workers.saturating_mul(size_of::<ActiveClaimSlot>()))
-            .saturating_add(owned_file_bytes);
+            .saturating_add(owned_file_bytes)
+            .saturating_add(workers.saturating_mul(max_single_file_bytes));
         let needed_bytes = scheduler_bytes.saturating_add(extra_seed_bytes);
         let target_bytes = reservation.reserved().saturating_add(needed_bytes);
         reservation.sync_exact(target_bytes)?;
@@ -383,7 +389,7 @@ impl MorselScheduler {
     #[must_use]
     pub(crate) fn new(file_scan_config: &FileScanConfig, worker_count: usize) -> Self {
         let workers = worker_count.max(1);
-        let (segment_count, _) = count_segments_and_file_bytes(file_scan_config);
+        let (segment_count, _, _) = count_segments_and_file_bytes(file_scan_config);
         Self::build_with_capacity(file_scan_config, workers, segment_count)
     }
 
@@ -582,21 +588,23 @@ fn partitioned_file_heap_bytes(file: &PartitionedFile) -> usize {
 /// Counts the exact number of [`ClaimSegment`] entries and total retained
 /// shared-file heap bytes that [`push_file_segments`] will allocate for
 /// `file_scan_config` without allocating.
-fn count_segments_and_file_bytes(file_scan_config: &FileScanConfig) -> (usize, usize) {
+fn count_segments_and_file_bytes(file_scan_config: &FileScanConfig) -> (usize, usize, usize) {
     let mut total_units = 0_u32;
     let mut segment_count = 0_usize;
     let mut owned_file_bytes = 0_usize;
+    let mut max_single_file_bytes = 0_usize;
     for fg in &file_scan_config.file_groups {
         for file in fg.files() {
             let file_segments = count_file_segments(file, &mut total_units);
             if file_segments > 0 {
+                let file_bytes = partitioned_file_heap_bytes(file);
                 segment_count = segment_count.saturating_add(file_segments);
-                owned_file_bytes =
-                    owned_file_bytes.saturating_add(partitioned_file_heap_bytes(file));
+                owned_file_bytes = owned_file_bytes.saturating_add(file_bytes);
+                max_single_file_bytes = max_single_file_bytes.max(file_bytes);
             }
         }
     }
-    (segment_count, owned_file_bytes)
+    (segment_count, owned_file_bytes, max_single_file_bytes)
 }
 
 /// Counts the exact number of [`ClaimSegment`] entries for one `file`,

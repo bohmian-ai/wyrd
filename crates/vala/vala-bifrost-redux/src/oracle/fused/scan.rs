@@ -1224,6 +1224,73 @@ struct TileConsumeCtx<'a, T: FastLanesChunkUnpack> {
     work_diag: Option<&'a WorkDiagnosticCounts>,
 }
 
+#[cfg(test)]
+mod tile_alloc_observer {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Whether tile-loop allocation observation is active on this thread.
+        static OBSERVING: Cell<bool> = const { Cell::new(false) };
+        /// Number of prepared-tile loops observed on this thread.
+        static OBSERVED_SPANS: Cell<usize> = const { Cell::new(0) };
+        /// Total heap allocations recorded inside observed tile loops.
+        static OBSERVED_ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// RAII guard restoring observation state on exit or unwind.
+    struct ObserveGuard {
+        observing: bool,
+        spans: usize,
+        allocs: usize,
+    }
+
+    impl Drop for ObserveGuard {
+        fn drop(&mut self) {
+            OBSERVING.with(|v| v.set(self.observing));
+            OBSERVED_SPANS.with(|v| v.set(self.spans));
+            OBSERVED_ALLOCS.with(|v| v.set(self.allocs));
+        }
+    }
+
+    /// Runs `f` inside a thread-local allocator observation scope for
+    /// prepared-tile consumption loops, returning `(result, observed_spans,
+    /// tile_loop_allocs)`.
+    pub(crate) fn observe<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+        let observing = OBSERVING.with(Cell::get);
+        let spans = OBSERVED_SPANS.with(Cell::get);
+        let allocs = OBSERVED_ALLOCS.with(Cell::get);
+        OBSERVING.with(|v| v.set(true));
+        OBSERVED_SPANS.with(|v| v.set(0));
+        OBSERVED_ALLOCS.with(|v| v.set(0));
+        let _guard = ObserveGuard {
+            observing,
+            spans,
+            allocs,
+        };
+        let res = f();
+        let spans = OBSERVED_SPANS.with(Cell::get);
+        let allocs = OBSERVED_ALLOCS.with(Cell::get);
+        (res, spans, allocs)
+    }
+
+    /// Executes `tile_loop` and, when observation is active on the current
+    /// thread, counts exact global-allocator allocations performed inside
+    /// `tile_loop`.
+    pub(crate) fn run_tile_loop<R>(tile_loop: impl FnOnce() -> R) -> R {
+        if OBSERVING.with(Cell::get) {
+            let (res, allocs) = super::super::test_support::count_thread_allocations(tile_loop);
+            OBSERVED_SPANS.with(|v| v.set(v.get().saturating_add(1)));
+            OBSERVED_ALLOCS.with(|v| v.set(v.get().saturating_add(allocs)));
+            res
+        } else {
+            tile_loop()
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use tile_alloc_observer::observe as observe_tile_loop_allocations;
+
 /// Attempts prepared-tile consumption of a signed integer column span,
 /// returning `Ok(true)` if consumed via [`PreparedPrimitive`] or `Ok(false)`
 /// when the encoding is unsupported and requires generic fallback.
@@ -1253,19 +1320,26 @@ fn try_consume_signed<T: FastLanesChunkUnpack + SignedTileInt>(
         return Ok(false);
     };
     let len = prepared.len();
-    let mut row = 0_usize;
-    while row < len {
-        check_cancelled(tile_ctx.cancel)?;
-        let end = (row + FL_CHUNK_SIZE).min(len);
-        let tile = prepared
-            .decode_tile(row..end, tile_ctx.scratch)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        update_tile_signed(tile_ctx.acc.states_mut(), agg_indices, tile);
-        if let Some(diag) = tile_ctx.work_diag {
-            diag.prepared_tiles_consumed.add(1);
+    let mut run_tile_loop = || -> DataFusionResult<()> {
+        let mut row = 0_usize;
+        while row < len {
+            check_cancelled(tile_ctx.cancel)?;
+            let end = (row + FL_CHUNK_SIZE).min(len);
+            let tile = prepared
+                .decode_tile(row..end, tile_ctx.scratch)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            update_tile_signed(tile_ctx.acc.states_mut(), agg_indices, tile);
+            if let Some(diag) = tile_ctx.work_diag {
+                diag.prepared_tiles_consumed.add(1);
+            }
+            row = end;
         }
-        row = end;
-    }
+        Ok(())
+    };
+    #[cfg(test)]
+    tile_alloc_observer::run_tile_loop(&mut run_tile_loop)?;
+    #[cfg(not(test))]
+    run_tile_loop()?;
     drop(prepared);
     Ok(true)
 }
@@ -1299,19 +1373,26 @@ fn try_consume_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
         return Ok(false);
     };
     let len = prepared.len();
-    let mut row = 0_usize;
-    while row < len {
-        check_cancelled(tile_ctx.cancel)?;
-        let end = (row + FL_CHUNK_SIZE).min(len);
-        let tile = prepared
-            .decode_tile(row..end, tile_ctx.scratch)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        update_tile_unsigned(tile_ctx.acc.states_mut(), agg_indices, tile);
-        if let Some(diag) = tile_ctx.work_diag {
-            diag.prepared_tiles_consumed.add(1);
+    let mut run_tile_loop = || -> DataFusionResult<()> {
+        let mut row = 0_usize;
+        while row < len {
+            check_cancelled(tile_ctx.cancel)?;
+            let end = (row + FL_CHUNK_SIZE).min(len);
+            let tile = prepared
+                .decode_tile(row..end, tile_ctx.scratch)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            update_tile_unsigned(tile_ctx.acc.states_mut(), agg_indices, tile);
+            if let Some(diag) = tile_ctx.work_diag {
+                diag.prepared_tiles_consumed.add(1);
+            }
+            row = end;
         }
-        row = end;
-    }
+        Ok(())
+    };
+    #[cfg(test)]
+    tile_alloc_observer::run_tile_loop(&mut run_tile_loop)?;
+    #[cfg(not(test))]
+    run_tile_loop()?;
     drop(prepared);
     Ok(true)
 }

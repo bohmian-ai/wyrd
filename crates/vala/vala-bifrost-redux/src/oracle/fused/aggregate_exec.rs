@@ -2076,9 +2076,10 @@ mod tests {
             Field::new("val", DataType::Int8, false),
         ]));
 
-        // 1. Scheduling pre-admission OOM: 128 files require > 16 KiB for
-        //    MorselScheduler segments + slots + seeds; a 2 KiB pool must reject
-        //    BEFORE allocating scheduling vectors or touching the object store.
+        // 1. Scheduling pre-admission OOM: size the tight pool strictly above
+        //    the worker's 4 KiB scratch floor (`MIN_SCRATCH_RESERVATION_BYTES`)
+        //    and 1 byte below `MorselScheduler` + seed admission so scheduling
+        //    pre-admission itself fails before any worker starts.
         let many_files: Vec<PartitionedFile> = (0..128_usize)
             .map(|i| PartitionedFile::new(format!("tenant/oom_sched_{i:03}.vortex"), 16 * 1024))
             .collect();
@@ -2087,8 +2088,15 @@ mod tests {
             vec![FileGroup::new(many_files)],
             AggregateOutputMode::Single,
         );
+        let sched_needed = MorselScheduler::estimated_bytes(&sched_exec.spec.file_scan_config, 8)
+            .saturating_add(8_usize.saturating_mul(size_of::<(usize, RunningClaim)>()));
+        assert!(
+            sched_needed > MIN_SCRATCH_RESERVATION_BYTES,
+            "scheduler footprint ({sched_needed} B) must exceed worker scratch floor ({MIN_SCRATCH_RESERVATION_BYTES} B)"
+        );
         let store = Arc::new(InMemory::new());
-        let tight_sched_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 * 1024));
+        let tight_sched_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(sched_needed.saturating_sub(1)));
         let tight_sched_env = Arc::new(
             RuntimeEnvBuilder::new()
                 .with_memory_pool(Arc::clone(&tight_sched_pool))
@@ -2112,6 +2120,15 @@ mod tests {
         assert!(
             matches!(err, DataFusionError::ResourcesExhausted(_)),
             "expected ResourcesExhausted from scheduler pre-admission, got {err:?}"
+        );
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("FusedScalarAggregateExec[scheduler]"),
+            "expected ResourcesExhausted from FusedScalarAggregateExec[scheduler], got: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains("FusedScalarAggregateExec[worker:"),
+            "scheduler pre-admission must fail before worker startup, got: {err_msg}"
         );
         assert_eq!(tight_sched_pool.reserved(), 0);
 
@@ -2191,5 +2208,138 @@ mod tests {
             0,
             "completing empty-input stream must settle output reservation to 0"
         );
+    }
+
+    /// Proves that dropping an active [`FusedScalarAggregateExec`] stream
+    /// directly — WITHOUT cancelling an external parent [`CancellationToken`]
+    /// and with [`ControlledObjectStore`]'s park gate left CLOSED — aborts all
+    /// parked in-flight workers and settles all governed memory reservations to
+    /// `0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if workers fail to overlap at the barrier/gate with live memory
+    /// charges, if dropping the stream fails to abort workers while the gate
+    /// remains closed, or if memory does not settle to zero.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn active_stream_drop_aborts_parked_workers_and_settles_memory_to_zero() {
+        let tenant = DataTenantId::new_v7();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "wyrd_ingested_at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("val", DataType::Int8, false),
+        ]));
+        let backing = Arc::new(InMemory::new());
+        let (raw0, _, _, _) = make_test_vortex_bytes(tenant, &schema, 1, 1_024);
+        let (raw1, _, _, _) = make_test_vortex_bytes(tenant, &schema, 30, 1_024);
+        let p0 = "tenant/drop_live_0.vortex";
+        let p1 = "tenant/drop_live_1.vortex";
+        backing
+            .put(&ObjectPath::from(p0), raw0.clone().into())
+            .await
+            .expect("put p0");
+        backing
+            .put(&ObjectPath::from(p1), raw1.clone().into())
+            .await
+            .expect("put p1");
+
+        let two_parked = Arc::new(Notify::new());
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let hold_store = Arc::new(
+            ControlledObjectStore::with_overlap_barrier(
+                Arc::clone(&backing) as Arc<dyn ObjectStore>,
+                2,
+            )
+            .with_park_gate(2, Arc::clone(&two_parked), release_rx),
+        );
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let runtime_env = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .expect("runtime env"),
+        );
+        runtime_env.register_object_store(
+            ObjectStoreUrl::parse("memory://scalar-test")
+                .expect("url")
+                .as_ref(),
+            Arc::clone(&hold_store) as Arc<dyn ObjectStore>,
+        );
+        // Plain TaskContext with NO external parent CancellationToken bound.
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_target_partitions(2))
+                .with_runtime(runtime_env),
+        );
+        let exec = build_scalar_exec(
+            schema,
+            vec![FileGroup::new(vec![
+                PartitionedFile::new(p0, raw0.len() as u64),
+                PartitionedFile::new(p1, raw1.len() as u64),
+            ])],
+            AggregateOutputMode::Single,
+        );
+
+        let mut stream = exec.execute(0, ctx).expect("execute");
+        {
+            let notified = two_parked.notified();
+            tokio::pin!(notified);
+            let next_fut = stream.next();
+            tokio::pin!(next_fut);
+            tokio::select! {
+                biased;
+                res = tokio::time::timeout(Duration::from_secs(5), &mut notified) => {
+                    res.expect("two workers must pass barrier and park at closed gate");
+                }
+                item = &mut next_fut => {
+                    panic!("stream resolved unexpectedly while park gate remained closed: {item:?}");
+                }
+            }
+        }
+
+        assert!(
+            hold_store.peak_active() >= 2,
+            "two workers must have overlapped at the barrier, got peak_active={}",
+            hold_store.peak_active()
+        );
+        assert_eq!(
+            hold_store.current_active(),
+            2,
+            "both workers must still be parked inside ControlledObjectStore before drop(stream)"
+        );
+        assert!(
+            pool.reserved() >= 2 * MIN_SCRATCH_RESERVATION_BYTES,
+            "both parked workers must hold live memory reservations before drop(stream), got {} B",
+            pool.reserved()
+        );
+
+        // Drop the active stream directly with the park gate still CLOSED and
+        // no external parent token cancellation.
+        drop(stream);
+
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if hold_store.current_active() == 0 && pool.reserved() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            settled.is_ok(),
+            "active stream drop must abort parked workers and settle memory to 0 without opening gate (active={}, reserved={})",
+            hold_store.current_active(),
+            pool.reserved()
+        );
+        assert_eq!(hold_store.current_active(), 0);
+        assert_eq!(pool.reserved(), 0);
+
+        // Keep `release_tx` alive past teardown assertions so the park gate
+        // remained closed the entire time.
+        drop(release_tx);
     }
 }

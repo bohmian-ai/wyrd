@@ -45,14 +45,16 @@ use vortex::mask::Mask;
 
 use crate::storage::file_cache::{FlatDict, RetainedFlatDict};
 
-use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
+use super::memory::{
+    CancelOnDropGuard, FusedReservation, abort_and_drain_join_set, estimate_flat_tag_table_bytes,
+};
 pub(crate) use super::merge::DistinctTopKSpec;
 use super::merge::{
     ArenaStr, BYTE_HASHER_SEED, BoundedTopKHeap, ByteArena, FusedGroupKey, IngestReservationPool,
     Int64GroupKey, MergeGroupKey, MergedGroup, NULL_KEY_HASH, NUM_PARTITIONS,
     PartitionMergeContext, RadixSplitSpec, RiderChunk, RiderKind, RiderState, ScatterAccounting,
-    TrackedReservation, flat_tag_table_allocation_bytes, flat_tag_table_next_growth_peak,
-    merge_partition, merged_groups_bytes, mix_u64, table_hash, vec_growth_bytes_for,
+    TrackedReservation, flat_tag_table_next_growth_peak, merge_partition, merged_groups_bytes,
+    mix_u64, table_hash, vec_growth_bytes_for,
 };
 use super::spec::AggregateOutputMode;
 
@@ -1299,7 +1301,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
     /// reserve memory against the query pool before allocating.
     fn estimate_capacity_bytes(init_cap: usize) -> usize {
         let pair_stores_hash = K::STORES_HASH || V::STORES_HASH;
-        let table_est = flat_tag_table_allocation_bytes(init_cap);
+        let table_est = estimate_flat_tag_table_bytes(init_cap);
         let seen_bytes = init_cap.saturating_mul(size_of::<(K, V)>());
         let hash_bytes = if pair_stores_hash {
             init_cap.saturating_mul(size_of::<u64>())

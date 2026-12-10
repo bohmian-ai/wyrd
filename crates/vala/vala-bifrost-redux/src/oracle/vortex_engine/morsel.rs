@@ -18,7 +18,7 @@
 //!    atomically CAS-split the tail half `[mid..end)` of the busiest running
 //!    claim with zero mutexes and zero overlap.
 //!
-//! Existing [`MorselScheduler::new`], [`MorselScheduler::pop_pilot`], and
+//! Existing [`MorselScheduler::try_new_reserved`], [`MorselScheduler::pop_pilot`], and
 //! [`MorselScheduler::next_for_worker`] callers remain fully compatible.
 
 use std::sync::Arc;
@@ -362,10 +362,13 @@ impl MorselScheduler {
     }
 
     /// Builds a [`MorselScheduler`] for `worker_count` workers from
-    /// `file_scan_config`.
+    /// `file_scan_config` without pre-admitting memory against a
+    /// [`FusedReservation`].
     ///
-    /// Preserves all existing [`FileRange`] and [`VortexAccessPlan`]
-    /// constraints and shares one query-scoped `ScanCache` per physical file.
+    /// Restricted to unit tests; production callers must use
+    /// [`MorselScheduler::try_new_reserved`] so scheduling vectors are
+    /// pre-admitted against the query `MemoryPool` before allocation.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(file_scan_config: &FileScanConfig, worker_count: usize) -> Self {
         let workers = worker_count.max(1);

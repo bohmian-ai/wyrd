@@ -62,13 +62,13 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
+#[cfg(test)]
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream,
 };
 use futures_util::StreamExt as _;
-use futures_util::stream;
 use object_store::ObjectStore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -103,7 +103,9 @@ use super::keys::strings::{
     BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, STRING_ARENA_SLAB_BYTES,
     StringArena,
 };
-use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
+use super::memory::{
+    CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
+};
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
 use super::work_diagnostics_enabled;
 use crate::oracle::vortex_engine::agg_state::{AccSlot, AggKind};
@@ -379,18 +381,6 @@ impl ExecutionPlan for FusedTwoPassTopKExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        enum TwoPassStreamState {
-            Pending {
-                spec: Arc<FusedTwoPassTopKSpec>,
-                context: Arc<TaskContext>,
-                baseline: BaselineMetrics,
-                diag_metrics: Option<TwoPassDiagCounters>,
-            },
-            Emitted {
-                _output_reservation: Option<FusedReservation>,
-            },
-        }
-
         if partition != 0 {
             return Err(DataFusionError::Internal(format!(
                 "FusedTwoPassTopKExec partition {partition} out of bounds for 1 partition"
@@ -421,48 +411,17 @@ impl ExecutionPlan for FusedTwoPassTopKExec {
             peak_concurrent_workers: Arc::new(AtomicUsize::new(0)),
         });
 
-        let stream = stream::unfold(
-            TwoPassStreamState::Pending {
-                spec,
-                context,
-                baseline,
-                diag_metrics,
-            },
-            |state| async move {
-                match state {
-                    TwoPassStreamState::Pending {
-                        spec,
-                        context,
-                        baseline,
-                        diag_metrics,
-                    } => {
-                        let _timer = baseline.elapsed_compute().timer();
-                        match execute_two_pass_top_k(spec, context, diag_metrics).await {
-                            Ok((batch, output_reservation)) => {
-                                baseline.record_output(batch.num_rows());
-                                Some((
-                                    Ok(batch),
-                                    TwoPassStreamState::Emitted {
-                                        _output_reservation: output_reservation,
-                                    },
-                                ))
-                            }
-                            Err(err) => Some((
-                                Err(err),
-                                TwoPassStreamState::Emitted {
-                                    _output_reservation: None,
-                                },
-                            )),
-                        }
-                    }
-                    TwoPassStreamState::Emitted {
-                        _output_reservation,
-                    } => None,
-                }
-            },
-        );
+        let fut = async move {
+            let _timer = baseline.elapsed_compute().timer();
+            let (batch, output_reservation) =
+                execute_two_pass_top_k(spec, context, diag_metrics).await?;
+            baseline.record_output(batch.num_rows());
+            Ok((batch, output_reservation))
+        };
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        Ok(Box::pin(RetainedBatchStream::from_single_optional(
+            schema, fut,
+        )))
     }
 }
 

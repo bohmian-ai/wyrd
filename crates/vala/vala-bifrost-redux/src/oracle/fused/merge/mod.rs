@@ -65,6 +65,34 @@ const MAX_RADIX_SPLIT_DEPTH: u8 = 4;
 /// independent.
 const MAX_RADIX_HASH_BIT_END: u32 = 33;
 
+/// Left-rotation applied by [`table_hash`] before probing [`FlatTagTable`].
+const TABLE_HASH_ROTATE_LEFT: u32 = 24;
+
+const _: () = {
+    const FLAT_TAG_TABLE_H1_BIT_END: u32 = 16;
+    const FLAT_TAG_TABLE_H2_BIT_START: u32 = 57;
+
+    assert!(NUM_PARTITIONS.is_power_of_two());
+    assert!(MERGE_SUB_BUCKETS_NARROW.is_power_of_two());
+    assert!(MERGE_SUB_BUCKETS_WIDE.is_power_of_two());
+
+    let max_fanout_bits =
+        if MERGE_SUB_BUCKETS_NARROW.trailing_zeros() > MERGE_SUB_BUCKETS_WIDE.trailing_zeros() {
+            MERGE_SUB_BUCKETS_NARROW.trailing_zeros()
+        } else {
+            MERGE_SUB_BUCKETS_WIDE.trailing_zeros()
+        };
+    let max_radix_bit_end = MERGE_RADIX_SHIFT + (MAX_RADIX_SPLIT_DEPTH as u32) * max_fanout_bits;
+    assert!(max_radix_bit_end <= MAX_RADIX_HASH_BIT_END);
+
+    // After `table_hash(h) = h.rotate_left(TABLE_HASH_ROTATE_LEFT)`, radix bits
+    // `0..MAX_RADIX_HASH_BIT_END` land in
+    // `TABLE_HASH_ROTATE_LEFT..(TABLE_HASH_ROTATE_LEFT + MAX_RADIX_HASH_BIT_END)`,
+    // strictly disjoint from FlatTagTable H1 (`0..16`) and H2 (`57..64`).
+    assert!(TABLE_HASH_ROTATE_LEFT >= FLAT_TAG_TABLE_H1_BIT_END);
+    assert!(TABLE_HASH_ROTATE_LEFT + MAX_RADIX_HASH_BIT_END <= FLAT_TAG_TABLE_H2_BIT_START);
+};
+
 /// Fixed seed shared across hashers so identical keys always route to the same
 /// radix partition and sub-bucket.
 pub(crate) const BYTE_HASHER_SEED: u64 = 0x517c_c1b7_2722_0a95;
@@ -93,30 +121,17 @@ pub(crate) const fn mix_u64(mut x: u64) -> u64 {
 #[inline]
 #[must_use]
 pub(crate) const fn table_hash(h: u64) -> u64 {
-    h.rotate_left(24)
+    h.rotate_left(TABLE_HASH_ROTATE_LEFT)
 }
 
 /// Computes the exact heap byte size allocated by
-/// [`FlatTagTable::<u32>::with_capacity(cap)`](FlatTagTable::with_capacity)
-/// (`5 * cap.saturating_mul(4).div_ceil(3).max(16).next_power_of_two() + 16`,
-/// or `0` when `cap == 0`).
+/// [`FlatTagTable::<u32>::with_capacity(cap)`](FlatTagTable::with_capacity),
+/// delegated to [`crate::oracle::fused::memory::estimate_flat_tag_table_bytes`].
+#[cfg(test)]
 #[inline]
 #[must_use]
-pub(crate) fn flat_tag_table_allocation_bytes(cap: usize) -> usize {
-    const GROUP_WIDTH: usize = 16;
-    const BYTES_PER_SLOT: usize = size_of::<u8>() + size_of::<u32>();
-    if cap == 0 {
-        return 0;
-    }
-    let slots = cap
-        .saturating_mul(4)
-        .div_ceil(3)
-        .max(GROUP_WIDTH)
-        .checked_next_power_of_two()
-        .unwrap_or(usize::MAX / BYTES_PER_SLOT);
-    slots
-        .saturating_mul(BYTES_PER_SLOT)
-        .saturating_add(GROUP_WIDTH)
+pub(crate) const fn flat_tag_table_allocation_bytes(cap: usize) -> usize {
+    crate::oracle::fused::memory::estimate_flat_tag_table_bytes(cap)
 }
 
 /// Computes the peak additional heap bytes [`FlatTagTable<u32>`] will allocate

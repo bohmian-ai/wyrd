@@ -13,7 +13,6 @@
 //! When [`super::work_diagnostics_enabled`] is `false`, zero work-diagnostic
 //! counter state is allocated or registered on the operator's `MetricsSet`.
 
-use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,13 +29,11 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream,
 };
 use futures_util::StreamExt as _;
-use futures_util::stream;
 use object_store::ObjectStore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -52,7 +49,10 @@ use super::dictionary::{
     DictFlushCtx, DictScanBatchCtx, DictWorkDiagnosticCounts, RetainedDictState,
     consume_dict_scan_batch,
 };
-use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
+use super::memory::{
+    CancelOnDropGuard, FusedReservation, RetainedBatchStream, RetainedBatches,
+    abort_and_drain_join_set,
+};
 use super::scan::MIN_SCRATCH_RESERVATION_BYTES;
 use super::spec::AggregateOutputMode;
 use super::{
@@ -397,133 +397,12 @@ impl ExecutionPlan for FusedDictGroupExec {
                 test_hooks,
             )
             .await?;
-            let total_rows: usize = retained.batches.iter().map(RecordBatch::num_rows).sum();
+            let total_rows = retained.total_rows();
             baseline.record_output(total_rows);
             Ok(retained)
         };
 
-        let out_stream = stream::once(fut).flat_map(|res| match res {
-            Ok(retained) => stream::unfold(retained, |mut retained| async move {
-                let batch = retained.pop_next()?;
-                Some((Ok(batch), retained))
-            })
-            .left_stream(),
-            Err(err) => stream::once(async move { Err(err) }).right_stream(),
-        });
-
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out_stream)))
-    }
-}
-
-/// Emitted output [`RecordBatch`]es paired with the query-owned
-/// [`FusedReservation`]s keeping their bytes charged while each batch is
-/// buffered or yielded, releasing each yielded batch's charge on the next
-/// stream poll and settling any remainder on stream completion (`None`) or
-/// drop.
-struct RetainedBatches {
-    /// Unemitted output batches queued for stream emission.
-    batches: VecDeque<RecordBatch>,
-    /// Query-owned memory reservations backing [`Self::batches`] and the most
-    /// recently yielded batch.
-    reservations: VecDeque<FusedReservation>,
-    /// Byte size of the previously yielded batch, released on the next
-    /// [`Self::pop_next`] call (or on stream completion / drop).
-    pending_release_bytes: usize,
-}
-
-impl Debug for RetainedBatches {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let reserved: usize = self
-            .reservations
-            .iter()
-            .map(FusedReservation::reserved)
-            .sum();
-        f.debug_struct("RetainedBatches")
-            .field("batches", &self.batches.len())
-            .field("reserved_bytes", &reserved)
-            .field("pending_release_bytes", &self.pending_release_bytes)
-            .finish()
-    }
-}
-
-impl RetainedBatches {
-    /// Constructs a single empty [`RecordBatch`] queue with zero reserved bytes.
-    fn empty(schema: SchemaRef) -> Self {
-        let mut batches = VecDeque::with_capacity(1);
-        batches.push_back(RecordBatch::new_empty(schema));
-        Self {
-            batches,
-            reservations: VecDeque::new(),
-            pending_release_bytes: 0,
-        }
-    }
-
-    /// Wraps a single pre-admitted [`RecordBatch`] and its reservation.
-    fn single(batch: RecordBatch, reservation: FusedReservation) -> Self {
-        let mut batches = VecDeque::with_capacity(1);
-        batches.push_back(batch);
-        let mut reservations = VecDeque::with_capacity(1);
-        if reservation.reserved() > 0 {
-            reservations.push_back(reservation);
-        }
-        Self {
-            batches,
-            reservations,
-            pending_release_bytes: 0,
-        }
-    }
-
-    /// Wraps multiple pre-admitted [`RecordBatch`]es and their backing
-    /// reservations.
-    fn from_parts(batches: Vec<RecordBatch>, reservations: Vec<FusedReservation>) -> Self {
-        Self {
-            batches: VecDeque::from(batches),
-            reservations: reservations
-                .into_iter()
-                .filter(|r| r.reserved() > 0)
-                .collect(),
-            pending_release_bytes: 0,
-        }
-    }
-
-    /// Releases `bytes` from the front of [`Self::reservations`].
-    fn release_bytes(&mut self, mut to_release: usize) {
-        while to_release > 0 {
-            let Some(front) = self.reservations.front_mut() else {
-                break;
-            };
-            let cur = front.reserved();
-            if to_release >= cur {
-                to_release -= cur;
-                let _ = self.reservations.pop_front();
-            } else {
-                let _ = front.sync_exact(cur - to_release);
-                to_release = 0;
-            }
-        }
-    }
-
-    /// Releases the previously yielded batch's reservation (if any), then pops
-    /// the next batch while retaining its reservation until the subsequent poll
-    /// or stream completion / drop.
-    fn pop_next(&mut self) -> Option<RecordBatch> {
-        let prev_release = std::mem::take(&mut self.pending_release_bytes);
-        if prev_release > 0 {
-            self.release_bytes(prev_release);
-        }
-        let Some(batch) = self.batches.pop_front() else {
-            self.reservations.clear();
-            return None;
-        };
-        self.pending_release_bytes = batch.get_array_memory_size();
-        Some(batch)
-    }
-
-    /// Consumes this container and returns the raw [`RecordBatch`]es, dropping
-    /// all retained reservations (test helper).
-    #[cfg(test)]
-    fn into_batches(self) -> Vec<RecordBatch> {
-        self.batches.into_iter().collect()
+        Ok(Box::pin(RetainedBatchStream::new(schema, fut)))
     }
 }
 
@@ -781,6 +660,17 @@ const RADIX_HASH_BIT_END: u32 = 57;
 /// Maximum number of disjoint hash bits available for initial radix
 /// partitioning plus recursive subdivision (`57 - 24 = 33` bits).
 const RADIX_HASH_MAX_BITS: u32 = RADIX_HASH_BIT_END - RADIX_HASH_BIT_OFFSET;
+
+const _: () = {
+    const FLAT_TAG_TABLE_H1_BIT_END: u32 = 16;
+    const FLAT_TAG_TABLE_H2_BIT_START: u32 = 57;
+
+    assert!(MAX_RADIX_PARTITIONS.is_power_of_two());
+    assert!(RADIX_HASH_BIT_OFFSET >= FLAT_TAG_TABLE_H1_BIT_END);
+    assert!(RADIX_HASH_BIT_END <= FLAT_TAG_TABLE_H2_BIT_START);
+    assert!(RADIX_HASH_BIT_OFFSET + MAX_RADIX_PARTITIONS.trailing_zeros() <= RADIX_HASH_BIT_END);
+    assert!(RADIX_HASH_BIT_OFFSET + RADIX_HASH_MAX_BITS == RADIX_HASH_BIT_END);
+};
 
 /// Maps a 64-bit cached key `hash` to its radix partition bucket in
 /// `0..num_parts` (`num_parts` power-of-two `<= MAX_RADIX_PARTITIONS`) using

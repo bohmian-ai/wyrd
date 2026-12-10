@@ -34,18 +34,40 @@ use crate::wire::openai_responses::{
 /// leaves its max-output field unset.
 pub const DEFAULT_RESERVED_OUTPUT_TOKENS: u64 = 4096;
 
-/// OpenAI low-detail image token cost (`detail: "low"`).
+/// OpenAI low-detail image token cost (`detail: "low"`) for standard tile models
+/// (`gpt-4o`, `gpt-4.1`, `gpt-5`, `o1`, `o3`).
 pub const OPENAI_IMAGE_LOW_DETAIL_TOKENS: u64 = 85;
 
-/// Conservative high-detail image token ceiling for OpenAI Chat and Responses
+/// Conservative high-detail image token ceiling for standard OpenAI tile models
 /// (85 base + up to 16 × 170 tile tokens), used whenever `detail` is not `"low"`.
 pub const OPENAI_IMAGE_CONSERVATIVE_TOKENS: u64 = 2805;
+
+/// OpenAI low-detail image token cost (`detail: "low"`) for `gpt-4o-mini`
+/// (~33.33× multiplier over the 85-token base).
+pub const OPENAI_GPT4O_MINI_IMAGE_LOW_DETAIL_TOKENS: u64 = 2_833;
+
+/// Conservative high-detail image token ceiling for `gpt-4o-mini`
+/// (2833 base + 8 × 5667 tile tokens for the maximum 2048×768 tile grid).
+pub const OPENAI_GPT4O_MINI_IMAGE_CONSERVATIVE_TOKENS: u64 = 48_169;
+
+/// Conservative patch-based image token ceiling for `gpt-4.1-mini` and `gpt-5-mini`
+/// (max 1536 patches × 1.62 multiplier, rounded up).
+pub const OPENAI_GPT41_MINI_IMAGE_CONSERVATIVE_TOKENS: u64 = 2_489;
+
+/// Conservative patch-based image token ceiling for `gpt-4.1-nano` and `gpt-5-nano`
+/// (max 1536 patches × 2.46 multiplier, rounded up).
+pub const OPENAI_GPT41_NANO_IMAGE_CONSERVATIVE_TOKENS: u64 = 3_779;
+
+/// Conservative patch-based image token ceiling for `o4-mini`
+/// (max 1536 patches × 1.72 multiplier, rounded up).
+pub const OPENAI_O4_MINI_IMAGE_CONSERVATIVE_TOKENS: u64 = 2_642;
 
 /// Conservative image token ceiling for Anthropic Messages (1.15 MP / 750 rounded up).
 pub const ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS: u64 = 1600;
 
-/// Conservative tiled image token ceiling for Gemini and Vertex GenerateContent.
-pub const GEMINI_IMAGE_CONSERVATIVE_TOKENS: u64 = 2048;
+/// Conservative tiled image token ceiling for Gemini and Vertex GenerateContent
+/// (max 3072×3072 tiled image: 16 × 258 tokens).
+pub const GEMINI_IMAGE_CONSERVATIVE_TOKENS: u64 = 4128;
 
 /// Method used to compute the input-token cost of a prepared provider request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -311,12 +333,109 @@ fn conservative_json_map_tokens(map: &Map<String, Value>) -> u64 {
     })
 }
 
-/// Provider-specific conservative image token bound for OpenAI Chat and Responses.
-fn openai_image_tokens(detail: Option<&str>) -> u64 {
-    if detail.is_some_and(|d| d.eq_ignore_ascii_case("low")) {
-        OPENAI_IMAGE_LOW_DETAIL_TOKENS
+/// Normalizes a provider model identifier without allocating by stripping any
+/// `<deployment>/` gateway prefix and trimming surrounding whitespace.
+fn normalize_model_name(model: &str) -> &str {
+    model.rsplit('/').next().unwrap_or(model).trim()
+}
+
+/// Returns whether `model` matches `prefix` (ASCII case-insensitively) either
+/// exactly or followed by a `-` version suffix.
+fn model_matches_family(model: &str, prefix: &str) -> bool {
+    let Some(head) = model.get(..prefix.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    let rest = &model[prefix.len()..];
+    rest.is_empty() || rest.starts_with('-')
+}
+
+/// Model-aware conservative image token bound for OpenAI Chat and Responses.
+///
+/// Accounts for OpenAI's documented vision multipliers (`gpt-4o-mini` ~33.33×,
+/// patch-based `gpt-4.1-mini` / `gpt-4.1-nano` / `o4-mini`, and standard tile
+/// models). Returns [`ContextAccountingError::Unsupported`] for unrecognized
+/// model names so unknown multipliers are never silently undercounted.
+fn openai_image_tokens(
+    dialect: &str,
+    model: &str,
+    detail: Option<&str>,
+) -> Result<u64, ContextAccountingError> {
+    let normalized = normalize_model_name(model);
+    let is_low = detail.is_some_and(|d| d.eq_ignore_ascii_case("low"));
+
+    if model_matches_family(normalized, "gpt-4o-mini") {
+        return Ok(if is_low {
+            OPENAI_GPT4O_MINI_IMAGE_LOW_DETAIL_TOKENS
+        } else {
+            OPENAI_GPT4O_MINI_IMAGE_CONSERVATIVE_TOKENS
+        });
+    }
+    if model_matches_family(normalized, "gpt-4.1-mini")
+        || model_matches_family(normalized, "gpt-5-mini")
+    {
+        return Ok(OPENAI_GPT41_MINI_IMAGE_CONSERVATIVE_TOKENS);
+    }
+    if model_matches_family(normalized, "gpt-4.1-nano")
+        || model_matches_family(normalized, "gpt-5-nano")
+    {
+        return Ok(OPENAI_GPT41_NANO_IMAGE_CONSERVATIVE_TOKENS);
+    }
+    if model_matches_family(normalized, "o4-mini") {
+        return Ok(OPENAI_O4_MINI_IMAGE_CONSERVATIVE_TOKENS);
+    }
+    if model_matches_family(normalized, "gpt-4o")
+        || model_matches_family(normalized, "chatgpt-4o")
+        || model_matches_family(normalized, "gpt-4.1")
+        || model_matches_family(normalized, "gpt-5")
+        || model_matches_family(normalized, "o1")
+        || model_matches_family(normalized, "o3")
+        || model_matches_family(normalized, "gpt-4-turbo")
+        || model_matches_family(normalized, "gpt-4-vision")
+    {
+        return Ok(if is_low {
+            OPENAI_IMAGE_LOW_DETAIL_TOKENS
+        } else {
+            OPENAI_IMAGE_CONSERVATIVE_TOKENS
+        });
+    }
+
+    Err(ContextAccountingError::unsupported(
+        dialect,
+        format!("image token bound is unknown for unrecognized OpenAI model '{model}'"),
+    ))
+}
+
+/// Model-aware conservative image token bound for Anthropic Messages.
+///
+/// Rejects non-image MIME types and unrecognized model names explicitly rather
+/// than guessing a token bound.
+fn anthropic_image_tokens(
+    dialect: &str,
+    model: &str,
+    media_type: Option<&str>,
+) -> Result<u64, ContextAccountingError> {
+    if let Some(mime) = media_type
+        && !is_image_mime_type(mime)
+    {
+        return Err(ContextAccountingError::unsupported(
+            dialect,
+            format!("image block with non-image media_type '{mime}' cannot be bounded locally"),
+        ));
+    }
+    let normalized = normalize_model_name(model);
+    if normalized
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude-"))
+    {
+        Ok(ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS)
     } else {
-        OPENAI_IMAGE_CONSERVATIVE_TOKENS
+        Err(ContextAccountingError::unsupported(
+            dialect,
+            format!("image token bound is unknown for unrecognized Anthropic model '{model}'"),
+        ))
     }
 }
 
@@ -368,8 +487,10 @@ fn count_openai_chat_input(request: &OpenAiChatRequest) -> Result<u64, ContextAc
                             }
                             OpenAiContentPart::ImageUrl { image_url } => {
                                 total = total.saturating_add(openai_image_tokens(
+                                    DIALECT,
+                                    &request.model,
                                     image_url.detail.as_deref(),
-                                ));
+                                )?);
                             }
                             OpenAiContentPart::InputAudio { .. } => {
                                 return Err(ContextAccountingError::unsupported(
@@ -485,6 +606,7 @@ fn count_openai_chat_input(request: &OpenAiChatRequest) -> Result<u64, ContextAc
 
 fn count_openai_responses_parts(
     parts: &[OpenAiResponseContentPart],
+    model: &str,
 ) -> Result<u64, ContextAccountingError> {
     const DIALECT: &str = "open_ai_responses";
     let mut total: u64 = 0;
@@ -495,7 +617,11 @@ fn count_openai_responses_parts(
                 total = total.saturating_add(conservative_text_tokens(text));
             }
             OpenAiResponseContentPart::InputImage { detail, .. } => {
-                total = total.saturating_add(openai_image_tokens(detail.as_deref()));
+                total = total.saturating_add(openai_image_tokens(
+                    DIALECT,
+                    model,
+                    detail.as_deref(),
+                )?);
             }
             OpenAiResponseContentPart::InputFile { .. } => {
                 return Err(ContextAccountingError::unsupported(
@@ -526,7 +652,7 @@ fn count_openai_responses_input(
                 total = total
                     .saturating_add(4)
                     .saturating_add(conservative_text_tokens(role))
-                    .saturating_add(count_openai_responses_parts(content)?);
+                    .saturating_add(count_openai_responses_parts(content, &request.model)?);
             }
             OpenAiResponseItem::FunctionCall {
                 call_id,
@@ -548,7 +674,8 @@ fn count_openai_responses_input(
                         total = total.saturating_add(conservative_text_tokens(text));
                     }
                     OpenAiFunctionCallOutput::Parts(parts) => {
-                        total = total.saturating_add(count_openai_responses_parts(parts)?);
+                        total =
+                            total.saturating_add(count_openai_responses_parts(parts, &request.model)?);
                     }
                 }
             }
@@ -584,7 +711,11 @@ fn count_openai_responses_input(
                 }
             }
             OpenAiResponseItem::InputImage { detail, .. } => {
-                total = total.saturating_add(openai_image_tokens(detail.as_deref()));
+                total = total.saturating_add(openai_image_tokens(
+                    DIALECT,
+                    &request.model,
+                    detail.as_deref(),
+                )?);
             }
             OpenAiResponseItem::InputFile { .. } => {
                 return Err(ContextAccountingError::unsupported(
@@ -723,7 +854,10 @@ fn count_openai_responses_input(
     Ok(total)
 }
 
-fn count_anthropic_blocks(blocks: &[AnthropicContentBlock]) -> Result<u64, ContextAccountingError> {
+fn count_anthropic_blocks(
+    blocks: &[AnthropicContentBlock],
+    model: &str,
+) -> Result<u64, ContextAccountingError> {
     const DIALECT: &str = "anthropic_message";
     let mut total: u64 = 0;
 
@@ -733,8 +867,15 @@ fn count_anthropic_blocks(blocks: &[AnthropicContentBlock]) -> Result<u64, Conte
                 total = total.saturating_add(conservative_text_tokens(text));
             }
             AnthropicContentBlock::Image { source, .. } => match source {
-                AnthropicImageSource::Base64 { .. } | AnthropicImageSource::Url { .. } => {
-                    total = total.saturating_add(ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS);
+                AnthropicImageSource::Base64 { media_type, .. } => {
+                    total = total.saturating_add(anthropic_image_tokens(
+                        DIALECT,
+                        model,
+                        Some(media_type.as_str()),
+                    )?);
+                }
+                AnthropicImageSource::Url { .. } => {
+                    total = total.saturating_add(anthropic_image_tokens(DIALECT, model, None)?);
                 }
                 AnthropicImageSource::FileId { .. } => {
                     return Err(ContextAccountingError::unsupported(
@@ -761,7 +902,7 @@ fn count_anthropic_blocks(blocks: &[AnthropicContentBlock]) -> Result<u64, Conte
                         total = total.saturating_add(conservative_text_tokens(data));
                     }
                     AnthropicDocumentSource::Content { content } => {
-                        total = total.saturating_add(count_anthropic_blocks(content)?);
+                        total = total.saturating_add(count_anthropic_blocks(content, model)?);
                     }
                     AnthropicDocumentSource::Base64 { .. }
                     | AnthropicDocumentSource::Url { .. }
@@ -803,7 +944,7 @@ fn count_anthropic_blocks(blocks: &[AnthropicContentBlock]) -> Result<u64, Conte
                         total = total.saturating_add(conservative_text_tokens(text));
                     }
                     AnthropicToolResultContent::Blocks(nested) => {
-                        total = total.saturating_add(count_anthropic_blocks(nested)?);
+                        total = total.saturating_add(count_anthropic_blocks(nested, model)?);
                     }
                 }
             }
@@ -852,7 +993,7 @@ fn count_anthropic_input(
         total = total
             .saturating_add(4)
             .saturating_add(conservative_text_tokens(&message.role))
-            .saturating_add(count_anthropic_blocks(&message.content)?);
+            .saturating_add(count_anthropic_blocks(&message.content, &request.model)?);
     }
 
     if let Some(tools) = &request.tools
@@ -1048,9 +1189,12 @@ mod tests {
     use super::{
         ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS, AccountingMethod, ContextAccountingError,
         ContextUsage, DEFAULT_RESERVED_OUTPUT_TOKENS, GEMINI_IMAGE_CONSERVATIVE_TOKENS,
-        InputTokenCount, NativeCompactionResult, OPENAI_IMAGE_CONSERVATIVE_TOKENS,
-        OPENAI_IMAGE_LOW_DETAIL_TOKENS, calculate_request_context_usage,
-        calculate_request_input_tokens, extract_reserved_output_tokens,
+        InputTokenCount, NativeCompactionResult, OPENAI_GPT4O_MINI_IMAGE_CONSERVATIVE_TOKENS,
+        OPENAI_GPT4O_MINI_IMAGE_LOW_DETAIL_TOKENS, OPENAI_GPT41_MINI_IMAGE_CONSERVATIVE_TOKENS,
+        OPENAI_GPT41_NANO_IMAGE_CONSERVATIVE_TOKENS, OPENAI_IMAGE_CONSERVATIVE_TOKENS,
+        OPENAI_IMAGE_LOW_DETAIL_TOKENS, OPENAI_O4_MINI_IMAGE_CONSERVATIVE_TOKENS,
+        calculate_request_context_usage, calculate_request_input_tokens,
+        extract_reserved_output_tokens,
     };
     use crate::common;
     use crate::wire::anthropic_messages::{AnthropicContentBlock, AnthropicMessagesRequest};
@@ -1529,6 +1673,133 @@ mod tests {
         assert!(matches!(
             calculate_request_input_tokens(&ProviderRequest::GeminiGenerateContent(gemini_video)),
             Err(ContextAccountingError::Unsupported { dialect, .. }) if dialect == "gemini_generate_content"
+        ));
+    }
+
+    /// Model-aware image accounting applies OpenAI's vision multipliers
+    /// (including `gpt-4o-mini` ~33.33× and patch-based mini/nano models) and
+    /// strips `<deployment>/` gateway prefixes.
+    #[test]
+    fn openai_image_accounting_is_model_aware_and_strips_gateway_prefix() {
+        let low_mini: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "gpt-4o-mini",
+            "max_completion_tokens": 100,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "low"}}
+            ]}]
+        }))
+        .expect("gpt-4o-mini chat request decodes");
+        let low_mini_usage =
+            calculate_request_context_usage(&ProviderRequest::OpenAiChatCompletion(low_mini))
+                .expect("gpt-4o-mini low detail accounts");
+        assert!(
+            low_mini_usage.input_tokens >= OPENAI_GPT4O_MINI_IMAGE_LOW_DETAIL_TOKENS,
+            "gpt-4o-mini low-detail image must cost at least 2833 tokens, got {}",
+            low_mini_usage.input_tokens
+        );
+        assert!(
+            low_mini_usage.total_tokens() > 1_000,
+            "gpt-4o-mini low-detail image must exceed a 1000-token budget"
+        );
+
+        let prefixed_high_mini: OpenAiResponsesRequest = serde_json::from_value(json!({
+            "model": "prod-gateway/gpt-4o-mini-2024-07-18",
+            "max_output_tokens": 256,
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_image", "image_url": "https://example.com/a.png", "detail": "high"}
+            ]}]
+        }))
+        .expect("prefixed gpt-4o-mini responses request decodes");
+        let high_mini_usage =
+            calculate_request_context_usage(&ProviderRequest::OpenAiResponses(prefixed_high_mini))
+                .expect("prefixed gpt-4o-mini high detail accounts");
+        assert!(
+            high_mini_usage.input_tokens >= OPENAI_GPT4O_MINI_IMAGE_CONSERVATIVE_TOKENS,
+            "gpt-4o-mini high-detail image must use conservative ceiling >= 48169, got {}",
+            high_mini_usage.input_tokens
+        );
+
+        for (model, expected_min) in [
+            ("gpt-4.1-mini", OPENAI_GPT41_MINI_IMAGE_CONSERVATIVE_TOKENS),
+            ("gpt-4.1-nano", OPENAI_GPT41_NANO_IMAGE_CONSERVATIVE_TOKENS),
+            ("o4-mini-2025-04-16", OPENAI_O4_MINI_IMAGE_CONSERVATIVE_TOKENS),
+        ] {
+            let req: OpenAiChatRequest = serde_json::from_value(json!({
+                "model": model,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "low"}}
+                ]}]
+            }))
+            .expect("patch model request decodes");
+            let count = calculate_request_input_tokens(&ProviderRequest::OpenAiChatCompletion(req))
+                .expect("patch model accounts");
+            assert!(
+                count.input_tokens >= expected_min,
+                "model {model} must bound image tokens >= {expected_min}, got {}",
+                count.input_tokens
+            );
+        }
+    }
+
+    /// Unrecognized models carrying images fail explicitly with
+    /// `ContextAccountingError::Unsupported` rather than silently undercounting,
+    /// while text-only requests for unknown model names still account.
+    #[test]
+    fn unrecognized_models_with_images_fail_explicitly() {
+        let unknown_chat_image: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "custom-vision-v9",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "low"}}
+            ]}]
+        }))
+        .expect("unknown chat image decodes");
+        assert!(matches!(
+            calculate_request_input_tokens(&ProviderRequest::OpenAiChatCompletion(
+                unknown_chat_image
+            )),
+            Err(ContextAccountingError::Unsupported { dialect, .. })
+                if dialect == "open_ai_chat_completion"
+        ));
+
+        let unknown_chat_text: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "custom-text-v9",
+            "messages": [{"role": "user", "content": "plain text still accounts"}]
+        }))
+        .expect("unknown chat text decodes");
+        assert!(
+            calculate_request_input_tokens(&ProviderRequest::OpenAiChatCompletion(
+                unknown_chat_text
+            ))
+            .is_ok()
+        );
+
+        let unknown_responses_image: OpenAiResponsesRequest = serde_json::from_value(json!({
+            "model": "gateway/unknown-vision-model",
+            "input": [{"type": "input_image", "image_url": "https://example.com/a.png"}]
+        }))
+        .expect("unknown responses image decodes");
+        assert!(matches!(
+            calculate_request_input_tokens(&ProviderRequest::OpenAiResponses(
+                unknown_responses_image
+            )),
+            Err(ContextAccountingError::Unsupported { dialect, .. })
+                if dialect == "open_ai_responses"
+        ));
+
+        let unknown_anthropic_image: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "model": "custom-non-claude-vision",
+            "max_tokens": 512,
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+            ]}]
+        }))
+        .expect("unknown anthropic image decodes");
+        assert!(matches!(
+            calculate_request_input_tokens(&ProviderRequest::AnthropicMessage(
+                unknown_anthropic_image
+            )),
+            Err(ContextAccountingError::Unsupported { dialect, .. })
+                if dialect == "anthropic_message"
         ));
     }
 }

@@ -15,6 +15,7 @@ pub(crate) mod inspection;
 pub mod publications;
 pub mod registry;
 pub mod sandbox;
+pub mod session;
 pub mod tools;
 pub mod traces;
 pub mod worker;

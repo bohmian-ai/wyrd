@@ -648,6 +648,12 @@ impl RunState {
         self.writer.lock().state.clone()
     }
 
+    /// The execution identifier this live state belongs to.
+    #[must_use]
+    pub fn execution_id(&self) -> ExecutionId {
+        self.writer.row.execution_id
+    }
+
     /// A copy of the terminal decision the live state holds, if any.
     #[must_use]
     pub fn decision(&self) -> Option<Decision> {

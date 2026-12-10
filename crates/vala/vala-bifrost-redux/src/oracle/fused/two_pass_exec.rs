@@ -3394,6 +3394,25 @@ fn ingest_pass1_arrow_array(
 // Pass 2: Parallel scalar-probe-first survivor-only + compact CompositeGroupTable
 // ============================================================================
 
+/// Conservative physical byte estimate for a SwissTable-backed [`HashMap<K, V>`]
+/// with logical capacity `cap` (`buckets = max(16, ceil(8 * cap / 7)).next_power_of_two()`,
+/// plus 16 trailing SIMD control bytes).
+#[inline]
+#[must_use]
+fn estimate_hashmap_bytes<K, V>(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = cap
+        .saturating_mul(8)
+        .div_ceil(7)
+        .max(16)
+        .next_power_of_two();
+    buckets
+        .saturating_mul(size_of::<(K, V)>().saturating_add(1))
+        .saturating_add(16)
+}
+
 /// O(1)-deduplicating pinned dictionary registry backing zero-copy
 /// [`CompactBytesKey::Dict`] handles across Pass-2 workers, group tables, and
 /// [`WinningRows`].
@@ -3436,17 +3455,15 @@ impl IndexedDictRegistry {
     }
 
     /// Returns live allocated heap bytes for both the slice vector and O(1)
-    /// identity map.
+    /// identity map (using conservative physical SwissTable bucket sizing).
     #[inline]
     fn allocated_bytes(&self) -> usize {
         self.dicts
             .capacity()
             .saturating_mul(size_of::<DictValuesSlice>())
-            .saturating_add(
-                self.index
-                    .capacity()
-                    .saturating_mul(size_of::<((u8, usize, usize), u32)>() + 1),
-            )
+            .saturating_add(estimate_hashmap_bytes::<(u8, usize, usize), u32>(
+                self.index.capacity(),
+            ))
     }
 
     /// Estimates worst-case bytes needed to grow this registry by up to
@@ -3466,18 +3483,19 @@ impl IndexedDictRegistry {
         } else {
             0
         };
-        let next_map_cap = if needed > self.index.capacity() {
-            needed
+        let next_map_bytes = if needed > self.index.capacity() {
+            let next_map_cap = needed
                 .saturating_mul(2)
                 .next_power_of_two()
                 .max(self.index.capacity().saturating_mul(2))
-                .max(8)
+                .max(8);
+            estimate_hashmap_bytes::<(u8, usize, usize), u32>(next_map_cap)
         } else {
             0
         };
         next_vec_cap
             .saturating_mul(size_of::<DictValuesSlice>())
-            .saturating_add(next_map_cap.saturating_mul(size_of::<((u8, usize, usize), u32)>() + 1))
+            .saturating_add(next_map_bytes)
     }
 }
 
@@ -3887,6 +3905,7 @@ struct CompositeGroupTable {
     /// [`CompactBytesKey::Dict`] handles in [`Self::cols`].
     dicts: IndexedDictRegistry,
     hasher: LocalByteHasher,
+    pool: Arc<dyn MemoryPool>,
     reservation: FusedReservation,
 }
 
@@ -3914,6 +3933,7 @@ impl CompositeGroupTable {
             arena_used_bytes: 0,
             dicts: IndexedDictRegistry::default(),
             hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+            pool: Arc::clone(pool),
             reservation: FusedReservation::new("FusedTwoPassTopK::pass2", pool),
         })
     }
@@ -4070,9 +4090,10 @@ impl CompositeGroupTable {
     }
 
     /// Registers every dictionary from `src_dicts` into `self.dicts` in O(1)
-    /// per dictionary, pre-admitting both the temporary remap vector and
-    /// registry growth before allocating, and polling `cancel` every 256
-    /// dictionaries.
+    /// per dictionary, pre-admitting registry growth on [`Self::reservation`]
+    /// and the temporary `slot_map` on its own independent [`FusedReservation`]
+    /// (so `reserve_for_insert()` during merge never under-admits while
+    /// `slot_map` is live), and polling `cancel` every 256 dictionaries.
     ///
     /// # Errors
     ///
@@ -4082,18 +4103,17 @@ impl CompositeGroupTable {
         &mut self,
         src_dicts: &IndexedDictRegistry,
         cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<Vec<u32>> {
+    ) -> DataFusionResult<(Vec<u32>, Option<FusedReservation>)> {
         let src_len = src_dicts.dicts().len();
         if src_len == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let slot_map_bytes = src_len.saturating_mul(size_of::<u32>());
-        let extra_bytes = self
-            .dicts
-            .estimate_growth_bytes(src_len)
-            .saturating_add(slot_map_bytes);
+        let mut map_res = FusedReservation::new("FusedTwoPassTopK::pass2_dict_remap", &self.pool);
+        map_res.sync_exact(slot_map_bytes)?;
+        let extra_dict_bytes = self.dicts.estimate_growth_bytes(src_len);
         self.reservation
-            .sync(self.allocated_bytes().saturating_add(extra_bytes))?;
+            .sync(self.allocated_bytes().saturating_add(extra_dict_bytes))?;
         let mut slot_map = Vec::with_capacity(src_len);
         for (i, d) in src_dicts.dicts().iter().enumerate() {
             if (i & DICT_CANCEL_POLL_MASK) == 0 {
@@ -4101,9 +4121,9 @@ impl CompositeGroupTable {
             }
             slot_map.push(self.dicts.register(d.clone()));
         }
-        self.reservation
-            .sync_exact(self.allocated_bytes().saturating_add(slot_map_bytes))?;
-        Ok(slot_map)
+        map_res.sync_exact(slot_map.capacity().saturating_mul(size_of::<u32>()))?;
+        self.reservation.sync_exact(self.allocated_bytes())?;
+        Ok((slot_map, Some(map_res)))
     }
 
     /// Merges another worker's [`CompositeGroupTable`] shard into `self`,
@@ -4142,7 +4162,7 @@ impl CompositeGroupTable {
         max_groups: usize,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<bool> {
-        let dict_slot_map = self.merge_dict_registry(&other.dicts, cancel)?;
+        let (dict_slot_map, dict_slot_map_res) = self.merge_dict_registry(&other.dicts, cancel)?;
         for src_slot in 0..other.len() {
             if (src_slot & CANCEL_POLL_MASK) == 0 {
                 check_cancelled(cancel)?;
@@ -4209,14 +4229,11 @@ impl CompositeGroupTable {
             self.table
                 .insert_unique(hash, slot, |&s| hashes_ref[s as usize]);
             if grew {
-                self.reservation
-                    .sync_exact(self.allocated_bytes().saturating_add(
-                        dict_slot_map.capacity().saturating_mul(size_of::<u32>()),
-                    ))?;
+                self.reservation.sync_exact(self.allocated_bytes())?;
             }
         }
         drop(dict_slot_map);
-        self.reservation.sync_exact(self.allocated_bytes())?;
+        drop(dict_slot_map_res);
         Ok(true)
     }
 }
@@ -4492,12 +4509,7 @@ impl WinningRows {
         });
         let mut dicts = IndexedDictRegistry::default();
         let dict_growth = dicts.estimate_growth_bytes(raw_ref_count);
-        let remap_cap = if raw_ref_count == 0 {
-            0
-        } else {
-            raw_ref_count.saturating_mul(2).next_power_of_two().max(8)
-        };
-        let remap_bytes = remap_cap.saturating_mul(size_of::<((usize, u32), u32)>() + 1);
+        let remap_bytes = estimate_hashmap_bytes::<(usize, u32), u32>(raw_ref_count);
         let est_bytes = n
             .saturating_mul(size_of::<u64>())
             .saturating_add(col_vec_bytes)
@@ -10221,8 +10233,16 @@ mod tests {
                 max_observed_groups: 0,
                 on_subpartition_live: None,
             };
-            let md_err = fold_bounded_owner_subpartition(&mut md_ctx, MAX_OWNER_SPLIT_DEPTH, 0)
+            // Start at depth 0 so recursion traverses all MAX_OWNER_SPLIT_DEPTH
+            // levels, hits the 1-group ceiling at max depth, and fails closed.
+            let md_err = fold_bounded_owner_subpartition(&mut md_ctx, 0, 0)
                 .expect_err("overflow at MAX_OWNER_SPLIT_DEPTH must fail closed");
+            assert!(
+                md_ctx.split_count >= usize::from(MAX_OWNER_SPLIT_DEPTH),
+                "colliding fixture must recurse through all {MAX_OWNER_SPLIT_DEPTH} split depths \
+                 (got split_count={})",
+                md_ctx.split_count
+            );
             assert!(
                 matches!(md_err, DataFusionError::ResourcesExhausted(_)),
                 "expected ResourcesExhausted at max split depth, got {md_err}"

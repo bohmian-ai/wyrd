@@ -25,7 +25,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from PIL import Image, ImageDraw
@@ -299,7 +299,31 @@ def _deploy_artifact_provider(
 @pytest.fixture(scope="module")
 def artifact_env() -> Iterator[ArtifactSmokeEnv]:
     """One verifying server with the 3 providers (4 tool-capable dialects) and scoped reviewer."""
-    config = resolve_live_config()
+    selection = resolve_selection()
+    try:
+        config = resolve_live_config()
+    except RuntimeError:
+        coverage: Literal["full", "partial"] = "partial" if selection.is_partial else "full"
+        unperformed = [
+            CheckTelemetry(
+                fmt=fmt,
+                read_kind=read_kind,
+                dialect=dialect,
+                status="unperformed",
+                model=_dialect_model(dialect, {p: model(p) for p in ARTIFACT_PROVIDERS}),
+                requests=0,
+                input_tokens=0,
+                output_tokens=0,
+                reasoning_tokens=0,
+                elapsed_seconds=0.0,
+                coverage=coverage,
+            )
+            for fmt, read_kind in selection.cases
+            for dialect in ALL_DIALECTS
+        ]
+        emit_check_reports(unperformed)
+        emit_coverage_summary(unperformed, selection)
+        raise
     telemetry: list[CheckTelemetry] = []
     with (
         nullcontext() if config.live else artifact_mock_upstream() as mock,
@@ -465,6 +489,46 @@ def _build_four_dialect_verifier(
     return Verifier(name, inputs={"trigger": str}, requirements=requirements, decide="all")
 
 
+def _dialect_model(dialect: Dialect, models: Mapping[ArtifactProvider, str]) -> str:
+    """Resolve the model name associated with ``dialect``."""
+    if dialect in ("openai_chat", "openai_responses"):
+        return models["openai"]
+    if dialect == "anthropic_messages":
+        return models["anthropic"]
+    return models["gemini"]
+
+
+def _evaluate_requirement_outcomes(
+    result: Any,
+    fixture: ArtifactFixtureSpec,
+    read_kind: ReadKind,
+) -> dict[Dialect, str | None]:
+    """Check Scenario 6 verdict/content/citation invariants per dialect without losing telemetry."""
+    errors: dict[Dialect, str | None] = {dialect: None for dialect in ALL_DIALECTS}
+    reqs_by_id = {item["id"]: item for item in result.requirements}
+    for dialect in ALL_DIALECTS:
+        item = reqs_by_id.get(dialect)
+        if item is None:
+            errors[dialect] = f"missing requirement outcome for {dialect}"
+            continue
+        if item["outcome"] != "passed":
+            errors[dialect] = f"{dialect} outcome was {item['outcome']!r}: {item!r}"
+        elif fixture.expected_fact not in item["reason"]:
+            errors[dialect] = (
+                f"{dialect} ({fixture.fmt}:{read_kind}) missing expected fact "
+                f"{fixture.expected_fact!r} in reason: {item['reason']!r}"
+            )
+        elif fixture.decoy_text is not None and fixture.decoy_text in item["reason"]:
+            errors[dialect] = (
+                f"{dialect} ({fixture.fmt}:{read_kind}) leaked script decoy {fixture.decoy_text!r}"
+            )
+        elif len(item.get("citations") or []) < 1:
+            errors[dialect] = f"{dialect} missing citations: {item!r}"
+        elif "rejected_citations" in item:
+            errors[dialect] = f"{dialect} had rejected citations: {item!r}"
+    return errors
+
+
 def _run_format_case(
     env: ArtifactSmokeEnv,
     tmp_path: Path,
@@ -473,6 +537,7 @@ def _run_format_case(
 ) -> None:
     """Upload ``fixture``, run all 4 dialect checks via queued submit/wait, and verify Bifrost."""
     selection = resolve_selection()
+    coverage: Literal["full", "partial"] = "partial" if selection.is_partial else "full"
     if (fixture.fmt, read_kind) not in selection.cases:
         msg = f"{fixture.fmt}:{read_kind} excluded by selection ({selection.label})"
         pytest.skip(msg)  # ty: ignore[too-many-positional-arguments]
@@ -520,41 +585,77 @@ def _run_format_case(
             run_id = run.run_id
     elapsed = time.monotonic() - start
 
-    # Scenario 6 assertions: all 4 requirements passed with expected fact and valid citation.
-    assert result.verdict == "passed", result.requirements
-    reqs_by_id = {item["id"]: item for item in result.requirements}
-    assert set(reqs_by_id) == set(ALL_DIALECTS), reqs_by_id
-    for dialect in ALL_DIALECTS:
-        item = reqs_by_id[dialect]
-        assert item["outcome"] == "passed", (dialect, item)
-        assert fixture.expected_fact in item["reason"], (
-            f"{dialect} ({fixture.fmt}:{read_kind}) missing expected fact "
-            f"{fixture.expected_fact!r} in reason: {item['reason']!r}"
+    # Evaluate Scenario 6 outcomes first, then always collect & emit telemetry (even on failure).
+    req_errors = _evaluate_requirement_outcomes(result, fixture, read_kind)
+    verdict_ok = result.verdict == "passed"
+    records: list[CheckTelemetry] = []
+    bifrost_error: Exception | None = None
+    try:
+        records = verify_bifrost_capture_and_collect_telemetry(
+            server=env.server,
+            admin=env.admin,
+            run_id=run_id,
+            details=details,
+            artifact_ref=artifact_ref,
+            fixture=fixture,
+            read_kind=read_kind,
+            elapsed_seconds=elapsed,
+            coverage=coverage,
         )
-        if fixture.decoy_text is not None:
-            assert fixture.decoy_text not in item["reason"], (
-                f"{dialect} ({fixture.fmt}:{read_kind}) leaked script decoy {fixture.decoy_text!r}"
+    except Exception as exc:
+        bifrost_error = exc
+        records = [
+            CheckTelemetry(
+                fmt=fixture.fmt,
+                read_kind=read_kind,
+                dialect=dialect,
+                status="fail",
+                model=_dialect_model(dialect, env.config.models),
+                requests=0,
+                input_tokens=0,
+                output_tokens=0,
+                reasoning_tokens=0,
+                elapsed_seconds=elapsed,
+                coverage=coverage,
             )
-        citations = item.get("citations") or []
-        assert len(citations) >= 1, (dialect, item)
-        assert "rejected_citations" not in item, (dialect, item)
+            for dialect in ALL_DIALECTS
+        ]
 
-    # Scenario 7 assertions: Bifrost gateway payload capture, spans, and binary object verification.
-    records = verify_bifrost_capture_and_collect_telemetry(
-        server=env.server,
-        admin=env.admin,
-        run_id=run_id,
-        details=details,
-        artifact_ref=artifact_ref,
-        fixture=fixture,
-        read_kind=read_kind,
-        elapsed_seconds=elapsed,
-        coverage="partial" if selection.is_partial else "full",
-    )
-    env.telemetry.extend(records)
-    emit_check_reports(records)
-    assert len(records) == 4
-    assert all(rec.status == "pass" and rec.requests >= 2 for rec in records)
+    final_records = [
+        CheckTelemetry(
+            fmt=rec.fmt,
+            read_kind=rec.read_kind,
+            dialect=rec.dialect,
+            status=(
+                "fail"
+                if (
+                    bifrost_error is not None
+                    or not verdict_ok
+                    or req_errors.get(rec.dialect) is not None
+                )
+                else rec.status
+            ),
+            model=rec.model,
+            requests=rec.requests,
+            input_tokens=rec.input_tokens,
+            output_tokens=rec.output_tokens,
+            reasoning_tokens=rec.reasoning_tokens,
+            elapsed_seconds=rec.elapsed_seconds,
+            coverage=rec.coverage,
+        )
+        for rec in records
+    ]
+    env.telemetry.extend(final_records)
+    emit_check_reports(final_records)
+
+    # Now fail loudly if any Scenario 6 or Scenario 7 invariant failed.
+    assert verdict_ok, result.requirements
+    for dialect in ALL_DIALECTS:
+        assert req_errors[dialect] is None, req_errors[dialect]
+    if bifrost_error is not None:
+        raise bifrost_error
+    assert len(final_records) == 4
+    assert all(rec.status == "pass" and rec.requests >= 2 for rec in final_records)
 
 
 # ---------------------------------------------------------------------------
@@ -894,3 +995,45 @@ def test_artifact_reporting_emits_per_case_fields_and_coverage_summary(
     assert full_summary["coverage"] == "full"
     assert full_summary["coverage_label"] == "full (16/16 cases)"
     assert full_summary["outcomes"] == {"pass": 1, "fail": 0, "unperformed": 0}
+
+
+def test_artifact_reporting_evaluates_wrong_answer_as_fail_without_dropping_telemetry() -> None:
+    """Wrong answers are classified per dialect so failure telemetry is still emitted."""
+    fake_result = type(
+        "_Result",
+        (),
+        {
+            "verdict": "passed",
+            "requirements": [
+                {
+                    "id": "openai_chat",
+                    "outcome": "passed",
+                    "reason": "Observed WRONG-000",
+                    "citations": [{"reference": "r1"}],
+                },
+                {
+                    "id": "openai_responses",
+                    "outcome": "passed",
+                    "reason": f"Observed {ALL_FIXTURES['png'].expected_fact}",
+                    "citations": [{"reference": "r2"}],
+                },
+                {
+                    "id": "anthropic_messages",
+                    "outcome": "failed",
+                    "reason": "failed",
+                    "citations": [],
+                },
+                {
+                    "id": "gemini_generate_content",
+                    "outcome": "passed",
+                    "reason": f"Observed {ALL_FIXTURES['png'].expected_fact}",
+                    "citations": [{"reference": "r4"}],
+                },
+            ],
+        },
+    )()
+    errors = _evaluate_requirement_outcomes(fake_result, ALL_FIXTURES["png"], "image")
+    assert errors["openai_chat"] is not None
+    assert errors["anthropic_messages"] is not None
+    assert errors["openai_responses"] is None
+    assert errors["gemini_generate_content"] is None

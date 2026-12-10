@@ -351,7 +351,7 @@ hide = true
 description = "Run the live OpenAI gpt-6-luna Experiment review smoke journey with its lifecycle already provisioned"
 dir = "sdks/wyrd-sdk-python"
 env = { WYRD_SMOKE_EXPERIMENT_LIVE = "1" }
-run = "uv run python -m pytest -q -rs -m smoke tests/smoke/test_experiment_review.py::test_experiment_review_live_openai_gpt_6_luna"
+run = "uv run python -m pytest -q -rs -s -m smoke tests/smoke/test_experiment_review.py::test_experiment_review_live_openai_gpt_6_luna"
 
 [tasks."test:verification:artifacts:smoke"]
 description = """Credential-free run of the 13-format x 4-dialect Artifact inspection smoke matrix with Bifrost gateway
@@ -363,7 +363,7 @@ run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:a
 hide = true
 description = "Run the offline 13-format Artifact inspection smoke matrix with its lifecycle already provisioned"
 dir = "sdks/wyrd-sdk-python"
-run = "uv run python -m pytest -q -rs tests/smoke/test_artifact_formats.py"
+run = "uv run python -m pytest -q -rs -s tests/smoke/test_artifact_formats.py"
 
 [tasks."test:verification:artifacts:smoke:live"]
 description = """Opt-in live run of the 13-format x 4-dialect Artifact inspection smoke matrix against OpenAI Chat/Responses,
@@ -377,7 +377,7 @@ hide = true
 description = "Run the live 13-format Artifact inspection smoke matrix with its lifecycle already provisioned"
 dir = "sdks/wyrd-sdk-python"
 env = { WYRD_SMOKE_ARTIFACT_LIVE = "1" }
-run = "uv run python -m pytest -q -rs -m smoke tests/smoke/test_artifact_formats.py"
+run = "uv run python -m pytest -q -rs -s -m smoke tests/smoke/test_artifact_formats.py"
 
 [tasks."test:verification:mlflow:smoke:live"]
 description = """Isolated opt-in live smoke reviewing a real MLflow experiment through an external Streamable HTTP MCP Card
@@ -391,7 +391,7 @@ hide = true
 description = "Run the live MLflow external-MCP smoke journey with its lifecycle already provisioned"
 dir = "sdks/wyrd-sdk-python"
 env = { WYRD_SMOKE_MLFLOW_LIVE = "1" }
-run = "uv run python -m pytest -q -rs -m smoke tests/smoke/test_mlflow_external_mcp.py::test_mlflow_external_mcp_review_live"
+run = "uv run python -m pytest -q -rs -s -m smoke tests/smoke/test_mlflow_external_mcp.py::test_mlflow_external_mcp_review_live"
 
 [tasks."ts:test:rum:journey"]
 description = "Run the real-server TypeScript browser RUM ingest and source-map journeys"

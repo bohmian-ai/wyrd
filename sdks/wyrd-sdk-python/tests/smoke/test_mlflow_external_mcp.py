@@ -78,6 +78,27 @@ GATEWAY_CALLS_READBACK_SQL = (
 """Bifrost SQL readback selecting ``requested_model`` and ``resolved_model`` (never bare ``model``)."""
 
 
+class MlflowGatewayCallRow(BaseModel):
+    """Typed row for ``bifrost.gateway.calls`` so ``Bifrost.sql(model=...)`` decodes Variants."""
+
+    call_id: str | None = None
+    requested_model: str | None = None
+    resolved_model: str | None = None
+    outcome: str | None = None
+    usage: dict[str, Any] | None = None
+    request_payload: Any = None
+    payload_object_refs: list[dict[str, Any]] | None = None
+
+
+def read_gateway_call_rows(bifrost: Any) -> list[dict[str, Any]]:
+    """Read ``bifrost.gateway.calls`` through the typed Pydantic model to decode Variant columns."""
+    typed_rows: list[MlflowGatewayCallRow] = bifrost.sql(
+        GATEWAY_CALLS_READBACK_SQL,
+        model=MlflowGatewayCallRow,
+    )
+    return [row.model_dump() for row in typed_rows]
+
+
 class MlflowReviewReport(BaseModel):
     """Structured report returned by the MLflow external-MCP review Agent."""
 
@@ -349,11 +370,19 @@ def _assert_recorded_plot_delivered(
     for row in call_rows:
         refs = row.get("payload_object_refs") or []
         payload = row.get("request_payload")
-        req_text = (
-            ""
-            if payload is None
-            else (payload if isinstance(payload, str) else json.dumps(payload))
-        )
+        if payload is None:
+            req_text = ""
+        elif isinstance(payload, str):
+            req_text = payload
+        elif isinstance(payload, Mapping) and any(
+            isinstance(v, (bytes, bytearray)) for v in payload.values()
+        ):
+            raise AssertionError(
+                "request_payload contains undecoded Arrow Variant bytes; "
+                "query bifrost.gateway.calls via read_gateway_call_rows(bifrost)"
+            )
+        else:
+            req_text = json.dumps(payload)
         for ref in refs:
             if not isinstance(ref, Mapping):
                 continue
@@ -1207,7 +1236,7 @@ def test_mlflow_external_mcp_review_live(tmp_path: Path) -> None:
                 # Prove actual plot media reached the model via Bifrost gateway call capture.
                 server.flush_bifrost()
                 bifrost = Bifrost(client=admin)
-                call_rows = bifrost.sql(GATEWAY_CALLS_READBACK_SQL).to_arrow().to_pylist()
+                call_rows = read_gateway_call_rows(bifrost)
                 _assert_gateway_calls_model(call_rows, config.openai_model)
                 _assert_recorded_plot_delivered(
                     call_rows,
@@ -1229,3 +1258,45 @@ def test_mlflow_external_mcp_review_live(tmp_path: Path) -> None:
                         "payload_fields": list(previous_capture.get("payload_fields", [])),
                     }
                 )
+
+
+def test_gateway_call_readback_uses_typed_pydantic_model_and_rejects_raw_variant_bytes() -> None:
+    """Readback uses ``Bifrost.sql(model=MlflowGatewayCallRow)`` so Variants are decoded."""
+    captured: dict[str, Any] = {}
+
+    class _FakeBifrost:
+        def sql(
+            self, query: str, *, model: type[BaseModel] | None = None
+        ) -> list[MlflowGatewayCallRow]:
+            captured["query"] = query
+            captured["model"] = model
+            return [
+                MlflowGatewayCallRow(
+                    call_id="c-1",
+                    requested_model=OPENAI_MODEL_PIN,
+                    resolved_model=OPENAI_MODEL_PIN,
+                    outcome="succeeded",
+                    usage={"input_tokens": 10, "output_tokens": 5},
+                    request_payload={"input": [{"type": "input_image"}]},
+                    payload_object_refs=[{"digest": "sha256:abc", "content_type": "image/png"}],
+                )
+            ]
+
+    rows = read_gateway_call_rows(_FakeBifrost())
+    assert captured["query"] == GATEWAY_CALLS_READBACK_SQL
+    assert captured["model"] is MlflowGatewayCallRow
+    assert rows[0]["resolved_model"] == OPENAI_MODEL_PIN
+    assert rows[0]["request_payload"] == {"input": [{"type": "input_image"}]}
+
+    with pytest.raises(AssertionError, match="undecoded Arrow Variant bytes"):
+        _assert_recorded_plot_delivered(
+            [
+                {
+                    "request_payload": {"metadata": b"\x01\x00", "value": b"\x02\x00"},
+                    "payload_object_refs": [],
+                }
+            ],
+            base_url="http://127.0.0.1:1",
+            access_token="tok",
+            expected_plot_sha256="0" * 64,
+        )

@@ -171,9 +171,6 @@ impl Journal for HostedJournal {
     /// # Errors
     /// Never fails.
     async fn append(&self, event: JournalEvent) -> Result<(), JournalError> {
-        let execution_id = self
-            .execution_id
-            .map_or_else(|| "direct".to_owned(), |id| id.to_string());
         match event {
             JournalEvent::AgentStart {
                 agent_id,
@@ -182,7 +179,7 @@ impl Journal for HostedJournal {
             } => {
                 tracing::debug!(
                     tenant = %self.tenant,
-                    %execution_id,
+                    execution_id = self.execution_id.as_ref().map(tracing::field::display),
                     %agent_id,
                     session_id = session_id.as_deref().unwrap_or(""),
                     "hosted agent started"
@@ -196,7 +193,7 @@ impl Journal for HostedJournal {
             } => {
                 tracing::debug!(
                     tenant = %self.tenant,
-                    %execution_id,
+                    execution_id = self.execution_id.as_ref().map(tracing::field::display),
                     iteration,
                     total_tokens = usage.total_tokens(),
                     max_context_tokens,
@@ -214,7 +211,7 @@ impl Journal for HostedJournal {
             } => {
                 tracing::info!(
                     tenant = %self.tenant,
-                    %execution_id,
+                    execution_id = self.execution_id.as_ref().map(tracing::field::display),
                     iteration,
                     ?method,
                     before_tokens = before.total_tokens(),
@@ -231,7 +228,7 @@ impl Journal for HostedJournal {
             } => {
                 tracing::debug!(
                     tenant = %self.tenant,
-                    %execution_id,
+                    execution_id = self.execution_id.as_ref().map(tracing::field::display),
                     ?finish_reason,
                     iterations,
                     "hosted agent finished"
@@ -240,7 +237,7 @@ impl Journal for HostedJournal {
             JournalEvent::AgentError { code, .. } => {
                 tracing::warn!(
                     tenant = %self.tenant,
-                    %execution_id,
+                    execution_id = self.execution_id.as_ref().map(tracing::field::display),
                     %code,
                     "hosted agent errored"
                 );

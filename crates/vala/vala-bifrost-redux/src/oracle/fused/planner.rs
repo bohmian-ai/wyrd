@@ -24,25 +24,19 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
-use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::FileScanConfig;
-use datafusion::datasource::source::{DataSource as _, DataSourceExec};
-use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
+use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
-use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::filter_pushdown::PushedDown;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_distributed::{DistributedExec, NetworkBoundaryExt as _};
-use vortex_datafusion::VortexSource;
 
 use super::admission::{
     DomainCoverage, ExpressionFallibility, HavingClause, PrimaryOrderKind, ScalarKeyMembership,
@@ -63,6 +57,12 @@ use super::two_pass_exec::{
 };
 use super::unordered_limit_exec::{FusedUnorderedLimitExec, FusedUnorderedLimitSpec};
 use super::work_diagnostics_enabled;
+use crate::oracle::vortex_engine::key_layout::is_str_or_bin_type;
+use crate::oracle::vortex_engine::planner::{
+    LeafCol, LeafMatchOptions, MatchedLeaf, compose_expr_onto_raw, intern_col, is_count_star_aggr,
+    is_minmax_numeric_type, is_numeric_agg_input, match_vortex_leaf_with, peel_exchange,
+    unwrap_lossless_numeric_expr,
+};
 
 /// Rewrites eligible Vortex-backed physical subtrees in `plan` into
 /// `oracle/fused/` operators across Journeys 3.2–3.6, delegating any remaining
@@ -168,23 +168,6 @@ fn rewrite_fused_plans(
     }
 }
 
-/// Peels pass-through `CoalescePartitionsExec` (without fetch) and
-/// `RepartitionExec` exchange nodes between `Final`/`Partial` aggregate stages
-/// or above a Vortex leaf.
-fn peel_exchange(mut plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
-    loop {
-        if let Some(c) = plan.downcast_ref::<CoalescePartitionsExec>()
-            && c.fetch().is_none()
-        {
-            plan = c.input();
-        } else if let Some(r) = plan.downcast_ref::<RepartitionExec>() {
-            plan = r.input();
-        } else {
-            return plan;
-        }
-    }
-}
-
 /// Returns `true` when `agg` carries clauses unsupported by
 /// [`FusedScalarAggregateExec`] (`FILTER`, `LIMIT`/`fetch`, `GROUPING SETS`,
 /// `DISTINCT`, or `ORDER BY` inside aggregates).
@@ -202,122 +185,16 @@ fn has_unsupported_scalar_clauses(agg: &AggregateExec) -> bool {
     false
 }
 
-/// One output column of a matched Vortex leaf (either a direct raw scan column
-/// or a non-volatile expression composed onto the raw scan schema).
-#[derive(Clone)]
-enum LeafCol {
-    /// Direct raw scan column index in `raw_schema`.
-    Scan(usize),
-    /// Non-volatile expression referencing raw scan columns.
-    Expr(Arc<dyn PhysicalExpr>),
-}
-
-/// Matched `DataSourceExec(VortexSource)` leaf with optional `ProjectionExec`,
-/// `FilterExec`, and exchange layers composed onto the raw scan schema.
-struct MatchedLeaf {
-    file_scan_config: FileScanConfig,
-    vortex_source: Arc<VortexSource>,
-    raw_schema: SchemaRef,
-    cols: Vec<LeafCol>,
-}
-
-/// Composes `expr` (expressed over `leaf.input_schema`) down onto
-/// `leaf.raw_schema`, rejecting volatile expressions.
-fn compose_expr_onto_raw(
-    expr: &Arc<dyn PhysicalExpr>,
-    leaf: &MatchedLeaf,
-) -> Option<Arc<dyn PhysicalExpr>> {
-    if is_volatile(expr) {
-        return None;
-    }
-    Arc::clone(expr)
-        .transform_down(|node| {
-            if let Some(col) = (node.as_ref() as &dyn Any).downcast_ref::<Column>() {
-                let leaf_col = leaf.cols.get(col.index()).ok_or_else(|| {
-                    datafusion::error::DataFusionError::Plan("column out of bounds".to_owned())
-                })?;
-                let replacement: Arc<dyn PhysicalExpr> = match leaf_col {
-                    LeafCol::Scan(scan_idx) => {
-                        let f = leaf.raw_schema.field(*scan_idx);
-                        Arc::new(Column::new(f.name(), *scan_idx))
-                    }
-                    LeafCol::Expr(inner) => Arc::clone(inner),
-                };
-                return Ok(Transformed::new(replacement, true, TreeNodeRecursion::Jump));
-            }
-            Ok(Transformed::no(node))
-        })
-        .ok()
-        .map(|t| t.data)
-}
-
 /// Matches a `DataSourceExec(VortexSource)` leaf beneath optional
 /// `ProjectionExec`, pushable `FilterExec`, and exchange layers.
 fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
-    let plan = peel_exchange(plan);
-    if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
-        let inner = match_vortex_leaf(proj.input())?;
-        let mut cols = Vec::with_capacity(proj.expr().len());
-        for pexpr in proj.expr() {
-            let composed = compose_expr_onto_raw(&pexpr.expr, &inner)?;
-            if let Some(col) = (composed.as_ref() as &dyn Any).downcast_ref::<Column>() {
-                cols.push(LeafCol::Scan(col.index()));
-            } else {
-                cols.push(LeafCol::Expr(composed));
-            }
-        }
-        return Some(MatchedLeaf {
-            file_scan_config: inner.file_scan_config,
-            vortex_source: inner.vortex_source,
-            raw_schema: inner.raw_schema,
-            cols,
-        });
-    }
-    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
-        let inner = match_vortex_leaf(filter.input())?;
-        let composed_pred = compose_expr_onto_raw(filter.predicate(), &inner)?;
-        let prop = inner
-            .file_scan_config
-            .try_pushdown_filters(vec![composed_pred], &ConfigOptions::default())
-            .ok()?;
-        if !prop.filters.iter().all(|p| matches!(p, PushedDown::Yes)) {
-            return None;
-        }
-        let updated_ds = prop.updated_node?;
-        let updated_fsc = updated_ds.downcast_ref::<FileScanConfig>()?.clone();
-        let updated_vs = Arc::new(
-            updated_fsc
-                .file_source()
-                .downcast_ref::<VortexSource>()?
-                .clone(),
-        );
-        let cols = if let Some(proj_indices) = filter.projection() {
-            let mut out = Vec::with_capacity(proj_indices.len());
-            for &idx in proj_indices.iter() {
-                out.push(inner.cols.get(idx)?.clone());
-            }
-            out
-        } else {
-            inner.cols
-        };
-        return Some(MatchedLeaf {
-            file_scan_config: updated_fsc,
-            vortex_source: updated_vs,
-            raw_schema: inner.raw_schema,
-            cols,
-        });
-    }
-    let ds = plan.downcast_ref::<DataSourceExec>()?;
-    let fsc = ds.data_source().downcast_ref::<FileScanConfig>()?;
-    let vs = fsc.file_source().downcast_ref::<VortexSource>()?;
-    let schema = ds.schema();
-    let cols = (0..schema.fields().len()).map(LeafCol::Scan).collect();
-    Some(MatchedLeaf {
-        file_scan_config: fsc.clone(),
-        vortex_source: Arc::new(vs.clone()),
-        raw_schema: schema,
-        cols,
-    })
+    match_vortex_leaf_with(
+        plan,
+        LeafMatchOptions {
+            push_filters: true,
+            compute_stats: false,
+        },
+    )
 }
 
 /// Extracts simple column-index projections from `proj` when every projected
@@ -883,19 +760,13 @@ fn match_distinct_rider_aggr(
     let args = aggr.expressions();
     match name {
         "count" => {
-            if args.is_empty() {
+            if is_count_star_aggr(aggr) {
                 return Some(RiderColSpec {
                     col_idx: None,
                     kind: RiderKind::CountStar,
                 });
             }
             if args.len() == 1 {
-                if let Some(lit) = (args[0].as_ref() as &dyn Any).downcast_ref::<Literal>() {
-                    return (!lit.value().is_null()).then_some(RiderColSpec {
-                        col_idx: None,
-                        kind: RiderKind::CountStar,
-                    });
-                }
                 let composed = compose_expr_onto_raw(&args[0], leaf)?;
                 let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
                 let dt = leaf.raw_schema.field(col.index()).data_type().clone();
@@ -2231,25 +2102,6 @@ fn try_fuse_unordered_grouped_limit(
     )))
 }
 
-/// Returns `true` when `aggr` is `COUNT(*)` (or `COUNT(<non-null literal>)`).
-fn is_count_star_aggr(
-    aggr: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
-) -> bool {
-    if aggr.fun().name() != "count" {
-        return false;
-    }
-    let args = aggr.expressions();
-    if args.is_empty() {
-        return true;
-    }
-    if args.len() == 1
-        && let Some(lit) = (args[0].as_ref() as &dyn Any).downcast_ref::<Literal>()
-    {
-        return !lit.value().is_null();
-    }
-    false
-}
-
 /// Converts one DataFusion [`AggregateFunctionExpr`] into a
 /// [`DictGroupAggKind`] referencing `source_scan_col` (or `COUNT(*)`).
 fn match_dict_group_aggr(
@@ -2261,13 +2113,10 @@ fn match_dict_group_aggr(
     let args = aggr.expressions();
     match name {
         "count" => {
-            if args.is_empty() {
+            if is_count_star_aggr(aggr) {
                 return Some(DictGroupAggKind::CountStar);
             }
             if args.len() == 1 {
-                if let Some(lit) = (args[0].as_ref() as &dyn Any).downcast_ref::<Literal>() {
-                    return (!lit.value().is_null()).then_some(DictGroupAggKind::CountStar);
-                }
                 let composed = compose_expr_onto_raw(&args[0], leaf)?;
                 let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
                 if col.index() == source_scan_col {
@@ -2369,13 +2218,10 @@ fn match_scalar_aggr(
 
     match builtin {
         BuiltinScalarAggr::Count => {
-            if args.is_empty() {
+            if is_count_star_aggr(aggr) {
                 return Some(ScalarAggKind::CountStar);
             }
             if args.len() == 1 {
-                if let Some(lit) = (args[0].as_ref() as &dyn Any).downcast_ref::<Literal>() {
-                    return (!lit.value().is_null()).then_some(ScalarAggKind::CountStar);
-                }
                 let (col_idx, field) =
                     resolve_direct_scan_col(&args[0], leaf, None, needed_scan_cols)?;
                 return Some(ScalarAggKind::Count {
@@ -2468,95 +2314,10 @@ fn match_scalar_aggr(
     }
 }
 
-/// Unwraps a strictly lossless same-family widening [`CastExpr`] so `SUM`/`AVG`
-/// scan the native narrow integer column directly without forcing a DataFusion
-/// cast projection.
-fn unwrap_lossless_numeric_expr(
-    expr: &Arc<dyn PhysicalExpr>,
-    schema: &SchemaRef,
-    agg_output_type: &DataType,
-) -> Arc<dyn PhysicalExpr> {
-    if let Some(cast) = (expr.as_ref() as &dyn Any).downcast_ref::<CastExpr>()
-        && let Ok(src_dt) = cast.expr().data_type(schema)
-    {
-        let lossless = match cast.cast_type() {
-            DataType::Int64 => matches!(
-                src_dt,
-                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
-            ),
-            DataType::UInt64 => matches!(
-                src_dt,
-                DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
-            ),
-            DataType::Float64 => {
-                *agg_output_type == DataType::Float64 && is_numeric_agg_input(&src_dt)
-            }
-            _ => false,
-        };
-        if lossless {
-            return Arc::clone(cast.expr());
-        }
-    }
-    Arc::clone(expr)
-}
-
-/// Interns `scan_col` into `needed`, returning its deduplicated position.
-#[inline]
-fn intern_col(needed: &mut Vec<usize>, scan_col: usize) -> usize {
-    if let Some(pos) = needed.iter().position(|&c| c == scan_col) {
-        pos
-    } else {
-        let pos = needed.len();
-        needed.push(scan_col);
-        pos
-    }
-}
-
-/// Returns `true` when `dt` is a supported numeric input for `SUM`/`AVG`.
-#[inline]
-const fn is_numeric_agg_input(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-    )
-}
-
-/// Returns `true` when `dt` is a supported numeric, date, or timestamp type
-/// for `MIN`/`MAX`.
-#[inline]
-const fn is_minmax_numeric_type(dt: &DataType) -> bool {
-    is_numeric_agg_input(dt)
-        || matches!(
-            dt,
-            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
-        )
-}
-
-/// Returns `true` when `dt` is a supported UTF-8 or binary type for `MIN`/`MAX`.
-#[inline]
-const fn is_str_or_bin_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Utf8
-            | DataType::Utf8View
-            | DataType::LargeUtf8
-            | DataType::Binary
-            | DataType::BinaryView
-            | DataType::LargeBinary
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    use vortex_datafusion::VortexSource;
+
     use super::*;
     use arrow::array::{Int64Array, RecordBatch, StringArray};
     use arrow::datatypes::{Field, Schema};
@@ -3133,6 +2894,380 @@ mod tests {
         assert!(
             !has_narrow_numeric_top_k_advantage(&partial_fsc, &schema, &sort_expr),
             "partial byte-range subsets must NOT be treated as unsliced bounded files"
+        );
+    }
+
+    /// Recursively collects all `.rs` files under `dir` in deterministic sorted order.
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read oracle source directory")
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Minimal Rust code token emitted by [`lex_rust_code_tokens`] (all
+    /// comments, whitespace, and string/byte/char literals stripped with full
+    /// multi-line lexical state).
+    #[derive(Debug, PartialEq, Eq)]
+    enum CodeToken<'a> {
+        /// Identifier or keyword (e.g. `open_object_store`, `cfg`, `test`, `fn`).
+        Ident(&'a str),
+        /// Single punctuation byte (`{`, `}`, `.`, `(`, `)`, `#`, `[`, `]`, `;`, ...).
+        Punct(u8),
+    }
+
+    /// Lexes `src` with persistent multi-line Rust lexical state (nested
+    /// `/* ... */` block comments, `//` line comments, regular `"..."` /
+    /// `b"..."` / `c"..."` strings, `r#"..."#` / `br#"..."#` / `cr#"..."#` raw
+    /// strings, and char/byte literals `'a'` / `'\u{...}'` / `b'{'` without
+    /// consuming lifetimes), returning `(1-based line, CodeToken)` pairs.
+    fn lex_rust_code_tokens(src: &str) -> Vec<(usize, CodeToken<'_>)> {
+        let bytes = src.as_bytes();
+        let len = bytes.len();
+        let mut tokens = Vec::new();
+        let mut i = 0;
+        let mut line = 1usize;
+
+        while i < len {
+            let b = bytes[i];
+
+            // Whitespace.
+            if b.is_ascii_whitespace() {
+                if b == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+                continue;
+            }
+
+            // `//` line comment.
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+
+            // Nested `/* ... */` block comment.
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                let mut depth = 1usize;
+                i += 2;
+                while i < len && depth > 0 {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        i += 1;
+                    } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            // Raw string literals: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+            let raw_prefix_len = if b == b'r' {
+                Some(1)
+            } else if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(plen) = raw_prefix_len {
+                let mut j = i + plen;
+                let mut hashes = 0usize;
+                while j < len && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    i = j + 1;
+                    while i < len {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                            i += 1;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            let mut closing = 0usize;
+                            while closing < hashes
+                                && i + closing < len
+                                && bytes[i + closing] == b'#'
+                            {
+                                closing += 1;
+                            }
+                            if closing == hashes {
+                                i += closing;
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // Regular / byte / C string literals: `"..."`, `b"..."`, `c"..."`.
+            let str_start = if b == b'"' {
+                Some(i + 1)
+            } else if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"' {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(start) = str_start {
+                i = start;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        if bytes[i + 1] == b'\n' {
+                            line += 1;
+                        }
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            // Char / byte literals: `'a'`, `'\n'`, `'\x7f'`, `'\u{1234}'`, `b'{'`,
+            // while leaving lifetimes (`'a`, `'static`) untouched.
+            let char_quote_pos = if b == b'\'' {
+                Some(i)
+            } else if b == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(qpos) = char_quote_pos {
+                let mut j = qpos + 1;
+                let mut matched_end = None;
+                if j < len && bytes[j] == b'\\' {
+                    j += 1;
+                    if j < len {
+                        j += 1;
+                        while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                            j += 1;
+                        }
+                        if j < len && bytes[j] == b'\'' {
+                            matched_end = Some(j + 1);
+                        }
+                    }
+                } else if j < len && bytes[j] != b'\n' && bytes[j] != b'\'' {
+                    // Advance one UTF-8 scalar and check for immediate closing `'`.
+                    let ch_len = src[j..].chars().next().map_or(1, char::len_utf8);
+                    if j + ch_len < len && bytes[j + ch_len] == b'\'' {
+                        matched_end = Some(j + ch_len + 1);
+                    }
+                }
+                if let Some(end) = matched_end {
+                    i = end;
+                    continue;
+                }
+            }
+
+            // Identifier / keyword.
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push((line, CodeToken::Ident(&src[start..i])));
+                continue;
+            }
+
+            // Punctuation / other single byte.
+            tokens.push((line, CodeToken::Punct(b)));
+            i += 1;
+        }
+
+        tokens
+    }
+
+    /// Scans `src` (relative path `rel`) for production `. open_object_store (`
+    /// method-call token sequences outside `#[cfg(test)]` blocks and outside
+    /// `vortex_scan.rs::open_session_vortex_file`.
+    ///
+    /// Returns `(violations, saw_sanctioned_open)`.
+    fn scan_open_object_store_calls(rel: &str, src: &str) -> (Vec<String>, bool) {
+        let is_vortex_scan = rel == "vortex_scan.rs";
+        let tokens = lex_rust_code_tokens(src);
+        let lines: Vec<&str> = src.lines().collect();
+
+        let mut violations = Vec::new();
+        let mut saw_sanctioned_open = false;
+
+        let mut brace_depth: usize = 0;
+        let mut pending_cfg_test = false;
+        let mut cfg_test_exit_depth: Option<usize> = None;
+        let mut pending_sanctioned_fn = false;
+        let mut sanctioned_fn_exit_depth: Option<usize> = None;
+
+        for idx in 0..tokens.len() {
+            let (line_no, ref tok) = tokens[idx];
+
+            // Match `#[cfg(test)]` outside existing `#[cfg(test)]` blocks.
+            if cfg_test_exit_depth.is_none()
+                && idx + 5 < tokens.len()
+                && tokens[idx].1 == CodeToken::Punct(b'#')
+                && tokens[idx + 1].1 == CodeToken::Punct(b'[')
+                && tokens[idx + 2].1 == CodeToken::Ident("cfg")
+                && tokens[idx + 3].1 == CodeToken::Punct(b'(')
+                && tokens[idx + 4].1 == CodeToken::Ident("test")
+                && tokens[idx + 5].1 == CodeToken::Punct(b')')
+            {
+                pending_cfg_test = true;
+            }
+
+            // Match `fn open_session_vortex_file` in `vortex_scan.rs`.
+            if cfg_test_exit_depth.is_none()
+                && is_vortex_scan
+                && idx + 1 < tokens.len()
+                && tokens[idx].1 == CodeToken::Ident("fn")
+                && tokens[idx + 1].1 == CodeToken::Ident("open_session_vortex_file")
+            {
+                pending_sanctioned_fn = true;
+            }
+
+            let in_cfg_test = cfg_test_exit_depth.is_some();
+            let in_sanctioned_fn = sanctioned_fn_exit_depth.is_some();
+
+            // Match `.` `open_object_store` `(` across arbitrary whitespace/newlines/comments.
+            if !in_cfg_test
+                && idx + 2 < tokens.len()
+                && tokens[idx].1 == CodeToken::Punct(b'.')
+                && tokens[idx + 1].1 == CodeToken::Ident("open_object_store")
+                && tokens[idx + 2].1 == CodeToken::Punct(b'(')
+            {
+                if in_sanctioned_fn {
+                    saw_sanctioned_open = true;
+                } else {
+                    let snippet = lines
+                        .get(tokens[idx + 1].0.saturating_sub(1))
+                        .map_or("", |l| l.trim());
+                    violations.push(format!("{rel}:{}: {snippet}", tokens[idx + 1].0));
+                }
+            }
+
+            match tok {
+                CodeToken::Punct(b'{') => {
+                    if pending_cfg_test && cfg_test_exit_depth.is_none() {
+                        cfg_test_exit_depth = Some(brace_depth);
+                        pending_cfg_test = false;
+                    }
+                    if pending_sanctioned_fn && sanctioned_fn_exit_depth.is_none() {
+                        sanctioned_fn_exit_depth = Some(brace_depth);
+                        pending_sanctioned_fn = false;
+                    }
+                    brace_depth += 1;
+                }
+                CodeToken::Punct(b'}') => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    if cfg_test_exit_depth == Some(brace_depth) {
+                        cfg_test_exit_depth = None;
+                    }
+                    if sanctioned_fn_exit_depth == Some(brace_depth) {
+                        sanctioned_fn_exit_depth = None;
+                    }
+                }
+                CodeToken::Punct(b';') if brace_depth == 0 => {
+                    pending_cfg_test = false;
+                    pending_sanctioned_fn = false;
+                }
+                _ => {
+                    let _ = line_no;
+                }
+            }
+        }
+
+        (violations, saw_sanctioned_open)
+    }
+
+    #[test]
+    fn forbid_direct_open_object_store_bypasses_in_oracle() {
+        // Self-test lexical edge cases: nested block comments, raw strings,
+        // char literals, multiline/comment-split method calls, and #[cfg(test)].
+        let synthetic = r##"
+            /* outer /* inner #[cfg(test)] { .open_object_store( */
+               still inside comment .open_object_store( {
+            */
+            const RAW: &str = r#"not code { #[cfg(test)] .open_object_store("#;
+            const CH: char = '{';
+            fn bad() {
+                session
+                    . /* split */ open_object_store
+                    (store, path);
+            }
+            #[cfg(test)]
+            mod tests {
+                fn allowed_in_test() {
+                    let _ = '}';
+                    session.open_object_store(store, path);
+                }
+            }
+        "##;
+        let (syn_violations, syn_sanctioned) =
+            scan_open_object_store_calls("synthetic.rs", synthetic);
+        assert!(!syn_sanctioned);
+        assert_eq!(
+            syn_violations.len(),
+            1,
+            "expected exactly 1 multiline production bypass, got: {syn_violations:?}"
+        );
+
+        let oracle_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/oracle");
+        let mut files = Vec::new();
+        collect_rs_files(&oracle_root, &mut files);
+        assert!(
+            !files.is_empty(),
+            "expected Rust source files under {}",
+            oracle_root.display()
+        );
+
+        let mut violations = Vec::new();
+        let mut saw_sanctioned_open = false;
+
+        for path in files {
+            let rel = path
+                .strip_prefix(&oracle_root)
+                .expect("relative path under src/oracle")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let content = std::fs::read_to_string(&path).expect("read oracle source file");
+            let (file_violations, file_sanctioned) = scan_open_object_store_calls(&rel, &content);
+            violations.extend(file_violations);
+            saw_sanctioned_open |= file_sanctioned;
+        }
+
+        assert!(
+            saw_sanctioned_open,
+            "expected to observe sanctioned `.open_object_store(` inside vortex_scan.rs::open_session_vortex_file"
+        );
+        assert!(
+            violations.is_empty(),
+            "direct `.open_object_store(` calls in src/oracle/ production code bypass VortexStoreSession; \
+             route through `vortex_scan::open_session_vortex_file` or `open_session_footer` instead:\n{}",
+            violations.join("\n")
         );
     }
 }

@@ -23,18 +23,16 @@ use std::sync::{Arc, Mutex};
 
 use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, BinaryViewBuilder, Date32Array,
-    Date64Array, DictionaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeBinaryArray, LargeBinaryBuilder, LargeStringArray, LargeStringBuilder,
-    ListBuilder, PrimitiveArray, RecordBatch, StringArray, StringBuilder, StringViewArray,
-    StringViewBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Date64Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeBinaryArray, LargeBinaryBuilder, LargeStringArray, LargeStringBuilder, ListBuilder,
+    PrimitiveArray, RecordBatch, StringArray, StringBuilder, StringViewArray, StringViewBuilder,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{
-    ArrowDictionaryKeyType, DataType, Date32Type, Date64Type, Field, Int8Type, Int16Type,
-    Int32Type, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
+    DataType, Date32Type, Date64Type, Field, Int8Type, Int16Type, Int32Type, Int64Type, Schema,
+    SchemaRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -45,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
 use vortex::mask::Mask;
 
+use crate::oracle::vortex_engine::vector::resolve_arrow_dict_entry;
 use crate::storage::file_cache::{FlatDict, RetainedFlatDict};
 
 use super::memory::{
@@ -8132,8 +8131,8 @@ fn extract_group_key(
     hasher: &LocalByteHasher,
     budget: &mut IngestBudget<'_>,
 ) -> DataFusionResult<FusedGroupKey> {
-    if let DataType::Dictionary(key_type, _) = array.data_type() {
-        return extract_dict_group_key(array, key_type, row, str_interner, arena, hasher, budget);
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        return extract_dict_group_key(array, row, str_interner, arena, hasher, budget);
     }
     if array.is_null(row) {
         return Ok(match array.data_type() {
@@ -8168,16 +8167,15 @@ fn extract_group_key(
 /// Resolves a dictionary-encoded group key at `row` into its underlying value.
 fn extract_dict_group_key(
     array: &dyn Array,
-    key_type: &DataType,
     row: usize,
     str_interner: &mut BoundedStringInterner,
     arena: &mut ByteArena,
     hasher: &LocalByteHasher,
     budget: &mut IngestBudget<'_>,
 ) -> DataFusionResult<FusedGroupKey> {
-    let (values, val_idx) = resolve_dict_entry(array, key_type, row)?;
+    let (values, val_idx) = resolve_arrow_dict_entry(array, row)?;
     match val_idx {
-        Some(idx) => extract_group_key(values.as_ref(), idx, str_interner, arena, hasher, budget),
+        Some(idx) => extract_group_key(values, idx, str_interner, arena, hasher, budget),
         None => Ok(match values.data_type() {
             DataType::UInt64 => FusedGroupKey::UInt64(None),
             DataType::Utf8
@@ -8191,59 +8189,14 @@ fn extract_dict_group_key(
     }
 }
 
-/// Resolves `(values_array, Option<value_index>)` for `row` in a dictionary array.
-fn resolve_dict_entry(
-    array: &dyn Array,
-    key_type: &DataType,
-    row: usize,
-) -> DataFusionResult<(ArrayRef, Option<usize>)> {
-    fn resolve_typed<K: ArrowDictionaryKeyType>(
-        array: &dyn Array,
-        row: usize,
-    ) -> DataFusionResult<(ArrayRef, Option<usize>)>
-    where
-        K::Native: TryInto<usize>,
-    {
-        let dict = array
-            .as_any()
-            .downcast_ref::<DictionaryArray<K>>()
-            .ok_or_else(|| {
-                DataFusionError::Internal("dictionary array key-type mismatch".to_owned())
-            })?;
-        let values = Arc::clone(dict.values());
-        if dict.is_null(row) {
-            return Ok((values, None));
-        }
-        let code = dict.keys().value(row);
-        let idx = code
-            .try_into()
-            .map_err(|_| DataFusionError::Execution("negative dictionary key index".to_owned()))?;
-        Ok((values, Some(idx)))
-    }
-
-    match key_type {
-        DataType::Int8 => resolve_typed::<Int8Type>(array, row),
-        DataType::Int16 => resolve_typed::<Int16Type>(array, row),
-        DataType::Int32 => resolve_typed::<Int32Type>(array, row),
-        DataType::Int64 => resolve_typed::<Int64Type>(array, row),
-        DataType::UInt8 => resolve_typed::<UInt8Type>(array, row),
-        DataType::UInt16 => resolve_typed::<UInt16Type>(array, row),
-        DataType::UInt32 => resolve_typed::<UInt32Type>(array, row),
-        DataType::UInt64 => resolve_typed::<UInt64Type>(array, row),
-        other => Err(DataFusionError::Execution(format!(
-            "unsupported dictionary key type: {other:?}"
-        ))),
-    }
-}
-
 /// Extracts a non-null `i32` value from `array` at `row`, unwrapping dictionary
 /// encoding when present.
 fn extract_i32_value(array: &dyn Array, row: usize) -> DataFusionResult<Option<i32>> {
-    if let DataType::Dictionary(key_type, _) = array.data_type() {
-        let (values, Some(idx)) = resolve_dict_entry(array, key_type, row)? else {
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        let (values, Some(idx)) = resolve_arrow_dict_entry(array, row)? else {
             return Ok(None);
         };
-        return extract_i32_value(values.as_ref(), idx);
+        return extract_i32_value(values, idx);
     }
     if array.is_null(row) {
         return Ok(None);
@@ -8267,11 +8220,11 @@ fn extract_i32_value(array: &dyn Array, row: usize) -> DataFusionResult<Option<i
 /// Extracts a non-null `i64` value from `array` at `row`, unwrapping dictionary
 /// encoding when present.
 fn extract_i64_value(array: &dyn Array, row: usize) -> DataFusionResult<Option<i64>> {
-    if let DataType::Dictionary(key_type, _) = array.data_type() {
-        let (values, Some(idx)) = resolve_dict_entry(array, key_type, row)? else {
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        let (values, Some(idx)) = resolve_arrow_dict_entry(array, row)? else {
             return Ok(None);
         };
-        return extract_i64_value(values.as_ref(), idx);
+        return extract_i64_value(values, idx);
     }
     if array.is_null(row) {
         return Ok(None);
@@ -8310,11 +8263,11 @@ fn extract_i64_value(array: &dyn Array, row: usize) -> DataFusionResult<Option<i
 /// Extracts a non-null `u64` value from `array` at `row`, unwrapping dictionary
 /// encoding when present.
 fn extract_u64_value(array: &dyn Array, row: usize) -> DataFusionResult<Option<u64>> {
-    if let DataType::Dictionary(key_type, _) = array.data_type() {
-        let (values, Some(idx)) = resolve_dict_entry(array, key_type, row)? else {
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        let (values, Some(idx)) = resolve_arrow_dict_entry(array, row)? else {
             return Ok(None);
         };
-        return extract_u64_value(values.as_ref(), idx);
+        return extract_u64_value(values, idx);
     }
     if array.is_null(row) {
         return Ok(None);
@@ -8336,11 +8289,11 @@ fn extract_u64_value(array: &dyn Array, row: usize) -> DataFusionResult<Option<u
 /// Extracts a non-null `f64` value from `array` at `row` (supporting integer and
 /// floating-point numeric types).
 fn extract_f64_value(array: &dyn Array, row: usize) -> DataFusionResult<Option<f64>> {
-    if let DataType::Dictionary(key_type, _) = array.data_type() {
-        let (values, Some(idx)) = resolve_dict_entry(array, key_type, row)? else {
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        let (values, Some(idx)) = resolve_arrow_dict_entry(array, row)? else {
             return Ok(None);
         };
-        return extract_f64_value(values.as_ref(), idx);
+        return extract_f64_value(values, idx);
     }
     if array.is_null(row) {
         return Ok(None);
@@ -8367,8 +8320,11 @@ fn extract_f64_value(array: &dyn Array, row: usize) -> DataFusionResult<Option<f
 
 /// Extracts a non-null byte slice from string/binary/dictionary arrays at `row`.
 fn extract_bytes_value(array: &dyn Array, row: usize) -> DataFusionResult<Option<&[u8]>> {
-    if let DataType::Dictionary(key_type, _) = array.data_type() {
-        return extract_dict_bytes_value(array, key_type, row);
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        let (values, Some(idx)) = resolve_arrow_dict_entry(array, row)? else {
+            return Ok(None);
+        };
+        return extract_bytes_value(values, idx);
     }
     if array.is_null(row) {
         return Ok(None);
@@ -8383,50 +8339,6 @@ fn extract_bytes_value(array: &dyn Array, row: usize) -> DataFusionResult<Option
         _ => return Ok(None),
     };
     Ok(Some(bytes))
-}
-
-/// Resolves a dictionary-encoded string/binary entry at `row` without copying.
-fn extract_dict_bytes_value<'a>(
-    array: &'a dyn Array,
-    key_type: &DataType,
-    row: usize,
-) -> DataFusionResult<Option<&'a [u8]>> {
-    fn resolve_bytes<K: ArrowDictionaryKeyType>(
-        array: &dyn Array,
-        row: usize,
-    ) -> DataFusionResult<Option<&[u8]>>
-    where
-        K::Native: TryInto<usize>,
-    {
-        let dict = array
-            .as_any()
-            .downcast_ref::<DictionaryArray<K>>()
-            .ok_or_else(|| {
-                DataFusionError::Internal("dictionary array key-type mismatch".to_owned())
-            })?;
-        if dict.is_null(row) {
-            return Ok(None);
-        }
-        let idx =
-            dict.keys().value(row).try_into().map_err(|_| {
-                DataFusionError::Execution("negative dictionary key index".to_owned())
-            })?;
-        extract_bytes_value(dict.values().as_ref(), idx)
-    }
-
-    match key_type {
-        DataType::Int8 => resolve_bytes::<Int8Type>(array, row),
-        DataType::Int16 => resolve_bytes::<Int16Type>(array, row),
-        DataType::Int32 => resolve_bytes::<Int32Type>(array, row),
-        DataType::Int64 => resolve_bytes::<Int64Type>(array, row),
-        DataType::UInt8 => resolve_bytes::<UInt8Type>(array, row),
-        DataType::UInt16 => resolve_bytes::<UInt16Type>(array, row),
-        DataType::UInt32 => resolve_bytes::<UInt32Type>(array, row),
-        DataType::UInt64 => resolve_bytes::<UInt64Type>(array, row),
-        other => Err(DataFusionError::Execution(format!(
-            "unsupported dictionary key type: {other:?}"
-        ))),
-    }
 }
 
 /// Folds one selected row's contribution for `rider_spec` directly in-place

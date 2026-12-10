@@ -304,15 +304,17 @@ impl VortexAggregateExec {
             shared_dicts_reg = shared_dicts_reg.with_cancellation(cancel);
         }
         let shared_dicts = Arc::new(shared_dicts_reg);
+        let mut shared_eval_reg =
+            SharedDictEvalRegistry::with_onpair_cache(pool, decoded_onpair_cache);
+        if let Some(cancel) = attempt_cancel.clone() {
+            shared_eval_reg = shared_eval_reg.with_cancellation(cancel);
+        }
+        let shared_eval = Arc::new(shared_eval_reg);
         super::vortex_scan::bind_source_attempt_context(
             &spec.vortex_source,
             attempt_cancel,
             Some(Arc::clone(pool)),
         );
-        let shared_eval = Arc::new(SharedDictEvalRegistry::with_onpair_cache(
-            pool,
-            decoded_onpair_cache,
-        ));
         let vx_session = spec.vortex_source.vortex_session().clone();
 
         // Optional Morsel-0 semi-join pilot for unordered LIMIT K.

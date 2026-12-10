@@ -16,8 +16,20 @@ pub(crate) const NUM_PARTITIONS: usize = 32;
 /// Fixed block capacity for zero-realloc ingest chunked scatter buffers.
 pub(crate) const SCATTER_BLOCK_CAP: usize = 8_192;
 
+/// SWWC stack-staging burst width for narrow keys (`size_of::<K>() <= 16 B`)
+/// at `<= 64` buckets: `64 × 8 × 16 B = 8 KiB` on stack.
+pub(crate) const SWWC_BURST_NARROW: usize = 8;
+
+/// SWWC stack-staging burst width for wide keys (`size_of::<K>() > 16 B`, e.g.
+/// `(u128, HashedGermanStr)`) at `<= 64` buckets: `64 × 4 × 32 B = 8 KiB` on stack.
+pub(crate) const SWWC_BURST_WIDE: usize = 4;
+
+/// Maximum 1-pass radix sub-bucket fanout, strictly within L1 DTLB capacity
+/// (64 entries) and supported by 8/4-burst stack-allocated SWWC staging.
+pub(crate) const SWWC_MAX_BUCKETS: usize = 64;
+
 /// Power-of-two radix bit-slice specification shared by merge sub-bucketing
-/// and `COUNT(DISTINCT)` repartitioning.
+/// and `COUNT(DISTINCT)` repartitioning across `vortex_engine` and `fused`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RadixSplitSpec {
     /// Number of destination buckets (must be a power of two).
@@ -28,12 +40,103 @@ pub(crate) struct RadixSplitSpec {
 
 impl RadixSplitSpec {
     /// Computes the destination bucket index `0..self.num_buckets` for `hash`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `self.num_buckets` is not a power of two.
     #[inline]
+    #[must_use]
     pub(crate) fn bucket_for_hash(self, hash: u64) -> usize {
         debug_assert!(self.num_buckets.is_power_of_two());
         let mask = (self.num_buckets - 1) as u64;
         usize::try_from((hash >> self.shift) & mask).expect("bucket index fits in usize")
     }
+}
+
+/// Shared stack-staged software write-combining (SWWC) scatter loop over
+/// `keys` with concrete aligned payload `P` (e.g. `u16` for RLE run lengths,
+/// `usize` for row indices, or `()` for key-only scatter).
+///
+/// Optional `sb_indices` recording is dispatched strictly outside the row loop.
+/// `check_cancel` is polled every 4,096 rows; callers using infallible error
+/// type `std::convert::Infallible` with `|| Ok(())` incur zero branch overhead
+/// in the inner loop.
+///
+/// # Errors
+///
+/// Propagates any error returned by `check_cancel` or `flush_bucket`.
+///
+/// # Panics
+///
+/// Panics if `keys` is empty or `spec.num_buckets > MAX_BUCKETS`.
+#[inline]
+pub(crate) fn scatter_swwc_staged<
+    K: Copy,
+    P: Copy,
+    E,
+    const MAX_BUCKETS: usize,
+    const BURST: usize,
+>(
+    keys: &[K],
+    spec: RadixSplitSpec,
+    sb_indices: Option<&mut Vec<u8>>,
+    hash_key: impl Fn(K) -> u64,
+    payload_at: impl Fn(usize) -> P,
+    mut check_cancel: impl FnMut() -> Result<(), E>,
+    mut flush_bucket: impl FnMut(usize, &[K], &[P]) -> Result<(), E>,
+) -> Result<(), E> {
+    debug_assert!(!keys.is_empty());
+    debug_assert!(spec.num_buckets <= MAX_BUCKETS);
+    let init_k = keys[0];
+    let init_p = payload_at(0);
+    let mut stage_k = [[init_k; BURST]; MAX_BUCKETS];
+    let mut stage_p = [[init_p; BURST]; MAX_BUCKETS];
+    let mut stage_len = [0u8; MAX_BUCKETS];
+    if let Some(indices) = sb_indices {
+        let mask = (spec.num_buckets - 1) as u64;
+        for (i, &k) in keys.iter().enumerate() {
+            if i.is_multiple_of(4_096) {
+                check_cancel()?;
+            }
+            let h = hash_key(k);
+            let sb_u8 = u8::try_from((h >> spec.shift) & mask).expect("bucket fits in u8");
+            indices.push(sb_u8);
+            let sb = usize::from(sb_u8);
+            let cur = usize::from(stage_len[sb]);
+            stage_k[sb][cur] = k;
+            stage_p[sb][cur] = payload_at(i);
+            if cur + 1 == BURST {
+                flush_bucket(sb, &stage_k[sb], &stage_p[sb])?;
+                stage_len[sb] = 0;
+            } else {
+                stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+            }
+        }
+    } else {
+        for (i, &k) in keys.iter().enumerate() {
+            if i.is_multiple_of(4_096) {
+                check_cancel()?;
+            }
+            let h = hash_key(k);
+            let sb = spec.bucket_for_hash(h);
+            let cur = usize::from(stage_len[sb]);
+            stage_k[sb][cur] = k;
+            stage_p[sb][cur] = payload_at(i);
+            if cur + 1 == BURST {
+                flush_bucket(sb, &stage_k[sb], &stage_p[sb])?;
+                stage_len[sb] = 0;
+            } else {
+                stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+            }
+        }
+    }
+    for (sb, &cnt) in stage_len.iter().enumerate().take(spec.num_buckets) {
+        let n = usize::from(cnt);
+        if n > 0 {
+            flush_bucket(sb, &stage_k[sb][..n], &stage_p[sb][..n])?;
+        }
+    }
+    Ok(())
 }
 
 /// Per-partition mutex slot for one key type `K` handed from ingest to merge.

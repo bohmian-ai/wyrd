@@ -8,21 +8,12 @@ use super::super::agg_state::TypedScatterCol;
 use super::super::german_str::StrStore;
 use super::super::key_layout::GroupKey;
 use super::super::memory::{ScatterAccounting, TrackedReservation};
-use super::super::partitions::{FlushedPart, PartitionScatter, RadixSplitSpec};
+use super::super::partitions::{
+    FlushedPart, PartitionScatter, RadixSplitSpec, SWWC_BURST_NARROW, SWWC_BURST_WIDE,
+    SWWC_MAX_BUCKETS, scatter_swwc_staged as canonical_scatter_swwc_staged,
+};
 use super::MergeContext;
 use super::table::MergeScratch;
-
-/// SWWC stack-staging burst width for narrow keys (`size_of::<K>() <= 16 B`)
-/// at `<= 64` buckets: `64 × 8 × 16 B = 8 KiB` on stack.
-const SWWC_BURST_NARROW: usize = 8;
-
-/// SWWC stack-staging burst width for wide keys (`size_of::<K>() > 16 B`, e.g.
-/// `(u128, HashedGermanStr)`) at `<= 64` buckets: `64 × 4 × 32 B = 8 KiB` on stack.
-const SWWC_BURST_WIDE: usize = 4;
-
-/// Maximum 1-pass radix sub-bucket fanout, strictly within L1 DTLB capacity
-/// (64 entries) and supported by 8/4-burst stack-allocated SWWC staging.
-pub(crate) const SWWC_MAX_BUCKETS: usize = 64;
 
 /// Borrowed zero-copy view of one leaf bucket's scattered rows, unifying
 /// [`PartitionScatter`] (columnar) and [`FlatScatterSlab`] (zero-column slab).
@@ -158,7 +149,8 @@ pub(crate) fn estimate_sb_bytes<K: GroupKey>(
 }
 
 /// Shared stack-staged SWWC scatter loop over `keys` with concrete aligned
-/// payload `P` (`u16` for RLE run lengths, `()` for non-RLE keys).
+/// payload `P` (`u16` for RLE run lengths, `()` for non-RLE keys), delegating
+/// to [`canonical_scatter_swwc_staged`].
 ///
 /// Optional `sb_indices` recording is dispatched strictly outside the row loop.
 /// `key_mask` masks off inline payload bits before hashing while preserving the
@@ -174,49 +166,18 @@ fn scatter_swwc_staged<K: GroupKey, P: Copy, const MAX_BUCKETS: usize, const BUR
     mut flush_bucket: impl FnMut(usize, &[K], &[P]),
 ) {
     let (store, hasher) = hash_ctx;
-    let init_k = keys[0];
-    let init_p = payload_at(0);
-    let mut stage_k = [[init_k; BURST]; MAX_BUCKETS];
-    let mut stage_p = [[init_p; BURST]; MAX_BUCKETS];
-    let mut stage_len = [0u8; MAX_BUCKETS];
-    if let Some(indices) = sb_indices {
-        let mask = (spec.num_buckets - 1) as u64;
-        for (i, &k) in keys.iter().enumerate() {
-            let h = k.mask_key(key_mask).hash_key(store, hasher);
-            let sb_u8 = u8::try_from((h >> spec.shift) & mask).expect("bucket fits in u8");
-            indices.push(sb_u8);
-            let sb = usize::from(sb_u8);
-            let cur = usize::from(stage_len[sb]);
-            stage_k[sb][cur] = k;
-            stage_p[sb][cur] = payload_at(i);
-            if cur + 1 == BURST {
-                flush_bucket(sb, &stage_k[sb], &stage_p[sb]);
-                stage_len[sb] = 0;
-            } else {
-                stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
-            }
-        }
-    } else {
-        for (i, &k) in keys.iter().enumerate() {
-            let h = k.mask_key(key_mask).hash_key(store, hasher);
-            let sb = spec.bucket_for_hash(h);
-            let cur = usize::from(stage_len[sb]);
-            stage_k[sb][cur] = k;
-            stage_p[sb][cur] = payload_at(i);
-            if cur + 1 == BURST {
-                flush_bucket(sb, &stage_k[sb], &stage_p[sb]);
-                stage_len[sb] = 0;
-            } else {
-                stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
-            }
-        }
-    }
-    for (sb, &cnt) in stage_len.iter().enumerate().take(spec.num_buckets) {
-        let n = usize::from(cnt);
-        if n > 0 {
-            flush_bucket(sb, &stage_k[sb][..n], &stage_p[sb][..n]);
-        }
-    }
+    let Ok(()) = canonical_scatter_swwc_staged::<K, P, std::convert::Infallible, MAX_BUCKETS, BURST>(
+        keys,
+        spec,
+        sb_indices,
+        |k| k.mask_key(key_mask).hash_key(store, hasher),
+        payload_at,
+        || Ok(()),
+        |sb, ks, ps| {
+            flush_bucket(sb, ks, ps);
+            Ok(())
+        },
+    );
 }
 
 /// Dispatches narrow vs wide SWWC burst width (`<= 64` buckets) for RLE

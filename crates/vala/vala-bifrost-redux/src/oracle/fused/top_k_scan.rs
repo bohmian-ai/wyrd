@@ -39,8 +39,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt::{Debug, Display, Formatter};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Weak};
 
 use arrow::array::{
     Array, ArrayRef, BinaryBuilder, BinaryViewBuilder, BooleanBuilder, Date32Builder,
@@ -228,59 +227,6 @@ fn prepared_primitive_aux_bytes_inner<T: FastLanesChunkUnpack>(
     bytes
 }
 
-/// Single-flight gate coordinating concurrent workers decoding the same
-/// dictionary array inside [`SharedProbeDictCache`].
-struct ProbeFlightGate {
-    /// Completion flag guarded by [`Self::lock`].
-    done: AtomicBool,
-    /// Mutex paired with [`Self::cv`].
-    lock: Mutex<()>,
-    /// Condition variable signaled once the leader finishes or errors.
-    cv: Condvar,
-}
-
-impl ProbeFlightGate {
-    /// Creates a new unfinished single-flight gate.
-    fn new() -> Self {
-        Self {
-            done: AtomicBool::new(false),
-            lock: Mutex::new(()),
-            cv: Condvar::new(),
-        }
-    }
-
-    /// Signals all waiters that the leader has finished.
-    fn signal_done(&self) {
-        let _guard = self
-            .lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.done.store(true, AtomicOrdering::Release);
-        self.cv.notify_all();
-    }
-
-    /// Waits for the leader to finish while polling `cancel`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered while waiting.
-    fn wait(&self, cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
-        let mut guard = self
-            .lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !self.done.load(AtomicOrdering::Acquire) {
-            check_cancelled(cancel)?;
-            let (next_guard, _) = self
-                .cv
-                .wait_timeout(guard, Duration::from_millis(5))
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard = next_guard;
-        }
-        Ok(())
-    }
-}
-
 /// RAII cleanup guard removing an in-flight entry and signaling waiters on drop.
 struct ProbeFlightGuard<'a> {
     /// Owning cache mutex.
@@ -288,7 +234,7 @@ struct ProbeFlightGuard<'a> {
     /// Dictionary source key being decoded.
     key: VortexArrayRef,
     /// Gate to signal on drop.
-    gate: Arc<ProbeFlightGate>,
+    gate: Arc<crate::storage::SingleFlightGate>,
 }
 
 /// Removes the in-flight entry from [`SharedProbeDictCache`] and wakes all
@@ -305,7 +251,7 @@ impl Drop for ProbeFlightGuard<'_> {
                 !(VortexArrayRef::ptr_eq(src, &self.key) && Arc::ptr_eq(g, &self.gate))
             });
         }
-        self.gate.signal_done();
+        self.gate.complete();
     }
 }
 
@@ -336,7 +282,7 @@ struct ProbeDictCacheState {
     /// Weakly held active decoded dictionaries keyed by source array pointer.
     active: Vec<(VortexArrayRef, Weak<RetiringProbeDict>)>,
     /// Single-flight gates for dictionaries currently being decoded.
-    in_flight: Vec<(VortexArrayRef, Arc<ProbeFlightGate>)>,
+    in_flight: Vec<(VortexArrayRef, Arc<crate::storage::SingleFlightGate>)>,
 }
 
 /// Query-scoped, span-retiring shared dictionary probe cache.
@@ -392,9 +338,9 @@ impl SharedProbeDictCache {
             /// Reused live decoded dictionary from another active consumer.
             Hit(Arc<RetiringProbeDict>),
             /// Peer worker is decoding this dictionary; wait on its gate.
-            Wait(Arc<ProbeFlightGate>),
+            Wait(Arc<crate::storage::SingleFlightGate>),
             /// Caller owns decoding and publishing this dictionary.
-            Lead(Arc<ProbeFlightGate>),
+            Lead(Arc<crate::storage::SingleFlightGate>),
         }
 
         loop {
@@ -417,7 +363,7 @@ impl SharedProbeDictCache {
                     Role::Wait(Arc::clone(gate))
                 } else {
                     check_cancelled(self.cancellation.as_ref())?;
-                    let gate = Arc::new(ProbeFlightGate::new());
+                    let gate = Arc::new(crate::storage::SingleFlightGate::new());
                     guard
                         .in_flight
                         .push((source_values.clone(), Arc::clone(&gate)));
@@ -427,7 +373,9 @@ impl SharedProbeDictCache {
 
             match role {
                 Role::Hit(entry) => return Ok(entry),
-                Role::Wait(gate) => gate.wait(self.cancellation.as_ref())?,
+                Role::Wait(gate) => gate
+                    .wait(self.cancellation.as_ref())
+                    .map_err(|_| DataFusionError::Execution("query cancelled".to_owned()))?,
                 Role::Lead(gate) => {
                     let _guard = ProbeFlightGuard {
                         cache: &self.inner,
@@ -3413,126 +3361,33 @@ struct OpenedZonedColumnPlan {
     spans: Vec<ZonedLayoutSpan>,
 }
 
-/// Zero-allocation pre-pass that counts the exact `(span_count, total_nzones)`
-/// beneath `layout` and validates complete contiguous `Zoned` coverage of
-/// `layout.row_count()`.
-fn count_zoned_spans(layout: &vortex::layout::LayoutRef) -> Option<(usize, usize)> {
-    use vortex::layout::layouts::chunked::Chunked;
-    use vortex::layout::layouts::zoned::Zoned;
-
-    if let Some(zoned) = layout.as_opt::<Zoned>() {
-        let zone_len = zoned.zone_len();
-        let nzones = zoned.nzones();
-        if zone_len == 0 || nzones == 0 {
-            return None;
-        }
-        return Some((1, nzones));
-    }
-
-    if layout.is::<Chunked>() {
-        let nslots = layout.nslots();
-        if nslots == 0 {
-            return (layout.row_count() == 0).then_some((0, 0));
-        }
-        let mut spans = 0_usize;
-        let mut nzones = 0_usize;
-        let mut covered = 0_u64;
-        for slot in 0..nslots {
-            let Some(child) = layout.slot(slot).ok()? else {
-                continue;
-            };
-            let child_rows = child.row_count();
-            if child_rows == 0 {
-                continue;
-            }
-            let (s, z) = count_zoned_spans(&child)?;
-            spans = spans.saturating_add(s);
-            nzones = nzones.saturating_add(z);
-            covered = covered.saturating_add(child_rows);
-        }
-        return (covered == layout.row_count()).then_some((spans, nzones));
-    }
-
-    let data_child = layout.slot(0).ok().flatten()?;
-    if data_child.row_count() != layout.row_count() {
-        return None;
-    }
-    count_zoned_spans(&data_child)
-}
-
-/// Recursively collects every `Zoned` layout span beneath `layout` in exact
-/// row order with cumulative file-relative row offsets into pre-reserved `out`.
+/// Collects every `Zoned` layout span beneath `layout` in exact row order with
+/// cumulative file-relative row offsets into pre-reserved `out` via the
+/// canonical [`crate::vortex::evidence::visit_zoned_spans`] walker.
 ///
 /// Returns `false` if ANY branch lacks `Zoned` coverage or fails to match
 /// `layout.row_count()` contiguously so callers decline expansion instead of
 /// dropping chunks or extending bounds past a chunk boundary.
-fn collect_zoned_spans(
-    layout: &vortex::layout::LayoutRef,
-    row_offset: u64,
-    out: &mut Vec<ZonedLayoutSpan>,
-) -> bool {
+fn collect_zoned_spans(layout: &vortex::layout::LayoutRef, out: &mut Vec<ZonedLayoutSpan>) -> bool {
     use vortex::array::dtype::{DType, PType};
-    use vortex::layout::layouts::chunked::Chunked;
-    use vortex::layout::layouts::zoned::Zoned;
 
-    if let Some(zoned) = layout.as_opt::<Zoned>() {
-        let zone_len = zoned.zone_len();
-        let nzones = zoned.nzones();
-        if zone_len == 0 || nzones == 0 {
-            return false;
-        }
-        let col_nullable = layout.dtype().is_nullable();
+    crate::vortex::evidence::visit_zoned_spans(layout, |span| {
+        let col_nullable = span.layout.dtype().is_nullable();
         let is_float_col = matches!(
-            layout.dtype(),
+            span.layout.dtype(),
             DType::Primitive(PType::F16 | PType::F32 | PType::F64, _)
         );
         out.push(ZonedLayoutSpan {
-            row_offset,
-            row_count: layout.row_count(),
-            nzones,
-            zone_len,
+            row_offset: span.row_offset,
+            row_count: span.row_count,
+            nzones: span.nzones,
+            zone_len: span.zone_len,
             col_nullable,
             is_float_col,
-            layout: layout.clone(),
+            layout: span.layout.clone(),
         });
-        return true;
-    }
-
-    if layout.is::<Chunked>() {
-        let nslots = layout.nslots();
-        if nslots == 0 {
-            return layout.row_count() == 0;
-        }
-        let mut cursor = row_offset;
-        for slot in 0..nslots {
-            let Ok(maybe_child) = layout.slot(slot) else {
-                return false;
-            };
-            let Some(child) = maybe_child else {
-                continue;
-            };
-            let child_rows = child.row_count();
-            if child_rows == 0 {
-                continue;
-            }
-            if !collect_zoned_spans(&child, cursor, out) {
-                return false;
-            }
-            cursor = cursor.saturating_add(child_rows);
-        }
-        return cursor == row_offset.saturating_add(layout.row_count());
-    }
-
-    // Single-data-child wrappers (e.g. `Bloom(Zoned, filter)` or
-    // `Bloom(Chunked(Zoned..), filter)`): recurse ONLY into slot 0 when slot 0
-    // covers the exact same row count as `layout`.
-    let Ok(Some(data_child)) = layout.slot(0) else {
-        return false;
-    };
-    if data_child.row_count() != layout.row_count() {
-        return false;
-    }
-    collect_zoned_spans(&data_child, row_offset, out)
+        true
+    })
 }
 
 /// Opens one unsliced Vortex file and counts its `Zoned` layout spans for
@@ -3588,7 +3443,8 @@ async fn open_primary_col_zoned_header(
         return Ok(None);
     }
 
-    let Some((span_count, total_nzones)) = count_zoned_spans(&col_layout) else {
+    let Some((span_count, total_nzones)) = crate::vortex::evidence::count_zoned_spans(&col_layout)
+    else {
         return Ok(None);
     };
 
@@ -3613,7 +3469,7 @@ fn materialize_zoned_column_plan(header: OpenedZonedColumnHeader) -> Option<Open
         });
     };
     let mut spans = Vec::with_capacity(header.span_count);
-    if !collect_zoned_spans(&col_layout, 0, &mut spans) {
+    if !collect_zoned_spans(&col_layout, &mut spans) {
         return None;
     }
     let mut expected_cursor = 0_u64;

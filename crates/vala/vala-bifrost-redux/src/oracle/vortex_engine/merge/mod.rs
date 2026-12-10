@@ -27,6 +27,8 @@ use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
 
+use crate::oracle::memory::vec_growth_bytes_for;
+
 use self::radix::{
     RadixScatterDst, RadixScatterInput, ScatteredSlice, scatter_into_flat_slab,
     scatter_into_owned_buckets, scatter_into_radix_buckets_in_place, scatter_slice_into_flat_slab,
@@ -410,7 +412,11 @@ impl<K: GroupKey> FlatSlabScratch<K> {
     /// Returns heap bytes currently retained by this reusable flat-slab scratch.
     #[inline]
     fn allocated_bytes(&self) -> usize {
-        let flushed_bytes: usize = self.flushed.iter().map(FlushedPart::allocated_bytes).sum();
+        let flushed_bytes: usize = self
+            .flushed
+            .capacity()
+            .saturating_mul(size_of::<FlushedPart<K>>())
+            .saturating_add(self.flushed.iter().map(FlushedPart::allocated_bytes).sum());
         self.keys
             .capacity()
             .saturating_mul(size_of::<K>())
@@ -486,10 +492,15 @@ impl<K: GroupKey> FlatSlabScratch<K> {
 
         self.clear_flushed();
         if self.flushed.len() < num_buckets {
+            let growth = vec_growth_bytes_for(&self.flushed, num_buckets - self.flushed.len());
+            if growth > 0 {
+                accounting.try_grow_with(self.allocated_bytes().saturating_add(growth))?;
+            }
             self.flushed.resize_with(num_buckets, || FlushedPart {
                 keys: Vec::new(),
                 accs: Vec::new(),
             });
+            accounting.sync_with(self.allocated_bytes())?;
         }
 
         // 1. Exact 2-pass count + pre-reserve + scatter for pre-aggregated flushed chunks.
@@ -570,6 +581,10 @@ impl<K: GroupKey> FlatSlabScratch<K> {
                 accounting.release_drained(freed);
             }
             self.offsets.clear();
+            let offsets_growth = vec_growth_bytes_for(&self.offsets, num_buckets + 1);
+            if offsets_growth > 0 {
+                accounting.try_grow_with(self.allocated_bytes().saturating_add(offsets_growth))?;
+            }
             self.offsets.resize(num_buckets + 1, 0);
             accounting.sync_with(self.allocated_bytes())?;
             return Ok(());
@@ -589,7 +604,11 @@ impl<K: GroupKey> FlatSlabScratch<K> {
         } else {
             self.run_lens.capacity()
         };
-        let flushed_bytes: usize = self.flushed.iter().map(FlushedPart::allocated_bytes).sum();
+        let flushed_bytes: usize = self
+            .flushed
+            .capacity()
+            .saturating_mul(size_of::<FlushedPart<K>>())
+            .saturating_add(self.flushed.iter().map(FlushedPart::allocated_bytes).sum());
         let est_slab_bytes = keys_target_cap
             .saturating_mul(size_of::<K>())
             .saturating_add(rle_target_cap.saturating_mul(size_of::<u16>()))
@@ -811,15 +830,37 @@ struct LeafBucketExecutor<'a, 't, K: GroupKey> {
 }
 
 impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
-    /// Creates a new [`LeafBucketExecutor`] borrowing `table` for `ctx`.
-    fn new(ctx: &MergeContext<'a>, table: &'t mut MergeTable<K>) -> Self {
-        Self {
+    /// Creates a new [`LeafBucketExecutor`] borrowing `table` for `ctx`,
+    /// pre-admitting any initial [`StreamingTopK`] heap capacity against
+    /// `tracked` before allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving initial
+    /// Top-K heap capacity exceeds the task memory pool limit.
+    fn try_new(
+        ctx: &MergeContext<'a>,
+        table: &'t mut MergeTable<K>,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<Self> {
+        let topk_heap = ctx
+            .top_k
+            .map(|spec| {
+                StreamingTopK::<Option<K>>::try_new(
+                    spec,
+                    ctx.num_key_cols,
+                    ctx.aggs,
+                    tracked,
+                    base_bytes,
+                )
+            })
+            .transpose()?;
+        Ok(Self {
             table,
-            topk_heap: ctx
-                .top_k
-                .map(|spec| StreamingTopK::<Option<K>>::new(spec, ctx.num_key_cols, ctx.aggs)),
+            topk_heap,
             out_batches: Vec::new(),
-        }
+        })
     }
 
     /// Returns heap bytes currently retained by [`Self::topk_heap`].
@@ -1101,15 +1142,15 @@ fn execute_merge_partition_inner<K: GroupKey>(
 
     // Direct path for small partitions: single L2-resident table.
     if total_rows <= thresholds.direct {
-        let mut table = MergeTable::with_capacity(total_rows.min(16_384), aggs);
         let retained_worker_bytes = scratch
             .allocated_bytes()
             .saturating_add(reusable_table.allocated_bytes())
             .saturating_add(flat_slab.allocated_bytes());
-        tracked.sync(
-            table
-                .allocated_bytes()
-                .saturating_add(retained_worker_bytes),
+        let mut table = MergeTable::try_with_capacity(
+            total_rows.min(16_384),
+            aggs,
+            tracked,
+            retained_worker_bytes,
         )?;
         table.merge_chunks(
             inp.flushed,
@@ -1136,7 +1177,10 @@ fn execute_merge_partition_inner<K: GroupKey>(
 
     // Shared state for 1-pass (128/64/32) and 2-pass (16 -> 16) radix paths.
     reusable_table.clear();
-    let mut executor = LeafBucketExecutor::<K>::new(ctx, reusable_table);
+    let executor_base =
+        worker_retained_without_table().saturating_add(reusable_table.allocated_bytes());
+    let mut executor =
+        LeafBucketExecutor::<K>::try_new(ctx, reusable_table, tracked, executor_base)?;
 
     if let Some(null_accs) = null_group {
         if let Some(heap) = executor.topk_heap.as_mut() {
@@ -1426,7 +1470,7 @@ fn execute_merge_partition_inner<K: GroupKey>(
         .saturating_add(flat_slab.allocated_bytes());
     if let Some(heap) = executor.topk_heap {
         tracked.sync_exact(heap.allocated_bytes().saturating_add(worker_end_bytes))?;
-        let (top_keys, top_accs) = heap.finish();
+        let (top_keys, top_accs) = heap.finish(tracked, worker_end_bytes)?;
         let num_groups = top_keys.len();
         let key_arrays = decode_keys(&top_keys)?;
         let batches = build_output_batches(

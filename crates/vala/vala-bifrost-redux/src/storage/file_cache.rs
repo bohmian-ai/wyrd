@@ -33,10 +33,12 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, RwLock};
+#[cfg(test)]
+use std::sync::{Condvar, Mutex};
 
 use datafusion::execution::memory_pool::MemoryReservation;
+#[cfg(test)]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
@@ -48,9 +50,7 @@ use vortex::buffer::{Alignment, ByteBuffer};
 use wyrd_spec::DataTenantId;
 
 use crate::resources::{MetadataReservation, OracleMetadataResources};
-
-/// Bounded poll interval for synchronous cancellation-aware single-flight waits.
-const SYNC_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(2);
+use crate::storage::single_flight::{SingleFlightCancelled, SingleFlightGate};
 
 /// Maximum eviction rounds attempted when retrying `MemoryPool::try_reserve_metadata`
 /// against an exhausted shared pool.
@@ -1151,150 +1151,11 @@ impl CacheEntryValue for ConditionEntry {
     }
 }
 
-/// Internal outcome of waiting on an [`InFlightSlot`].
-enum SingleFlightWaitOutcome {
-    /// Leader admitted an entry into the cache.
-    Cached(UnifiedCacheValue),
-    /// Leader aborted, failed, or fell back uncached.
-    Aborted,
-    /// Caller's cancellation token fired before the leader settled.
-    Cancelled,
-}
-
 /// Shared synchronization slot for single-flight coalescing of one key.
-struct InFlightSlot {
-    /// State protected by `state` mutex and signalled via `ready_condvar` and
-    /// `ready_notify`.
-    state: Mutex<InFlightState>,
-    /// Condition variable woken for synchronous waiters when the leader
-    /// settles or aborts.
-    ready_condvar: Condvar,
-    /// Async notification woken for async waiters when the leader settles or
-    /// aborts.
-    ready_notify: Notify,
-}
-
-/// Lifecycle state of an in-flight single-flight computation.
-enum InFlightState {
-    /// Leader is actively reserving/computing.
-    Pending,
-    /// Leader admitted an entry into the cache.
-    Cached(UnifiedCacheValue),
-    /// Leader fell back to uncached or failed; waiter should retry or compute.
-    Aborted,
-}
-
-impl InFlightSlot {
-    /// Creates a new pending slot.
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(InFlightState::Pending),
-            ready_condvar: Condvar::new(),
-            ready_notify: Notify::new(),
-        }
-    }
-
-    /// Resolves the slot with a cached entry and wakes all sync and async
-    /// waiters.
-    fn finish_cached(&self, entry: UnifiedCacheValue) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = InFlightState::Cached(entry);
-        self.ready_condvar.notify_all();
-        self.ready_notify.notify_waiters();
-    }
-
-    /// Marks the slot aborted (error, panic, or refusal) and wakes all sync
-    /// and async waiters.
-    fn finish_aborted(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*guard, InFlightState::Pending) {
-            *guard = InFlightState::Aborted;
-            self.ready_condvar.notify_all();
-            self.ready_notify.notify_waiters();
-        }
-    }
-
-    /// Waits synchronously until the leader finishes or `cancel` fires.
-    ///
-    /// When `cancel` is `Some`, bounds each condvar wait by
-    /// [`SYNC_CANCEL_POLL_INTERVAL`] so an aborted query wakes promptly without
-    /// hanging on a slow leader while still waking immediately on leader
-    /// completion.
-    fn wait_sync(&self, cancel: Option<&CancellationToken>) -> SingleFlightWaitOutcome {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            match &*guard {
-                InFlightState::Pending => {
-                    if let Some(token) = cancel {
-                        if token.is_cancelled() {
-                            return SingleFlightWaitOutcome::Cancelled;
-                        }
-                        let (next_guard, _) = self
-                            .ready_condvar
-                            .wait_timeout(guard, SYNC_CANCEL_POLL_INTERVAL)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard = next_guard;
-                    } else {
-                        guard = self
-                            .ready_condvar
-                            .wait(guard)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    }
-                }
-                InFlightState::Cached(entry) => {
-                    return SingleFlightWaitOutcome::Cached(entry.clone());
-                }
-                InFlightState::Aborted => return SingleFlightWaitOutcome::Aborted,
-            }
-        }
-    }
-
-    /// Waits asynchronously until the leader finishes or `cancel` fires.
-    ///
-    /// Enables the [`Notify`] registration before inspecting `self.state` so
-    /// no leader wakeup can be lost between state check and await.
-    async fn wait_async(&self, cancel: Option<&CancellationToken>) -> SingleFlightWaitOutcome {
-        loop {
-            let notified = self.ready_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let guard = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match &*guard {
-                    InFlightState::Cached(entry) => {
-                        return SingleFlightWaitOutcome::Cached(entry.clone());
-                    }
-                    InFlightState::Aborted => return SingleFlightWaitOutcome::Aborted,
-                    InFlightState::Pending => {}
-                }
-            }
-            if let Some(token) = cancel {
-                if token.is_cancelled() {
-                    return SingleFlightWaitOutcome::Cancelled;
-                }
-                tokio::select! {
-                    biased;
-                    () = token.cancelled() => return SingleFlightWaitOutcome::Cancelled,
-                    () = notified => {}
-                }
-            } else {
-                notified.await;
-            }
-        }
-    }
-}
+///
+/// Resolves to `Some(entry)` when the leader admits an entry into the cache, or
+/// `None` when the leader aborts, fails, or falls back uncached.
+type InFlightSlot = SingleFlightGate<Option<UnifiedCacheValue>>;
 
 /// RAII drop guard ensuring an in-flight key and its reserved `in_flight_bytes`
 /// are always removed from the unified cache and waiters are always woken, even
@@ -1350,7 +1211,7 @@ impl InFlightGuard<'_> {
                 self.reserved_in_flight_bytes = 0;
             }
         }
-        self.slot.finish_cached(entry);
+        self.slot.resolve(Some(entry));
     }
 }
 
@@ -1373,7 +1234,7 @@ impl Drop for InFlightGuard<'_> {
                     self.reserved_in_flight_bytes = 0;
                 }
             }
-            self.slot.finish_aborted();
+            self.slot.resolve(None);
         }
     }
 }
@@ -2154,14 +2015,14 @@ impl ImmutableFileCache {
                 if let Some(hook) = self.flight_pause(kind) {
                     hook.record_waiter();
                 }
-                match slot.wait_sync(cancel) {
-                    SingleFlightWaitOutcome::Cached(val) => {
+                match slot.wait(cancel) {
+                    Ok(Some(val)) => {
                         if let Some(typed) = V::from_unified_value(val) {
                             return Ok(CacheAdmissionOutcome::Cached(typed));
                         }
                     }
-                    SingleFlightWaitOutcome::Aborted => {}
-                    SingleFlightWaitOutcome::Cancelled => {
+                    Ok(None) => {}
+                    Err(SingleFlightCancelled) => {
                         return Err(CacheAdmissionError::Cancelled);
                     }
                 }
@@ -2292,13 +2153,13 @@ impl ImmutableFileCache {
                     hook.record_waiter();
                 }
                 match slot.wait_async(cancel).await {
-                    SingleFlightWaitOutcome::Cached(val) => {
+                    Ok(Some(val)) => {
                         if let Some(typed) = V::from_unified_value(val) {
                             return Ok(CacheAdmissionOutcome::Cached(typed));
                         }
                     }
-                    SingleFlightWaitOutcome::Aborted => {}
-                    SingleFlightWaitOutcome::Cancelled => {
+                    Ok(None) => {}
+                    Err(SingleFlightCancelled) => {
                         return Err(CacheAdmissionError::Cancelled);
                     }
                 }

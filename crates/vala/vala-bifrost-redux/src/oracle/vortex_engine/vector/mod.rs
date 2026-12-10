@@ -23,6 +23,7 @@ use vortex::array::arrays::struct_::StructArrayExt as _;
 use vortex::array::arrays::{
     Chunked, Constant, Dict, Extension, PrimitiveArray, RunEnd, Slice, StructArray,
 };
+use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::{DType, PType};
@@ -43,8 +44,8 @@ pub(crate) use self::dictionary::{CachedStrDict, DictValuesCache};
 pub(crate) use self::packing::{PackColMode, pack_fixed_col_into_u128};
 pub(crate) use self::read::{
     col_is_valid_row, read_arrow_bytes, read_f64_col_row, read_i64_col_row, read_str_col_row,
-    read_u64_col_row, resolve_f64_segment, resolve_i64_segment, resolve_str_segment,
-    resolve_u64_segment, resolve_valid_segment, visit_dict_codes,
+    read_u64_col_row, resolve_arrow_dict_entry, resolve_f64_segment, resolve_i64_segment,
+    resolve_str_segment, resolve_u64_segment, resolve_valid_segment, visit_dict_codes,
 };
 use self::read::{find_run_end_index, read_prim_code};
 
@@ -405,7 +406,7 @@ fn is_streamable_packed_int(arr: &VortexArrayRef) -> bool {
 
 /// Unwraps a primitive-backed `vortex.ext` array (e.g., `vortex.date` or
 /// `vortex.timestamp`) to its primitive storage array when possible.
-fn unwrap_prim_extension(mut array: VortexArrayRef) -> VortexArrayRef {
+pub(crate) fn unwrap_prim_extension(mut array: VortexArrayRef) -> VortexArrayRef {
     while let Some(ext) = array.as_opt::<Extension>() {
         let storage = ext.storage_array().clone();
         if storage.dtype().is_primitive() {
@@ -415,6 +416,27 @@ fn unwrap_prim_extension(mut array: VortexArrayRef) -> VortexArrayRef {
         }
     }
     array
+}
+
+/// Slices a [`Validity`] to `start..start + len` without allocating for
+/// `NonNullable`, `AllValid`, or `AllInvalid`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if Vortex validity slicing fails.
+pub(crate) fn slice_validity(
+    validity: &Validity,
+    start: usize,
+    len: usize,
+) -> DataFusionResult<Validity> {
+    match validity {
+        Validity::NonNullable => Ok(Validity::NonNullable),
+        Validity::AllValid => Ok(Validity::AllValid),
+        Validity::AllInvalid => Ok(Validity::AllInvalid),
+        Validity::Array(_) => validity
+            .slice(start..start + len)
+            .map_err(|e| DataFusionError::External(Box::new(e))),
+    }
 }
 
 /// Peels a [`VortexScanBatch`] once at ingestion into common-refinement
@@ -449,10 +471,10 @@ pub(crate) fn peel_scan_batch(
                 return Ok(Vec::new());
             }
             let mut outer_slices = Vec::new();
-            peel_chunked_and_slice(&chunk, 0, chunk.len(), &mut outer_slices);
+            peel_chunked_and_slice(&chunk, 0, chunk.len(), 0, &mut outer_slices);
 
             let mut segments = Vec::with_capacity(outer_slices.len());
-            for (leaf, base_off, base_len) in outer_slices {
+            for (leaf, base_off, base_len, _) in outer_slices {
                 if base_len == 0 {
                     continue;
                 }
@@ -468,7 +490,7 @@ pub(crate) fn peel_scan_batch(
                     continue;
                 }
 
-                let mut col_runs: Vec<Vec<(VortexArrayRef, usize, usize)>> =
+                let mut col_runs: Vec<Vec<(VortexArrayRef, usize, usize, usize)>> =
                     Vec::with_capacity(needed_cols.len());
                 for &col_idx in needed_cols {
                     let mut runs = Vec::new();
@@ -476,6 +498,7 @@ pub(crate) fn peel_scan_batch(
                         struct_arr.unmasked_field(col_idx),
                         base_off,
                         base_len,
+                        0,
                         &mut runs,
                     );
                     col_runs.push(runs);
@@ -486,7 +509,7 @@ pub(crate) fn peel_scan_batch(
                 boundaries.push(base_len);
                 for runs in &col_runs {
                     let mut pos = 0usize;
-                    for &(_, _, rlen) in runs {
+                    for &(_, _, rlen, _) in runs {
                         pos += rlen;
                         boundaries.push(pos);
                     }
@@ -503,7 +526,7 @@ pub(crate) fn peel_scan_batch(
                     let mut seg_cols = Vec::with_capacity(needed_cols.len());
                     for (ci, runs) in col_runs.iter().enumerate() {
                         let (run_idx, run_consumed) = &mut cursors[ci];
-                        let (arr_ref, run_off, run_len) = &runs[*run_idx];
+                        let (arr_ref, run_off, run_len, _) = &runs[*run_idx];
                         let col =
                             build_vortex_column(arr_ref, *run_off + *run_consumed, seg_len, ctx)?;
                         seg_cols.push(col);
@@ -524,25 +547,33 @@ pub(crate) fn peel_scan_batch(
     }
 }
 
-/// Recursively peels `vortex.chunked` and `vortex.slice` wrappers over window
-/// `[offset..offset + len]` without ever calling `VortexArray::slice()`.
-fn peel_chunked_and_slice(
+/// Recursively peels `vortex.shared`, `vortex.chunked`, and `vortex.slice`
+/// wrappers over window `offset..offset + len` into
+/// `(leaf_array, leaf_offset, span_len, local_start)` tuples without calling
+/// `VortexArray::slice()` or allocating intermediate vectors.
+pub(crate) fn peel_chunked_and_slice(
     arr: &VortexArrayRef,
     offset: usize,
     len: usize,
-    out: &mut Vec<(VortexArrayRef, usize, usize)>,
+    local_start: usize,
+    out: &mut Vec<(VortexArrayRef, usize, usize, usize)>,
 ) {
     if len == 0 {
         return;
     }
+    if let Some(shared) = arr.as_opt::<Shared>() {
+        peel_chunked_and_slice(shared.current_array_ref(), offset, len, local_start, out);
+        return;
+    }
     if let Some(sliced) = arr.as_opt::<Slice>() {
         let range = sliced.slice_range();
-        peel_chunked_and_slice(sliced.child(), range.start + offset, len, out);
+        peel_chunked_and_slice(sliced.child(), range.start + offset, len, local_start, out);
         return;
     }
     if let Some(chunked) = arr.as_opt::<Chunked>() {
         let mut remaining = len;
         let mut skip = offset;
+        let mut cur_local = local_start;
         for chunk in chunked.iter_chunks() {
             let clen = chunk.len();
             if skip >= clen {
@@ -550,16 +581,17 @@ fn peel_chunked_and_slice(
                 continue;
             }
             let take = remaining.min(clen - skip);
-            peel_chunked_and_slice(chunk, skip, take, out);
+            peel_chunked_and_slice(chunk, skip, take, cur_local, out);
             skip = 0;
             remaining -= take;
+            cur_local += take;
             if remaining == 0 {
                 break;
             }
         }
         return;
     }
-    out.push((arr.clone(), offset, len));
+    out.push((arr.clone(), offset, len, local_start));
 }
 
 /// Converts one peeled Vortex leaf array window `(offset, len)` into a [`VortexColumn`].
@@ -708,4 +740,83 @@ fn build_vortex_column(
         offset,
         len,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex::array::arrays::{ChunkedArray, PrimitiveArray, SliceArray};
+    use vortex::array::validity::Validity;
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    use vortex::layout::arrays::shared::Shared;
+    use vortex::session::VortexSession;
+
+    use super::{peel_chunked_and_slice, slice_validity, unwrap_shared};
+
+    #[test]
+    fn unwrap_shared_peels_nested_wrappers() {
+        let base = PrimitiveArray::from_iter([10_i32, 20, 30]).into_array();
+        let once = Shared::new(base).into_array();
+        let twice = Shared::new(once).into_array();
+
+        let unwrapped = unwrap_shared(twice);
+        assert!(unwrapped.as_opt::<Shared>().is_none());
+        assert_eq!(unwrapped.len(), 3);
+    }
+
+    #[test]
+    fn peel_chunked_and_slice_preserves_offsets_and_local_starts() {
+        let c0 = PrimitiveArray::from_iter([0_i32, 1, 2, 3]).into_array();
+        let c1 = Shared::new(PrimitiveArray::from_iter([4_i32, 5, 6]).into_array()).into_array();
+        let c2 = PrimitiveArray::from_iter([7_i32, 8, 9, 10]).into_array();
+        let chunked = ChunkedArray::try_new(
+            vec![c0, c1, c2],
+            vortex::dtype::DType::Primitive(
+                vortex::dtype::PType::I32,
+                vortex::dtype::Nullability::NonNullable,
+            ),
+        )
+        .expect("chunked")
+        .into_array();
+        let sliced = SliceArray::new(chunked, 2..9).into_array();
+        let wrapped = Shared::new(sliced).into_array();
+
+        let mut spans = Vec::new();
+        // Window [1..6) of the sliced array corresponds to [3..8) of the chunked array:
+        // c0[3..4) (len 1, local 10), c1[0..3) (len 3, local 11), c2[0..1) (len 1, local 14).
+        peel_chunked_and_slice(&wrapped, 1, 5, 10, &mut spans);
+        assert_eq!(spans.len(), 3);
+        assert_eq!((spans[0].1, spans[0].2, spans[0].3), (3, 1, 10));
+        assert_eq!((spans[1].1, spans[1].2, spans[1].3), (0, 3, 11));
+        assert_eq!((spans[2].1, spans[2].2, spans[2].3), (0, 1, 14));
+        assert!(spans[1].0.as_opt::<Shared>().is_none());
+
+        // Zero-length window appends nothing and preserves existing buffer contents.
+        peel_chunked_and_slice(&wrapped, 0, 0, 0, &mut spans);
+        assert_eq!(spans.len(), 3);
+    }
+
+    #[test]
+    fn slice_validity_handles_fast_and_bitmap_variants() {
+        assert!(matches!(
+            slice_validity(&Validity::NonNullable, 1, 2).expect("non-nullable"),
+            Validity::NonNullable
+        ));
+        assert!(matches!(
+            slice_validity(&Validity::AllValid, 1, 2).expect("all-valid"),
+            Validity::AllValid
+        ));
+        assert!(matches!(
+            slice_validity(&Validity::AllInvalid, 1, 2).expect("all-invalid"),
+            Validity::AllInvalid
+        ));
+
+        let bitmap = Validity::from_iter([true, false, true, true, false]);
+        let sliced = slice_validity(&bitmap, 1, 3).expect("bitmap slice");
+        let session = VortexSession::empty();
+        let mut ctx = session.create_execution_ctx();
+        let mask = sliced.execute_mask(3, &mut ctx).expect("mask");
+        assert!(!mask.value(0));
+        assert!(mask.value(1));
+        assert!(mask.value(2));
+    }
 }

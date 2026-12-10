@@ -27,7 +27,9 @@
 //!   columns for the segment and evaluates `expr.evaluate(&batch)` directly.
 
 use std::any::Any;
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(test)]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{
     Array as _, ArrayRef, BinaryArray, BinaryViewArray, ByteView, LargeBinaryArray,
@@ -43,6 +45,7 @@ use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::{PrimitiveArray, VarBinView, VarBinViewArray};
 use vortex::array::builders::{ArrayBuilder as _, VarBinViewBuilder};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
@@ -457,15 +460,17 @@ struct DictEvalRegistryState {
     /// Each entry retains its own [`MemoryReservation`] moved directly from
     /// evaluation so retained bytes are never briefly freed and re-acquired.
     entries: Vec<(DictEvalKey, Arc<CachedEvalResult>, MemoryReservation)>,
-    /// Keys currently owned by one in-flight evaluating worker.
-    in_flight: Vec<DictEvalKey>,
+    /// Keys currently owned by one in-flight evaluating worker, paired with
+    /// their per-key single-flight completion gate.
+    in_flight: Vec<(DictEvalKey, Arc<crate::storage::SingleFlightGate>)>,
     /// Cached unpacked [`CompressedOnPairDict`]s keyed by `source_values` pointer identity,
     /// shared across `PrefixDelimExtract` and lazy `MIN`/`MAX` so each `OnPair`
     /// dictionary's BitPacked codes are unpacked at most once per query (and reused
     /// across queries via [`DecodedOnPairCache`]).
     onpair_views: Vec<(VortexArrayRef, Arc<CompressedOnPairDict>)>,
-    /// Source `OnPair` arrays currently being unpacked by one worker.
-    in_flight_onpair: Vec<VortexArrayRef>,
+    /// Source `OnPair` arrays currently being unpacked by one worker, paired
+    /// with their per-key single-flight completion gate.
+    in_flight_onpair: Vec<(VortexArrayRef, Arc<crate::storage::SingleFlightGate>)>,
     /// Unique retained `source_values` handles whose `nbytes()` have been charged
     /// to [`Self::reservation`] so staged-reader dictionaries are never retained
     /// uncharged across Phase 1.
@@ -473,14 +478,34 @@ struct DictEvalRegistryState {
     /// Shared memory reservation accounting for all cached dictionary evaluation
     /// results and unique retained source dictionaries.
     reservation: MemoryReservation,
-    /// Number of threads currently parked inside `flight_done.wait` (test-only
-    /// deterministic synchronization hook).
+    /// Number of threads currently parked waiting on a single-flight gate
+    /// (test-only deterministic synchronization hook).
     #[cfg(test)]
     waiters: usize,
 }
 
+/// Test-only RAII guard decrementing [`DictEvalRegistryState::waiters`] when a
+/// parked waiter resumes, cancels, or unwinds.
+#[cfg(test)]
+struct WaiterCountGuard<'a> {
+    /// Owning registry mutex.
+    inner: &'a Mutex<DictEvalRegistryState>,
+}
+
+#[cfg(test)]
+impl Drop for WaiterCountGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.waiters = guard.waiters.saturating_sub(1);
+    }
+}
+
 /// RAII guard removing a key from [`DictEvalRegistryState::in_flight`] and
-/// waking waiting peers if the owning evaluation exits via error or panic.
+/// completing its [`crate::storage::SingleFlightGate`] on scope exit (success,
+/// error, cancellation, or panic).
 struct InFlightGuard<'a> {
     /// Owning registry.
     registry: &'a SharedDictEvalRegistry,
@@ -488,53 +513,58 @@ struct InFlightGuard<'a> {
     source_values: VortexArrayRef,
     /// Expression index of the in-flight key.
     expr_idx: usize,
-    /// Set to `false` once the normal completion path releases the slot.
-    active: bool,
+    /// Shared completion gate waited on by peers.
+    gate: Arc<crate::storage::SingleFlightGate>,
+    /// Set to `true` once the normal completion path already removed the slot
+    /// under `registry.inner`.
+    removed: bool,
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        if !self.active {
-            return;
+        if !self.removed {
+            let mut guard = self
+                .registry
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight.retain(|(k, g)| {
+                !(k.matches(&self.source_values, self.expr_idx) && Arc::ptr_eq(g, &self.gate))
+            });
         }
-        let mut guard = self
-            .registry
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .in_flight
-            .retain(|k| !k.matches(&self.source_values, self.expr_idx));
-        self.registry.flight_done.notify_all();
+        self.gate.complete();
     }
 }
 
 /// RAII guard removing a `source_values` entry from
-/// [`DictEvalRegistryState::in_flight_onpair`] and waking waiting peers if
-/// unpacking exits via error or panic.
+/// [`DictEvalRegistryState::in_flight_onpair`] and completing its
+/// [`crate::storage::SingleFlightGate`] on scope exit (success, error,
+/// cancellation, or panic).
 struct OnPairFlightGuard<'a> {
     /// Owning registry.
     registry: &'a SharedDictEvalRegistry,
     /// Source array currently held in `in_flight_onpair`.
     source_values: VortexArrayRef,
-    /// Set to `false` once the normal completion path releases the slot.
-    active: bool,
+    /// Shared completion gate waited on by peers.
+    gate: Arc<crate::storage::SingleFlightGate>,
+    /// Set to `true` once the normal completion path already removed the slot
+    /// under `registry.inner`.
+    removed: bool,
 }
 
 impl Drop for OnPairFlightGuard<'_> {
     fn drop(&mut self) {
-        if !self.active {
-            return;
+        if !self.removed {
+            let mut guard = self
+                .registry
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight_onpair.retain(|(src, g)| {
+                !(VortexArrayRef::ptr_eq(src, &self.source_values) && Arc::ptr_eq(g, &self.gate))
+            });
         }
-        let mut guard = self
-            .registry
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .in_flight_onpair
-            .retain(|src| !VortexArrayRef::ptr_eq(src, &self.source_values));
-        self.registry.flight_done.notify_all();
+        self.gate.complete();
     }
 }
 
@@ -542,21 +572,21 @@ impl Drop for OnPairFlightGuard<'_> {
 /// evaluation results, keyed by `(VortexArrayRef::ptr_eq, expr_idx)`.
 ///
 /// At most one concurrent worker evaluates `(source_values, expr_idx)` at a
-/// time while peers wait on [`Self::flight_done`] without holding the registry
-/// mutex. On fallback (`Ok(None)`) or error, waiting peers re-enter the lock
-/// loop so at most one peer can become the next evaluator — never splitting
-/// flights or duplicating entries/reservations.
+/// time while peers wait on a per-key [`crate::storage::SingleFlightGate`]
+/// without holding the registry mutex. On fallback (`Ok(None)`) or error,
+/// waiting peers re-enter the lock loop so at most one peer can become the
+/// next evaluator — never splitting flights or duplicating entries/reservations.
 pub(crate) struct SharedDictEvalRegistry {
     /// Query execution memory pool used to pre-charge newly allocated Arrow
     /// dictionary input descriptors (such as `Utf8View` `BinaryView` buffers).
     pool: Arc<dyn MemoryPool>,
     /// Optional node-wide LRU cache of immutable unpacked [`CompressedOnPairDict`]s.
     onpair_cache: Option<Arc<DecodedOnPairCache>>,
-    /// Mutex-protected entry table, in-flight set, retained sources, and reservation.
+    /// Optional query-attempt cancellation token checked on single-flight waits.
+    cancellation: Option<CancellationToken>,
+    /// Mutex-protected entry table, in-flight gates, retained sources, and reservation.
     inner: Mutex<DictEvalRegistryState>,
-    /// Condition variable signaled whenever an in-flight evaluation completes or aborts.
-    flight_done: Condvar,
-    /// Test-only condition variable signaled whenever a peer parks in `flight_done.wait`.
+    /// Test-only condition variable signaled whenever a peer parks on a gate.
     #[cfg(test)]
     waiter_arrived: Condvar,
 }
@@ -581,6 +611,7 @@ impl SharedDictEvalRegistry {
         Self {
             pool: Arc::clone(pool),
             onpair_cache,
+            cancellation: None,
             inner: Mutex::new(DictEvalRegistryState {
                 entries: Vec::new(),
                 in_flight: Vec::new(),
@@ -591,10 +622,18 @@ impl SharedDictEvalRegistry {
                 #[cfg(test)]
                 waiters: 0,
             }),
-            flight_done: Condvar::new(),
             #[cfg(test)]
             waiter_arrived: Condvar::new(),
         }
+    }
+
+    /// Attaches the executing query attempt's [`CancellationToken`] so
+    /// single-flight waiters abort promptly on cancellation without starting
+    /// duplicate work.
+    #[must_use]
+    pub(crate) fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = Some(cancellation);
+        self
     }
 
     /// Blocks until at least `target` threads are parked waiting on an in-flight
@@ -677,26 +716,45 @@ impl SharedDictEvalRegistry {
     /// Single-flight lookup-or-evaluate for `(source_values, expr_idx)`.
     ///
     /// At most one concurrent worker executes `build` for a given key while
-    /// peers wait on [`Self::flight_done`] (never holding the registry mutex
-    /// during evaluation). Returning `Ok(None)` from `build` signals a fallible
-    /// expression fallback without caching a result; waiting peers then re-check
-    /// the registry under lock so flights never split.
+    /// peers wait on its [`crate::storage::SingleFlightGate`] (never holding
+    /// the registry mutex during evaluation). Returning `Ok(None)` from `build`
+    /// signals a fallible expression fallback without caching a result; waiting
+    /// peers then re-check the registry under lock so flights never split.
     ///
     /// # Errors
     ///
     /// Returns any error produced by `build`, [`DataFusionError::ResourcesExhausted`]
-    /// if reserving memory fails, or [`DataFusionError::Execution`] on lock poisoning.
+    /// if reserving memory fails, or [`DataFusionError::Execution`] on
+    /// cancellation or lock poisoning.
+    #[cfg(test)]
     pub(crate) fn get_or_eval(
         &self,
         source_values: &VortexArrayRef,
         expr_idx: usize,
         build: impl FnOnce(&mut MemoryReservation) -> DataFusionResult<Option<CachedEvalResult>>,
     ) -> DataFusionResult<Option<Arc<CachedEvalResult>>> {
-        {
-            let mut guard = self.inner.lock().map_err(|_| {
-                DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
-            })?;
-            loop {
+        self.get_or_eval_with_cancel(source_values, expr_idx, self.cancellation.as_ref(), build)
+    }
+
+    /// Cancellation-aware implementation of [`Self::get_or_eval`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by `build`, [`DataFusionError::ResourcesExhausted`]
+    /// if reserving memory fails, or [`DataFusionError::Execution`] on
+    /// cancellation or lock poisoning.
+    fn get_or_eval_with_cancel(
+        &self,
+        source_values: &VortexArrayRef,
+        expr_idx: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce(&mut MemoryReservation) -> DataFusionResult<Option<CachedEvalResult>>,
+    ) -> DataFusionResult<Option<Arc<CachedEvalResult>>> {
+        let gate = loop {
+            let wait_gate = {
+                let mut guard = self.inner.lock().map_err(|_| {
+                    DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+                })?;
                 if let Some((_, existing, _)) = guard
                     .entries
                     .iter()
@@ -704,50 +762,64 @@ impl SharedDictEvalRegistry {
                 {
                     return Ok(Some(Arc::clone(existing)));
                 }
-                if !guard
+                if let Some(existing_gate) = guard
                     .in_flight
                     .iter()
-                    .any(|k| k.matches(source_values, expr_idx))
+                    .find(|(k, _)| k.matches(source_values, expr_idx))
+                    .map(|(_, g)| Arc::clone(g))
                 {
-                    guard.in_flight.push(DictEvalKey {
-                        source_values: source_values.clone(),
-                        expr_idx,
-                    });
-                    break;
+                    #[cfg(test)]
+                    {
+                        guard.waiters += 1;
+                        self.waiter_arrived.notify_all();
+                    }
+                    Some(existing_gate)
+                } else {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(DataFusionError::Execution(
+                            "dictionary evaluation cancelled".to_owned(),
+                        ));
+                    }
+                    let new_gate = Arc::new(crate::storage::SingleFlightGate::new());
+                    guard.in_flight.push((
+                        DictEvalKey {
+                            source_values: source_values.clone(),
+                            expr_idx,
+                        },
+                        Arc::clone(&new_gate),
+                    ));
+                    break new_gate;
                 }
+            };
+            if let Some(peer_gate) = wait_gate {
                 #[cfg(test)]
-                {
-                    guard.waiters += 1;
-                    self.waiter_arrived.notify_all();
-                }
-                guard = self.flight_done.wait(guard).map_err(|_| {
-                    DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+                let _waiter_guard = WaiterCountGuard { inner: &self.inner };
+                peer_gate.wait(cancel).map_err(|_| {
+                    DataFusionError::Execution("dictionary evaluation cancelled".to_owned())
                 })?;
-                #[cfg(test)]
-                {
-                    guard.waiters -= 1;
-                }
             }
-        }
+        };
 
         let mut flight_guard = InFlightGuard {
             registry: self,
             source_values: source_values.clone(),
             expr_idx,
-            active: true,
+            gate: Arc::clone(&gate),
+            removed: false,
         };
 
         let mut eval_reservation = self.new_eval_scratch_reservation();
         let built = build(&mut eval_reservation);
 
+        // Publish the entry and remove `in_flight` under `self.inner` BEFORE
+        // `flight_guard` drops and wakes waiting peers via `gate.complete()`.
         let mut guard = self.inner.lock().map_err(|_| {
             DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
         })?;
         guard
             .in_flight
-            .retain(|k| !k.matches(source_values, expr_idx));
-        flight_guard.active = false;
-        self.flight_done.notify_all();
+            .retain(|(k, g)| !(k.matches(source_values, expr_idx) && Arc::ptr_eq(g, &gate)));
+        flight_guard.removed = true;
 
         match built? {
             Some(result) => {
@@ -804,7 +876,8 @@ impl SharedDictEvalRegistry {
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if unpacking fails, reserving memory
-    /// exceeds the pool limit, or the registry mutex is poisoned.
+    /// exceeds the pool limit, cancellation fires while waiting, or the
+    /// registry mutex is poisoned.
     pub(crate) fn get_or_build_onpair_view(
         &self,
         source_values: &VortexArrayRef,
@@ -813,11 +886,12 @@ impl SharedDictEvalRegistry {
         if source_values.as_opt::<OnPair>().is_none() {
             return Ok(None);
         }
-        {
-            let mut guard = self.inner.lock().map_err(|_| {
-                DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
-            })?;
-            loop {
+        let cancel = self.cancellation.as_ref();
+        let gate = loop {
+            let wait_gate = {
+                let mut guard = self.inner.lock().map_err(|_| {
+                    DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+                })?;
                 if let Some((_, existing)) = guard
                     .onpair_views
                     .iter()
@@ -825,24 +899,37 @@ impl SharedDictEvalRegistry {
                 {
                     return Ok(Some(Arc::clone(existing)));
                 }
-                if !guard
+                if let Some((_, existing_gate)) = guard
                     .in_flight_onpair
                     .iter()
-                    .any(|src| VortexArrayRef::ptr_eq(src, source_values))
+                    .find(|(src, _)| VortexArrayRef::ptr_eq(src, source_values))
                 {
-                    guard.in_flight_onpair.push(source_values.clone());
-                    break;
+                    Some(Arc::clone(existing_gate))
+                } else {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(DataFusionError::Execution(
+                            "dictionary evaluation cancelled".to_owned(),
+                        ));
+                    }
+                    let new_gate = Arc::new(crate::storage::SingleFlightGate::new());
+                    guard
+                        .in_flight_onpair
+                        .push((source_values.clone(), Arc::clone(&new_gate)));
+                    break new_gate;
                 }
-                guard = self.flight_done.wait(guard).map_err(|_| {
-                    DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+            };
+            if let Some(peer_gate) = wait_gate {
+                peer_gate.wait(cancel).map_err(|_| {
+                    DataFusionError::Execution("dictionary evaluation cancelled".to_owned())
                 })?;
             }
-        }
+        };
 
         let mut flight_guard = OnPairFlightGuard {
             registry: self,
             source_values: source_values.clone(),
-            active: true,
+            gate: Arc::clone(&gate),
+            removed: false,
         };
 
         let built = if let Some(cache) = &self.onpair_cache {
@@ -851,14 +938,15 @@ impl SharedDictEvalRegistry {
             CompressedOnPairDict::try_new(source_values, ctx).map(|o| o.map(Arc::new))
         };
 
+        // Publish the view and remove `in_flight_onpair` under `self.inner`
+        // BEFORE `flight_guard` drops and wakes waiting peers via `gate.complete()`.
         let mut guard = self.inner.lock().map_err(|_| {
             DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
         })?;
-        guard
-            .in_flight_onpair
-            .retain(|src| !VortexArrayRef::ptr_eq(src, source_values));
-        flight_guard.active = false;
-        self.flight_done.notify_all();
+        guard.in_flight_onpair.retain(|(src, g)| {
+            !(VortexArrayRef::ptr_eq(src, source_values) && Arc::ptr_eq(g, &gate))
+        });
+        flight_guard.removed = true;
 
         match built? {
             Some(arc) => {
@@ -1269,25 +1357,32 @@ fn eval_computed_col(
             let allow_full_dict = spec.native_kernel.is_some()
                 || dict_len <= 256
                 || cumulative_rows.saturating_mul(8) >= dict_len;
+            let cancel = eval_ctx.shared_eval.cancellation.as_ref().or_else(|| {
+                eval_ctx
+                    .shared_dicts
+                    .and_then(SharedBorrowedDictRegistry::cancellation)
+            });
             if allow_full_dict
-                && let Some(eval_res) =
-                    eval_ctx
-                        .shared_eval
-                        .get_or_eval(values, expr_idx, |eval_reservation| {
-                            let env = DictEvalEnv {
-                                shared_eval: eval_ctx.shared_eval,
-                                shared_dicts: eval_ctx.shared_dicts,
-                                session: eval_ctx.session,
-                            };
-                            try_eval_on_dict_values(
-                                values,
-                                spec,
-                                eval_ctx.cache,
-                                &env,
-                                eval_reservation,
-                                eval_ctx.ctx,
-                            )
-                        })?
+                && let Some(eval_res) = eval_ctx.shared_eval.get_or_eval_with_cancel(
+                    values,
+                    expr_idx,
+                    cancel,
+                    |eval_reservation| {
+                        let env = DictEvalEnv {
+                            shared_eval: eval_ctx.shared_eval,
+                            shared_dicts: eval_ctx.shared_dicts,
+                            session: eval_ctx.session,
+                        };
+                        try_eval_on_dict_values(
+                            values,
+                            spec,
+                            eval_ctx.cache,
+                            &env,
+                            eval_reservation,
+                            eval_ctx.ctx,
+                        )
+                    },
+                )?
             {
                 eval_ctx
                     .cache
@@ -4500,5 +4595,70 @@ mod tests {
         assert_eq!(tight_pool.reserved(), 0);
 
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn shared_dict_eval_registry_waiter_wakes_on_cancellation() {
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let cancel = CancellationToken::new();
+        let registry =
+            Arc::new(SharedDictEvalRegistry::new(&pool).with_cancellation(cancel.clone()));
+        let dict_vals = VarBinViewArray::from_iter_str(["alpha", "beta"]).into_array();
+
+        let leader_entered = Arc::new(Barrier::new(2));
+        let release_leader = Arc::new(Barrier::new(2));
+
+        let reg_leader = Arc::clone(&registry);
+        let vals_leader = dict_vals.clone();
+        let entered_leader = Arc::clone(&leader_entered);
+        let release_leader_clone = Arc::clone(&release_leader);
+        let leader = std::thread::spawn(move || {
+            reg_leader.get_or_eval(&vals_leader, 0, |_| {
+                entered_leader.wait();
+                release_leader_clone.wait();
+                Ok(None)
+            })
+        });
+
+        leader_entered.wait();
+
+        let reg_waiter = Arc::clone(&registry);
+        let vals_waiter = dict_vals.clone();
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            reg_waiter.get_or_eval(&vals_waiter, 0, |_| {
+                panic!("cancelled waiter must not become leader")
+            })
+        });
+
+        registry.wait_until_waiters(1);
+        cancel.cancel();
+
+        let waiter_err = waiter
+            .join()
+            .expect("waiter thread panicked")
+            .err()
+            .expect("waiter must fail on cancellation");
+        assert!(
+            waiter_err.to_string().contains("cancelled"),
+            "unexpected waiter error: {waiter_err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "waiter did not wake promptly on cancellation"
+        );
+
+        release_leader.wait();
+        assert!(
+            leader
+                .join()
+                .expect("leader thread panicked")
+                .expect("leader ok")
+                .is_none()
+        );
     }
 }

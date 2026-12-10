@@ -478,6 +478,14 @@ impl DictRegistry {
             .saturating_add(Self::estimate_index_bytes(num_dicts))
     }
 
+    /// Returns `true` if a [`DictValuesSlice`] with the same identity key is
+    /// already pinned in this registry.
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains(&self, dict: &DictValuesSlice) -> bool {
+        self.index.contains_key(&dict.identity_key())
+    }
+
     /// Registers `dict` and returns its stable `dict_slot` in `O(1)` amortized
     /// time, reusing an existing slot if the identical dictionary buffer
     /// identity is already pinned.
@@ -538,7 +546,8 @@ impl DictRegistry {
 
     /// Computes a conservative upper bound on additional heap bytes required by
     /// this registry (`dicts` + `index`) when registering up to
-    /// `additional_dicts` new slices.
+    /// `additional_dicts` new slices, covering coexisting old + new buffers on
+    /// reallocation and rehash.
     #[must_use]
     pub(crate) fn worst_case_growth_bytes(&self, additional_dicts: usize) -> usize {
         if additional_dicts == 0 {
@@ -550,15 +559,19 @@ impl DictRegistry {
                 .next_power_of_two()
                 .max(self.dicts.capacity().saturating_mul(2))
                 .max(4);
-            next_cap
-                .saturating_sub(self.dicts.capacity())
-                .saturating_mul(size_of::<DictValuesSlice>())
+            // Cover coexisting old + new Vec buffers during reallocation.
+            next_cap.saturating_mul(size_of::<DictValuesSlice>())
         } else {
             0
         };
         let map_growth = if new_len > self.index.capacity() {
             // During HashMap rehash both old and new tables briefly coexist.
-            Self::estimate_index_bytes(new_len.max(self.index.capacity().saturating_mul(2)))
+            let next_map_cap = new_len
+                .saturating_mul(2)
+                .next_power_of_two()
+                .max(self.index.capacity().saturating_mul(2))
+                .max(8);
+            Self::estimate_index_bytes(next_map_cap)
         } else {
             0
         };

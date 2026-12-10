@@ -60,16 +60,13 @@ use futures_util::stream::BoxStream;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::chunked::ChunkedArrayExt as _;
-use vortex::array::arrays::extension::ExtensionArrayExt as _;
-use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{Chunked, Extension, Slice, Struct, StructArray};
+use vortex::array::arrays::{Chunked, Struct, StructArray};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, VortexSessionExecute as _};
 use vortex::encodings::fastlanes::{
     FL_CHUNK_SIZE, FastLanesChunkUnpack, PreparedPrimitive, PrimitiveTileScratch, TileValidity,
 };
-use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use super::distinct_exec::scan_batch_to_record_batch;
@@ -85,6 +82,10 @@ use super::unordered_limit::record_unordered_limit_locked_groups;
 use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
 use crate::oracle::vortex_engine::vector::{
     DecodedSegment, VortexColumn, peel_scan_batch, read_arrow_bytes,
+};
+use crate::oracle::vortex_engine::vector::{
+    peel_chunked_and_slice, resolve_arrow_dict_entry, slice_validity, unwrap_prim_extension,
+    unwrap_shared,
 };
 
 /// Type alias for a boxed stream of [`VortexScanBatch`] items.
@@ -1010,90 +1011,6 @@ fn emit_unordered_key_column(
     }
 }
 
-/// Unwraps outer `vortex.shared` wrappers on `array`.
-fn unwrap_shared(mut array: VortexArrayRef) -> VortexArrayRef {
-    while let Some(shared) = array.as_opt::<Shared>() {
-        array = shared.current_array_ref().clone();
-    }
-    array
-}
-
-/// Unwraps primitive-backed `vortex.ext` wrappers (e.g. `Date32`, `Date64`,
-/// `Timestamp`) to their underlying primitive integer storage array.
-fn unwrap_prim_extension(mut array: VortexArrayRef) -> VortexArrayRef {
-    while let Some(ext) = array.as_opt::<Extension>() {
-        let storage = ext.storage_array().clone();
-        if storage.dtype().is_primitive() {
-            array = storage;
-        } else {
-            break;
-        }
-    }
-    array
-}
-
-/// Recursively peels `vortex.shared`, `vortex.slice`, and `vortex.chunked`
-/// wrappers over `offset..offset + len` without copying data.
-fn peel_chunked_and_slice(
-    arr: &VortexArrayRef,
-    offset: usize,
-    len: usize,
-    local_start: usize,
-    out: &mut Vec<(VortexArrayRef, usize, usize, usize)>,
-) {
-    if len == 0 {
-        return;
-    }
-    if let Some(shared) = arr.as_opt::<Shared>() {
-        peel_chunked_and_slice(shared.current_array_ref(), offset, len, local_start, out);
-        return;
-    }
-    if let Some(sliced) = arr.as_opt::<Slice>() {
-        let range = sliced.slice_range();
-        peel_chunked_and_slice(sliced.child(), range.start + offset, len, local_start, out);
-        return;
-    }
-    if let Some(chunked) = arr.as_opt::<Chunked>() {
-        let mut remaining = len;
-        let mut skip = offset;
-        let mut cur_local = local_start;
-        for chunk in chunked.iter_chunks() {
-            let clen = chunk.len();
-            if skip >= clen {
-                skip -= clen;
-                continue;
-            }
-            let take = remaining.min(clen - skip);
-            peel_chunked_and_slice(chunk, skip, take, cur_local, out);
-            skip = 0;
-            remaining -= take;
-            cur_local += take;
-            if remaining == 0 {
-                break;
-            }
-        }
-        return;
-    }
-    out.push((arr.clone(), offset, len, local_start));
-}
-
-/// Slices a [`Validity`] to `start..start + len` without allocating for
-/// `NonNullable`, `AllValid`, or `AllInvalid`.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::External`] if Vortex validity slicing fails.
-fn slice_validity(validity: &Validity, start: usize, len: usize) -> DataFusionResult<Validity> {
-    match validity {
-        Validity::NonNullable => Ok(Validity::NonNullable),
-        Validity::AllValid => Ok(Validity::AllValid),
-        Validity::AllInvalid => Ok(Validity::AllInvalid),
-        Validity::Array(_) => validity
-            .slice(start..start + len)
-            .map_err(|e| DataFusionError::External(Box::new(e))),
-    }
-}
-
 /// Compares row `row` of an Arrow column against `target` by borrowing with
 /// zero heap allocation.
 ///
@@ -1320,32 +1237,11 @@ fn arrow_varlen_byte_len(array: &dyn Array, row: usize) -> usize {
     if let Some(bytes) = read_arrow_bytes(array, row) {
         return bytes.len();
     }
-    macro_rules! dict_byte_len {
-        ($key_ty:ty) => {
-            if let Some(dict) = array
-                .as_any()
-                .downcast_ref::<arrow::array::DictionaryArray<$key_ty>>()
-            {
-                let key = dict.keys().value(row);
-                return usize::try_from(key)
-                    .ok()
-                    .and_then(|val_idx| read_arrow_bytes(dict.values().as_ref(), val_idx))
-                    .map_or(0, <[u8]>::len);
-            }
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        return match resolve_arrow_dict_entry(array, row) {
+            Ok((values, Some(val_idx))) => read_arrow_bytes(values, val_idx).map_or(0, <[u8]>::len),
+            Ok((_, None)) | Err(_) => 0,
         };
-    }
-    if let DataType::Dictionary(key_dt, _) = array.data_type() {
-        match key_dt.as_ref() {
-            DataType::Int8 => dict_byte_len!(arrow::datatypes::Int8Type),
-            DataType::Int16 => dict_byte_len!(arrow::datatypes::Int16Type),
-            DataType::Int32 => dict_byte_len!(arrow::datatypes::Int32Type),
-            DataType::Int64 => dict_byte_len!(arrow::datatypes::Int64Type),
-            DataType::UInt8 => dict_byte_len!(arrow::datatypes::UInt8Type),
-            DataType::UInt16 => dict_byte_len!(arrow::datatypes::UInt16Type),
-            DataType::UInt32 => dict_byte_len!(arrow::datatypes::UInt32Type),
-            DataType::UInt64 => dict_byte_len!(arrow::datatypes::UInt64Type),
-            _ => {}
-        }
     }
     0
 }

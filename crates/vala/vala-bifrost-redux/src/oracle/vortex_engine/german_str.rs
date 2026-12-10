@@ -9,8 +9,7 @@
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -1157,62 +1156,6 @@ enum CompressedDictMode {
     Mixed,
 }
 
-/// Cancellable single-flight condition-variable gate shared by workers
-/// preparing the same dictionary key.
-struct DecodedFlightGate {
-    /// Set to `true` once the single-flight leader finishes (or unwinds).
-    done: Mutex<bool>,
-    /// Condition variable signaled when `done` flips to `true`.
-    cv: Condvar,
-}
-
-impl DecodedFlightGate {
-    /// Creates an unfinished single-flight gate.
-    fn new() -> Self {
-        Self {
-            done: Mutex::new(false),
-            cv: Condvar::new(),
-        }
-    }
-
-    /// Marks this single-flight turn complete (even on error or panic) and
-    /// wakes every waiting follower.
-    fn signal_done(&self) {
-        let mut done = self
-            .done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *done = true;
-        self.cv.notify_all();
-    }
-
-    /// Waits for `signal_done`, returning a cancellation error promptly if
-    /// `cancel` fires before completion.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered while waiting.
-    fn wait(&self, cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
-        let mut done = self
-            .done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !*done {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(DataFusionError::Execution(
-                    "dictionary preparation cancelled".to_owned(),
-                ));
-            }
-            let (guard, _) = self
-                .cv
-                .wait_timeout(done, Duration::from_millis(2))
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            done = guard;
-        }
-        Ok(())
-    }
-}
-
 /// Drop guard removing a completed/panicked single-flight leader gate and
 /// notifying waiting followers.
 struct FlightGateGuard<'a> {
@@ -1221,7 +1164,7 @@ struct FlightGateGuard<'a> {
     /// Dictionary array pointer key identifying this single-flight entry.
     key: VortexArrayRef,
     /// Shared completion gate signalled when this guard drops.
-    gate: Arc<DecodedFlightGate>,
+    gate: Arc<crate::storage::SingleFlightGate>,
     /// Whether this gate belongs to the compressed (`true`) or decoded (`false`) slot list.
     compressed: bool,
 }
@@ -1242,7 +1185,7 @@ impl Drop for FlightGateGuard<'_> {
                 !(VortexArrayRef::ptr_eq(src, &self.key) && Arc::ptr_eq(g, &self.gate))
             });
         }
-        self.gate.signal_done();
+        self.gate.complete();
     }
 }
 
@@ -1272,10 +1215,10 @@ struct BorrowedDictRegistryState {
     dicts: Vec<(VortexArrayRef, BorrowedDict)>,
     /// Per-key single-flight gates for compressed `OnPair` unpacking so
     /// concurrent workers never redundantly unpack the same dictionary.
-    in_flight_compressed: Vec<(VortexArrayRef, Arc<DecodedFlightGate>)>,
+    in_flight_compressed: Vec<(VortexArrayRef, Arc<crate::storage::SingleFlightGate>)>,
     /// Per-key single-flight gates for full UTF-8 dictionary decoding so
     /// concurrent workers never redundantly decompress the same `OnPair` dict.
-    in_flight_decoded: Vec<(VortexArrayRef, Arc<DecodedFlightGate>)>,
+    in_flight_decoded: Vec<(VortexArrayRef, Arc<crate::storage::SingleFlightGate>)>,
     /// Tracks whether compressed `OnPair` dictionaries remain uniform or mixed.
     mode: CompressedDictMode,
     /// `true` if at least one compressed `OnPair` dictionary was registered.
@@ -1330,6 +1273,13 @@ impl SharedBorrowedDictRegistry {
     pub(crate) fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.cancellation = Some(cancellation);
         self
+    }
+
+    /// Returns the optional query-attempt [`CancellationToken`] attached to this
+    /// registry.
+    #[inline]
+    pub(crate) fn cancellation(&self) -> Option<&CancellationToken> {
+        self.cancellation.as_ref()
     }
 
     /// Returns the optional node-wide [`DecodedOnPairCache`] backing this registry.
@@ -1544,9 +1494,9 @@ impl SharedBorrowedDictRegistry {
                 /// Registry already resolved this key or compressed mode is disabled or mixed.
                 Existing(Option<(u32, Arc<CompressedOnPairDict>)>),
                 /// Another worker is currently building this key; wait on its gate.
-                Wait(Arc<DecodedFlightGate>),
+                Wait(Arc<crate::storage::SingleFlightGate>),
                 /// This caller owns building and registering the key and must signal the gate.
-                Lead(Arc<DecodedFlightGate>),
+                Lead(Arc<crate::storage::SingleFlightGate>),
             }
             let role = {
                 let mut guard = self.inner.lock().map_err(|_| {
@@ -1585,7 +1535,7 @@ impl SharedBorrowedDictRegistry {
                             "dictionary preparation cancelled".to_owned(),
                         ));
                     }
-                    let g = Arc::new(DecodedFlightGate::new());
+                    let g = Arc::new(crate::storage::SingleFlightGate::new());
                     guard
                         .in_flight_compressed
                         .push((source_values.clone(), Arc::clone(&g)));
@@ -1595,7 +1545,9 @@ impl SharedBorrowedDictRegistry {
             match role {
                 FlightRole::Existing(res) => return Ok(res),
                 FlightRole::Wait(gate) => {
-                    gate.wait(self.cancellation.as_ref())?;
+                    gate.wait(self.cancellation.as_ref()).map_err(|_| {
+                        DataFusionError::Execution("dictionary preparation cancelled".to_owned())
+                    })?;
                 }
                 FlightRole::Lead(gate) => {
                     let _guard = FlightGateGuard {
@@ -1717,9 +1669,9 @@ impl SharedBorrowedDictRegistry {
                 /// Registry already holds a decoded dictionary for this source array.
                 Hit(u32, Arc<CachedDecodedVarBinView>),
                 /// Another worker is currently decoding this key; wait on its gate.
-                Wait(Arc<DecodedFlightGate>),
+                Wait(Arc<crate::storage::SingleFlightGate>),
                 /// This caller owns decoding and registering the key and must signal the gate.
-                Lead(Arc<DecodedFlightGate>),
+                Lead(Arc<crate::storage::SingleFlightGate>),
             }
             let role = {
                 let mut guard = self.inner.lock().map_err(|_| {
@@ -1753,7 +1705,7 @@ impl SharedBorrowedDictRegistry {
                             "dictionary preparation cancelled".to_owned(),
                         ));
                     }
-                    let g = Arc::new(DecodedFlightGate::new());
+                    let g = Arc::new(crate::storage::SingleFlightGate::new());
                     guard
                         .in_flight_decoded
                         .push((source_values.clone(), Arc::clone(&g)));
@@ -1763,7 +1715,9 @@ impl SharedBorrowedDictRegistry {
             match role {
                 FlightRole::Hit(slot, existing) => return Ok((slot, existing)),
                 FlightRole::Wait(gate) => {
-                    gate.wait(self.cancellation.as_ref())?;
+                    gate.wait(self.cancellation.as_ref()).map_err(|_| {
+                        DataFusionError::Execution("dictionary preparation cancelled".to_owned())
+                    })?;
                 }
                 FlightRole::Lead(gate) => {
                     let _guard = FlightGateGuard {

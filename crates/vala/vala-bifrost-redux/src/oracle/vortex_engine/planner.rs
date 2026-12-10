@@ -26,16 +26,19 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::common::stats::{Precision, Statistics};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::FileScanConfig;
-use datafusion::datasource::source::DataSourceExec;
+use datafusion::datasource::source::{DataSource as _, DataSourceExec};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter_pushdown::PushedDown;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -242,8 +245,9 @@ fn rewrap_pass_through(
 }
 
 /// Peels fetch-free `CoalescePartitionsExec` and `RepartitionExec` exchange wrappers
-/// between `Partial` and `Final` aggregate stages.
-fn peel_exchange(mut plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
+/// between `Partial` and `Final` aggregate stages or above a Vortex leaf.
+#[must_use]
+pub(crate) fn peel_exchange(mut plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
     loop {
         if let Some(c) = plan.downcast_ref::<CoalescePartitionsExec>()
             && c.fetch().is_none()
@@ -319,30 +323,44 @@ fn sanitize_top_k(layout: &KeyLayout, top_k: Option<TopKSpec>) -> Option<TopKSpe
 /// One output column of a matched Vortex leaf (either a raw scan column or a
 /// non-volatile expression already composed onto the raw scan schema).
 #[derive(Clone)]
-enum LeafCol {
+pub(crate) enum LeafCol {
     /// Direct raw scan column index in `raw_schema`.
     Scan(usize),
     /// Non-volatile expression referencing raw scan columns `0..raw_schema.fields().len()`.
     Expr(Arc<dyn PhysicalExpr>),
 }
 
-/// Matched leaf Vortex scan and optional non-volatile `ProjectionExec` chain.
-struct MatchedLeaf {
-    file_scan_config: FileScanConfig,
-    vortex_source: Arc<VortexSource>,
+/// Matched leaf Vortex scan and optional non-volatile `ProjectionExec` /
+/// pushable `FilterExec` chain.
+pub(crate) struct MatchedLeaf {
+    /// Underlying DataFusion file scan configuration for the Vortex leaf.
+    pub(crate) file_scan_config: FileScanConfig,
+    /// Cloned `VortexSource` carrying any pushed-down predicates.
+    pub(crate) vortex_source: Arc<VortexSource>,
     /// Raw Arrow schema emitted by `DataSourceExec(VortexSource)`.
-    raw_schema: SchemaRef,
+    pub(crate) raw_schema: SchemaRef,
     /// Optional projected scan-level statistics from `StatisticsContext::compute`.
-    scan_stats: Option<Arc<Statistics>>,
+    pub(crate) scan_stats: Option<Arc<Statistics>>,
     /// Per-column mapping from aggregate input column index to `LeafCol`.
-    cols: Vec<LeafCol>,
-    /// Schema seen by the aggregate (after optional `ProjectionExec`).
-    input_schema: SchemaRef,
+    pub(crate) cols: Vec<LeafCol>,
+    /// Schema seen by the aggregate (after optional `ProjectionExec` / `FilterExec`).
+    pub(crate) input_schema: SchemaRef,
+}
+
+/// Options controlling optional passes during [`match_vortex_leaf_with`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LeafMatchOptions {
+    /// When `true`, attempts to push intermediate `FilterExec` predicates into
+    /// the underlying `VortexSource` via `FileScanConfig::try_pushdown_filters`.
+    pub(crate) push_filters: bool,
+    /// When `true`, computes scan-level [`Statistics`] on the matched
+    /// `DataSourceExec`.
+    pub(crate) compute_stats: bool,
 }
 
 /// Composes `expr` (expressed over `leaf.input_schema`) down onto `leaf.raw_schema`
 /// by substituting every `Column(i)` with `leaf.cols[i]`, rejecting volatile expressions.
-fn compose_expr_onto_raw(
+pub(crate) fn compose_expr_onto_raw(
     expr: &Arc<dyn PhysicalExpr>,
     leaf: &MatchedLeaf,
 ) -> Option<Arc<dyn PhysicalExpr>> {
@@ -370,13 +388,16 @@ fn compose_expr_onto_raw(
         .map(|t| t.data)
 }
 
-/// Matches `DataSourceExec(VortexSource)` with optional non-volatile `ProjectionExec`
-/// layers (supporting both pure `Column` refs and computed expressions like
-/// `REGEXP_REPLACE`, `octet_length`, `date_part(to_timestamp_seconds(...))`, etc.).
-fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
+/// Matches `DataSourceExec(VortexSource)` beneath optional exchange wrappers,
+/// non-volatile `ProjectionExec` layers, and (when `opts.push_filters` is set)
+/// pushable `FilterExec` layers.
+pub(crate) fn match_vortex_leaf_with(
+    plan: &Arc<dyn ExecutionPlan>,
+    opts: LeafMatchOptions,
+) -> Option<MatchedLeaf> {
     let plan = peel_exchange(plan);
     if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
-        let inner = match_vortex_leaf(proj.input())?;
+        let inner = match_vortex_leaf_with(proj.input(), opts)?;
         let mut cols = Vec::with_capacity(proj.expr().len());
         for pexpr in proj.expr() {
             let composed = compose_expr_onto_raw(&pexpr.expr, &inner)?;
@@ -395,16 +416,58 @@ fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
             input_schema: proj.schema(),
         });
     }
+    if opts.push_filters
+        && let Some(filter) = plan.downcast_ref::<FilterExec>()
+    {
+        let inner = match_vortex_leaf_with(filter.input(), opts)?;
+        let composed_pred = compose_expr_onto_raw(filter.predicate(), &inner)?;
+        let prop = inner
+            .file_scan_config
+            .try_pushdown_filters(vec![composed_pred], &ConfigOptions::default())
+            .ok()?;
+        if !prop.filters.iter().all(|p| matches!(p, PushedDown::Yes)) {
+            return None;
+        }
+        let updated_ds = prop.updated_node?;
+        let updated_fsc = updated_ds.downcast_ref::<FileScanConfig>()?.clone();
+        let updated_vs = Arc::new(
+            updated_fsc
+                .file_source()
+                .downcast_ref::<VortexSource>()?
+                .clone(),
+        );
+        let cols = if let Some(proj_indices) = filter.projection() {
+            let mut out = Vec::with_capacity(proj_indices.len());
+            for &idx in proj_indices.iter() {
+                out.push(inner.cols.get(idx)?.clone());
+            }
+            out
+        } else {
+            inner.cols
+        };
+        return Some(MatchedLeaf {
+            file_scan_config: updated_fsc,
+            vortex_source: updated_vs,
+            raw_schema: inner.raw_schema,
+            scan_stats: inner.scan_stats,
+            cols,
+            input_schema: filter.schema(),
+        });
+    }
     let ds = plan.downcast_ref::<DataSourceExec>()?;
     let fsc = ds.data_source().downcast_ref::<FileScanConfig>()?;
     let vs = fsc.file_source().downcast_ref::<VortexSource>()?;
     let schema = ds.schema();
-    let scan_stats = datafusion::physical_plan::StatisticsContext::default()
-        .compute(
-            plan.as_ref(),
-            &datafusion::physical_plan::StatisticsArgs::default(),
-        )
-        .ok();
+    let scan_stats = if opts.compute_stats {
+        datafusion::physical_plan::StatisticsContext::default()
+            .compute(
+                plan.as_ref(),
+                &datafusion::physical_plan::StatisticsArgs::default(),
+            )
+            .ok()
+    } else {
+        None
+    };
     let cols = (0..schema.fields().len()).map(LeafCol::Scan).collect();
     Some(MatchedLeaf {
         file_scan_config: fsc.clone(),
@@ -414,6 +477,18 @@ fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
         cols,
         input_schema: schema,
     })
+}
+
+/// Matches `DataSourceExec(VortexSource)` with optional non-volatile `ProjectionExec`
+/// layers and computes scan-level statistics for `VortexAggregateExec`.
+fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
+    match_vortex_leaf_with(
+        plan,
+        LeafMatchOptions {
+            push_filters: false,
+            compute_stats: true,
+        },
+    )
 }
 
 /// Two-phase column reference resolved to final `DecodedSegment::columns` indices
@@ -1014,16 +1089,15 @@ fn match_aggr_expr(
 
     match name {
         "count" => {
-            if args.is_empty() {
+            if is_count_star_aggr(aggr) {
                 return Some((AggKind::CountStar, None));
             }
             if args.len() == 1 {
-                if let Some(lit) = (args[0].as_ref() as &dyn Any).downcast_ref::<Literal>() {
-                    return if lit.value().is_null() {
-                        None
-                    } else {
-                        Some((AggKind::CountStar, None))
-                    };
+                if (args[0].as_ref() as &dyn Any)
+                    .downcast_ref::<Literal>()
+                    .is_some()
+                {
+                    return None;
                 }
                 let (col_ref, field) = builder.intern_expr(&args[0], leaf, None)?;
                 if !field.is_nullable() {
@@ -1129,10 +1203,26 @@ fn match_aggr_expr(
     }
 }
 
+/// Returns `true` when `aggr` is `COUNT(*)` (or `COUNT(<non-null literal>)`).
+#[must_use]
+pub(crate) fn is_count_star_aggr(aggr: &Arc<AggregateFunctionExpr>) -> bool {
+    if aggr.fun().name() != "count" {
+        return false;
+    }
+    let args = aggr.expressions();
+    if args.is_empty() {
+        return true;
+    }
+    args.len() == 1
+        && (args[0].as_ref() as &dyn Any)
+            .downcast_ref::<Literal>()
+            .is_some_and(|lit| !lit.value().is_null())
+}
+
 /// Unwraps a strictly lossless same-family widening [`CastExpr`] around any
 /// non-volatile expression so `SUM`/`AVG` preserve native narrow scatter widths
 /// (`Int16 -> ScatterColKind::I16`, etc.) without unwrapping lossy casts.
-fn unwrap_lossless_numeric_expr(
+pub(crate) fn unwrap_lossless_numeric_expr(
     expr: &Arc<dyn PhysicalExpr>,
     input_schema: &SchemaRef,
     agg_output_type: &DataType,
@@ -1163,7 +1253,7 @@ fn unwrap_lossless_numeric_expr(
 
 /// Interns `scan_col` into `needed`, returning its projected column index.
 #[inline]
-fn intern_col(needed: &mut Vec<usize>, scan_col: usize) -> usize {
+pub(crate) fn intern_col(needed: &mut Vec<usize>, scan_col: usize) -> usize {
     if let Some(pos) = needed.iter().position(|&c| c == scan_col) {
         pos
     } else {
@@ -1175,7 +1265,8 @@ fn intern_col(needed: &mut Vec<usize>, scan_col: usize) -> usize {
 
 /// Returns `true` when `dt` is a supported numeric input for `SUM`/`AVG`.
 #[inline]
-const fn is_numeric_agg_input(dt: &DataType) -> bool {
+#[must_use]
+pub(crate) const fn is_numeric_agg_input(dt: &DataType) -> bool {
     matches!(
         dt,
         DataType::Int8
@@ -1193,7 +1284,8 @@ const fn is_numeric_agg_input(dt: &DataType) -> bool {
 
 /// Returns `true` when `dt` is a supported numeric/date/timestamp type for `MIN`/`MAX`.
 #[inline]
-const fn is_minmax_numeric_type(dt: &DataType) -> bool {
+#[must_use]
+pub(crate) const fn is_minmax_numeric_type(dt: &DataType) -> bool {
     is_numeric_agg_input(dt)
         || matches!(
             dt,

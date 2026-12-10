@@ -46,8 +46,6 @@ use vortex::array::dtype::{DType, FieldPath, PType};
 use vortex::array::scalar::{DecimalValue, Scalar};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::expr::stats::{Precision as VortexPrecision, Stat};
-use vortex::layout::layouts::chunked::Chunked;
-use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::{LayoutReaderContext, LayoutRef};
 use vortex::mask::Mask;
 use vortex::session::VortexSession;
@@ -1415,453 +1413,458 @@ struct ZonedColReqs {
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] if `cancel` fires.
-fn walk_unfiltered_col_zoned<'a>(
-    layout: &'a LayoutRef,
+/// Per-column state threaded through [`crate::vortex::evidence::visit_zoned_spans_async`]
+/// by [`walk_unfiltered_col_zoned`].
+struct UnfilteredZonedWalkCtx<'a> {
+    /// Opened Vortex file backing the column's `Zoned` stats segments.
     opened: &'a vortex::file::VortexFile,
+    /// Vortex session for executing decoded stats arrays.
     session: &'a VortexSession,
+    /// Required stats for this column's aggregates.
     reqs: &'a ZonedColReqs,
+    /// Running exact summary updated across all contiguous spans.
     summary: &'a mut ZonedColSummary,
+    /// Per-file memory reservation governing stats decode scratch.
     file_res: &'a mut FusedReservation,
+    /// Cooperative query cancellation token.
     cancel: &'a CancellationToken,
+}
+
+/// Processes one `Zoned` leaf span for [`walk_unfiltered_col_zoned`].
+fn visit_unfiltered_zoned_span<'a>(
+    ctx: &'a mut UnfilteredZonedWalkCtx<'_>,
+    span: crate::vortex::evidence::ZonedSpan<'a>,
 ) -> futures_util::future::BoxFuture<'a, DataFusionResult<bool>> {
     Box::pin(async move {
+        let cancel = ctx.cancel;
+        let opened = ctx.opened;
+        let session = ctx.session;
+        let reqs = ctx.reqs;
+        let summary = &mut *ctx.summary;
+        let file_res = &mut *ctx.file_res;
+        let layout = span.layout;
+        let zone_len = span.zone_len;
+        let nzones = span.nzones;
+        let span_rows = span.row_count;
+
         if cancel.is_cancelled() {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        if let Some(zoned) = layout.as_opt::<Zoned>() {
-            let zone_len = zoned.zone_len();
-            let nzones = zoned.nzones();
-            let span_rows = layout.row_count();
-            if zone_len == 0 || nzones == 0 {
-                return Ok(span_rows == 0);
-            }
-            let Some((stats, mut prev_reserved)) =
-                read_zoned_span_stats(layout, nzones, opened, session, file_res, cancel).await?
+        let Some((stats, mut prev_reserved)) =
+            read_zoned_span_stats(layout, nzones, opened, session, file_res, cancel).await?
+        else {
+            return Ok(false);
+        };
+        let mut exec = session.create_execution_ctx();
+        let names = stats.names();
+        let col_nullable = layout.dtype().is_nullable();
+
+        let null_col = if col_nullable {
+            let Some(idx) = find_stats_col(names, &["null_count", "vortex.null_count"]) else {
+                return Ok(false);
+            };
+            let Some(c) = ExecutedIntCol::execute(stats.unmasked_field(idx), &mut exec) else {
+                return Ok(false);
+            };
+            Some(c)
+        } else {
+            None
+        };
+
+        let sum_col = if reqs.need_sum {
+            let idx = find_stats_col(names, &["vortex.sum_i128"])
+                .or_else(|| find_stats_col(names, &["vortex.sum_v2"]))
+                .or_else(|| find_stats_col(names, &["sum", "vortex.sum"]));
+            let Some(idx) = idx else {
+                return Ok(false);
+            };
+            let Some(c) = ExecutedSumCol::execute(stats.unmasked_field(idx), &mut exec) else {
+                return Ok(false);
+            };
+            Some(c)
+        } else {
+            None
+        };
+
+        let is_float = matches!(reqs.data_type, DataType::Float32 | DataType::Float64);
+        let is_bytes = matches!(
+            reqs.data_type,
+            DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+        );
+        let is_unsigned = matches!(
+            reqs.data_type,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+        );
+
+        let nan_col = if is_float && (reqs.need_min || reqs.need_max) {
+            let Some(idx) = find_stats_col(names, &["nan_count", "vortex.nan_count"]) else {
+                return Ok(false);
+            };
+            let Some(c) = ExecutedIntCol::execute(stats.unmasked_field(idx), &mut exec) else {
+                return Ok(false);
+            };
+            Some(c)
+        } else {
+            None
+        };
+
+        let min_trunc_col = if reqs.need_min {
+            find_stats_col(names, &["min_is_truncated"])
+                .and_then(|i| ExecutedBoolCol::execute(stats.unmasked_field(i), &mut exec))
+        } else {
+            None
+        };
+        let max_trunc_col = if reqs.need_max {
+            find_stats_col(names, &["max_is_truncated"])
+                .and_then(|i| ExecutedBoolCol::execute(stats.unmasked_field(i), &mut exec))
+        } else {
+            None
+        };
+
+        let min_int_col = if reqs.need_min && !is_float && !is_bytes {
+            let Some(idx) = find_stats_col(names, &["min", "vortex.min", "vortex.bounded_min"])
             else {
                 return Ok(false);
             };
-            let mut exec = session.create_execution_ctx();
-            let names = stats.names();
-            let col_nullable = layout.dtype().is_nullable();
-
-            let null_col = if col_nullable {
-                let Some(idx) = find_stats_col(names, &["null_count", "vortex.null_count"]) else {
-                    return Ok(false);
-                };
-                let Some(c) = ExecutedIntCol::execute(stats.unmasked_field(idx), &mut exec) else {
-                    return Ok(false);
-                };
-                Some(c)
-            } else {
-                None
+            let Some(c) = ExecutedIntCol::execute(stats.unmasked_field(idx), &mut exec) else {
+                return Ok(false);
             };
-
-            let sum_col = if reqs.need_sum {
-                let idx = find_stats_col(names, &["vortex.sum_i128"])
-                    .or_else(|| find_stats_col(names, &["vortex.sum_v2"]))
-                    .or_else(|| find_stats_col(names, &["sum", "vortex.sum"]));
-                let Some(idx) = idx else {
-                    return Ok(false);
-                };
-                let Some(c) = ExecutedSumCol::execute(stats.unmasked_field(idx), &mut exec) else {
-                    return Ok(false);
-                };
-                Some(c)
-            } else {
-                None
-            };
-
-            let is_float = matches!(reqs.data_type, DataType::Float32 | DataType::Float64);
-            let is_bytes = matches!(
-                reqs.data_type,
-                DataType::Utf8
-                    | DataType::LargeUtf8
-                    | DataType::Utf8View
-                    | DataType::Binary
-                    | DataType::LargeBinary
-                    | DataType::BinaryView
-            );
-            let is_unsigned = matches!(
-                reqs.data_type,
-                DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
-            );
-
-            let nan_col = if is_float && (reqs.need_min || reqs.need_max) {
-                let Some(idx) = find_stats_col(names, &["nan_count", "vortex.nan_count"]) else {
-                    return Ok(false);
-                };
-                let Some(c) = ExecutedIntCol::execute(stats.unmasked_field(idx), &mut exec) else {
-                    return Ok(false);
-                };
-                Some(c)
-            } else {
-                None
-            };
-
-            let min_trunc_col = if reqs.need_min {
-                find_stats_col(names, &["min_is_truncated"])
-                    .and_then(|i| ExecutedBoolCol::execute(stats.unmasked_field(i), &mut exec))
-            } else {
-                None
-            };
-            let max_trunc_col = if reqs.need_max {
-                find_stats_col(names, &["max_is_truncated"])
-                    .and_then(|i| ExecutedBoolCol::execute(stats.unmasked_field(i), &mut exec))
-            } else {
-                None
-            };
-
-            let min_int_col = if reqs.need_min && !is_float && !is_bytes {
-                let Some(idx) = find_stats_col(names, &["min", "vortex.min", "vortex.bounded_min"])
-                else {
-                    return Ok(false);
-                };
-                let Some(c) = ExecutedIntCol::execute(stats.unmasked_field(idx), &mut exec) else {
-                    return Ok(false);
-                };
-                Some(c)
-            } else {
-                None
-            };
-            let max_int_col = if reqs.need_max && !is_float && !is_bytes {
-                let Some(idx) = find_stats_col(names, &["max", "vortex.max", "vortex.bounded_max"])
-                else {
-                    return Ok(false);
-                };
-                let Some(c) = ExecutedIntCol::execute(stats.unmasked_field(idx), &mut exec) else {
-                    return Ok(false);
-                };
-                Some(c)
-            } else {
-                None
-            };
-
-            let min_float_col = if reqs.need_min && is_float {
-                let Some(idx) = find_stats_col(names, &["min", "vortex.min"]) else {
-                    return Ok(false);
-                };
-                let arr = stats.unmasked_field(idx);
-                if !matches!(arr.dtype(), DType::Primitive(PType::F32 | PType::F64, _)) {
-                    return Ok(false);
-                }
-                let Ok(mask) = arr
-                    .validity()
-                    .and_then(|v| v.execute_mask(arr.len(), &mut exec))
-                else {
-                    return Ok(false);
-                };
-                let Ok(prim) = arr.clone().execute::<PrimitiveArray>(&mut exec) else {
-                    return Ok(false);
-                };
-                Some((prim, mask))
-            } else {
-                None
-            };
-            let max_float_col = if reqs.need_max && is_float {
-                let Some(idx) = find_stats_col(names, &["max", "vortex.max"]) else {
-                    return Ok(false);
-                };
-                let arr = stats.unmasked_field(idx);
-                if !matches!(arr.dtype(), DType::Primitive(PType::F32 | PType::F64, _)) {
-                    return Ok(false);
-                }
-                let Ok(mask) = arr
-                    .validity()
-                    .and_then(|v| v.execute_mask(arr.len(), &mut exec))
-                else {
-                    return Ok(false);
-                };
-                let Ok(prim) = arr.clone().execute::<PrimitiveArray>(&mut exec) else {
-                    return Ok(false);
-                };
-                Some((prim, mask))
-            } else {
-                None
-            };
-
-            let min_bytes_col = if reqs.need_min && is_bytes {
-                let Some(idx) = find_stats_col(names, &["min", "vortex.min"]) else {
-                    return Ok(false);
-                };
-                let arr = stats.unmasked_field(idx);
-                if !matches!(arr.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-                    return Ok(false);
-                }
-                let Ok(mask) = arr
-                    .validity()
-                    .and_then(|v| v.execute_mask(arr.len(), &mut exec))
-                else {
-                    return Ok(false);
-                };
-                let Ok(vbv) = arr.clone().execute::<VarBinViewArray>(&mut exec) else {
-                    return Ok(false);
-                };
-                Some((vbv, mask))
-            } else {
-                None
-            };
-            let max_bytes_col = if reqs.need_max && is_bytes {
-                let Some(idx) = find_stats_col(names, &["max", "vortex.max"]) else {
-                    return Ok(false);
-                };
-                let arr = stats.unmasked_field(idx);
-                if !matches!(arr.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-                    return Ok(false);
-                }
-                let Ok(mask) = arr
-                    .validity()
-                    .and_then(|v| v.execute_mask(arr.len(), &mut exec))
-                else {
-                    return Ok(false);
-                };
-                let Ok(vbv) = arr.clone().execute::<VarBinViewArray>(&mut exec) else {
-                    return Ok(false);
-                };
-                Some((vbv, mask))
-            } else {
-                None
-            };
-
-            for z in 0..nzones {
-                let z_start = (z as u64).saturating_mul(zone_len as u64);
-                let z_end = z_start.saturating_add(zone_len as u64).min(span_rows);
-                let z_rows = z_end.saturating_sub(z_start);
-                if z_rows == 0 {
-                    continue;
-                }
-                let nc = if let Some(ref c) = null_col {
-                    let Some(v) = c.get_i128(z).and_then(|x| u64::try_from(x).ok()) else {
-                        return Ok(false);
-                    };
-                    v
-                } else {
-                    0
-                };
-                let Some(z_non_null) = z_rows.checked_sub(nc) else {
-                    return Ok(false);
-                };
-                summary.non_null_count = summary.non_null_count.saturating_add(z_non_null);
-                if z_non_null == 0 {
-                    continue;
-                }
-                summary.has_non_null = true;
-
-                if let Some(ref sc) = sum_col {
-                    match sc.get_zone(z, z_non_null) {
-                        ZoneSumVal::Value(v) => {
-                            let Some(next) = summary.sum_i128.checked_add(v) else {
-                                return Ok(false);
-                            };
-                            summary.sum_i128 = next;
-                        }
-                        ZoneSumVal::Empty => {}
-                        ZoneSumVal::Unavailable => return Ok(false),
-                    }
-                }
-
-                if let Some(ref nc_col) = nan_col {
-                    let Some(nans) = nc_col.get_i128(z) else {
-                        return Ok(false);
-                    };
-                    if nans != 0 {
-                        return Ok(false);
-                    }
-                }
-
-                if reqs.need_min
-                    && min_trunc_col
-                        .as_ref()
-                        .and_then(|c| c.get(z))
-                        .unwrap_or(false)
-                {
-                    return Ok(false);
-                }
-                if reqs.need_max
-                    && max_trunc_col
-                        .as_ref()
-                        .and_then(|c| c.get(z))
-                        .unwrap_or(false)
-                {
-                    return Ok(false);
-                }
-
-                if let Some(ref mc) = min_int_col {
-                    let Some(v) = mc.get_i128(z) else {
-                        return Ok(false);
-                    };
-                    if is_unsigned {
-                        let Ok(u) = u64::try_from(v) else {
-                            return Ok(false);
-                        };
-                        summary.min_u64 = Some(summary.min_u64.map_or(u, |cur| cur.min(u)));
-                    } else {
-                        let Ok(i) = i64::try_from(v) else {
-                            return Ok(false);
-                        };
-                        summary.min_i64 = Some(summary.min_i64.map_or(i, |cur| cur.min(i)));
-                    }
-                }
-                if let Some(ref mc) = max_int_col {
-                    let Some(v) = mc.get_i128(z) else {
-                        return Ok(false);
-                    };
-                    if is_unsigned {
-                        let Ok(u) = u64::try_from(v) else {
-                            return Ok(false);
-                        };
-                        summary.max_u64 = Some(summary.max_u64.map_or(u, |cur| cur.max(u)));
-                    } else {
-                        let Ok(i) = i64::try_from(v) else {
-                            return Ok(false);
-                        };
-                        summary.max_i64 = Some(summary.max_i64.map_or(i, |cur| cur.max(i)));
-                    }
-                }
-                if let Some((ref prim, ref mask)) = min_float_col {
-                    if !mask.value(z) {
-                        return Ok(false);
-                    }
-                    let v = match prim.ptype() {
-                        PType::F32 => f64::from(prim.as_slice::<f32>()[z]),
-                        PType::F64 => prim.as_slice::<f64>()[z],
-                        _ => return Ok(false),
-                    };
-                    summary.min_f64 = Some(
-                        summary
-                            .min_f64
-                            .map_or(v, |cur| if v.total_cmp(&cur).is_lt() { v } else { cur }),
-                    );
-                }
-                if let Some((ref prim, ref mask)) = max_float_col {
-                    if !mask.value(z) {
-                        return Ok(false);
-                    }
-                    let v = match prim.ptype() {
-                        PType::F32 => f64::from(prim.as_slice::<f32>()[z]),
-                        PType::F64 => prim.as_slice::<f64>()[z],
-                        _ => return Ok(false),
-                    };
-                    summary.max_f64 = Some(
-                        summary
-                            .max_f64
-                            .map_or(v, |cur| if v.total_cmp(&cur).is_gt() { v } else { cur }),
-                    );
-                }
-                if let Some((ref vbv, ref mask)) = min_bytes_col {
-                    if !mask.value(z) {
-                        return Ok(false);
-                    }
-                    let b = vbv.bytes_at(z);
-                    let update = summary
-                        .min_bytes
-                        .as_deref()
-                        .is_none_or(|cur| b.as_slice() < cur);
-                    if update {
-                        let old_cap = summary.min_bytes.as_ref().map_or(0, Vec::capacity);
-                        if file_res
-                            .sync_exact(file_res.reserved().saturating_add(b.len()))
-                            .is_err()
-                        {
-                            return Ok(false);
-                        }
-                        let owned = b.to_vec();
-                        let new_cap = owned.capacity();
-                        summary.min_bytes = Some(owned);
-                        prev_reserved = prev_reserved
-                            .saturating_sub(old_cap)
-                            .saturating_add(new_cap);
-                        let _ = file_res.sync_exact(file_res.reserved().saturating_sub(old_cap));
-                    }
-                }
-                if let Some((ref vbv, ref mask)) = max_bytes_col {
-                    if !mask.value(z) {
-                        return Ok(false);
-                    }
-                    let b = vbv.bytes_at(z);
-                    let update = summary
-                        .max_bytes
-                        .as_deref()
-                        .is_none_or(|cur| b.as_slice() > cur);
-                    if update {
-                        let old_cap = summary.max_bytes.as_ref().map_or(0, Vec::capacity);
-                        if file_res
-                            .sync_exact(file_res.reserved().saturating_add(b.len()))
-                            .is_err()
-                        {
-                            return Ok(false);
-                        }
-                        let owned = b.to_vec();
-                        let new_cap = owned.capacity();
-                        summary.max_bytes = Some(owned);
-                        prev_reserved = prev_reserved
-                            .saturating_sub(old_cap)
-                            .saturating_add(new_cap);
-                        let _ = file_res.sync_exact(file_res.reserved().saturating_sub(old_cap));
-                    }
-                }
-            }
-            drop(null_col);
-            drop(sum_col);
-            drop(nan_col);
-            drop(min_trunc_col);
-            drop(max_trunc_col);
-            drop(min_int_col);
-            drop(max_int_col);
-            drop(min_float_col);
-            drop(max_float_col);
-            drop(min_bytes_col);
-            drop(max_bytes_col);
-            drop(stats);
-            let _ = file_res.sync_exact(prev_reserved);
-            return Ok(true);
-        }
-
-        if layout.is::<Chunked>() {
-            let nslots = layout.nslots();
-            if nslots == 0 {
-                return Ok(layout.row_count() == 0);
-            }
-            let mut covered = 0_u64;
-            for slot in 0..nslots {
-                let Ok(maybe_child) = layout.slot(slot) else {
-                    return Ok(false);
-                };
-                let Some(child) = maybe_child else {
-                    continue;
-                };
-                let child_rows = child.row_count();
-                if child_rows == 0 {
-                    continue;
-                }
-                if !walk_unfiltered_col_zoned(
-                    &child, opened, session, reqs, summary, file_res, cancel,
-                )
-                .await?
-                {
-                    return Ok(false);
-                }
-                covered = covered.saturating_add(child_rows);
-            }
-            return Ok(covered == layout.row_count());
-        }
-
-        let Ok(Some(data_child)) = layout.slot(0) else {
-            return Ok(false);
+            Some(c)
+        } else {
+            None
         };
-        if data_child.row_count() != layout.row_count() {
-            return Ok(false);
+        let max_int_col = if reqs.need_max && !is_float && !is_bytes {
+            let Some(idx) = find_stats_col(names, &["max", "vortex.max", "vortex.bounded_max"])
+            else {
+                return Ok(false);
+            };
+            let Some(c) = ExecutedIntCol::execute(stats.unmasked_field(idx), &mut exec) else {
+                return Ok(false);
+            };
+            Some(c)
+        } else {
+            None
+        };
+
+        let min_float_col = if reqs.need_min && is_float {
+            let Some(idx) = find_stats_col(names, &["min", "vortex.min"]) else {
+                return Ok(false);
+            };
+            let arr = stats.unmasked_field(idx);
+            if !matches!(arr.dtype(), DType::Primitive(PType::F32 | PType::F64, _)) {
+                return Ok(false);
+            }
+            let Ok(mask) = arr
+                .validity()
+                .and_then(|v| v.execute_mask(arr.len(), &mut exec))
+            else {
+                return Ok(false);
+            };
+            let Ok(prim) = arr.clone().execute::<PrimitiveArray>(&mut exec) else {
+                return Ok(false);
+            };
+            Some((prim, mask))
+        } else {
+            None
+        };
+        let max_float_col = if reqs.need_max && is_float {
+            let Some(idx) = find_stats_col(names, &["max", "vortex.max"]) else {
+                return Ok(false);
+            };
+            let arr = stats.unmasked_field(idx);
+            if !matches!(arr.dtype(), DType::Primitive(PType::F32 | PType::F64, _)) {
+                return Ok(false);
+            }
+            let Ok(mask) = arr
+                .validity()
+                .and_then(|v| v.execute_mask(arr.len(), &mut exec))
+            else {
+                return Ok(false);
+            };
+            let Ok(prim) = arr.clone().execute::<PrimitiveArray>(&mut exec) else {
+                return Ok(false);
+            };
+            Some((prim, mask))
+        } else {
+            None
+        };
+
+        let min_bytes_col = if reqs.need_min && is_bytes {
+            let Some(idx) = find_stats_col(names, &["min", "vortex.min"]) else {
+                return Ok(false);
+            };
+            let arr = stats.unmasked_field(idx);
+            if !matches!(arr.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+                return Ok(false);
+            }
+            let Ok(mask) = arr
+                .validity()
+                .and_then(|v| v.execute_mask(arr.len(), &mut exec))
+            else {
+                return Ok(false);
+            };
+            let Ok(vbv) = arr.clone().execute::<VarBinViewArray>(&mut exec) else {
+                return Ok(false);
+            };
+            Some((vbv, mask))
+        } else {
+            None
+        };
+        let max_bytes_col = if reqs.need_max && is_bytes {
+            let Some(idx) = find_stats_col(names, &["max", "vortex.max"]) else {
+                return Ok(false);
+            };
+            let arr = stats.unmasked_field(idx);
+            if !matches!(arr.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+                return Ok(false);
+            }
+            let Ok(mask) = arr
+                .validity()
+                .and_then(|v| v.execute_mask(arr.len(), &mut exec))
+            else {
+                return Ok(false);
+            };
+            let Ok(vbv) = arr.clone().execute::<VarBinViewArray>(&mut exec) else {
+                return Ok(false);
+            };
+            Some((vbv, mask))
+        } else {
+            None
+        };
+
+        for z in 0..nzones {
+            let z_start = (z as u64).saturating_mul(zone_len as u64);
+            let z_end = z_start.saturating_add(zone_len as u64).min(span_rows);
+            let z_rows = z_end.saturating_sub(z_start);
+            if z_rows == 0 {
+                continue;
+            }
+            let nc = if let Some(ref c) = null_col {
+                let Some(v) = c.get_i128(z).and_then(|x| u64::try_from(x).ok()) else {
+                    return Ok(false);
+                };
+                v
+            } else {
+                0
+            };
+            let Some(z_non_null) = z_rows.checked_sub(nc) else {
+                return Ok(false);
+            };
+            summary.non_null_count = summary.non_null_count.saturating_add(z_non_null);
+            if z_non_null == 0 {
+                continue;
+            }
+            summary.has_non_null = true;
+
+            if let Some(ref sc) = sum_col {
+                match sc.get_zone(z, z_non_null) {
+                    ZoneSumVal::Value(v) => {
+                        let Some(next) = summary.sum_i128.checked_add(v) else {
+                            return Ok(false);
+                        };
+                        summary.sum_i128 = next;
+                    }
+                    ZoneSumVal::Empty => {}
+                    ZoneSumVal::Unavailable => return Ok(false),
+                }
+            }
+
+            if let Some(ref nc_col) = nan_col {
+                let Some(nans) = nc_col.get_i128(z) else {
+                    return Ok(false);
+                };
+                if nans != 0 {
+                    return Ok(false);
+                }
+            }
+
+            if reqs.need_min
+                && min_trunc_col
+                    .as_ref()
+                    .and_then(|c| c.get(z))
+                    .unwrap_or(false)
+            {
+                return Ok(false);
+            }
+            if reqs.need_max
+                && max_trunc_col
+                    .as_ref()
+                    .and_then(|c| c.get(z))
+                    .unwrap_or(false)
+            {
+                return Ok(false);
+            }
+
+            if let Some(ref mc) = min_int_col {
+                let Some(v) = mc.get_i128(z) else {
+                    return Ok(false);
+                };
+                if is_unsigned {
+                    let Ok(u) = u64::try_from(v) else {
+                        return Ok(false);
+                    };
+                    summary.min_u64 = Some(summary.min_u64.map_or(u, |cur| cur.min(u)));
+                } else {
+                    let Ok(i) = i64::try_from(v) else {
+                        return Ok(false);
+                    };
+                    summary.min_i64 = Some(summary.min_i64.map_or(i, |cur| cur.min(i)));
+                }
+            }
+            if let Some(ref mc) = max_int_col {
+                let Some(v) = mc.get_i128(z) else {
+                    return Ok(false);
+                };
+                if is_unsigned {
+                    let Ok(u) = u64::try_from(v) else {
+                        return Ok(false);
+                    };
+                    summary.max_u64 = Some(summary.max_u64.map_or(u, |cur| cur.max(u)));
+                } else {
+                    let Ok(i) = i64::try_from(v) else {
+                        return Ok(false);
+                    };
+                    summary.max_i64 = Some(summary.max_i64.map_or(i, |cur| cur.max(i)));
+                }
+            }
+            if let Some((ref prim, ref mask)) = min_float_col {
+                if !mask.value(z) {
+                    return Ok(false);
+                }
+                let v = match prim.ptype() {
+                    PType::F32 => f64::from(prim.as_slice::<f32>()[z]),
+                    PType::F64 => prim.as_slice::<f64>()[z],
+                    _ => return Ok(false),
+                };
+                summary.min_f64 = Some(
+                    summary
+                        .min_f64
+                        .map_or(v, |cur| if v.total_cmp(&cur).is_lt() { v } else { cur }),
+                );
+            }
+            if let Some((ref prim, ref mask)) = max_float_col {
+                if !mask.value(z) {
+                    return Ok(false);
+                }
+                let v = match prim.ptype() {
+                    PType::F32 => f64::from(prim.as_slice::<f32>()[z]),
+                    PType::F64 => prim.as_slice::<f64>()[z],
+                    _ => return Ok(false),
+                };
+                summary.max_f64 = Some(
+                    summary
+                        .max_f64
+                        .map_or(v, |cur| if v.total_cmp(&cur).is_gt() { v } else { cur }),
+                );
+            }
+            if let Some((ref vbv, ref mask)) = min_bytes_col {
+                if !mask.value(z) {
+                    return Ok(false);
+                }
+                let b = vbv.bytes_at(z);
+                let update = summary
+                    .min_bytes
+                    .as_deref()
+                    .is_none_or(|cur| b.as_slice() < cur);
+                if update {
+                    let old_cap = summary.min_bytes.as_ref().map_or(0, Vec::capacity);
+                    if file_res
+                        .sync_exact(file_res.reserved().saturating_add(b.len()))
+                        .is_err()
+                    {
+                        return Ok(false);
+                    }
+                    let owned = b.to_vec();
+                    let new_cap = owned.capacity();
+                    summary.min_bytes = Some(owned);
+                    prev_reserved = prev_reserved
+                        .saturating_sub(old_cap)
+                        .saturating_add(new_cap);
+                    let _ = file_res.sync_exact(file_res.reserved().saturating_sub(old_cap));
+                }
+            }
+            if let Some((ref vbv, ref mask)) = max_bytes_col {
+                if !mask.value(z) {
+                    return Ok(false);
+                }
+                let b = vbv.bytes_at(z);
+                let update = summary
+                    .max_bytes
+                    .as_deref()
+                    .is_none_or(|cur| b.as_slice() > cur);
+                if update {
+                    let old_cap = summary.max_bytes.as_ref().map_or(0, Vec::capacity);
+                    if file_res
+                        .sync_exact(file_res.reserved().saturating_add(b.len()))
+                        .is_err()
+                    {
+                        return Ok(false);
+                    }
+                    let owned = b.to_vec();
+                    let new_cap = owned.capacity();
+                    summary.max_bytes = Some(owned);
+                    prev_reserved = prev_reserved
+                        .saturating_sub(old_cap)
+                        .saturating_add(new_cap);
+                    let _ = file_res.sync_exact(file_res.reserved().saturating_sub(old_cap));
+                }
+            }
         }
-        walk_unfiltered_col_zoned(
-            &data_child,
-            opened,
-            session,
-            reqs,
-            summary,
-            file_res,
-            cancel,
-        )
-        .await
+        drop(null_col);
+        drop(sum_col);
+        drop(nan_col);
+        drop(min_trunc_col);
+        drop(max_trunc_col);
+        drop(min_int_col);
+        drop(max_int_col);
+        drop(min_float_col);
+        drop(max_float_col);
+        drop(min_bytes_col);
+        drop(max_bytes_col);
+        drop(stats);
+        let _ = file_res.sync_exact(prev_reserved);
+        Ok(true)
     })
+}
+
+/// Walks every `Zoned` leaf span beneath `layout` via the canonical
+/// [`crate::vortex::evidence::visit_zoned_spans_async`] walker and accumulates
+/// exact unfiltered statistics into `summary`.
+///
+/// Returns `Ok(true)` when `layout` has complete contiguous `Zoned` coverage
+/// with exact stats for every requirement in `reqs`; `Ok(false)` on any
+/// missing, truncated, or overflowed zone so the caller falls back cleanly.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` fires.
+async fn walk_unfiltered_col_zoned(
+    layout: &LayoutRef,
+    opened: &vortex::file::VortexFile,
+    session: &VortexSession,
+    reqs: &ZonedColReqs,
+    summary: &mut ZonedColSummary,
+    file_res: &mut FusedReservation,
+    cancel: &CancellationToken,
+) -> DataFusionResult<bool> {
+    if cancel.is_cancelled() {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
+    let mut ctx = UnfilteredZonedWalkCtx {
+        opened,
+        session,
+        reqs,
+        summary,
+        file_res,
+        cancel,
+    };
+    crate::vortex::evidence::visit_zoned_spans_async(layout, &mut ctx, &visit_unfiltered_zoned_span)
+        .await
 }
 
 /// Attempts to answer all unfiltered aggregates in `spec.aggs` for one opened
@@ -2162,154 +2165,147 @@ fn push_coalesced_range(
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] if `cancel` fires.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive slot-by-slot walker threads layout, offset, session, accumulators, reservation, and cancel"
-)]
-fn walk_not_eq_zero_zoned<'a>(
-    layout: &'a LayoutRef,
-    row_offset: u64,
+/// Per-column state threaded through [`crate::vortex::evidence::visit_zoned_spans_async`]
+/// by [`walk_not_eq_zero_zoned`].
+struct NotEqZeroZonedWalkCtx<'a> {
+    /// Opened Vortex file backing the column's `Zoned` stats segments.
     opened: &'a vortex::file::VortexFile,
+    /// Vortex session for executing decoded stats arrays.
     session: &'a VortexSession,
+    /// Exact count of non-zero rows from fully classified zones.
     exact_count: &'a mut u64,
+    /// Coalesced file-relative row ranges for mixed/unknown zones.
     mixed_ranges: &'a mut Vec<Range<u64>>,
+    /// Per-file memory reservation governing stats decode scratch and ranges.
     file_res: &'a mut FusedReservation,
+    /// Cooperative query cancellation token.
     cancel: &'a CancellationToken,
+}
+
+/// Processes one `Zoned` leaf span for [`walk_not_eq_zero_zoned`].
+fn visit_not_eq_zero_zoned_span<'a>(
+    ctx: &'a mut NotEqZeroZonedWalkCtx<'_>,
+    span: crate::vortex::evidence::ZonedSpan<'a>,
 ) -> futures_util::future::BoxFuture<'a, DataFusionResult<bool>> {
     Box::pin(async move {
+        let cancel = ctx.cancel;
+        let opened = ctx.opened;
+        let session = ctx.session;
+        let exact_count = &mut *ctx.exact_count;
+        let mixed_ranges = &mut *ctx.mixed_ranges;
+        let file_res = &mut *ctx.file_res;
+        let layout = span.layout;
+        let row_offset = span.row_offset;
+        let zone_len = span.zone_len;
+        let nzones = span.nzones;
+        let span_rows = span.row_count;
+
         if cancel.is_cancelled() {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        if let Some(zoned) = layout.as_opt::<Zoned>() {
-            let zone_len = zoned.zone_len();
-            let nzones = zoned.nzones();
-            let span_rows = layout.row_count();
-            if zone_len == 0 || nzones == 0 {
-                return Ok(span_rows == 0);
-            }
-            let Some((stats, prev_reserved)) =
-                read_zoned_span_stats(layout, nzones, opened, session, file_res, cancel).await?
-            else {
-                return Ok(false);
-            };
-            let stats_delta = file_res.reserved().saturating_sub(prev_reserved);
-            let mut exec = session.create_execution_ctx();
-            let names = stats.names();
-            let col_nullable = layout.dtype().is_nullable();
-            let min_col = find_stats_col(names, &["min", "vortex.min", "vortex.bounded_min"])
-                .and_then(|i| ExecutedIntCol::execute(stats.unmasked_field(i), &mut exec));
-            let max_col = find_stats_col(names, &["max", "vortex.max", "vortex.bounded_max"])
-                .and_then(|i| ExecutedIntCol::execute(stats.unmasked_field(i), &mut exec));
-            let null_col = if col_nullable {
-                find_stats_col(names, &["null_count", "vortex.null_count"])
-                    .and_then(|i| ExecutedIntCol::execute(stats.unmasked_field(i), &mut exec))
-            } else {
-                None
-            };
-
-            let span_end = row_offset.saturating_add(span_rows);
-            let mut span_ok = true;
-            for z in 0..nzones {
-                let z_start = row_offset.saturating_add((z as u64).saturating_mul(zone_len as u64));
-                let z_end = z_start.saturating_add(zone_len as u64).min(span_end);
-                let z_rows = z_end.saturating_sub(z_start);
-                if z_rows == 0 {
-                    continue;
-                }
-                let nc = if col_nullable {
-                    null_col
-                        .as_ref()
-                        .and_then(|c| c.get_i128(z))
-                        .and_then(|v| u64::try_from(v).ok())
-                } else {
-                    Some(0)
-                };
-                if nc == Some(z_rows) {
-                    // All-null zone: `NULL <> 0` is false for every row.
-                    continue;
-                }
-                let min_v = min_col.as_ref().and_then(|c| c.get_i128(z));
-                let max_v = max_col.as_ref().and_then(|c| c.get_i128(z));
-                if min_v == Some(0) && max_v == Some(0) {
-                    // All non-null values in this zone are 0.
-                    continue;
-                }
-                if (min_v.is_some_and(|m| m > 0) || max_v.is_some_and(|m| m < 0))
-                    && let Some(nulls) = nc
-                    && let Some(non_null) = z_rows.checked_sub(nulls)
-                {
-                    // Every non-null value in this zone is strictly non-zero.
-                    *exact_count = exact_count.saturating_add(non_null);
-                    continue;
-                }
-                // Mixed or unknown zone: decode only this zone's row range.
-                if !push_coalesced_range(mixed_ranges, z_start..z_end, file_res) {
-                    span_ok = false;
-                    break;
-                }
-            }
-            drop(min_col);
-            drop(max_col);
-            drop(null_col);
-            drop(stats);
-            let _ = file_res.sync_exact(file_res.reserved().saturating_sub(stats_delta));
-            return Ok(span_ok);
-        }
-
-        if layout.is::<Chunked>() {
-            let nslots = layout.nslots();
-            if nslots == 0 {
-                return Ok(layout.row_count() == 0);
-            }
-            let mut cursor = row_offset;
-            for slot in 0..nslots {
-                let Ok(maybe_child) = layout.slot(slot) else {
-                    return Ok(false);
-                };
-                let Some(child) = maybe_child else {
-                    continue;
-                };
-                let child_rows = child.row_count();
-                if child_rows == 0 {
-                    continue;
-                }
-                if !walk_not_eq_zero_zoned(
-                    &child,
-                    cursor,
-                    opened,
-                    session,
-                    exact_count,
-                    mixed_ranges,
-                    file_res,
-                    cancel,
-                )
-                .await?
-                {
-                    return Ok(false);
-                }
-                cursor = cursor.saturating_add(child_rows);
-            }
-            return Ok(cursor == row_offset.saturating_add(layout.row_count()));
-        }
-
-        let Ok(Some(data_child)) = layout.slot(0) else {
+        let Some((stats, prev_reserved)) =
+            read_zoned_span_stats(layout, nzones, opened, session, file_res, cancel).await?
+        else {
             return Ok(false);
         };
-        if data_child.row_count() != layout.row_count() {
-            return Ok(false);
+        let stats_delta = file_res.reserved().saturating_sub(prev_reserved);
+        let mut exec = session.create_execution_ctx();
+        let names = stats.names();
+        let col_nullable = layout.dtype().is_nullable();
+        let min_col = find_stats_col(names, &["min", "vortex.min", "vortex.bounded_min"])
+            .and_then(|i| ExecutedIntCol::execute(stats.unmasked_field(i), &mut exec));
+        let max_col = find_stats_col(names, &["max", "vortex.max", "vortex.bounded_max"])
+            .and_then(|i| ExecutedIntCol::execute(stats.unmasked_field(i), &mut exec));
+        let null_col = if col_nullable {
+            find_stats_col(names, &["null_count", "vortex.null_count"])
+                .and_then(|i| ExecutedIntCol::execute(stats.unmasked_field(i), &mut exec))
+        } else {
+            None
+        };
+
+        let span_end = row_offset.saturating_add(span_rows);
+        let mut span_ok = true;
+        for z in 0..nzones {
+            let z_start = row_offset.saturating_add((z as u64).saturating_mul(zone_len as u64));
+            let z_end = z_start.saturating_add(zone_len as u64).min(span_end);
+            let z_rows = z_end.saturating_sub(z_start);
+            if z_rows == 0 {
+                continue;
+            }
+            let nc = if col_nullable {
+                null_col
+                    .as_ref()
+                    .and_then(|c| c.get_i128(z))
+                    .and_then(|v| u64::try_from(v).ok())
+            } else {
+                Some(0)
+            };
+            if nc == Some(z_rows) {
+                // All-null zone: `NULL <> 0` is false for every row.
+                continue;
+            }
+            let min_v = min_col.as_ref().and_then(|c| c.get_i128(z));
+            let max_v = max_col.as_ref().and_then(|c| c.get_i128(z));
+            if min_v == Some(0) && max_v == Some(0) {
+                // All non-null values in this zone are 0.
+                continue;
+            }
+            if (min_v.is_some_and(|m| m > 0) || max_v.is_some_and(|m| m < 0))
+                && let Some(nulls) = nc
+                && let Some(non_null) = z_rows.checked_sub(nulls)
+            {
+                // Every non-null value in this zone is strictly non-zero.
+                *exact_count = exact_count.saturating_add(non_null);
+                continue;
+            }
+            // Mixed or unknown zone: decode only this zone's row range.
+            if !push_coalesced_range(mixed_ranges, z_start..z_end, file_res) {
+                span_ok = false;
+                break;
+            }
         }
-        walk_not_eq_zero_zoned(
-            &data_child,
-            row_offset,
-            opened,
-            session,
-            exact_count,
-            mixed_ranges,
-            file_res,
-            cancel,
-        )
-        .await
+        drop(min_col);
+        drop(max_col);
+        drop(null_col);
+        drop(stats);
+        let _ = file_res.sync_exact(file_res.reserved().saturating_sub(stats_delta));
+        Ok(span_ok)
     })
+}
+
+/// Walks every `Zoned` leaf span beneath `layout` via the canonical
+/// [`crate::vortex::evidence::visit_zoned_spans_async`] walker for `col <> 0`,
+/// accumulating exact non-zero counts and coalesced mixed-zone row ranges.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` fires.
+async fn walk_not_eq_zero_zoned(
+    layout: &LayoutRef,
+    opened: &vortex::file::VortexFile,
+    session: &VortexSession,
+    exact_count: &mut u64,
+    mixed_ranges: &mut Vec<Range<u64>>,
+    file_res: &mut FusedReservation,
+    cancel: &CancellationToken,
+) -> DataFusionResult<bool> {
+    if cancel.is_cancelled() {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
+    let mut ctx = NotEqZeroZonedWalkCtx {
+        opened,
+        session,
+        exact_count,
+        mixed_ranges,
+        file_res,
+        cancel,
+    };
+    crate::vortex::evidence::visit_zoned_spans_async(
+        layout,
+        &mut ctx,
+        &visit_not_eq_zero_zoned_span,
+    )
+    .await
 }
 
 /// Outcome of attempting to answer one file via exact `Zoned` / file stats.
@@ -2493,7 +2489,6 @@ async fn try_summarize_file(
             let mut mixed_ranges: Vec<Range<u64>> = Vec::new();
             if !walk_not_eq_zero_zoned(
                 &col_layout,
-                0,
                 &opened,
                 session,
                 &mut exact_count,

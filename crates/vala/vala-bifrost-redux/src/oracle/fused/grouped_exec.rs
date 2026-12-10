@@ -2927,69 +2927,213 @@ mod tests {
         );
     }
 
-    /// Multi-partition `AggregateOutputMode::Partial` isolation proof: when
-    /// partition 0 completes and drops its `CancelOnDropGuard`, the shared
-    /// `VortexSource` attempt context must NOT be cancelled, so concurrent and
-    /// subsequent sibling partitions complete cleanly with exact row counts.
+    /// Multi-partition `AggregateOutputMode::Partial` isolation proof: binds a
+    /// REAL warehouse [`VortexSource`] carrying [`VortexAttemptSession`] /
+    /// [`VortexAttemptContext`] (so `bind_source_attempt_context` mutates the
+    /// live attempt token checked by `TenantVortexReaderFactory`,
+    /// `ImmutableSegmentUnwrapCache`, and `FrontCodedDictCache`), keeps
+    /// partition 1 deterministically parked inside active scan/preparation via
+    /// [`ControlledObjectStore`] while partition 0 completes and drops its
+    /// `CancelOnDropGuard`, then releases partition 1 and proves partition 1
+    /// finishes cleanly with exact row parity and `0` pool/store settlement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn partial_mode_concurrent_partitions_do_not_poison_siblings_on_completion() {
         use datafusion::physical_plan::ExecutionPlan as _;
         use futures_util::StreamExt as _;
+        use tokio::sync::{Notify, watch};
 
-        let (store, flat_groups, schema, session) =
-            build_multi_file_vortex_fixture(2, 500, 32).await;
-        // Split the 2 files into 2 distinct FileGroups (partitions 0 and 1).
-        let files: Vec<_> = flat_groups
-            .into_iter()
-            .flat_map(FileGroup::into_inner)
-            .collect();
-        assert_eq!(files.len(), 2);
+        use crate::catalog::iceberg_storage::BifrostIcebergStorage;
+        use crate::oracle::exec::HotObjects;
+        use crate::oracle::fused::test_support::ControlledObjectStore;
+        use crate::storage::BifrostStorage;
+        use crate::vortex::BifrostVortexWriter;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tenant = *crate::oracle::exec::tests::FIXTURE_TENANT;
+        let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+        let rows_per_file = 500_usize;
+        let distinct_urls = 32_usize;
+
+        // Build 2 sealed warehouse Vortex files (part-0.vortex, part-1.vortex)
+        // on disk so TenantVortexReaderFactory + ImmutableSegmentUnwrapCache +
+        // FrontCodedDictCache execute the real production warehouse path.
+        let mut expected_p0: BTreeMap<Option<String>, i64> = BTreeMap::new();
+        let mut expected_p1: BTreeMap<Option<String>, i64> = BTreeMap::new();
+        let mut file_sizes = Vec::with_capacity(2);
+        for (file_idx, expected_map) in [(0_usize, &mut expected_p0), (1_usize, &mut expected_p1)] {
+            let mut vals: Vec<Option<String>> = Vec::with_capacity(rows_per_file);
+            for r in 0..rows_per_file {
+                let val = if r % 50 == 0 {
+                    None
+                } else {
+                    let key_id = (file_idx * 7 + r) % distinct_urls;
+                    Some(format!(
+                        "https://example.com/vortex/dict/group/long-payload-segment/{key_id:06}"
+                    ))
+                };
+                *expected_map.entry(val.clone()).or_insert(0) += 1;
+                vals.push(val);
+            }
+            let arr = Arc::new(StringArray::from(vals));
+            let rb = RecordBatch::try_new(Arc::clone(&schema), vec![arr]).expect("record batch");
+            let rel_path = format!("part-{file_idx}.vortex");
+            let rel_path_clone = rel_path.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut writer =
+                    BifrostVortexWriter::try_new(Vec::new(), rb.schema_ref(), &rel_path_clone, &[])
+                        .expect("writer opens");
+                writer.write(&rb).expect("batch writes");
+                writer.finish(tenant, None).expect("writer seals").2
+            })
+            .await
+            .expect("join blocking seal");
+            let file_path = dir.path().join(&rel_path);
+            std::fs::write(&file_path, &bytes).expect("write sealed file");
+            file_sizes.push(u64::try_from(bytes.len()).expect("size fits u64"));
+        }
+
+        // Bypass part-0.vortex so partition 0 completes freely while partition 1
+        // (part-1.vortex) parks deterministically inside ControlledObjectStore.
+        let park_ready = Arc::new(Notify::new());
+        let (release_tx, release_rx) = watch::channel(false);
+        let controlled_holder: Arc<std::sync::OnceLock<Arc<ControlledObjectStore>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let Ok(raw_storage) = Arc::try_unwrap(BifrostStorage::for_test(dir.path(), true)) else {
+            panic!("fresh fixture storage must be unshared");
+        };
+        let storage = raw_storage.with_objects_for_test({
+            let park_ready = Arc::clone(&park_ready);
+            let controlled_holder = Arc::clone(&controlled_holder);
+            move |inner| {
+                let controlled = Arc::new(
+                    ControlledObjectStore::with_overlap_barrier(inner, 0)
+                        .with_bypass_path("part-0.vortex")
+                        .with_park_gate(1, park_ready, release_rx),
+                );
+                let _ = controlled_holder.set(Arc::clone(&controlled));
+                controlled as Arc<dyn ObjectStore>
+            }
+        });
+        let controlled_store = Arc::clone(
+            controlled_holder
+                .get()
+                .expect("ControlledObjectStore installed"),
+        );
+        let warehouse = Arc::new(BifrostIcebergStorage::new(
+            Arc::new(storage),
+            &format!("file://{}", dir.path().display()),
+        ));
+
+        // Construct a REAL warehouse VortexSource carrying VortexAttemptSession
+        // / VortexAttemptContext (NOT a plain VortexSource where
+        // bind_source_attempt_context is a no-op).
+        let bound_file_source = crate::oracle::vortex_scan::vortex_source(
+            &HotObjects::Warehouse(warehouse),
+            tenant,
+            &schema,
+        );
+        let bound_vortex_source = Arc::new(
+            (bound_file_source.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<VortexSource>()
+                .expect("warehouse source must be VortexSource")
+                .clone(),
+        );
+
         let partitioned_groups = vec![
-            FileGroup::new(vec![files[0].clone()]),
-            FileGroup::new(vec![files[1].clone()]),
+            FileGroup::new(vec![PartitionedFile::new("part-0.vortex", file_sizes[0])]),
+            FileGroup::new(vec![PartitionedFile::new("part-1.vortex", file_sizes[1])]),
         ];
-
         let url = ObjectStoreUrl::parse("memory://test").expect("url");
+        let fsc =
+            FileScanConfigBuilder::new(url.clone(), Arc::clone(&bound_vortex_source) as Arc<_>)
+                .with_file_groups(partitioned_groups)
+                .build();
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8, true),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let exec = Arc::new(FusedDictGroupExec::from_spec(FusedDictGroupSpec {
+            file_scan_config: fsc,
+            vortex_source: bound_vortex_source,
+            source_scan_col: 0,
+            source_field: Arc::clone(&schema.fields()[0]),
+            key_expr: None,
+            key_output_type: DataType::Utf8,
+            aggs: vec![DictGroupAggKind::CountStar],
+            output_mode: AggregateOutputMode::Partial,
+            output_schema: out_schema,
+            has_filter: false,
+        }));
+
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
         let rt = RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool))
             .build_arc()
             .expect("runtime");
-        rt.register_object_store(url.as_ref(), store);
+        rt.register_object_store(
+            url.as_ref(),
+            Arc::clone(&controlled_store) as Arc<dyn ObjectStore>,
+        );
         let ctx =
             SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), rt);
-        let exec = Arc::new(make_exec(
-            &schema,
-            partitioned_groups,
-            &session,
-            AggregateOutputMode::Partial,
-            None,
-        ));
 
-        // Open BOTH partition streams concurrently on the same shared
-        // `FusedDictGroupExec` (sharing one `Arc<VortexSource>`).
+        // 1. Start partition 1 FIRST and wait until it is deterministically
+        //    parked inside ControlledObjectStore on part-1.vortex.
+        let p1_exec = Arc::clone(&exec);
+        let p1_ctx = ctx.task_ctx();
+        let p1_task = tokio::spawn(async move {
+            let mut p1_stream = p1_exec.execute(1, p1_ctx).expect("execute p1");
+            let mut batches = Vec::new();
+            while let Some(res) = p1_stream.next().await {
+                batches.push(res?);
+            }
+            drop(p1_stream);
+            Ok::<_, DataFusionError>(batches)
+        });
+        tokio::time::timeout(Duration::from_secs(5), park_ready.notified())
+            .await
+            .expect("partition 1 must park inside ControlledObjectStore");
+        assert!(
+            controlled_store.current_active() >= 1,
+            "partition 1 must be actively parked in ControlledObjectStore"
+        );
+
+        // 2. While partition 1 is parked, start, drain, and drop partition 0
+        //    so its per-partition CancelOnDropGuard fires. If partition 0 had
+        //    bound its partition-local `exec_cancel` into the shared
+        //    VortexAttemptSession, dropping p0_stream would cancel the shared
+        //    attempt token and poison partition 1 upon release.
         let mut p0_stream = exec.execute(0, ctx.task_ctx()).expect("execute p0");
-        let mut p1_stream = exec.execute(1, ctx.task_ctx()).expect("execute p1");
-
-        // Drain and drop partition 0 FIRST so its per-partition
-        // `CancelOnDropGuard` fires while partition 1 has not yet finished.
         let mut p0_batches = Vec::new();
         while let Some(res) = p0_stream.next().await {
             p0_batches.push(res.expect("partition 0 batch must succeed"));
         }
         drop(p0_stream);
 
-        // Partition 1 must NOT be poisoned by partition 0's drop guard.
-        let mut p1_batches = Vec::new();
-        while let Some(res) = p1_stream.next().await {
-            p1_batches.push(res.expect("partition 1 must not be cancelled by sibling completion"));
-        }
-        drop(p1_stream);
+        // 3. Release partition 1 and assert it finishes cleanly with exact
+        //    per-key row parity (NOT cancelled by partition 0's drop guard).
+        release_tx.send(true).expect("release partition 1");
+        let p1_batches = tokio::time::timeout(Duration::from_secs(5), p1_task)
+            .await
+            .expect("partition 1 must finish within 5s")
+            .expect("partition 1 task join")
+            .expect("partition 1 must not be cancelled by sibling completion");
 
-        let p0_rows: i64 = batches_to_map(&p0_batches).values().sum();
-        let p1_rows: i64 = batches_to_map(&p1_batches).values().sum();
-        assert_eq!(p0_rows, 500);
-        assert_eq!(p1_rows, 500);
+        assert_eq!(
+            batches_to_map(&p0_batches),
+            expected_p0,
+            "partition 0 row parity mismatch"
+        );
+        assert_eq!(
+            batches_to_map(&p1_batches),
+            expected_p1,
+            "partition 1 row parity mismatch"
+        );
+        assert_eq!(
+            controlled_store.current_active(),
+            0,
+            "all object-store reads must settle to 0"
+        );
         assert_eq!(
             pool.reserved(),
             0,

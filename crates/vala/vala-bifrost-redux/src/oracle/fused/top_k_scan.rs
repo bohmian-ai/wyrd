@@ -42,9 +42,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use arrow::array::{
-    ArrayRef, BinaryBuilder, BinaryViewBuilder, BooleanBuilder, Date32Builder, Date64Builder,
-    Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder,
-    LargeBinaryBuilder, LargeStringBuilder, StringBuilder, StringViewBuilder,
+    Array, ArrayRef, BinaryBuilder, BinaryViewBuilder, BooleanBuilder, Date32Builder,
+    Date64Builder, Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder,
+    Int64Builder, LargeBinaryBuilder, LargeStringBuilder, StringBuilder, StringViewBuilder,
     TimestampMicrosecondBuilder, TimestampMillisecondBuilder, TimestampNanosecondBuilder,
     TimestampSecondBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
 };
@@ -69,8 +69,12 @@ use datafusion::physical_plan::{
     execution_plan::{Boundedness, EmissionType},
 };
 use futures_util::StreamExt as _;
-use vortex::array::VortexSessionExecute as _;
+use vortex::array::{IntoArray as _, VortexSessionExecute as _};
 use vortex::buffer::Buffer;
+use vortex::encodings::fastlanes::{
+    FL_CHUNK_SIZE, FastLanesChunkUnpack, PreparedPrimitive, PrimitiveTileScratch, TileValidity,
+};
+use vortex::mask::Mask;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_datafusion::{VortexAccessPlan, VortexSource};
@@ -1167,8 +1171,22 @@ impl VortexTopKScanExec {
         let needed_cols: Arc<[usize]> =
             Arc::from((0..=spec.narrow_types.len()).collect::<Vec<_>>());
 
-        // Structured cancellation: dropping `join_set` on early error or query
-        // cancellation immediately aborts all sibling Phase 1 workers.
+        // Pre-admit the global merge heap BEFORE spawning Phase 1 workers so
+        // an early OOM failure never leaves detached workers running.
+        let heap_limit = spec.heap_limit();
+        let mut global_res = FusedReservation::new("VortexTopKScanExec[global_heap]", pool);
+        let initial_global_backing = heap_limit
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<HeapEntry>());
+        global_res.sync_exact(initial_global_backing)?;
+        let mut global_heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(heap_limit + 1);
+        let mut global_bytes = 0usize;
+
+        let prepared_tiles_metric = work_diagnostics_enabled()
+            .then(|| MetricBuilder::new(&metrics).counter("prepared_tiles_consumed", 0));
+
+        // Structured cancellation: on early error or query cancellation, the
+        // merge cleanup below aborts and drains all sibling Phase 1 workers.
         let mut join_set = tokio::task::JoinSet::new();
         for _ in 0..worker_count {
             let spec_w = Arc::clone(&spec);
@@ -1180,64 +1198,65 @@ impl VortexTopKScanExec {
             let cache_w = decoded_onpair_cache.clone();
             let worst_w = Arc::clone(&shared_worst_primary);
             let pruned_w = granules_pruned_metric.clone();
+            let prepared_w = prepared_tiles_metric.clone();
             join_set.spawn(async move {
                 run_phase1_worker(
                     spec_w, morsels_w, cursor_w, store_w, needed_w, pool_w, cache_w, worst_w,
-                    pruned_w,
+                    pruned_w, prepared_w,
                 )
                 .await
             });
         }
 
         // Merge per-worker bounded heaps into one global Top-K heap sized to `skip + fetch`.
-        let heap_limit = spec.heap_limit();
-        let mut global_res = FusedReservation::new("VortexTopKScanExec[global_heap]", pool);
-        let initial_global_backing = heap_limit
-            .saturating_add(1)
-            .saturating_mul(std::mem::size_of::<HeapEntry>());
-        global_res.sync_exact(initial_global_backing)?;
-        let mut global_heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(heap_limit + 1);
-        let mut global_bytes = 0usize;
-
-        while let Some(joined) = join_set.join_next().await {
-            let (worker_entries, worker_res) = joined.map_err(|e| {
-                DataFusionError::Execution(format!("top-k worker join error: {e}"))
-            })??;
-            for entry in worker_entries {
-                if global_heap.len() < heap_limit {
-                    let next_bytes = global_bytes.saturating_add(entry.heap_bytes());
-                    let next_total = next_bytes.saturating_add(
-                        global_heap
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<HeapEntry>()),
-                    );
-                    global_res.sync(next_total)?;
-                    global_bytes = next_bytes;
-                    global_heap.push(entry);
-                } else if let Some(worst) = global_heap.peek()
-                    && entry.cmp_order(worst) == Ordering::Less
-                {
-                    let next_bytes = global_bytes
-                        .saturating_sub(worst.heap_bytes())
-                        .saturating_add(entry.heap_bytes());
-                    let next_total = next_bytes.saturating_add(
-                        global_heap
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<HeapEntry>()),
-                    );
-                    global_res.sync(next_total)?;
-                    let _ = global_heap.pop().expect("non-empty heap");
-                    global_bytes = next_bytes;
-                    global_heap.push(entry);
+        let merge_result: DataFusionResult<()> = async {
+            while let Some(joined) = join_set.join_next().await {
+                let (worker_entries, worker_res) = joined.map_err(|e| {
+                    DataFusionError::Execution(format!("top-k worker join error: {e}"))
+                })??;
+                for entry in worker_entries {
+                    if global_heap.len() < heap_limit {
+                        let next_bytes = global_bytes.saturating_add(entry.heap_bytes());
+                        let next_total = next_bytes.saturating_add(
+                            global_heap
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<HeapEntry>()),
+                        );
+                        global_res.sync(next_total)?;
+                        global_bytes = next_bytes;
+                        global_heap.push(entry);
+                    } else if let Some(worst) = global_heap.peek()
+                        && entry.cmp_order(worst) == Ordering::Less
+                    {
+                        let next_bytes = global_bytes
+                            .saturating_sub(worst.heap_bytes())
+                            .saturating_add(entry.heap_bytes());
+                        let next_total = next_bytes.saturating_add(
+                            global_heap
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<HeapEntry>()),
+                        );
+                        global_res.sync(next_total)?;
+                        let _ = global_heap.pop().expect("non-empty heap");
+                        global_bytes = next_bytes;
+                        global_heap.push(entry);
+                    }
                 }
+                drop(worker_res);
+                let global_total = global_bytes.saturating_add(
+                    global_heap
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<HeapEntry>()),
+                );
+                global_res.sync(global_total)?;
             }
-            drop(worker_res);
-            let global_total = global_bytes.saturating_add(
-                global_heap
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<HeapEntry>()),
-            );
-            global_res.sync(global_total)?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = merge_result {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            return Err(err);
         }
 
         let all_winners = global_heap.into_sorted_vec();
@@ -1511,6 +1530,7 @@ async fn run_phase1_worker(
     decoded_onpair_cache: Option<Arc<DecodedOnPairCache>>,
     shared_worst_primary: Arc<std::sync::Mutex<Option<SortVal>>>,
     granules_pruned_metric: Option<datafusion::physical_plan::metrics::Count>,
+    prepared_tiles_metric: Option<datafusion::physical_plan::metrics::Count>,
 ) -> DataFusionResult<(Vec<HeapEntry>, FusedReservation)> {
     let heap_limit = spec.heap_limit();
     let mut ctx = spec.phase1_source.vortex_session().create_execution_ctx();
@@ -1521,10 +1541,14 @@ async fn run_phase1_worker(
     let mut arena = StrArena::new();
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
     let mut tracked = FusedReservation::new("VortexTopKScanExec[phase1_worker]", &pool);
+    let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
     let initial_worker_backing = heap_limit
         .saturating_add(1)
-        .saturating_mul(std::mem::size_of::<HeapEntry>());
+        .saturating_mul(std::mem::size_of::<HeapEntry>())
+        .saturating_add(TopKPrimaryScratch::required_bytes_for_data_type(primary_dt));
+    // Admit worker heap backing and boxed tile scratch BEFORE allocating.
     tracked.sync_exact(initial_worker_backing)?;
+    let mut primary_tile_scratch = TopKPrimaryScratch::for_data_type(primary_dt);
     let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(heap_limit + 1);
     let mut heap_bytes = 0usize;
 
@@ -1580,6 +1604,8 @@ async fn run_phase1_worker(
                     &mut heap,
                     &mut heap_bytes,
                     &mut tracked,
+                    &mut primary_tile_scratch,
+                    prepared_tiles_metric.as_ref(),
                     &mut scratch,
                 )?;
                 let total_bytes = heap_bytes
@@ -1587,6 +1613,7 @@ async fn run_phase1_worker(
                         heap.capacity()
                             .saturating_mul(std::mem::size_of::<HeapEntry>()),
                     )
+                    .saturating_add(primary_tile_scratch.allocated_bytes())
                     .saturating_add(arena.allocated_bytes())
                     .saturating_add(dict_cache.allocated_bytes());
                 tracked.sync(total_bytes)?;
@@ -1615,14 +1642,520 @@ async fn run_phase1_worker(
     Ok((entries, tracked))
 }
 
+/// Reusable per-worker L1 tile scratch for the single active primary sort
+/// column width (e.g. `EventTime` in Q23), allocated once per Phase 1 worker.
+enum TopKPrimaryScratch {
+    /// No integer/temporal tile scratch needed (e.g. string or float primary key).
+    None,
+    /// Signed 8-bit integer tile scratch.
+    I8(Box<PrimitiveTileScratch<i8>>),
+    /// Signed 16-bit integer tile scratch.
+    I16(Box<PrimitiveTileScratch<i16>>),
+    /// Signed 32-bit integer / `Date32` tile scratch.
+    I32(Box<PrimitiveTileScratch<i32>>),
+    /// Signed 64-bit integer / `Date64` / `Timestamp` tile scratch.
+    I64(Box<PrimitiveTileScratch<i64>>),
+    /// Unsigned 8-bit integer tile scratch.
+    U8(Box<PrimitiveTileScratch<u8>>),
+    /// Unsigned 16-bit integer tile scratch.
+    U16(Box<PrimitiveTileScratch<u16>>),
+    /// Unsigned 32-bit integer tile scratch.
+    U32(Box<PrimitiveTileScratch<u32>>),
+    /// Unsigned 64-bit integer tile scratch.
+    U64(Box<PrimitiveTileScratch<u64>>),
+}
+
+impl TopKPrimaryScratch {
+    /// Computes the exact heap bytes required by [`Self::for_data_type`]
+    /// without allocating, so Phase 1 workers can pre-admit scratch against
+    /// [`FusedReservation`] before allocation.
+    fn required_bytes_for_data_type(dt: &DataType) -> usize {
+        match dt {
+            DataType::Int8 => size_of::<PrimitiveTileScratch<i8>>(),
+            DataType::Int16 => size_of::<PrimitiveTileScratch<i16>>(),
+            DataType::Int32 | DataType::Date32 => size_of::<PrimitiveTileScratch<i32>>(),
+            DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _) => {
+                size_of::<PrimitiveTileScratch<i64>>()
+            }
+            DataType::UInt8 => size_of::<PrimitiveTileScratch<u8>>(),
+            DataType::UInt16 => size_of::<PrimitiveTileScratch<u16>>(),
+            DataType::UInt32 => size_of::<PrimitiveTileScratch<u32>>(),
+            DataType::UInt64 => size_of::<PrimitiveTileScratch<u64>>(),
+            _ => 0,
+        }
+    }
+
+    /// Pre-allocates the single tile scratch needed for primary sort type `dt`.
+    fn for_data_type(dt: &DataType) -> Self {
+        match dt {
+            DataType::Int8 => Self::I8(Box::default()),
+            DataType::Int16 => Self::I16(Box::default()),
+            DataType::Int32 | DataType::Date32 => Self::I32(Box::default()),
+            DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _) => {
+                Self::I64(Box::default())
+            }
+            DataType::UInt8 => Self::U8(Box::default()),
+            DataType::UInt16 => Self::U16(Box::default()),
+            DataType::UInt32 => Self::U32(Box::default()),
+            DataType::UInt64 => Self::U64(Box::default()),
+            _ => Self::None,
+        }
+    }
+
+    /// Returns heap bytes currently allocated by this tile scratch.
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::I8(_) => size_of::<PrimitiveTileScratch<i8>>(),
+            Self::I16(_) => size_of::<PrimitiveTileScratch<i16>>(),
+            Self::I32(_) => size_of::<PrimitiveTileScratch<i32>>(),
+            Self::I64(_) => size_of::<PrimitiveTileScratch<i64>>(),
+            Self::U8(_) => size_of::<PrimitiveTileScratch<u8>>(),
+            Self::U16(_) => size_of::<PrimitiveTileScratch<u16>>(),
+            Self::U32(_) => size_of::<PrimitiveTileScratch<u32>>(),
+            Self::U64(_) => size_of::<PrimitiveTileScratch<u64>>(),
+        }
+    }
+}
+
+/// Maps a primitive integer primary sort key into [`SortVal`] and compares it
+/// against a stored [`SortVal`] without duplicating signed vs unsigned loops.
+trait PrimarySortInt: Copy {
+    /// Converts this primitive integer into its canonical [`SortVal`].
+    fn into_sort_val(self) -> SortVal;
+
+    /// Compares this value against a non-null [`SortVal`].
+    fn cmp_sort_val(self, other: &SortVal) -> Ordering;
+}
+
+macro_rules! impl_primary_sort_signed {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl PrimarySortInt for $t {
+                #[inline]
+                fn into_sort_val(self) -> SortVal {
+                    SortVal::I64(i64::from(self))
+                }
+
+                #[inline]
+                fn cmp_sort_val(self, other: &SortVal) -> Ordering {
+                    match other {
+                        SortVal::I64(y) => i64::from(self).cmp(y),
+                        _ => Ordering::Equal,
+                    }
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! impl_primary_sort_unsigned {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl PrimarySortInt for $t {
+                #[inline]
+                fn into_sort_val(self) -> SortVal {
+                    SortVal::U64(u64::from(self))
+                }
+
+                #[inline]
+                fn cmp_sort_val(self, other: &SortVal) -> Ordering {
+                    match other {
+                        SortVal::U64(y) => u64::from(self).cmp(y),
+                        _ => Ordering::Equal,
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_primary_sort_signed!(i8, i16, i32, i64);
+impl_primary_sort_unsigned!(u8, u16, u32, u64);
+
+/// Compares secondary sort columns `1..num_sort_cols` (and finally the
+/// deterministic `(file_idx, row_idx)` tie-breaker) at row `r` against `worst`
+/// by borrowing without allocating owned [`SortVal::Bytes`] or `Vec<SortVal>`.
+///
+/// Returns `Ok(true)` only when the complete tuple strictly improves `worst`
+/// and must be materialized into the bounded heap.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if reading a secondary sort column fails.
+#[inline]
+fn tie_beats_worst(
+    seg: &DecodedSegment,
+    r: usize,
+    file_idx: u32,
+    row_idx: u64,
+    spec: &TopKScanSpec,
+    worst: &HeapEntry,
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<bool> {
+    for s_idx in 1..spec.sort_options.len() {
+        let ni = spec.sort_narrow_indices[s_idx];
+        let dt = &spec.narrow_types[ni];
+        let ord = cmp_col_row_against_sort_val(
+            &seg.columns[ni],
+            dt,
+            r,
+            &worst.keys[s_idx],
+            spec.sort_options[s_idx],
+            scratch,
+        )?;
+        match ord {
+            Ordering::Less => return Ok(true),
+            Ordering::Greater => return Ok(false),
+            Ordering::Equal => {}
+        }
+    }
+    Ok((file_idx, row_idx) < (worst.file_idx, worst.row_idx))
+}
+
+/// Materializes candidate sort keys for winning row `r` (pre-admitting heap
+/// bytes against `tracked` BEFORE allocation, preserving live
+/// `primary_scratch_bytes`) and pushes the entry into `heap`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if reading a sort key or reserving memory fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "candidate admission updates bounded heap and memory reservation together"
+)]
+fn admit_candidate_row(
+    seg: &DecodedSegment,
+    r: usize,
+    file_idx: u32,
+    row_idx: u64,
+    predecoded_primary: Option<SortVal>,
+    spec: &TopKScanSpec,
+    heap: &mut BinaryHeap<HeapEntry>,
+    heap_bytes: &mut usize,
+    primary_scratch_bytes: usize,
+    tracked: &mut FusedReservation,
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<()> {
+    let heap_limit = spec.heap_limit();
+    let num_sort_cols = spec.sort_options.len();
+    let fixed_keys_bytes = num_sort_cols.saturating_mul(std::mem::size_of::<SortVal>());
+    let base_bytes = heap_bytes
+        .saturating_add(
+            heap.capacity()
+                .saturating_mul(std::mem::size_of::<HeapEntry>()),
+        )
+        .saturating_add(primary_scratch_bytes)
+        .saturating_add(scratch.arena.allocated_bytes())
+        .saturating_add(scratch.dict_cache.allocated_bytes());
+    let mut pending_bytes = fixed_keys_bytes;
+    tracked.sync(base_bytes.saturating_add(pending_bytes))?;
+    let mut keys = Vec::with_capacity(num_sort_cols);
+    for s_idx in 0..num_sort_cols {
+        let val = if s_idx == 0
+            && let Some(primary) = predecoded_primary.clone()
+        {
+            primary
+        } else {
+            let ni = spec.sort_narrow_indices[s_idx];
+            let dt = &spec.narrow_types[ni];
+            read_sort_val(
+                &seg.columns[ni],
+                dt,
+                r,
+                scratch,
+                tracked,
+                base_bytes.saturating_add(pending_bytes),
+            )?
+        };
+        pending_bytes = pending_bytes.saturating_add(val.heap_bytes());
+        keys.push(val);
+    }
+    let candidate = HeapEntry {
+        keys,
+        options: Arc::clone(&spec.sort_options),
+        file_idx,
+        row_idx,
+    };
+    push_bounded_heap(heap, heap_bytes, candidate, heap_limit);
+    Ok(())
+}
+
+/// Evaluates one decoded primitive primary sort key `row_val` against the
+/// bounded heap threshold, checking secondary tie-break columns by borrowing
+/// via [`tie_beats_worst`] before admitting a winning row.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if tie-break reading or memory reservation fails.
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row admission updates bounded heap and memory reservation together"
+)]
+fn consider_primary_row<T: PrimarySortInt>(
+    row_val: Option<T>,
+    r: usize,
+    file_idx: u32,
+    row_idx: u64,
+    seg: &DecodedSegment,
+    spec: &TopKScanSpec,
+    heap: &mut BinaryHeap<HeapEntry>,
+    heap_bytes: &mut usize,
+    primary_scratch_bytes: usize,
+    tracked: &mut FusedReservation,
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<()> {
+    let heap_limit = spec.heap_limit();
+    let primary_opts = spec.sort_options[0];
+    if heap.len() >= heap_limit
+        && let Some(worst) = heap.peek()
+    {
+        let ord = cmp_opt_against_sort_val(row_val, &worst.keys[0], primary_opts, |x, o| {
+            x.cmp_sort_val(o)
+        });
+        if ord == Ordering::Greater {
+            return Ok(());
+        }
+        if ord == Ordering::Equal
+            && !tie_beats_worst(seg, r, file_idx, row_idx, spec, worst, scratch)?
+        {
+            return Ok(());
+        }
+    }
+    let primary_sv = row_val.map_or(SortVal::Null, PrimarySortInt::into_sort_val);
+    admit_candidate_row(
+        seg,
+        r,
+        file_idx,
+        row_idx,
+        Some(primary_sv),
+        spec,
+        heap,
+        heap_bytes,
+        primary_scratch_bytes,
+        tracked,
+        scratch,
+    )
+}
+
+/// Attempts [`PreparedPrimitive<T>`] tile ingestion for a primitive or
+/// `PackedPrimitive` integer/temporal primary sort column, returning `Ok(true)`
+/// when handled or `Ok(false)` to fall back to generic per-row ingestion.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if tile decoding, tie-break reading, or
+/// memory reservation fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "prepared-tile Top-K ingestion updates bounded heap and reservation together"
+)]
+fn try_ingest_prepared_primary<T: FastLanesChunkUnpack + PrimarySortInt>(
+    array: &vortex::array::ArrayRef,
+    validity: &Mask,
+    offset: usize,
+    seg_len: usize,
+    seg: &DecodedSegment,
+    row_indices: &[u64],
+    file_idx: u32,
+    spec: &TopKScanSpec,
+    heap: &mut BinaryHeap<HeapEntry>,
+    heap_bytes: &mut usize,
+    tracked: &mut FusedReservation,
+    tile_scratch: &mut PrimitiveTileScratch<T>,
+    prepared_tiles_metric: Option<&datafusion::physical_plan::metrics::Count>,
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<bool> {
+    let sliced = if offset == 0 && seg_len == array.len() {
+        array.clone()
+    } else {
+        array
+            .slice(offset..offset + seg_len)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+    };
+    let Some(prepared) = PreparedPrimitive::<T>::try_new(sliced, &[], scratch.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+    else {
+        return Ok(false);
+    };
+
+    let primary_scratch_bytes = size_of::<PrimitiveTileScratch<T>>();
+    let check_outer_mask = !matches!(validity, Mask::AllTrue(_));
+    let all_outer_null = matches!(validity, Mask::AllFalse(_));
+
+    let mut tile_start = 0_usize;
+    while tile_start < seg_len {
+        let tile_end = (tile_start + FL_CHUNK_SIZE).min(seg_len);
+        let tile = prepared
+            .decode_tile(tile_start..tile_end, tile_scratch)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if let Some(counter) = prepared_tiles_metric {
+            counter.add(1);
+        }
+
+        for (local_r, &raw_v) in tile.values.iter().enumerate() {
+            let r = tile_start + local_r;
+            let row_idx = row_indices[r];
+            let is_valid = if all_outer_null {
+                false
+            } else {
+                let tile_ok = match tile.validity {
+                    TileValidity::AllNull => false,
+                    TileValidity::AllValid => true,
+                    TileValidity::Mask(m) => m[local_r],
+                };
+                tile_ok && (!check_outer_mask || validity.value(offset + r))
+            };
+            consider_primary_row(
+                is_valid.then_some(raw_v),
+                r,
+                file_idx,
+                row_idx,
+                seg,
+                spec,
+                heap,
+                heap_bytes,
+                primary_scratch_bytes,
+                tracked,
+                scratch,
+            )?;
+        }
+        tile_start = tile_end;
+    }
+    Ok(true)
+}
+
+/// Tight register-loop ingestion for a contiguous slice of primitive integer or
+/// temporal primary sort keys (used for Arrow fallback primary columns so
+/// `DataType` dispatch and array downcasting happen ONCE per segment instead
+/// of per row).
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if tie-break reading or memory reservation fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "segment slice ingestion updates bounded heap and reservation together"
+)]
+fn ingest_primary_slice<T: PrimarySortInt>(
+    values: &[T],
+    nulls: Option<&arrow::buffer::NullBuffer>,
+    offset: usize,
+    seg: &DecodedSegment,
+    row_indices: &[u64],
+    file_idx: u32,
+    spec: &TopKScanSpec,
+    heap: &mut BinaryHeap<HeapEntry>,
+    heap_bytes: &mut usize,
+    primary_scratch_bytes: usize,
+    tracked: &mut FusedReservation,
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<()> {
+    let slice = &values[offset..offset + row_indices.len()];
+    for (r, (&raw_v, &row_idx)) in slice.iter().zip(row_indices.iter()).enumerate() {
+        let row_val = nulls
+            .is_none_or(|nb| nb.is_valid(offset + r))
+            .then_some(raw_v);
+        consider_primary_row(
+            row_val,
+            r,
+            file_idx,
+            row_idx,
+            seg,
+            spec,
+            heap,
+            heap_bytes,
+            primary_scratch_bytes,
+            tracked,
+            scratch,
+        )?;
+    }
+    Ok(())
+}
+
+/// Dispatches an Arrow primitive primary column once per segment into a tight
+/// register loop, returning `Ok(true)` if handled.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if tie-break reading or memory reservation fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "segment slice dispatch forwards heap and reservation handles"
+)]
+fn try_ingest_arrow_primary_primitive(
+    array: &dyn arrow::array::Array,
+    dt: &DataType,
+    offset: usize,
+    seg: &DecodedSegment,
+    row_indices: &[u64],
+    file_idx: u32,
+    spec: &TopKScanSpec,
+    heap: &mut BinaryHeap<HeapEntry>,
+    heap_bytes: &mut usize,
+    primary_scratch_bytes: usize,
+    tracked: &mut FusedReservation,
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<bool> {
+    macro_rules! run_prim {
+        ($arr_ty:ty) => {
+            if let Some(a) = array.as_any().downcast_ref::<$arr_ty>() {
+                ingest_primary_slice(
+                    a.values().as_ref(),
+                    a.nulls(),
+                    offset,
+                    seg,
+                    row_indices,
+                    file_idx,
+                    spec,
+                    heap,
+                    heap_bytes,
+                    primary_scratch_bytes,
+                    tracked,
+                    scratch,
+                )?;
+                return Ok(true);
+            }
+        };
+    }
+
+    match dt {
+        DataType::Int8 => run_prim!(arrow::array::Int8Array),
+        DataType::Int16 => run_prim!(arrow::array::Int16Array),
+        DataType::Int32 => run_prim!(arrow::array::Int32Array),
+        DataType::Int64 => run_prim!(arrow::array::Int64Array),
+        DataType::Date32 => run_prim!(arrow::array::Date32Array),
+        DataType::Date64 => run_prim!(arrow::array::Date64Array),
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            run_prim!(arrow::array::TimestampSecondArray);
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            run_prim!(arrow::array::TimestampMillisecondArray);
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            run_prim!(arrow::array::TimestampMicrosecondArray);
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            run_prim!(arrow::array::TimestampNanosecondArray);
+        }
+        DataType::UInt8 => run_prim!(arrow::array::UInt8Array),
+        DataType::UInt16 => run_prim!(arrow::array::UInt16Array),
+        DataType::UInt32 => run_prim!(arrow::array::UInt32Array),
+        DataType::UInt64 => run_prim!(arrow::array::UInt64Array),
+        _ => {}
+    }
+    Ok(false)
+}
+
 /// General multi-column / primitive / string segment ingestion.
 ///
-/// Iterates over every row occurrence (counting dictionary occurrences, never
-/// deduplicating dictionary codes) and compares the primary sort key against
-/// `heap.peek()` using a zero-allocation borrowed comparison FIRST so
-/// [`read_sort_val`] and tie-break columns are read ONLY when a row beats or
-/// ties the current Top-K threshold. Candidate key buffers are admitted
-/// against `tracked` BEFORE allocation.
+/// Prepares `PackedPrimitive` / `Primitive` integer/temporal primary sort
+/// columns once per segment via [`PreparedPrimitive`] tiles so primary-key
+/// comparisons run in registers without per-row scalar decoding. On
+/// primary-key ties, compares secondary sort columns by borrowing via
+/// [`tie_beats_worst`] BEFORE allocating owned candidate keys. Candidate key
+/// buffers are admitted against `tracked` BEFORE allocation.
 ///
 /// # Errors
 ///
@@ -1640,14 +2173,191 @@ fn ingest_general_segment(
     heap: &mut BinaryHeap<HeapEntry>,
     heap_bytes: &mut usize,
     tracked: &mut FusedReservation,
+    primary_tile_scratch: &mut TopKPrimaryScratch,
+    prepared_tiles_metric: Option<&datafusion::physical_plan::metrics::Count>,
     scratch: &mut WorkerScratch<'_>,
 ) -> DataFusionResult<()> {
     let heap_limit = spec.heap_limit();
     let primary_narrow = spec.sort_narrow_indices[0];
     let primary_dt = &spec.narrow_types[primary_narrow];
     let primary_opts = spec.sort_options[0];
-    let num_sort_cols = spec.sort_options.len();
-    let fixed_keys_bytes = num_sort_cols.saturating_mul(std::mem::size_of::<SortVal>());
+    let primary_scratch_bytes = primary_tile_scratch.allocated_bytes();
+
+    // Fast path: prepare primitive / FastLanes-packed primary sort keys once per
+    // segment (e.g. `EventTime` in Q23) via `PreparedPrimitive<T>` tiles instead
+    // of per-row scalar decoding.
+    let prepared_primary = match &seg.columns[primary_narrow] {
+        VortexColumn::PackedPrimitive {
+            array,
+            validity,
+            offset,
+            len,
+        } => Some((array.clone(), validity, *offset, *len)),
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            len,
+        } => Some((array.clone().into_array(), validity, *offset, *len)),
+        _ => None,
+    };
+    if let Some((array, validity, offset, len)) = prepared_primary {
+        let consumed = match primary_tile_scratch {
+            TopKPrimaryScratch::I8(ts) => try_ingest_prepared_primary::<i8>(
+                &array,
+                validity,
+                offset,
+                len,
+                seg,
+                row_indices,
+                file_idx,
+                spec,
+                heap,
+                heap_bytes,
+                tracked,
+                ts,
+                prepared_tiles_metric,
+                scratch,
+            )?,
+            TopKPrimaryScratch::I16(ts) => try_ingest_prepared_primary::<i16>(
+                &array,
+                validity,
+                offset,
+                len,
+                seg,
+                row_indices,
+                file_idx,
+                spec,
+                heap,
+                heap_bytes,
+                tracked,
+                ts,
+                prepared_tiles_metric,
+                scratch,
+            )?,
+            TopKPrimaryScratch::I32(ts) => try_ingest_prepared_primary::<i32>(
+                &array,
+                validity,
+                offset,
+                len,
+                seg,
+                row_indices,
+                file_idx,
+                spec,
+                heap,
+                heap_bytes,
+                tracked,
+                ts,
+                prepared_tiles_metric,
+                scratch,
+            )?,
+            TopKPrimaryScratch::I64(ts) => try_ingest_prepared_primary::<i64>(
+                &array,
+                validity,
+                offset,
+                len,
+                seg,
+                row_indices,
+                file_idx,
+                spec,
+                heap,
+                heap_bytes,
+                tracked,
+                ts,
+                prepared_tiles_metric,
+                scratch,
+            )?,
+            TopKPrimaryScratch::U8(ts) => try_ingest_prepared_primary::<u8>(
+                &array,
+                validity,
+                offset,
+                len,
+                seg,
+                row_indices,
+                file_idx,
+                spec,
+                heap,
+                heap_bytes,
+                tracked,
+                ts,
+                prepared_tiles_metric,
+                scratch,
+            )?,
+            TopKPrimaryScratch::U16(ts) => try_ingest_prepared_primary::<u16>(
+                &array,
+                validity,
+                offset,
+                len,
+                seg,
+                row_indices,
+                file_idx,
+                spec,
+                heap,
+                heap_bytes,
+                tracked,
+                ts,
+                prepared_tiles_metric,
+                scratch,
+            )?,
+            TopKPrimaryScratch::U32(ts) => try_ingest_prepared_primary::<u32>(
+                &array,
+                validity,
+                offset,
+                len,
+                seg,
+                row_indices,
+                file_idx,
+                spec,
+                heap,
+                heap_bytes,
+                tracked,
+                ts,
+                prepared_tiles_metric,
+                scratch,
+            )?,
+            TopKPrimaryScratch::U64(ts) => try_ingest_prepared_primary::<u64>(
+                &array,
+                validity,
+                offset,
+                len,
+                seg,
+                row_indices,
+                file_idx,
+                spec,
+                heap,
+                heap_bytes,
+                tracked,
+                ts,
+                prepared_tiles_metric,
+                scratch,
+            )?,
+            TopKPrimaryScratch::None => false,
+        };
+        if consumed {
+            return Ok(());
+        }
+    }
+
+    // Hoisted Arrow primitive fast path: downcast once per segment into a
+    // contiguous `&[T]` slice instead of per-row `DataType` matching.
+    if let VortexColumn::ArrowFallback { array, offset, .. } = &seg.columns[primary_narrow]
+        && try_ingest_arrow_primary_primitive(
+            array.as_ref(),
+            primary_dt,
+            *offset,
+            seg,
+            row_indices,
+            file_idx,
+            spec,
+            heap,
+            heap_bytes,
+            primary_scratch_bytes,
+            tracked,
+            scratch,
+        )?
+    {
+        return Ok(());
+    }
 
     for (r, &row_idx) in row_indices.iter().enumerate() {
         if heap.len() >= heap_limit
@@ -1665,43 +2375,24 @@ fn ingest_general_segment(
                 continue;
             }
             if ord == Ordering::Equal
-                && num_sort_cols == 1
-                && (file_idx, row_idx) >= (worst.file_idx, worst.row_idx)
+                && !tie_beats_worst(seg, r, file_idx, row_idx, spec, worst, scratch)?
             {
                 continue;
             }
         }
-        let base_bytes = heap_bytes
-            .saturating_add(
-                heap.capacity()
-                    .saturating_mul(std::mem::size_of::<HeapEntry>()),
-            )
-            .saturating_add(scratch.arena.allocated_bytes())
-            .saturating_add(scratch.dict_cache.allocated_bytes());
-        let mut pending_bytes = fixed_keys_bytes;
-        tracked.sync(base_bytes.saturating_add(pending_bytes))?;
-        let mut keys = Vec::with_capacity(num_sort_cols);
-        for s_idx in 0..num_sort_cols {
-            let ni = spec.sort_narrow_indices[s_idx];
-            let dt = &spec.narrow_types[ni];
-            let val = read_sort_val(
-                &seg.columns[ni],
-                dt,
-                r,
-                scratch,
-                tracked,
-                base_bytes.saturating_add(pending_bytes),
-            )?;
-            pending_bytes = pending_bytes.saturating_add(val.heap_bytes());
-            keys.push(val);
-        }
-        let candidate = HeapEntry {
-            keys,
-            options: Arc::clone(&spec.sort_options),
+        admit_candidate_row(
+            seg,
+            r,
             file_idx,
             row_idx,
-        };
-        push_bounded_heap(heap, heap_bytes, candidate, heap_limit);
+            None,
+            spec,
+            heap,
+            heap_bytes,
+            primary_scratch_bytes,
+            tracked,
+            scratch,
+        )?;
     }
     Ok(())
 }
@@ -1986,17 +2677,48 @@ fn read_sort_val(
         | DataType::Utf8View
         | DataType::Binary
         | DataType::LargeBinary
-        | DataType::BinaryView => {
-            let (gs, _) = read_str_col_row(col, row, scratch)?;
-            let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-            let byte_len = store.with_bytes(gs, |opt| opt.map_or(0, <[u8]>::len));
-            if byte_len > 0 {
-                tracked.sync(base_bytes.saturating_add(byte_len))?;
+        | DataType::BinaryView => match col {
+            VortexColumn::ArrowFallback { array, offset, .. } => {
+                let Some(bytes) = read_arrow_bytes(array.as_ref(), *offset + row) else {
+                    return Ok(SortVal::Null);
+                };
+                if !bytes.is_empty() {
+                    tracked.sync(base_bytes.saturating_add(bytes.len()))?;
+                }
+                Ok(SortVal::Bytes(bytes.to_vec()))
             }
-            Ok(store.with_bytes(gs, |opt| {
-                opt.map_or(SortVal::Null, |b| SortVal::Bytes(b.to_vec()))
-            }))
-        }
+            VortexColumn::Constant { scalar, .. } => {
+                if scalar.is_null() {
+                    return Ok(SortVal::Null);
+                }
+                if let Some(s) = scalar.as_utf8_opt().and_then(|u| u.value()) {
+                    let bytes = s.as_bytes();
+                    if !bytes.is_empty() {
+                        tracked.sync(base_bytes.saturating_add(bytes.len()))?;
+                    }
+                    return Ok(SortVal::Bytes(bytes.to_vec()));
+                }
+                if let Some(b) = scalar.as_binary_opt().and_then(|b| b.value()) {
+                    let bytes = b.as_slice();
+                    if !bytes.is_empty() {
+                        tracked.sync(base_bytes.saturating_add(bytes.len()))?;
+                    }
+                    return Ok(SortVal::Bytes(bytes.to_vec()));
+                }
+                Ok(SortVal::Null)
+            }
+            _ => {
+                let (gs, _) = read_str_col_row(col, row, scratch)?;
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                let byte_len = store.with_bytes(gs, |opt| opt.map_or(0, <[u8]>::len));
+                if byte_len > 0 {
+                    tracked.sync(base_bytes.saturating_add(byte_len))?;
+                }
+                Ok(store.with_bytes(gs, |opt| {
+                    opt.map_or(SortVal::Null, |b| SortVal::Bytes(b.to_vec()))
+                }))
+            }
+        },
         other => Err(DataFusionError::Execution(format!(
             "unsupported sort key data type in VortexTopKScanExec: {other:?}"
         ))),
@@ -2331,7 +3053,6 @@ mod tests {
     use datafusion::datasource::memory::DataSourceExec;
     use datafusion::physical_plan::collect;
     use datafusion::physical_plan::metrics::MetricValue;
-    use vortex::array::IntoArray as _;
     use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
     use vortex::array::validity::Validity;
     use vortex::file::WriteOptionsSessionExt as _;
@@ -3235,6 +3956,7 @@ mod tests {
             1 + plan.children().into_iter().map(count_nodes).sum::<usize>()
         }
 
+        /// Returns `true` when `plan` or any descendant is a [`VortexTopKScanExec`].
         fn contains_top_k(plan: &Arc<dyn ExecutionPlan>) -> bool {
             if plan.downcast_ref::<VortexTopKScanExec>().is_some() {
                 return true;
@@ -3288,5 +4010,619 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .expect("id col");
         assert_eq!(ids.values().as_ref(), &[11, 20]);
+    }
+
+    /// Proves the narrow-output guard in `try_fuse_ordered_top_k_scan`:
+    /// - Declines narrow ClickBench Q24/Q25/Q26 shapes (where every output
+    ///   column is already read as a sort key or pushed filter predicate) back
+    ///   to DataFusion's vectorized `SortExec(fetch=K)`.
+    /// - Admits wide Q23 (`SELECT *`) and genuinely deferred-payload queries
+    ///   (e.g. `SELECT payload1 WHERE keep = true ORDER BY search_phrase, event_time`).
+    #[tokio::test]
+    async fn narrow_output_guard_declines_q24_q25_q26_and_admits_wide_q23_and_deferred_payload() {
+        /// Returns `true` when `plan` or any descendant is a [`VortexTopKScanExec`].
+        fn contains_top_k(plan: &Arc<dyn ExecutionPlan>) -> bool {
+            if plan.downcast_ref::<VortexTopKScanExec>().is_some() {
+                return true;
+            }
+            plan.children().into_iter().any(contains_top_k)
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, false),
+            Field::new("url", DataType::Utf8, false),
+            Field::new("payload1", DataType::Int64, false),
+            Field::new("payload2", DataType::Int64, false),
+            Field::new("keep", DataType::Boolean, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![30, 10, 20, 40])),
+                Arc::new(StringArray::from(vec!["beta", "", "alpha", "gamma"])),
+                Arc::new(StringArray::from(vec![
+                    "https://google.com/1",
+                    "https://example.com/2",
+                    "https://google.com/3",
+                    "https://google.com/4",
+                ])),
+                Arc::new(Int64Array::from(vec![100, 200, 300, 400])),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(arrow::array::BooleanArray::from(vec![
+                    true, false, true, true,
+                ])),
+            ],
+        )
+        .expect("batch");
+
+        let (ctx, _, _, _) = setup_vortex_scan_fixture(&[batch], None).await;
+
+        // Narrow Q24/Q25/Q26 shapes must be declined to vectorized SortExec.
+        for (label, sql) in [
+            (
+                "Q24",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time LIMIT 2",
+            ),
+            (
+                "Q25",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY search_phrase LIMIT 2",
+            ),
+            (
+                "Q26",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time, search_phrase LIMIT 2",
+            ),
+        ] {
+            let plan = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = super::super::planner::fuse_vortex_plans(plan);
+            assert!(
+                !contains_top_k(&fused),
+                "{label} narrow query must decline VortexTopKScanExec: {sql}"
+            );
+        }
+
+        // Wide Q23 (`SELECT *`) and genuinely deferred-payload query must admit VortexTopKScanExec.
+        for (label, sql) in [
+            (
+                "Q23",
+                "SELECT * FROM t WHERE url LIKE '%google%' ORDER BY event_time LIMIT 2",
+            ),
+            (
+                "deferred_payload",
+                "SELECT payload1 FROM t WHERE keep = true ORDER BY search_phrase ASC, event_time ASC LIMIT 2 OFFSET 1",
+            ),
+        ] {
+            let plan = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = super::super::planner::fuse_vortex_plans(plan);
+            assert!(
+                contains_top_k(&fused),
+                "{label} query with deferred payload must admit VortexTopKScanExec: {sql}"
+            );
+        }
+    }
+
+    /// Proves that on primary-key ties in `ingest_general_segment`, secondary
+    /// string columns are compared by borrowing BEFORE allocating owned
+    /// candidate keys: huge losing tie strings never trigger candidate
+    /// allocation or exceed a tight `GreedyMemoryPool`.
+    #[tokio::test]
+    async fn primary_tie_borrows_secondary_string_without_allocating_losing_candidates() {
+        /// MemoryPool wrapper recording peak transient reserved bytes and grow calls
+        /// so the test proves zero transient candidate allocations on losing primary ties.
+        #[derive(Debug)]
+        struct PeakTrackingPool {
+            /// Underlying greedy memory pool enforcing the tight byte ceiling.
+            inner: datafusion::execution::memory_pool::GreedyMemoryPool,
+            /// Highest reserved byte count observed across all `grow`/`try_grow` calls.
+            peak_reserved: AtomicUsize,
+            /// Total number of `grow`/`try_grow` invocations observed.
+            grow_calls: AtomicUsize,
+        }
+
+        impl Display for PeakTrackingPool {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                Display::fmt(&self.inner, f)
+            }
+        }
+
+        impl datafusion::execution::memory_pool::MemoryPool for PeakTrackingPool {
+            fn grow(
+                &self,
+                reservation: &datafusion::execution::memory_pool::MemoryReservation,
+                additional: usize,
+            ) {
+                self.grow_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                self.inner.grow(reservation, additional);
+                self.peak_reserved
+                    .fetch_max(self.inner.reserved(), AtomicOrdering::Relaxed);
+            }
+
+            fn shrink(
+                &self,
+                reservation: &datafusion::execution::memory_pool::MemoryReservation,
+                shrink: usize,
+            ) {
+                self.inner.shrink(reservation, shrink);
+            }
+
+            fn try_grow(
+                &self,
+                reservation: &datafusion::execution::memory_pool::MemoryReservation,
+                additional: usize,
+            ) -> DataFusionResult<()> {
+                self.grow_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                self.inner.try_grow(reservation, additional)?;
+                self.peak_reserved
+                    .fetch_max(self.inner.reserved(), AtomicOrdering::Relaxed);
+                Ok(())
+            }
+
+            fn reserved(&self) -> usize {
+                self.inner.reserved()
+            }
+
+            fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
+                self.inner.memory_limit()
+            }
+
+            fn name(&self) -> &str {
+                self.inner.name()
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, false),
+            Field::new("payload", DataType::Int64, false),
+        ]));
+        let huge_loser = "z".repeat(32 * 1024);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![42, 42, 42, 42, 42])),
+                Arc::new(StringArray::from(vec![
+                    "aa",
+                    "ab",
+                    huge_loser.as_str(),
+                    huge_loser.as_str(),
+                    "aa",
+                ])),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])),
+            ],
+        )
+        .expect("batch");
+
+        let (ctx, fsc, vs, _) = setup_vortex_scan_fixture(std::slice::from_ref(&batch), None).await;
+        let sort_exprs = LexOrdering::new(vec![
+            PhysicalSortExpr::new(
+                Arc::new(Column::new("event_time", 0)),
+                SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            ),
+            PhysicalSortExpr::new(
+                Arc::new(Column::new("search_phrase", 1)),
+                SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            ),
+        ])
+        .expect("lex");
+        let exec =
+            VortexTopKScanExec::try_new(sort_exprs, 0, 2, fsc, vs, Arc::clone(&schema), None)
+                .expect("try_new");
+
+        // Tight pool: enough for `primary_tile_scratch` + 2 small winners ("aa", "aa")
+        // + heap backing, strictly smaller than adding one 32 KiB `huge_loser` candidate!
+        let mut primary_tile_scratch = TopKPrimaryScratch::for_data_type(&DataType::Int64);
+        let pool_limit = primary_tile_scratch.allocated_bytes() + 4 * 1024;
+        let peak_pool = Arc::new(PeakTrackingPool {
+            inner: datafusion::execution::memory_pool::GreedyMemoryPool::new(pool_limit),
+            peak_reserved: AtomicUsize::new(0),
+            grow_calls: AtomicUsize::new(0),
+        });
+        let tight_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+            Arc::clone(&peak_pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
+        let mut tracked = FusedReservation::new("tie_test", &tight_pool);
+        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(3);
+        let mut heap_bytes = 0usize;
+        let shared_dicts = SharedBorrowedDictRegistry::with_onpair_cache(&tight_pool, false, None);
+        let mut dict_cache = DictValuesCache::default();
+        let mut local_dicts = Vec::new();
+        let mut arena = StrArena::new();
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let mut vctx = exec
+            .spec
+            .phase1_source
+            .vortex_session()
+            .create_execution_ctx();
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vctx,
+        };
+
+        let seg_init = DecodedSegment {
+            len: 2,
+            columns: vec![
+                VortexColumn::ArrowFallback {
+                    array: Arc::clone(batch.column(0)),
+                    offset: 0,
+                    len: 2,
+                },
+                VortexColumn::ArrowFallback {
+                    array: Arc::clone(batch.column(1)),
+                    offset: 0,
+                    len: 2,
+                },
+            ],
+        };
+        ingest_general_segment(
+            &seg_init,
+            &[0, 1],
+            0,
+            &exec.spec,
+            &mut heap,
+            &mut heap_bytes,
+            &mut tracked,
+            &mut primary_tile_scratch,
+            None,
+            &mut scratch,
+        )
+        .expect("initial K=2 rows");
+
+        // Snapshot reservation grows and peak BEFORE processing the 32 KiB losing tie rows.
+        let grows_after_winners = peak_pool.grow_calls.load(AtomicOrdering::Relaxed);
+        let peak_after_winners = peak_pool.peak_reserved.load(AtomicOrdering::Relaxed);
+
+        let seg_losers = DecodedSegment {
+            len: 2,
+            columns: vec![
+                VortexColumn::ArrowFallback {
+                    array: Arc::clone(batch.column(0)),
+                    offset: 2,
+                    len: 2,
+                },
+                VortexColumn::ArrowFallback {
+                    array: Arc::clone(batch.column(1)),
+                    offset: 2,
+                    len: 2,
+                },
+            ],
+        };
+        ingest_general_segment(
+            &seg_losers,
+            &[2, 3],
+            0,
+            &exec.spec,
+            &mut heap,
+            &mut heap_bytes,
+            &mut tracked,
+            &mut primary_tile_scratch,
+            None,
+            &mut scratch,
+        )
+        .expect(
+            "losing 32 KiB primary-tie strings must be rejected by borrowing without allocation",
+        );
+
+        assert_eq!(
+            peak_pool.grow_calls.load(AtomicOrdering::Relaxed),
+            grows_after_winners,
+            "losing primary-tie rows must trigger ZERO reservation grows or candidate allocations"
+        );
+        assert_eq!(
+            peak_pool.peak_reserved.load(AtomicOrdering::Relaxed),
+            peak_after_winners,
+            "peak transient reservation must not increase during losing primary-tie rows"
+        );
+
+        let seg_final_winner = DecodedSegment {
+            len: 1,
+            columns: vec![
+                VortexColumn::ArrowFallback {
+                    array: Arc::clone(batch.column(0)),
+                    offset: 4,
+                    len: 1,
+                },
+                VortexColumn::ArrowFallback {
+                    array: Arc::clone(batch.column(1)),
+                    offset: 4,
+                    len: 1,
+                },
+            ],
+        };
+        ingest_general_segment(
+            &seg_final_winner,
+            &[4],
+            0,
+            &exec.spec,
+            &mut heap,
+            &mut heap_bytes,
+            &mut tracked,
+            &mut primary_tile_scratch,
+            None,
+            &mut scratch,
+        )
+        .expect("final winning primary-tie row");
+
+        assert!(
+            heap_bytes <= 256,
+            "losing 32 KiB primary-tie strings must never be allocated into heap (heap_bytes={heap_bytes})"
+        );
+        assert_eq!(
+            arena.allocated_bytes(),
+            0,
+            "ArrowFallback losing primary-tie comparison must not copy into scratch arena"
+        );
+        let mut winners: Vec<u64> = heap.into_iter().map(|e| e.row_idx).collect();
+        winners.sort_unstable();
+        assert_eq!(
+            winners,
+            vec![0, 4],
+            "two winning ('42', 'aa') rows must beat ('42', 'ab') and huge losing ties"
+        );
+        drop(ctx);
+    }
+
+    /// Class B + Class C proof for wide Q23-style `SELECT * ORDER BY event_time LIMIT 3`:
+    /// proves `PreparedPrimitive<i64>` tiles are consumed on compressed `EventTime`,
+    /// `topk_payload_rows_gathered <= 3`, and output is identical across `W = 1, 2, 4`.
+    #[tokio::test]
+    async fn q23_wide_prepared_event_time_tiles_and_bounded_payload_gather() {
+        /// Complete 5-column Q23 payload tuple `(event_time, url, p1, p2, p3)`.
+        type Q23Row = (i64, String, i64, i64, i64);
+        let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("url", DataType::Utf8, false),
+            Field::new("p1", DataType::Int64, false),
+            Field::new("p2", DataType::Int64, false),
+            Field::new("p3", DataType::Int64, false),
+        ]));
+        let n_per_part = 1024_usize;
+        let n_parts = 4_usize;
+        let total_n = n_per_part * n_parts;
+        let total_n_i64 = i64::try_from(total_n).expect("total_n fits in i64");
+        let mut part_batches: Vec<RecordBatch> = Vec::with_capacity(n_parts);
+        let mut expected_google_rows: Vec<Q23Row> = Vec::new();
+        for part_idx in 0..n_parts {
+            let start = i64::try_from(part_idx * n_per_part).expect("start fits");
+            let end = start + i64::try_from(n_per_part).expect("len fits");
+            let event_times: Vec<i64> = (start..end)
+                .map(|i| 1_700_000_000_i64 + ((i * 7919) % 50_000))
+                .collect();
+            let urls: Vec<String> = (start..end)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        format!("https://google.com/q/{i}")
+                    } else {
+                        format!("https://example.com/q/{i}")
+                    }
+                })
+                .collect();
+            let p1: Vec<i64> = (start..end).collect();
+            let p2: Vec<i64> = (start..end).map(|i| i * 2).collect();
+            let p3: Vec<i64> = (start..end).map(|i| i * 3).collect();
+            for offset in 0..n_per_part {
+                if (start + i64::try_from(offset).expect("offset fits")) % 2 == 0 {
+                    expected_google_rows.push((
+                        event_times[offset],
+                        urls[offset].clone(),
+                        p1[offset],
+                        p2[offset],
+                        p3[offset],
+                    ));
+                }
+            }
+            part_batches.push(
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(event_times)),
+                        Arc::new(StringArray::from(urls)),
+                        Arc::new(Int64Array::from(p1)),
+                        Arc::new(Int64Array::from(p2)),
+                        Arc::new(Int64Array::from(p3)),
+                    ],
+                )
+                .expect("batch"),
+            );
+        }
+        expected_google_rows.sort_by_key(|r| r.0);
+        expected_google_rows.truncate(3);
+
+        // 4 separate Vortex files so W = 1, 2, 4 genuinely spawns multiple workers.
+        let (ctx, fsc, vs, _) = setup_vortex_scan_fixture(&part_batches, None).await;
+        let sql = "SELECT * FROM t WHERE url LIKE '%google%' ORDER BY event_time ASC LIMIT 3";
+
+        // Class B + C: verify identical COMPLETE payload rows and bounded gather across W = 1, 2, 4.
+        let mut baseline_rows: Option<Vec<Q23Row>> = None;
+        for width in [1_usize, 2, 4] {
+            let state = ctx.state();
+            let width_cfg = state.config().clone().with_target_partitions(width);
+            let width_task_ctx = Arc::new(datafusion::execution::TaskContext::new(
+                None,
+                ctx.session_id(),
+                width_cfg,
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                ctx.runtime_env(),
+            ));
+            let plan = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = super::super::planner::fuse_vortex_plans(plan);
+            let batches = collect(Arc::clone(&fused), width_task_ctx)
+                .await
+                .expect("collect");
+            let combined = concat_batches(&schema, &batches).expect("concat");
+
+            let et = combined
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("event_time");
+            let url_col = combined
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("url");
+            let p1_col = combined
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("p1");
+            let p2_col = combined
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("p2");
+            let p3_col = combined
+                .column(4)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("p3");
+            let got_rows: Vec<Q23Row> = (0..combined.num_rows())
+                .map(|r| {
+                    (
+                        et.value(r),
+                        url_col.value(r).to_owned(),
+                        p1_col.value(r),
+                        p2_col.value(r),
+                        p3_col.value(r),
+                    )
+                })
+                .collect();
+            assert_eq!(got_rows, expected_google_rows, "width={width}");
+            if let Some(ref base) = baseline_rows {
+                assert_eq!(
+                    &got_rows, base,
+                    "Q23 complete payload rows at W={width} must match W=1"
+                );
+            } else {
+                baseline_rows = Some(got_rows);
+            }
+
+            let gathered: usize = fused.metrics().map_or(0, |ms| {
+                ms.iter()
+                    .filter(|m| m.value().name() == TOPK_PAYLOAD_ROWS_GATHERED_METRIC)
+                    .map(|m| m.value().as_usize())
+                    .sum()
+            });
+            assert!(
+                gathered > 0 && gathered <= 3,
+                "width={width}: Q23 late payload gather must report 0 < topk_payload_rows_gathered <= 3, got {gathered}"
+            );
+        }
+
+        // Also prove prepared EventTime segment ingestion produces exact Top-3 winners.
+        let sort_exprs = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("event_time", 0)),
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        )])
+        .expect("lex");
+        let exec =
+            VortexTopKScanExec::try_new(sort_exprs, 0, 3, fsc, vs, Arc::clone(&schema), None)
+                .expect("try_new");
+        let mut vctx = exec
+            .spec
+            .phase1_source
+            .vortex_session()
+            .create_execution_ctx();
+        let prim_arr = vortex::array::arrays::PrimitiveArray::from_iter(
+            (0..total_n_i64).map(|i| 1_700_000_000_i64 + ((i * 7919) % 50_000)),
+        );
+        let seg = DecodedSegment {
+            len: total_n,
+            columns: vec![VortexColumn::Primitive {
+                array: prim_arr,
+                validity: Mask::new_true(total_n),
+                offset: 0,
+                len: total_n,
+            }],
+        };
+        let row_indices: Vec<u64> = (0..total_n as u64).collect();
+        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(4 * 1024 * 1024),
+        );
+        let mut tracked = FusedReservation::new("q23_prepared_test", &pool);
+        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(4);
+        let mut heap_bytes = 0usize;
+        let shared_dicts = SharedBorrowedDictRegistry::with_onpair_cache(&pool, false, None);
+        let mut dict_cache = DictValuesCache::default();
+        let mut local_dicts = Vec::new();
+        let mut arena = StrArena::new();
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vctx,
+        };
+        let mut primary_tile_scratch = TopKPrimaryScratch::for_data_type(&DataType::Int64);
+        let prepared_counter = datafusion::physical_plan::metrics::Count::new();
+        ingest_general_segment(
+            &seg,
+            &row_indices,
+            0,
+            &exec.spec,
+            &mut heap,
+            &mut heap_bytes,
+            &mut tracked,
+            &mut primary_tile_scratch,
+            Some(&prepared_counter),
+            &mut scratch,
+        )
+        .expect("prepared EventTime ingestion");
+        assert_eq!(
+            prepared_counter.value(),
+            total_n.div_ceil(FL_CHUNK_SIZE),
+            "4096-row Vortex EventTime segment must consume exactly 4 PreparedPrimitive<i64> tiles"
+        );
+        let mut got_keys: Vec<i64> = heap
+            .into_iter()
+            .map(|e| match e.keys[0] {
+                SortVal::I64(v) => v,
+                _ => panic!("expected I64 primary sort key"),
+            })
+            .collect();
+        got_keys.sort_unstable();
+        let mut expected_all_top3: Vec<i64> = (0..total_n_i64)
+            .map(|i| 1_700_000_000_i64 + ((i * 7919) % 50_000))
+            .collect();
+        expected_all_top3.sort_unstable();
+        expected_all_top3.truncate(3);
+        assert_eq!(got_keys, expected_all_top3);
     }
 }

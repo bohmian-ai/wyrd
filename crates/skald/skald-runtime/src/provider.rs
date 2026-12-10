@@ -9,7 +9,10 @@ use skald_providers::{
     ProviderStream, VertexClient,
     auth::{AnthropicAuth, JevAuth, OpenAiAuth},
 };
-use skald_spec::{ProviderName, ProviderRequest, ProviderResponse};
+use skald_spec::{
+    ContextAccountingError, InputTokenCount, NativeCompactionResult, ProviderName, ProviderRequest,
+    ProviderResponse,
+};
 
 use crate::mock::MockProvider;
 
@@ -41,6 +44,41 @@ pub trait Provider: Send + Sync + 'static {
 
     /// Returns the provider this client handles.
     fn name(&self) -> ProviderName;
+
+    /// Calculates the input-token cost of one prepared outgoing request.
+    ///
+    /// Defaults to the local representation-aware conservative calculator in
+    /// [`skald_spec::calculate_request_input_tokens`].
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::BadRequest`] when the request dialect or any of
+    /// its media/content shapes cannot be accounted for with a hard bound, or a
+    /// provider transport/status error if a remote counting endpoint is used.
+    async fn count_input_tokens(
+        &self,
+        request: &ProviderRequest,
+    ) -> Result<InputTokenCount, ProviderError> {
+        skald_spec::calculate_request_input_tokens(request).map_err(
+            |ContextAccountingError::Unsupported { dialect, reason }| {
+                ProviderError::bad_request(dialect, reason)
+            },
+        )
+    }
+
+    /// Requests provider-native context compaction for one prepared request.
+    ///
+    /// Defaults to `Ok(None)` when the provider or route does not support
+    /// native compaction.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError`] when a native compaction endpoint is called
+    /// and fails with auth, transport, HTTP status, timeout, or decode errors.
+    async fn compact(
+        &self,
+        _request: &ProviderRequest,
+    ) -> Result<Option<NativeCompactionResult>, ProviderError> {
+        Ok(None)
+    }
 }
 
 macro_rules! provider_client_impl {
@@ -63,6 +101,20 @@ macro_rules! provider_client_impl {
 
             fn name(&self) -> ProviderName {
                 $name
+            }
+
+            async fn count_input_tokens(
+                &self,
+                request: &ProviderRequest,
+            ) -> Result<InputTokenCount, ProviderError> {
+                ProviderClient::count_input_tokens(self, request).await
+            }
+
+            async fn compact(
+                &self,
+                request: &ProviderRequest,
+            ) -> Result<Option<NativeCompactionResult>, ProviderError> {
+                ProviderClient::compact(self, request).await
             }
         }
     };

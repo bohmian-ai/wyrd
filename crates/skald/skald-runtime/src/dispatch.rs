@@ -5,7 +5,9 @@
 //! `embeddings`).
 
 use skald_providers::ProviderStream;
-use skald_spec::{ProviderName, ProviderRequest, ProviderResponse};
+use skald_spec::{
+    InputTokenCount, NativeCompactionResult, ProviderName, ProviderRequest, ProviderResponse,
+};
 use tracing::{Instrument as _, Span, field, info_span};
 
 use crate::error::{SkaldRuntimeError, SkaldRuntimeResult};
@@ -84,6 +86,72 @@ pub async fn dispatch_stream(
     }
     .instrument(span.clone())
     .await
+    .inspect_err(|error| record_error(&span, error.code()))
+}
+
+/// Routes an input-token count request to the client registered under `provider`.
+///
+/// # Errors
+///
+/// Returns [`SkaldRuntimeError::ProviderNotRegistered`] when no client is
+/// registered under `provider`, or the client's provider failure (including
+/// unsupported context accounting).
+pub async fn dispatch_count_input_tokens(
+    providers: &ProviderRegistry,
+    provider: ProviderName,
+    request: &ProviderRequest,
+) -> SkaldRuntimeResult<InputTokenCount> {
+    let client = providers
+        .get(&provider)
+        .ok_or_else(|| SkaldRuntimeError::provider_not_registered(provider.clone()))?;
+    client
+        .count_input_tokens(request)
+        .await
+        .map_err(|source| SkaldRuntimeError::from_provider(provider, source))
+}
+
+/// Routes a provider-native compaction request to the client registered under
+/// `provider`, inside a `compact` tracing span that records any provider-reported
+/// compaction usage.
+///
+/// # Errors
+///
+/// Returns [`SkaldRuntimeError::ProviderNotRegistered`] when no client is
+/// registered under `provider`, or the client's provider failure.
+pub async fn dispatch_compact(
+    providers: &ProviderRegistry,
+    provider: ProviderName,
+    request: &ProviderRequest,
+    model: Option<&str>,
+) -> SkaldRuntimeResult<Option<NativeCompactionResult>> {
+    let span = info_span!(
+        "compact",
+        gen_ai.operation.name = "compact",
+        gen_ai.provider.name = genai_provider_name(&provider),
+        gen_ai.request.model = request_model(request).or(model),
+        gen_ai.usage.input_tokens = field::Empty,
+        gen_ai.usage.output_tokens = field::Empty,
+        error.r#type = field::Empty,
+        otel.status_code = field::Empty,
+    );
+    async move {
+        let client = providers
+            .get(&provider)
+            .ok_or_else(|| SkaldRuntimeError::provider_not_registered(provider.clone()))?;
+        client
+            .compact(request)
+            .await
+            .map_err(|source| SkaldRuntimeError::from_provider(provider, source))
+    }
+    .instrument(span.clone())
+    .await
+    .inspect(|result| {
+        if let Some(usage) = result.as_ref().and_then(|res| res.usage.as_ref()) {
+            let tokens = |count: u64| i64::try_from(count).unwrap_or(i64::MAX);
+            span.record("gen_ai.usage.input_tokens", tokens(usage.input_tokens));
+            span.record("gen_ai.usage.output_tokens", tokens(usage.output_tokens));
+        }
+    })
     .inspect_err(|error| record_error(&span, error.code()))
 }
 

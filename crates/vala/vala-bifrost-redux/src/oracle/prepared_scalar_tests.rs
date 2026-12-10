@@ -475,7 +475,7 @@ async fn prepared_scalar_real_file_consumes_prepared_tiles_and_retains_charge() 
         .await
         .expect("put eligible vortex object");
 
-    let sql = "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t";
+    let sql = "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t WHERE val IS NULL OR val >= -128";
     let (fused, batches) = execute_fused_scalar_sql(
         Arc::clone(&fixture.warehouse),
         tenant,
@@ -1107,7 +1107,7 @@ async fn prepared_scalar_memory_reservation_pressure_refusal_and_zero_settlement
         .await
         .expect("put eligible vortex object");
 
-    let sql = "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t";
+    let sql = "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t WHERE val IS NULL OR val >= -128";
     let single_file = vec![(rel_path.to_owned(), file_bytes.len())];
 
     // 1a. Sufficient pool: observes live scratch + preparation aux charge and settles to 0.

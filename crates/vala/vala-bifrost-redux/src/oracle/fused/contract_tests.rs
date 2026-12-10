@@ -115,7 +115,9 @@ impl ContractFixture {
 
             for row in 0..ROWS_PER_FILE {
                 let jittered_row = file_idx * ROWS_PER_FILE + ((row * 37) % ROWS_PER_FILE);
-                user_ids.push(i64::try_from((file_idx * 100) + (row % 64)).expect("fits i64"));
+                // Keep overlapping `user_id` values across files so Phase-B
+                // `user_id IN (...)` pushdown legitimately scans all parts.
+                user_ids.push(i64::try_from(row % 64).expect("fits i64"));
                 event_times
                     .push(1_700_000_000_i64 + i64::try_from(jittered_row).expect("fits i64"));
                 vals.push(i64::try_from(row % 97).expect("fits i64"));
@@ -289,7 +291,7 @@ struct FusedOperatorContract {
 const FUSED_OPERATOR_CONTRACTS: &[FusedOperatorContract] = &[
     FusedOperatorContract {
         name: "FusedScalarAggregateExec",
-        sql: "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM t",
+        sql: "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM t WHERE val IS NULL OR val <> 999999",
         extract: find_operator::<FusedScalarAggregateExec>,
         exercises_prepared_tile_hot_loop: true,
         bypass_pilot_path: None,

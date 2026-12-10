@@ -2009,47 +2009,45 @@ fn has_narrow_numeric_top_k_advantage(
         return false;
     }
 
+    let coalesced_files =
+        super::top_k_scan::coalesce_full_file_ranges(&file_scan_config.file_groups);
+
     if let Some(leading_field_id) = leading_field
         .metadata()
         .get("PARQUET:field_id")
         .and_then(|raw| raw.parse::<u32>().ok())
     {
-        let evidence_prunable = file_scan_config
-            .file_groups
-            .iter()
-            .flat_map(|g| g.files().iter())
-            .any(|file| {
-                file.range.is_none()
-                    && file
-                        .extensions
-                        .get::<vortex_datafusion::VortexAccessPlan>()
-                        .is_none()
-                    && file
-                        .extensions
-                        .get::<super::top_k_scan::PartSortEvidence>()
-                        .is_some_and(|ev| {
-                            if matches!(
-                                super::top_k_scan::evaluate_part_zone_walk(
-                                    ev,
-                                    leading_field_id,
-                                    leading_dt,
-                                    leading_sort.options,
-                                ),
-                                super::top_k_scan::ZoneWalkEligibility::Eligible { .. }
-                            ) {
-                                return true;
-                            }
-                            ev.prepared_index.as_ref().is_some_and(|idx| {
-                                idx.columns
-                                    .iter()
-                                    .find(|c| c.col_id == leading_field_id)
-                                    .is_some_and(|col| {
-                                        col.granules.len() > 1
-                                            && col.granules.iter().all(|g| g.exact)
-                                    })
-                            })
+        let evidence_prunable = coalesced_files.iter().any(|(_, file)| {
+            file.range.is_none()
+                && file
+                    .extensions
+                    .get::<vortex_datafusion::VortexAccessPlan>()
+                    .is_none()
+                && file
+                    .extensions
+                    .get::<super::top_k_scan::PartSortEvidence>()
+                    .is_some_and(|ev| {
+                        if matches!(
+                            super::top_k_scan::evaluate_part_zone_walk(
+                                ev,
+                                leading_field_id,
+                                leading_dt,
+                                leading_sort.options,
+                            ),
+                            super::top_k_scan::ZoneWalkEligibility::Eligible { .. }
+                        ) {
+                            return true;
+                        }
+                        ev.prepared_index.as_ref().is_some_and(|idx| {
+                            idx.columns
+                                .iter()
+                                .find(|c| c.col_id == leading_field_id)
+                                .is_some_and(|col| {
+                                    col.granules.len() > 1 && col.granules.iter().all(|g| g.exact)
+                                })
                         })
-            });
+                    })
+        });
         if evidence_prunable {
             return true;
         }
@@ -2064,11 +2062,9 @@ fn has_narrow_numeric_top_k_advantage(
     else {
         return false;
     };
-    let exact_bounded_files = file_scan_config
-        .file_groups
+    let exact_bounded_files = coalesced_files
         .iter()
-        .flat_map(|g| g.files().iter())
-        .filter(|file| {
+        .filter(|(_, file)| {
             file.range.is_none()
                 && file
                     .extensions
@@ -3049,5 +3045,94 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Verifies `has_narrow_numeric_top_k_advantage` recognizes repartitioned
+    /// multi-file Vortex scans whose contiguous `0..size` byte ranges coalesce
+    /// back into unsliced files with exact leading sort-key bounds, while
+    /// declining partial genuine byte-range subsets.
+    #[test]
+    fn narrow_numeric_top_k_advantage_recognizes_repartitioned_full_file_ranges() {
+        use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
+        use datafusion::datasource::listing::{FileRange, PartitionedFile};
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, FileSource};
+        use datafusion::scalar::ScalarValue;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "event_time",
+            DataType::Int64,
+            false,
+        )]));
+        let session = crate::oracle::vortex_scan::oracle_vortex_session();
+        let source = VortexSource::new(Arc::clone(&schema).into(), session);
+
+        let make_stats = |min_v: i64, max_v: i64| {
+            Arc::new(Statistics {
+                num_rows: Precision::Exact(100),
+                total_byte_size: Precision::Absent,
+                column_statistics: vec![ColumnStatistics {
+                    null_count: Precision::Exact(0),
+                    min_value: Precision::Exact(ScalarValue::Int64(Some(min_v))),
+                    max_value: Precision::Exact(ScalarValue::Int64(Some(max_v))),
+                    ..ColumnStatistics::new_unknown()
+                }],
+            })
+        };
+
+        let mut f0_a =
+            PartitionedFile::new("part-0.vortex", 1000).with_statistics(make_stats(0, 99));
+        f0_a.range = Some(FileRange { start: 0, end: 500 });
+        let mut f0_b =
+            PartitionedFile::new("part-0.vortex", 1000).with_statistics(make_stats(0, 99));
+        f0_b.range = Some(FileRange {
+            start: 500,
+            end: 1000,
+        });
+
+        let mut f1_a =
+            PartitionedFile::new("part-1.vortex", 1000).with_statistics(make_stats(100, 199));
+        f1_a.range = Some(FileRange { start: 0, end: 500 });
+        let mut f1_b =
+            PartitionedFile::new("part-1.vortex", 1000).with_statistics(make_stats(100, 199));
+        f1_b.range = Some(FileRange {
+            start: 500,
+            end: 1000,
+        });
+
+        let sort_expr = PhysicalSortExpr {
+            expr: Arc::new(Column::new("event_time", 0)),
+            options: arrow::compute::SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        };
+
+        // Full contiguous 0..1000 across 2 files -> coalesces to 2 unsliced bounded files -> true.
+        let full_fsc = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://repart-planner").expect("url"),
+            Arc::new(source.clone()) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(vec![
+            FileGroup::new(vec![f0_a.clone(), f1_a.clone()]),
+            FileGroup::new(vec![f0_b, f1_b]),
+        ])
+        .build();
+        assert!(
+            has_narrow_numeric_top_k_advantage(&full_fsc, &schema, &sort_expr),
+            "repartitioned contiguous 0..size multi-file scan must have narrow numeric Top-K advantage"
+        );
+
+        // Partial genuine subsets (0..500 only) -> must NOT coalesce -> false.
+        let partial_fsc = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://repart-planner").expect("url"),
+            Arc::new(source) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(vec![FileGroup::new(vec![f0_a, f1_a])])
+        .build();
+        assert!(
+            !has_narrow_numeric_top_k_advantage(&partial_fsc, &schema, &sort_expr),
+            "partial byte-range subsets must NOT be treated as unsliced bounded files"
+        );
     }
 }

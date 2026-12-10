@@ -4483,13 +4483,14 @@ fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
             .expect("ingest dict segment");
     }
     let bytes_during_ingest = state.allocated_bytes();
-    assert!(
-        bytes_during_ingest >= dict_len * size_of::<u64>(),
-        "expected PendingDictPreAgg::dict_counts to be charged during ingest (got {bytes_during_ingest})"
-    );
     tracked
         .sync_exact(bytes_during_ingest)
         .expect("reserve during ingest");
+    let reserved_during_ingest = pool.reserved();
+    assert!(
+        reserved_during_ingest >= dict_len * size_of::<u64>(),
+        "expected PendingDictPreAgg::dict_counts to be pre-reserved during ingest (got {reserved_during_ingest})"
+    );
 
     {
         let mut scratch = WorkerScratch {
@@ -4511,25 +4512,32 @@ fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
         final_bytes < 64 * 1024,
         "expected retired PendingDictPreAgg scratch to be released before merge handoff (got {final_bytes})"
     );
-    let reserved_before_sync = pool.reserved();
     tracked
         .sync_exact(final_bytes)
         .expect("shrink reservation to final handoff bytes");
 
     let reserved_after_sync = pool.reserved();
-    assert!(
-        reserved_before_sync.saturating_sub(reserved_after_sync) >= dict_len * size_of::<u64>() / 2,
-        "expected pool reservation to drop after retiring PendingDictPreAgg (before={reserved_before_sync}, after={reserved_after_sync})"
-    );
 
-    // Verify the reclaimed headroom is genuinely available in the tight pool:
-    // request strictly more than would have fit if the dict scratch had remained charged.
-    let headroom_without_reclaim = pool_limit.saturating_sub(reserved_before_sync);
+    // Verify the reclaimed headroom is genuinely available in the tight pool
+    // while `shared_dicts` remains live for merge: request strictly more than
+    // would have fit if the >= 512 KiB dict scratch had remained charged.
+    let headroom_without_reclaim =
+        pool_limit.saturating_sub(reserved_after_sync.saturating_add(reserved_during_ingest));
     let merge_request = headroom_without_reclaim + dict_len * size_of::<u64>() / 2;
     let mut merge_probe = TrackedReservation::new("test::merge_headroom", &pool);
     merge_probe
         .sync_exact(merge_request)
         .expect("reclaimed dict scratch headroom must be available during merge");
+    drop(merge_probe);
+
+    // Dropping `shared_dicts` proves zero `PendingDictPreAgg` scratch remains
+    // charged (only `tracked`'s `final_bytes` remain).
+    drop(shared_dicts);
+    assert_eq!(
+        pool.reserved(),
+        final_bytes,
+        "expected only final handoff bytes to remain reserved after retiring PendingDictPreAgg"
+    );
 }
 
 /// Verifies `NativeKernel::PrefixDelimExtract` directly over compressed `OnPair`
@@ -7838,4 +7846,455 @@ async fn q28_regexp_replace_avg_char_length_min_referer_parity() {
         0,
         "pool.reserved() must be 0 after Q28 query"
     );
+}
+
+/// Verifies that `PendingDictPreAgg` admits a `> 262,144`-entry (`300,000`-entry)
+/// sorted [`crate::storage::file_cache::FlatDict`] compacted to 100 domains with
+/// `COUNT(*)`, `AVG(octet_length)`, and `MIN(Referer)` in direct-compacted mode
+/// across multiple segments sharing distinct outer `ArrayRef` wrappers over the
+/// same canonical `FlatDict`, proving exact parity, zero row-by-row fallback,
+/// and compact memory usage well below raw-dictionary size (`300_000 * 8 B = 2.4 MiB`).
+#[test]
+fn pending_dict_pre_agg_admits_large_compacted_sorted_flat_dict_with_exact_parity() {
+    use std::collections::BTreeMap;
+
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use uuid::Uuid;
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::dtype::{DType, Nullability};
+    use vortex::mask::Mask;
+    use vortex::session::VortexSession;
+    use wyrd_spec::DataTenantId;
+
+    use super::agg_state::{AccSlot, AggKind, ScatterSpec};
+    use super::dict_eval::CompactedDict;
+    use super::german_str::{
+        BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore,
+    };
+    use super::ingest::{PendingDictPreAgg, WorkerKeyState};
+    use super::vector::{DecodedSegment, DictCodes, DictValuesCache, VortexColumn, WorkerScratch};
+    use crate::storage::file_cache::{
+        CacheOutcome, FlatDict, FlatDictKey, ImmutableFileCache, ObjectIdentity, RetainedFlatDict,
+        varbin_array_from_retained_flat_dict,
+    };
+
+    let num_domains = 100usize;
+    let per_domain = 3_000usize;
+    let raw_dict_len = num_domains * per_domain; // 300,000 > 262,144
+
+    // Build a strictly lexicographically sorted 300,000-entry FlatDict and its
+    // 100-domain compacted target (`remap[raw_code] = domain_id`) + octet_length dict.
+    let mut offsets = Vec::with_capacity(raw_dict_len + 1);
+    let mut bytes = Vec::with_capacity(raw_dict_len * 48);
+    let mut remap = Vec::with_capacity(raw_dict_len);
+    let mut octet_lens = Vec::with_capacity(raw_dict_len);
+    offsets.push(0u32);
+    for d in 0..num_domains {
+        for p in 0..per_domain {
+            // Varying suffix lengths so AVG(octet_length) is non-trivial.
+            let extra = (p % 7) + 1;
+            let s = format!(
+                "https://domain-{d:03}.example.com/p/{p:06}/{}",
+                "x".repeat(extra)
+            );
+            bytes.extend_from_slice(s.as_bytes());
+            offsets.push(u32::try_from(bytes.len()).expect("offset fits in u32"));
+            remap.push(u32::try_from(d).expect("domain id fits in u32"));
+            octet_lens.push(i32::try_from(s.len()).expect("len fits in i32"));
+        }
+    }
+    let flat = FlatDict {
+        offsets: vortex::buffer::Buffer::from(offsets),
+        bytes,
+        is_sorted: true,
+        empty_code: None,
+        is_binary: false,
+    };
+    let cache = ImmutableFileCache::new(64 * 1024 * 1024, None);
+    let tenant_id = DataTenantId::new(Uuid::now_v7()).expect("valid tenant id");
+    let raw_est = flat.retained_bytes();
+    let CacheOutcome::Cached(raw_entry) = cache
+        .get_or_insert_flat_dict(
+            FlatDictKey {
+                tenant_id,
+                object: ObjectIdentity::from_path("test/q28_300k_raw.vortex", None),
+                col_id: 0,
+                dict_slice_id: 0,
+            },
+            raw_est,
+            || Ok::<_, ()>(flat.clone()),
+        )
+        .expect("cache raw flat dict")
+    else {
+        panic!("expected cached raw flat dict");
+    };
+
+    // Build distinct outer ArrayRefs (non-nullable vs nullable) wrapping the
+    // exact same canonical FlatDict to verify canonical identity matching.
+    let raw_arr_seg1 = varbin_array_from_retained_flat_dict(
+        RetainedFlatDict::Cached(Arc::clone(&raw_entry)),
+        DType::Utf8(Nullability::NonNullable),
+    );
+    let raw_arr_seg2 = varbin_array_from_retained_flat_dict(
+        RetainedFlatDict::Cached(Arc::clone(&raw_entry)),
+        DType::Utf8(Nullability::Nullable),
+    );
+    assert!(
+        !vortex::array::ArrayRef::ptr_eq(&raw_arr_seg1, &raw_arr_seg2),
+        "test setup must use distinct outer ArrayRef wrappers over the same FlatDict"
+    );
+
+    // Build 100-domain unique_values FlatDict.
+    let mut dom_offsets = Vec::with_capacity(num_domains + 1);
+    let mut dom_bytes = Vec::new();
+    dom_offsets.push(0u32);
+    for d in 0..num_domains {
+        let dom = format!("domain-{d:03}.example.com");
+        dom_bytes.extend_from_slice(dom.as_bytes());
+        dom_offsets.push(u32::try_from(dom_bytes.len()).expect("offset fits in u32"));
+    }
+    let dom_flat = FlatDict {
+        offsets: vortex::buffer::Buffer::from(dom_offsets),
+        bytes: dom_bytes,
+        is_sorted: true,
+        empty_code: None,
+        is_binary: false,
+    };
+    let dom_est = dom_flat.retained_bytes();
+    let CacheOutcome::Cached(dom_entry) = cache
+        .get_or_insert_flat_dict(
+            FlatDictKey {
+                tenant_id,
+                object: ObjectIdentity::from_path("test/q28_300k_dom.vortex", None),
+                col_id: 0,
+                dict_slice_id: 0,
+            },
+            dom_est,
+            || Ok::<_, ()>(dom_flat.clone()),
+        )
+        .expect("cache domain flat dict")
+    else {
+        panic!("expected cached domain flat dict");
+    };
+    let unique_values = varbin_array_from_retained_flat_dict(
+        RetainedFlatDict::Cached(Arc::clone(&dom_entry)),
+        DType::Utf8(Nullability::NonNullable),
+    );
+
+    let compacted = CompactedDict {
+        remap: Arc::new(remap),
+        unique_values,
+    };
+    let len_dict_values = PrimitiveArray::from_iter(octet_lens.clone()).into_array();
+
+    // Two segments spanning codes across all 100 domains, including codes > 262,144.
+    let seg1_codes: Vec<u32> = (0..2_000u32)
+        .map(|i| {
+            let d = (i as usize) % num_domains;
+            let p = ((i as usize) * 37 + 150) % per_domain;
+            u32::try_from(d * per_domain + p).expect("code fits")
+        })
+        .collect();
+    let seg2_codes: Vec<u32> = (0..2_000u32)
+        .map(|i| {
+            let d = (i as usize) % num_domains;
+            let p = ((i as usize) * 19 + 5) % per_domain;
+            u32::try_from(d * per_domain + p).expect("code fits")
+        })
+        .collect();
+
+    // Compute exact reference results per domain.
+    let mut expected: BTreeMap<String, (u64, f64, String)> = BTreeMap::new();
+    for &code in seg1_codes.iter().chain(seg2_codes.iter()) {
+        let d = (code as usize) / per_domain;
+        let dom = format!("domain-{d:03}.example.com");
+        let s = std::str::from_utf8(flat.get_bytes(code).expect("valid code"))
+            .expect("utf8")
+            .to_owned();
+        let l = f64::from(octet_lens[code as usize]);
+        expected
+            .entry(dom)
+            .and_modify(|(cnt, sum, min_s)| {
+                *cnt += 1;
+                *sum += l;
+                if s < *min_s {
+                    *min_s = s.clone();
+                }
+            })
+            .or_insert((1, l, s));
+    }
+
+    let make_seg = |codes_vec: Vec<u32>, raw_arr: vortex::array::ArrayRef| {
+        let len = codes_vec.len();
+        let prim = PrimitiveArray::from_iter(codes_vec);
+        let shared_codes = DictCodes::Primitive(prim);
+        let mask = Mask::new_true(len);
+        DecodedSegment {
+            len,
+            columns: vec![
+                VortexColumn::Dict {
+                    codes: shared_codes.clone(),
+                    codes_validity: mask.clone(),
+                    values: raw_arr.clone(),
+                    compacted: Some(compacted.clone()),
+                    offset: 0,
+                    len,
+                },
+                VortexColumn::Dict {
+                    codes: shared_codes.clone(),
+                    codes_validity: mask.clone(),
+                    values: len_dict_values.clone(),
+                    compacted: None,
+                    offset: 0,
+                    len,
+                },
+                VortexColumn::Dict {
+                    codes: shared_codes,
+                    codes_validity: mask,
+                    values: raw_arr,
+                    compacted: None,
+                    offset: 0,
+                    len,
+                },
+            ],
+        }
+    };
+
+    let seg1 = make_seg(seg1_codes, raw_arr_seg1);
+    let seg2 = make_seg(seg2_codes, raw_arr_seg2);
+
+    let aggs = vec![
+        AggKind::CountStar,
+        AggKind::Avg {
+            proj_col: 1,
+            input_type: DataType::Int32,
+            input_nullable: false,
+        },
+        AggKind::MinBytes {
+            proj_col: 2,
+            data_type: DataType::Utf8View,
+        },
+    ];
+    let scatter_spec = ScatterSpec::build(&aggs);
+
+    // Tight pool (1 MiB) — strictly smaller than a raw 300,000-entry `dict_counts`
+    // array (`2.4 MiB`), proving direct-compacted streaming allocates only
+    // `compacted_len`-sized arrays (~6 KiB).
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = Vec::new();
+    let mut arena = StrArena::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let session = VortexSession::default();
+    let mut vx_ctx = session.create_execution_ctx();
+
+    let mut wks = WorkerKeyState::new(&aggs, &scatter_spec);
+    let initial_wks_bytes = wks.allocated_bytes();
+    let mut pending = PendingDictPreAgg::default();
+
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        assert!(
+            pending
+                .try_ingest_segment(&mut wks, 0, &seg1, &aggs, &mut scratch)
+                .expect("ingest seg1"),
+            "PendingDictPreAgg must admit 300,000-entry compacted sorted FlatDict seg1 without fallback"
+        );
+        // Canonical FlatDict identity: seg2 uses a distinct outer ArrayRef wrapper
+        // over the same FlatDict, so seg1 must NOT have flushed into `wks` yet.
+        assert!(
+            pending
+                .try_ingest_segment(&mut wks, 0, &seg2, &aggs, &mut scratch)
+                .expect("ingest seg2"),
+            "PendingDictPreAgg must admit seg2 via canonical FlatDict identity without fallback"
+        );
+        assert_eq!(
+            wks.allocated_bytes(),
+            initial_wks_bytes,
+            "canonical FlatDict match must accumulate across seg1 and seg2 without mid-slice flush"
+        );
+        pending
+            .flush_into(&mut wks, &aggs, &mut scratch)
+            .expect("flush direct-compacted pre-agg");
+    }
+    drop(pending);
+    let finished = wks.finish(0, &aggs);
+
+    let store = StrStore::single(&local_dicts, arena.as_slice());
+    let mut actual: BTreeMap<String, (u64, f64, String)> = BTreeMap::new();
+    for part in &finished.flushed {
+        for fp in part {
+            for (i, hk) in fp.keys.iter().enumerate() {
+                let mut key_str = String::new();
+                store.with_bytes(hk.str, |opt| {
+                    key_str = std::str::from_utf8(opt.expect("non-null domain"))
+                        .expect("utf8")
+                        .to_owned();
+                });
+                let base = i * aggs.len();
+                let cnt = fp.accs[base].lo;
+                let avg_slot: AccSlot = fp.accs[base + 1];
+                assert_eq!(avg_slot.hi, cnt);
+                let avg_sum = f64::from_bits(avg_slot.lo);
+                let min_slot = fp.accs[base + 2];
+                let min_gs = GermanStr::from_u64_pair(min_slot.lo, min_slot.hi);
+                let mut min_str = String::new();
+                store.with_bytes(min_gs, |opt| {
+                    min_str = std::str::from_utf8(opt.expect("non-null min"))
+                        .expect("utf8")
+                        .to_owned();
+                });
+                actual.insert(key_str, (cnt, avg_sum, min_str));
+            }
+        }
+    }
+
+    assert_eq!(actual.len(), expected.len());
+    for (dom, (exp_cnt, exp_sum, exp_min)) in &expected {
+        let (act_cnt, act_sum, act_min) = actual
+            .get(dom)
+            .unwrap_or_else(|| panic!("missing domain {dom}"));
+        assert_eq!(act_cnt, exp_cnt, "COUNT(*) mismatch for {dom}");
+        assert!(
+            (act_sum - exp_sum).abs() < 1e-9,
+            "AVG sum mismatch for {dom}: got {act_sum}, expected {exp_sum}"
+        );
+        assert_eq!(act_min, exp_min, "MIN(Referer) mismatch for {dom}");
+    }
+    drop(shared_dicts);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "pool.reserved() must return to 0 after dropping pre-agg and registry"
+    );
+}
+
+/// Verifies that a tight [`datafusion::execution::memory_pool::GreedyMemoryPool`]
+/// rejects an oversized uncompacted `PendingDictPreAgg` pre-allocation BEFORE
+/// allocating, falling back cleanly (`Ok(false)`) with `pool.reserved() == 0`.
+#[test]
+fn pending_dict_pre_agg_rejects_oversized_alloc_under_tight_pool_with_zero_reserved() {
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use uuid::Uuid;
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::dtype::{DType, Nullability};
+    use vortex::mask::Mask;
+    use vortex::session::VortexSession;
+    use wyrd_spec::DataTenantId;
+
+    use super::agg_state::{AggKind, ScatterSpec};
+    use super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena};
+    use super::ingest::{PendingDictPreAgg, WorkerKeyState};
+    use super::vector::{DecodedSegment, DictCodes, DictValuesCache, VortexColumn, WorkerScratch};
+    use crate::storage::file_cache::{
+        CacheOutcome, FlatDict, FlatDictKey, ImmutableFileCache, ObjectIdentity, RetainedFlatDict,
+        varbin_array_from_retained_flat_dict,
+    };
+
+    // Build a 300,000-entry uncompacted FlatDict requiring >= 2.4 MiB for `dict_counts`.
+    let dict_len = 300_000usize;
+    let mut offsets = Vec::with_capacity(dict_len + 1);
+    let mut bytes = Vec::with_capacity(dict_len * 16);
+    offsets.push(0u32);
+    for i in 0..dict_len {
+        let s = format!("key-{i:06}");
+        bytes.extend_from_slice(s.as_bytes());
+        offsets.push(u32::try_from(bytes.len()).expect("offset fits in u32"));
+    }
+    let flat = FlatDict {
+        offsets: vortex::buffer::Buffer::from(offsets),
+        bytes,
+        is_sorted: true,
+        empty_code: None,
+        is_binary: false,
+    };
+    let cache = ImmutableFileCache::new(64 * 1024 * 1024, None);
+    let est = flat.retained_bytes();
+    let CacheOutcome::Cached(entry) = cache
+        .get_or_insert_flat_dict(
+            FlatDictKey {
+                tenant_id: DataTenantId::new(Uuid::now_v7()).expect("valid tenant id"),
+                object: ObjectIdentity::from_path("test/tight_pool_300k.vortex", None),
+                col_id: 0,
+                dict_slice_id: 0,
+            },
+            est,
+            || Ok::<_, ()>(flat),
+        )
+        .expect("cache flat dict")
+    else {
+        panic!("expected cached flat dict");
+    };
+    let values = varbin_array_from_retained_flat_dict(
+        RetainedFlatDict::Cached(entry),
+        DType::Utf8(Nullability::NonNullable),
+    );
+    let codes = PrimitiveArray::from_iter((0..64u32).map(|i| i * 1_000));
+    let seg = DecodedSegment {
+        len: 64,
+        columns: vec![VortexColumn::Dict {
+            codes: DictCodes::Primitive(codes),
+            codes_validity: Mask::new_true(64),
+            values,
+            compacted: None,
+            offset: 0,
+            len: 64,
+        }],
+    };
+
+    let aggs = vec![AggKind::CountStar];
+    let scatter_spec = ScatterSpec::build(&aggs);
+    // 64 KiB pool: far below the 2.4 MiB needed for 300,000-entry `dict_counts`.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = Vec::new();
+    let mut arena = StrArena::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let session = VortexSession::default();
+    let mut vx_ctx = session.create_execution_ctx();
+    let mut wks = WorkerKeyState::new(&aggs, &scatter_spec);
+    let mut pending = PendingDictPreAgg::default();
+
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        let admitted = pending
+            .try_ingest_segment(&mut wks, 0, &seg, &aggs, &mut scratch)
+            .expect("oversized pre-agg must cleanly fall back rather than panicking");
+        assert!(
+            !admitted,
+            "tight 64 KiB pool must reject 2.4 MiB PendingDictPreAgg pre-allocation"
+        );
+    }
+
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "pool.reserved() must remain 0 after rejecting oversized PendingDictPreAgg pre-allocation"
+    );
+    drop(pending);
+    drop(shared_dicts);
+    assert_eq!(pool.reserved(), 0);
 }

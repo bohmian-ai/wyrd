@@ -406,9 +406,9 @@ impl VortexAggregateExec {
 
                 // 1. Replay any pilot batches assigned to this worker.
                 for batch in replayed {
-                    let mut segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
+                    let segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
                         .map_err(IngestError::from_df)?;
-                    for seg in &mut segs {
+                    for mut seg in segs {
                         let mut eval_ctx = DictEvalCtx {
                             cache: &mut eval_cache,
                             shared_eval: &seval,
@@ -416,7 +416,7 @@ impl VortexAggregateExec {
                             session: &sess,
                             ctx: &mut ctx,
                         };
-                        materialize_computed_cols(seg, &spec_w.computed_cols, &mut eval_ctx)
+                        materialize_computed_cols(&mut seg, &spec_w.computed_cols, &mut eval_ctx)
                             .map_err(IngestError::from_df)?;
                         let mut scratch = WorkerScratch {
                             dict_cache: &mut dict_cache,
@@ -430,13 +430,15 @@ impl VortexAggregateExec {
                         worker_rows = worker_rows.saturating_add(seg.len as u64);
                         state
                             .ingest_segment(
-                                seg,
+                                &seg,
                                 &spec_w.aggs,
                                 &spec_w.scatter_spec,
                                 &mut scratch,
                                 &mut bufs,
                             )
                             .map_err(IngestError::from_df)?;
+                        drop(seg);
+                        eval_cache.release_segment_reservations();
                     }
                     let bytes = state
                         .allocated_bytes()
@@ -461,9 +463,9 @@ impl VortexAggregateExec {
                     let mut stream = open_fut.await.map_err(IngestError::from_df)?;
                     while let Some(item) = stream.next().await {
                         let batch = item.map_err(IngestError::from_df)?;
-                        let mut segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
+                        let segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
                             .map_err(IngestError::from_df)?;
-                        for seg in &mut segs {
+                        for mut seg in segs {
                             let mut eval_ctx = DictEvalCtx {
                                 cache: &mut eval_cache,
                                 shared_eval: &seval,
@@ -471,8 +473,12 @@ impl VortexAggregateExec {
                                 session: &sess,
                                 ctx: &mut ctx,
                             };
-                            materialize_computed_cols(seg, &spec_w.computed_cols, &mut eval_ctx)
-                                .map_err(IngestError::from_df)?;
+                            materialize_computed_cols(
+                                &mut seg,
+                                &spec_w.computed_cols,
+                                &mut eval_ctx,
+                            )
+                            .map_err(IngestError::from_df)?;
                             let mut scratch = WorkerScratch {
                                 dict_cache: &mut dict_cache,
                                 shared_dicts: &sdicts,
@@ -485,13 +491,15 @@ impl VortexAggregateExec {
                             worker_rows = worker_rows.saturating_add(seg.len as u64);
                             state
                                 .ingest_segment(
-                                    seg,
+                                    &seg,
                                     &spec_w.aggs,
                                     &spec_w.scatter_spec,
                                     &mut scratch,
                                     &mut bufs,
                                 )
                                 .map_err(IngestError::from_df)?;
+                            drop(seg);
+                            eval_cache.release_segment_reservations();
                         }
                         let bytes = state
                             .allocated_bytes()

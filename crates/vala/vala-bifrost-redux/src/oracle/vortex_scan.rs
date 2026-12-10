@@ -206,9 +206,38 @@ pub(crate) fn with_session_decoded_onpair_cache(
     session.with_some(VortexDecodedOnPairCacheSession(cache))
 }
 
-/// Opens the Vortex [`vortex::file::Footer`] for `file` using the warehouse
-/// [`ObjectStore`] bound onto `session` when present, falling back to
-/// `fallback_store` for plain listing-table [`VortexSource`]s.
+/// Opens a [`vortex::file::VortexFile`] using the warehouse [`ObjectStore`]
+/// bound onto `session` via [`VortexStoreSession`] when present, falling back
+/// to `fallback_store` for plain listing-table [`VortexSource`]s.
+///
+/// This is the single canonical opener for every fused metadata/footer/zoned-stats
+/// caller in `oracle/`, ensuring tenant-scoped warehouse paths always resolve
+/// against the same prefixed store as [`TenantVortexReaderFactory`] rather than
+/// DataFusion's unprefixed `LocalFileSystem`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if opening or decoding the Vortex
+/// file fails.
+pub(crate) async fn open_session_vortex_file(
+    session: &VortexSession,
+    fallback_store: &Arc<dyn ObjectStore>,
+    file: &PartitionedFile,
+) -> DataFusionResult<vortex::file::VortexFile> {
+    use vortex::session::SessionExt as _;
+    let store = session
+        .get_opt::<VortexStoreSession>()
+        .map_or_else(|| Arc::clone(fallback_store), |var| Arc::clone(&var.0));
+    session
+        .open_options()
+        .with_file_size(file.object_meta.size)
+        .open_object_store(&store, file.object_meta.location.clone())
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
+/// Opens a Vortex file's [`Footer`](vortex::file::Footer) via
+/// [`open_session_vortex_file`].
 ///
 /// # Errors
 ///
@@ -219,16 +248,7 @@ pub(crate) async fn open_session_footer(
     fallback_store: &Arc<dyn ObjectStore>,
     file: &PartitionedFile,
 ) -> DataFusionResult<vortex::file::Footer> {
-    use vortex::session::SessionExt as _;
-    let store = session
-        .get_opt::<VortexStoreSession>()
-        .map_or_else(|| Arc::clone(fallback_store), |var| Arc::clone(&var.0));
-    let opened = session
-        .open_options()
-        .with_file_size(file.object_meta.size)
-        .open_object_store(&store, file.object_meta.location.clone())
-        .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let opened = open_session_vortex_file(session, fallback_store, file).await?;
     Ok(opened.footer().clone())
 }
 

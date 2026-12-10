@@ -29,7 +29,10 @@
 use std::any::Any;
 use std::sync::{Arc, Condvar, Mutex};
 
-use arrow::array::{ArrayRef, new_null_array};
+use arrow::array::{
+    Array as _, ArrayRef, BinaryArray, BinaryViewArray, ByteView, LargeBinaryArray,
+    LargeStringArray, StringArray, StringViewArray, new_null_array,
+};
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
@@ -40,7 +43,7 @@ use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
-use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+use vortex::array::arrays::{PrimitiveArray, VarBinView, VarBinViewArray};
 use vortex::array::builders::{ArrayBuilder as _, VarBinViewBuilder};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::{ArrowSessionExt as _, ExecuteArrowExt as _};
@@ -934,6 +937,11 @@ pub(crate) struct DictEvalCache {
     seen_rows: Vec<(usize, usize, usize, usize)>,
     /// Cached decoded Arrow input arrays keyed by `(source_values, DataType)`.
     decoded_inputs: Vec<CachedDecodedInput>,
+    /// Live query-pool reservations backing transient non-dictionary computed
+    /// columns (`VortexColumn::Primitive`) materialized for live segments.
+    /// Released via [`Self::release_segment_reservations`] once the owning
+    /// [`DecodedSegment`] has been dropped, and on [`Self::clear`] / drop.
+    segment_reservations: Vec<MemoryReservation>,
 }
 
 impl DictEvalCache {
@@ -944,11 +952,18 @@ impl DictEvalCache {
         self.decoded_inputs.iter().map(|i| i.allocated_bytes).sum()
     }
 
-    /// Drops all cached dictionary evaluation results.
+    /// Releases transient computed-column reservations after the owning
+    /// [`DecodedSegment`]s have been dropped.
+    pub(crate) fn release_segment_reservations(&mut self) {
+        self.segment_reservations.clear();
+    }
+
+    /// Drops all cached dictionary evaluation results and transient segment reservations.
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.seen_rows.clear();
         self.decoded_inputs.clear();
+        self.segment_reservations.clear();
     }
 
     /// Records `rows` seen for `(source_values, expr_idx)` by raw pointer
@@ -1286,6 +1301,26 @@ fn eval_computed_col(
                 );
             }
         }
+    }
+    if spec.input_proj_cols.len() == 1
+        && let Some(
+            kernel
+            @ (NativeKernel::ByteLength | NativeKernel::BitLength | NativeKernel::CharLength),
+        ) = spec.native_kernel
+        && !matches!(
+            &seg.columns[spec.input_proj_cols[0]],
+            VortexColumn::Dict { .. }
+        )
+        && let Some((col, reservation)) = try_eval_native_length_on_col(
+            &seg.columns[spec.input_proj_cols[0]],
+            kernel,
+            spec.output_field.data_type(),
+            &eval_ctx.shared_eval.pool,
+            eval_ctx.ctx,
+        )?
+    {
+        eval_ctx.cache.segment_reservations.push(reservation);
+        return Ok(col);
     }
     eval_segment_rowwise(seg, spec, eval_ctx.ctx)
 }
@@ -2919,9 +2954,387 @@ fn try_eval_native_char_length(
     Ok(None)
 }
 
+/// Builds a target [`PrimitiveArray`] (`Int32`/`Int64`/`UInt32`/`UInt64`) directly
+/// from an iterator of `Option<u64>` scaled lengths without an intermediate `Vec<u64>`.
+fn build_length_prim_from_iter(
+    len: usize,
+    iter: impl Iterator<Item = Option<u64>>,
+    vx_validity: vortex::array::validity::Validity,
+    output_dt: &DataType,
+) -> Option<PrimitiveArray> {
+    match output_dt {
+        DataType::Int32 => {
+            let mut v = Vec::with_capacity(len);
+            for x in iter {
+                let n = i32::try_from(x?).ok()?;
+                v.push(n);
+            }
+            Some(PrimitiveArray::new(
+                vortex::buffer::Buffer::from(v),
+                vx_validity,
+            ))
+        }
+        DataType::Int64 => {
+            let mut v = Vec::with_capacity(len);
+            for x in iter {
+                let n = i64::try_from(x?).ok()?;
+                v.push(n);
+            }
+            Some(PrimitiveArray::new(
+                vortex::buffer::Buffer::from(v),
+                vx_validity,
+            ))
+        }
+        DataType::UInt32 => {
+            let mut v = Vec::with_capacity(len);
+            for x in iter {
+                let n = u32::try_from(x?).ok()?;
+                v.push(n);
+            }
+            Some(PrimitiveArray::new(
+                vortex::buffer::Buffer::from(v),
+                vx_validity,
+            ))
+        }
+        DataType::UInt64 => {
+            let mut v = Vec::with_capacity(len);
+            for x in iter {
+                v.push(x?);
+            }
+            Some(PrimitiveArray::new(
+                vortex::buffer::Buffer::from(v),
+                vx_validity,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Converts a sliced Arrow null buffer window `(offset, len)` into a Vortex
+/// [`Mask`] and [`vortex::array::validity::Validity`] with an `O(1)` fast path
+/// when no nulls are present.
+fn arrow_nulls_to_vortex(
+    array: &dyn arrow::array::Array,
+    offset: usize,
+    len: usize,
+) -> (Mask, vortex::array::validity::Validity) {
+    if let Some(nulls) = array.nulls() {
+        let sliced = nulls.slice(offset, len);
+        if sliced.null_count() > 0 {
+            let mask = Mask::from_iter((0..len).map(|i| sliced.is_valid(i)));
+            let validity =
+                vortex::array::validity::Validity::from_mask(mask.clone(), Nullability::Nullable);
+            return (mask, validity);
+        }
+    }
+    (
+        Mask::new_true(len),
+        vortex::array::validity::Validity::NonNullable,
+    )
+}
+
+/// Scales a Vortex [`PrimitiveArray`] of byte lengths by `mul` (`1` or `8`) into
+/// the requested integer [`DataType`] (`Int32`/`Int64`/`UInt32`/`UInt64`) without
+/// an intermediate `Vec<u64>`.
+fn scale_length_primitive(
+    prim: &PrimitiveArray,
+    mul: u64,
+    validity: vortex::array::validity::Validity,
+    output_dt: &DataType,
+) -> Option<PrimitiveArray> {
+    let len = prim.len();
+    match prim.ptype() {
+        PType::U32 => build_length_prim_from_iter(
+            len,
+            prim.as_slice::<u32>()
+                .iter()
+                .map(|&v| u64::from(v).checked_mul(mul)),
+            validity,
+            output_dt,
+        ),
+        PType::I32 => build_length_prim_from_iter(
+            len,
+            prim.as_slice::<i32>()
+                .iter()
+                .map(|&v| u64::try_from(v).ok().and_then(|x| x.checked_mul(mul))),
+            validity,
+            output_dt,
+        ),
+        PType::U64 => build_length_prim_from_iter(
+            len,
+            prim.as_slice::<u64>().iter().map(|&v| v.checked_mul(mul)),
+            validity,
+            output_dt,
+        ),
+        PType::I64 => build_length_prim_from_iter(
+            len,
+            prim.as_slice::<i64>()
+                .iter()
+                .map(|&v| u64::try_from(v).ok().and_then(|x| x.checked_mul(mul))),
+            validity,
+            output_dt,
+        ),
+        _ => None,
+    }
+}
+
+/// Evaluates `octet_length` / `byte_length` / `bit_length` / `char_length`
+/// natively on non-dictionary [`VortexColumn`] variants (`OnPair` and
+/// `ArrowFallback` over `StringView`/`BinaryView`/`Utf8`/`LargeUtf8`/`Binary`/
+/// `LargeBinary`), returning a [`VortexColumn::Primitive`] with zero string
+/// copies, zero `VarBinView` materialization, and zero Arrow `RecordBatch`
+/// round-trip.
+///
+/// Pre-reserves scratch, validity mask, and output capacity on `pool` before
+/// any allocation so tight query memory pools fail cleanly with
+/// [`DataFusionError::ResourcesExhausted`]. On success, shrinks off temporary
+/// scratch (such as intermediate `OnPair` primitive lengths) and returns the
+/// retained [`MemoryReservation`] alongside the [`VortexColumn::Primitive`] so
+/// output and validity bytes stay charged while the segment column is live.
+/// On fallback (`Ok(None)`) or error, all temporary charges release immediately.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if reserving scratch,
+/// validity, or output capacity exceeds `pool`, or a [`DataFusionError`] if
+/// slicing a Vortex array or reading its validity mask fails.
+fn try_eval_native_length_on_col(
+    col: &VortexColumn,
+    kernel: NativeKernel,
+    output_dt: &DataType,
+    pool: &Arc<dyn MemoryPool>,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<(VortexColumn, MemoryReservation)>> {
+    let Some(out_elem_bytes) = length_output_elem_bytes(output_dt) else {
+        return Ok(None);
+    };
+    let reservation = MemoryConsumer::new("VortexAggregateExec[native_length_col]").register(pool);
+    match col {
+        VortexColumn::OnPair { array, offset, len } => {
+            let mul: u64 = match kernel {
+                NativeKernel::ByteLength => 1,
+                NativeKernel::BitLength => 8,
+                NativeKernel::CharLength
+                | NativeKernel::TimestampSecondsPart(_)
+                | NativeKernel::PrefixDelimExtract(_) => return Ok(None),
+            };
+            let prim_bytes = len.saturating_mul(size_of::<u64>());
+            let mask_bytes = len.div_ceil(8);
+            let out_bytes = len.saturating_mul(out_elem_bytes);
+            reservation.try_grow(
+                prim_bytes
+                    .saturating_add(mask_bytes)
+                    .saturating_add(out_bytes),
+            )?;
+            let sliced = if *offset == 0 && *len == array.len() {
+                array.clone()
+            } else {
+                array
+                    .slice(*offset..*offset + *len)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            };
+            let Ok(applied) = sliced.apply(&byte_length(root())) else {
+                return Ok(None);
+            };
+            let Ok(prim) = applied.execute::<PrimitiveArray>(ctx) else {
+                return Ok(None);
+            };
+            let validity = prim
+                .validity()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let mask = validity
+                .clone()
+                .execute_mask(*len, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let Some(out_prim) = scale_length_primitive(&prim, mul, validity, output_dt) else {
+                return Ok(None);
+            };
+            drop(prim);
+            let retained_mask_bytes = if mask.all_true() { 0 } else { mask_bytes };
+            let retained_bytes = out_bytes.saturating_add(retained_mask_bytes);
+            let release = reservation.size().saturating_sub(retained_bytes);
+            if release > 0 {
+                reservation.shrink(release);
+            }
+            Ok(Some((
+                VortexColumn::Primitive {
+                    array: out_prim,
+                    validity: mask,
+                    offset: 0,
+                    len: *len,
+                },
+                reservation,
+            )))
+        }
+        VortexColumn::ArrowFallback { array, offset, len } => {
+            let supported = match kernel {
+                NativeKernel::ByteLength | NativeKernel::BitLength => {
+                    array.as_any().is::<StringViewArray>()
+                        || array.as_any().is::<BinaryViewArray>()
+                        || array.as_any().is::<StringArray>()
+                        || array.as_any().is::<BinaryArray>()
+                        || array.as_any().is::<LargeStringArray>()
+                        || array.as_any().is::<LargeBinaryArray>()
+                }
+                NativeKernel::CharLength => {
+                    array.as_any().is::<StringViewArray>()
+                        || array.as_any().is::<StringArray>()
+                        || array.as_any().is::<LargeStringArray>()
+                }
+                NativeKernel::TimestampSecondsPart(_) | NativeKernel::PrefixDelimExtract(_) => {
+                    false
+                }
+            };
+            if !supported {
+                return Ok(None);
+            }
+            let has_nulls = array
+                .nulls()
+                .is_some_and(|n| n.slice(*offset, *len).null_count() > 0);
+            let mask_bytes = if has_nulls { len.div_ceil(8) } else { 0 };
+            let out_bytes = len.saturating_mul(out_elem_bytes);
+            reservation.try_grow(mask_bytes.saturating_add(out_bytes))?;
+            let (mask, validity) = arrow_nulls_to_vortex(array.as_ref(), *offset, *len);
+            let out_prim = match kernel {
+                NativeKernel::ByteLength | NativeKernel::BitLength => {
+                    let mul: u64 = if matches!(kernel, NativeKernel::BitLength) {
+                        8
+                    } else {
+                        1
+                    };
+                    if let Some(sv) = array.as_any().downcast_ref::<StringViewArray>() {
+                        build_length_prim_from_iter(
+                            *len,
+                            sv.views()[*offset..*offset + *len]
+                                .iter()
+                                .map(|&v| u64::from(ByteView::from(v).length).checked_mul(mul)),
+                            validity,
+                            output_dt,
+                        )
+                    } else if let Some(bv) = array.as_any().downcast_ref::<BinaryViewArray>() {
+                        build_length_prim_from_iter(
+                            *len,
+                            bv.views()[*offset..*offset + *len]
+                                .iter()
+                                .map(|&v| u64::from(ByteView::from(v).length).checked_mul(mul)),
+                            validity,
+                            output_dt,
+                        )
+                    } else if let Some(sa) = array.as_any().downcast_ref::<StringArray>() {
+                        build_length_prim_from_iter(
+                            *len,
+                            sa.offsets()[*offset..=*offset + *len].windows(2).map(|w| {
+                                u64::try_from(w[1] - w[0])
+                                    .ok()
+                                    .and_then(|n| n.checked_mul(mul))
+                            }),
+                            validity,
+                            output_dt,
+                        )
+                    } else if let Some(ba) = array.as_any().downcast_ref::<BinaryArray>() {
+                        build_length_prim_from_iter(
+                            *len,
+                            ba.offsets()[*offset..=*offset + *len].windows(2).map(|w| {
+                                u64::try_from(w[1] - w[0])
+                                    .ok()
+                                    .and_then(|n| n.checked_mul(mul))
+                            }),
+                            validity,
+                            output_dt,
+                        )
+                    } else if let Some(lsa) = array.as_any().downcast_ref::<LargeStringArray>() {
+                        build_length_prim_from_iter(
+                            *len,
+                            lsa.offsets()[*offset..=*offset + *len].windows(2).map(|w| {
+                                u64::try_from(w[1] - w[0])
+                                    .ok()
+                                    .and_then(|n| n.checked_mul(mul))
+                            }),
+                            validity,
+                            output_dt,
+                        )
+                    } else if let Some(lba) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+                        build_length_prim_from_iter(
+                            *len,
+                            lba.offsets()[*offset..=*offset + *len].windows(2).map(|w| {
+                                u64::try_from(w[1] - w[0])
+                                    .ok()
+                                    .and_then(|n| n.checked_mul(mul))
+                            }),
+                            validity,
+                            output_dt,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                NativeKernel::CharLength => {
+                    let all_valid = mask.all_true();
+                    if let Some(sv) = array.as_any().downcast_ref::<StringViewArray>() {
+                        build_length_prim_from_iter(
+                            *len,
+                            (*offset..*offset + *len).map(|i| {
+                                if !all_valid && sv.is_null(i) {
+                                    Some(0u64)
+                                } else {
+                                    Some(utf8_char_len(sv.value(i).as_bytes()) as u64)
+                                }
+                            }),
+                            validity,
+                            output_dt,
+                        )
+                    } else if let Some(sa) = array.as_any().downcast_ref::<StringArray>() {
+                        build_length_prim_from_iter(
+                            *len,
+                            (*offset..*offset + *len).map(|i| {
+                                if !all_valid && sa.is_null(i) {
+                                    Some(0u64)
+                                } else {
+                                    Some(utf8_char_len(sa.value(i).as_bytes()) as u64)
+                                }
+                            }),
+                            validity,
+                            output_dt,
+                        )
+                    } else if let Some(lsa) = array.as_any().downcast_ref::<LargeStringArray>() {
+                        build_length_prim_from_iter(
+                            *len,
+                            (*offset..*offset + *len).map(|i| {
+                                if !all_valid && lsa.is_null(i) {
+                                    Some(0u64)
+                                } else {
+                                    Some(utf8_char_len(lsa.value(i).as_bytes()) as u64)
+                                }
+                            }),
+                            validity,
+                            output_dt,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                NativeKernel::TimestampSecondsPart(_) | NativeKernel::PrefixDelimExtract(_) => None,
+            };
+            Ok(out_prim.map(|prim| {
+                (
+                    VortexColumn::Primitive {
+                        array: prim,
+                        validity: mask,
+                        offset: 0,
+                        len: *len,
+                    },
+                    reservation,
+                )
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Evaluates `octet_length` / `byte_length` / `bit_length` directly on `values`
-/// via Vortex's native [`byte_length`] kernel without decompressing `OnPair` strings,
-/// reserving scratch and output capacity on `reservation` before allocating.
+/// via zero-copy `FlatDict` offset subtraction, `VarBinView` view-length reads,
+/// or Vortex's native [`byte_length`] kernel without decompressing `OnPair`
+/// strings, reserving output capacity on `reservation` before allocating.
 fn try_eval_native_byte_length(
     values: &VortexArrayRef,
     kernel: NativeKernel,
@@ -2941,110 +3354,70 @@ fn try_eval_native_byte_length(
     let Some(out_elem_bytes) = length_output_elem_bytes(output_dt) else {
         return Ok(None);
     };
-    let extra_out_elem_bytes = if matches!(output_dt, DataType::UInt64) {
-        0
-    } else {
-        out_elem_bytes
-    };
     if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
         let flat = retained.flat();
         let n = flat.len();
-        let vals_bytes = n.saturating_mul(size_of::<u64>());
-        let out_bytes = n.saturating_mul(extra_out_elem_bytes);
-        reservation.try_grow(vals_bytes.saturating_add(out_bytes))?;
-        let mut vals_u64 = Vec::with_capacity(n);
-        for w in flat.offsets.windows(2) {
-            let Some(byte_len) = w[1].checked_sub(w[0]) else {
-                return Ok(None);
-            };
-            let Some(scaled) = u64::from(byte_len).checked_mul(mul) else {
-                return Ok(None);
-            };
-            vals_u64.push(scaled);
-        }
-        let out = build_length_output_primitive(
-            vals_u64,
+        let out_bytes = n.saturating_mul(out_elem_bytes);
+        reservation.try_grow(out_bytes)?;
+        let out = build_length_prim_from_iter(
+            n,
+            flat.offsets.windows(2).map(|w| {
+                let byte_len = w[1].checked_sub(w[0])?;
+                u64::from(byte_len).checked_mul(mul)
+            }),
             vortex::array::validity::Validity::NonNullable,
             output_dt,
-        );
-        if extra_out_elem_bytes > 0 {
-            reservation.shrink(vals_bytes.min(reservation.size()));
+        )
+        .map(vortex::array::IntoArray::into_array);
+        if out.is_none() {
+            reservation.shrink(out_bytes.min(reservation.size()));
+        }
+        return Ok(out);
+    }
+    if let Some(vbv) = values.as_opt::<VarBinView>() {
+        let n = vbv.len();
+        let out_bytes = n.saturating_mul(out_elem_bytes);
+        reservation.try_grow(out_bytes)?;
+        let validity = vbv
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let out = build_length_prim_from_iter(
+            n,
+            vbv.views()
+                .iter()
+                .map(|view| u64::from(view.len()).checked_mul(mul)),
+            validity,
+            output_dt,
+        )
+        .map(vortex::array::IntoArray::into_array);
+        if out.is_none() {
+            reservation.shrink(out_bytes.min(reservation.size()));
         }
         return Ok(out);
     }
     let len = values.len();
     let prim_bytes = len.saturating_mul(size_of::<u64>());
-    let vals_bytes = len.saturating_mul(size_of::<u64>());
-    let out_bytes = len.saturating_mul(extra_out_elem_bytes);
-    reservation.try_grow(
-        prim_bytes
-            .saturating_add(vals_bytes)
-            .saturating_add(out_bytes),
-    )?;
+    let out_bytes = len.saturating_mul(out_elem_bytes);
+    reservation.try_grow(prim_bytes.saturating_add(out_bytes))?;
     let Ok(applied) = values.clone().apply(&byte_length(root())) else {
-        reservation.shrink(
-            prim_bytes
-                .saturating_add(vals_bytes)
-                .saturating_add(out_bytes)
-                .min(reservation.size()),
-        );
+        reservation.shrink(prim_bytes.saturating_add(out_bytes).min(reservation.size()));
         return Ok(None);
     };
     let Ok(prim) = applied.execute::<PrimitiveArray>(ctx) else {
-        reservation.shrink(
-            prim_bytes
-                .saturating_add(vals_bytes)
-                .saturating_add(out_bytes)
-                .min(reservation.size()),
-        );
+        reservation.shrink(prim_bytes.saturating_add(out_bytes).min(reservation.size()));
         return Ok(None);
     };
     let validity = prim
         .validity()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let mut vals_u64 = Vec::with_capacity(len);
-    match prim.ptype() {
-        PType::U32 => {
-            for &v in prim.as_slice::<u32>() {
-                let Some(scaled) = u64::from(v).checked_mul(mul) else {
-                    return Ok(None);
-                };
-                vals_u64.push(scaled);
-            }
-        }
-        PType::I32 => {
-            for &v in prim.as_slice::<i32>() {
-                let Some(scaled) = u64::try_from(v).ok().and_then(|x| x.checked_mul(mul)) else {
-                    return Ok(None);
-                };
-                vals_u64.push(scaled);
-            }
-        }
-        PType::U64 => {
-            for &v in prim.as_slice::<u64>() {
-                let Some(scaled) = v.checked_mul(mul) else {
-                    return Ok(None);
-                };
-                vals_u64.push(scaled);
-            }
-        }
-        PType::I64 => {
-            for &v in prim.as_slice::<i64>() {
-                let Some(scaled) = u64::try_from(v).ok().and_then(|x| x.checked_mul(mul)) else {
-                    return Ok(None);
-                };
-                vals_u64.push(scaled);
-            }
-        }
-        _ => return Ok(None),
-    }
+    let out = scale_length_primitive(&prim, mul, validity, output_dt)
+        .map(vortex::array::IntoArray::into_array);
     drop(prim);
-    let out = build_length_output_primitive(vals_u64, validity, output_dt);
-    let release = prim_bytes.saturating_add(if extra_out_elem_bytes > 0 {
-        vals_bytes
+    let release = if out.is_some() {
+        prim_bytes
     } else {
-        0
-    });
+        prim_bytes.saturating_add(out_bytes)
+    };
     reservation.shrink(release.min(reservation.size()));
     Ok(out)
 }
@@ -3849,5 +4222,283 @@ mod tests {
         assert_eq!(tight_pool.reserved(), 0);
         assert_eq!(tight_registry.entry_count(), 0);
         assert_eq!(tight_registry.reserved_bytes(), 0);
+    }
+
+    /// Verifies zero-copy `octet_length` / `bit_length` fast paths on `FlatDict`,
+    /// nullable Vortex `VarBinView`, compressed `OnPair`, and sliced Arrow
+    /// `StringViewArray` / `BinaryViewArray` / `StringArray` covering ASCII,
+    /// multi-byte UTF-8, empty strings, and `NULL`s with exact byte lengths and
+    /// `VortexColumn::Primitive` output (never `ArrowFallback`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any length, nullability, output column variant, or memory
+    /// reservation diverges from expected.
+    #[test]
+    fn flat_dict_varbinview_and_arrow_octet_length_fast_paths() {
+        let session = VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+
+        // 1. FlatDict (non-null): ASCII, multi-byte UTF-8, empty string, long URL.
+        let flat_inputs = [
+            "",
+            "a",
+            "https://example.com/path?x=1&y=2",
+            "caf\u{00e9}",               // 5 bytes, 4 chars
+            "\u{1f680}\u{4e2d}\u{6587}", // 4 + 3 + 3 = 10 bytes, 3 chars
+            "https://www.wyrd.dev/very/long/url/exceeding/twelve/inline/bytes/1234567890",
+        ];
+        let flat_arr = make_flat_dict_array(&flat_inputs, false);
+        assert!(
+            crate::storage::file_cache::extract_retained_flat_dict(&flat_arr).is_some(),
+            "FlatDict test array must preserve zero-copy RetainedFlatDict"
+        );
+        let mut res_flat = MemoryConsumer::new("flat_octet_len").register(&pool);
+        let flat_out = try_eval_native_byte_length(
+            &flat_arr,
+            NativeKernel::ByteLength,
+            &DataType::Int32,
+            &mut res_flat,
+            &mut ctx,
+        )
+        .expect("FlatDict octet_length eval")
+        .expect("FlatDict octet_length must return Some");
+        let flat_prim = flat_out
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("FlatDict output primitive");
+        let expected_flat: Vec<i32> = flat_inputs
+            .iter()
+            .map(|s| i32::try_from(s.len()).expect("len fits i32"))
+            .collect();
+        assert_eq!(flat_prim.as_slice::<i32>(), expected_flat.as_slice());
+        drop(res_flat);
+
+        // 2. Nullable Vortex VarBinViewArray (`octet_length` -> Int32, `bit_length` -> Int64).
+        let nullable_inputs: &[Option<&str>] = &[
+            Some(""),
+            None,
+            Some("hello"),
+            Some("caf\u{00e9}"),
+            None,
+            Some("\u{1f680}\u{4e2d}\u{6587}"),
+            Some("https://example.org/over-twelve-bytes-view-payload"),
+        ];
+        let vbv_arr =
+            VarBinViewArray::from_iter_nullable_str(nullable_inputs.iter().copied()).into_array();
+        let mut res_vbv = MemoryConsumer::new("vbv_octet_len").register(&pool);
+        let vbv_out = try_eval_native_byte_length(
+            &vbv_arr,
+            NativeKernel::ByteLength,
+            &DataType::Int32,
+            &mut res_vbv,
+            &mut ctx,
+        )
+        .expect("VarBinView octet_length eval")
+        .expect("VarBinView octet_length must return Some");
+        let vbv_prim = vbv_out
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("VarBinView output primitive");
+        let vbv_mask = vbv_prim
+            .validity()
+            .expect("validity")
+            .execute_mask(nullable_inputs.len(), &mut ctx)
+            .expect("mask");
+        for (i, exp) in nullable_inputs.iter().enumerate() {
+            match exp {
+                None => assert!(!vbv_mask.value(i), "row {i} must be null"),
+                Some(s) => {
+                    assert!(vbv_mask.value(i), "row {i} must be valid");
+                    assert_eq!(
+                        vbv_prim.as_slice::<i32>()[i],
+                        i32::try_from(s.len()).expect("fits i32"),
+                        "VarBinView octet_length mismatch at row {i}"
+                    );
+                }
+            }
+        }
+        drop(res_vbv);
+
+        let mut res_bits = MemoryConsumer::new("vbv_bit_len").register(&pool);
+        let bits_out = try_eval_native_byte_length(
+            &vbv_arr,
+            NativeKernel::BitLength,
+            &DataType::Int64,
+            &mut res_bits,
+            &mut ctx,
+        )
+        .expect("VarBinView bit_length eval")
+        .expect("VarBinView bit_length must return Some");
+        let bits_prim = bits_out
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("bit_length output primitive");
+        for (i, exp) in nullable_inputs.iter().enumerate() {
+            if let Some(s) = exp {
+                assert_eq!(
+                    bits_prim.as_slice::<i64>()[i],
+                    i64::try_from(s.len() * 8).expect("fits i64"),
+                    "VarBinView bit_length mismatch at row {i}"
+                );
+            }
+        }
+        drop(res_bits);
+
+        // 3. Non-Dict sliced ArrowFallback (StringViewArray, BinaryViewArray, StringArray)
+        //    must produce `VortexColumn::Primitive` directly with zero string copies.
+        let arrow_sv: ArrayRef = Arc::new(StringViewArray::from(nullable_inputs.to_vec()));
+        let arrow_bv: ArrayRef = Arc::new(BinaryViewArray::from(
+            nullable_inputs
+                .iter()
+                .map(|o| o.map(str::as_bytes))
+                .collect::<Vec<_>>(),
+        ));
+        let arrow_utf8: ArrayRef = Arc::new(StringArray::from(nullable_inputs.to_vec()));
+        let slice_off = 1usize;
+        let slice_len = nullable_inputs.len() - 2;
+        for (label, arr) in [
+            ("StringViewArray", arrow_sv),
+            ("BinaryViewArray", arrow_bv),
+            ("StringArray", arrow_utf8),
+        ] {
+            let col = VortexColumn::ArrowFallback {
+                array: arr,
+                offset: slice_off,
+                len: slice_len,
+            };
+            let (out_col, out_res) = try_eval_native_length_on_col(
+                &col,
+                NativeKernel::ByteLength,
+                &DataType::Int32,
+                &pool,
+                &mut ctx,
+            )
+            .expect("arrow length eval")
+            .expect("arrow length must take native Primitive fast path");
+            assert_eq!(
+                out_res.size(),
+                slice_len * size_of::<i32>() + slice_len.div_ceil(8),
+                "{label}: reservation must retain output + validity bytes while live"
+            );
+            assert_eq!(pool.reserved(), out_res.size());
+            let VortexColumn::Primitive {
+                array: prim,
+                validity,
+                offset,
+                len,
+            } = out_col
+            else {
+                panic!("{label}: expected VortexColumn::Primitive, got non-Primitive");
+            };
+            assert_eq!(offset, 0);
+            assert_eq!(len, slice_len);
+            for i in 0..slice_len {
+                match nullable_inputs[slice_off + i] {
+                    None => assert!(!validity.value(i), "{label} row {i} must be null"),
+                    Some(s) => {
+                        assert!(validity.value(i), "{label} row {i} must be valid");
+                        assert_eq!(
+                            prim.as_slice::<i32>()[i],
+                            i32::try_from(s.len()).expect("fits i32"),
+                            "{label} octet_length mismatch at row {i}"
+                        );
+                    }
+                }
+            }
+            drop(out_res);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // 4. Non-Dict compressed VortexColumn::OnPair must evaluate via native
+        //    byte_length into VortexColumn::Primitive without decompressing strings,
+        //    shrinking off temporary scratch and retaining only output bytes while live.
+        let mut onpair_rows: Vec<String> = flat_inputs.iter().map(|&s| s.to_owned()).collect();
+        for i in 0..32 {
+            onpair_rows.push(format!(
+                "https://www.example-{:02}.org/path/{i}/item",
+                i % 4
+            ));
+        }
+        let onpair_vbv =
+            VarBinViewArray::from_iter_str(onpair_rows.iter().map(String::as_str)).into_array();
+        let onpair_arr =
+            vortex_onpair::onpair_compress(&onpair_vbv, vortex_onpair::Config::default(), &mut ctx)
+                .expect("onpair compress");
+        let onpair_col = VortexColumn::OnPair {
+            array: onpair_arr,
+            offset: 2,
+            len: 10,
+        };
+        let (onpair_out, onpair_res) = try_eval_native_length_on_col(
+            &onpair_col,
+            NativeKernel::ByteLength,
+            &DataType::Int32,
+            &pool,
+            &mut ctx,
+        )
+        .expect("onpair byte_length")
+        .expect("onpair byte_length must return Some");
+        assert_eq!(
+            onpair_res.size(),
+            10 * size_of::<i32>(),
+            "OnPair reservation must shrink scratch and retain only output bytes"
+        );
+        assert_eq!(pool.reserved(), onpair_res.size());
+        let VortexColumn::Primitive {
+            array: prim,
+            validity,
+            offset,
+            len,
+        } = onpair_out
+        else {
+            panic!("OnPair: expected VortexColumn::Primitive");
+        };
+        assert_eq!(offset, 0);
+        assert_eq!(len, 10);
+        assert!(validity.all_true());
+        for i in 0..10 {
+            assert_eq!(
+                prim.as_slice::<i32>()[i],
+                i32::try_from(onpair_rows[2 + i].len()).expect("fits i32"),
+                "OnPair octet_length mismatch at row {i}"
+            );
+        }
+        drop(onpair_res);
+
+        // 5. Tight MemoryPool admission: non-Dict ArrowFallback and OnPair must
+        //    fail with ResourcesExhausted before allocating and release cleanly.
+        let tight_pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(8));
+        let tight_arrow_col = VortexColumn::ArrowFallback {
+            array: Arc::new(StringViewArray::from(nullable_inputs.to_vec())),
+            offset: 0,
+            len: nullable_inputs.len(),
+        };
+        let err_arrow = try_eval_native_length_on_col(
+            &tight_arrow_col,
+            NativeKernel::ByteLength,
+            &DataType::Int32,
+            &tight_pool,
+            &mut ctx,
+        )
+        .err()
+        .expect("tight pool must reject ArrowFallback length");
+        assert!(matches!(err_arrow, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(tight_pool.reserved(), 0);
+
+        let err_onpair = try_eval_native_length_on_col(
+            &onpair_col,
+            NativeKernel::ByteLength,
+            &DataType::Int32,
+            &tight_pool,
+            &mut ctx,
+        )
+        .err()
+        .expect("tight pool must reject OnPair length");
+        assert!(matches!(err_onpair, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(tight_pool.reserved(), 0);
+
+        assert_eq!(pool.reserved(), 0);
     }
 }

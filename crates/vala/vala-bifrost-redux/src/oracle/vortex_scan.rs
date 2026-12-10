@@ -165,6 +165,47 @@ impl vortex::session::SessionVar for VortexStoreSession {
     }
 }
 
+/// Session variable attaching the node's [`DecodedOnPairCache`] onto a
+/// [`VortexSource`]'s [`VortexSession`] so fused dictionary operators reuse
+/// cached decoded dictionaries (and [`ImmutableFileCache`] [`FlatDict`]s)
+/// across queries instead of re-decompressing `OnPair`/`FSST` values per scan.
+#[derive(Debug, Clone)]
+struct VortexDecodedOnPairCacheSession(Arc<DecodedOnPairCache>);
+
+impl vortex::session::SessionVar for VortexDecodedOnPairCacheSession {
+    /// Returns this session variable as a shared `&dyn Any` for `SessionExt::get_opt`.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    /// Returns this session variable as a mutable `&mut dyn Any`.
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Returns the node's [`DecodedOnPairCache`] attached to `session`, if any.
+#[must_use]
+pub(crate) fn session_decoded_onpair_cache(
+    session: &VortexSession,
+) -> Option<Arc<DecodedOnPairCache>> {
+    use vortex::session::SessionExt as _;
+    session
+        .get_opt::<VortexDecodedOnPairCacheSession>()
+        .map(|var| Arc::clone(&var.0))
+}
+
+/// Attaches `cache` onto `session` for unit tests exercising
+/// [`session_decoded_onpair_cache`] without a full warehouse object store.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn with_session_decoded_onpair_cache(
+    session: VortexSession,
+    cache: Arc<DecodedOnPairCache>,
+) -> VortexSession {
+    session.with_some(VortexDecodedOnPairCacheSession(cache))
+}
+
 /// Opens the Vortex [`vortex::file::Footer`] for `file` using the warehouse
 /// [`ObjectStore`] bound onto `session` when present, falling back to
 /// `fallback_store` for plain listing-table [`VortexSource`]s.
@@ -1709,6 +1750,10 @@ pub(crate) struct CachedOpenedVortexFile {
     /// Precomputed per-column sizing and pruning metadata derived once from
     /// the validated footer.
     sizing_summary: crate::vortex::evidence::VortexFileSizingSummary,
+    /// Precomputed `(object, values_segment_id) -> (col_id, dict_slice_id)`
+    /// dictionary-slice coordinates collected once per immutable opened file
+    /// so warm opens never re-walk the root layout tree.
+    dict_slice_coords: Arc<[DictSliceCoordEntry]>,
     /// Object metadata recorded when this entry was validated.
     object_meta: ObjectMeta,
     /// Weak handle to the owning [`FileMetadataCache`] so distinct or dropped
@@ -1777,6 +1822,13 @@ impl CachedOpenedVortexFile {
     #[must_use]
     pub(crate) fn sizing_summary(&self) -> &crate::vortex::evidence::VortexFileSizingSummary {
         &self.sizing_summary
+    }
+
+    /// Returns the cached `(object, values_segment_id) -> (col_id, dict_slice_id)`
+    /// coordinates collected once when this immutable file was first opened.
+    #[must_use]
+    pub(crate) fn dict_slice_coords(&self) -> &[DictSliceCoordEntry] {
+        &self.dict_slice_coords
     }
 
     /// Returns the retained bytes charged to the Oracle metadata ledger.
@@ -1941,21 +1993,34 @@ fn estimate_schema_bytes(schema: &SchemaRef) -> usize {
     bytes
 }
 
+/// Test-only counter recording how many times [`collect_dict_slice_coords`]
+/// walked a Vortex file's root layout tree.
+#[cfg(test)]
+static COLLECT_DICT_SLICE_COORDS_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Estimates actual retained metadata bytes for one [`CachedOpenedVortexFile`].
 ///
 /// Reuses [`CachedVortexMetadata::memory_size`] (footer + seal metadata
 /// segments), adds the retained sealed Arrow schema allocation, the entry's
 /// fixed inline struct size (which already includes `VortexFileSizingSummary`),
-/// and `sizing_summary`'s heap allocations.
+/// `sizing_summary`'s heap allocations, and the cached dictionary-slice
+/// coordinate table.
 fn estimate_opened_file_bytes(
     cached_metadata: &CachedVortexMetadata,
     storage_schema: &SchemaRef,
     sizing_summary: &crate::vortex::evidence::VortexFileSizingSummary,
+    dict_slice_coords: &[DictSliceCoordEntry],
 ) -> usize {
     std::mem::size_of::<CachedOpenedVortexFile>()
         .saturating_add(FileMetadata::memory_size(cached_metadata))
         .saturating_add(estimate_schema_bytes(storage_schema))
         .saturating_add(sizing_summary.estimated_heap_bytes())
+        .saturating_add(
+            dict_slice_coords
+                .len()
+                .saturating_mul(std::mem::size_of::<DictSliceCoordEntry>()),
+        )
 }
 
 /// Execution-facing [`FileMetadata`] wrapper that binds [`CachedVortexMetadata`]
@@ -2144,6 +2209,9 @@ fn collect_dict_slice_coords(
         }
     }
 
+    #[cfg(test)]
+    COLLECT_DICT_SLICE_COORDS_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
     let mut out = Vec::new();
     let Ok(cols) = root_layout.children() else {
         return out;
@@ -2189,30 +2257,34 @@ struct TenantVortexReaderFactory {
 }
 
 impl TenantVortexReaderFactory {
-    /// Registers `(object, segment_id) -> (col_id, dict_slice_id)` mappings
-    /// from `vortex_file` before any dictionary segments are decoded.
-    fn register_file_dict_slices(
-        &self,
-        path: &str,
-        vortex_file: &VortexFile,
-        sealed_schema: Option<&arrow::datatypes::Schema>,
-    ) {
-        let object = ObjectIdentity::from_path(path, None);
-        let entries =
-            collect_dict_slice_coords(vortex_file.footer().layout(), sealed_schema, object);
-        if entries.is_empty() {
+    /// Registers precomputed `(object, segment_id) -> (col_id, dict_slice_id)`
+    /// mappings into both the scan-local `dict_slices` map and the node-wide
+    /// [`DecodedOnPairCache`], skipping write locks when the entries are
+    /// already present while still re-registering cleanly after map eviction.
+    fn register_dict_slice_entries(&self, entries: &[DictSliceCoordEntry]) {
+        let Some(&(first_k, _)) = entries.first() else {
             return;
-        }
-        if let Ok(mut guard) = self.dict_slices.write() {
+        };
+        let &(last_k, _) = entries.last().unwrap_or(&(first_k, (0, 0)));
+
+        let local_present = self
+            .dict_slices
+            .read()
+            .is_ok_and(|guard| guard.contains_key(&first_k) && guard.contains_key(&last_k));
+        if !local_present && let Ok(mut guard) = self.dict_slices.write() {
             if guard.len() > 65_536 {
                 guard.clear();
             }
-            for &(k, v) in &entries {
+            for &(k, v) in entries {
                 guard.insert(k, v);
             }
         }
         if let Some(onpair) = &self.decoded_onpair_cache {
-            onpair.register_dict_slices(&entries);
+            let onpair_present = onpair.lookup_dict_slice(first_k.0, first_k.1).is_some()
+                && onpair.lookup_dict_slice(last_k.0, last_k.1).is_some();
+            if !onpair_present {
+                onpair.register_dict_slices(entries);
+            }
         }
     }
 
@@ -2366,11 +2438,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                 file.object_meta.size,
             )
         {
-            self.register_file_dict_slices(
-                file.path().as_ref(),
-                vortex_file,
-                Some(cached.storage_schema().as_ref()),
-            );
+            self.register_dict_slice_entries(cached.dict_slice_coords());
             // Prepare using the live governed `vortex_file` (not the cache-only
             // `cached.file()` sizing handle) so uncached zoned statistics
             // segments are fetched and published onto the shared opened-file
@@ -2401,7 +2469,13 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                 refusal @ SealRefusal::Invalid(_) => DataFusionError::External(Box::new(refusal)),
             })?;
         let storage_schema = storage_schema(&schema);
-        self.register_file_dict_slices(file.path().as_ref(), vortex_file, Some(schema.as_ref()));
+        let dict_slice_coords: Arc<[DictSliceCoordEntry]> = collect_dict_slice_coords(
+            vortex_file.footer().layout(),
+            Some(schema.as_ref()),
+            ObjectIdentity::from_path(file.path().as_ref(), None),
+        )
+        .into();
+        self.register_dict_slice_entries(&dict_slice_coords);
         let prepared_index = self
             .ensure_prepared_index(file.path().as_ref(), vortex_file, Some(schema.as_ref()))
             .await?;
@@ -2424,8 +2498,12 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             let cached_metadata = Arc::new(CachedVortexMetadata::new(vortex_file));
             let sizing_summary =
                 crate::vortex::evidence::VortexFileSizingSummary::from_footer(vortex_file.footer());
-            let charged_bytes =
-                estimate_opened_file_bytes(&cached_metadata, &storage_schema, &sizing_summary);
+            let charged_bytes = estimate_opened_file_bytes(
+                &cached_metadata,
+                &storage_schema,
+                &sizing_summary,
+                &dict_slice_coords,
+            );
             let reservation = match &self.metadata_resources {
                 Some(resources) => {
                     if let Ok(res) = resources.try_reserve_metadata(charged_bytes) {
@@ -2454,6 +2532,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                     file_metadata,
                     storage_schema: Arc::clone(&storage_schema),
                     sizing_summary,
+                    dict_slice_coords,
                     object_meta: file.object_meta.clone(),
                     owner: Arc::downgrade(cache),
                     charged_bytes,
@@ -2668,6 +2747,7 @@ fn tenant_reads(
     let attempt = VortexAttemptContext::new();
     let dict_slices = Arc::new(RwLock::new(HashMap::new()));
     let store_for_session = Arc::clone(&store);
+    let decoded_onpair_for_session = decoded_onpair_cache.clone();
     let factory = TenantVortexReaderFactory {
         store,
         metadata_cache: cache.clone(),
@@ -2684,6 +2764,9 @@ fn tenant_reads(
         .fork()
         .with_some(VortexAttemptSession(Arc::clone(&attempt)))
         .with_some(VortexStoreSession(store_for_session));
+    if let Some(onpair_cache) = decoded_onpair_for_session {
+        session = session.with_some(VortexDecodedOnPairCacheSession(onpair_cache));
+    }
     if let Some(file_cache) = immutable_file_cache {
         session = session
             .with_some(vortex::layout::layouts::flat::SegmentUnwrapSession::new(
@@ -2810,8 +2893,18 @@ pub(super) async fn open_cached_vortex_file(
     let cached_metadata = Arc::new(CachedVortexMetadata::new(&vortex_file));
     let sizing_summary =
         crate::vortex::evidence::VortexFileSizingSummary::from_footer(vortex_file.footer());
-    let charged_bytes =
-        estimate_opened_file_bytes(&cached_metadata, &storage_schema, &sizing_summary);
+    let dict_slice_coords: Arc<[DictSliceCoordEntry]> = collect_dict_slice_coords(
+        vortex_file.footer().layout(),
+        Some(schema.as_ref()),
+        ObjectIdentity::from_path(meta.location.as_ref(), None),
+    )
+    .into();
+    let charged_bytes = estimate_opened_file_bytes(
+        &cached_metadata,
+        &storage_schema,
+        &sizing_summary,
+        &dict_slice_coords,
+    );
     let (reservation, should_cache) = match metadata_resources {
         Some(resources) => {
             if let Ok(res) = resources.try_reserve_metadata(charged_bytes) {
@@ -2835,6 +2928,7 @@ pub(super) async fn open_cached_vortex_file(
         file_metadata,
         storage_schema,
         sizing_summary,
+        dict_slice_coords,
         object_meta: meta,
         owner: Arc::downgrade(cache),
         charged_bytes,
@@ -5728,6 +5822,7 @@ pub(crate) mod tests {
             &CachedVortexMetadata::new(entry.file()),
             entry.storage_schema(),
             entry.sizing_summary(),
+            entry.dict_slice_coords(),
         );
         assert_eq!(entry.charged_bytes(), expected_charge);
         assert!(
@@ -10476,5 +10571,123 @@ pub(crate) mod tests {
             segment_requests.load(std::sync::atomic::Ordering::SeqCst) > 0,
             "admitted build must read zoned stats segments"
         );
+    }
+
+    /// Verifies warm `OpenedVortexFileCache` hits in `validate_file` reuse
+    /// cached `dict_slice_coords` without re-walking the root layout tree,
+    /// while still re-registering coordinates into a fresh `DecodedOnPairCache`
+    /// and exposing `DecodedOnPairCache` via `session_decoded_onpair_cache`.
+    #[tokio::test]
+    async fn opened_file_cache_hit_skips_collect_dict_slice_coords_and_reregisters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let storage = warehouse.storage();
+        let store = Arc::clone(storage.objects());
+        let path = Path::from("warehouse/wave_a_dict_coords.vortex");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8, false).with_metadata(HashMap::from([(
+                crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+                "42".to_owned(),
+            )])),
+        ]));
+        let urls: Vec<String> = (0..1024)
+            .map(|i| format!("https://example.com/path/{}", i % 16))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow::array::StringArray::from(urls))],
+        )
+        .expect("record batch");
+        let bytes = write_sealed(&batch, &[], *FIXTURE_TENANT);
+        let size = u64::try_from(bytes.len()).expect("len fits u64");
+        store
+            .put(&path, PutPayload::from_bytes(Bytes::from(bytes)))
+            .await
+            .expect("put sealed vortex file");
+
+        let onpair_cache = Arc::new(DecodedOnPairCache::new(4 << 20, None));
+        let session = with_session_decoded_onpair_cache(
+            oracle_vortex_session().fork(),
+            Arc::clone(&onpair_cache),
+        );
+        let resolved_cache = session_decoded_onpair_cache(&session)
+            .expect("session_decoded_onpair_cache must return attached cache");
+        assert!(Arc::ptr_eq(&resolved_cache, &onpair_cache));
+
+        let pf = PartitionedFile::new(path.to_string(), size);
+        let vortex_file = session
+            .open_options()
+            .include_metadata()
+            .with_file_size(size)
+            .open_object_store(&store, path.clone())
+            .await
+            .expect("open vortex file");
+
+        let meta_cache = storage.metadata_cache().cloned();
+        let factory = TenantVortexReaderFactory {
+            store: Arc::clone(&store),
+            metadata_cache: meta_cache.clone(),
+            ranges: storage.data_cache().cloned(),
+            immutable_file_cache: storage.immutable_file_cache().cloned(),
+            decoded_onpair_cache: Some(Arc::clone(&onpair_cache)),
+            dict_slices: Arc::new(RwLock::new(HashMap::new())),
+            attempt: VortexAttemptContext::new(),
+            metadata_resources: storage.metadata_resources().cloned(),
+            cache_writes: true,
+            tenant: *FIXTURE_TENANT,
+        };
+
+        // Cold validate_file populates OpenedVortexFileCache + dict_slice_coords.
+        let _ = factory
+            .validate_file(&pf, &vortex_file, false)
+            .await
+            .expect("cold validate_file");
+        let cached = opened_vortex_file_cache()
+            .get(
+                meta_cache.as_ref().expect("metadata cache"),
+                &path,
+                *FIXTURE_TENANT,
+                size,
+            )
+            .expect("entry cached after cold validate_file");
+
+        // Warm validate_file with a brand-new DecodedOnPairCache (simulating
+        // eviction) must NOT re-walk `collect_dict_slice_coords` yet must
+        // re-register every cached coordinate into the fresh cache.
+        let fresh_onpair = Arc::new(DecodedOnPairCache::new(4 << 20, None));
+        let warm_factory = TenantVortexReaderFactory {
+            store: Arc::clone(&store),
+            metadata_cache: meta_cache,
+            ranges: storage.data_cache().cloned(),
+            immutable_file_cache: storage.immutable_file_cache().cloned(),
+            decoded_onpair_cache: Some(Arc::clone(&fresh_onpair)),
+            dict_slices: Arc::new(RwLock::new(HashMap::new())),
+            attempt: VortexAttemptContext::new(),
+            metadata_resources: storage.metadata_resources().cloned(),
+            cache_writes: true,
+            tenant: *FIXTURE_TENANT,
+        };
+
+        let calls_before =
+            COLLECT_DICT_SLICE_COORDS_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let _ = warm_factory
+            .validate_file(&pf, &vortex_file, true)
+            .await
+            .expect("warm validate_file");
+        let calls_after =
+            COLLECT_DICT_SLICE_COORDS_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            calls_after, calls_before,
+            "warm validate_file must reuse cached dict_slice_coords without calling collect_dict_slice_coords"
+        );
+        for &((obj, seg_id), expected_coords) in cached.dict_slice_coords() {
+            assert_eq!(
+                fresh_onpair.lookup_dict_slice(obj, seg_id),
+                Some(expected_coords),
+                "warm validate_file must re-register cached dict slice coordinates"
+            );
+        }
     }
 }

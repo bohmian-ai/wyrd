@@ -2042,7 +2042,9 @@ fn dedup_partition_values<K: MergeGroupKey, V: DistinctValue>(
 }
 
 /// Scatters high-cardinality distinct chunks into 64 L2-resident sub-buckets
-/// while stream-freeing drained ingest chunks.
+/// using a 2-pass exact-count scatter so every sub-bucket is allocated once at
+/// its exact final capacity (zero `Vec` doubling churn) while stream-freeing
+/// drained ingest chunks.
 ///
 /// # Errors
 ///
@@ -2060,15 +2062,37 @@ fn scatter_into_dedup_sub_buckets<K: MergeGroupKey, V: DistinctValue>(
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
-    let sb_init_cap = total_pairs.div_ceil(DISTINCT_SUB_BUCKETS);
-    let est_sb_bytes = DISTINCT_SUB_BUCKETS
-        .saturating_mul(sb_init_cap)
-        .saturating_mul(size_of::<(K, V)>());
+    let mut counts = [0usize; DISTINCT_SUB_BUCKETS];
+    for chunk in &chunks {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        for (i, &(k, v)) in chunk.iter().enumerate() {
+            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let h = pair_hash(k, v, arena, hasher);
+            let sb = usize::try_from(
+                (h >> DISTINCT_PARTITIONS.trailing_zeros()) & ((DISTINCT_SUB_BUCKETS - 1) as u64),
+            )
+            .expect("sub-bucket index fits in usize");
+            counts[sb] += 1;
+        }
+    }
+
+    let est_sb_bytes = total_pairs.saturating_mul(size_of::<(K, V)>());
     tracked.sync_exact(est_sb_bytes)?;
-    let mut sub_buckets: Vec<Vec<(K, V)>> = (0..DISTINCT_SUB_BUCKETS)
-        .map(|_| Vec::with_capacity(sb_init_cap))
+    let mut sub_buckets: Vec<Vec<(K, V)>> = counts
+        .into_iter()
+        .map(|cnt| {
+            if cnt > 0 {
+                Vec::with_capacity(cnt)
+            } else {
+                Vec::new()
+            }
+        })
         .collect();
-    let mut sb_bytes: usize = sub_buckets
+    let sb_bytes: usize = sub_buckets
         .iter()
         .map(|b| b.capacity().saturating_mul(size_of::<(K, V)>()))
         .sum();
@@ -2088,17 +2112,8 @@ fn scatter_into_dedup_sub_buckets<K: MergeGroupKey, V: DistinctValue>(
                 (h >> DISTINCT_PARTITIONS.trailing_zeros()) & ((DISTINCT_SUB_BUCKETS - 1) as u64),
             )
             .expect("sub-bucket index fits in usize");
-            let dst = &mut sub_buckets[sb];
-            let growth = vec_growth_bytes_for(dst, 1);
-            if growth > 0 {
-                tracked.try_grow_to(sb_bytes.saturating_add(growth))?;
-            }
-            let cap_before = dst.capacity();
-            dst.push((k, v));
-            let cap_delta = dst.capacity().saturating_sub(cap_before);
-            if cap_delta > 0 {
-                sb_bytes = sb_bytes.saturating_add(cap_delta.saturating_mul(size_of::<(K, V)>()));
-            }
+            debug_assert!(sub_buckets[sb].len() < sub_buckets[sb].capacity());
+            sub_buckets[sb].push((k, v));
         }
         if let Some(p1) = ingest_res {
             p1.release(freed);
@@ -2125,10 +2140,29 @@ fn pair_hash<K: MergeGroupKey, V: DistinctValue>(
 /// Radix-scattered distinct `(group_key, val)` buckets.
 type DistinctPairBuckets<K, V> = Vec<Vec<(K, V)>>;
 
+/// Stack-resident histogram width for 2-pass exact-count radix scatter,
+/// covering all standard 32-way and 64-way fanouts without heap allocation.
+const DISTINCT_SCATTER_STACK_HIST_MAX: usize = 64;
+
 /// Scatters typed `(group_key, val)` chunks into `spec.num_buckets` power-of-two
-/// radix buckets by `(group_hash >> spec.shift) & (num_buckets - 1)`, strictly
-/// pre-admitting destination growth against `accounting.tracked` BEFORE pushing
-/// and polling `cancel` every 4,096 pairs.
+/// radix buckets by `(group_hash >> spec.shift) & (num_buckets - 1)` using a
+/// 2-pass exact-count scatter so destination buckets are allocated once at
+/// exact capacity with zero exponential `Vec` doubling churn.
+///
+/// When a single input chunk is skewed into one bucket (`100%`), ownership is
+/// transferred with zero allocation and zero element copies; when a single
+/// chunk is `>= 75%` concentrated in one dominant bucket (common on recursive
+/// splits of heavy-hitter group keys), the dominant bucket is compacted in
+/// place while only the remaining minority pairs allocate fresh buffers.
+///
+/// Strictly pre-admits destination bytes against `accounting.tracked` BEFORE
+/// allocating and polls `cancel` every 4,096 pairs.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if destination admission
+/// exceeds `accounting.tracked`, or [`DataFusionError::Execution`] on
+/// cancellation.
 fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
     mut chunks: DistinctPairBuckets<K, V>,
     spec: RadixSplitSpec,
@@ -2142,25 +2176,139 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
     let total_pairs: usize = chunks.iter().map(Vec::len).sum();
-    let init_cap = if total_pairs > 0 {
-        let base = total_pairs.div_ceil(spec.num_buckets);
-        base + base / 16 + 32
+    if total_pairs == 0 {
+        for chunk in chunks.drain(..) {
+            let freed = chunk.capacity().saturating_mul(size_of::<(K, V)>());
+            drop(chunk);
+            accounting.release_drained(freed);
+        }
+        accounting.sync_with(0)?;
+        return Ok(((0..spec.num_buckets).map(|_| Vec::new()).collect(), 0));
+    }
+
+    // Pass 1: count exact per-bucket pair totals into a stack-resident
+    // histogram (falling back to heap only if `num_buckets > 64`).
+    let mut stack_counts = [0usize; DISTINCT_SCATTER_STACK_HIST_MAX];
+    let mut heap_counts = if spec.num_buckets > DISTINCT_SCATTER_STACK_HIST_MAX {
+        vec![0usize; spec.num_buckets]
     } else {
-        0
+        Vec::new()
     };
-    let est_bucket_bytes = spec
-        .num_buckets
-        .saturating_mul(init_cap)
-        .saturating_mul(size_of::<(K, V)>());
+    let counts: &mut [usize] = if spec.num_buckets <= DISTINCT_SCATTER_STACK_HIST_MAX {
+        &mut stack_counts[..spec.num_buckets]
+    } else {
+        &mut heap_counts
+    };
+
+    for chunk in &chunks {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        for (i, &(k, _)) in chunk.iter().enumerate() {
+            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let h = k.hash_key(arena, hasher);
+            let b = spec.bucket_for_hash(h);
+            counts[b] += 1;
+        }
+    }
+
+    // Fast paths for a single input chunk (always the case on recursive radix
+    // splits at depth >= 1): avoid re-allocating and copying a dominant skewed
+    // heavy-hitter bucket.
+    if chunks.len() == 1 {
+        let (mut max_b, mut max_count) = (0usize, 0usize);
+        for (b, &cnt) in counts.iter().enumerate() {
+            if cnt > max_count {
+                max_b = b;
+                max_count = cnt;
+            }
+        }
+        let chunk_bytes = chunks[0].capacity().saturating_mul(size_of::<(K, V)>());
+
+        if max_count == total_pairs {
+            accounting.try_grow_with(chunk_bytes)?;
+            let chunk = chunks.pop().expect("single chunk verified");
+            accounting.release_drained(chunk_bytes);
+            accounting.sync_with(chunk_bytes)?;
+            let mut buckets: DistinctPairBuckets<K, V> =
+                (0..spec.num_buckets).map(|_| Vec::new()).collect();
+            buckets[max_b] = chunk;
+            return Ok((buckets, chunk_bytes));
+        }
+
+        if max_count >= (total_pairs / 4).saturating_mul(3) {
+            let other_pairs = total_pairs.saturating_sub(max_count);
+            let other_bytes = other_pairs.saturating_mul(size_of::<(K, V)>());
+            accounting.try_grow_with(chunk_bytes.saturating_add(other_bytes))?;
+
+            let mut buckets: DistinctPairBuckets<K, V> = counts
+                .iter()
+                .enumerate()
+                .map(|(b, &cnt)| {
+                    if b == max_b || cnt == 0 {
+                        Vec::new()
+                    } else {
+                        Vec::with_capacity(cnt)
+                    }
+                })
+                .collect();
+            let actual_other_bytes: usize = buckets
+                .iter()
+                .map(|b| b.capacity().saturating_mul(size_of::<(K, V)>()))
+                .sum();
+            let actual_total_bytes = chunk_bytes.saturating_add(actual_other_bytes);
+            accounting.try_grow_with(actual_total_bytes)?;
+
+            let mut chunk = chunks.pop().expect("single chunk verified");
+            let mut write_idx = 0usize;
+            for read_idx in 0..chunk.len() {
+                if read_idx.is_multiple_of(4_096)
+                    && cancel.is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                let pair = chunk[read_idx];
+                let h = pair.0.hash_key(arena, hasher);
+                let b = spec.bucket_for_hash(h);
+                if b == max_b {
+                    chunk[write_idx] = pair;
+                    write_idx += 1;
+                } else {
+                    debug_assert!(buckets[b].len() < buckets[b].capacity());
+                    buckets[b].push(pair);
+                }
+            }
+            chunk.truncate(write_idx);
+            buckets[max_b] = chunk;
+            accounting.release_drained(chunk_bytes);
+            accounting.sync_with(actual_total_bytes)?;
+            return Ok((buckets, actual_total_bytes));
+        }
+    }
+
+    // General path: pre-admit exact total capacity once, allocate each
+    // non-empty bucket at its exact size (0 bytes for empty buckets), and
+    // scatter without reallocations while stream-freeing drained chunks.
+    let est_bucket_bytes = total_pairs.saturating_mul(size_of::<(K, V)>());
     accounting.sync_with(est_bucket_bytes)?;
-    let mut buckets: Vec<Vec<(K, V)>> = (0..spec.num_buckets)
-        .map(|_| Vec::with_capacity(init_cap))
+    let mut buckets: DistinctPairBuckets<K, V> = counts
+        .iter()
+        .map(|&cnt| {
+            if cnt > 0 {
+                Vec::with_capacity(cnt)
+            } else {
+                Vec::new()
+            }
+        })
         .collect();
-    let mut bucket_bytes: usize = buckets
+    let bucket_bytes: usize = buckets
         .iter()
         .map(|b| b.capacity().saturating_mul(size_of::<(K, V)>()))
         .sum();
     accounting.sync_with(bucket_bytes)?;
+
     for chunk in chunks.drain(..) {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -2172,18 +2320,8 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
             }
             let h = k.hash_key(arena, hasher);
             let b = spec.bucket_for_hash(h);
-            let dst = &mut buckets[b];
-            let growth = vec_growth_bytes_for(dst, 1);
-            if growth > 0 {
-                accounting.try_grow_with(bucket_bytes.saturating_add(growth))?;
-            }
-            let cap_before = dst.capacity();
-            dst.push((k, v));
-            let cap_delta = dst.capacity().saturating_sub(cap_before);
-            if cap_delta > 0 {
-                bucket_bytes =
-                    bucket_bytes.saturating_add(cap_delta.saturating_mul(size_of::<(K, V)>()));
-            }
+            debug_assert!(buckets[b].len() < buckets[b].capacity());
+            buckets[b].push((k, v));
         }
         accounting.release_drained(freed);
         accounting.sync_with(bucket_bytes)?;
@@ -11553,5 +11691,286 @@ mod tests {
             0,
             "all reservations must settle to 0 on refused conversion"
         );
+    }
+
+    /// Verifies [`super::scatter_typed_distinct_by_bits`] eliminates exponential
+    /// `Vec` doubling churn and empty-bucket over-allocation on skewed
+    /// `Int64GroupKey` + `i64` inputs across:
+    /// 1. Multi-chunk skewed scatter (exact `capacity == len`, zero empty-bucket
+    ///    allocation, exact 1.0x peak reservation, exact routing/multiset parity).
+    /// 2. Single-chunk 100%-skew scatter (zero-copy pointer-preserving move).
+    /// 3. Single-chunk dominant-bucket (`>= 75%`) scatter (in-place compaction
+    ///    retaining the dominant chunk's backing pointer, exact minority capacities).
+    /// 4. Tight-pool OOM refusal and cancellation handling settling to 0 bytes.
+    #[test]
+    fn scatter_typed_distinct_by_bits_avoids_doubling_churn_and_preserves_int64_parity() {
+        use std::collections::HashMap;
+
+        use super::super::merge::{
+            BYTE_HASHER_SEED, ByteArena, Int64GroupKey, MergeGroupKey, RadixSplitSpec,
+            ScatterAccounting, TrackedReservation,
+        };
+        use super::super::test_support::PeakTrackingPool;
+        use super::scatter_typed_distinct_by_bits;
+
+        let arena = ByteArena::new();
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let spec = RadixSplitSpec {
+            num_buckets: 64,
+            shift: 5,
+        };
+
+        // Helper verifying exact routing and multiset parity across all 64 buckets.
+        let assert_parity = |expected: &[(Int64GroupKey, i64)],
+                             buckets: &[Vec<(Int64GroupKey, i64)>]| {
+            assert_eq!(buckets.len(), spec.num_buckets);
+            let mut exp_map: HashMap<(Option<i64>, i64), usize> = HashMap::new();
+            for &(k, v) in expected {
+                *exp_map.entry((k.0, v)).or_default() += 1;
+            }
+            let mut act_map: HashMap<(Option<i64>, i64), usize> = HashMap::new();
+            for (b_idx, bucket) in buckets.iter().enumerate() {
+                for &(k, v) in bucket {
+                    let h = k.hash_key(&arena, &hasher);
+                    assert_eq!(
+                        spec.bucket_for_hash(h),
+                        b_idx,
+                        "pair ({k:?}, {v}) landed in wrong radix bucket"
+                    );
+                    *act_map.entry((k.0, v)).or_default() += 1;
+                }
+            }
+            assert_eq!(act_map, exp_map, "scattered multiset must match input");
+        };
+
+        // 1. Multi-chunk skewed input (95% heavy hitter + 5% spread across 12 keys).
+        let heavy_key = Int64GroupKey(Some(229));
+        let mut all_pairs = Vec::with_capacity(64_000);
+        for i in 0..64_000_i64 {
+            let k = if i % 20 == 0 {
+                if i % 200 == 0 {
+                    Int64GroupKey(None)
+                } else {
+                    Int64GroupKey(Some((i / 20) % 12))
+                }
+            } else {
+                heavy_key
+            };
+            all_pairs.push((k, i * 7 + 3));
+        }
+        let chunks: Vec<Vec<(Int64GroupKey, i64)>> = all_pairs
+            .chunks(8_192)
+            .map(<[(Int64GroupKey, i64)]>::to_vec)
+            .collect();
+        let exact_bytes = all_pairs.len() * size_of::<(Int64GroupKey, i64)>();
+
+        let tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            exact_bytes * 4,
+        ))));
+        let pool: Arc<dyn MemoryPool> = tracker.clone();
+        let mut tracked = TrackedReservation::new("test_scatter_multi", &pool);
+        let mut accounting = ScatterAccounting {
+            tracked: &mut tracked,
+            base_bytes: 0,
+            ingest_res: None,
+        };
+        let (buckets, bytes) =
+            scatter_typed_distinct_by_bits(chunks, spec, &arena, &hasher, &mut accounting, None)
+                .expect("multi-chunk skewed scatter succeeds");
+        assert_eq!(bytes, exact_bytes);
+        assert_eq!(
+            tracker.peak_reserved(),
+            exact_bytes,
+            "2-pass exact scatter must peak at exact 1.0x payload bytes without doubling churn"
+        );
+        for bucket in &buckets {
+            assert_eq!(
+                bucket.capacity(),
+                bucket.len(),
+                "every bucket (including empty ones) must be allocated at exact final capacity"
+            );
+        }
+        assert_parity(&all_pairs, &buckets);
+        drop(buckets);
+        drop(tracked);
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. Single-chunk 100%-skew input: zero-copy pointer-preserving move.
+        let single_skew: Vec<(Int64GroupKey, i64)> =
+            (0..16_384_i64).map(|v| (heavy_key, v)).collect();
+        let expected_skew = single_skew.clone();
+        let orig_ptr = single_skew.as_ptr();
+        let skew_bytes = single_skew.capacity() * size_of::<(Int64GroupKey, i64)>();
+        let heavy_bucket = spec.bucket_for_hash(heavy_key.hash_key(&arena, &hasher));
+
+        let pool2: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(skew_bytes * 2));
+        let mut tracked2 = TrackedReservation::new("test_scatter_zero_copy", &pool2);
+        let mut accounting2 = ScatterAccounting {
+            tracked: &mut tracked2,
+            base_bytes: 0,
+            ingest_res: None,
+        };
+        let (buckets2, bytes2) = scatter_typed_distinct_by_bits(
+            vec![single_skew],
+            spec,
+            &arena,
+            &hasher,
+            &mut accounting2,
+            None,
+        )
+        .expect("100% skewed single-chunk scatter succeeds");
+        assert_eq!(bytes2, skew_bytes);
+        assert_eq!(
+            buckets2[heavy_bucket].as_ptr(),
+            orig_ptr,
+            "100% single-bucket skew must transfer backing buffer without reallocation or copy"
+        );
+        for (idx, b) in buckets2.iter().enumerate() {
+            if idx != heavy_bucket {
+                assert_eq!(b.capacity(), 0);
+            }
+        }
+        assert_parity(&expected_skew, &buckets2);
+        drop(buckets2);
+        drop(tracked2);
+        assert_eq!(pool2.reserved(), 0);
+
+        // 3. Single-chunk dominant-bucket (>= 75%) input: in-place compaction.
+        let dom_chunk = all_pairs.clone();
+        let dom_ptr = dom_chunk.as_ptr();
+        let pool3: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(exact_bytes * 2));
+        let mut tracked3 = TrackedReservation::new("test_scatter_in_place", &pool3);
+        let mut accounting3 = ScatterAccounting {
+            tracked: &mut tracked3,
+            base_bytes: 0,
+            ingest_res: None,
+        };
+        let (buckets3, _bytes3) = scatter_typed_distinct_by_bits(
+            vec![dom_chunk],
+            spec,
+            &arena,
+            &hasher,
+            &mut accounting3,
+            None,
+        )
+        .expect("dominant-bucket in-place compaction succeeds");
+        assert_eq!(
+            buckets3[heavy_bucket].as_ptr(),
+            dom_ptr,
+            "dominant bucket (>= 75%) must compact in place without reallocating"
+        );
+        for (idx, b) in buckets3.iter().enumerate() {
+            if idx != heavy_bucket {
+                assert_eq!(
+                    b.capacity(),
+                    b.len(),
+                    "non-dominant buckets must allocate exact capacity"
+                );
+            }
+        }
+        assert_parity(&all_pairs, &buckets3);
+        drop(buckets3);
+        drop(tracked3);
+        assert_eq!(pool3.reserved(), 0);
+
+        // 4. Tight-pool OOM refusal and cancellation settle cleanly to 0.
+        let tight_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(exact_bytes.saturating_sub(1)));
+        let mut tight_tracked = TrackedReservation::new("test_scatter_oom", &tight_pool);
+        let mut tight_acc = ScatterAccounting {
+            tracked: &mut tight_tracked,
+            base_bytes: 0,
+            ingest_res: None,
+        };
+        let oom_chunks: Vec<Vec<(Int64GroupKey, i64)>> = all_pairs
+            .chunks(8_192)
+            .map(<[(Int64GroupKey, i64)]>::to_vec)
+            .collect();
+        let err =
+            scatter_typed_distinct_by_bits(oom_chunks, spec, &arena, &hasher, &mut tight_acc, None)
+                .expect_err(
+                    "tight pool strictly below exact bytes must fail with ResourcesExhausted",
+                );
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        drop(tight_tracked);
+        assert_eq!(tight_pool.reserved(), 0);
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancel_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(exact_bytes * 2));
+        let mut cancel_tracked = TrackedReservation::new("test_scatter_cancel", &cancel_pool);
+        let mut cancel_acc = ScatterAccounting {
+            tracked: &mut cancel_tracked,
+            base_bytes: 0,
+            ingest_res: None,
+        };
+        let cancel_err = scatter_typed_distinct_by_bits(
+            vec![all_pairs],
+            spec,
+            &arena,
+            &hasher,
+            &mut cancel_acc,
+            Some(&cancel),
+        )
+        .expect_err("cancelled scatter must return Execution error");
+        assert!(matches!(cancel_err, DataFusionError::Execution(_)));
+        drop(cancel_tracked);
+        assert_eq!(cancel_pool.reserved(), 0);
+    }
+
+    /// Verifies [`super::scatter_into_dedup_sub_buckets`] pre-counts exact
+    /// per-sub-bucket capacities with zero doubling churn and exact parity.
+    #[test]
+    fn scatter_into_dedup_sub_buckets_precounts_exact_capacities() {
+        use std::collections::HashMap;
+
+        use super::super::merge::{BYTE_HASHER_SEED, ByteArena, Int64GroupKey, TrackedReservation};
+        use super::super::test_support::PeakTrackingPool;
+        use super::{DISTINCT_SUB_BUCKETS, scatter_into_dedup_sub_buckets};
+
+        let arena = ByteArena::new();
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let all_pairs: Vec<(Int64GroupKey, i64)> = (0..40_000_i64)
+            .map(|i| (Int64GroupKey(Some(i % 7)), i % 10_000))
+            .collect();
+        let chunks: Vec<Vec<(Int64GroupKey, i64)>> = all_pairs
+            .chunks(8_192)
+            .map(<[(Int64GroupKey, i64)]>::to_vec)
+            .collect();
+        let exact_bytes = all_pairs.len() * size_of::<(Int64GroupKey, i64)>();
+
+        let tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            exact_bytes * 4,
+        ))));
+        let pool: Arc<dyn MemoryPool> = tracker.clone();
+        let mut tracked = TrackedReservation::new("test_dedup_sub_buckets", &pool);
+        let (sub_buckets, sb_bytes) = scatter_into_dedup_sub_buckets(
+            chunks,
+            all_pairs.len(),
+            &arena,
+            &hasher,
+            &mut tracked,
+            None,
+            None,
+        )
+        .expect("exact-count dedup sub-bucket scatter succeeds");
+        assert_eq!(sub_buckets.len(), DISTINCT_SUB_BUCKETS);
+        assert_eq!(sb_bytes, exact_bytes);
+        assert_eq!(tracker.peak_reserved(), exact_bytes);
+        let mut exp: HashMap<(Option<i64>, i64), usize> = HashMap::new();
+        for &(k, v) in &all_pairs {
+            *exp.entry((k.0, v)).or_default() += 1;
+        }
+        let mut act: HashMap<(Option<i64>, i64), usize> = HashMap::new();
+        for b in &sub_buckets {
+            assert_eq!(b.capacity(), b.len());
+            for &(k, v) in b {
+                *act.entry((k.0, v)).or_default() += 1;
+            }
+        }
+        assert_eq!(act, exp);
+        drop(sub_buckets);
+        drop(tracked);
+        assert_eq!(pool.reserved(), 0);
     }
 }

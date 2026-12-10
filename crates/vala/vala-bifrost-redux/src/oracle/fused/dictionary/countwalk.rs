@@ -178,6 +178,18 @@ impl DictValuesSlice {
         }
     }
 
+    /// Returns the lazily cached per-entry 64-bit hashes when this slice is
+    /// backed by a cache-resident [`FlatDict`], avoiding per-query re-hashing
+    /// of dictionary payloads.
+    #[inline]
+    #[must_use]
+    pub(crate) fn entry_hashes(&self) -> Option<&[u64]> {
+        match self {
+            Self::Flat(retained) => retained.entry_hashes(),
+            Self::VarBinView { .. } => None,
+        }
+    }
+
     /// Returns a tagged pointer/length identity triple for deduplicating
     /// identical dictionary slices inside [`DictRegistry`] and across
     /// consecutive spans in worker-retained code counters.
@@ -288,6 +300,125 @@ impl DictValuesSlice {
                 ))
             }
         }
+    }
+}
+
+/// Reusable flat generation-stamped dictionary-slot remap scratch shared across
+/// radix partition merges on one worker.
+///
+/// Maps `(src_idx, src_slot) -> dst_slot` (and tracks participating source
+/// dictionaries during partition footprint sizing) in `O(1)` without allocating
+/// per-partition `Vec`s or clearing untouched slots between partitions. Each
+/// partition advances [`Self::generation`]; an entry `(gen, dst_slot)` is live
+/// iff `gen == self.generation`.
+#[derive(Default)]
+pub(crate) struct MergeSlotRemapScratch {
+    /// Per-source starting offset into [`Self::slots`] (`sources.len()` entries).
+    source_offsets: Vec<usize>,
+    /// Flat `(generation, dst_slot)` remap table sized to the sum of
+    /// `src.registry.dicts().len()` across all `sources`.
+    slots: Vec<(u32, u32)>,
+    /// Active partition generation (`0` is reserved for "unset").
+    generation: u32,
+}
+
+impl MergeSlotRemapScratch {
+    /// Returns the exact heap byte footprint required to prepare this scratch
+    /// table for `sources` (`0` when no source holds any pinned dictionary).
+    #[must_use]
+    pub(crate) fn required_bytes(sources: &[DictGroupAccumulator]) -> usize {
+        let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
+        if total_dicts == 0 {
+            return 0;
+        }
+        sources
+            .len()
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(total_dicts.saturating_mul(size_of::<(u32, u32)>()))
+    }
+
+    /// Returns whether this scratch table has no prepared slot storage yet.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Allocates and indexes flat `(src_idx, src_slot)` storage for `sources`
+    /// once per merge worker.
+    pub(crate) fn prepare(&mut self, sources: &[DictGroupAccumulator]) {
+        let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
+        self.source_offsets.clear();
+        self.slots.clear();
+        self.generation = 0;
+        if total_dicts == 0 {
+            return;
+        }
+        self.source_offsets.reserve_exact(sources.len());
+        let mut offset = 0_usize;
+        for src in sources {
+            self.source_offsets.push(offset);
+            offset = offset.saturating_add(src.registry.dicts().len());
+        }
+        self.slots.resize(total_dicts, (0, 0));
+    }
+
+    /// Advances the active partition generation in `O(1)` without clearing
+    /// untouched slots (falling back to a full clear only on `u32` wraparound).
+    #[inline]
+    pub(crate) fn begin_partition(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.slots.fill((0, 0));
+            self.generation = 1;
+        }
+    }
+
+    /// Marks `(src_idx, src_slot)` as seen in the current partition generation,
+    /// returning `true` on the first visit and `false` on duplicates.
+    #[inline]
+    pub(crate) fn mark_seen(&mut self, src_idx: usize, src_slot: u32) -> bool {
+        let flat_idx = self.source_offsets[src_idx] + src_slot as usize;
+        let entry = &mut self.slots[flat_idx];
+        if entry.0 == self.generation {
+            false
+        } else {
+            entry.0 = self.generation;
+            true
+        }
+    }
+
+    /// Returns the remapped destination slot for `(src_idx, src_slot)` in the
+    /// current partition generation, invoking `init` on the first visit.
+    #[inline]
+    pub(crate) fn get_or_insert(
+        &mut self,
+        src_idx: usize,
+        src_slot: u32,
+        init: impl FnOnce() -> u32,
+    ) -> u32 {
+        let flat_idx = self.source_offsets[src_idx] + src_slot as usize;
+        let entry = &mut self.slots[flat_idx];
+        if entry.0 == self.generation {
+            return entry.1;
+        }
+        let dst_slot = init();
+        *entry = (self.generation, dst_slot);
+        dst_slot
+    }
+
+    /// Returns total heap bytes currently allocated by this scratch table.
+    #[inline]
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.source_offsets
+            .capacity()
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(
+                self.slots
+                    .capacity()
+                    .saturating_mul(size_of::<(u32, u32)>()),
+            )
     }
 }
 
@@ -1215,7 +1346,7 @@ impl DictGroupAccumulator {
     /// Computes a conservative upper bound on heap bytes required by a
     /// destination [`DictGroupAccumulator`] constructed via
     /// [`Self::with_capacity_and_arena`] and populated via
-    /// [`Self::merge_selected_from_cancellable`], returning
+    /// [`Self::merge_selected_from_cancellable_with_scratch`], returning
     /// `(estimated_total_bytes, exact_payload_bytes)`.
     ///
     /// Polls `cancel` cooperatively every 4,096 selected entries.
@@ -1322,7 +1453,11 @@ impl DictGroupAccumulator {
     /// required when reusing this currently empty accumulator for `selected`,
     /// taking `max(retained_component_bytes, needed_component_bytes)` per
     /// component (`table`, `keys`, `hashes`, `count_lanes`, `extremum_lanes`,
-    /// `arena`, `registry`) plus temporary remap scratch.
+    /// `arena`, `registry`) plus the worker's reusable remap scratch.
+    ///
+    /// Sizes dictionary registry growth from only the participating
+    /// `(src_idx, dict_slot)` dictionaries referenced by `selected` rather than
+    /// summing all source dictionaries.
     ///
     /// Prevents under-admission when a prior leaf retained large key/lane
     /// capacities and the next leaf requires fresh arena or registry growth.
@@ -1334,30 +1469,51 @@ impl DictGroupAccumulator {
         &self,
         sources: &[Self],
         selected: &[(u32, u32)],
+        remap_scratch: &mut MergeSlotRemapScratch,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<(usize, usize)> {
         debug_assert!(self.is_empty());
         let n = selected.len();
         if n == 0 {
-            return Ok((self.allocated_bytes(), 0));
+            return Ok((
+                self.allocated_bytes()
+                    .saturating_add(remap_scratch.allocated_bytes()),
+                0,
+            ));
         }
 
         let has_extremum = !self.extremum_lanes.is_empty();
+        let track_dicts = !remap_scratch.is_empty();
+        if track_dicts {
+            remap_scratch.begin_partition();
+        }
         let mut regular_payload_bytes = 0_usize;
         let mut regular_count = 0_usize;
         let mut max_regular_len = 0_usize;
         let mut oversized_bytes = 0_usize;
         let mut oversized_count = 0_usize;
         let mut owned_ext_bytes = 0_usize;
+        let mut participating_dicts = 0_usize;
+        let mut participating_varbinview_bytes = 0_usize;
         for (idx, &(src_u32, grp_u32)) in selected.iter().enumerate() {
             if (idx & RADIX_CANCEL_POLL_MASK) == 0
                 && cancel.is_some_and(CancellationToken::is_cancelled)
             {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            let src = &sources[src_u32 as usize];
+            let src_idx = src_u32 as usize;
+            let src = &sources[src_idx];
             let g = grp_u32 as usize;
-            let key_bytes = src.keys.keys()[g].out_of_line_bytes();
+            let key = src.keys.keys()[g];
+            if track_dicts
+                && let GroupKey::DictStr(dict_key) = key
+                && remap_scratch.mark_seen(src_idx, dict_key.dict_slot())
+            {
+                participating_dicts = participating_dicts.saturating_add(1);
+                participating_varbinview_bytes = participating_varbinview_bytes
+                    .saturating_add(src.registry.get(dict_key.dict_slot()).owned_heap_bytes());
+            }
+            let key_bytes = key.out_of_line_bytes();
             if key_bytes > 0 {
                 if key_bytes > STRING_ARENA_SLAB_BYTES {
                     oversized_bytes = oversized_bytes.saturating_add(key_bytes);
@@ -1370,7 +1526,16 @@ impl DictGroupAccumulator {
             }
             if has_extremum {
                 for lane in &src.extremum_lanes {
-                    owned_ext_bytes = owned_ext_bytes.saturating_add(lane[g].allocated_bytes());
+                    let ext = &lane[g];
+                    owned_ext_bytes = owned_ext_bytes.saturating_add(ext.allocated_bytes());
+                    if track_dicts
+                        && let DeferredStringExtremum::DictRef { dict_slot, .. } = ext
+                        && remap_scratch.mark_seen(src_idx, *dict_slot)
+                    {
+                        participating_dicts = participating_dicts.saturating_add(1);
+                        participating_varbinview_bytes = participating_varbinview_bytes
+                            .saturating_add(src.registry.get(*dict_slot).owned_heap_bytes());
+                    }
                 }
             }
         }
@@ -1419,27 +1584,13 @@ impl DictGroupAccumulator {
             .sum::<usize>()
             .saturating_add(owned_ext_bytes);
 
-        let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
-        let total_varbinview_bytes: usize =
-            sources.iter().map(|s| s.registry.varbinview_bytes()).sum();
-        let needed_registry =
-            DictRegistry::estimate_bytes(total_dicts).saturating_add(total_varbinview_bytes);
-        let remap_scratch = if total_dicts > 0 || has_extremum {
-            total_dicts
-                .saturating_mul(size_of::<Option<u32>>())
-                .saturating_add(
-                    sources
-                        .len()
-                        .saturating_mul(size_of::<Option<Vec<Option<u32>>>>()),
-                )
-        } else {
-            0
-        };
+        let needed_registry = DictRegistry::estimate_bytes(participating_dicts)
+            .saturating_add(participating_varbinview_bytes);
         let registry_bytes = self
             .registry
             .allocated_bytes()
             .max(needed_registry)
-            .saturating_add(remap_scratch);
+            .saturating_add(remap_scratch.allocated_bytes());
 
         let total = table_bytes
             .saturating_add(keys_bytes)
@@ -1831,6 +1982,7 @@ impl DictGroupAccumulator {
                 // (zero `StringArena` bytes) using a 16-ahead software-pipelined
                 // prefetch ring over `FlatTagTable`.
                 let dict_slot = self.registry.register(dict_slice.clone());
+                let cached_hashes = dict_slice.entry_hashes();
                 let mut ring = [(0_u32, 0_u64, 0_u64); PREFETCH_AHEAD];
                 let mut ring_len = 0_usize;
                 let mut ring_head = 0_usize;
@@ -1847,6 +1999,11 @@ impl DictGroupAccumulator {
                         if idx + PREFETCH_AHEAD < active_len {
                             prefetch_slice_element(counts, idx + PREFETCH_AHEAD);
                             if counts[idx + PREFETCH_AHEAD] > 0 {
+                                if let Some(hashes) = cached_hashes
+                                    && idx + PREFETCH_AHEAD < hashes.len()
+                                {
+                                    prefetch_slice_element(hashes, idx + PREFETCH_AHEAD);
+                                }
                                 dict_slice.prefetch_code(
                                     u32::try_from(idx + PREFETCH_AHEAD)
                                         .expect("dictionary code fits in u32"),
@@ -1858,11 +2015,20 @@ impl DictGroupAccumulator {
                         }
                         let code = u32::try_from(idx).expect("dictionary code fits in u32");
                         let count = u64::from(cnt);
-                        let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
-                            total_null_count = total_null_count.saturating_add(count);
-                            continue;
+                        let hash = if let Some(hashes) = cached_hashes {
+                            *hashes.get(idx).ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "dictionary code {code} out of bounds for dict_len={}",
+                                    hashes.len()
+                                ))
+                            })?
+                        } else {
+                            let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
+                                total_null_count = total_null_count.saturating_add(count);
+                                continue;
+                            };
+                            self.keys.hash_bytes(bytes)
                         };
-                        let hash = self.keys.hash_bytes(bytes);
                         self.keys.prefetch(hash);
                         if ring_len == PREFETCH_AHEAD {
                             let (ev_code, ev_count, ev_hash) = ring[ring_head];
@@ -1900,14 +2066,29 @@ impl DictGroupAccumulator {
                         }
                         if i + PREFETCH_AHEAD < tlen {
                             prefetch_slice_element(touched, i + PREFETCH_AHEAD);
-                            dict_slice.prefetch_code(touched[i + PREFETCH_AHEAD]);
+                            let next_code = touched[i + PREFETCH_AHEAD];
+                            if let Some(hashes) = cached_hashes
+                                && (next_code as usize) < hashes.len()
+                            {
+                                prefetch_slice_element(hashes, next_code as usize);
+                            }
+                            dict_slice.prefetch_code(next_code);
                         }
                         let count = counter.count_of(code);
-                        let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
-                            total_null_count = total_null_count.saturating_add(count);
-                            continue;
+                        let hash = if let Some(hashes) = cached_hashes {
+                            *hashes.get(code as usize).ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "dictionary code {code} out of bounds for dict_len={}",
+                                    hashes.len()
+                                ))
+                            })?
+                        } else {
+                            let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
+                                total_null_count = total_null_count.saturating_add(count);
+                                continue;
+                            };
+                            self.keys.hash_bytes(bytes)
                         };
-                        let hash = self.keys.hash_bytes(bytes);
                         self.keys.prefetch(hash);
                         if ring_len == PREFETCH_AHEAD {
                             let (ev_code, ev_count, ev_hash) = ring[ring_head];
@@ -2340,7 +2521,11 @@ impl DictGroupAccumulator {
                 dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[src_gid]);
             }
             if needs_extremum {
-                self.merge_group_extremums_from(group_id, &other, src_gid, &mut slot_remap)?;
+                self.merge_group_extremums_from(group_id, &other, src_gid, |src_slot, dst_reg| {
+                    *slot_remap[src_slot as usize].get_or_insert_with(|| {
+                        dst_reg.register(other.registry.get(src_slot).clone())
+                    })
+                })?;
             }
         }
         Ok(())
@@ -2360,33 +2545,39 @@ impl DictGroupAccumulator {
         sources: &[Self],
         selected: &[(u32, u32)],
     ) -> DataFusionResult<()> {
-        self.merge_selected_from_cancellable(sources, selected, None)
+        let mut remap_scratch = MergeSlotRemapScratch::default();
+        remap_scratch.prepare(sources);
+        self.merge_selected_from_cancellable_with_scratch(
+            sources,
+            selected,
+            &mut remap_scratch,
+            None,
+        )
     }
 
     /// Merges a radix-partitioned slice of `(source_idx, group_idx)` entries
     /// from `sources` into `self`, reusing precomputed 64-bit hashes with
     /// 16-ahead software pipelining (`prefetch_slice_element` +
-    /// [`GroupKeyTable::prefetch`]), zero-copy dictionary key remapping, and
-    /// cooperative cancellation polling every 4,096 entries.
+    /// [`GroupKeyTable::prefetch`]), zero-copy dictionary key remapping via
+    /// the caller's reusable [`MergeSlotRemapScratch`], and cooperative
+    /// cancellation polling every 4,096 entries.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if `cancel` is triggered, or
     /// [`DataFusionError::Internal`] if a deferred dictionary code is out of
     /// bounds.
-    pub(crate) fn merge_selected_from_cancellable(
+    pub(crate) fn merge_selected_from_cancellable_with_scratch(
         &mut self,
         sources: &[Self],
         selected: &[(u32, u32)],
+        remap_scratch: &mut MergeSlotRemapScratch,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
         let needs_extremum = self.has_extremum();
-        let any_dicts = sources.iter().any(|s| !s.registry.is_empty());
-        let mut slot_remaps: Vec<Option<Vec<Option<u32>>>> = if needs_extremum || any_dicts {
-            vec![None; sources.len()]
-        } else {
-            Vec::new()
-        };
+        if !remap_scratch.is_empty() {
+            remap_scratch.begin_partition();
+        }
 
         let sel_len = selected.len();
         for (idx, &(src_idx_u32, grp_idx_u32)) in selected.iter().enumerate() {
@@ -2427,10 +2618,9 @@ impl DictGroupAccumulator {
                 &src.registry,
                 &mut self.registry,
                 |src_slot, dst_reg| {
-                    let remap = slot_remaps[src_idx]
-                        .get_or_insert_with(|| vec![None; src.registry.dicts().len()]);
-                    *remap[src_slot as usize]
-                        .get_or_insert_with(|| dst_reg.register(src.registry.get(src_slot).clone()))
+                    remap_scratch.get_or_insert(src_idx, src_slot, || {
+                        dst_reg.register(src.registry.get(src_slot).clone())
+                    })
                 },
             );
             if is_new {
@@ -2440,9 +2630,11 @@ impl DictGroupAccumulator {
                 dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[grp_idx]);
             }
             if needs_extremum {
-                let remap = slot_remaps[src_idx]
-                    .get_or_insert_with(|| vec![None; src.registry.dicts().len()]);
-                self.merge_group_extremums_from(group_id, src, grp_idx, remap.as_mut_slice())?;
+                self.merge_group_extremums_from(group_id, src, grp_idx, |src_slot, dst_reg| {
+                    remap_scratch.get_or_insert(src_idx, src_slot, || {
+                        dst_reg.register(src.registry.get(src_slot).clone())
+                    })
+                })?;
             }
         }
         Ok(())
@@ -2461,7 +2653,7 @@ impl DictGroupAccumulator {
         group_id: usize,
         src: &Self,
         src_gid: usize,
-        slot_remap: &mut [Option<u32>],
+        mut remap_slot: impl FnMut(u32, &mut DictRegistry) -> u32,
     ) -> DataFusionResult<()> {
         for (agg_idx, kind) in self.aggs.iter().enumerate() {
             let AggLaneSlot::Extremum(lane_idx) = self.agg_slots[agg_idx] else {
@@ -2475,9 +2667,7 @@ impl DictGroupAccumulator {
             let remapped = match &src.extremum_lanes[lane_idx][src_gid] {
                 DeferredStringExtremum::Empty => continue,
                 DeferredStringExtremum::DictRef { dict_slot, code } => {
-                    let new_slot = *slot_remap[*dict_slot as usize].get_or_insert_with(|| {
-                        self.registry.register(src.registry.get(*dict_slot).clone())
-                    });
+                    let new_slot = remap_slot(*dict_slot, &mut self.registry);
                     DeferredStringExtremum::DictRef {
                         dict_slot: new_slot,
                         code: *code,
@@ -5258,5 +5448,186 @@ mod tests {
             0,
             "consume_null_rows must pre-admit and reject BEFORE invoking evaluate"
         );
+    }
+
+    /// Verifies dense and sparse live-code flushes over a cache-resident
+    /// `RetainedFlatDict::Cached` reuse cached `entry_hashes()` with ZERO
+    /// `GroupKeyTable::hash_computations()` while producing exact group counts.
+    #[test]
+    fn cached_flat_dict_reuses_entry_hashes_with_zero_rehash_dense_and_sparse() {
+        use crate::storage::file_cache::{
+            CacheOutcome, FlatDict, FlatDictKey, ImmutableFileCache, ObjectIdentity,
+            RetainedFlatDict,
+        };
+
+        let cache = ImmutableFileCache::new(4 << 20, None);
+        let key = FlatDictKey {
+            tenant_id: wyrd_spec::DataTenantId::new_v7(),
+            object: ObjectIdentity::from_path("warehouse/hits/rehash_test.vortex", None),
+            col_id: 7,
+            dict_slice_id: 0,
+        };
+        let n = 64_usize;
+        let strings: Vec<String> = (0..n)
+            .map(|i| format!("https://zero-rehash.example.com/page/{i:04}"))
+            .collect();
+        let mut offsets = vec![0_u32];
+        let mut bytes = Vec::new();
+        for s in &strings {
+            bytes.extend_from_slice(s.as_bytes());
+            offsets.push(u32::try_from(bytes.len()).expect("offset fits u32"));
+        }
+        let CacheOutcome::Cached(entry) = cache
+            .get_or_insert_flat_dict_cancellable(key, 8192, None, || {
+                Ok::<_, ()>(FlatDict {
+                    offsets: vortex::buffer::Buffer::from(offsets),
+                    bytes,
+                    is_sorted: true,
+                    empty_code: None,
+                    is_binary: false,
+                })
+            })
+            .expect("cache flat dict")
+        else {
+            panic!("expected cached FlatDict");
+        };
+        let slice = DictValuesSlice::Flat(RetainedFlatDict::Cached(entry));
+        let source_field = Arc::new(Field::new("url", DataType::Utf8, false));
+
+        // 1. Dense flush (all 64 codes touched -> dense path).
+        let mut dense_counter = SliceCodeCounter::default();
+        dense_counter.prepare_for_dict(n);
+        let all_codes: Vec<u32> = (0..n)
+            .map(|i| u32::try_from(i).expect("code fits u32"))
+            .collect();
+        dense_counter
+            .consume_tile(PrimitiveTile {
+                values: &all_codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("consume dense tile");
+        let mut dense_acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+        dense_acc
+            .consume_live_codes(
+                slice.clone(),
+                &dense_counter,
+                &source_field,
+                None,
+                None,
+                None,
+            )
+            .expect("dense flush");
+        assert_eq!(dense_acc.len(), n);
+        assert_eq!(
+            dense_acc.keys().hash_computations(),
+            0,
+            "dense flush over cached FlatDict must perform zero per-query re-hashes"
+        );
+
+        // 2. Sparse flush (only 3 codes touched -> sparse path).
+        let mut sparse_counter = SliceCodeCounter::default();
+        sparse_counter.prepare_for_dict(n);
+        let sparse_codes = [2_u32, 17, 63, 17];
+        sparse_counter
+            .consume_tile(PrimitiveTile {
+                values: &sparse_codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("consume sparse tile");
+        let mut sparse_acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+        sparse_acc
+            .consume_live_codes(slice, &sparse_counter, &source_field, None, None, None)
+            .expect("sparse flush");
+        assert_eq!(sparse_acc.len(), 3);
+        assert_eq!(
+            sparse_acc.keys().hash_computations(),
+            0,
+            "sparse flush over cached FlatDict must perform zero per-query re-hashes"
+        );
+    }
+
+    /// Verifies [`MergeSlotRemapScratch`] reuses one flat allocation across
+    /// multiple partition merges and `estimate_reused_dest_bytes_cancellable`
+    /// sizes registry footprint from participating dictionaries only.
+    #[test]
+    fn merge_slot_remap_scratch_reuses_allocation_and_sizes_participating_dicts_only() {
+        use vortex::mask::Mask;
+
+        use super::MergeSlotRemapScratch;
+
+        let source_field = Arc::new(Field::new("url", DataType::Utf8, false));
+        let make_dict_acc = |prefix: &str, count: usize| {
+            let vals: Vec<Option<String>> = (0..count)
+                .map(|i| Some(format!("{prefix}-{i:04}-{}", "x".repeat(64))))
+                .collect();
+            let slice = DictValuesSlice::VarBinView {
+                values: VarBinViewArray::from_iter_nullable_str(vals),
+                validity: Mask::new_true(count),
+            };
+            let mut counter = SliceCodeCounter::default();
+            counter.prepare_for_dict(count);
+            let codes: Vec<u32> = (0..count)
+                .map(|i| u32::try_from(i).expect("code fits u32"))
+                .collect();
+            counter
+                .consume_tile(PrimitiveTile {
+                    values: &codes,
+                    validity: TileValidity::AllValid,
+                })
+                .expect("consume codes");
+            let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+            acc.consume_live_codes(slice, &counter, &source_field, None, None, None)
+                .expect("consume live codes");
+            acc
+        };
+
+        // Two sources: source 0 has a small dict (8 entries), source 1 has a
+        // much larger VarBinView dict (512 entries).
+        let src0 = make_dict_acc("small", 8);
+        let src1 = make_dict_acc("large", 512);
+        let large_dict_bytes = src1.registry().varbinview_bytes();
+        assert!(large_dict_bytes > 32_000);
+        let sources = [src0, src1];
+
+        let mut scratch = MergeSlotRemapScratch::default();
+        scratch.prepare(&sources);
+        let scratch_ptr_before = scratch.slots.as_ptr();
+        let scratch_bytes_before = scratch.allocated_bytes();
+
+        let mut dest = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+
+        // Partition 1 touches ONLY source 0 -> estimate must NOT charge source 1's large dict.
+        let part0: Vec<(u32, u32)> = (0..8).map(|g| (0, g)).collect();
+        let (est_part0, _) = dest
+            .estimate_reused_dest_bytes_cancellable(&sources, &part0, &mut scratch, None)
+            .expect("estimate part0");
+        assert!(
+            est_part0 < large_dict_bytes,
+            "partition touching only src0 ({est_part0} B) must not charge src1's unreferenced dict ({large_dict_bytes} B)"
+        );
+        dest.merge_selected_from_cancellable_with_scratch(&sources, &part0, &mut scratch, None)
+            .expect("merge part0");
+        assert_eq!(dest.len(), 8);
+        dest.clear_retain_capacity();
+
+        // Partition 2 touches source 1 -> reuses exact same scratch buffer.
+        let part1: Vec<(u32, u32)> = (0..8).map(|g| (1, g)).collect();
+        let (est_part1, _) = dest
+            .estimate_reused_dest_bytes_cancellable(&sources, &part1, &mut scratch, None)
+            .expect("estimate part1");
+        assert!(
+            est_part1 >= large_dict_bytes,
+            "partition touching src1 ({est_part1} B) must include src1's participating dict ({large_dict_bytes} B)"
+        );
+        dest.merge_selected_from_cancellable_with_scratch(&sources, &part1, &mut scratch, None)
+            .expect("merge part1");
+        assert_eq!(dest.len(), 8);
+
+        assert_eq!(
+            scratch.slots.as_ptr(),
+            scratch_ptr_before,
+            "MergeSlotRemapScratch must reuse its single flat allocation across partitions"
+        );
+        assert_eq!(scratch.allocated_bytes(), scratch_bytes_before);
     }
 }

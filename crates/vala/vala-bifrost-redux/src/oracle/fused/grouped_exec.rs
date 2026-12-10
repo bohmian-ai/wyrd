@@ -42,7 +42,7 @@ use vortex::encodings::fastlanes::PrimitiveTileScratch;
 use vortex_datafusion::VortexSource;
 
 use super::dictionary::countwalk::{
-    DictGroupAccumulator, DictGroupAggKind, DictTopKSpec, EmitBatchOpts,
+    DictGroupAccumulator, DictGroupAggKind, DictTopKSpec, EmitBatchOpts, MergeSlotRemapScratch,
 };
 use super::dictionary::front_light::CodeTileScratch;
 use super::dictionary::{
@@ -765,7 +765,10 @@ struct MergeWorkerState<'a> {
     /// Single bounded destination accumulator reused across all radix
     /// partitions and sub-partitions claimed by this worker.
     dest_acc: DictGroupAccumulator,
-    /// Query-owned reservation backing [`Self::dest_acc`].
+    /// Flat generation-stamped dictionary-slot remap scratch reused across all
+    /// partitions and sub-partitions claimed by this worker.
+    slot_remap: MergeSlotRemapScratch,
+    /// Query-owned reservation backing [`Self::dest_acc`] and [`Self::slot_remap`].
     dest_res: FusedReservation,
     /// Worker-local compacted Top-K accumulator (used only when
     /// `per_part_top_k.is_some()`).
@@ -781,6 +784,23 @@ struct MergeWorkerState<'a> {
     /// Optional test statistics collector.
     #[cfg(test)]
     stats: Option<&'a RadixMergeStats>,
+}
+
+impl MergeWorkerState<'_> {
+    /// Syncs [`Self::dest_res`] to the exact live bytes of [`Self::dest_acc`]
+    /// plus [`Self::slot_remap`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+    /// rejects the reservation adjustment.
+    fn sync_dest_res(&mut self) -> DataFusionResult<()> {
+        self.dest_res.sync_exact(
+            self.dest_acc
+                .allocated_bytes()
+                .saturating_add(self.slot_remap.allocated_bytes()),
+        )
+    }
 }
 
 /// Attempts to split `selected` in-place on the first disjoint hash bit in
@@ -862,9 +882,21 @@ fn merge_partition_bounded(
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
 
+    if state.slot_remap.is_empty() {
+        let remap_bytes = MergeSlotRemapScratch::required_bytes(state.sources);
+        if remap_bytes > 0 {
+            state
+                .dest_res
+                .sync_exact(state.dest_acc.allocated_bytes().saturating_add(remap_bytes))?;
+            state.slot_remap.prepare(state.sources);
+            state.sync_dest_res()?;
+        }
+    }
+
     let (est_bytes, arena_hint) = state.dest_acc.estimate_reused_dest_bytes_cancellable(
         state.sources,
         selected,
+        &mut state.slot_remap,
         state.cancel,
     )?;
 
@@ -895,7 +927,7 @@ fn merge_partition_bounded(
             let next_budget = (est_bytes / 2).max(1);
             if state.dest_acc.allocated_bytes() > next_budget {
                 state.dest_acc = DictGroupAccumulator::new(&state.spec.aggs);
-                state.dest_res.sync_exact(0)?;
+                state.sync_dest_res()?;
             }
             state.worker_budget = state.worker_budget.min(next_budget);
             if try_subdivide_and_merge(
@@ -925,10 +957,13 @@ fn merge_partition_bounded(
 
     state
         .dest_acc
-        .merge_selected_from_cancellable(state.sources, selected, state.cancel)?;
-    state
-        .dest_res
-        .sync_exact(state.dest_acc.allocated_bytes())?;
+        .merge_selected_from_cancellable_with_scratch(
+            state.sources,
+            selected,
+            &mut state.slot_remap,
+            state.cancel,
+        )?;
+    state.sync_dest_res()?;
 
     if let Some(tk) = state.per_part_top_k {
         if !state.dest_acc.is_empty() {
@@ -939,9 +974,7 @@ fn merge_partition_bounded(
                     .dest_acc
                     .compact_to_top_k(tk, Some(state.pool), &mut compact_res)?;
             state.dest_acc.clear_retain_capacity();
-            state
-                .dest_res
-                .sync_exact(state.dest_acc.allocated_bytes())?;
+            state.sync_dest_res()?;
 
             match state.worker_winners.as_mut() {
                 None => {
@@ -1007,7 +1040,7 @@ fn merge_partition_bounded(
                     // emitted output batches under tight/opaque pools.
                     let next_budget = (est_bytes / 2).max(1);
                     state.dest_acc = DictGroupAccumulator::new(&state.spec.aggs);
-                    state.dest_res.sync_exact(0)?;
+                    state.sync_dest_res()?;
                     state.worker_budget = state.worker_budget.min(next_budget);
                     if try_subdivide_and_merge(
                         selected,
@@ -1024,9 +1057,7 @@ fn merge_partition_bounded(
             }
         }
         state.dest_acc.clear_retain_capacity();
-        state
-            .dest_res
-            .sync_exact(state.dest_acc.allocated_bytes())?;
+        state.sync_dest_res()?;
     }
 
     Ok(())
@@ -1223,6 +1254,7 @@ async fn merge_partials_parallel_radix(
                 pool: &pool_w,
                 worker_budget,
                 dest_acc: DictGroupAccumulator::new(&spec_w.aggs),
+                slot_remap: MergeSlotRemapScratch::default(),
                 dest_res: FusedReservation::new(
                     format!("FusedDictGroupExec[merge_dest:{worker_idx}]"),
                     &pool_w,
@@ -1299,9 +1331,11 @@ async fn merge_partials_parallel_radix(
                 tokio::task::yield_now().await;
             }
 
-            // Release the reusable destination table + reservation BEFORE
-            // handing back compacted winners or emitted batches.
+            // Release the reusable destination table, remap scratch, and
+            // reservation BEFORE handing back compacted winners or emitted
+            // batches.
             drop(state.dest_acc);
+            drop(state.slot_remap);
             drop(state.dest_res);
             if per_part_top_k.is_some() {
                 drop(state.local_batches_res);

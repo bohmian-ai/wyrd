@@ -1732,10 +1732,11 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
     // Profitability & scalar-key selection gate (`second_read_pays`): feed
     // scan statistics (row count, per-column NDV, null counts, byte widths),
     // retention bound (`LIMIT + OFFSET`), and filter presence into the cost
-    // model. Declines all-fixed-width shapes (e.g., Q40/Q41), single-varlen
-    // `FixedPlusStr` shapes (e.g., Q14/Q16), low-cardinality scalar keys, and
-    // uncosted/unprofitable distributions cleanly back to parallel
-    // `VortexAggregateExec`.
+    // model. Declines all-fixed-width shapes (e.g., Q40/Q41), low-cardinality
+    // scalar keys, and uncosted/unprofitable distributions cleanly back to
+    // parallel `VortexAggregateExec`, while admitting high-cardinality
+    // `FixedPlusStr` shapes (e.g., Q16 `UserID + SearchPhrase`) when statistics
+    // show Pass-1 singleton elimination pays for the second scan.
     let scan_stats = leaf.file_scan_config.statistics();
     let estimated_rows = scan_stats.num_rows.get_value().copied();
     let avg_row_bytes = estimated_rows.and_then(|rows| {
@@ -1908,13 +1909,14 @@ fn try_fuse_ordered_top_k_scan(
         }
     }
 
-    // Narrow-output guard: two-phase late materialization only saves column I/O
-    // when the output carries wide payload columns (`output_col_count > sort_col_count + 1`,
-    // e.g. Q23 `SELECT *`) or at least one genuinely deferred payload column that
-    // is neither a sort key nor already read by the pushed filter predicate.
-    // Narrow queries whose output columns are already read in Phase 1 (e.g. Q24
-    // `SELECT SearchPhrase WHERE SearchPhrase <> '' ORDER BY EventTime`, Q25, Q26)
-    // stay on DataFusion's vectorized `SortExec(fetch=K)`.
+    // Narrow-output guard: two-phase late materialization saves column I/O when
+    // the output carries wide payload columns (`output_col_count > sort_col_count + 1`,
+    // e.g. Q23 `SELECT *`), at least one genuinely deferred payload column that
+    // is neither a sort key nor already read by the pushed filter predicate, or
+    // a numeric/temporal leading sort key eligible for ZoneWalk bound pruning /
+    // large-scan late string materialization (e.g. Q24/Q26 `ORDER BY EventTime`).
+    // Ineligible narrow shapes (e.g. Q25 `ORDER BY SearchPhrase`, or tiny
+    // single-file unindexed scans) stay on DataFusion's vectorized `SortExec`.
     if raw_out_indices.len() <= raw_lex_ordering.len() + 1 {
         let pred_col_names: std::collections::HashSet<String> = leaf
             .vortex_source
@@ -1935,7 +1937,13 @@ fn try_fuse_ordered_top_k_scan(
             let is_pred_col = pred_col_names.contains(leaf.raw_schema.field(raw_idx).name());
             !is_sort_col && !is_pred_col
         });
-        if !has_deferred_payload {
+        let has_numeric_advantage = has_narrow_numeric_top_k_advantage(
+            &leaf.file_scan_config,
+            &leaf.raw_schema,
+            &raw_lex_ordering[0],
+            skip.saturating_add(fetch),
+        );
+        if !has_deferred_payload && !has_numeric_advantage {
             return None;
         }
     }
@@ -1958,6 +1966,97 @@ fn try_fuse_ordered_top_k_scan(
         exec
     };
     Some(Arc::new(exec))
+}
+
+/// Returns `true` when `dt` is a fixed-width numeric or temporal leading sort
+/// key eligible for ZoneWalk bound pruning and early-stop in
+/// [`VortexTopKScanExec`].
+#[inline]
+const fn is_numeric_orderable_top_k_key(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+    )
+}
+
+/// Returns `true` when a narrow ordered Top-K scan with a numeric/temporal
+/// leading sort key benefits from [`VortexTopKScanExec`] (either via Option-A
+/// ZoneWalk granule pruning on at least one unsliced part, or across multi-file
+/// / large scans where Phase-1 numeric filtering avoids materializing losing
+/// string payload rows into DataFusion `SortExec`).
+fn has_narrow_numeric_top_k_advantage(
+    file_scan_config: &FileScanConfig,
+    raw_schema: &SchemaRef,
+    leading_sort: &PhysicalSortExpr,
+    heap_limit: usize,
+) -> bool {
+    let Some(leading_col) = (leading_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
+    else {
+        return false;
+    };
+    let Some(leading_field) = raw_schema.fields().get(leading_col.index()) else {
+        return false;
+    };
+    let leading_dt = leading_field.data_type();
+    if !is_numeric_orderable_top_k_key(leading_dt) {
+        return false;
+    }
+
+    if let Some(leading_field_id) = leading_field
+        .metadata()
+        .get("PARQUET:field_id")
+        .and_then(|raw| raw.parse::<u32>().ok())
+    {
+        let zone_walk_eligible = file_scan_config
+            .file_groups
+            .iter()
+            .flat_map(|g| g.files().iter())
+            .any(|file| {
+                file.range.is_none()
+                    && file
+                        .extensions
+                        .get::<vortex_datafusion::VortexAccessPlan>()
+                        .is_none()
+                    && file
+                        .extensions
+                        .get::<super::top_k_scan::PartSortEvidence>()
+                        .is_some_and(|ev| {
+                            matches!(
+                                super::top_k_scan::evaluate_part_zone_walk(
+                                    ev,
+                                    leading_field_id,
+                                    leading_dt,
+                                    leading_sort.options,
+                                ),
+                                super::top_k_scan::ZoneWalkEligibility::Eligible { .. }
+                            )
+                        })
+            });
+        if zone_walk_eligible {
+            return true;
+        }
+    }
+
+    let total_files: usize = file_scan_config
+        .file_groups
+        .iter()
+        .map(|g| g.files().len())
+        .sum();
+    if total_files > 1 {
+        return true;
+    }
+    let est_rows = file_scan_config.statistics().num_rows.get_value().copied();
+    est_rows.is_some_and(|rows| rows >= 4_096 && rows > heap_limit.saturating_mul(16))
 }
 
 // ---------------------------------------------------------------------------
@@ -2612,5 +2711,171 @@ mod tests {
             !contains_declined_marker(net),
             "remote stages below NetworkBoundary must never contain TwoPassDeclinedMarkerExec"
         );
+    }
+
+    /// Proves narrow ordered Top-K admission for numeric/temporal leading sort
+    /// keys:
+    /// - Multi-file Q24 (`ORDER BY event_time LIMIT 2`) and Q26
+    ///   (`ORDER BY event_time, search_phrase LIMIT 2`) admit
+    ///   [`VortexTopKScanExec`] and match DataFusion baseline bit-for-bit.
+    /// - Multi-file Q25 (`ORDER BY search_phrase LIMIT 2`, leading key `Utf8`)
+    ///   still declines [`VortexTopKScanExec`].
+    #[tokio::test]
+    async fn narrow_numeric_top_k_admits_multi_file_q24_q26_and_declines_q25() {
+        use arrow::compute::concat_batches;
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::SessionConfig;
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use url::Url;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex_datafusion::VortexFormat;
+
+        fn contains_top_k(plan: &Arc<dyn ExecutionPlan>) -> bool {
+            if plan.downcast_ref::<VortexTopKScanExec>().is_some() {
+                return true;
+            }
+            plan.children().into_iter().any(contains_top_k)
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, false),
+        ]));
+        let batch0 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![30, 10, 20])),
+                Arc::new(StringArray::from(vec!["beta", "", "alpha"])),
+            ],
+        )
+        .expect("batch0");
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![20, 5, 40])),
+                Arc::new(StringArray::from(vec!["aardvark", "", "gamma"])),
+            ],
+        )
+        .expect("batch1");
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        for (idx, batch) in [&batch0, &batch1].into_iter().enumerate() {
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from(format!("data/part-{idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("open writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown writer");
+        }
+
+        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
+        runtime.register_object_store(
+            &Url::parse("memory://topk-planner/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url = ListingTableUrl::parse("memory://topk-planner/data/").expect("table url");
+        let table_cfg = ListingTableConfig::new(table_url)
+            .with_listing_options(opts)
+            .with_schema(Arc::clone(&schema));
+        let table = Arc::new(ListingTable::try_new(table_cfg).expect("listing table"));
+        ctx.register_table("t", table).expect("register");
+
+        for (label, sql, expect_admitted) in [
+            (
+                "Q24",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time LIMIT 2",
+                true,
+            ),
+            (
+                "Q26",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time, search_phrase LIMIT 2",
+                true,
+            ),
+            (
+                "Q25",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY search_phrase LIMIT 2",
+                false,
+            ),
+        ] {
+            let baseline = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let plan_for_fuse = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = fuse_vortex_plans(plan_for_fuse);
+            assert_eq!(
+                contains_top_k(&fused),
+                expect_admitted,
+                "{label}: unexpected VortexTopKScanExec admission for `{sql}`"
+            );
+
+            let out_schema = fused.schema();
+            let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+            let fused_batches = collect(fused, ctx.task_ctx()).await.expect("fused");
+            let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
+            let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
+            // On Q24 (ties on event_time=20), verify exact multiset; on Q26/Q25, exact order.
+            if label == "Q24" {
+                let mut base_vals: Vec<&str> = base_cat
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("str")
+                    .iter()
+                    .flatten()
+                    .collect();
+                let mut fused_vals: Vec<&str> = fused_cat
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("str")
+                    .iter()
+                    .flatten()
+                    .collect();
+                base_vals.sort_unstable();
+                fused_vals.sort_unstable();
+                assert_eq!(fused_vals, base_vals, "{label}: result parity mismatch");
+            } else {
+                assert_eq!(
+                    fused_cat, base_cat,
+                    "{label}: exact ordered parity mismatch"
+                );
+            }
+        }
     }
 }

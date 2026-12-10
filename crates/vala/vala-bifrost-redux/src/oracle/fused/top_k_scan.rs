@@ -2301,13 +2301,22 @@ impl VortexTopKScanExec {
                 row_ranks,
             });
         }
-        drop(requests);
 
         let fetched_vec_bytes = num_files.saturating_mul(size_of::<RecordBatch>());
         let interleave_bytes = winners_len.saturating_mul(size_of::<(usize, usize)>());
+        let gather_concurrency = target_partitions.min(file_tasks.len()).max(1);
+        let retain_requests_for_serial_retry = gather_concurrency > 1;
+        let active_requests_bytes = if retain_requests_for_serial_retry {
+            requests_bytes
+        } else {
+            drop(requests);
+            requests = Vec::new();
+            0
+        };
         let mut retained_bytes = tasks_bytes
             .saturating_add(fetched_vec_bytes)
-            .saturating_add(interleave_bytes);
+            .saturating_add(interleave_bytes)
+            .saturating_add(active_requests_bytes);
         phase2_res.sync_exact(retained_bytes)?;
 
         let opener = spec.phase2_source.create_file_opener(
@@ -2321,7 +2330,6 @@ impl VortexTopKScanExec {
         let mut interleave_idx: Vec<(usize, usize)> = vec![(0, 0); winners_len];
 
         let mut total_payload_rows_gathered = 0usize;
-        let gather_concurrency = target_partitions.min(file_tasks.len()).max(1);
         let mut worker_reservations: Vec<FusedReservation> = Vec::new();
         if gather_concurrency == 1 {
             for task in file_tasks {
@@ -2458,11 +2466,107 @@ impl VortexTopKScanExec {
             if let Err(err) = gather_result {
                 phase2_cancel.cancel();
                 abort_and_drain_join_set(&mut p2_join_set).await;
-                return Err(err);
+                let can_retry_serial =
+                    matches!(
+                        err,
+                        DataFusionError::ResourcesExhausted(ref msg)
+                            if !msg.contains("lacks exact UncompressedSizeInBytes")
+                    ) && attempt_cancel.as_ref().is_none_or(|t| !t.is_cancelled());
+                if !can_retry_serial {
+                    return Err(err);
+                }
+                // Concurrent whole-file Phase-2 footer pre-admission exceeded
+                // the query memory ceiling across `gather_concurrency` parallel
+                // files (e.g. wide `SELECT *` touching many large files). Drop
+                // all parallel state and retry serially (one file pre-admitted
+                // and shrunk to actual selected-row bytes at a time) under the
+                // exact same strict `UncompressedSizeInBytes` upper bound.
+                drop(shared_tasks);
+                fetched_batches.clear();
+                worker_reservations.clear();
+                total_payload_rows_gathered = 0;
+                interleave_idx.fill((0, 0));
+
+                let serial_cancel = attempt_cancel
+                    .as_ref()
+                    .map_or_else(CancellationToken::new, CancellationToken::child_token);
+                let _serial_cancel_guard = CancelOnDropGuard(serial_cancel.clone());
+                crate::oracle::vortex_scan::bind_source_attempt_context(
+                    &spec.phase2_source,
+                    Some(serial_cancel.clone()),
+                    Some(Arc::clone(pool)),
+                );
+
+                retained_bytes = tasks_bytes
+                    .saturating_add(fetched_vec_bytes)
+                    .saturating_add(interleave_bytes)
+                    .saturating_add(active_requests_bytes);
+                phase2_res.sync_exact(retained_bytes)?;
+                let mut serial_tasks: Vec<Phase2FileTask> = Vec::with_capacity(num_files);
+                let mut s_pos = 0usize;
+                while s_pos < requests.len() {
+                    let file_idx = requests[s_pos].0;
+                    let start = s_pos;
+                    while s_pos < requests.len() && requests[s_pos].0 == file_idx {
+                        s_pos += 1;
+                    }
+                    let mut row_ranks = Vec::with_capacity(s_pos - start);
+                    for &(_, row_idx, rank_pos) in &requests[start..s_pos] {
+                        row_ranks.push((row_idx, rank_pos));
+                    }
+                    serial_tasks.push(Phase2FileTask {
+                        file_idx,
+                        row_ranks,
+                    });
+                }
+                drop(requests);
+                retained_bytes = retained_bytes.saturating_sub(active_requests_bytes);
+                phase2_res.sync_exact(retained_bytes)?;
+
+                for task in serial_tasks {
+                    let rank_bytes =
+                        task.row_ranks
+                            .capacity()
+                            .saturating_mul(size_of::<(u64, usize)>());
+                    let (combined, row_ranks) = fetch_phase2_file(
+                        &opener,
+                        &object_store,
+                        &phase2_vortex_session,
+                        &unique_files[task.file_idx as usize],
+                        task.row_ranks,
+                        &spec.output_schema,
+                        spec.phase2_col_remap.as_deref(),
+                        &spec.phase2_varlen_col_names,
+                        phase2_selected_rows_metric.as_ref(),
+                        &mut phase2_res,
+                        retained_bytes,
+                        &serial_cancel,
+                    )
+                    .await?;
+                    let batch_bytes = combined.get_array_memory_size();
+                    total_payload_rows_gathered =
+                        total_payload_rows_gathered.saturating_add(combined.num_rows());
+                    let batch_idx = fetched_batches.len();
+                    for (local_row, &(_, rank_pos)) in row_ranks.iter().enumerate() {
+                        interleave_idx[rank_pos] = (batch_idx, local_row);
+                    }
+                    drop(row_ranks);
+                    retained_bytes = retained_bytes
+                        .saturating_sub(rank_bytes)
+                        .saturating_add(batch_bytes);
+                    phase2_res.sync_exact(retained_bytes)?;
+                    fetched_batches.push(combined);
+                }
+                retained_bytes = retained_bytes.saturating_sub(file_tasks_vec_bytes);
+                phase2_res.sync_exact(retained_bytes)?;
+            } else {
+                drop(shared_tasks);
+                drop(requests);
+                retained_bytes = retained_bytes
+                    .saturating_sub(shared_slots_bytes)
+                    .saturating_sub(active_requests_bytes);
+                phase2_res.sync_exact(retained_bytes)?;
             }
-            drop(shared_tasks);
-            retained_bytes = retained_bytes.saturating_sub(shared_slots_bytes);
-            phase2_res.sync_exact(retained_bytes)?;
         }
         drop(sched_res);
 

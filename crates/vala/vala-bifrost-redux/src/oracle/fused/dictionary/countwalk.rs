@@ -31,8 +31,11 @@ use arrow::array::{
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
+use datafusion::scalar::ScalarValue;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::mask::Mask;
@@ -649,11 +652,126 @@ const PREFETCH_AHEAD: usize = 16;
 /// memory pool ceiling before admission.
 const DERIVED_EXPR_CHUNK_ROWS: usize = 256;
 
-/// Tracks observed per-chunk derived-expression output growth so subsequent
-/// `<= DERIVED_EXPR_CHUNK_ROWS` chunks pre-admit expanding outputs (such as
-/// `concat`) BEFORE calling `PhysicalExpr::evaluate`.
-#[derive(Default)]
+/// Target per-chunk derived-expression output byte budget (`512 KiB`) used to
+/// dynamically bound `chunk_rows` for expanding expressions (such as
+/// `concat(col, <64 KiB literal>)`) before calling `PhysicalExpr::evaluate`.
+const DERIVED_EXPR_CHUNK_TARGET_BYTES: usize = 512 * 1024;
+
+/// Returns the byte length of a string or binary [`ScalarValue`], or `0` for
+/// fixed-width/null scalars covered by per-row fixed overhead.
+fn scalar_byte_len(val: &ScalarValue) -> usize {
+    match val {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => s.len(),
+        ScalarValue::Binary(Some(b))
+        | ScalarValue::LargeBinary(Some(b))
+        | ScalarValue::BinaryView(Some(b))
+        | ScalarValue::FixedSizeBinary(_, Some(b)) => b.len(),
+        _ => 0,
+    }
+}
+
+/// Extracts a positive integer literal from `expr` when present (used to bound
+/// `repeat`, `lpad`, and `rpad` output expansion statically).
+fn scalar_usize_literal(expr: &dyn PhysicalExpr) -> Option<usize> {
+    let lit = (expr as &dyn std::any::Any).downcast_ref::<Literal>()?;
+    match *lit.value() {
+        ScalarValue::Int8(Some(v)) if v > 0 => usize::try_from(v).ok(),
+        ScalarValue::Int16(Some(v)) if v > 0 => usize::try_from(v).ok(),
+        ScalarValue::Int32(Some(v)) if v > 0 => usize::try_from(v).ok(),
+        ScalarValue::Int64(Some(v)) if v > 0 => usize::try_from(v).ok(),
+        ScalarValue::UInt8(Some(v)) => Some(usize::from(v)),
+        ScalarValue::UInt16(Some(v)) => Some(usize::from(v)),
+        ScalarValue::UInt32(Some(v)) => usize::try_from(v).ok(),
+        ScalarValue::UInt64(Some(v)) => usize::try_from(v).ok(),
+        _ => None,
+    }
+}
+
+/// Walks a [`PhysicalExpr`] tree once to compute a conservative static per-row
+/// `(input_payload_multiplier, const_bytes_per_row)` lower bound on expression
+/// output / intermediate allocation bytes before chunk 0 evaluates.
+fn expr_static_row_bound(expr: &dyn PhysicalExpr) -> (usize, usize) {
+    let any = expr as &dyn std::any::Any;
+    if any.downcast_ref::<Column>().is_some() {
+        return (1, 0);
+    }
+    if let Some(lit) = any.downcast_ref::<Literal>() {
+        return (0, scalar_byte_len(lit.value()));
+    }
+    if let Some(bin) = any.downcast_ref::<BinaryExpr>() {
+        let (lm, lc) = expr_static_row_bound(bin.left().as_ref());
+        let (rm, rc) = expr_static_row_bound(bin.right().as_ref());
+        if *bin.op() == Operator::StringConcat {
+            return (lm.saturating_add(rm), lc.saturating_add(rc));
+        }
+        return (lm.max(rm), lc.max(rc));
+    }
+    if let Some(func) = any.downcast_ref::<ScalarFunctionExpr>() {
+        let args = func.args();
+        let name = func.name();
+        if name.eq_ignore_ascii_case("concat") {
+            let mut mult = 0_usize;
+            let mut const_bytes = 0_usize;
+            for arg in args {
+                let (m, c) = expr_static_row_bound(arg.as_ref());
+                mult = mult.saturating_add(m);
+                const_bytes = const_bytes.saturating_add(c);
+            }
+            return (mult, const_bytes);
+        }
+        if name.eq_ignore_ascii_case("concat_ws") {
+            if args.len() < 2 {
+                return (0, 0);
+            }
+            let (sep_m, sep_c) = expr_static_row_bound(args[0].as_ref());
+            let sep_count = args.len().saturating_sub(2);
+            let mut mult = sep_m.saturating_mul(sep_count);
+            let mut const_bytes = sep_c.saturating_mul(sep_count);
+            for arg in &args[1..] {
+                let (m, c) = expr_static_row_bound(arg.as_ref());
+                mult = mult.saturating_add(m);
+                const_bytes = const_bytes.saturating_add(c);
+            }
+            return (mult, const_bytes);
+        }
+        if name.eq_ignore_ascii_case("repeat")
+            && args.len() == 2
+            && let Some(n) = scalar_usize_literal(args[1].as_ref())
+        {
+            let (m, c) = expr_static_row_bound(args[0].as_ref());
+            return (m.saturating_mul(n), c.saturating_mul(n));
+        }
+        if (name.eq_ignore_ascii_case("lpad") || name.eq_ignore_ascii_case("rpad"))
+            && args.len() >= 2
+            && let Some(target_len) = scalar_usize_literal(args[1].as_ref())
+        {
+            let (m, c) = expr_static_row_bound(args[0].as_ref());
+            return (m, c.max(target_len));
+        }
+    }
+    let mut max_mult = 0_usize;
+    let mut max_const = 0_usize;
+    for child in expr.children() {
+        let (m, c) = expr_static_row_bound(child.as_ref());
+        max_mult = max_mult.max(m);
+        max_const = max_const.max(c);
+    }
+    (max_mult, max_const)
+}
+
+/// Expression-aware derived-expression chunk estimator that inspects the
+/// [`PhysicalExpr`] tree once up front and tracks observed per-chunk output
+/// growth so every chunk (including chunk 0) dynamically bounds `chunk_rows`
+/// and pre-admits expanding outputs (such as `concat(col, <64 KiB literal>)`)
+/// BEFORE calling `PhysicalExpr::evaluate`.
 struct DerivedExprChunkEstimator {
+    /// Static input-column payload multiplier inferred from the expression tree.
+    static_input_mult: usize,
+    /// Static per-row constant byte bound inferred from string/binary literals
+    /// and padding/repeat expressions in the expression tree.
+    static_const_bytes_per_row: usize,
     /// Total rows evaluated across prior chunks (`0` before chunk 0).
     observed_rows: usize,
     /// Maximum observed evaluated array bytes per row across prior chunks.
@@ -663,6 +781,36 @@ struct DerivedExprChunkEstimator {
 }
 
 impl DerivedExprChunkEstimator {
+    /// Constructs an expression-aware estimator by walking `expr` once to
+    /// derive static per-row expansion bounds before chunk 0 evaluates.
+    #[must_use]
+    fn from_expr(expr: &dyn PhysicalExpr) -> Self {
+        let (static_input_mult, static_const_bytes_per_row) = expr_static_row_bound(expr);
+        Self {
+            static_input_mult,
+            static_const_bytes_per_row,
+            observed_rows: 0,
+            max_eval_bytes_per_row: 0,
+            max_expansion_x256: 0,
+        }
+    }
+
+    /// Computes a dynamic chunk row count (`1..=DERIVED_EXPR_CHUNK_ROWS.min(remaining_rows)`)
+    /// so `chunk_rows * est_row_bytes` fits within
+    /// [`DERIVED_EXPR_CHUNK_TARGET_BYTES`] (or `1` when a single row exceeds
+    /// the target, letting pre-admission reject before calling `evaluate`).
+    #[inline]
+    fn suggested_chunk_rows(&self, remaining_rows: usize, sample_input_row_bytes: usize) -> usize {
+        let cap = remaining_rows.min(DERIVED_EXPR_CHUNK_ROWS);
+        if cap <= 1 {
+            return cap;
+        }
+        let (one_row_eval, one_row_payload) = self.estimate_before_eval(1, sample_input_row_bytes);
+        let est_row_bytes = one_row_eval.max(one_row_payload).max(1);
+        let by_budget = DERIVED_EXPR_CHUNK_TARGET_BYTES / est_row_bytes;
+        by_budget.clamp(1, cap)
+    }
+
     /// Estimates `(eval_output_bytes, est_row_payload_bytes)` for a chunk of
     /// `chunk_len` rows carrying `input_payload_bytes` BEFORE calling
     /// `PhysicalExpr::evaluate`.
@@ -670,21 +818,23 @@ impl DerivedExprChunkEstimator {
     fn estimate_before_eval(&self, chunk_len: usize, input_payload_bytes: usize) -> (usize, usize) {
         let len = chunk_len.max(1);
         let base_overhead = len.saturating_mul(20);
+        let static_eval_est = input_payload_bytes
+            .saturating_mul(self.static_input_mult.max(2))
+            .saturating_add(len.saturating_mul(self.static_const_bytes_per_row))
+            .saturating_add(base_overhead);
+        let static_row_bytes = input_payload_bytes
+            .saturating_mul(self.static_input_mult.max(1))
+            .div_ceil(len)
+            .saturating_add(self.static_const_bytes_per_row);
         if self.observed_rows == 0 {
-            let eval_est = input_payload_bytes
-                .saturating_mul(2)
-                .saturating_add(base_overhead);
-            let row_est = input_payload_bytes.div_ceil(len);
-            (eval_est, row_est)
+            (static_eval_est, static_row_bytes)
         } else {
             let by_ratio = input_payload_bytes
                 .saturating_mul(self.max_expansion_x256)
                 .div_ceil(256);
             let by_row = len.saturating_mul(self.max_eval_bytes_per_row);
-            let eval_est = by_ratio
-                .max(by_row)
-                .max(input_payload_bytes.saturating_add(base_overhead));
-            let row_est = eval_est.div_ceil(len);
+            let eval_est = by_ratio.max(by_row).max(static_eval_est);
+            let row_est = eval_est.div_ceil(len).max(static_row_bytes);
             (eval_est, row_est)
         }
     }
@@ -1444,48 +1594,74 @@ impl DictGroupAccumulator {
                     let valid_touched_bytes =
                         valid_touched.capacity().saturating_mul(size_of::<u32>());
                     let mut dict_slot: Option<u32> = None;
-                    let mut estimator = DerivedExprChunkEstimator::default();
+                    let mut estimator = DerivedExprChunkEstimator::from_expr(expr.as_ref());
+                    let mut offset = 0_usize;
 
-                    for chunk_codes in valid_touched.chunks(DERIVED_EXPR_CHUNK_ROWS) {
+                    while offset < valid_touched.len() {
                         if cancel.is_some_and(CancellationToken::is_cancelled) {
                             return Err(DataFusionError::Execution("query cancelled".to_owned()));
                         }
-                        let chunk_len = chunk_codes.len();
-                        let mut chunk_input_bytes = 0_usize;
-                        for &code in chunk_codes {
-                            if let Some(bytes) = dict_slice.get_opt_bytes(code)? {
-                                chunk_input_bytes = chunk_input_bytes.saturating_add(bytes.len());
-                            }
-                        }
+                        let sample_row_bytes = dict_slice
+                            .get_opt_bytes(valid_touched[offset])?
+                            .map_or(0, <[u8]>::len);
+                        let mut chunk_len = estimator
+                            .suggested_chunk_rows(valid_touched.len() - offset, sample_row_bytes);
 
                         // Pre-admit estimated chunk batch + expression output +
                         // accumulator growth BEFORE building or evaluating the
-                        // chunk so expanding expressions cannot allocate
-                        // unboundedly past the memory pool ceiling.
-                        if let Some((ref mut reservation, external_bytes)) = pre_admit {
-                            let compact_est =
-                                chunk_input_bytes.saturating_add(chunk_len.saturating_mul(20));
-                            let (eval_est, est_row_bytes) =
-                                estimator.estimate_before_eval(chunk_len, chunk_input_bytes);
-                            let acc_growth_est = self.worst_case_growth_bytes_for_lengths(
-                                chunk_len,
-                                std::iter::repeat_n(est_row_bytes, chunk_len),
-                            );
-                            let reg_growth = if needs_registry && dict_slot.is_none() {
-                                self.registry_growth_bytes(1)
-                                    .saturating_add(dict_slice.owned_heap_bytes())
+                        // chunk, halving `chunk_len` down to 1 when remaining
+                        // pool headroom is tighter than the initial target so
+                        // expanding expressions fail pre-admission BEFORE
+                        // calling `evaluate` if even 1 row exceeds the pool.
+                        let (chunk_codes, chunk_input_bytes) =
+                            if let Some((ref mut reservation, external_bytes)) = pre_admit {
+                                let reg_growth = if needs_registry && dict_slot.is_none() {
+                                    self.registry_growth_bytes(1)
+                                        .saturating_add(dict_slice.owned_heap_bytes())
+                                } else {
+                                    0
+                                };
+                                loop {
+                                    let codes = &valid_touched[offset..offset + chunk_len];
+                                    let mut input_bytes = 0_usize;
+                                    for &code in codes {
+                                        if let Some(bytes) = dict_slice.get_opt_bytes(code)? {
+                                            input_bytes = input_bytes.saturating_add(bytes.len());
+                                        }
+                                    }
+                                    let compact_est =
+                                        input_bytes.saturating_add(chunk_len.saturating_mul(20));
+                                    let (eval_est, est_row_bytes) =
+                                        estimator.estimate_before_eval(chunk_len, input_bytes);
+                                    let acc_growth_est = self.worst_case_growth_bytes_for_lengths(
+                                        chunk_len,
+                                        std::iter::repeat_n(est_row_bytes, chunk_len),
+                                    );
+                                    let pre_target = external_bytes
+                                        .saturating_add(valid_touched_bytes)
+                                        .saturating_add(self.allocated_bytes())
+                                        .saturating_add(compact_est)
+                                        .saturating_add(eval_est)
+                                        .saturating_add(acc_growth_est)
+                                        .saturating_add(reg_growth);
+                                    match reservation.sync(pre_target) {
+                                        Ok(()) => break (codes, input_bytes),
+                                        Err(_) if chunk_len > 1 => {
+                                            chunk_len = (chunk_len / 2).max(1);
+                                        }
+                                        Err(err) => return Err(err),
+                                    }
+                                }
                             } else {
-                                0
+                                let codes = &valid_touched[offset..offset + chunk_len];
+                                let mut input_bytes = 0_usize;
+                                for &code in codes {
+                                    if let Some(bytes) = dict_slice.get_opt_bytes(code)? {
+                                        input_bytes = input_bytes.saturating_add(bytes.len());
+                                    }
+                                }
+                                (codes, input_bytes)
                             };
-                            let pre_target = external_bytes
-                                .saturating_add(valid_touched_bytes)
-                                .saturating_add(self.allocated_bytes())
-                                .saturating_add(compact_est)
-                                .saturating_add(eval_est)
-                                .saturating_add(acc_growth_est)
-                                .saturating_add(reg_growth);
-                            reservation.sync(pre_target)?;
-                        }
 
                         let compact_batch =
                             build_live_codes_batch(&dict_slice, chunk_codes, source_field)?;
@@ -1629,6 +1805,7 @@ impl DictGroupAccumulator {
                                     .saturating_add(self.allocated_bytes()),
                             )?;
                         }
+                        offset += chunk_len;
                     }
                 }
             } else {
@@ -2019,33 +2196,49 @@ impl DictGroupAccumulator {
             let schema = Arc::new(Schema::new(vec![Arc::clone(source_field)]));
             let masked_bytes = masked_source.get_array_memory_size();
             let has_extremum = self.has_extremum();
-            let mut estimator = DerivedExprChunkEstimator::default();
+            let mut estimator = DerivedExprChunkEstimator::from_expr(expr.as_ref());
             let mut offset = 0_usize;
 
             while offset < len {
                 if cancel.is_some_and(CancellationToken::is_cancelled) {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
-                let chunk_len = (len - offset).min(DERIVED_EXPR_CHUNK_ROWS);
-                let source_slice = masked_source.slice(offset, chunk_len);
-                let slice_input_bytes = arrow_slice_payload_bytes(source_slice.as_ref());
-                let ext_scratch = if has_extremum { slice_input_bytes } else { 0 };
+                let sample_row_bytes =
+                    arrow_slice_payload_bytes(masked_source.slice(offset, 1).as_ref());
+                let mut chunk_len = estimator.suggested_chunk_rows(len - offset, sample_row_bytes);
 
-                if let Some((ref mut reservation, external_bytes)) = pre_admit {
-                    let (eval_est, est_row_bytes) =
-                        estimator.estimate_before_eval(chunk_len, slice_input_bytes);
-                    let acc_growth_est = self.worst_case_growth_bytes_for_lengths(
-                        chunk_len,
-                        std::iter::repeat_n(est_row_bytes, chunk_len),
-                    );
-                    let pre_target = external_bytes
-                        .saturating_add(self.allocated_bytes())
-                        .saturating_add(masked_bytes)
-                        .saturating_add(eval_est)
-                        .saturating_add(acc_growth_est)
-                        .saturating_add(ext_scratch);
-                    reservation.sync(pre_target)?;
-                }
+                let (source_slice, slice_input_bytes, ext_scratch) =
+                    if let Some((ref mut reservation, external_bytes)) = pre_admit {
+                        loop {
+                            let slice = masked_source.slice(offset, chunk_len);
+                            let input_bytes = arrow_slice_payload_bytes(slice.as_ref());
+                            let scratch = if has_extremum { input_bytes } else { 0 };
+                            let (eval_est, est_row_bytes) =
+                                estimator.estimate_before_eval(chunk_len, input_bytes);
+                            let acc_growth_est = self.worst_case_growth_bytes_for_lengths(
+                                chunk_len,
+                                std::iter::repeat_n(est_row_bytes, chunk_len),
+                            );
+                            let pre_target = external_bytes
+                                .saturating_add(self.allocated_bytes())
+                                .saturating_add(masked_bytes)
+                                .saturating_add(eval_est)
+                                .saturating_add(acc_growth_est)
+                                .saturating_add(scratch);
+                            match reservation.sync(pre_target) {
+                                Ok(()) => break (slice, input_bytes, scratch),
+                                Err(_) if chunk_len > 1 => {
+                                    chunk_len = (chunk_len / 2).max(1);
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    } else {
+                        let slice = masked_source.slice(offset, chunk_len);
+                        let input_bytes = arrow_slice_payload_bytes(slice.as_ref());
+                        let scratch = if has_extremum { input_bytes } else { 0 };
+                        (slice, input_bytes, scratch)
+                    };
 
                 let batch =
                     RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&source_slice)])?;
@@ -4284,11 +4477,17 @@ mod tests {
     }
 
     /// Proves that both `consume_live_codes_with_reservation` and
-    /// `consume_fallback_arrow_with_reservation` evaluate expanding derived
-    /// expressions (`concat`) in bounded `<= DERIVED_EXPR_CHUNK_ROWS` chunks,
-    /// pre-admitting estimated chunk output growth BEFORE calling `evaluate` so
-    /// an expanding transform stops with `ResourcesExhausted` well before
-    /// evaluating all 2,048 rows and settles the memory pool to `0`.
+    /// `consume_fallback_arrow_with_reservation` use expression-aware
+    /// [`DerivedExprChunkEstimator`] on `concat(col, <64 KiB literal>)` under a
+    /// 2 MiB pool to:
+    /// 1. Dynamically bound `chunk_rows` so every `evaluate` call stays
+    ///    strictly within the 2 MiB pool (`max_eval_bytes <= 2 MiB`,
+    ///    `max_batch_rows < DERIVED_EXPR_CHUNK_ROWS`) rather than overrunning
+    ///    with a 256-row (16 MiB) chunk 0; and
+    /// 2. Reject with `ResourcesExhausted` BEFORE `evaluate` is ever invoked
+    ///    (`eval_calls == 0`) when remaining pool headroom cannot admit even a
+    ///    single 64 KiB expanded row + arena slab, settling `pool.reserved()`
+    ///    to `0`.
     #[test]
     fn expanding_derived_concat_evaluates_in_bounded_chunks_and_rejects_before_unbounded_eval() {
         use std::fmt;
@@ -4311,8 +4510,10 @@ mod tests {
         #[derive(Debug)]
         struct BoundedEvalProbeExpr {
             inner: Arc<dyn PhysicalExpr>,
+            eval_calls: Arc<AtomicUsize>,
             max_batch_rows: Arc<AtomicUsize>,
             total_evaluated_rows: Arc<AtomicUsize>,
+            max_eval_bytes: Arc<AtomicUsize>,
         }
 
         impl fmt::Display for BoundedEvalProbeExpr {
@@ -4344,9 +4545,15 @@ mod tests {
 
             fn evaluate(&self, batch: &RecordBatch) -> DataFusionResult<ColumnarValue> {
                 let rows = batch.num_rows();
+                self.eval_calls.fetch_add(1, Ordering::Relaxed);
                 self.max_batch_rows.fetch_max(rows, Ordering::Relaxed);
                 self.total_evaluated_rows.fetch_add(rows, Ordering::Relaxed);
-                self.inner.evaluate(batch)
+                let out = self.inner.evaluate(batch)?;
+                if let ColumnarValue::Array(ref arr) = out {
+                    self.max_eval_bytes
+                        .fetch_max(arr.get_array_memory_size(), Ordering::Relaxed);
+                }
+                Ok(out)
             }
 
             fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
@@ -4359,8 +4566,10 @@ mod tests {
             ) -> DataFusionResult<Arc<dyn PhysicalExpr>> {
                 Ok(Arc::new(Self {
                     inner: Arc::clone(&children[0]),
+                    eval_calls: Arc::clone(&self.eval_calls),
                     max_batch_rows: Arc::clone(&self.max_batch_rows),
                     total_evaluated_rows: Arc::clone(&self.total_evaluated_rows),
+                    max_eval_bytes: Arc::clone(&self.max_eval_bytes),
                 }))
             }
 
@@ -4371,7 +4580,9 @@ mod tests {
 
         let total_rows = 2_048_usize;
         let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
-        let suffix = "x".repeat(2_048);
+        // 64 KiB literal suffix: an expression-unaware 256-row chunk 0 would
+        // allocate ~16 MiB in a single `evaluate` call under a 2 MiB pool.
+        let suffix = "x".repeat(64 * 1024);
         let concat_udf: Arc<ScalarUDF> = datafusion::functions::string::concat();
         let concat_inner: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
             "concat",
@@ -4384,21 +4595,14 @@ mod tests {
             Arc::new(datafusion::config::ConfigOptions::default()),
         ));
 
-        // 2 MiB pool: admits chunk 0 (256 * ~2 KiB = ~512 KiB eval + 1 MiB
-        // StringArena slab), but strictly rejects before all 2,048 rows (~4 MiB
-        // raw strings) can be evaluated or interned.
         let tight_limit = 2 * 1024 * 1024;
+        // Leaves 512 KiB of headroom in the 2 MiB pool: enough for an
+        // expression-unaware estimator (~7 KiB) to erroneously invoke
+        // `evaluate`, while expression-aware pre-admission knows >= 64 KiB/row
+        // + initial arena slab exceeds headroom even for 1 row (`eval_calls == 0`).
+        let zero_eval_external_bytes = 1_536 * 1024;
 
-        // 1. Dictionary live-code path (`consume_live_codes_with_reservation`).
-        {
-            let max_rows = Arc::new(AtomicUsize::new(0));
-            let eval_rows = Arc::new(AtomicUsize::new(0));
-            let probe_expr: Arc<dyn PhysicalExpr> = Arc::new(BoundedEvalProbeExpr {
-                inner: Arc::clone(&concat_inner),
-                max_batch_rows: Arc::clone(&max_rows),
-                total_evaluated_rows: Arc::clone(&eval_rows),
-            });
-
+        let make_dict_fixture = || {
             let dict_vals =
                 VarBinViewArray::from_iter_str((0..total_rows).map(|i| format!("{i:04}")));
             let dict_slice = DictValuesSlice::VarBinView {
@@ -4416,10 +4620,32 @@ mod tests {
                     validity: TileValidity::AllValid,
                 })
                 .expect("consume tile");
+            (dict_slice, counter)
+        };
 
+        let source_array: ArrayRef = Arc::new(StringArray::from(
+            (0..total_rows)
+                .map(|i| format!("{i:04}"))
+                .collect::<Vec<_>>(),
+        ));
+
+        // 1a. Dictionary live-code path under 2 MiB pool (zero overrun).
+        {
+            let eval_calls = Arc::new(AtomicUsize::new(0));
+            let max_rows = Arc::new(AtomicUsize::new(0));
+            let eval_rows = Arc::new(AtomicUsize::new(0));
+            let max_eval_bytes = Arc::new(AtomicUsize::new(0));
+            let probe_expr: Arc<dyn PhysicalExpr> = Arc::new(BoundedEvalProbeExpr {
+                inner: Arc::clone(&concat_inner),
+                eval_calls: Arc::clone(&eval_calls),
+                max_batch_rows: Arc::clone(&max_rows),
+                total_evaluated_rows: Arc::clone(&eval_rows),
+                max_eval_bytes: Arc::clone(&max_eval_bytes),
+            });
+            let (dict_slice, counter) = make_dict_fixture();
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
             {
-                let mut res = FusedReservation::new("test-chunked-dict-concat", &pool);
+                let mut res = FusedReservation::new("test-chunked-dict-concat-64k", &pool);
                 let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
                 let ctx = DictFlushCtx {
                     source_field: &source_field,
@@ -4434,7 +4660,7 @@ mod tests {
                         &ctx,
                         Some((&mut res, 0)),
                     )
-                    .expect_err("expanding concat over 2,048 live codes must hit tight pool");
+                    .expect_err("64 KiB concat over 2,048 live codes must hit 2 MiB pool");
                 assert!(
                     matches!(err, DataFusionError::ResourcesExhausted(_)),
                     "expected ResourcesExhausted, got {err:?}"
@@ -4442,9 +4668,14 @@ mod tests {
             }
             assert_eq!(pool.reserved(), 0, "pool must settle to 0 on drop");
             assert!(
-                max_rows.load(Ordering::Relaxed) <= DERIVED_EXPR_CHUNK_ROWS,
-                "live-code evaluate batch exceeded chunk cap: {}",
+                max_rows.load(Ordering::Relaxed) < DERIVED_EXPR_CHUNK_ROWS,
+                "expression-aware dynamic chunking must shrink chunk_rows below {DERIVED_EXPR_CHUNK_ROWS}, got {}",
                 max_rows.load(Ordering::Relaxed)
+            );
+            assert!(
+                max_eval_bytes.load(Ordering::Relaxed) <= tight_limit,
+                "single live-code evaluate output ({}) exceeded 2 MiB pool ({tight_limit})",
+                max_eval_bytes.load(Ordering::Relaxed)
             );
             assert!(
                 eval_rows.load(Ordering::Relaxed) < total_rows,
@@ -4453,24 +4684,69 @@ mod tests {
             );
         }
 
-        // 2. Fallback Arrow path (`consume_fallback_arrow_with_reservation`).
+        // 1b. Dictionary live-code path: chunk-0 pre-admission rejects BEFORE
+        // `evaluate` is ever invoked (`eval_calls == 0`).
         {
+            let eval_calls = Arc::new(AtomicUsize::new(0));
             let max_rows = Arc::new(AtomicUsize::new(0));
             let eval_rows = Arc::new(AtomicUsize::new(0));
+            let max_eval_bytes = Arc::new(AtomicUsize::new(0));
             let probe_expr: Arc<dyn PhysicalExpr> = Arc::new(BoundedEvalProbeExpr {
                 inner: Arc::clone(&concat_inner),
+                eval_calls: Arc::clone(&eval_calls),
                 max_batch_rows: Arc::clone(&max_rows),
                 total_evaluated_rows: Arc::clone(&eval_rows),
+                max_eval_bytes: Arc::clone(&max_eval_bytes),
             });
-
-            let source_array: ArrayRef = Arc::new(StringArray::from(
-                (0..total_rows)
-                    .map(|i| format!("{i:04}"))
-                    .collect::<Vec<_>>(),
-            ));
+            let (dict_slice, counter) = make_dict_fixture();
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
             {
-                let mut res = FusedReservation::new("test-chunked-fallback-concat", &pool);
+                let mut res = FusedReservation::new("test-chunk0-reject-dict-64k", &pool);
+                let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+                let ctx = DictFlushCtx {
+                    source_field: &source_field,
+                    key_expr: Some(&probe_expr),
+                    work_diag: None,
+                    cancel: None,
+                };
+                let err = acc
+                    .consume_live_codes_with_reservation(
+                        dict_slice,
+                        &counter,
+                        &ctx,
+                        Some((&mut res, zero_eval_external_bytes)),
+                    )
+                    .expect_err("tight headroom must reject chunk 0 before evaluate");
+                assert!(
+                    matches!(err, DataFusionError::ResourcesExhausted(_)),
+                    "expected ResourcesExhausted, got {err:?}"
+                );
+            }
+            assert_eq!(pool.reserved(), 0, "pool must settle to 0 on drop");
+            assert_eq!(
+                eval_calls.load(Ordering::Relaxed),
+                0,
+                "live-code chunk-0 pre-admission must fire BEFORE evaluate is invoked"
+            );
+            assert_eq!(eval_rows.load(Ordering::Relaxed), 0);
+        }
+
+        // 2a. Fallback Arrow path under 2 MiB pool (zero overrun).
+        {
+            let eval_calls = Arc::new(AtomicUsize::new(0));
+            let max_rows = Arc::new(AtomicUsize::new(0));
+            let eval_rows = Arc::new(AtomicUsize::new(0));
+            let max_eval_bytes = Arc::new(AtomicUsize::new(0));
+            let probe_expr: Arc<dyn PhysicalExpr> = Arc::new(BoundedEvalProbeExpr {
+                inner: Arc::clone(&concat_inner),
+                eval_calls: Arc::clone(&eval_calls),
+                max_batch_rows: Arc::clone(&max_rows),
+                total_evaluated_rows: Arc::clone(&eval_rows),
+                max_eval_bytes: Arc::clone(&max_eval_bytes),
+            });
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+            {
+                let mut res = FusedReservation::new("test-chunked-fallback-concat-64k", &pool);
                 let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
                 let ctx = DictFlushCtx {
                     source_field: &source_field,
@@ -4485,7 +4761,7 @@ mod tests {
                         &ctx,
                         Some((&mut res, 0)),
                     )
-                    .expect_err("expanding concat over 2,048 fallback rows must hit tight pool");
+                    .expect_err("64 KiB concat over 2,048 fallback rows must hit 2 MiB pool");
                 assert!(
                     matches!(err, DataFusionError::ResourcesExhausted(_)),
                     "expected ResourcesExhausted, got {err:?}"
@@ -4493,15 +4769,66 @@ mod tests {
             }
             assert_eq!(pool.reserved(), 0, "pool must settle to 0 on drop");
             assert!(
-                max_rows.load(Ordering::Relaxed) <= DERIVED_EXPR_CHUNK_ROWS,
-                "fallback evaluate batch exceeded chunk cap: {}",
+                max_rows.load(Ordering::Relaxed) < DERIVED_EXPR_CHUNK_ROWS,
+                "expression-aware dynamic chunking must shrink fallback chunk_rows below {DERIVED_EXPR_CHUNK_ROWS}, got {}",
                 max_rows.load(Ordering::Relaxed)
+            );
+            assert!(
+                max_eval_bytes.load(Ordering::Relaxed) <= tight_limit,
+                "single fallback evaluate output ({}) exceeded 2 MiB pool ({tight_limit})",
+                max_eval_bytes.load(Ordering::Relaxed)
             );
             assert!(
                 eval_rows.load(Ordering::Relaxed) < total_rows,
                 "pre-eval chunk admission must stop before evaluating all {total_rows} fallback rows (evaluated={})",
                 eval_rows.load(Ordering::Relaxed)
             );
+        }
+
+        // 2b. Fallback Arrow path: chunk-0 pre-admission rejects BEFORE
+        // `evaluate` is ever invoked (`eval_calls == 0`).
+        {
+            let eval_calls = Arc::new(AtomicUsize::new(0));
+            let max_rows = Arc::new(AtomicUsize::new(0));
+            let eval_rows = Arc::new(AtomicUsize::new(0));
+            let max_eval_bytes = Arc::new(AtomicUsize::new(0));
+            let probe_expr: Arc<dyn PhysicalExpr> = Arc::new(BoundedEvalProbeExpr {
+                inner: Arc::clone(&concat_inner),
+                eval_calls: Arc::clone(&eval_calls),
+                max_batch_rows: Arc::clone(&max_rows),
+                total_evaluated_rows: Arc::clone(&eval_rows),
+                max_eval_bytes: Arc::clone(&max_eval_bytes),
+            });
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+            {
+                let mut res = FusedReservation::new("test-chunk0-reject-fallback-64k", &pool);
+                let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+                let ctx = DictFlushCtx {
+                    source_field: &source_field,
+                    key_expr: Some(&probe_expr),
+                    work_diag: None,
+                    cancel: None,
+                };
+                let err = acc
+                    .consume_fallback_arrow_with_reservation(
+                        &source_array,
+                        None,
+                        &ctx,
+                        Some((&mut res, zero_eval_external_bytes)),
+                    )
+                    .expect_err("tight headroom must reject fallback chunk 0 before evaluate");
+                assert!(
+                    matches!(err, DataFusionError::ResourcesExhausted(_)),
+                    "expected ResourcesExhausted, got {err:?}"
+                );
+            }
+            assert_eq!(pool.reserved(), 0, "pool must settle to 0 on drop");
+            assert_eq!(
+                eval_calls.load(Ordering::Relaxed),
+                0,
+                "fallback chunk-0 pre-admission must fire BEFORE evaluate is invoked"
+            );
+            assert_eq!(eval_rows.load(Ordering::Relaxed), 0);
         }
     }
 }

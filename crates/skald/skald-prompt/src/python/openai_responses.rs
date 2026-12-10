@@ -548,6 +548,7 @@ impl PyOpenAiResponseItem {
             OpenAiResponseItem::Reasoning { .. } => "reasoning",
             OpenAiResponseItem::InputFile { .. } => "input_file",
             OpenAiResponseItem::InputImage { .. } => "input_image",
+            OpenAiResponseItem::Compaction { .. } => "compaction",
         }
     }
     fn as_message_role(&self) -> WyrdPyResult<String> {

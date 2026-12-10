@@ -17,6 +17,7 @@
 pub mod agent;
 pub mod callbacks;
 pub mod card_error;
+pub mod context;
 pub mod conversation;
 pub mod delegate;
 pub mod delegation;
@@ -40,6 +41,7 @@ pub use callbacks::{
     BeforeToolFn, CallbackOutcome, ReviewOutputFn,
 };
 pub use card_error::AgentCardError;
+pub use context::{CompactionMethod, ContextAccounting, ContextDecision, ContextPolicy};
 pub use conversation::{Conversation, ConversationTurn};
 pub use delegate::AgentDelegateTool;
 pub use error::{AgentError, AgentResult};

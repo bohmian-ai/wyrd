@@ -689,6 +689,18 @@ fn scalar_usize_literal(expr: &dyn PhysicalExpr) -> Option<usize> {
     }
 }
 
+/// Returns the maximum UTF-8 byte width of any character in a string literal
+/// `expr`, or `None` when `expr` is not a non-null string literal.
+fn scalar_max_utf8_char_bytes(expr: &dyn PhysicalExpr) -> Option<usize> {
+    let lit = (expr as &dyn std::any::Any).downcast_ref::<Literal>()?;
+    match lit.value() {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Some(s.chars().map(char::len_utf8).max().unwrap_or(1)),
+        _ => None,
+    }
+}
+
 /// Walks a [`PhysicalExpr`] tree once to compute a conservative static per-row
 /// `(input_payload_multiplier, const_bytes_per_row)` lower bound on expression
 /// output / intermediate allocation bytes before chunk 0 evaluates.
@@ -748,7 +760,12 @@ fn expr_static_row_bound(expr: &dyn PhysicalExpr) -> (usize, usize) {
             && let Some(target_len) = scalar_usize_literal(args[1].as_ref())
         {
             let (m, c) = expr_static_row_bound(args[0].as_ref());
-            return (m, c.max(target_len));
+            let fill_char_bytes = if args.len() >= 3 {
+                scalar_max_utf8_char_bytes(args[2].as_ref()).unwrap_or(4)
+            } else {
+                1
+            };
+            return (m, c.max(target_len.saturating_mul(fill_char_bytes)));
         }
     }
     let mut max_mult = 0_usize;
@@ -2003,15 +2020,27 @@ impl DictGroupAccumulator {
 
     /// Updates the group mapped from SQL `NULL` (evaluating `key_expr` on a
     /// 1-row `NULL` batch when `key_expr` is present, so `COALESCE(col, ...)`
-    /// maps `NULL` accurately).
+    /// or `CONCAT(col, <literal>)` maps `NULL` accurately), pre-admitting
+    /// estimated expression output and accumulator growth via
+    /// [`DerivedExprChunkEstimator`] BEFORE calling `evaluate`.
     fn consume_null_rows(
         &mut self,
         null_count: u64,
         source_field: &FieldRef,
         key_expr: Option<&Arc<dyn PhysicalExpr>>,
-        pre_admit: Option<(&mut FusedReservation, usize)>,
+        mut pre_admit: Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<()> {
         let (group_id, is_new) = if let Some(expr) = key_expr {
+            if let Some((ref mut reservation, external_bytes)) = pre_admit {
+                let estimator = DerivedExprChunkEstimator::from_expr(expr.as_ref());
+                let (eval_est, est_row_bytes) = estimator.estimate_before_eval(1, 0);
+                let acc_growth_est = self.worst_case_growth_bytes_for_lengths(1, [est_row_bytes]);
+                let pre_target = external_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(eval_est)
+                    .saturating_add(acc_growth_est);
+                reservation.sync(pre_target)?;
+            }
             let schema = Arc::new(Schema::new(vec![Arc::clone(source_field)]));
             let null_arr = new_null_array(source_field.data_type(), 1);
             let batch = RecordBatch::try_new(schema, vec![null_arr])?;
@@ -4830,5 +4859,404 @@ mod tests {
             );
             assert_eq!(eval_rows.load(Ordering::Relaxed), 0);
         }
+    }
+
+    /// Verifies that `expr_static_row_bound` scales `lpad`/`rpad` character
+    /// target lengths by the fill literal's maximum UTF-8 character byte width
+    /// (and conservatively `4` bytes/char when the fill argument is
+    /// non-constant), and that both live-code and fallback paths reject
+    /// `lpad(col, 1_048_576, '😀')` and `rpad(col, 1_048_576, '😀')` under a
+    /// 3 MiB pool BEFORE invoking `evaluate` (`eval_calls == 0`).
+    #[test]
+    fn multibyte_lpad_and_rpad_reject_before_eval_on_live_code_and_fallback_paths() {
+        use std::fmt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use arrow::array::ArrayRef;
+        use arrow::record_batch::RecordBatch;
+        use datafusion::error::{DataFusionError, Result as DataFusionResult};
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::logical_expr::{ColumnarValue, ScalarUDF};
+        use datafusion::physical_expr::expressions::{Column, Literal};
+        use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+        use datafusion::scalar::ScalarValue;
+        use vortex::mask::Mask;
+
+        use super::expr_static_row_bound;
+        use crate::oracle::fused::dictionary::DictFlushCtx;
+        use crate::oracle::fused::memory::FusedReservation;
+
+        #[derive(Debug)]
+        struct EvalCountProbeExpr {
+            inner: Arc<dyn PhysicalExpr>,
+            eval_calls: Arc<AtomicUsize>,
+        }
+
+        impl fmt::Display for EvalCountProbeExpr {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "probe({})", self.inner)
+            }
+        }
+
+        impl PartialEq for EvalCountProbeExpr {
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(&self.inner, &other.inner)
+            }
+        }
+        impl Eq for EvalCountProbeExpr {}
+        impl std::hash::Hash for EvalCountProbeExpr {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                Arc::as_ptr(&self.inner).hash(state);
+            }
+        }
+
+        impl PhysicalExpr for EvalCountProbeExpr {
+            fn data_type(&self, input_schema: &Schema) -> DataFusionResult<DataType> {
+                self.inner.data_type(input_schema)
+            }
+
+            fn nullable(&self, input_schema: &Schema) -> DataFusionResult<bool> {
+                self.inner.nullable(input_schema)
+            }
+
+            fn evaluate(&self, batch: &RecordBatch) -> DataFusionResult<ColumnarValue> {
+                self.eval_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.evaluate(batch)
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+                vec![&self.inner]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                children: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> DataFusionResult<Arc<dyn PhysicalExpr>> {
+                Ok(Arc::new(Self {
+                    inner: Arc::clone(&children[0]),
+                    eval_calls: Arc::clone(&self.eval_calls),
+                }))
+            }
+
+            fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.inner.fmt_sql(f)
+            }
+        }
+
+        let target_chars: i64 = 1_048_576;
+        let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
+
+        let build_pad_expr = |name: &str,
+                              udf: Arc<ScalarUDF>,
+                              fill: Arc<dyn PhysicalExpr>|
+         -> Arc<dyn PhysicalExpr> {
+            Arc::new(ScalarFunctionExpr::new(
+                name,
+                udf,
+                vec![
+                    Arc::new(Column::new("url", 0)),
+                    Arc::new(Literal::new(ScalarValue::Int64(Some(target_chars)))),
+                    fill,
+                ],
+                Arc::new(Field::new(name, DataType::Utf8, true)),
+                Arc::new(datafusion::config::ConfigOptions::default()),
+            ))
+        };
+
+        let lpad_emoji = build_pad_expr(
+            "lpad",
+            datafusion::functions::unicode::lpad(),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("😀".to_owned())))),
+        );
+        let rpad_emoji = build_pad_expr(
+            "rpad",
+            datafusion::functions::unicode::rpad(),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("😀".to_owned())))),
+        );
+        let lpad_ascii = build_pad_expr(
+            "lpad",
+            datafusion::functions::unicode::lpad(),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("x".to_owned())))),
+        );
+        let lpad_dynamic_fill = build_pad_expr(
+            "lpad",
+            datafusion::functions::unicode::lpad(),
+            Arc::new(Column::new("url", 0)),
+        );
+
+        let (_, emoji_lpad_const) = expr_static_row_bound(lpad_emoji.as_ref());
+        let (_, emoji_rpad_const) = expr_static_row_bound(rpad_emoji.as_ref());
+        let (_, ascii_lpad_const) = expr_static_row_bound(lpad_ascii.as_ref());
+        let (_, dynamic_lpad_const) = expr_static_row_bound(lpad_dynamic_fill.as_ref());
+        assert!(
+            emoji_lpad_const >= 4 * 1024 * 1024,
+            "lpad(col, 1_048_576, '😀') must estimate >= 4 MiB, got {emoji_lpad_const}"
+        );
+        assert!(
+            emoji_rpad_const >= 4 * 1024 * 1024,
+            "rpad(col, 1_048_576, '😀') must estimate >= 4 MiB, got {emoji_rpad_const}"
+        );
+        assert_eq!(
+            ascii_lpad_const, 1_048_576,
+            "ASCII fill lpad(col, 1_048_576, 'x') must stay exact at 1 MiB"
+        );
+        assert!(
+            dynamic_lpad_const >= 4 * 1024 * 1024,
+            "non-constant fill lpad(col, 1_048_576, col) must conservatively estimate >= 4 MiB, got {dynamic_lpad_const}"
+        );
+
+        // 3 MiB pool sits strictly above the naive 1 MiB ASCII char-count bound
+        // and strictly below the actual 4 MiB UTF-8 byte expansion.
+        let pool_limit = 3 * 1024 * 1024;
+        let source_array: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
+
+        for (label, inner) in [
+            ("lpad_emoji", lpad_emoji),
+            ("rpad_emoji", rpad_emoji),
+            ("lpad_dynamic_fill", lpad_dynamic_fill),
+        ] {
+            // Live-code path: must refuse BEFORE invoking `evaluate`.
+            {
+                let eval_calls = Arc::new(AtomicUsize::new(0));
+                let probe_expr: Arc<dyn PhysicalExpr> = Arc::new(EvalCountProbeExpr {
+                    inner: Arc::clone(&inner),
+                    eval_calls: Arc::clone(&eval_calls),
+                });
+                let dict_vals = VarBinViewArray::from_iter_str(["a", "b"]);
+                let dict_slice = DictValuesSlice::VarBinView {
+                    values: dict_vals,
+                    validity: Mask::new_true(2),
+                };
+                let mut counter = SliceCodeCounter::default();
+                counter.prepare_for_dict(2);
+                let codes = [0_u32, 1_u32];
+                counter
+                    .consume_tile(PrimitiveTile {
+                        values: &codes,
+                        validity: TileValidity::AllValid,
+                    })
+                    .expect("consume tile");
+
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_limit));
+                {
+                    let mut res = FusedReservation::new("test-multibyte-pad-live", &pool);
+                    let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+                    let ctx = DictFlushCtx {
+                        source_field: &source_field,
+                        key_expr: Some(&probe_expr),
+                        work_diag: None,
+                        cancel: None,
+                    };
+                    let err = acc
+                        .consume_live_codes_with_reservation(
+                            dict_slice,
+                            &counter,
+                            &ctx,
+                            Some((&mut res, 0)),
+                        )
+                        .expect_err("3 MiB pool must refuse 4 MiB multibyte pad on live-code path");
+                    assert!(
+                        matches!(err, DataFusionError::ResourcesExhausted(_)),
+                        "{label} live-code: expected ResourcesExhausted, got {err:?}"
+                    );
+                }
+                assert_eq!(
+                    pool.reserved(),
+                    0,
+                    "{label} live-code pool must settle to 0"
+                );
+                assert_eq!(
+                    eval_calls.load(Ordering::Relaxed),
+                    0,
+                    "{label} live-code must reject BEFORE invoking evaluate"
+                );
+            }
+
+            // Fallback Arrow path: must refuse BEFORE invoking `evaluate`.
+            {
+                let eval_calls = Arc::new(AtomicUsize::new(0));
+                let probe_expr: Arc<dyn PhysicalExpr> = Arc::new(EvalCountProbeExpr {
+                    inner: Arc::clone(&inner),
+                    eval_calls: Arc::clone(&eval_calls),
+                });
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_limit));
+                {
+                    let mut res = FusedReservation::new("test-multibyte-pad-fallback", &pool);
+                    let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+                    let ctx = DictFlushCtx {
+                        source_field: &source_field,
+                        key_expr: Some(&probe_expr),
+                        work_diag: None,
+                        cancel: None,
+                    };
+                    let err = acc
+                        .consume_fallback_arrow_with_reservation(
+                            &source_array,
+                            None,
+                            &ctx,
+                            Some((&mut res, 0)),
+                        )
+                        .expect_err("3 MiB pool must refuse 4 MiB multibyte pad on fallback path");
+                    assert!(
+                        matches!(err, DataFusionError::ResourcesExhausted(_)),
+                        "{label} fallback: expected ResourcesExhausted, got {err:?}"
+                    );
+                }
+                assert_eq!(pool.reserved(), 0, "{label} fallback pool must settle to 0");
+                assert_eq!(
+                    eval_calls.load(Ordering::Relaxed),
+                    0,
+                    "{label} fallback must reject BEFORE invoking evaluate"
+                );
+            }
+        }
+    }
+
+    /// Verifies that `consume_null_rows` applies [`DerivedExprChunkEstimator`]
+    /// pre-evaluation admission BEFORE calling `evaluate` on an all-NULL
+    /// dictionary with `concat(col, <large literal>)`, rejecting with
+    /// `ResourcesExhausted` and `eval_calls == 0` while settling the pool to `0`.
+    #[test]
+    fn all_null_dictionary_derived_concat_rejects_before_eval() {
+        use std::fmt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use arrow::record_batch::RecordBatch;
+        use datafusion::error::{DataFusionError, Result as DataFusionResult};
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::logical_expr::{ColumnarValue, ScalarUDF};
+        use datafusion::physical_expr::expressions::{Column, Literal};
+        use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+        use datafusion::scalar::ScalarValue;
+        use vortex::mask::Mask;
+
+        use crate::oracle::fused::dictionary::DictFlushCtx;
+        use crate::oracle::fused::memory::FusedReservation;
+
+        #[derive(Debug)]
+        struct NullEvalProbeExpr {
+            inner: Arc<dyn PhysicalExpr>,
+            eval_calls: Arc<AtomicUsize>,
+        }
+
+        impl fmt::Display for NullEvalProbeExpr {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "probe({})", self.inner)
+            }
+        }
+
+        impl PartialEq for NullEvalProbeExpr {
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(&self.inner, &other.inner)
+            }
+        }
+        impl Eq for NullEvalProbeExpr {}
+        impl std::hash::Hash for NullEvalProbeExpr {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                Arc::as_ptr(&self.inner).hash(state);
+            }
+        }
+
+        impl PhysicalExpr for NullEvalProbeExpr {
+            fn data_type(&self, input_schema: &Schema) -> DataFusionResult<DataType> {
+                self.inner.data_type(input_schema)
+            }
+
+            fn nullable(&self, input_schema: &Schema) -> DataFusionResult<bool> {
+                self.inner.nullable(input_schema)
+            }
+
+            fn evaluate(&self, batch: &RecordBatch) -> DataFusionResult<ColumnarValue> {
+                self.eval_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.evaluate(batch)
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+                vec![&self.inner]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                children: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> DataFusionResult<Arc<dyn PhysicalExpr>> {
+                Ok(Arc::new(Self {
+                    inner: Arc::clone(&children[0]),
+                    eval_calls: Arc::clone(&self.eval_calls),
+                }))
+            }
+
+            fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.inner.fmt_sql(f)
+            }
+        }
+
+        let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
+        // 2 MiB literal suffix: `concat(NULL, <2 MiB literal>)` returns the
+        // 2 MiB literal, so evaluating before pre-admission would allocate 2 MiB
+        // past the 1 MiB pool.
+        let large_literal = "z".repeat(2 * 1024 * 1024);
+        let concat_udf: Arc<ScalarUDF> = datafusion::functions::string::concat();
+        let concat_inner: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "concat",
+            concat_udf,
+            vec![
+                Arc::new(Column::new("url", 0)),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(large_literal)))),
+            ],
+            Arc::new(Field::new("concat_url", DataType::Utf8, true)),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+
+        let eval_calls = Arc::new(AtomicUsize::new(0));
+        let probe_expr: Arc<dyn PhysicalExpr> = Arc::new(NullEvalProbeExpr {
+            inner: concat_inner,
+            eval_calls: Arc::clone(&eval_calls),
+        });
+
+        // All-NULL dictionary slice: 0 live non-null codes, 16 NULL rows.
+        let dict_vals = VarBinViewArray::from_iter_nullable_str([None::<&str>; 2]);
+        let dict_slice = DictValuesSlice::VarBinView {
+            values: dict_vals,
+            validity: Mask::new_false(2),
+        };
+        let mut counter = SliceCodeCounter::default();
+        counter.prepare_for_dict(2);
+        let codes = [0_u32; 16];
+        counter
+            .consume_tile(PrimitiveTile {
+                values: &codes,
+                validity: TileValidity::AllNull,
+            })
+            .expect("consume all-null tile");
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        {
+            let mut res = FusedReservation::new("test-all-null-dict-concat", &pool);
+            let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+            let ctx = DictFlushCtx {
+                source_field: &source_field,
+                key_expr: Some(&probe_expr),
+                work_diag: None,
+                cancel: None,
+            };
+            let err = acc
+                .consume_live_codes_with_reservation(
+                    dict_slice,
+                    &counter,
+                    &ctx,
+                    Some((&mut res, 0)),
+                )
+                .expect_err("1 MiB pool must refuse 2 MiB concat on all-NULL dictionary");
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got {err:?}"
+            );
+        }
+        assert_eq!(pool.reserved(), 0, "pool must settle to 0 on drop");
+        assert_eq!(
+            eval_calls.load(Ordering::Relaxed),
+            0,
+            "consume_null_rows must pre-admit and reject BEFORE invoking evaluate"
+        );
     }
 }

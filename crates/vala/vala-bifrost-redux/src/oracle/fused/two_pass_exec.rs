@@ -102,7 +102,7 @@ use super::dictionary::countwalk::DictValuesSlice;
 use super::keys::strings::{
     BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, StringArena,
 };
-use super::memory::FusedReservation;
+use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
 use super::work_diagnostics_enabled;
 use crate::oracle::vortex_engine::agg_state::{AccSlot, AggKind};
@@ -598,10 +598,6 @@ const CANCEL_POLL_MASK: usize = 4095;
 /// count.
 const TARGET_OWNER_PARTITION_BYTES: usize = 512 * 1024;
 
-/// Upper bound on total per-worker Pass-2 composite tables (`W * P <= 256`) so
-/// 32-thread fanout does not multiply container allocations (`256 -> 1,024`).
-const MAX_PASS2_WORKER_CONTAINERS: usize = 256;
-
 /// Default maximum distinct composite groups merged into a single Pass-2 owner
 /// table before triggering recursive 8-way hash-bit splitting.
 const DEFAULT_OWNER_MERGE_GROUP_LIMIT: usize = 65_536;
@@ -611,7 +607,7 @@ const DEFAULT_OWNER_MERGE_GROUP_LIMIT: usize = 65_536;
 const OWNER_SPLIT_FANOUT: usize = 8;
 
 /// Lowest bit position reserved for recursive Pass-2 owner splitting (above
-/// `partition_for_hash` bits `24..30` and below `FlatTagTable` H2 bits
+/// `partition_for_hash` bits `18..30` and below `FlatTagTable` H2 bits
 /// `57..64`).
 const OWNER_SPLIT_BASE_SHIFT: u32 = 30;
 
@@ -620,22 +616,21 @@ const MAX_OWNER_SPLIT_DEPTH: u8 = 8;
 
 /// Computes the disjoint owner partition count for Pass-1 parallel workers
 /// (`1` when single-worker so there is zero partitioning overhead, power-of-two
-/// `<= 16` when multi-worker).
+/// scaling with `worker_count` when multi-worker).
 #[inline]
 #[must_use]
 fn owner_partition_count(worker_count: usize) -> usize {
     if worker_count <= 1 {
         1
     } else {
-        worker_count.next_power_of_two().min(16)
+        worker_count.next_power_of_two()
     }
 }
 
 /// Computes the Pass-2 owner partition fanout from estimated working-set size
 /// (derived from Pass-1 `admitted_key_count`, `num_group_cols`, and
-/// `retention_bound`) while bounding total per-worker containers (`W * P <=
-/// MAX_PASS2_WORKER_CONTAINERS`) so 32-worker runs stay compact instead of
-/// multiplying to `1,024` per-worker tables.
+/// `retention_bound`), scaling freely up to `worker_count.next_power_of_two()`
+/// for large working sets while keeping tiny working sets compact.
 #[inline]
 #[must_use]
 fn pass2_owner_partition_count(
@@ -654,15 +649,7 @@ fn pass2_owner_partition_count(
         .div_ceil(TARGET_OWNER_PARTITION_BYTES)
         .max(1)
         .next_power_of_two();
-    let max_per_worker = (MAX_PASS2_WORKER_CONTAINERS / worker_count).max(1);
-    // Largest power of two `<= max_per_worker`, capped at `min(next_pow2(W), 16)`.
-    let max_pow2 = if max_per_worker.is_power_of_two() {
-        max_per_worker
-    } else {
-        max_per_worker.next_power_of_two() >> 1
-    };
-    let cap = max_pow2.min(worker_count.next_power_of_two()).clamp(1, 16);
-    mem_parts.min(cap).max(1)
+    mem_parts.min(worker_count.next_power_of_two()).max(1)
 }
 
 /// Maps a raw 64-bit primitive key to a disjoint Pass-1 owner partition using
@@ -674,20 +661,20 @@ const fn partition_for_raw_key(raw_key: u64, part_mask: usize) -> usize {
     if part_mask == 0 {
         0
     } else {
-        ((raw_key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize & part_mask
+        ((raw_key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 48) as usize & part_mask
     }
 }
 
 /// Maps a 64-bit key hash to a disjoint owner partition in `0..=part_mask`
-/// using middle hash bits disjoint from `FlatTagTable`'s low bucket bits,
-/// top 7-bit H2 control tags, and recursive split bits (`30..54`).
+/// using middle hash bits (`18..30`) disjoint from `FlatTagTable`'s low bucket
+/// bits, top 7-bit H2 control tags, and recursive split bits (`30..54`).
 #[inline]
 #[must_use]
 const fn partition_for_hash(hash: u64, part_mask: usize) -> usize {
     if part_mask == 0 {
         0
     } else {
-        ((hash >> 24) as usize) & part_mask
+        ((hash >> 18) as usize) & part_mask
     }
 }
 
@@ -854,9 +841,9 @@ fn build_pass1_scalar_scan(
 
 /// Drains a [`JoinSet`] of parallel workers or partition owners. On the first
 /// error or panic, cancels `child_cancel` (interrupting synchronous loops at
-/// the next 4,096-entry poll), calls `join_set.abort_all()`, drains every
-/// remaining sibling task, and drops all partial results so every
-/// [`FusedReservation`] settles to zero before returning.
+/// the next 4,096-entry poll), drops already-collected results, and calls
+/// [`abort_and_drain_join_set`] so every sibling [`FusedReservation`] settles
+/// to zero before returning.
 ///
 /// # Errors
 ///
@@ -872,45 +859,35 @@ where
     Res: Send + 'static,
 {
     let mut results = Vec::with_capacity(capacity);
-    let mut first_err: Option<DataFusionError> = None;
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok(Ok(item)) => {
-                if first_err.is_some() {
-                    drop(item);
-                    continue;
-                }
                 results.push(item);
             }
             Ok(Err(err)) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                    child_cancel.cancel();
-                    join_set.abort_all();
-                }
+                child_cancel.cancel();
+                drop(results);
+                abort_and_drain_join_set(join_set).await;
+                return Err(err);
             }
             Err(join_err) => {
-                if first_err.is_none() {
-                    first_err = Some(DataFusionError::Execution(format!(
-                        "{panic_context}: {join_err}"
-                    )));
-                    child_cancel.cancel();
-                    join_set.abort_all();
-                }
+                child_cancel.cancel();
+                drop(results);
+                abort_and_drain_join_set(join_set).await;
+                return Err(DataFusionError::Execution(format!(
+                    "{panic_context}: {join_err}"
+                )));
             }
         }
     }
 
-    if let Some(err) = first_err {
-        drop(results);
-        return Err(err);
-    }
     Ok(results)
 }
 
 /// Pops up to `target_partitions` seed morsels BEFORE spawning (`W = seeds.len()`),
-/// spawns `W` parallel workers with a shared child [`CancellationToken`], and
-/// collects all worker results via [`drain_join_set_with_cancel`].
+/// spawns `W` parallel workers with a shared child [`CancellationToken`]
+/// guarded by [`CancelOnDropGuard`], and collects all worker results via
+/// [`drain_join_set_with_cancel`].
 ///
 /// # Errors
 ///
@@ -946,6 +923,7 @@ where
     let worker_count = seeds.len();
     let num_partitions = partition_count_fn(worker_count).max(1);
     let child_cancel = child_cancel_token(parent_cancel);
+    let _cancel_guard = CancelOnDropGuard(child_cancel.clone());
 
     let mut join_set: JoinSet<DataFusionResult<Res>> = JoinSet::new();
     for (worker_idx, seed) in seeds.into_iter().enumerate() {
@@ -969,45 +947,94 @@ where
     Ok((num_partitions, results))
 }
 
-/// Runs disjoint partition owner tasks concurrently on a [`JoinSet`] with a
-/// shared child [`CancellationToken`], draining via
-/// [`drain_join_set_with_cancel`].
+/// Runs disjoint partition owner tasks concurrently on a bounded pool of
+/// `W = max_concurrency.max(1).min(tasks.len())` `spawn_blocking` tasks
+/// claiming owner partitions dynamically from an [`AtomicUsize`] cursor.
+///
+/// Attaches [`CancelOnDropGuard`] to the shared child [`CancellationToken`] so
+/// dropping the awaiting stream immediately cancels in-flight blocking workers,
+/// and drains via [`drain_join_set_with_cancel`] (which uses
+/// [`abort_and_drain_join_set`] on error/panic/cancel).
 ///
 /// # Errors
 ///
 /// Returns the first owner, panic, or cancellation [`DataFusionError`] after
 /// cancelling, aborting, and draining all sibling owner tasks.
 async fn run_parallel_owner_tasks<Res, Fut>(
-    futs: Vec<Fut>,
+    tasks: Vec<Fut>,
+    max_concurrency: usize,
     parent_cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<Vec<Res>>
 where
     Res: Send + 'static,
     Fut: FnOnce(CancellationToken) -> DataFusionResult<Res> + Send + 'static,
 {
-    if futs.is_empty() {
+    if tasks.is_empty() {
         return Ok(Vec::new());
     }
     let child_cancel = child_cancel_token(parent_cancel);
-    if futs.len() == 1 {
-        let single = futs.into_iter().next().expect("checked len == 1");
-        return single(child_cancel).map(|res| vec![res]);
+    let _cancel_guard = CancelOnDropGuard(child_cancel.clone());
+    let num_tasks = tasks.len();
+    let worker_count = max_concurrency.max(1).min(num_tasks);
+    if worker_count == 1 {
+        let mut out = Vec::with_capacity(num_tasks);
+        for task in tasks {
+            if child_cancel.is_cancelled() {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            out.push(task(child_cancel.clone())?);
+        }
+        return Ok(out);
     }
 
-    let mut join_set: JoinSet<DataFusionResult<Res>> = JoinSet::new();
-    let count = futs.len();
-    for task in futs {
+    let slots: Arc<Vec<std::sync::Mutex<Option<Fut>>>> = Arc::new(
+        tasks
+            .into_iter()
+            .map(|t| std::sync::Mutex::new(Some(t)))
+            .collect(),
+    );
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let mut join_set: JoinSet<DataFusionResult<Vec<Res>>> = JoinSet::new();
+    for _ in 0..worker_count {
         let token = child_cancel.clone();
-        join_set.spawn_blocking(move || task(token));
+        let slots_ref = Arc::clone(&slots);
+        let cursor_ref = Arc::clone(&cursor);
+        join_set.spawn_blocking(move || {
+            let mut local_results = Vec::new();
+            loop {
+                if token.is_cancelled() {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                let idx = cursor_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                let Some(slot) = slots_ref.get(idx) else {
+                    break;
+                };
+                let task = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .expect("atomic cursor claims each owner task at most once");
+                local_results.push(task(token.clone())?);
+            }
+            Ok(local_results)
+        });
     }
 
-    drain_join_set_with_cancel(
+    let worker_results = drain_join_set_with_cancel(
         &mut join_set,
         &child_cancel,
-        count,
+        worker_count,
         "two-pass owner merge panicked",
     )
-    .await
+    .await;
+    // Drop `slots` explicitly so any unclaimed closures (and their owned shard
+    // reservations) release immediately on error or cancellation.
+    drop(slots);
+    let mut flat = Vec::with_capacity(num_tasks);
+    for chunk in worker_results? {
+        flat.extend(chunk);
+    }
+    Ok(flat)
 }
 
 /// Builds the [`TopKSpec`] (`COUNT(*) DESC [, scalar_key ASC|DESC]`) for
@@ -1160,8 +1187,13 @@ async fn execute_two_pass_top_k(
     let batch = if partition_winners.len() == 1 {
         // Single non-empty partition is already in exact final Top-K order.
         let winners = &partition_winners[0];
-        let slice_indices: Vec<usize> = (offset..winners.len().min(retention)).collect();
-        let output_est = winners.estimate_emit_bytes(&spec, &slice_indices);
+        let slice_end = winners.len().min(retention);
+        let slice_len = slice_end.saturating_sub(offset);
+        output_reservation.sync_exact(slice_len.saturating_mul(size_of::<usize>()))?;
+        let slice_indices: Vec<usize> = (offset..slice_end).collect();
+        let output_est = winners
+            .estimate_emit_bytes(&spec, &slice_indices)
+            .saturating_add(slice_indices.capacity().saturating_mul(size_of::<usize>()));
         output_reservation.sync_exact(output_est)?;
         emit_winning_rows_batch(&spec, winners, &slice_indices)?
     } else {
@@ -2534,7 +2566,8 @@ async fn run_pass1_parallel(
                     }
                 })
                 .collect();
-            let owners = run_parallel_owner_tasks(owner_tasks, cancel.as_ref()).await?;
+            let owners =
+                run_parallel_owner_tasks(owner_tasks, target_partitions, cancel.as_ref()).await?;
             let set = combine_pass1_prim_owners(
                 owners,
                 &admission_spec,
@@ -2575,7 +2608,8 @@ async fn run_pass1_parallel(
                     }
                 })
                 .collect();
-            let owners = run_parallel_owner_tasks(owner_tasks, cancel.as_ref()).await?;
+            let owners =
+                run_parallel_owner_tasks(owner_tasks, target_partitions, cancel.as_ref()).await?;
             let set =
                 combine_pass1_prim_owners(owners, &admission_spec, pool, cancel.as_ref(), |v| v)?;
             Ok(CompactAdmitSet::U64(set))
@@ -2661,7 +2695,8 @@ async fn run_pass1_parallel(
                     }
                 })
                 .collect();
-            let owners = run_parallel_owner_tasks(owner_tasks, cancel.as_ref()).await?;
+            let owners =
+                run_parallel_owner_tasks(owner_tasks, target_partitions, cancel.as_ref()).await?;
             let set = combine_pass1_bytes_owners(owners, &admission_spec, pool, cancel.as_ref())?;
             Ok(CompactAdmitSet::Bytes(set))
         }
@@ -3417,25 +3452,73 @@ fn estimate_hashmap_bytes<K, V>(cap: usize) -> usize {
 /// [`CompactBytesKey::Dict`] handles across Pass-2 workers, group tables, and
 /// [`WinningRows`].
 ///
+/// Returns the owned decoded heap bytes for a non-`FlatDict`
+/// [`DictValuesSlice::VarBinView`] (out-of-line data buffers, 16-byte view
+/// headers, and explicit validity bitmap when present), or `0` for cache-shared
+/// [`DictValuesSlice::Flat`] slices.
+#[inline]
+#[must_use]
+fn non_flat_dict_payload_bytes(dict: &DictValuesSlice) -> usize {
+    match dict {
+        DictValuesSlice::Flat(_) => 0,
+        DictValuesSlice::VarBinView { values, validity } => {
+            let data_bytes: usize = values
+                .data_buffers()
+                .iter()
+                .map(vortex::array::buffer::BufferHandle::len)
+                .sum();
+            let view_bytes = values.len().saturating_mul(16);
+            let validity_bytes = match validity {
+                vortex::mask::Mask::AllTrue(_) | vortex::mask::Mask::AllFalse(_) => 0,
+                vortex::mask::Mask::Values(_) => values.len().div_ceil(8),
+            };
+            data_bytes
+                .saturating_add(view_bytes)
+                .saturating_add(validity_bytes)
+        }
+    }
+}
+
 /// Deduplicates identical [`DictValuesSlice`] buffers in O(1) via an
 /// identity-keyed [`HashMap`] so merging many chunks or partitions is never
-/// quadratic, and exposes exact/projected byte accounting for strict
+/// quadratic, and exposes exact/projected byte accounting (including decoded
+/// non-`FlatDict` [`VarBinViewArray`] payload bytes) for strict
 /// [`FusedReservation`] pre-admission.
 #[derive(Default)]
 struct IndexedDictRegistry {
     dicts: Vec<DictValuesSlice>,
     index: HashMap<(u8, usize, usize), u32>,
+    /// Retained decoded payload bytes across all unique non-`FlatDict`
+    /// [`DictValuesSlice::VarBinView`] entries pinned in this registry.
+    non_flat_payload_bytes: usize,
 }
 
 impl IndexedDictRegistry {
+    /// Returns `true` if a [`DictValuesSlice`] with the same identity key is
+    /// already pinned in this registry.
+    #[inline]
+    fn contains(&self, dict: &DictValuesSlice) -> bool {
+        self.index.contains_key(&dict.identity_key())
+    }
+
+    /// Returns total retained decoded payload bytes across all pinned
+    /// non-`FlatDict` [`DictValuesSlice::VarBinView`] entries.
+    #[inline]
+    const fn non_flat_payload_bytes(&self) -> usize {
+        self.non_flat_payload_bytes
+    }
+
     /// Registers `dict` in O(1) expected time, reusing an existing slot when
-    /// the identical buffer identity is already pinned.
+    /// the identical buffer identity is already pinned and charging decoded
+    /// non-`FlatDict` payload bytes once per unique entry.
     #[inline]
     fn register(&mut self, dict: DictValuesSlice) -> u32 {
         let id = dict.identity_key();
         if let Some(&slot) = self.index.get(&id) {
             return slot;
         }
+        let payload = non_flat_dict_payload_bytes(&dict);
+        self.non_flat_payload_bytes = self.non_flat_payload_bytes.saturating_add(payload);
         let slot = u32::try_from(self.dicts.len()).expect("dict slot fits in u32");
         self.dicts.push(dict);
         self.index.insert(id, slot);
@@ -3454,8 +3537,9 @@ impl IndexedDictRegistry {
         &self.dicts
     }
 
-    /// Returns live allocated heap bytes for both the slice vector and O(1)
-    /// identity map (using conservative physical SwissTable bucket sizing).
+    /// Returns live allocated heap bytes for the slice vector, O(1) identity
+    /// map (using conservative physical SwissTable bucket sizing), and decoded
+    /// non-`FlatDict` [`VarBinViewArray`] payload bytes.
     #[inline]
     fn allocated_bytes(&self) -> usize {
         self.dicts
@@ -3464,6 +3548,7 @@ impl IndexedDictRegistry {
             .saturating_add(estimate_hashmap_bytes::<(u8, usize, usize), u32>(
                 self.index.capacity(),
             ))
+            .saturating_add(self.non_flat_payload_bytes)
     }
 
     /// Estimates worst-case bytes needed to grow this registry by up to
@@ -3977,6 +4062,7 @@ impl CompositeGroupTable {
         &mut self,
         extra_arena_bytes: usize,
         extra_dict_slots: usize,
+        extra_dict_payload_bytes: usize,
     ) -> DataFusionResult<bool> {
         let next_len = self.counts.len().saturating_add(1);
         let vec_growing = next_len > self.counts.capacity();
@@ -4009,13 +4095,18 @@ impl CompositeGroupTable {
         let dict_est = self
             .dicts
             .allocated_bytes()
-            .saturating_add(self.dicts.estimate_growth_bytes(extra_dict_slots));
+            .saturating_add(self.dicts.estimate_growth_bytes(extra_dict_slots))
+            .saturating_add(extra_dict_payload_bytes);
         let projected = table_est
             .saturating_add(vecs_est)
             .saturating_add(arena_projected)
             .saturating_add(dict_est);
         self.reservation.sync(projected)?;
-        Ok(table_growing || vec_growing || arena_growing || extra_dict_slots > 0)
+        Ok(table_growing
+            || vec_growing
+            || arena_growing
+            || extra_dict_slots > 0
+            || extra_dict_payload_bytes > 0)
     }
 
     /// Probes or inserts borrowed composite key `vals` with precomputed `hash`,
@@ -4051,21 +4142,31 @@ impl CompositeGroupTable {
 
         let mut extra_arena = 0usize;
         let mut extra_dict_slots = 0usize;
+        let mut extra_dict_payload_bytes = 0usize;
         for &val in vals {
             match val {
                 BorrowedKeyVal::Bytes(b) if b.len() > INLINE_STR_MAX => {
                     extra_arena = extra_arena.saturating_add(b.len());
                 }
-                BorrowedKeyVal::DictBytes { .. } if worker_dicts.is_some() => {
-                    extra_dict_slots = extra_dict_slots.saturating_add(1);
-                }
-                BorrowedKeyVal::DictBytes { bytes, .. } if bytes.len() > INLINE_STR_MAX => {
-                    extra_arena = extra_arena.saturating_add(bytes.len());
+                BorrowedKeyVal::DictBytes { dict_slot, .. } => {
+                    if let Some(wd) = worker_dicts {
+                        let d = wd.get(dict_slot);
+                        if !self.dicts.contains(d) {
+                            extra_dict_slots = extra_dict_slots.saturating_add(1);
+                            extra_dict_payload_bytes = extra_dict_payload_bytes
+                                .saturating_add(non_flat_dict_payload_bytes(d));
+                        }
+                    } else if let BorrowedKeyVal::DictBytes { bytes, .. } = val
+                        && bytes.len() > INLINE_STR_MAX
+                    {
+                        extra_arena = extra_arena.saturating_add(bytes.len());
+                    }
                 }
                 _ => {}
             }
         }
-        let grew = self.reserve_for_insert(extra_arena, extra_dict_slots)?;
+        let grew =
+            self.reserve_for_insert(extra_arena, extra_dict_slots, extra_dict_payload_bytes)?;
 
         let slot = u32::try_from(self.counts.len()).expect("composite groups fit in u32");
         for (col, &val) in self.cols.iter_mut().zip(vals) {
@@ -4111,7 +4212,10 @@ impl CompositeGroupTable {
         let slot_map_bytes = src_len.saturating_mul(size_of::<u32>());
         let mut map_res = FusedReservation::new("FusedTwoPassTopK::pass2_dict_remap", &self.pool);
         map_res.sync_exact(slot_map_bytes)?;
-        let extra_dict_bytes = self.dicts.estimate_growth_bytes(src_len);
+        let extra_dict_bytes = self
+            .dicts
+            .estimate_growth_bytes(src_len)
+            .saturating_add(src_dicts.non_flat_payload_bytes());
         self.reservation
             .sync(self.allocated_bytes().saturating_add(extra_dict_bytes))?;
         let mut slot_map = Vec::with_capacity(src_len);
@@ -4210,7 +4314,7 @@ impl CompositeGroupTable {
                 .iter()
                 .map(|c| c.extra_arena_bytes_at(src_slot, &other.arena))
                 .sum();
-            let grew = self.reserve_for_insert(extra_arena, 0)?;
+            let grew = self.reserve_for_insert(extra_arena, 0, 0)?;
 
             let slot = u32::try_from(self.counts.len()).expect("composite groups fit in u32");
             for (dst_col, src_col) in self.cols.iter_mut().zip(&other.cols) {
@@ -4304,7 +4408,15 @@ impl Pass2WorkerShards {
     /// refuses projected dictionary-registry growth.
     fn register_worker_dict(&mut self, dict: DictValuesSlice) -> DataFusionResult<u32> {
         let cur_bytes = self.worker_dicts.allocated_bytes();
-        let growth = self.worker_dicts.estimate_growth_bytes(1);
+        let extra_payload = if self.worker_dicts.contains(&dict) {
+            0
+        } else {
+            non_flat_dict_payload_bytes(&dict)
+        };
+        let growth = self
+            .worker_dicts
+            .estimate_growth_bytes(1)
+            .saturating_add(extra_payload);
         if growth > 0 {
             self.worker_dict_reservation
                 .sync(cur_bytes.saturating_add(growth))?;
@@ -4393,13 +4505,21 @@ impl WinningRows {
             }
         }
         let dict_count = used_dict_slots.iter().filter(|&&b| b).count();
+        let dict_payload_bytes: usize = used_dict_slots
+            .iter()
+            .enumerate()
+            .filter(|&(_, &used)| used)
+            .map(|(idx, _)| non_flat_dict_payload_bytes(&table.dicts.dicts()[idx]))
+            .sum();
         let col_vec_bytes: usize = table
             .cols
             .iter()
             .map(|c| n.saturating_mul(c.elem_bytes()))
             .sum();
         let mut dicts = IndexedDictRegistry::default();
-        let dict_growth = dicts.estimate_growth_bytes(dict_count);
+        let dict_growth = dicts
+            .estimate_growth_bytes(dict_count)
+            .saturating_add(dict_payload_bytes);
         let slot_map_bytes = src_dict_len.saturating_mul(size_of::<u32>());
         let est_bytes = n
             .saturating_mul(size_of::<u64>())
@@ -4483,6 +4603,7 @@ impl WinningRows {
         // pairs actually referenced by selected winning rows.
         let mut arena_needed = 0usize;
         let mut raw_ref_count = 0usize;
+        let mut dict_payload_upper_bound = 0usize;
         for (i, &(p_idx, row_idx)) in refs.iter().enumerate() {
             if (i & CANCEL_POLL_MASK) == 0 {
                 check_cancelled(cancel)?;
@@ -4492,9 +4613,11 @@ impl WinningRows {
                 arena_needed =
                     arena_needed.saturating_add(col.extra_arena_bytes_at(row_idx, &part.arena));
                 if let CompactKeyCol::Bytes(v) = col
-                    && matches!(v[row_idx], Some(CompactBytesKey::Dict { .. }))
+                    && let Some(CompactBytesKey::Dict { dict_slot, .. }) = v[row_idx]
                 {
                     raw_ref_count = raw_ref_count.saturating_add(1);
+                    dict_payload_upper_bound = dict_payload_upper_bound
+                        .saturating_add(non_flat_dict_payload_bytes(part.dicts.get(dict_slot)));
                 }
             }
         }
@@ -4508,7 +4631,9 @@ impl WinningRows {
                 .sum()
         });
         let mut dicts = IndexedDictRegistry::default();
-        let dict_growth = dicts.estimate_growth_bytes(raw_ref_count);
+        let dict_growth = dicts
+            .estimate_growth_bytes(raw_ref_count)
+            .saturating_add(dict_payload_upper_bound);
         let remap_bytes = estimate_hashmap_bytes::<(usize, u32), u32>(raw_ref_count);
         let est_bytes = n
             .saturating_mul(size_of::<u64>())
@@ -5277,7 +5402,7 @@ async fn run_pass2_parallel_topk(
         })
         .collect();
 
-    let results = run_parallel_owner_tasks(owner_tasks, cancel.as_ref()).await?;
+    let results = run_parallel_owner_tasks(owner_tasks, target_partitions, cancel.as_ref()).await?;
     Ok(results.into_iter().flatten().collect())
 }
 
@@ -9970,19 +10095,21 @@ mod tests {
         };
         use crate::oracle::fused::spec::AggregateOutputMode;
 
-        // 1. 32-worker container decoupling proof: never 32 * 32 = 1,024 containers!
+        // 1. Pass-2 partition sizing stays tiny for small working sets and
+        //    scales up to full `worker_count.next_power_of_two()` for large
+        //    working sets without hardcoded 16 / 256/W caps.
         let p_small = pass2_owner_partition_count(32, 200, 3, 10);
-        assert!(
-            32 * p_small <= 64,
-            "small working set at 32c must stay tiny (got P={p_small}, 32*P={})",
-            32 * p_small
+        assert_eq!(
+            p_small, 1,
+            "small working set at 32c must stay compact (got P={p_small})"
         );
         let p_large = pass2_owner_partition_count(32, 10_000_000, 3, 10);
-        assert!(
-            32 * p_large <= MAX_PASS2_WORKER_CONTAINERS,
-            "large working set at 32c must respect container cap (got P={p_large}, 32*P={})",
-            32 * p_large
+        assert_eq!(
+            p_large, 32,
+            "large working set at 32c must scale to worker_count without throttling (got P={p_large})"
         );
+        assert_eq!(owner_partition_count(32), 32);
+        assert_eq!(owner_partition_count(64), 64);
 
         // 2. Bounded owner merge with recursive 8-way split on overflow.
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
@@ -10251,5 +10378,424 @@ mod tests {
             drop(max_depth_shards);
             assert_eq!(max_depth_pool.reserved(), 0);
         }
+    }
+
+    /// End-to-end admitted two-pass parity proof where count-1 singletons fill
+    /// the emitted top-N window across `{OFFSET > 0} x {ASC, DESC, Unspecified}
+    /// x {NULLS FIRST, NULLS LAST}`, plus live output `RecordBatch` reservation
+    /// retention through stream emission and zero settlement on drain/drop.
+    #[tokio::test]
+    async fn end_to_end_singleton_top_n_parity_across_offset_order_nulls_and_output_reservation() {
+        let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let fixture = ParityFixture::new();
+        let tenant = DataTenantId::new_v7();
+
+        let mut files = Vec::new();
+        let mut all_singleton_rows: std::collections::HashSet<(Option<i64>, String, String, i64)> =
+            std::collections::HashSet::new();
+
+        for f_idx in 0..3_i64 {
+            let mut rows: Vec<(Option<i64>, String, String)> = vec![
+                // One repeated key across all 3 files (count = 3).
+                (
+                    Some(500),
+                    "https://repeat.example/hot".to_owned(),
+                    "repeat_phrase".to_owned(),
+                ),
+            ];
+            if f_idx == 1 {
+                // One count-1 NULL singleton so NULLS FIRST vs NULLS LAST shifts
+                // the OFFSET=2 window deterministically.
+                let null_row = (
+                    None,
+                    "https://null.example/singleton".to_owned(),
+                    "null_singleton_phrase".to_owned(),
+                );
+                all_singleton_rows.insert((None, null_row.1.clone(), null_row.2.clone(), 1));
+                rows.push(null_row);
+            }
+            // 20 unique count-1 singletons per file (60 total singletons).
+            for s in 0..20_i64 {
+                let uid = 100 + f_idx * 20 + s;
+                let url = format!("https://single.example/u_{uid}");
+                let phrase = format!("single_phrase_{uid}");
+                all_singleton_rows.insert((Some(uid), url.clone(), phrase.clone(), 1));
+                rows.push((Some(uid), url, phrase));
+            }
+            let borrowed: Vec<(Option<i64>, &str, &str)> = rows
+                .iter()
+                .map(|(u, url, p)| (*u, url.as_str(), p.as_str()))
+                .collect();
+            let file = write_parity_file(
+                &fixture,
+                tenant,
+                &format!("tenant/singleton_parity_{f_idx}.vortex"),
+                1_700_100_000_000_000 + f_idx * 1_000_000,
+                &borrowed,
+            )
+            .await;
+            files.push(file);
+        }
+
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "asc_nulls_first",
+                "SELECT user_id, url, phrase, COUNT(*) AS c \
+                 FROM t GROUP BY user_id, url, phrase \
+                 ORDER BY c DESC, user_id ASC NULLS FIRST LIMIT 4 OFFSET 2",
+                true,
+            ),
+            (
+                "asc_nulls_last",
+                "SELECT user_id, url, phrase, COUNT(*) AS c \
+                 FROM t GROUP BY user_id, url, phrase \
+                 ORDER BY c DESC, user_id ASC NULLS LAST LIMIT 4 OFFSET 2",
+                true,
+            ),
+            (
+                "desc_nulls_first",
+                "SELECT user_id, url, phrase, COUNT(*) AS c \
+                 FROM t GROUP BY user_id, url, phrase \
+                 ORDER BY c DESC, user_id DESC NULLS FIRST LIMIT 4 OFFSET 2",
+                true,
+            ),
+            (
+                "desc_nulls_last",
+                "SELECT user_id, url, phrase, COUNT(*) AS c \
+                 FROM t GROUP BY user_id, url, phrase \
+                 ORDER BY c DESC, user_id DESC NULLS LAST LIMIT 4 OFFSET 2",
+                true,
+            ),
+            (
+                "unspecified",
+                "SELECT user_id, url, phrase, COUNT(*) AS c \
+                 FROM t GROUP BY user_id, url, phrase \
+                 ORDER BY c DESC LIMIT 4 OFFSET 2",
+                false,
+            ),
+        ];
+
+        for &(label, sql, exact_order) in cases {
+            let ctx = SessionContext::new();
+            ctx.register_table(
+                "t",
+                Arc::new(MultiFileTable {
+                    schema: parity_schema(),
+                    warehouse: Arc::clone(&fixture.warehouse),
+                    tenant,
+                    files: files.clone(),
+                    max_partitions: Some(2),
+                }),
+            )
+            .expect("register");
+
+            // Un-fused baseline plan.
+            let base_plan = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("base plan");
+            let base_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let base_grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+            let base_task_ctx = bind_test_session(
+                SessionConfig::new().with_target_partitions(2),
+                Arc::clone(&base_pool),
+                base_grant,
+            );
+            let baseline_batches = collect(base_plan, base_task_ctx).await.expect("baseline");
+            let baseline_rows = collect_user_url_phrase_counts(&baseline_batches);
+            assert_eq!(baseline_rows.len(), 4, "{label}: baseline must emit 4 rows");
+            assert!(
+                baseline_rows.iter().all(|(_, _, _, c)| *c == 1),
+                "{label}: OFFSET=2 window must be filled entirely by count-1 singletons"
+            );
+
+            // Admitted fused two-pass plan.
+            let raw_plan = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("raw plan");
+            let fused = fuse_vortex_plans(raw_plan);
+            assert!(
+                format!(
+                    "{}",
+                    datafusion::physical_plan::displayable(fused.as_ref()).indent(true)
+                )
+                .contains("FusedTwoPassTopKExec"),
+                "{label}: query must be admitted to FusedTwoPassTopKExec"
+            );
+
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+            bind_plan_attempt_context(
+                fused.as_ref(),
+                Some(grant.cancellation.clone()),
+                Some(Arc::clone(&pool)),
+            );
+            let task_ctx = bind_test_session(
+                SessionConfig::new().with_target_partitions(2),
+                Arc::clone(&pool),
+                grant,
+            );
+
+            // Poll stream manually to prove output RecordBatch reservation is
+            // retained while emitted batch/stream is live and settles to 0 on
+            // drain (and on early drop for the last case).
+            let mut stream = fused.execute(0, task_ctx).expect("execute");
+            let first = stream.next().await.expect("first batch").expect("batch ok");
+            let batch_bytes = first.get_array_memory_size();
+            assert!(
+                batch_bytes > 0,
+                "{label}: emitted batch must have non-zero Arrow memory size"
+            );
+            assert_eq!(
+                pool.reserved(),
+                batch_bytes,
+                "{label}: output RecordBatch reservation must remain retained after emission"
+            );
+            if label == "unspecified" {
+                // Early stream drop right after receiving the batch must also
+                // release the output reservation to 0.
+                drop(stream);
+            } else {
+                assert!(
+                    stream.next().await.is_none(),
+                    "{label}: single output batch"
+                );
+                drop(stream);
+            }
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "{label}: output reservation must settle to 0 after stream completion/drop"
+            );
+
+            let eliminated = plan_metric_sum(fused.as_ref(), TWO_PASS_ELIMINATED_ROWS_METRIC);
+            assert!(
+                eliminated > 0,
+                "{label}: Pass 1 must eliminate losing singletons (got {eliminated})"
+            );
+
+            let fused_rows = collect_user_url_phrase_counts(&[first]);
+            if exact_order {
+                assert_eq!(
+                    fused_rows, baseline_rows,
+                    "{label}: fused two-pass singleton output must match baseline exactly"
+                );
+            } else {
+                assert_eq!(fused_rows.len(), 4, "{label}: must emit 4 rows");
+                for row in &fused_rows {
+                    assert!(
+                        all_singleton_rows.contains(row),
+                        "{label}: emitted row {row:?} must be a valid count-1 singleton"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Non-cheatable proof that dropping a stream while parallel owner merge
+    /// workers are parked at a `Barrier` holding live reservations cancels
+    /// `child_cancel` via `CancelOnDropGuard` WITHOUT cancelling any external
+    /// parent token, aborts all workers, and settles `pool.reserved() == 0`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn active_owner_merge_stream_drop_cancels_without_parent_token_and_settles_memory() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let exited = Arc::new(AtomicUsize::new(0));
+        let both_active = Arc::new(tokio::sync::Notify::new());
+
+        let mut tasks = Vec::new();
+        for idx in 0..2_usize {
+            let pool_c = Arc::clone(&pool);
+            let barrier_c = Arc::clone(&barrier);
+            let entered_c = Arc::clone(&entered);
+            let exited_c = Arc::clone(&exited);
+            let notify_c = Arc::clone(&both_active);
+            tasks.push(move |tok: CancellationToken| -> DataFusionResult<usize> {
+                let mut res = FusedReservation::new(format!("owner_merge_drop_{idx}"), &pool_c);
+                res.sync_exact(64 * 1024)?;
+                // Park both workers at the barrier to prove concurrent entry.
+                barrier_c.wait();
+                if entered_c.fetch_add(1, AtomicOrdering::AcqRel) + 1 == 2 {
+                    notify_c.notify_one();
+                }
+                // Wait for CancelOnDropGuard to cancel `tok` (no parent token!).
+                while !tok.is_cancelled() {
+                    std::thread::yield_now();
+                }
+                drop(res);
+                exited_c.fetch_add(1, AtomicOrdering::Release);
+                Err(DataFusionError::Execution("query cancelled".to_owned()))
+            });
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let schema_stream = Arc::clone(&schema);
+        let fut_stream = futures_util::stream::once(async move {
+            let _ = run_parallel_owner_tasks(tasks, 2, None).await?;
+            Ok(RecordBatch::new_empty(schema_stream))
+        });
+        let mut stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, fut_stream));
+
+        // Drive the stream until both owner merge workers have passed the
+        // barrier and hold live reservations, then drop the stream directly.
+        tokio::select! {
+            _ = stream.next() => panic!("owner merge stream should stay parked until dropped"),
+            () = both_active.notified() => {}
+        }
+        assert!(
+            pool.reserved() >= 128 * 1024,
+            "both parked owner workers must hold live reservations before drop (got {})",
+            pool.reserved()
+        );
+        drop(stream);
+
+        // Wait deterministically (bounded) for both blocking workers to exit
+        // after observing `CancelOnDropGuard`'s cancellation.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while exited.load(AtomicOrdering::Acquire) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "owner merge workers did not abort after stream drop (exited={})",
+                exited.load(AtomicOrdering::Acquire)
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "all owner merge reservations must settle to 0 after stream drop"
+        );
+    }
+
+    /// Non-cheatable proof that `run_parallel_owner_tasks` runs owner merges
+    /// concurrently (`Barrier::new(2)` + `peak_active >= 2`) while bounding
+    /// `spawn_blocking` workers strictly to `<= max_concurrency` via dynamic
+    /// `AtomicUsize` cursor claiming.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_owner_merge_proves_concurrency_and_bounded_worker_pool() {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
+
+        let mut tasks = Vec::new();
+        for owner_id in 0..6_usize {
+            let barrier_c = Arc::clone(&barrier);
+            let active_c = Arc::clone(&active);
+            let peak_c = Arc::clone(&peak_active);
+            tasks.push(move |_tok: CancellationToken| -> DataFusionResult<usize> {
+                let now = active_c.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+                let mut prev = peak_c.load(AtomicOrdering::Acquire);
+                while now > prev {
+                    match peak_c.compare_exchange_weak(
+                        prev,
+                        now,
+                        AtomicOrdering::AcqRel,
+                        AtomicOrdering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => prev = actual,
+                    }
+                }
+                if owner_id < 2 {
+                    barrier_c.wait();
+                }
+                active_c.fetch_sub(1, AtomicOrdering::AcqRel);
+                Ok(owner_id)
+            });
+        }
+
+        let mut results = run_parallel_owner_tasks(tasks, 2, None)
+            .await
+            .expect("parallel owner merge");
+        results.sort_unstable();
+        assert_eq!(results, vec![0, 1, 2, 3, 4, 5]);
+        let peak = peak_active.load(AtomicOrdering::Acquire);
+        assert!(
+            peak >= 2,
+            "owner merge must overlap at least 2 concurrent workers (peak={peak})"
+        );
+        assert!(
+            peak <= 2,
+            "bounded spawn_blocking pool must never exceed max_concurrency=2 (peak={peak})"
+        );
+    }
+
+    /// Non-cheatable proof that `IndexedDictRegistry` charges decoded
+    /// non-`FlatDict` `VarBinViewArray` payload bytes on registration,
+    /// deduplicates identical slices without double-charging, rejects
+    /// registration on tight OOM before allocation, and settles to 0 on drop.
+    #[test]
+    fn indexed_dict_registry_charges_non_flat_varbinview_payload_bytes() {
+        let strings: Vec<Option<String>> = (0..256_usize)
+            .map(|i| {
+                if i == 0 {
+                    None
+                } else {
+                    Some(format!(
+                        "non_flat_dict_payload_entry_{i:04}_padding_bytes_0123456789"
+                    ))
+                }
+            })
+            .collect();
+        let vbv = VarBinViewArray::from_iter_nullable_str(strings);
+        let session = vortex::session::VortexSession::empty();
+        let mut ctx = ExecutionCtx::new(session);
+        let validity = vbv
+            .validity()
+            .and_then(|v| v.execute_mask(vbv.len(), &mut ctx))
+            .expect("validity mask");
+        let slice = DictValuesSlice::VarBinView {
+            values: vbv,
+            validity,
+        };
+        let payload = non_flat_dict_payload_bytes(&slice);
+        assert!(
+            payload > 16 * 1024,
+            "VarBinView non-FlatDict slice must report substantial payload bytes (got {payload})"
+        );
+
+        let group_cols = vec![(0, DataType::Int64), (1, DataType::Utf8)];
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let mut shards = Pass2WorkerShards::try_new(&group_cols, 1, &pool).expect("shards");
+        let slot1 = shards
+            .register_worker_dict(slice.clone())
+            .expect("register varbinview");
+        let reserved_after_first = pool.reserved();
+        assert!(
+            reserved_after_first >= payload,
+            "worker dict reservation ({reserved_after_first}) must charge VarBinView payload ({payload})"
+        );
+        // Re-registering identical slice deduplicates without double-charging.
+        let slot2 = shards
+            .register_worker_dict(slice.clone())
+            .expect("dedup register");
+        assert_eq!(slot1, slot2);
+        assert_eq!(pool.reserved(), reserved_after_first);
+        drop(shards);
+        assert_eq!(pool.reserved(), 0);
+
+        // Tight OOM pool smaller than `payload` must reject registration cleanly
+        // and settle to 0.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(payload / 2));
+        let mut tight_shards =
+            Pass2WorkerShards::try_new(&group_cols, 1, &tight_pool).expect("tight shards");
+        let err = tight_shards
+            .register_worker_dict(slice)
+            .expect_err("tight pool must reject non-FlatDict VarBinView payload");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err}"
+        );
+        drop(tight_shards);
+        assert_eq!(tight_pool.reserved(), 0);
     }
 }

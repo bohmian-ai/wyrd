@@ -4001,6 +4001,105 @@ impl CompactFingerprintCollector {
             )
     }
 
+    /// Pre-sizes radix partition buffers for an incoming flush of `live_count`
+    /// dictionary codes, pre-admitting total capacity growth on `pre_admit`
+    /// BEFORE allocating so large dictionary flushes avoid repeated vector
+    /// doubling across partitions.
+    fn pre_size_partitions_for_flush(
+        &mut self,
+        live_count: usize,
+        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
+    ) {
+        let num_parts = self.partitions.len();
+        if num_parts == 0 {
+            return;
+        }
+        let expected_per_part = live_count.div_ceil(num_parts);
+        // Keep empty partitions zero-allocated for tiny dictionary slices.
+        if expected_per_part < 16 {
+            return;
+        }
+        // Add 12.5% skew headroom per partition so uniform hashes rarely
+        // trigger mid-flush reallocations.
+        let headroom_per_part = expected_per_part
+            .saturating_add(expected_per_part / 8)
+            .max(256);
+
+        let mut total_grow_elems = 0_usize;
+        for part in &self.partitions {
+            let needed = part.len().saturating_add(headroom_per_part);
+            let old_cap = part.capacity();
+            if needed > old_cap {
+                let target_cap = if old_cap == 0 {
+                    needed
+                } else {
+                    needed.max(old_cap.saturating_mul(2))
+                };
+                total_grow_elems = total_grow_elems.saturating_add(target_cap - old_cap);
+            }
+        }
+        if total_grow_elems == 0 {
+            return;
+        }
+        let grow_bytes = total_grow_elems.saturating_mul(size_of::<CompactHashRecord>());
+        if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
+            let target = external_bytes
+                .saturating_add(self.allocated_bytes())
+                .saturating_add(grow_bytes);
+            if reservation.sync(target).is_err() {
+                // Fall back to lazy per-partition growth under `pre_admit` so a
+                // tight memory pool never fails spuriously on pre-size headroom.
+                return;
+            }
+        }
+        for part in &mut self.partitions {
+            let needed = part.len().saturating_add(headroom_per_part);
+            let old_cap = part.capacity();
+            if needed > old_cap {
+                let target_cap = if old_cap == 0 {
+                    needed
+                } else {
+                    needed.max(old_cap.saturating_mul(2))
+                };
+                part.reserve_exact(target_cap - part.len());
+            }
+        }
+    }
+
+    /// Cold path for [`Self::push_record_reserved`] that pre-admits and doubles
+    /// capacity for radix partition `part_idx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+    /// rejects partition buffer growth.
+    #[cold]
+    #[inline(never)]
+    fn grow_partition_reserved(
+        &mut self,
+        part_idx: usize,
+        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<()> {
+        let old_cap = self.partitions[part_idx].capacity();
+        let new_cap = if old_cap == 0 {
+            256
+        } else {
+            old_cap.saturating_mul(2)
+        };
+        let grow_bytes = new_cap
+            .saturating_sub(old_cap)
+            .saturating_mul(size_of::<CompactHashRecord>());
+        if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
+            let target = external_bytes
+                .saturating_add(self.allocated_bytes())
+                .saturating_add(grow_bytes);
+            reservation.sync(target)?;
+        }
+        let len = self.partitions[part_idx].len();
+        self.partitions[part_idx].reserve_exact(new_cap - len);
+        Ok(())
+    }
+
     /// Pushes `record` into radix partition `part_idx`, pre-admitting vector
     /// capacity growth against `pre_admit` BEFORE reallocating.
     ///
@@ -4015,24 +4114,8 @@ impl CompactFingerprintCollector {
         record: CompactHashRecord,
         pre_admit: &mut Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<()> {
-        let part = &mut self.partitions[part_idx];
-        if part.len() == part.capacity() {
-            let old_cap = part.capacity();
-            let new_cap = if old_cap == 0 {
-                256
-            } else {
-                old_cap.saturating_mul(2)
-            };
-            let grow_bytes = new_cap
-                .saturating_sub(old_cap)
-                .saturating_mul(size_of::<CompactHashRecord>());
-            if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
-                let target = external_bytes
-                    .saturating_add(self.allocated_bytes())
-                    .saturating_add(grow_bytes);
-                reservation.sync(target)?;
-            }
-            self.partitions[part_idx].reserve_exact(new_cap - old_cap);
+        if self.partitions[part_idx].len() == self.partitions[part_idx].capacity() {
+            self.grow_partition_reserved(part_idx, pre_admit)?;
         }
         self.partitions[part_idx].push(record);
         self.total_records = self.total_records.saturating_add(1);
@@ -4057,8 +4140,10 @@ impl CompactFingerprintCollector {
         mut pre_admit: Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<()> {
         let mut total_null_count = counter.null_count();
-        if counter.live_code_count() > 0 {
+        let live_count = counter.live_code_count();
+        if live_count > 0 {
             let dict_slot = self.registry.register(dict_slice.clone());
+            self.pre_size_partitions_for_flush(live_count, &mut pre_admit);
             let cached_hashes = dict_slice.entry_hashes();
             let num_parts = self.partitions.len();
             let dense = counter.is_dense();
@@ -4357,11 +4442,17 @@ impl Ord for CompactWinnerHeapEntry {
     }
 }
 
-/// 16-byte open-addressed hash-count bucket inside [`CompactHashBucketTable`].
+/// 32-byte open-addressed hash-count bucket inside [`CompactHashBucketTable`].
 ///
 /// `total_count == 0` unambiguously marks an empty slot (since every emitted
 /// [`CompactHashRecord`] has `count >= 1`), allowing `hash == 0` without a
 /// separate occupied bitmap.
+///
+/// Each bucket also records the first contributing `(worker_idx, dict_slot,
+/// code)` and `contrib_count`. When `contrib_count == 1`, all rows in the
+/// bucket came from a single exact dictionary entry, so
+/// [`CompactHashBucketTable::resolve_exact_top_k`] resolves it directly from
+/// the bucket without rescanning partition records.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct CompactHashBucket {
@@ -4370,10 +4461,22 @@ struct CompactHashBucket {
     /// Exact upper bound on any single string's count in this hash bucket
     /// (`0` = empty slot).
     total_count: u64,
+    /// Worker index of the first contribution inserted into this bucket.
+    first_worker_idx: u32,
+    /// Dictionary slot (or `COMPACT_FALLBACK_DICT_SLOT`) of the first
+    /// contribution inserted into this bucket.
+    first_dict_slot: u32,
+    /// Dictionary code (or fallback group index) of the first contribution
+    /// inserted into this bucket.
+    first_code: u32,
+    /// Distinct-source counter (`0` = empty, `1` = single exact source stored
+    /// inline, `>= 2` = multiple sources requiring exact-equality collection
+    /// only if selected as a Top-K candidate).
+    contrib_count: u32,
 }
 
 const _: () = {
-    assert!(size_of::<CompactHashBucket>() == 16);
+    assert!(size_of::<CompactHashBucket>() == 32);
 };
 
 /// Tight, memory-reserved open-addressed `(hash -> total_count)` aggregation
@@ -4461,9 +4564,10 @@ impl CompactHashBucketTable {
         Ok(())
     }
 
-    /// Inserts `(hash, count)` into this table (adding to `total_count` when
-    /// `hash` is already present), growing under `reservation` when load factor
-    /// would exceed 70%.
+    /// Inserts `rec` from `worker_idx` into this table (adding to `total_count`
+    /// when `rec.hash` is already present and tracking single-source
+    /// provenance), growing under `reservation` when load factor would exceed
+    /// 70%.
     ///
     /// # Errors
     ///
@@ -4472,12 +4576,12 @@ impl CompactHashBucketTable {
     #[inline]
     pub(crate) fn insert_or_add(
         &mut self,
-        hash: u64,
-        count: u64,
+        rec: CompactHashRecord,
+        worker_idx: u32,
         reservation: &mut FusedReservation,
         external_bytes: usize,
     ) -> DataFusionResult<()> {
-        if count == 0 {
+        if rec.count == 0 {
             return Ok(());
         }
         let cap = self.slots.len();
@@ -4491,17 +4595,30 @@ impl CompactHashBucketTable {
             self.grow_to(new_cap, reservation, external_bytes)?;
         }
         let mask = self.slots.len() - 1;
-        let mut idx = usize::try_from(hash).unwrap_or(0) & mask;
+        let mut idx = usize::try_from(rec.hash).unwrap_or(0) & mask;
         loop {
             let slot = &mut self.slots[idx];
             if slot.total_count == 0 {
-                slot.hash = hash;
-                slot.total_count = count;
+                slot.hash = rec.hash;
+                slot.total_count = rec.count;
+                slot.first_worker_idx = worker_idx;
+                slot.first_dict_slot = rec.dict_slot;
+                slot.first_code = rec.code;
+                slot.contrib_count = 1;
                 self.occupied = self.occupied.saturating_add(1);
                 return Ok(());
             }
-            if slot.hash == hash {
-                slot.total_count = slot.total_count.saturating_add(count);
+            if slot.hash == rec.hash {
+                slot.total_count = slot.total_count.saturating_add(rec.count);
+                if slot.contrib_count == 1
+                    && (slot.first_worker_idx != worker_idx
+                        || slot.first_dict_slot != rec.dict_slot
+                        || slot.first_code != rec.code)
+                {
+                    slot.contrib_count = 2;
+                } else if slot.contrib_count > 1 {
+                    slot.contrib_count = slot.contrib_count.saturating_add(1);
+                }
                 return Ok(());
             }
             idx = (idx + 1) & mask;
@@ -4523,7 +4640,7 @@ impl CompactHashBucketTable {
     ) -> DataFusionResult<()> {
         self.clear_retain_capacity();
         let mut seen = 0_usize;
-        for (_, records) in part_chunks {
+        for &(worker_idx, ref records) in part_chunks {
             for &rec in records {
                 if (seen & RADIX_CANCEL_POLL_MASK) == 0
                     && cancel.is_some_and(CancellationToken::is_cancelled)
@@ -4531,7 +4648,7 @@ impl CompactHashBucketTable {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
                 seen = seen.saturating_add(1);
-                self.insert_or_add(rec.hash, rec.count, reservation, external_bytes)?;
+                self.insert_or_add(rec, worker_idx, reservation, external_bytes)?;
             }
         }
         Ok(())
@@ -4610,22 +4727,21 @@ impl CompactHashBucketTable {
                 0
             };
 
-            // Pre-admit candidate heap, batch vector, hash->batch map, outer
-            // contribution vecs, and next resolved_hashes growth BEFORE
-            // allocating any of them.
+            // Pre-admit candidate heap, batch vector, and next resolved_hashes
+            // growth BEFORE allocating any of them. Multi-source candidate maps
+            // and contribution vectors are admitted lazily only if any
+            // unresolved Top-K candidate has `contrib_count > 1`.
             let cand_heap_cap = batch_size.saturating_add(1);
             let next_resolved_cap = resolved_hashes
                 .capacity()
                 .max(resolved_hashes.len().saturating_add(batch_size));
             let batch_base_bytes = cand_heap_cap
-                .saturating_mul(size_of::<std::cmp::Reverse<(u64, u64)>>())
-                .saturating_add(batch_size.saturating_mul(size_of::<(u64, u64)>()))
-                .saturating_add(batch_size.saturating_mul(size_of::<(u64, usize)>() * 2))
-                .saturating_add(batch_size.saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()))
+                .saturating_mul(size_of::<std::cmp::Reverse<(u64, u64, usize)>>())
+                .saturating_add(batch_size.saturating_mul(size_of::<(u64, u64, usize)>()))
                 .saturating_add(next_resolved_cap.saturating_mul(size_of::<u64>() * 2));
             scratch_res.sync_exact(batch_base_bytes)?;
 
-            let mut cand_heap_buf: Vec<std::cmp::Reverse<(u64, u64)>> = Vec::new();
+            let mut cand_heap_buf: Vec<std::cmp::Reverse<(u64, u64, usize)>> = Vec::new();
             cand_heap_buf
                 .try_reserve_exact(cand_heap_cap)
                 .map_err(|e| {
@@ -4633,7 +4749,7 @@ impl CompactHashBucketTable {
                         "compact candidate heap allocation failed: {e}"
                     ))
                 })?;
-            let mut cand_heap: BinaryHeap<std::cmp::Reverse<(u64, u64)>> =
+            let mut cand_heap: BinaryHeap<std::cmp::Reverse<(u64, u64, usize)>> =
                 BinaryHeap::from(cand_heap_buf);
             let mut max_remaining_unresolved = 0_u64;
 
@@ -4653,13 +4769,21 @@ impl CompactHashBucketTable {
                     continue;
                 }
                 if cand_heap.len() < batch_size {
-                    cand_heap.push(std::cmp::Reverse((bucket.total_count, bucket.hash)));
-                } else if let Some(&std::cmp::Reverse((min_cnt, _))) = cand_heap.peek() {
+                    cand_heap.push(std::cmp::Reverse((
+                        bucket.total_count,
+                        bucket.hash,
+                        slot_idx,
+                    )));
+                } else if let Some(&std::cmp::Reverse((min_cnt, _, _))) = cand_heap.peek() {
                     if bucket.total_count > min_cnt {
-                        if let Some(std::cmp::Reverse((evicted_cnt, _))) = cand_heap.pop() {
+                        if let Some(std::cmp::Reverse((evicted_cnt, _, _))) = cand_heap.pop() {
                             max_remaining_unresolved = max_remaining_unresolved.max(evicted_cnt);
                         }
-                        cand_heap.push(std::cmp::Reverse((bucket.total_count, bucket.hash)));
+                        cand_heap.push(std::cmp::Reverse((
+                            bucket.total_count,
+                            bucket.hash,
+                            slot_idx,
+                        )));
                     } else {
                         max_remaining_unresolved = max_remaining_unresolved.max(bucket.total_count);
                     }
@@ -4670,67 +4794,18 @@ impl CompactHashBucketTable {
                 break;
             }
 
-            let mut batch: Vec<(u64, u64)> = Vec::with_capacity(cand_heap.len());
-            batch.extend(cand_heap.into_iter().map(|std::cmp::Reverse(pair)| pair));
+            let mut batch: Vec<(u64, u64, usize)> = Vec::with_capacity(cand_heap.len());
+            batch.extend(cand_heap.into_iter().map(|std::cmp::Reverse(entry)| entry));
             batch.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-            // Build a 256-bit register bloom filter + hash->batch_idx map so
-            // scanning `part_chunks` rejects non-candidate hashes in ~2 cycles.
-            let mut bloom = [0_u64; 4];
-            let mut batch_map: HashMap<u64, usize> = HashMap::with_capacity(batch.len());
-            for (b_idx, &(_, h)) in batch.iter().enumerate() {
-                batch_map.insert(h, b_idx);
-                let bit1 = usize::try_from(h & 255).unwrap_or(0);
-                let bit2 = usize::try_from((h >> 16) & 255).unwrap_or(0);
-                bloom[bit1 >> 6] |= 1_u64 << (bit1 & 63);
-                bloom[bit2 >> 6] |= 1_u64 << (bit2 & 63);
-            }
-
-            let mut batch_contribs: Vec<Vec<(u32, u32, u32, u64)>> = vec![Vec::new(); batch.len()];
-            let mut contrib_cap_bytes = 0_usize;
-            let mut scanned = 0_usize;
-            for &(worker_idx, ref records) in part_chunks {
-                for &rec in records {
-                    if (scanned & RADIX_CANCEL_POLL_MASK) == 0
-                        && cancel.is_some_and(CancellationToken::is_cancelled)
-                    {
-                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                    }
-                    scanned = scanned.saturating_add(1);
-                    let bit1 = usize::try_from(rec.hash & 255).unwrap_or(0);
-                    let bit2 = usize::try_from((rec.hash >> 16) & 255).unwrap_or(0);
-                    if (bloom[bit1 >> 6] & (1_u64 << (bit1 & 63))) == 0
-                        || (bloom[bit2 >> 6] & (1_u64 << (bit2 & 63))) == 0
-                    {
-                        continue;
-                    }
-                    if let Some(&b_idx) = batch_map.get(&rec.hash) {
-                        let slot_vec = &mut batch_contribs[b_idx];
-                        if slot_vec.len() == slot_vec.capacity() {
-                            let old_cap = slot_vec.capacity();
-                            let new_cap = if old_cap == 0 {
-                                4
-                            } else {
-                                old_cap.saturating_mul(2)
-                            };
-                            let grow_bytes = new_cap
-                                .saturating_sub(old_cap)
-                                .saturating_mul(size_of::<(u32, u32, u32, u64)>());
-                            scratch_res.sync_exact(
-                                batch_base_bytes
-                                    .saturating_add(contrib_cap_bytes)
-                                    .saturating_add(grow_bytes),
-                            )?;
-                            slot_vec.reserve_exact(new_cap - old_cap);
-                            contrib_cap_bytes = contrib_cap_bytes.saturating_add(grow_bytes);
-                        }
-                        slot_vec.push((worker_idx, rec.dict_slot, rec.code, rec.count));
-                    }
-                }
-            }
-
+            // Phase A: resolve leading single-source (`contrib_count == 1`)
+            // candidates directly from inline bucket provenance with ZERO
+            // partition-record rescan. If all Top-K winners are confirmed here,
+            // `part_chunks` is never touched.
             let mut proved_done = false;
-            for (b_idx, &(bucket_total_count, bucket_hash)) in batch.iter().enumerate() {
+            let mut next_idx = 0_usize;
+            while next_idx < batch.len() {
+                let (bucket_total_count, bucket_hash, slot_idx) = batch[next_idx];
                 if confirmed_state.heap.len() == limit
                     && confirmed_state
                         .heap
@@ -4740,77 +4815,257 @@ impl CompactHashBucketTable {
                     proved_done = true;
                     break;
                 }
+                let bucket = &self.slots[slot_idx];
+                if bucket.contrib_count != 1 {
+                    break;
+                }
                 resolved_hashes.insert(bucket_hash);
-                let contribs = &batch_contribs[b_idx];
-                if contribs.len() == 1 {
-                    let (w_idx, dict_slot, code, cnt) = contribs[0];
-                    let mut inline_buf = [0_u8; INLINE_STR_MAX];
-                    let bytes =
-                        workers[w_idx as usize].resolve_bytes(dict_slot, code, &mut inline_buf)?;
-                    confirmed_state.push_winner(bytes, cnt)?;
+                let mut inline_buf = [0_u8; INLINE_STR_MAX];
+                let bytes = workers[bucket.first_worker_idx as usize].resolve_bytes(
+                    bucket.first_dict_slot,
+                    bucket.first_code,
+                    &mut inline_buf,
+                )?;
+                confirmed_state.push_winner(bytes, bucket.total_count)?;
+                next_idx += 1;
+            }
+
+            // Phase B: if any remaining candidate above the current Top-K
+            // threshold has `contrib_count > 1`, scan `part_chunks` ONCE for
+            // ONLY those multi-source hashes using a fast hash/bloom filter.
+            if !proved_done && next_idx < batch.len() {
+                let cur_threshold = if confirmed_state.heap.len() == limit {
+                    confirmed_state.heap.peek().map_or(0, |w| w.winner.count)
                 } else {
-                    // Pre-admit the per-bucket exact-equality collision map
-                    // BEFORE allocating.
-                    let collision_map_bytes = contribs
-                        .len()
-                        .saturating_mul(size_of::<(Cow<'_, [u8]>, u64)>().saturating_mul(2));
-                    let mut exact_map_charged = collision_map_bytes;
-                    scratch_res.sync_exact(
-                        batch_base_bytes
-                            .saturating_add(contrib_cap_bytes)
-                            .saturating_add(exact_map_charged),
-                    )?;
-                    let mut exact_groups: HashMap<Cow<'_, [u8]>, u64> =
-                        HashMap::with_capacity(contribs.len());
-                    for &(w_idx, dict_slot, code, cnt) in contribs {
-                        if dict_slot == COMPACT_FALLBACK_DICT_SLOT {
-                            let mut inline_buf = [0_u8; INLINE_STR_MAX];
-                            let bytes = workers[w_idx as usize].resolve_bytes(
-                                dict_slot,
-                                code,
-                                &mut inline_buf,
-                            )?;
-                            if let Some(existing) = exact_groups.get_mut(bytes) {
-                                *existing = existing.saturating_add(cnt);
-                            } else {
-                                exact_map_charged = exact_map_charged.saturating_add(bytes.len());
-                                scratch_res.sync_exact(
-                                    batch_base_bytes
-                                        .saturating_add(contrib_cap_bytes)
-                                        .saturating_add(exact_map_charged),
-                                )?;
-                                let mut owned = Vec::new();
-                                owned.try_reserve_exact(bytes.len()).map_err(|e| {
-                                    DataFusionError::ResourcesExhausted(format!(
-                                        "compact collision key allocation failed: {e}"
-                                    ))
-                                })?;
-                                owned.extend_from_slice(bytes);
-                                exact_groups.insert(Cow::Owned(owned), cnt);
-                            }
-                        } else {
-                            let dict = workers[w_idx as usize]
-                                .registry
-                                .dicts()
-                                .get(dict_slot as usize)
-                                .ok_or_else(|| {
-                                    DataFusionError::Internal(format!(
-                                        "compact dict_slot {dict_slot} out of bounds for len={}",
-                                        workers[w_idx as usize].registry.dicts().len()
-                                    ))
-                                })?;
-                            let bytes = dict.get_opt_bytes(code)?.ok_or_else(|| {
-                                DataFusionError::Internal(format!(
-                                    "compact dict record ({dict_slot}, {code}) resolved to NULL"
-                                ))
-                            })?;
-                            *exact_groups.entry(Cow::Borrowed(bytes)).or_insert(0) += cnt;
+                    0
+                };
+                let mut multi_count = 0_usize;
+                let mut single_multi_hash = 0_u64;
+                for &(bucket_total_count, bucket_hash, slot_idx) in &batch[next_idx..] {
+                    if confirmed_state.heap.len() == limit && bucket_total_count < cur_threshold {
+                        break;
+                    }
+                    if self.slots[slot_idx].contrib_count > 1 {
+                        single_multi_hash = bucket_hash;
+                        multi_count += 1;
+                    }
+                }
+
+                let mut multi_map: HashMap<u64, usize> = HashMap::new();
+                let mut multi_contribs: Vec<Vec<(u32, u32, u32, u64)>> = Vec::new();
+                let mut multi_base_bytes = batch_base_bytes;
+                let mut contrib_cap_bytes = 0_usize;
+
+                if multi_count > 0 {
+                    multi_base_bytes = batch_base_bytes
+                        .saturating_add(multi_count.saturating_mul(size_of::<(u64, usize)>() * 2))
+                        .saturating_add(
+                            multi_count.saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()),
+                        );
+                    scratch_res.sync_exact(multi_base_bytes)?;
+
+                    let mut bloom = [0_u64; 4];
+                    multi_map.reserve(multi_count);
+                    multi_contribs.resize_with(multi_count, Vec::new);
+                    let mut m_idx = 0_usize;
+                    for &(bucket_total_count, bucket_hash, slot_idx) in &batch[next_idx..] {
+                        if confirmed_state.heap.len() == limit && bucket_total_count < cur_threshold
+                        {
+                            break;
+                        }
+                        if self.slots[slot_idx].contrib_count > 1 {
+                            multi_map.insert(bucket_hash, m_idx);
+                            let bit1 = usize::try_from(bucket_hash & 255).unwrap_or(0);
+                            let bit2 = usize::try_from((bucket_hash >> 16) & 255).unwrap_or(0);
+                            bloom[bit1 >> 6] |= 1_u64 << (bit1 & 63);
+                            bloom[bit2 >> 6] |= 1_u64 << (bit2 & 63);
+                            m_idx += 1;
                         }
                     }
-                    for (bytes, exact_cnt) in exact_groups {
-                        confirmed_state.push_winner(bytes.as_ref(), exact_cnt)?;
+
+                    let mut scanned = 0_usize;
+                    if multi_count == 1 {
+                        let slot_vec = &mut multi_contribs[0];
+                        for &(worker_idx, ref records) in part_chunks {
+                            for &rec in records {
+                                if (scanned & RADIX_CANCEL_POLL_MASK) == 0
+                                    && cancel.is_some_and(CancellationToken::is_cancelled)
+                                {
+                                    return Err(DataFusionError::Execution(
+                                        "query cancelled".to_owned(),
+                                    ));
+                                }
+                                scanned = scanned.saturating_add(1);
+                                if rec.hash != single_multi_hash {
+                                    continue;
+                                }
+                                if slot_vec.len() == slot_vec.capacity() {
+                                    let old_cap = slot_vec.capacity();
+                                    let new_cap = if old_cap == 0 {
+                                        4
+                                    } else {
+                                        old_cap.saturating_mul(2)
+                                    };
+                                    let grow_bytes = new_cap
+                                        .saturating_sub(old_cap)
+                                        .saturating_mul(size_of::<(u32, u32, u32, u64)>());
+                                    scratch_res.sync_exact(
+                                        multi_base_bytes
+                                            .saturating_add(contrib_cap_bytes)
+                                            .saturating_add(grow_bytes),
+                                    )?;
+                                    slot_vec.reserve_exact(new_cap - old_cap);
+                                    contrib_cap_bytes =
+                                        contrib_cap_bytes.saturating_add(grow_bytes);
+                                }
+                                slot_vec.push((worker_idx, rec.dict_slot, rec.code, rec.count));
+                            }
+                        }
+                    } else {
+                        for &(worker_idx, ref records) in part_chunks {
+                            for &rec in records {
+                                if (scanned & RADIX_CANCEL_POLL_MASK) == 0
+                                    && cancel.is_some_and(CancellationToken::is_cancelled)
+                                {
+                                    return Err(DataFusionError::Execution(
+                                        "query cancelled".to_owned(),
+                                    ));
+                                }
+                                scanned = scanned.saturating_add(1);
+                                let bit1 = usize::try_from(rec.hash & 255).unwrap_or(0);
+                                let bit2 = usize::try_from((rec.hash >> 16) & 255).unwrap_or(0);
+                                if (bloom[bit1 >> 6] & (1_u64 << (bit1 & 63))) == 0
+                                    || (bloom[bit2 >> 6] & (1_u64 << (bit2 & 63))) == 0
+                                {
+                                    continue;
+                                }
+                                if let Some(&target_idx) = multi_map.get(&rec.hash) {
+                                    let slot_vec = &mut multi_contribs[target_idx];
+                                    if slot_vec.len() == slot_vec.capacity() {
+                                        let old_cap = slot_vec.capacity();
+                                        let new_cap = if old_cap == 0 {
+                                            4
+                                        } else {
+                                            old_cap.saturating_mul(2)
+                                        };
+                                        let grow_bytes = new_cap
+                                            .saturating_sub(old_cap)
+                                            .saturating_mul(size_of::<(u32, u32, u32, u64)>());
+                                        scratch_res.sync_exact(
+                                            multi_base_bytes
+                                                .saturating_add(contrib_cap_bytes)
+                                                .saturating_add(grow_bytes),
+                                        )?;
+                                        slot_vec.reserve_exact(new_cap - old_cap);
+                                        contrib_cap_bytes =
+                                            contrib_cap_bytes.saturating_add(grow_bytes);
+                                    }
+                                    slot_vec.push((worker_idx, rec.dict_slot, rec.code, rec.count));
+                                }
+                            }
+                        }
                     }
-                    scratch_res.sync_exact(batch_base_bytes.saturating_add(contrib_cap_bytes))?;
+                }
+
+                for &(bucket_total_count, bucket_hash, slot_idx) in &batch[next_idx..] {
+                    if confirmed_state.heap.len() == limit
+                        && confirmed_state
+                            .heap
+                            .peek()
+                            .is_some_and(|w| bucket_total_count < w.winner.count)
+                    {
+                        proved_done = true;
+                        break;
+                    }
+                    resolved_hashes.insert(bucket_hash);
+                    let bucket = &self.slots[slot_idx];
+                    if bucket.contrib_count == 1 {
+                        let mut inline_buf = [0_u8; INLINE_STR_MAX];
+                        let bytes = workers[bucket.first_worker_idx as usize].resolve_bytes(
+                            bucket.first_dict_slot,
+                            bucket.first_code,
+                            &mut inline_buf,
+                        )?;
+                        confirmed_state.push_winner(bytes, bucket.total_count)?;
+                        continue;
+                    }
+                    let target_idx = multi_map[&bucket_hash];
+                    let contribs = &multi_contribs[target_idx];
+                    if contribs.len() == 1 {
+                        let (w_idx, dict_slot, code, cnt) = contribs[0];
+                        let mut inline_buf = [0_u8; INLINE_STR_MAX];
+                        let bytes = workers[w_idx as usize].resolve_bytes(
+                            dict_slot,
+                            code,
+                            &mut inline_buf,
+                        )?;
+                        confirmed_state.push_winner(bytes, cnt)?;
+                    } else {
+                        // Pre-admit the per-bucket exact-equality collision map
+                        // BEFORE allocating.
+                        let collision_map_bytes = contribs
+                            .len()
+                            .saturating_mul(size_of::<(Cow<'_, [u8]>, u64)>().saturating_mul(2));
+                        let mut exact_map_charged = collision_map_bytes;
+                        scratch_res.sync_exact(
+                            multi_base_bytes
+                                .saturating_add(contrib_cap_bytes)
+                                .saturating_add(exact_map_charged),
+                        )?;
+                        let mut exact_groups: HashMap<Cow<'_, [u8]>, u64> =
+                            HashMap::with_capacity(contribs.len());
+                        for &(w_idx, dict_slot, code, cnt) in contribs {
+                            if dict_slot == COMPACT_FALLBACK_DICT_SLOT {
+                                let mut inline_buf = [0_u8; INLINE_STR_MAX];
+                                let bytes = workers[w_idx as usize].resolve_bytes(
+                                    dict_slot,
+                                    code,
+                                    &mut inline_buf,
+                                )?;
+                                if let Some(existing) = exact_groups.get_mut(bytes) {
+                                    *existing = existing.saturating_add(cnt);
+                                } else {
+                                    exact_map_charged =
+                                        exact_map_charged.saturating_add(bytes.len());
+                                    scratch_res.sync_exact(
+                                        multi_base_bytes
+                                            .saturating_add(contrib_cap_bytes)
+                                            .saturating_add(exact_map_charged),
+                                    )?;
+                                    let mut owned = Vec::new();
+                                    owned.try_reserve_exact(bytes.len()).map_err(|e| {
+                                        DataFusionError::ResourcesExhausted(format!(
+                                            "compact collision key allocation failed: {e}"
+                                        ))
+                                    })?;
+                                    owned.extend_from_slice(bytes);
+                                    exact_groups.insert(Cow::Owned(owned), cnt);
+                                }
+                            } else {
+                                let dict = workers[w_idx as usize]
+                                    .registry
+                                    .dicts()
+                                    .get(dict_slot as usize)
+                                    .ok_or_else(|| {
+                                        DataFusionError::Internal(format!(
+                                            "compact dict_slot {dict_slot} out of bounds for len={}",
+                                            workers[w_idx as usize].registry.dicts().len()
+                                        ))
+                                    })?;
+                                let bytes = dict.get_opt_bytes(code)?.ok_or_else(|| {
+                                    DataFusionError::Internal(format!(
+                                        "compact dict record ({dict_slot}, {code}) resolved to NULL"
+                                    ))
+                                })?;
+                                *exact_groups.entry(Cow::Borrowed(bytes)).or_insert(0) += cnt;
+                            }
+                        }
+                        for (bytes, exact_cnt) in exact_groups {
+                            confirmed_state.push_winner(bytes.as_ref(), exact_cnt)?;
+                        }
+                        scratch_res
+                            .sync_exact(multi_base_bytes.saturating_add(contrib_cap_bytes))?;
+                    }
                 }
             }
 
@@ -7617,5 +7872,399 @@ mod tests {
             "expected ResourcesExhausted, got: {err}"
         );
         assert_eq!(tight_pool.reserved(), 0);
+    }
+
+    /// Verifies that single-source buckets (`contrib_count == 1`, including
+    /// repeated records from the exact same `(worker_idx, dict_slot, code)`)
+    /// resolve directly from inline bucket provenance with ZERO partition-record
+    /// rescan, and that mixed single-source + multi-slice + hash-collision
+    /// buckets return 100% exact Top-K results with ASC/DESC tie-breaking and
+    /// `pool.reserved() == 0`.
+    #[test]
+    fn compact_resolve_exact_top_k_single_source_multi_slice_and_collision_parity() {
+        use super::{
+            CompactHashBucketTable, CompactHashRecord, CompactWorkerRegistry, DictRegistry,
+        };
+        use crate::oracle::fused::memory::FusedReservation;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+
+        // Worker 0 dictionary slice.
+        let w0_vals = vec![
+            Some("single_top"),   // code 0
+            Some("single_tie_a"), // code 1
+            Some("single_tie_z"), // code 2
+            Some("shared_url"),   // code 3
+            Some("collide_x"),    // code 4
+            Some("collide_y"),    // code 5
+        ];
+        let vbv0 = VarBinViewArray::from_iter_nullable_str(w0_vals);
+        let val0 = vbv0
+            .validity()
+            .and_then(|v| v.execute_mask(vbv0.len(), &mut ctx))
+            .expect("mask0");
+        let mut reg0 = DictRegistry::default();
+        let slot0 = reg0.register(DictValuesSlice::VarBinView {
+            values: vbv0,
+            validity: val0,
+        });
+
+        // Worker 1 dictionary slice containing the same "shared_url" string.
+        let w1_vals = vec![Some("shared_url")]; // code 0
+        let vbv1 = VarBinViewArray::from_iter_nullable_str(w1_vals);
+        let val1 = vbv1
+            .validity()
+            .and_then(|v| v.execute_mask(vbv1.len(), &mut ctx))
+            .expect("mask1");
+        let mut reg1 = DictRegistry::default();
+        let slot1 = reg1.register(DictValuesSlice::VarBinView {
+            values: vbv1,
+            validity: val1,
+        });
+
+        let workers = vec![
+            CompactWorkerRegistry::from_registry_for_test(reg0),
+            CompactWorkerRegistry::from_registry_for_test(reg1),
+        ];
+
+        // Case A: Pure single-source buckets (including repeated records from
+        // identical `(worker_idx, dict_slot, code)`). Passing `&[]` as
+        // `part_chunks` to `resolve_exact_top_k` proves ZERO record rescan!
+        let single_chunks = vec![(
+            0_u32,
+            vec![
+                CompactHashRecord {
+                    hash: 0x1001,
+                    count: 60,
+                    dict_slot: slot0,
+                    code: 0, // single_top (+60)
+                },
+                CompactHashRecord {
+                    hash: 0x1001,
+                    count: 40,
+                    dict_slot: slot0,
+                    code: 0, // single_top (+40 = 100, exact same source!)
+                },
+                CompactHashRecord {
+                    hash: 0x1002,
+                    count: 50,
+                    dict_slot: slot0,
+                    code: 1, // single_tie_a (50)
+                },
+                CompactHashRecord {
+                    hash: 0x1003,
+                    count: 50,
+                    dict_slot: slot0,
+                    code: 2, // single_tie_z (50)
+                },
+            ],
+        )];
+
+        let mut table = CompactHashBucketTable::new();
+        let mut table_res = FusedReservation::new("single_source_table", &pool);
+        table
+            .ingest_partition(&single_chunks, &mut table_res, 0, None)
+            .expect("ingest single-source");
+
+        let (asc_single, asc_single_res) = table
+            .resolve_exact_top_k(
+                &[],
+                &workers,
+                DictTopKSpec {
+                    limit: 2,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((false, false)),
+                },
+                None,
+                &pool,
+            )
+            .expect("single-source ASC must resolve with zero record rescan");
+        assert_eq!(
+            asc_single
+                .iter()
+                .map(|w| (String::from_utf8_lossy(&w.key_bytes).into_owned(), w.count))
+                .collect::<Vec<_>>(),
+            vec![
+                ("single_top".to_owned(), 100),
+                ("single_tie_a".to_owned(), 50),
+            ]
+        );
+        drop(asc_single);
+        drop(asc_single_res);
+
+        let (desc_single, desc_single_res) = table
+            .resolve_exact_top_k(
+                &[],
+                &workers,
+                DictTopKSpec {
+                    limit: 2,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((true, false)),
+                },
+                None,
+                &pool,
+            )
+            .expect("single-source DESC must resolve with zero record rescan");
+        assert_eq!(
+            desc_single
+                .iter()
+                .map(|w| (String::from_utf8_lossy(&w.key_bytes).into_owned(), w.count))
+                .collect::<Vec<_>>(),
+            vec![
+                ("single_top".to_owned(), 100),
+                ("single_tie_z".to_owned(), 50),
+            ]
+        );
+        drop(desc_single);
+        drop(desc_single_res);
+
+        // Case B: Mixed single-source + single multi-slice bucket (`multi_count == 1`
+        // fast path): "shared_url" sums across worker 0 (45) + worker 1 (45) = 90.
+        let one_multi_chunks = vec![
+            (
+                0_u32,
+                vec![
+                    CompactHashRecord {
+                        hash: 0x2001,
+                        count: 100,
+                        dict_slot: slot0,
+                        code: 0, // single_top (100, single-source)
+                    },
+                    CompactHashRecord {
+                        hash: 0x2002,
+                        count: 45,
+                        dict_slot: slot0,
+                        code: 3, // shared_url (+45)
+                    },
+                    CompactHashRecord {
+                        hash: 0x2003,
+                        count: 50,
+                        dict_slot: slot0,
+                        code: 1, // single_tie_a (50, single-source)
+                    },
+                ],
+            ),
+            (
+                1_u32,
+                vec![CompactHashRecord {
+                    hash: 0x2002,
+                    count: 45,
+                    dict_slot: slot1,
+                    code: 0, // shared_url (+45 = 90, multi-slice)
+                }],
+            ),
+        ];
+        table
+            .ingest_partition(&one_multi_chunks, &mut table_res, 0, None)
+            .expect("ingest one-multi");
+        let (one_multi_winners, one_multi_res) = table
+            .resolve_exact_top_k(
+                &one_multi_chunks,
+                &workers,
+                DictTopKSpec {
+                    limit: 3,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((false, false)),
+                },
+                None,
+                &pool,
+            )
+            .expect("resolve one-multi");
+        assert_eq!(
+            one_multi_winners
+                .iter()
+                .map(|w| (String::from_utf8_lossy(&w.key_bytes).into_owned(), w.count))
+                .collect::<Vec<_>>(),
+            vec![
+                ("single_top".to_owned(), 100),
+                ("shared_url".to_owned(), 90),
+                ("single_tie_a".to_owned(), 50),
+            ]
+        );
+        drop(one_multi_winners);
+        drop(one_multi_res);
+
+        // Case C: Mixed single-source + multi-slice + hash collision
+        // (`multi_count == 2` bloom path): collide_x (40) + collide_y (50) share
+        // hash 0x3003 (total 90), tying single_tie_a (50) and single_tie_z (50).
+        let mixed_chunks = vec![
+            (
+                0_u32,
+                vec![
+                    CompactHashRecord {
+                        hash: 0x3001,
+                        count: 100,
+                        dict_slot: slot0,
+                        code: 0, // single_top (100)
+                    },
+                    CompactHashRecord {
+                        hash: 0x3002,
+                        count: 45,
+                        dict_slot: slot0,
+                        code: 3, // shared_url (+45)
+                    },
+                    CompactHashRecord {
+                        hash: 0x3003,
+                        count: 40,
+                        dict_slot: slot0,
+                        code: 4, // collide_x (40)
+                    },
+                    CompactHashRecord {
+                        hash: 0x3003,
+                        count: 50,
+                        dict_slot: slot0,
+                        code: 5, // collide_y (50)
+                    },
+                    CompactHashRecord {
+                        hash: 0x3004,
+                        count: 50,
+                        dict_slot: slot0,
+                        code: 1, // single_tie_a (50)
+                    },
+                ],
+            ),
+            (
+                1_u32,
+                vec![CompactHashRecord {
+                    hash: 0x3002,
+                    count: 45,
+                    dict_slot: slot1,
+                    code: 0, // shared_url (+45 = 90)
+                }],
+            ),
+        ];
+        table
+            .ingest_partition(&mixed_chunks, &mut table_res, 0, None)
+            .expect("ingest mixed");
+        let (mixed_asc, mixed_asc_res) = table
+            .resolve_exact_top_k(
+                &mixed_chunks,
+                &workers,
+                DictTopKSpec {
+                    limit: 3,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((false, false)),
+                },
+                None,
+                &pool,
+            )
+            .expect("resolve mixed ASC");
+        // "collide_y" (50) < "single_tie_a" (50) lexicographically, so ASC picks collide_y.
+        assert_eq!(
+            mixed_asc
+                .iter()
+                .map(|w| (String::from_utf8_lossy(&w.key_bytes).into_owned(), w.count))
+                .collect::<Vec<_>>(),
+            vec![
+                ("single_top".to_owned(), 100),
+                ("shared_url".to_owned(), 90),
+                ("collide_y".to_owned(), 50),
+            ]
+        );
+        drop(mixed_asc);
+        drop(mixed_asc_res);
+
+        let (mixed_desc, mixed_desc_res) = table
+            .resolve_exact_top_k(
+                &mixed_chunks,
+                &workers,
+                DictTopKSpec {
+                    limit: 3,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((true, false)),
+                },
+                None,
+                &pool,
+            )
+            .expect("resolve mixed DESC");
+        // DESC picks "single_tie_a" (50) over "collide_y" (50).
+        assert_eq!(
+            mixed_desc
+                .iter()
+                .map(|w| (String::from_utf8_lossy(&w.key_bytes).into_owned(), w.count))
+                .collect::<Vec<_>>(),
+            vec![
+                ("single_top".to_owned(), 100),
+                ("shared_url".to_owned(), 90),
+                ("single_tie_a".to_owned(), 50),
+            ]
+        );
+        drop(mixed_desc);
+        drop(mixed_desc_res);
+
+        drop(table);
+        drop(table_res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies that [`CompactFingerprintCollector::consume_live_codes_with_reservation`]
+    /// pre-sizes partition buffers in one pre-admitted step on a large dictionary
+    /// flush and settles `pool.reserved()` back to `0` on drop.
+    #[test]
+    fn compact_collector_presizes_partitions_on_large_flush() {
+        use super::CompactFingerprintCollector;
+        use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+        use crate::oracle::fused::memory::FusedReservation;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let num_parts = 8_usize;
+        let dict_len = 4_096_usize;
+
+        let strings: Vec<String> = (0..dict_len)
+            .map(|i| format!("https://example.test/p/{i}"))
+            .collect();
+        let refs: Vec<Option<&str>> = strings.iter().map(|s| Some(s.as_str())).collect();
+        let vbv = VarBinViewArray::from_iter_nullable_str(refs);
+        let validity = vbv
+            .validity()
+            .and_then(|v| v.execute_mask(vbv.len(), &mut ctx))
+            .expect("mask");
+        let slice = DictValuesSlice::VarBinView {
+            values: vbv,
+            validity,
+        };
+
+        let mut counter = SliceCodeCounter::default();
+        counter.prepare_for_dict(dict_len);
+        let codes: Vec<u32> = (0..u32::try_from(dict_len).expect("fits u32")).collect();
+        counter
+            .consume_tile(PrimitiveTile {
+                values: &codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("consume");
+
+        let aggs = vec![DictGroupAggKind::CountStar];
+        let mut collector = CompactFingerprintCollector::new(&aggs, num_parts);
+        let mut res = FusedReservation::new("presize_test", &pool);
+        collector
+            .consume_live_codes_with_reservation(slice, &counter, None, Some((&mut res, 0)))
+            .expect("flush into collector");
+
+        let (_reg, parts, null_cnt, has_null) = collector.into_parts();
+        assert_eq!(null_cnt, 0);
+        assert!(!has_null);
+        let total: usize = parts.iter().map(Vec::len).sum();
+        assert_eq!(total, dict_len);
+        // Every partition should have been pre-sized above the default 256 cap.
+        let expected_min_cap = (dict_len / num_parts) + (dict_len / num_parts) / 8;
+        for part in &parts {
+            assert!(
+                part.capacity() >= expected_min_cap,
+                "expected pre-sized capacity >= {expected_min_cap}, got {}",
+                part.capacity()
+            );
+        }
+
+        drop(parts);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
     }
 }

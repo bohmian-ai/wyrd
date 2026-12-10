@@ -84,10 +84,24 @@ const DISTINCT_SUB_BUCKETS: usize = 64;
 pub(crate) const DISTINCT_PARALLEL_THRESHOLD: usize = 512_000;
 
 /// Number of slots in one worker's L2-resident direct-mapped [`LocalDedupFront`]
-/// (power of two). Collisions simply overwrite the slot instead of permanently
-/// bypassing deduplication, so hot `(group_key, distinct_val)` repeats stay
-/// absorbed in `O(1)` while downstream exact dedup removes any emitted duplicates.
+/// (power of two). Collisions overwrite the slot in `O(1)`; after
+/// [`LOCAL_DEDUP_BYPASS_MISS_STREAK`] consecutive misses, the front enters
+/// adaptive bypass mode to avoid L2/L3 cache thrashing on high-cardinality
+/// streams and periodically re-probes every [`LOCAL_DEDUP_REPROBE_INTERVAL`]
+/// pairs so skewed runs re-engage automatically.
 const LOCAL_DEDUP_DIRECT_SLOTS: usize = 16_384;
+
+/// Consecutive misses in [`LocalDedupFront`] before entering adaptive bypass
+/// mode (zero table probes) on high-cardinality non-repeating streams.
+const LOCAL_DEDUP_BYPASS_MISS_STREAK: u32 = 512;
+
+/// Number of pairs skipped in [`LocalDedupFront`] bypass mode before re-opening
+/// a [`LOCAL_DEDUP_REPROBE_WINDOW`]-pair probe window to detect returning skew.
+const LOCAL_DEDUP_REPROBE_INTERVAL: u32 = 1_024;
+
+/// Number of consecutive probes allowed when exiting a bypass interval so a
+/// newly skewed working set can populate slots and hit before re-entering bypass.
+const LOCAL_DEDUP_REPROBE_WINDOW: u32 = 64;
 
 /// Maximum non-negative `i64` group key indexed directly by [`WorkerGroupTable`]'s
 /// dense small-integer lookup array before falling back to [`FlatTagTable`].
@@ -484,13 +498,20 @@ struct DirectDedupSlot<K: MergeGroupKey, V: DistinctValue> {
 ///
 /// Lazily allocates [`LOCAL_DEDUP_DIRECT_SLOTS`] slots on the first miss
 /// (strictly pre-admitted against `ingest_reservation`). Collisions overwrite
-/// the slot in `O(1)` rather than permanently bypassing, so hot duplicate
-/// `(group_key, distinct_val)` pairs continue to be absorbed on skewed or
-/// high-cardinality streams. Can only produce false negatives (never drops a
-/// distinct pair), and downstream exact dedup removes any emitted duplicates.
+/// the slot in `O(1)`. After [`LOCAL_DEDUP_BYPASS_MISS_STREAK`] consecutive
+/// misses, enters adaptive bypass mode for [`LOCAL_DEDUP_REPROBE_INTERVAL`]
+/// pairs (skipping hashing and table probes completely) before re-opening a
+/// [`LOCAL_DEDUP_REPROBE_WINDOW`]-pair probe window so skewed runs re-engage
+/// automatically. Can only produce false negatives (never drops a distinct
+/// pair), and downstream exact dedup removes any emitted duplicates.
 struct LocalDedupFront<K: MergeGroupKey, V: DistinctValue> {
     /// Lazily allocated direct-mapped table (`0` or [`LOCAL_DEDUP_DIRECT_SLOTS`]).
     slots: Vec<DirectDedupSlot<K, V>>,
+    /// Consecutive misses since the last hit (triggers bypass at
+    /// [`LOCAL_DEDUP_BYPASS_MISS_STREAK`]).
+    miss_streak: u32,
+    /// Remaining pairs to skip probing while in adaptive bypass mode (`0` when active).
+    bypass_remaining: u32,
     /// Number of non-adjacent duplicate pairs absorbed before SWWC scatter.
     #[cfg(test)]
     hits: usize,
@@ -500,6 +521,10 @@ struct LocalDedupFront<K: MergeGroupKey, V: DistinctValue> {
     /// Number of direct-mapped slot overwrites on hash collision.
     #[cfg(test)]
     evictions: usize,
+    /// Number of pairs that completely skipped hashing and probing because
+    /// adaptive bypass mode was active.
+    #[cfg(test)]
+    probes_skipped: usize,
 }
 
 impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
@@ -509,12 +534,16 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
     fn new() -> Self {
         Self {
             slots: Vec::new(),
+            miss_streak: 0,
+            bypass_remaining: 0,
             #[cfg(test)]
             hits: 0,
             #[cfg(test)]
             occupied: 0,
             #[cfg(test)]
             evictions: 0,
+            #[cfg(test)]
+            probes_skipped: 0,
         }
     }
 
@@ -523,10 +552,14 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
     /// `pending_block_bytes` against `budget` BEFORE allocating so a boundary OOM
     /// leaves both the front and downstream stream unallocated.
     ///
+    /// When adaptive bypass mode is active (`bypass_remaining > 0`), skips
+    /// pair hashing and table probing completely in `O(1)` and re-opens a
+    /// [`LOCAL_DEDUP_REPROBE_WINDOW`]-pair probe window once the interval expires.
+    ///
     /// - Returns `Ok(true)` if the pair is a duplicate absorbed by the front
     ///   (caller must skip SWWC scatter).
-    /// - Returns `Ok(false)` on a miss or collision after updating the slot
-    ///   (caller must emit the pair to SWWC scatter).
+    /// - Returns `Ok(false)` on a bypass, miss, or collision after updating the
+    ///   slot (caller must emit the pair to SWWC scatter).
     ///
     /// # Errors
     ///
@@ -546,6 +579,18 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
         budget: Option<&mut IngestBudget<'_>>,
         pending_block_bytes: usize,
     ) -> DataFusionResult<bool> {
+        if self.bypass_remaining > 0 {
+            self.bypass_remaining -= 1;
+            #[cfg(test)]
+            {
+                self.probes_skipped = self.probes_skipped.saturating_add(1);
+            }
+            if self.bypass_remaining == 0 {
+                self.miss_streak = LOCAL_DEDUP_BYPASS_MISS_STREAK - LOCAL_DEDUP_REPROBE_WINDOW;
+            }
+            return Ok(false);
+        }
+
         let (group_key, group_hash) = group;
         let (val, val_hash) = value;
         let ph = mix_u64(group_hash ^ val_hash.rotate_left(23).wrapping_add(0x9e37_79b9_7f4a_7c15));
@@ -581,6 +626,7 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
                 key: group_key,
                 val,
             };
+            self.miss_streak = 1;
             #[cfg(test)]
             {
                 self.occupied = 1;
@@ -591,6 +637,7 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
         let slot = &mut self.slots[slot_idx];
         if slot.hash == nz_hash && slot.key.eq_key(group_key, arena) && slot.val.eq_val(val, arena)
         {
+            self.miss_streak = 0;
             #[cfg(test)]
             {
                 self.hits = self.hits.saturating_add(1);
@@ -611,12 +658,18 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
             key: group_key,
             val,
         };
+        self.miss_streak = self.miss_streak.saturating_add(1);
+        if self.miss_streak >= LOCAL_DEDUP_BYPASS_MISS_STREAK {
+            self.bypass_remaining = LOCAL_DEDUP_REPROBE_INTERVAL;
+        }
         Ok(false)
     }
 
     /// Drops all heap buffers retained by this dedup front before merge starts.
     fn release(&mut self) {
         self.slots = Vec::new();
+        self.miss_streak = 0;
+        self.bypass_remaining = 0;
     }
 
     /// Estimates heap bytes currently retained by this dedup front.
@@ -737,15 +790,47 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
         stream: &mut DistinctWorkerStream<K, V>,
         budget: &mut IngestBudget<'_>,
     ) -> DataFusionResult<()> {
-        let (group_key, group_hash) = group;
-        let (val, val_hash) = value;
+        let (group_key, _) = group;
+        let (val, _) = value;
         if let Some((lk, lv)) = self.staged_last
             && lk.eq_key(group_key, arena)
             && lv.eq_val(val, arena)
         {
             return Ok(());
         }
+        self.try_push_skip_last(group, value, arena, stream, budget)?;
+        self.staged_last = Some((group_key, val));
+        Ok(())
+    }
 
+    /// Stages `(group_key, val)` into `stream`'s SWWC buffer after checking
+    /// `LocalDedupFront`, skipping the 1-register consecutive-run comparison
+    /// when the caller has already performed a cheaper integer-key adjacent
+    /// check (e.g. `(dict_code, primitive_val)`). Callers must update
+    /// [`Self::set_staged_last`] with the last pushed pair before
+    /// [`Self::try_flush`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if rolling a new
+    /// 8,192-pair block or lazily allocating `LocalDedupFront` exceeds the
+    /// query memory pool.
+    ///
+    /// # Panics
+    ///
+    /// Never panics because `DISTINCT_PARTITIONS` and `DISTINCT_SWWC_BURST`
+    /// are compile-time constants fitting in `usize` and `u8`.
+    #[inline]
+    fn try_push_skip_last(
+        &mut self,
+        group: (K, u64),
+        value: (V, u64),
+        arena: &ByteArena,
+        stream: &mut DistinctWorkerStream<K, V>,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<()> {
+        let (group_key, group_hash) = group;
+        let (val, val_hash) = value;
         let part_hash = if stream.is_global {
             val_hash
         } else {
@@ -772,7 +857,6 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
             Some(budget),
             pending_block_bytes,
         )? {
-            self.staged_last = Some((group_key, val));
             return Ok(());
         }
 
@@ -783,8 +867,16 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
         } else {
             self.lens[part_idx] = u8::try_from(cur + 1).expect("burst fits in u8");
         }
-        self.staged_last = Some((group_key, val));
         Ok(())
+    }
+
+    /// Updates the staged 1-register consecutive-run cache prior to
+    /// [`Self::try_flush`].
+    #[inline]
+    fn set_staged_last(&mut self, last: Option<(K, V)>) {
+        if last.is_some() {
+            self.staged_last = last;
+        }
     }
 
     /// Flushes all partial-burst remainders into `stream`, pre-admitting any
@@ -1285,8 +1377,8 @@ impl<K: MergeGroupKey> LocalGroupCounts<K> {
     }
 }
 
-/// Reusable deduplication scratch owning the open-addressed pair table,
-/// distinct-pair vectors, and per-bucket hash buffer.
+/// Reusable deduplication scratch owning the open-addressed pair table and
+/// distinct-pair vectors.
 struct DistinctDedupScratch<K: MergeGroupKey, V: DistinctValue> {
     /// Open-addressed hash table mapping `table_hash(pair_hash)` to index in `seen`.
     table: FlatTagTable<u32>,
@@ -1294,8 +1386,6 @@ struct DistinctDedupScratch<K: MergeGroupKey, V: DistinctValue> {
     seen: Vec<(K, V)>,
     /// Optional 64-bit pair hashes parallel to `seen`.
     seen_hashes: Vec<u64>,
-    /// Reusable precomputed hashes for 8-ahead prefetching.
-    hashes: Vec<u64>,
 }
 
 impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
@@ -1305,7 +1395,6 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
             table: FlatTagTable::new(),
             seen: Vec::new(),
             seen_hashes: Vec::new(),
-            hashes: Vec::new(),
         }
     }
 
@@ -1336,7 +1425,6 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
             } else {
                 Vec::new()
             },
-            hashes: Vec::new(),
         }
     }
 
@@ -1345,7 +1433,6 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
         self.table.clear();
         self.seen.clear();
         self.seen_hashes.clear();
-        self.hashes.clear();
     }
 
     /// Estimates heap bytes currently retained by this scratch owner.
@@ -1355,7 +1442,6 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
             .allocation_size()
             .saturating_add(self.seen.capacity().saturating_mul(size_of::<(K, V)>()))
             .saturating_add(self.seen_hashes.capacity().saturating_mul(size_of::<u64>()))
-            .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
     }
 
     /// Estimates `(table_peak, vec_growth)` if inserting one new pair triggers
@@ -1465,9 +1551,11 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
         Ok(inserted)
     }
 
-    /// Deduplicates one sub-bucket slice `bucket` into `on_new_pair`,
-    /// strictly pre-admitting hash-buffer, pair-table, and callback growth via
-    /// `try_grow_to` before allocating, and checking `cancel` every 4,096 pairs.
+    /// Deduplicates one sub-bucket slice `bucket` into `on_new_pair` in a
+    /// single pass, fusing pair hashing with an 8-entry stack prefetch ring
+    /// (zero auxiliary hash vector allocation), strictly pre-admitting
+    /// pair-table and callback growth via `try_grow_to` before allocating, and
+    /// checking `cancel` every 4,096 pairs.
     ///
     /// # Errors
     ///
@@ -1488,42 +1576,36 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
         cancel: Option<&CancellationToken>,
         mut on_new_pair: impl FnMut(K, V, &mut TrackedReservation, usize) -> DataFusionResult<usize>,
     ) -> DataFusionResult<()> {
+        const PREFETCH_DIST: usize = 8;
+
         self.reset();
         let mut live_extra = initial_extra;
-        let extra_hash_bytes = bucket
-            .len()
-            .saturating_sub(self.hashes.capacity())
-            .saturating_mul(size_of::<u64>());
-        if extra_hash_bytes > 0 {
-            tracked.try_grow_to(
-                base_bytes
-                    .saturating_add(live_extra)
-                    .saturating_add(self.allocated_bytes())
-                    .saturating_add(extra_hash_bytes),
-            )?;
-            self.hashes.reserve_exact(bucket.len());
-        }
-        for (i, &(k, v)) in bucket.iter().enumerate() {
-            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            self.hashes.push(pair_hash(k, v, arena, hasher));
-        }
-
         let mut prev_alloc = base_bytes
             .saturating_add(live_extra)
             .saturating_add(self.allocated_bytes());
         tracked.try_grow_to(prev_alloc)?;
 
+        let mut hash_ring = [0u64; PREFETCH_DIST];
+        let prime = bucket.len().min(PREFETCH_DIST);
+        for (slot, &(k, v)) in hash_ring[..prime].iter_mut().zip(bucket[..prime].iter()) {
+            let h = pair_hash(k, v, arena, hasher);
+            *slot = h;
+            self.table.prefetch(table_hash(h));
+        }
+
         for (i, &(k, v)) in bucket.iter().enumerate() {
             if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            if i + 8 < self.hashes.len() {
-                self.table.prefetch(table_hash(self.hashes[i + 8]));
-                prefetch_slice_element(bucket, i + 8);
+            let ring_idx = i & (PREFETCH_DIST - 1);
+            let h = hash_ring[ring_idx];
+            if i + PREFETCH_DIST < bucket.len() {
+                let (fk, fv) = bucket[i + PREFETCH_DIST];
+                let fh = pair_hash(fk, fv, arena, hasher);
+                hash_ring[ring_idx] = fh;
+                self.table.prefetch(table_hash(fh));
+                prefetch_slice_element(bucket, i + PREFETCH_DIST);
             }
-            let h = self.hashes[i];
             let pair_base = base_bytes.saturating_add(live_extra);
             if self.try_insert_pair(k, v, h, arena, hasher, tracked, pair_base)? {
                 let base_plus_dedup = base_bytes.saturating_add(self.allocated_bytes());
@@ -2052,20 +2134,19 @@ fn scatter_into_dedup_sub_buckets<K: MergeGroupKey, V: DistinctValue>(
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
     let mut counts = [0usize; DISTINCT_SUB_BUCKETS];
+    let sb_shift = DISTINCT_PARTITIONS.trailing_zeros();
+    let sb_mask = (DISTINCT_SUB_BUCKETS - 1) as u64;
     for chunk in &chunks {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        for (i, &(k, v)) in chunk.iter().enumerate() {
-            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+        for slice in chunk.chunks(4_096) {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            let h = pair_hash(k, v, arena, hasher);
-            let sb = usize::try_from(
-                (h >> DISTINCT_PARTITIONS.trailing_zeros()) & ((DISTINCT_SUB_BUCKETS - 1) as u64),
-            )
-            .expect("sub-bucket index fits in usize");
-            counts[sb] += 1;
+            for &(k, v) in slice {
+                let h = pair_hash(k, v, arena, hasher);
+                let sb = usize::try_from((h >> sb_shift) & sb_mask)
+                    .expect("sub-bucket index fits in usize");
+                counts[sb] += 1;
+            }
         }
     }
 
@@ -2088,22 +2169,20 @@ fn scatter_into_dedup_sub_buckets<K: MergeGroupKey, V: DistinctValue>(
     tracked.sync(sb_bytes)?;
 
     for chunk in chunks.drain(..) {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
         let freed = chunk.capacity().saturating_mul(size_of::<(K, V)>());
-        for (i, (k, v)) in chunk.into_iter().enumerate() {
-            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+        for slice in chunk.chunks(4_096) {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            let h = pair_hash(k, v, arena, hasher);
-            let sb = usize::try_from(
-                (h >> DISTINCT_PARTITIONS.trailing_zeros()) & ((DISTINCT_SUB_BUCKETS - 1) as u64),
-            )
-            .expect("sub-bucket index fits in usize");
-            debug_assert!(sub_buckets[sb].len() < sub_buckets[sb].capacity());
-            sub_buckets[sb].push((k, v));
+            for &(k, v) in slice {
+                let h = pair_hash(k, v, arena, hasher);
+                let sb = usize::try_from((h >> sb_shift) & sb_mask)
+                    .expect("sub-bucket index fits in usize");
+                debug_assert!(sub_buckets[sb].len() < sub_buckets[sb].capacity());
+                sub_buckets[sb].push((k, v));
+            }
         }
+        drop(chunk);
         if let Some(p1) = ingest_res {
             p1.release(freed);
         }
@@ -2440,6 +2519,17 @@ impl<K: MergeGroupKey> TypedDistinctStream<K> {
             Self::I64(s) => s.dedup_front.hits,
             Self::U64(s) => s.dedup_front.hits,
             Self::Bytes(s) => s.dedup_front.hits,
+        }
+    }
+
+    /// Returns total pairs that bypassed [`LocalDedupFront`] hashing and probing.
+    #[cfg(test)]
+    fn dedup_front_probes_skipped(&self) -> usize {
+        match self {
+            Self::I32(s) => s.dedup_front.probes_skipped,
+            Self::I64(s) => s.dedup_front.probes_skipped,
+            Self::U64(s) => s.dedup_front.probes_skipped,
+            Self::Bytes(s) => s.dedup_front.probes_skipped,
         }
     }
 
@@ -4635,6 +4725,27 @@ impl FusedDistinctAggregator {
             DistinctStreamSet::Grouped { streams, .. } => streams
                 .iter()
                 .map(TypedDistinctStream::dedup_front_hits)
+                .sum(),
+        }
+    }
+
+    /// Returns total pairs that bypassed [`LocalDedupFront`] hashing and probing
+    /// across all distinct streams.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn total_dedup_front_probes_skipped(&self) -> usize {
+        match &self.stream_set {
+            DistinctStreamSet::Global { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_probes_skipped)
+                .sum(),
+            DistinctStreamSet::GroupedInt64 { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_probes_skipped)
+                .sum(),
+            DistinctStreamSet::Grouped { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_probes_skipped)
                 .sum(),
         }
     }
@@ -7516,7 +7627,6 @@ fn ingest_dict_grouped_single_prim_distinct(
         ($dict:expr, $codes:expr) => {{
             dict_cache.try_bind($dict, budget)?;
             let flat = $dict.flat();
-            let flat_len = flat.len();
             let entry_hashes = $dict.entry_hashes();
             let code_vals = &$codes.values[..num_rows];
 
@@ -7524,14 +7634,9 @@ fn ingest_dict_grouped_single_prim_distinct(
                 TypedDistinctStream::I64(s) => {
                     let mut stage = DistinctSwwcStage::from_stream(s);
                     if matches!($codes.validity, TileValidity::AllValid) {
-                        let max_code = code_vals.iter().copied().fold(0, |a, b| a.max(b));
-                        if !matches!(usize::try_from(max_code), Ok(m) if m < flat_len) {
-                            return Err(DataFusionError::Internal(format!(
-                                "dictionary code {max_code} out of bounds for flat dict len={flat_len}"
-                            )));
-                        }
                         if let Some(vals) = d_col.as_contiguous_i64_slice(num_rows) {
                             let mut prev: Option<(u32, i64)> = None;
+                            let mut last_pushed: Option<(FusedGroupKey, i64)> = None;
                             for (&raw_code, &val) in code_vals.iter().zip(vals.iter()) {
                                 let code = u32::from(raw_code);
                                 if prev == Some((code, val)) {
@@ -7542,6 +7647,7 @@ fn ingest_dict_grouped_single_prim_distinct(
                                     }
                                     continue;
                                 }
+                                let is_first = prev.is_none();
                                 prev = Some((code, val));
                                 let interned = dict_cache.resolve_or_intern(
                                     flat,
@@ -7551,20 +7657,34 @@ fn ingest_dict_grouped_single_prim_distinct(
                                     hasher,
                                     budget,
                                 )?;
+                                let gk = FusedGroupKey::Str(Some(interned));
                                 let vh = mix_u64(val.cast_unsigned());
-                                stage.try_push(
-                                    (FusedGroupKey::Str(Some(interned)), interned.hash),
-                                    (val, vh),
-                                    arena,
-                                    s,
-                                    budget,
-                                )?;
+                                if is_first {
+                                    stage.try_push(
+                                        (gk, interned.hash),
+                                        (val, vh),
+                                        arena,
+                                        s,
+                                        budget,
+                                    )?;
+                                } else {
+                                    stage.try_push_skip_last(
+                                        (gk, interned.hash),
+                                        (val, vh),
+                                        arena,
+                                        s,
+                                        budget,
+                                    )?;
+                                }
+                                last_pushed = Some((gk, val));
                             }
+                            stage.set_staged_last(last_pushed);
                             stage.try_flush(s, budget)?;
                             return Ok(());
                         }
                         if let Some(vals) = d_col.as_contiguous_i32_slice(num_rows) {
                             let mut prev: Option<(u32, i64)> = None;
+                            let mut last_pushed: Option<(FusedGroupKey, i64)> = None;
                             for (&raw_code, &raw_val) in code_vals.iter().zip(vals.iter()) {
                                 let code = u32::from(raw_code);
                                 let val = i64::from(raw_val);
@@ -7576,6 +7696,7 @@ fn ingest_dict_grouped_single_prim_distinct(
                                     }
                                     continue;
                                 }
+                                let is_first = prev.is_none();
                                 prev = Some((code, val));
                                 let interned = dict_cache.resolve_or_intern(
                                     flat,
@@ -7585,15 +7706,28 @@ fn ingest_dict_grouped_single_prim_distinct(
                                     hasher,
                                     budget,
                                 )?;
+                                let gk = FusedGroupKey::Str(Some(interned));
                                 let vh = mix_u64(val.cast_unsigned());
-                                stage.try_push(
-                                    (FusedGroupKey::Str(Some(interned)), interned.hash),
-                                    (val, vh),
-                                    arena,
-                                    s,
-                                    budget,
-                                )?;
+                                if is_first {
+                                    stage.try_push(
+                                        (gk, interned.hash),
+                                        (val, vh),
+                                        arena,
+                                        s,
+                                        budget,
+                                    )?;
+                                } else {
+                                    stage.try_push_skip_last(
+                                        (gk, interned.hash),
+                                        (val, vh),
+                                        arena,
+                                        s,
+                                        budget,
+                                    )?;
+                                }
+                                last_pushed = Some((gk, val));
                             }
+                            stage.set_staged_last(last_pushed);
                             stage.try_flush(s, budget)?;
                             return Ok(());
                         }
@@ -7644,13 +7778,8 @@ fn ingest_dict_grouped_single_prim_distinct(
                     if matches!($codes.validity, TileValidity::AllValid)
                         && let Some(vals) = d_col.as_contiguous_i32_slice(num_rows)
                     {
-                        let max_code = code_vals.iter().copied().fold(0, |a, b| a.max(b));
-                        if !matches!(usize::try_from(max_code), Ok(m) if m < flat_len) {
-                            return Err(DataFusionError::Internal(format!(
-                                "dictionary code {max_code} out of bounds for flat dict len={flat_len}"
-                            )));
-                        }
                         let mut prev: Option<(u32, i32)> = None;
+                        let mut last_pushed: Option<(FusedGroupKey, i32)> = None;
                         for (&raw_code, &val) in code_vals.iter().zip(vals.iter()) {
                             let code = u32::from(raw_code);
                             if prev == Some((code, val)) {
@@ -7661,6 +7790,7 @@ fn ingest_dict_grouped_single_prim_distinct(
                                 }
                                 continue;
                             }
+                            let is_first = prev.is_none();
                             prev = Some((code, val));
                             let interned = dict_cache.resolve_or_intern(
                                 flat,
@@ -7670,15 +7800,22 @@ fn ingest_dict_grouped_single_prim_distinct(
                                 hasher,
                                 budget,
                             )?;
+                            let gk = FusedGroupKey::Str(Some(interned));
                             let vh = mix_u64(u64::from(val.cast_unsigned()));
-                            stage.try_push(
-                                (FusedGroupKey::Str(Some(interned)), interned.hash),
-                                (val, vh),
-                                arena,
-                                s,
-                                budget,
-                            )?;
+                            if is_first {
+                                stage.try_push((gk, interned.hash), (val, vh), arena, s, budget)?;
+                            } else {
+                                stage.try_push_skip_last(
+                                    (gk, interned.hash),
+                                    (val, vh),
+                                    arena,
+                                    s,
+                                    budget,
+                                )?;
+                            }
+                            last_pushed = Some((gk, val));
                         }
+                        stage.set_staged_last(last_pushed);
                         stage.try_flush(s, budget)?;
                         return Ok(());
                     }
@@ -13388,5 +13525,120 @@ mod tests {
         assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
         drop(d_agg);
         assert_eq!(dict_pool.reserved(), 0);
+    }
+
+    /// Proves [`LocalDedupFront`] enters adaptive bypass after consecutive misses
+    /// on a high-cardinality non-repeating stream (skipping table probes), then
+    /// automatically re-engages via periodic re-probing when a subsequent skewed
+    /// run arrives, while preserving exact distinct counts and zero leaked memory.
+    #[test]
+    fn local_dedup_front_adaptive_bypass_skips_thrashing_and_reengages_on_skew() {
+        use std::collections::{HashMap, HashSet};
+
+        use arrow::array::ArrayRef;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let spec = FusedDistinctSpec {
+            group_col: Some((0, DataType::Int64)),
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                data_type: DataType::Int64,
+                val_kind: DistinctValKind::I64,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+
+        let mut agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
+        let mut expected: HashMap<i64, HashSet<i64>> = HashMap::new();
+
+        // Phase 1: 20,000 unique non-repeating pairs -> must trigger adaptive bypass.
+        let high_card_n = 20_000usize;
+        let hc_grps: Vec<i64> = (0..high_card_n)
+            .map(|i| i64::try_from(i % 16).expect("fits"))
+            .collect();
+        let hc_vals: Vec<i64> = (0..high_card_n)
+            .map(|i| i64::try_from(i).expect("fits"))
+            .collect();
+        for (&g, &v) in hc_grps.iter().zip(hc_vals.iter()) {
+            expected.entry(g).or_default().insert(v);
+        }
+        let hc_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(hc_grps)) as ArrayRef,
+                Arc::new(Int64Array::from(hc_vals)) as ArrayRef,
+            ],
+        )
+        .expect("hc batch");
+        agg.ingest_batch(&hc_batch).expect("ingest high-card phase");
+
+        let skipped_after_hc = agg.total_dedup_front_probes_skipped();
+        assert!(
+            skipped_after_hc > high_card_n * 8 / 10,
+            "adaptive bypass must skip >80% of probes on non-repeating pairs (skipped={skipped_after_hc}/{high_card_n})"
+        );
+        assert_eq!(
+            agg.total_dedup_front_hits(),
+            0,
+            "non-repeating stream must produce zero dedup front hits"
+        );
+
+        // Phase 2: skewed run of brand-new repeating pairs (interleaved so the
+        // 1-register consecutive-run cache misses and only LocalDedupFront can absorb).
+        let skew_n = 6_000usize;
+        let skew_grps: Vec<i64> = (0..skew_n)
+            .map(|i| i64::try_from(i % 8).expect("fits"))
+            .collect();
+        let skew_vals: Vec<i64> = (0..skew_n)
+            .map(|i| 1_000_000 + i64::try_from(i % 16).expect("fits"))
+            .collect();
+        for (&g, &v) in skew_grps.iter().zip(skew_vals.iter()) {
+            expected.entry(g).or_default().insert(v);
+        }
+        let skew_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(skew_grps)) as ArrayRef,
+                Arc::new(Int64Array::from(skew_vals)) as ArrayRef,
+            ],
+        )
+        .expect("skew batch");
+        agg.ingest_batch(&skew_batch).expect("ingest skewed phase");
+
+        let hits_after_skew = agg.total_dedup_front_hits();
+        assert!(
+            hits_after_skew
+                >= skew_n
+                    - usize::try_from(super::LOCAL_DEDUP_REPROBE_INTERVAL).expect("fits")
+                    - 64,
+            "periodic re-probing must re-engage local dedup on returning skew (hits={hits_after_skew})"
+        );
+
+        let out = agg.finish_final().expect("finish");
+        let g_col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("g");
+        let d_col = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("d");
+        assert_eq!(out.num_rows(), expected.len());
+        for r in 0..out.num_rows() {
+            let g = g_col.value(r);
+            assert_eq!(
+                d_col.value(r),
+                i64::try_from(expected[&g].len()).expect("fits"),
+                "exact distinct count mismatch for group {g}"
+            );
+        }
+        assert_eq!(pool.reserved(), 0);
     }
 }

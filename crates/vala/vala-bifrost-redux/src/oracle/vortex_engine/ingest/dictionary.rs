@@ -122,6 +122,161 @@ enum DirectAggSource {
     },
 }
 
+/// Borrowed per-segment typed reader for direct-compacted streaming
+/// aggregation, hoisting `PrimitiveArray` slice extraction and validity checks
+/// out of the per-row inner loop.
+enum DirectAggReader<'a> {
+    /// `COUNT(*)` / `COUNT(1)` or all-valid `COUNT(col)`.
+    CountAllValid,
+    /// `COUNT(col)` with a non-trivial validity mask.
+    CountMasked(&'a Mask),
+    /// All-valid `AVG` over an `i32` dictionary slice.
+    AvgI32(&'a [i32]),
+    /// All-valid `AVG` over a `u32` dictionary slice.
+    AvgU32(&'a [u32]),
+    /// All-valid `AVG` over an `i64` dictionary slice.
+    AvgI64(&'a [i64]),
+    /// All-valid `AVG` over a `u64` dictionary slice.
+    AvgU64(&'a [u64]),
+    /// All-valid `AVG` over an `f64` dictionary slice.
+    AvgF64(&'a [f64]),
+    /// Fallback `AVG` for masked or narrower primitive dictionaries.
+    AvgGeneric(&'a PrimitiveArray, Option<&'a Mask>),
+    /// All-valid float `SUM` over an `i32` dictionary slice.
+    SumF64I32(&'a [i32]),
+    /// All-valid float `SUM` over a `u32` dictionary slice.
+    SumF64U32(&'a [u32]),
+    /// All-valid float `SUM` over an `f64` dictionary slice.
+    SumF64F64(&'a [f64]),
+    /// All-valid signed-int `SUM` over an `i32` dictionary slice.
+    SumI64I32(&'a [i32]),
+    /// All-valid signed-int `SUM` over a `u32` dictionary slice.
+    SumI64U32(&'a [u32]),
+    /// All-valid signed-int `SUM` over an `i64` dictionary slice.
+    SumI64I64(&'a [i64]),
+    /// All-valid unsigned-int `SUM` over a `u32` dictionary slice.
+    SumU64U32(&'a [u32]),
+    /// All-valid unsigned-int `SUM` over a `u64` dictionary slice.
+    SumU64U64(&'a [u64]),
+    /// Fallback `SUM` for masked or narrower primitive dictionaries.
+    SumGeneric(&'a PrimitiveArray, Option<&'a Mask>, &'a DataType),
+    /// `MIN(col)` over a sorted [`RetainedFlatDict`], storing `bytes_agg_idx`.
+    SortedFlatMin(usize),
+    /// `MAX(col)` over a sorted [`RetainedFlatDict`], storing `bytes_agg_idx`.
+    SortedFlatMax(usize),
+}
+
+impl DirectAggSource {
+    /// Borrows a per-segment typed [`DirectAggReader`] sliced to `remap_len`
+    /// when all-valid so LLVM can elide per-row slice bounds checks alongside
+    /// `remap[raw_code]`.
+    fn as_reader(&self, remap_len: usize) -> DirectAggReader<'_> {
+        match self {
+            Self::CountStar | Self::Count { validity: None } => DirectAggReader::CountAllValid,
+            Self::Count {
+                validity: Some(mask),
+            } => DirectAggReader::CountMasked(mask),
+            Self::Avg { values, validity } => {
+                if validity.is_none() && values.len() >= remap_len {
+                    match values.ptype() {
+                        PType::I32 => {
+                            DirectAggReader::AvgI32(&values.as_slice::<i32>()[..remap_len])
+                        }
+                        PType::U32 => {
+                            DirectAggReader::AvgU32(&values.as_slice::<u32>()[..remap_len])
+                        }
+                        PType::I64 => {
+                            DirectAggReader::AvgI64(&values.as_slice::<i64>()[..remap_len])
+                        }
+                        PType::U64 => {
+                            DirectAggReader::AvgU64(&values.as_slice::<u64>()[..remap_len])
+                        }
+                        PType::F64 => {
+                            DirectAggReader::AvgF64(&values.as_slice::<f64>()[..remap_len])
+                        }
+                        _ => DirectAggReader::AvgGeneric(values, None),
+                    }
+                } else {
+                    DirectAggReader::AvgGeneric(values, validity.as_ref())
+                }
+            }
+            Self::Sum {
+                values,
+                validity,
+                output_type,
+            } => {
+                if validity.is_none() && values.len() >= remap_len {
+                    match output_type {
+                        DataType::Float32 | DataType::Float64 => match values.ptype() {
+                            PType::I32 => {
+                                DirectAggReader::SumF64I32(&values.as_slice::<i32>()[..remap_len])
+                            }
+                            PType::U32 => {
+                                DirectAggReader::SumF64U32(&values.as_slice::<u32>()[..remap_len])
+                            }
+                            PType::F64 => {
+                                DirectAggReader::SumF64F64(&values.as_slice::<f64>()[..remap_len])
+                            }
+                            _ => DirectAggReader::SumGeneric(values, None, output_type),
+                        },
+                        DataType::UInt64 => match values.ptype() {
+                            PType::U32 => {
+                                DirectAggReader::SumU64U32(&values.as_slice::<u32>()[..remap_len])
+                            }
+                            PType::U64 => {
+                                DirectAggReader::SumU64U64(&values.as_slice::<u64>()[..remap_len])
+                            }
+                            _ => DirectAggReader::SumGeneric(values, None, output_type),
+                        },
+                        _ => match values.ptype() {
+                            PType::I32 => {
+                                DirectAggReader::SumI64I32(&values.as_slice::<i32>()[..remap_len])
+                            }
+                            PType::U32 => {
+                                DirectAggReader::SumI64U32(&values.as_slice::<u32>()[..remap_len])
+                            }
+                            PType::I64 => {
+                                DirectAggReader::SumI64I64(&values.as_slice::<i64>()[..remap_len])
+                            }
+                            _ => DirectAggReader::SumGeneric(values, None, output_type),
+                        },
+                    }
+                } else {
+                    DirectAggReader::SumGeneric(values, validity.as_ref(), output_type)
+                }
+            }
+            Self::SortedFlatBytes {
+                is_min: true,
+                bytes_agg_idx,
+            } => DirectAggReader::SortedFlatMin(*bytes_agg_idx),
+            Self::SortedFlatBytes {
+                is_min: false,
+                bytes_agg_idx,
+            } => DirectAggReader::SortedFlatMax(*bytes_agg_idx),
+        }
+    }
+}
+
+/// Cold first-touch initializer for a compacted group slot in direct-compacted
+/// streaming mode.
+#[cold]
+#[inline(never)]
+fn init_direct_slot(
+    cid_opt: Option<u32>,
+    aggs: &[AggKind],
+    active_cids: &mut Vec<u32>,
+    row_accs: &mut [AccSlot],
+    row_best: &mut [u32],
+) {
+    if let Some(cid) = cid_opt {
+        active_cids.push(cid);
+    }
+    for (acc, kind) in row_accs.iter_mut().zip(aggs.iter()) {
+        *acc = AccSlot::init(kind);
+    }
+    row_best.fill(u32::MAX);
+}
+
 /// Reads element `idx` of a supported primitive dictionary as `f64`.
 #[inline]
 fn read_prim_dict_f64(values: &PrimitiveArray, idx: usize) -> f64 {
@@ -372,8 +527,7 @@ impl PendingDictTarget {
         key_values: &vortex::array::ArrayRef,
         key_compacted: Option<&CompactedDict>,
         is_count_star_only: bool,
-        direct_compacted: bool,
-        num_direct_bytes_aggs: usize,
+        direct_bytes_aggs: Option<usize>,
         aggs: &[AggKind],
         seg: &DecodedSegment,
     ) -> Self {
@@ -395,6 +549,10 @@ impl PendingDictTarget {
                 agg_flat_ptrs.push(flat_ptr);
             }
         }
+        let (direct_compacted, num_direct_bytes_aggs) = match direct_bytes_aggs {
+            Some(num_bytes) => (true, num_bytes),
+            None => (false, 0),
+        };
         Self {
             key_values: key_values.clone(),
             key_flat_ptr: extract_flat_dict_ptr(key_values),
@@ -634,6 +792,10 @@ impl PendingDictPreAgg {
             && let Some((direct_sources, num_bytes_aggs)) =
                 prepare_direct_compacted_sources(aggs, seg, scratch)?
         {
+            if !same_target {
+                debug_assert!(self.active_codes.is_empty());
+                debug_assert!(self.active_cids.is_empty());
+            }
             let unique_len = comp.unique_values.len();
             let total_slots = unique_len.saturating_add(1);
             let num_aggs = aggs.len();
@@ -692,18 +854,26 @@ impl PendingDictPreAgg {
                     values,
                     Some(comp),
                     false,
-                    true,
-                    num_bytes_aggs,
+                    Some(num_bytes_aggs),
                     aggs,
                     seg,
                 ));
             }
 
             let remap = comp.remap.as_slice();
-            let direct_active_flags = &mut self.direct_active_flags;
+            assert!(
+                u32::try_from(remap.len()).is_ok(),
+                "compacted dictionary remap length fits in u32"
+            );
+            let readers: Vec<DirectAggReader<'_>> = direct_sources
+                .iter()
+                .map(|src| src.as_reader(remap.len()))
+                .collect();
+
+            let active_flags = &mut self.direct_active_flags[..total_slots];
             let active_cids = &mut self.active_cids;
-            let direct_accs = &mut self.direct_accs;
-            let direct_best_codes = &mut self.direct_best_codes;
+            let direct_accs = &mut self.direct_accs[..needed_accs];
+            let direct_best_codes = &mut self.direct_best_codes[..needed_best];
 
             let mut absorb_row = |raw_code: usize| {
                 let cid = remap[raw_code];
@@ -714,44 +884,83 @@ impl PendingDictPreAgg {
                 };
                 let base = slot * num_aggs;
                 let bbase = slot * num_bytes_aggs;
-                if direct_active_flags[slot] == 0 {
-                    direct_active_flags[slot] = 1;
-                    if slot < unique_len {
-                        active_cids.push(cid);
-                    }
-                    for (ai, kind) in aggs.iter().enumerate() {
-                        direct_accs[base + ai] = AccSlot::init(kind);
-                    }
-                    for bi in 0..num_bytes_aggs {
-                        direct_best_codes[bbase + bi] = u32::MAX;
-                    }
+                let row_accs = &mut direct_accs[base..base + num_aggs];
+                let row_best = &mut direct_best_codes[bbase..bbase + num_bytes_aggs];
+                if active_flags[slot] == 0 {
+                    active_flags[slot] = 1;
+                    init_direct_slot(
+                        (slot < unique_len).then_some(cid),
+                        aggs,
+                        active_cids,
+                        row_accs,
+                        row_best,
+                    );
                 }
-                let raw_c32 = u32::try_from(raw_code).expect("dict code fits in u32");
-                for (ai, src) in direct_sources.iter().enumerate() {
-                    match src {
-                        DirectAggSource::CountStar => {
-                            direct_accs[base + ai].add_count(1);
+                for (acc, reader) in row_accs.iter_mut().zip(readers.iter()) {
+                    match reader {
+                        DirectAggReader::CountAllValid => {
+                            acc.add_count(1);
                         }
-                        DirectAggSource::Count { validity } => {
-                            if validity.as_ref().is_none_or(|v| v.value(raw_code)) {
-                                direct_accs[base + ai].add_count(1);
+                        DirectAggReader::CountMasked(validity) => {
+                            if validity.value(raw_code) {
+                                acc.add_count(1);
                             }
                         }
-                        DirectAggSource::Avg { values, validity } => {
-                            if validity.as_ref().is_none_or(|v| v.value(raw_code)) {
+                        DirectAggReader::AvgI32(slice) => {
+                            acc.lo =
+                                (f64::from_bits(acc.lo) + f64::from(slice[raw_code])).to_bits();
+                            acc.hi = acc.hi.wrapping_add(1);
+                        }
+                        DirectAggReader::AvgU32(slice) => {
+                            acc.lo =
+                                (f64::from_bits(acc.lo) + f64::from(slice[raw_code])).to_bits();
+                            acc.hi = acc.hi.wrapping_add(1);
+                        }
+                        DirectAggReader::AvgI64(slice) => {
+                            acc.lo = (f64::from_bits(acc.lo) + (slice[raw_code] as f64)).to_bits();
+                            acc.hi = acc.hi.wrapping_add(1);
+                        }
+                        DirectAggReader::AvgU64(slice) => {
+                            acc.lo = (f64::from_bits(acc.lo) + (slice[raw_code] as f64)).to_bits();
+                            acc.hi = acc.hi.wrapping_add(1);
+                        }
+                        DirectAggReader::AvgF64(slice) => {
+                            acc.lo = (f64::from_bits(acc.lo) + slice[raw_code]).to_bits();
+                            acc.hi = acc.hi.wrapping_add(1);
+                        }
+                        DirectAggReader::AvgGeneric(values, validity) => {
+                            if validity.is_none_or(|v| v.value(raw_code)) {
                                 let v = read_prim_dict_f64(values, raw_code);
-                                let acc = &mut direct_accs[base + ai];
                                 acc.lo = (f64::from_bits(acc.lo) + v).to_bits();
                                 acc.hi = acc.hi.wrapping_add(1);
                             }
                         }
-                        DirectAggSource::Sum {
-                            values,
-                            validity,
-                            output_type,
-                        } => {
-                            if validity.as_ref().is_none_or(|v| v.value(raw_code)) {
-                                let acc = &mut direct_accs[base + ai];
+                        DirectAggReader::SumF64I32(slice) => {
+                            acc.update_sum_f64(f64::from(slice[raw_code]));
+                        }
+                        DirectAggReader::SumF64U32(slice) => {
+                            acc.update_sum_f64(f64::from(slice[raw_code]));
+                        }
+                        DirectAggReader::SumF64F64(slice) => {
+                            acc.update_sum_f64(slice[raw_code]);
+                        }
+                        DirectAggReader::SumI64I32(slice) => {
+                            acc.update_sum_i64(i64::from(slice[raw_code]));
+                        }
+                        DirectAggReader::SumI64U32(slice) => {
+                            acc.update_sum_i64(i64::from(slice[raw_code]));
+                        }
+                        DirectAggReader::SumI64I64(slice) => {
+                            acc.update_sum_i64(slice[raw_code]);
+                        }
+                        DirectAggReader::SumU64U32(slice) => {
+                            acc.update_sum_u64(u64::from(slice[raw_code]));
+                        }
+                        DirectAggReader::SumU64U64(slice) => {
+                            acc.update_sum_u64(slice[raw_code]);
+                        }
+                        DirectAggReader::SumGeneric(values, validity, output_type) => {
+                            if validity.is_none_or(|v| v.value(raw_code)) {
                                 match output_type {
                                     DataType::Float32 | DataType::Float64 => {
                                         acc.update_sum_f64(read_prim_dict_f64(values, raw_code));
@@ -765,16 +974,17 @@ impl PendingDictPreAgg {
                                 }
                             }
                         }
-                        DirectAggSource::SortedFlatBytes {
-                            is_min,
-                            bytes_agg_idx,
-                        } => {
-                            let cur_best = &mut direct_best_codes[bbase + *bytes_agg_idx];
-                            if *is_min {
-                                if raw_c32 < *cur_best {
-                                    *cur_best = raw_c32;
-                                }
-                            } else if *cur_best == u32::MAX || raw_c32 > *cur_best {
+                        DirectAggReader::SortedFlatMin(bi) => {
+                            let raw_c32 = u32::try_from(raw_code).expect("dict code fits in u32");
+                            let cur_best = &mut row_best[*bi];
+                            if raw_c32 < *cur_best {
+                                *cur_best = raw_c32;
+                            }
+                        }
+                        DirectAggReader::SortedFlatMax(bi) => {
+                            let raw_c32 = u32::try_from(raw_code).expect("dict code fits in u32");
+                            let cur_best = &mut row_best[*bi];
+                            if *cur_best == u32::MAX || raw_c32 > *cur_best {
                                 *cur_best = raw_c32;
                             }
                         }
@@ -805,6 +1015,11 @@ impl PendingDictPreAgg {
         // Standard count-array mode (compacted `CountStar`-only uses `unique_len`
         // slots; uncompacted / fallback compacted uses `raw_dict_len` slots),
         // dynamically admitted via `MemoryPool` without any hardcoded size cap.
+        debug_assert!(!self.target.as_ref().is_some_and(|t| t.direct_compacted));
+        if !same_target {
+            debug_assert!(self.active_codes.is_empty());
+            debug_assert!(self.active_cids.is_empty());
+        }
         let count_len = if is_count_star_only && let Some(comp) = compacted {
             comp.unique_values.len()
         } else {
@@ -844,8 +1059,7 @@ impl PendingDictPreAgg {
                 values,
                 compacted.as_ref(),
                 is_count_star_only,
-                false,
-                0,
+                None,
                 aggs,
                 seg,
             ));
@@ -911,6 +1125,45 @@ impl PendingDictPreAgg {
         Ok(true)
     }
 
+    /// Resets direct-compacted active flags and active compacted IDs so no
+    /// stale compacted slots can leak into a subsequent dictionary or mode
+    /// transition, even after an error during flush.
+    fn reset_direct_compacted_state(&mut self, unique_len: usize) {
+        for &cid in &self.active_cids {
+            if let Some(flag) = self.direct_active_flags.get_mut(cid as usize) {
+                *flag = 0;
+            }
+        }
+        if let Some(flag) = self.direct_active_flags.get_mut(unique_len) {
+            *flag = 0;
+        }
+        self.active_cids.clear();
+    }
+
+    /// Resets count-array and fallback-compacted scratch state (zeroing any
+    /// remaining `dict_counts`, restoring `cid_to_slot` sentinels, and clearing
+    /// all transient lists) so no stale state can survive across mode
+    /// transitions or flush errors.
+    fn reset_count_array_state(&mut self) {
+        for &raw_c32 in &self.active_codes {
+            if let Some(cnt) = self.dict_counts.get_mut(raw_c32 as usize) {
+                *cnt = 0;
+            }
+        }
+        for &cid in &self.active_cids {
+            if let Some(slot) = self.cid_to_slot.get_mut(cid as usize) {
+                *slot = u32::MAX;
+            }
+        }
+        self.active_codes.clear();
+        self.active_cids.clear();
+        self.resolved_runs.clear();
+        self.raw_entries.clear();
+        self.compacted_accs.clear();
+        self.null_key_accs.clear();
+        self.best_codes.clear();
+    }
+
     /// Flushes any accumulated cross-segment dictionary code counts or direct
     /// compacted accumulators into `state`, resolving each active dictionary
     /// entry **once per dictionary** instead of once per segment.
@@ -933,16 +1186,50 @@ impl PendingDictPreAgg {
                 .key_compacted
                 .as_ref()
                 .expect("direct_compacted target always carries key_compacted");
-            return self.flush_direct_compacted_into(state, &target, compacted, aggs, scratch);
+            let unique_len = compacted.unique_values.len();
+            let res = self.flush_direct_compacted_into(state, &target, compacted, aggs, scratch);
+            self.reset_direct_compacted_state(unique_len);
+            return res;
         }
         if self.active_codes.is_empty() && target.null_count == 0 {
+            self.reset_count_array_state();
             return Ok(());
         }
         if !target.is_count_star_only
             && let Some(compacted) = target.key_compacted.as_ref()
         {
-            return self.flush_compacted_into(state, &target, compacted, aggs, scratch);
+            let res = self.flush_compacted_into(state, &target, compacted, aggs, scratch);
+            if res.is_err() {
+                self.reset_count_array_state();
+            } else {
+                self.active_codes.clear();
+                self.active_cids.clear();
+                self.raw_entries.clear();
+                self.compacted_accs.clear();
+                self.null_key_accs.clear();
+                self.best_codes.clear();
+            }
+            return res;
         }
+        let res = self.flush_raw_into(state, &target, aggs, scratch);
+        if res.is_err() {
+            self.reset_count_array_state();
+        } else {
+            self.active_codes.clear();
+            self.resolved_runs.clear();
+        }
+        res
+    }
+
+    /// Flushes standard raw-code (or compacted `CountStar`-only) counts into
+    /// `state`.
+    fn flush_raw_into(
+        &mut self,
+        state: &mut WorkerKeyState<HashedGermanStr>,
+        target: &PendingDictTarget,
+        aggs: &[AggKind],
+        scratch: &mut WorkerScratch<'_>,
+    ) -> DataFusionResult<()> {
         let key_vals_ref = match &target.key_compacted {
             Some(comp) if target.is_count_star_only => &comp.unique_values,
             _ => &target.key_values,
@@ -1117,7 +1404,6 @@ impl PendingDictPreAgg {
                 );
             }
         }
-        self.active_codes.clear();
         Ok(())
     }
 
@@ -1276,14 +1562,6 @@ impl PendingDictPreAgg {
                 scratch.arena,
             );
         }
-
-        for &cid in &self.active_cids {
-            self.direct_active_flags[cid as usize] = 0;
-        }
-        if unique_len < self.direct_active_flags.len() {
-            self.direct_active_flags[unique_len] = 0;
-        }
-        self.active_cids.clear();
         Ok(())
     }
 
@@ -1705,6 +1983,7 @@ impl PendingDictPreAgg {
             );
         }
         self.active_codes.clear();
+        self.active_cids.clear();
         Ok(())
     }
 }

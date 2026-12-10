@@ -1197,6 +1197,9 @@ struct TopKMorsel {
     /// ZoneWalk suffix (exact `best_possible` bound present), allowing
     /// early-stop termination of all subsequent claims once pruned.
     ordered_prunable: bool,
+    /// Number of underlying granules coalesced into this morsel (for exact
+    /// pruned-granule diagnostics).
+    granule_count: usize,
 }
 
 /// Immutable specification for [`VortexTopKScanExec`].
@@ -1745,6 +1748,7 @@ impl VortexTopKScanExec {
                 file_idx,
                 granule_stats: None,
                 ordered_prunable: false,
+                granule_count: 1,
             });
         }
 
@@ -1884,6 +1888,7 @@ impl VortexTopKScanExec {
                             file_idx: base.file_idx,
                             granule_stats,
                             ordered_prunable,
+                            granule_count: 1,
                         });
                     } else {
                         expanded_owned_bytes = expanded_owned_bytes
@@ -1924,19 +1929,28 @@ impl VortexTopKScanExec {
                     .saturating_add(split_owned_bytes);
                 let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
                 let primary_opts = spec.sort_options[0];
-                if let Some((zoned_morsels, zoned_owned_bytes)) = try_expand_zoned_granule_morsels(
-                    &raw_morsels,
-                    spec.phase1_source.vortex_session(),
-                    &object_store,
-                    &spec.leading_col_name,
-                    primary_dt,
-                    primary_opts,
-                    caller_live_bytes,
-                    &mut sched_res,
-                    &worker_cancel,
-                )
-                .await?
+                let has_predicate = spec.phase1_source.predicate().is_some();
+                if let Some((zoned_morsels, zoned_owned_bytes, pre_pruned_granules)) =
+                    try_expand_zoned_granule_morsels(
+                        &raw_morsels,
+                        spec.phase1_source.vortex_session(),
+                        &object_store,
+                        &spec.leading_col_name,
+                        primary_dt,
+                        primary_opts,
+                        spec.heap_limit(),
+                        has_predicate,
+                        caller_live_bytes,
+                        &mut sched_res,
+                        &worker_cancel,
+                    )
+                    .await?
                 {
+                    if pre_pruned_granules > 0
+                        && let Some(counter) = &granules_pruned_metric
+                    {
+                        counter.add(pre_pruned_granules);
+                    }
                     drop(split_morsels);
                     (zoned_morsels, zoned_owned_bytes)
                 } else {
@@ -2065,7 +2079,10 @@ impl VortexTopKScanExec {
                 m.ordered_prunable
                     && can_prune_morsel_by_bounds(m, &spec, &global_heap, &shared_worst_primary)
             }) {
-                let pruned_tail = tail_morsels.len().saturating_sub(first_pruned_idx);
+                let pruned_tail: usize = tail_morsels[first_pruned_idx..]
+                    .iter()
+                    .map(|m| m.granule_count)
+                    .sum();
                 if let Some(counter) = &granules_pruned_metric {
                     counter.add(pruned_tail);
                 }
@@ -2186,7 +2203,14 @@ impl VortexTopKScanExec {
             let claimed_parallel = cursor.load(AtomicOrdering::Acquire).min(morsel_count);
             total_granules_claimed = total_granules_claimed.saturating_add(claimed_parallel);
             if stop_claiming.load(AtomicOrdering::Acquire) {
-                let tail_skipped = morsel_count.saturating_sub(claimed_parallel);
+                let tail_skipped: usize = morsels[claimed_parallel..]
+                    .iter()
+                    .filter_map(|slot| {
+                        slot.lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|m| m.granule_count))
+                    })
+                    .sum();
                 if tail_skipped > 0
                     && let Some(counter) = &granules_pruned_metric
                 {
@@ -2891,6 +2915,15 @@ fn partitioned_file_owned_bytes(file: &PartitionedFile) -> usize {
         .unwrap_or(ext_entries)
         .max(4);
     let ext_map_bytes = ext_buckets.saturating_mul(EXT_ENTRY_BYTES);
+    let access_plan_bytes = file
+        .extensions
+        .get::<VortexAccessPlan>()
+        .and_then(VortexAccessPlan::row_ranges)
+        .map_or(0, |ranges| {
+            ranges
+                .len()
+                .saturating_mul(size_of::<std::ops::Range<u64>>())
+        });
 
     path_bytes
         .saturating_add(e_tag_bytes)
@@ -2898,6 +2931,7 @@ fn partitioned_file_owned_bytes(file: &PartitionedFile) -> usize {
         .saturating_add(partition_bytes)
         .saturating_add(ordering_bytes)
         .saturating_add(ext_map_bytes)
+        .saturating_add(access_plan_bytes)
 }
 
 /// Estimates heap bytes owned by one [`StatScalar`].
@@ -3090,6 +3124,7 @@ fn expand_split_morsels(
             file_idx,
             granule_stats: None,
             ordered_prunable: false,
+            granule_count: 1,
         });
     }
     Ok((split_morsels, split_owned_bytes))
@@ -3782,24 +3817,302 @@ pub(crate) fn coalesce_full_file_ranges(
     out
 }
 
-/// Attempts to expand unsliced Vortex files in `raw_morsels` into per-granule
-/// [`TopKMorsel`]s ordered by exact `Zoned` leading-column bounds (`min` ASC or
-/// `max` DESC, preserving `NULLS FIRST`/`NULLS LAST`, `NaN`s, and ties).
+/// Minimum average granules per file in the first rank-ordered wave for
+/// filtered (or non-pre-pruned) `Zoned` Top-K scans.
+const MIN_GRANULES_PER_FILE_WAVE: usize = 16;
+
+/// Geometric growth multiplier between consecutive rank-ordered waves so total
+/// `VortexAccessPlan` opens stay bounded (`O(files * log(granules))`) even when
+/// a selective predicate must scan through many waves.
+const ZONED_WAVE_GROWTH_FACTOR: usize = 4;
+
+/// Computes the exact provable pre-scan leading-key cutoff for an unfiltered
+/// `ORDER BY col LIMIT heap_limit` query from exact per-granule `(min, max,
+/// null_count, non_null)` statistics.
 ///
-/// Unprunable files/granules are placed ahead of the monotonically ordered
-/// prunable suffix (`ordered_prunable = true`) so early-stop never skips an
-/// unbounded morsel. Every file clone, stats decode, granule vector,
-/// classification vector, and expanded morsel vector is pre-admitted on
-/// `sched_res` BEFORE allocating; on exhaustion, transient buffers are dropped,
-/// `sched_res` is restored to `caller_live_bytes`, and `Ok(None)` is returned
-/// for clean fallback to `split_morsels`.
+/// Returns `Ok(Some(cutoff))` when exact, NaN-free granules guarantee at least
+/// `heap_limit` rows with leading key `<= cutoff` under `primary_opts`. Any
+/// granule whose `best_possible` is strictly greater than `cutoff`
+/// (`Ordering::Greater`) cannot contribute to the top `heap_limit` (not even
+/// via ties, which compare `Ordering::Equal`) and may be dropped before opening
+/// any scan.
+///
+/// Pre-admits all temporary bucket and sort scratch memory on `sched_res`
+/// BEFORE allocating; returns `Err(())` on reservation failure so the caller
+/// can fall back cleanly.
+///
+/// Caller MUST only invoke this when the Phase 1 scan has NO filter predicate
+/// (`predicate.is_none()`).
+fn compute_unfiltered_prescan_cutoff(
+    prunable_granules: &[(SortVal, usize, usize, GranuleStats)],
+    primary_dt: &DataType,
+    primary_opts: SortOptions,
+    heap_limit: usize,
+    base_live_bytes: usize,
+    sched_res: &mut FusedReservation,
+) -> Result<Option<SortVal>, ()> {
+    if heap_limit == 0 || prunable_granules.is_empty() {
+        return Ok(None);
+    }
+    let is_float = matches!(primary_dt, DataType::Float32 | DataType::Float64);
+
+    // Zero-allocation sizing pass for pre-admission.
+    let mut bucket_count = 0_usize;
+    let mut bucket_heap_bytes = 0_usize;
+    for (_, _, _, g) in prunable_granules {
+        if !g.exact || (is_float && g.nan_count != Some(0)) {
+            continue;
+        }
+        let total_rows = g.row_range.1.saturating_sub(g.row_range.0);
+        if total_rows == 0 {
+            continue;
+        }
+        let (Some(nc), Some(nn)) = (g.null_count, g.non_null) else {
+            continue;
+        };
+        if u64::from(nc).saturating_add(u64::from(nn)) > total_rows {
+            continue;
+        }
+        if nc > 0 {
+            bucket_count = bucket_count.saturating_add(1);
+        }
+        if nn > 0 {
+            let raw_worst = if primary_opts.descending {
+                g.min.as_ref()
+            } else {
+                g.max.as_ref()
+            };
+            if let Some(raw) = raw_worst
+                && SortVal::from_stat_scalar(raw, primary_dt).is_some()
+            {
+                bucket_count = bucket_count.saturating_add(1);
+                bucket_heap_bytes = bucket_heap_bytes.saturating_add(stat_scalar_heap_bytes(raw));
+            }
+        }
+    }
+    if bucket_count == 0 {
+        return Ok(None);
+    }
+
+    let vec_bytes = bucket_count
+        .saturating_mul(size_of::<(SortVal, u64)>())
+        .saturating_add(bucket_heap_bytes);
+    if sched_res
+        .sync_exact(base_live_bytes.saturating_add(vec_bytes))
+        .is_err()
+    {
+        return Err(());
+    }
+
+    let mut buckets: Vec<(SortVal, u64)> = Vec::with_capacity(bucket_count);
+    for (_, _, _, g) in prunable_granules {
+        if !g.exact || (is_float && g.nan_count != Some(0)) {
+            continue;
+        }
+        let total_rows = g.row_range.1.saturating_sub(g.row_range.0);
+        if total_rows == 0 {
+            continue;
+        }
+        let (Some(nc), Some(nn)) = (g.null_count, g.non_null) else {
+            continue;
+        };
+        if u64::from(nc).saturating_add(u64::from(nn)) > total_rows {
+            continue;
+        }
+        if nc > 0 {
+            buckets.push((SortVal::Null, u64::from(nc)));
+        }
+        if nn > 0 {
+            let raw_worst = if primary_opts.descending {
+                g.min.as_ref()
+            } else {
+                g.max.as_ref()
+            };
+            if let Some(worst) =
+                raw_worst.and_then(|raw| SortVal::from_stat_scalar(raw, primary_dt))
+            {
+                buckets.push((worst, u64::from(nn)));
+            }
+        }
+    }
+
+    buckets.sort_unstable_by(|a, b| a.0.cmp_with(&b.0, primary_opts));
+
+    let target = u64::try_from(heap_limit).unwrap_or(u64::MAX);
+    let mut cum_rows = 0_u64;
+    for (bound, count) in buckets {
+        cum_rows = cum_rows.saturating_add(count);
+        if cum_rows >= target {
+            return Ok(Some(bound));
+        }
+    }
+    Ok(None)
+}
+
+/// Sorts half-open `(start, end)` row ranges ascending and merges adjacent or
+/// overlapping ranges into minimal disjoint `Range<u64>` spans.
+fn coalesce_row_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<std::ops::Range<u64>> {
+    ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut merged: Vec<std::ops::Range<u64>> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && start <= last.end
+        {
+            if end > last.end {
+                last.end = end;
+            }
+            continue;
+        }
+        merged.push(start..end);
+    }
+    merged
+}
+
+/// Attaches a [`VortexAccessPlan`] covering `ranges` onto `file`.
+fn attach_row_ranges_plan(file: &mut PartitionedFile, mut ranges: Vec<std::ops::Range<u64>>) {
+    let plan = if ranges.len() == 1 {
+        VortexAccessPlan::default().with_row_range(ranges.pop().expect("single range"))
+    } else {
+        VortexAccessPlan::default().with_row_ranges(ranges)
+    };
+    file.extensions.insert(plan);
+}
+
+/// Merges a non-empty slice of exact prunable [`GranuleStats`] belonging to one
+/// file-wave into a conservative aggregate [`GranuleStats`] whose
+/// [`granule_best_possible_value`] equals the best (minimum under `opts`)
+/// possible leading-key value across all constituent granules.
+fn merge_wave_granule_stats(granules: &[&GranuleStats], dt: &DataType) -> Option<GranuleStats> {
+    let first = *granules.first()?;
+    let mut min_start = first.row_range.0;
+    let mut max_end = first.row_range.1;
+    let mut exact = first.exact;
+    let mut null_count = first.null_count;
+    let mut non_null = first.non_null;
+    let mut nan_count = first.nan_count;
+    let mut min_val: Option<StatScalar> = None;
+    let mut max_val: Option<StatScalar> = None;
+    let mut min_known = true;
+    let mut max_known = true;
+    let asc_opts = SortOptions {
+        descending: false,
+        nulls_first: false,
+    };
+
+    for (idx, &g) in granules.iter().enumerate() {
+        if idx > 0 {
+            min_start = min_start.min(g.row_range.0);
+            max_end = max_end.max(g.row_range.1);
+            exact &= g.exact;
+            null_count = match (null_count, g.null_count) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                _ => None,
+            };
+            non_null = match (non_null, g.non_null) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                _ => None,
+            };
+            nan_count = match (nan_count, g.nan_count) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                _ => None,
+            };
+        }
+        if g.non_null != Some(0) {
+            if min_known {
+                match (&min_val, &g.min) {
+                    (None, Some(cand)) => min_val = Some(cand.clone()),
+                    (Some(cur), Some(cand)) => {
+                        match (
+                            SortVal::from_stat_scalar(cur, dt),
+                            SortVal::from_stat_scalar(cand, dt),
+                        ) {
+                            (Some(a), Some(b)) if b.cmp_with(&a, asc_opts) == Ordering::Less => {
+                                min_val = Some(cand.clone());
+                            }
+                            (Some(_), Some(_)) => {}
+                            _ => {
+                                min_val = None;
+                                min_known = false;
+                            }
+                        }
+                    }
+                    (_, None) => {
+                        min_val = None;
+                        min_known = false;
+                    }
+                }
+            }
+            if max_known {
+                match (&max_val, &g.max) {
+                    (None, Some(cand)) => max_val = Some(cand.clone()),
+                    (Some(cur), Some(cand)) => {
+                        match (
+                            SortVal::from_stat_scalar(cur, dt),
+                            SortVal::from_stat_scalar(cand, dt),
+                        ) {
+                            (Some(a), Some(b)) if b.cmp_with(&a, asc_opts) == Ordering::Greater => {
+                                max_val = Some(cand.clone());
+                            }
+                            (Some(_), Some(_)) => {}
+                            _ => {
+                                max_val = None;
+                                max_known = false;
+                            }
+                        }
+                    }
+                    (_, None) => {
+                        max_val = None;
+                        max_known = false;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(GranuleStats {
+        row_range: (min_start, max_end),
+        min: min_val,
+        max: max_val,
+        non_null,
+        null_count,
+        nan_count,
+        sum_i128: None,
+        sum_overflow: false,
+        dict_code_range: None,
+        exact,
+    })
+}
+
+/// Attempts to expand unsliced Vortex files in `raw_morsels` into batched
+/// per-file wave [`TopKMorsel`]s ordered by exact `Zoned` leading-column bounds
+/// (`min` ASC or `max` DESC, preserving `NULLS FIRST`/`NULLS LAST`, `NaN`s, and
+/// ties).
+///
+/// - When `!has_predicate`, computes the exact provable `heap_limit`-th row
+///   `max_bound` (ASC) / `min_bound` (DESC) cutoff from exact per-granule
+///   statistics, immediately drops every granule with `best_possible > cutoff`,
+///   and coalesces surviving granules per file into ONE [`VortexAccessPlan`]
+///   per surviving file.
+/// - When `has_predicate` (or when the unfiltered pre-scan cutoff prunes zero
+///   granules), groups globally rank-ordered granules into progressive
+///   multi-granule waves per file (coalescing each file-wave's row ranges into
+///   ONE [`VortexAccessPlan`]) so `opener.open_scan_batches` is called
+///   `O(files * log(granules))` times instead of once per granule while
+///   preserving strict monotonicity for early-stop pruning.
+/// - Returns `Ok(None)` when `Zoned` bounds cannot prune any granule (all
+///   granules share identical `best_possible` with no unprunable prefix) or
+///   when `sched_res` cannot pre-admit the scheduling buffers, restoring
+///   `sched_res` to `caller_live_bytes` for clean fallback to `split_morsels`.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
 #[expect(
     clippy::too_many_arguments,
-    reason = "zoned granule expansion binds session, store, primary sort metadata, reservation, and cancel token"
+    reason = "zoned granule expansion binds session, store, primary sort metadata, limit, predicate flag, reservation, and cancel token"
 )]
 async fn try_expand_zoned_granule_morsels(
     raw_morsels: &[TopKMorsel],
@@ -3808,10 +4121,12 @@ async fn try_expand_zoned_granule_morsels(
     leading_col_name: &str,
     primary_dt: &DataType,
     primary_opts: SortOptions,
+    heap_limit: usize,
+    has_predicate: bool,
     caller_live_bytes: usize,
     sched_res: &mut FusedReservation,
     cancel: &CancellationToken,
-) -> DataFusionResult<Option<(Vec<TopKMorsel>, usize)>> {
+) -> DataFusionResult<Option<(Vec<TopKMorsel>, usize, usize)>> {
     /// Exact per-zone temporary decode vector overhead (`GranuleStats` plus
     /// `mins`, `maxs`, `min_truncs`, `max_truncs`, `nulls`, `nans` vectors)
     /// charged BEFORE decoding `Zoned` stats arrays.
@@ -3962,6 +4277,7 @@ async fn try_expand_zoned_granule_morsels(
     let mut prunable_count = 0_usize;
     let mut unprunable_count = 0_usize;
     let mut prunable_best_heap_bytes = 0_usize;
+    let mut prunable_stats_heap_bytes = 0_usize;
     for (idx, res) in decoded_results {
         if let Some(granules) = res? {
             granules_live_bytes = granules_live_bytes.saturating_add(
@@ -3990,6 +4306,8 @@ async fn try_expand_zoned_granule_morsels(
                 prunable_count = prunable_count.saturating_add(1);
                 prunable_best_heap_bytes =
                     prunable_best_heap_bytes.saturating_add(best.heap_bytes());
+                prunable_stats_heap_bytes =
+                    prunable_stats_heap_bytes.saturating_add(granule_stats_heap_bytes(g));
             } else {
                 unprunable_count = unprunable_count.saturating_add(1);
             }
@@ -4051,23 +4369,6 @@ async fn try_expand_zoned_granule_morsels(
             .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
     });
 
-    // 5. Pre-admit `expanded: Vec<TopKMorsel>` (including file clones AND
-    //    variable-length `GranuleStats` bounds) alongside the live transient
-    //    vectors BEFORE allocating `expanded`.
-    let total_morsels = unprunable_indices
-        .len()
-        .saturating_add(prunable_granules.len());
-    let est_expanded_owned_bytes: usize = unprunable_indices
-        .iter()
-        .map(|&(m_idx, _)| partitioned_file_owned_bytes(&raw_morsels[m_idx].file))
-        .chain(prunable_granules.iter().map(|(_, m_idx, _, g)| {
-            partitioned_file_owned_bytes(&raw_morsels[*m_idx].file)
-                .saturating_add(granule_stats_heap_bytes(g))
-        }))
-        .fold(0_usize, usize::saturating_add);
-    let expanded_vec_bytes = total_morsels
-        .saturating_mul(size_of::<TopKMorsel>())
-        .saturating_add(est_expanded_owned_bytes);
     let transient_live_bytes = unprunable_indices
         .capacity()
         .saturating_mul(size_of::<(usize, Option<(u64, u64)>)>())
@@ -4077,12 +4378,128 @@ async fn try_expand_zoned_granule_morsels(
             usize,
             GranuleStats,
         )>()))
-        .saturating_add(prunable_best_heap_bytes);
+        .saturating_add(prunable_best_heap_bytes)
+        .saturating_add(prunable_stats_heap_bytes);
+
+    // 4b. Unfiltered exact pre-scan cutoff: when `predicate.is_none()`, compute
+    //     the provable `heap_limit`-th row upper bound and immediately drop
+    //     every granule with `best_possible > cutoff` BEFORE scheduling.
+    let mut pre_pruned_granules = 0_usize;
+    if !has_predicate {
+        let Ok(cutoff) = compute_unfiltered_prescan_cutoff(
+            &prunable_granules,
+            primary_dt,
+            primary_opts,
+            heap_limit,
+            caller_live_bytes.saturating_add(transient_live_bytes),
+            sched_res,
+        ) else {
+            drop(unprunable_indices);
+            drop(prunable_granules);
+            let _ = sched_res.sync_exact(caller_live_bytes);
+            return Ok(None);
+        };
+        if let Some(ref cutoff_val) = cutoff {
+            let keep_len = prunable_granules.partition_point(|(best, ..)| {
+                best.cmp_with(cutoff_val, primary_opts) != Ordering::Greater
+            });
+            pre_pruned_granules = prunable_granules.len().saturating_sub(keep_len);
+            prunable_granules.truncate(keep_len);
+        }
+    }
+
+    // 4c. Zero-selectivity gate: if no granule was pre-pruned, there are no
+    //     unprunable files, and every granule has the exact same `best_possible`
+    //     bound, no granule can ever be pruned at runtime either. Fall back to
+    //     `split_morsels` for full parallelism without startup-bound serialization.
+    if pre_pruned_granules == 0
+        && unprunable_indices.is_empty()
+        && let (Some(first), Some(last)) = (prunable_granules.first(), prunable_granules.last())
+        && first.0.cmp_with(&last.0, primary_opts) == Ordering::Equal
+    {
+        drop(unprunable_indices);
+        drop(prunable_granules);
+        let _ = sched_res.sync_exact(caller_live_bytes);
+        return Ok(None);
+    }
+
+    // 5. Batch surviving granules into rank-ordered per-file waves so
+    //    `open_scan_batches` is called once per surviving file (unfiltered with
+    //    pre-scan pruning) or `O(files * log(granules))` times (filtered /
+    //    unpruned) instead of once per granule.
+    //    First compute an exact upper bound for pre-admission on `sched_res`.
+    let raw_file_count = raw_morsels.len();
+    let max_morsels_bound = unprunable_indices
+        .len()
+        .min(raw_file_count)
+        .saturating_add(prunable_granules.len());
+    let max_single_file_owned = raw_morsels
+        .iter()
+        .map(|m| partitioned_file_owned_bytes(&m.file))
+        .max()
+        .unwrap_or(0);
+    let total_granules_remaining = unprunable_indices
+        .len()
+        .saturating_add(prunable_granules.len());
+
+    // Pre-compute wave slice boundaries so we know the exact morsel count
+    // before pre-admitting and allocating `expanded`.
+    let mut wave_slices: Vec<(usize, usize)> = Vec::new();
+    if !prunable_granules.is_empty() {
+        if !has_predicate && pre_pruned_granules > 0 {
+            // Unfiltered with provable pre-scan pruning: coalesce all surviving
+            // granules per file into ONE `VortexAccessPlan` per surviving file.
+            wave_slices.push((0, prunable_granules.len()));
+        } else {
+            let mut seen_files = vec![false; raw_file_count];
+            let mut distinct_files = 0_usize;
+            for &(_, m_idx, _, _) in &prunable_granules {
+                if !seen_files[m_idx] {
+                    seen_files[m_idx] = true;
+                    distinct_files = distinct_files.saturating_add(1);
+                }
+            }
+            let mut wave_granules = distinct_files
+                .saturating_mul(MIN_GRANULES_PER_FILE_WAVE)
+                .max(MIN_GRANULES_PER_FILE_WAVE);
+            let mut offset = 0_usize;
+            while offset < prunable_granules.len() {
+                let end = offset
+                    .saturating_add(wave_granules)
+                    .min(prunable_granules.len());
+                wave_slices.push((offset, end));
+                offset = end;
+                wave_granules = wave_granules.saturating_mul(ZONED_WAVE_GROWTH_FACTOR);
+            }
+        }
+    }
+
+    let est_morsel_count = unprunable_indices
+        .len()
+        .min(raw_file_count)
+        .saturating_add(
+            wave_slices
+                .len()
+                .saturating_mul(raw_file_count)
+                .min(prunable_granules.len()),
+        )
+        .min(max_morsels_bound);
+    let est_ranges_bytes = total_granules_remaining
+        .saturating_mul(size_of::<(u64, u64)>().saturating_add(size_of::<std::ops::Range<u64>>()));
+    let est_wave_scratch_bytes = raw_file_count
+        .saturating_mul(size_of::<Option<usize>>().saturating_add(size_of::<Vec<usize>>()))
+        .saturating_add(total_granules_remaining.saturating_mul(size_of::<usize>()));
+    let est_expanded_bytes = est_morsel_count
+        .saturating_mul(size_of::<TopKMorsel>().saturating_add(max_single_file_owned))
+        .saturating_add(est_ranges_bytes)
+        .saturating_add(prunable_stats_heap_bytes);
+
     if sched_res
         .sync_exact(
             caller_live_bytes
                 .saturating_add(transient_live_bytes)
-                .saturating_add(expanded_vec_bytes),
+                .saturating_add(est_wave_scratch_bytes)
+                .saturating_add(est_expanded_bytes),
         )
         .is_err()
     {
@@ -4092,46 +4509,119 @@ async fn try_expand_zoned_granule_morsels(
         return Ok(None);
     }
 
-    let mut expanded = Vec::with_capacity(total_morsels);
+    let mut expanded = Vec::with_capacity(est_morsel_count);
     let mut expanded_owned_bytes = 0_usize;
 
-    for (m_idx, row_range) in unprunable_indices {
-        let base = &raw_morsels[m_idx];
-        let mut file = base.file.clone();
-        if let Some((start, end)) = row_range {
-            file.extensions
-                .insert(VortexAccessPlan::default().with_row_range(start..end));
+    // 5a. Coalesce unprunable granules per file (whole-file or merged ranges).
+    if !unprunable_indices.is_empty() {
+        /// Per-file accumulator for unprunable granules.
+        enum UnprunableFileAccum {
+            /// Entire file is unprunable (no `VortexAccessPlan` override).
+            WholeFile,
+            /// Subset of unprunable granule row ranges within the file.
+            Ranges(Vec<(u64, u64)>),
         }
-        expanded_owned_bytes =
-            expanded_owned_bytes.saturating_add(partitioned_file_owned_bytes(&file));
-        expanded.push(TopKMorsel {
-            group_idx: base.group_idx,
-            file,
-            file_idx: base.file_idx,
-            granule_stats: None,
-            ordered_prunable: false,
-        });
+
+        let mut per_file: Vec<Option<UnprunableFileAccum>> =
+            (0..raw_file_count).map(|_| None).collect();
+        let mut file_order: Vec<usize> = Vec::new();
+        for (m_idx, row_range) in unprunable_indices {
+            if per_file[m_idx].is_none() {
+                file_order.push(m_idx);
+            }
+            match (&mut per_file[m_idx], row_range) {
+                (slot, None) => *slot = Some(UnprunableFileAccum::WholeFile),
+                (Some(UnprunableFileAccum::WholeFile), Some(_)) => {}
+                (Some(UnprunableFileAccum::Ranges(v)), Some(r)) => v.push(r),
+                (slot @ None, Some(r)) => *slot = Some(UnprunableFileAccum::Ranges(vec![r])),
+            }
+        }
+        for m_idx in file_order {
+            let base = &raw_morsels[m_idx];
+            let mut file = base.file.clone();
+            let granule_count = match per_file[m_idx].take() {
+                Some(UnprunableFileAccum::WholeFile) | None => 1,
+                Some(UnprunableFileAccum::Ranges(raw_ranges)) => {
+                    let count = raw_ranges.len();
+                    let merged = coalesce_row_ranges(raw_ranges);
+                    if merged.is_empty() {
+                        continue;
+                    }
+                    attach_row_ranges_plan(&mut file, merged);
+                    count
+                }
+            };
+            expanded_owned_bytes =
+                expanded_owned_bytes.saturating_add(partitioned_file_owned_bytes(&file));
+            expanded.push(TopKMorsel {
+                group_idx: base.group_idx,
+                file,
+                file_idx: base.file_idx,
+                granule_stats: None,
+                ordered_prunable: false,
+                granule_count,
+            });
+        }
     }
 
-    for (_best, m_idx, _g_idx, granule) in prunable_granules {
-        let base = &raw_morsels[m_idx];
-        let (start, end) = granule.row_range;
-        let mut file = base.file.clone();
-        file.extensions
-            .insert(VortexAccessPlan::default().with_row_range(start..end));
-        expanded_owned_bytes = expanded_owned_bytes
-            .saturating_add(partitioned_file_owned_bytes(&file))
-            .saturating_add(granule_stats_heap_bytes(&granule));
-        expanded.push(TopKMorsel {
-            group_idx: base.group_idx,
-            file,
-            file_idx: base.file_idx,
-            granule_stats: Some(granule),
-            ordered_prunable: true,
+    // 5b. Emit rank-ordered per-file wave morsels preserving global
+    //     monotonicity of `best_possible` across all waves and within each wave.
+    for (wave_start, wave_end) in wave_slices {
+        let wave = &prunable_granules[wave_start..wave_end];
+        let mut file_slot: Vec<Option<usize>> = vec![None; raw_file_count];
+        let mut file_buckets: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        for (local_idx, &(_, m_idx, _, _)) in wave.iter().enumerate() {
+            if let Some(bucket_idx) = file_slot[m_idx] {
+                file_buckets[bucket_idx].2.push(local_idx);
+            } else {
+                let bucket_idx = file_buckets.len();
+                file_slot[m_idx] = Some(bucket_idx);
+                // `local_idx` is the first granule for `m_idx` in this
+                // `best`-sorted wave, so `wave[local_idx].0` is the exact
+                // minimum `best_possible` for this file in this wave.
+                file_buckets.push((m_idx, local_idx, vec![local_idx]));
+            }
+        }
+        file_buckets.sort_by(|a, b| {
+            wave[a.1]
+                .0
+                .cmp_with(&wave[b.1].0, primary_opts)
+                .then_with(|| a.0.cmp(&b.0))
         });
+
+        for (m_idx, _first_idx, local_indices) in file_buckets {
+            let base = &raw_morsels[m_idx];
+            let mut raw_ranges: Vec<(u64, u64)> = Vec::with_capacity(local_indices.len());
+            let mut stat_refs: Vec<&GranuleStats> = Vec::with_capacity(local_indices.len());
+            for &li in &local_indices {
+                let g = &wave[li].3;
+                raw_ranges.push(g.row_range);
+                stat_refs.push(g);
+            }
+            let merged_ranges = coalesce_row_ranges(raw_ranges);
+            if merged_ranges.is_empty() {
+                continue;
+            }
+            let merged_stats = merge_wave_granule_stats(&stat_refs, primary_dt);
+            let ordered_prunable = merged_stats.is_some();
+            let stats_bytes = merged_stats.as_ref().map_or(0, granule_stats_heap_bytes);
+            let mut file = base.file.clone();
+            attach_row_ranges_plan(&mut file, merged_ranges);
+            expanded_owned_bytes = expanded_owned_bytes
+                .saturating_add(partitioned_file_owned_bytes(&file))
+                .saturating_add(stats_bytes);
+            expanded.push(TopKMorsel {
+                group_idx: base.group_idx,
+                file,
+                file_idx: base.file_idx,
+                granule_stats: merged_stats,
+                ordered_prunable,
+                granule_count: local_indices.len(),
+            });
+        }
     }
 
-    Ok(Some((expanded, expanded_owned_bytes)))
+    Ok(Some((expanded, expanded_owned_bytes, pre_pruned_granules)))
 }
 
 /// Footer-derived uncompressed-size state for Phase 2 payload pre-admission.
@@ -4562,7 +5052,7 @@ async fn run_phase1_worker(
         };
         if can_prune_morsel_by_bounds(&morsel, &spec, &heap, &shared_worst_primary) {
             if let Some(counter) = &granules_pruned_metric {
-                counter.add(1);
+                counter.add(morsel.granule_count);
             }
             if morsel.ordered_prunable {
                 stop_claiming.store(true, AtomicOrdering::Release);
@@ -11929,6 +12419,624 @@ mod tests {
         assert!(
             pruned > 0,
             "repartitioned 0..size VortexTopKScanExec must unlock Zoned granule pruning, got pruned={pruned}"
+        );
+    }
+
+    /// Proves that unfiltered `ORDER BY col ASC/DESC LIMIT K` computes the exact
+    /// pre-scan `max_bound` / `min_bound` cutoff, immediately drops all provably
+    /// prunable granules before scheduling, coalesces surviving granules into
+    /// ONE `VortexAccessPlan` per surviving file, and preserves exact ties and
+    /// `NULLS FIRST` / `NULLS LAST` semantics.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zoned_unfiltered_prescan_cutoff_prunes_and_coalesces_per_file() {
+        use std::num::NonZeroUsize;
+
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::execution::memory_pool::UnboundedMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use object_store::{ObjectStore, ObjectStoreExt as _};
+        use url::Url;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex::layout::LayoutStrategy;
+        use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
+        use vortex::layout::layouts::struct_::writer::StructStrategy;
+        use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+        use vortex_datafusion::VortexFormat;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, true),
+            Field::new("tie_key", DataType::Utf8, false),
+            Field::new("p1", DataType::Utf8, false),
+            Field::new("p2", DataType::Utf8, false),
+            Field::new("p3", DataType::Int64, false),
+        ]));
+
+        // Build 2 files x 8 granules x 64 rows = 1,024 rows (16 granules total).
+        // File 0:
+        //   g0 [0..64):    [100..163]           (pruned ASC & DESC)
+        //   g1 [64..128):  [10..73]             (survives ASC; has tie at 20 -> "z_tie")
+        //   g2 [128..192): [500..563]           (pruned ASC)
+        //   g3 [192..256): [20..83]             (survives ASC, non-adjacent to g1; has tie at 20 -> "a_tie")
+        //   g4..g8:        [200..455]           (pruned ASC & DESC)
+        // File 1:
+        //   g0 [0..64):    [300..363]           (pruned ASC & DESC)
+        //   g1 [64..128):  2 NULLs + [15..76]   (survives ASC + NULLS FIRST)
+        //   g2..g7:        [400..499]           (pruned ASC & DESC)
+        //   g7 [448..512): [600..663]           (survives DESC!)
+        let mut f0_times: Vec<Option<i64>> = Vec::with_capacity(512);
+        let mut f0_ties: Vec<String> = Vec::with_capacity(512);
+        for g in 0..8_i64 {
+            for r in 0..64_i64 {
+                let val = match g {
+                    0 => 100 + r,
+                    1 => 10 + r,
+                    2 => 500 + r,
+                    3 => 20 + r,
+                    _ => 200 + (g - 4) * 64 + r,
+                };
+                let tie = if g == 1 && val == 20 {
+                    "z_tie".to_owned()
+                } else if g == 3 && val == 20 {
+                    "a_tie".to_owned()
+                } else {
+                    format!("f0-g{g}-r{r:02}")
+                };
+                f0_times.push(Some(val));
+                f0_ties.push(tie);
+            }
+        }
+
+        let mut f1_times: Vec<Option<i64>> = Vec::with_capacity(512);
+        let mut f1_ties: Vec<String> = Vec::with_capacity(512);
+        for g in 0..8_i64 {
+            for r in 0..64_i64 {
+                let val = match g {
+                    0 => Some(300 + r),
+                    1 if r < 2 => None,
+                    1 => Some(15 + (r - 2)),
+                    7 => Some(600 + r),
+                    _ => Some(400 + (g - 2) * 20 + r / 4),
+                };
+                f1_times.push(val);
+                f1_ties.push(format!("f1-g{g}-r{r:02}"));
+            }
+        }
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let mut raw_morsels = Vec::new();
+        for (idx, (times, ties)) in [(f0_times, f0_ties), (f1_times, f1_ties)]
+            .into_iter()
+            .enumerate()
+        {
+            let n = times.len();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(times)),
+                    Arc::new(StringArray::from(ties)),
+                    Arc::new(StringArray::from(vec![format!("p1-{idx}"); n])),
+                    Arc::new(StringArray::from(vec![format!("p2-{idx}"); n])),
+                    Arc::new(Int64Array::from(vec![i64::try_from(idx).expect("idx"); n])),
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+
+            let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+            let chunked_flat: Arc<dyn LayoutStrategy> =
+                Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
+            let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
+                chunked_flat,
+                Arc::clone(&flat),
+                ZonedLayoutOptions {
+                    block_size: NonZeroUsize::new(64).expect("nonzero"),
+                    ..ZonedLayoutOptions::default()
+                },
+            ));
+            let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
+                zoned,
+                RepartitionWriterOptions {
+                    block_size_minimum: 0,
+                    block_len_multiple: 64,
+                    block_size_target: None,
+                    canonicalize: false,
+                },
+            ));
+            let root_strategy: Arc<dyn LayoutStrategy> =
+                Arc::new(StructStrategy::new(Arc::clone(&flat), repartition));
+
+            let path = ObjPath::from(format!("prescan_topk/part-{idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("open writer");
+            session
+                .write_options()
+                .with_strategy(root_strategy)
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown writer");
+
+            let meta = store.head(&path).await.expect("head");
+            raw_morsels.push(TopKMorsel {
+                group_idx: 0,
+                file: PartitionedFile::from(meta),
+                file_idx: u32::try_from(idx).expect("file_idx"),
+                granule_stats: None,
+                ordered_prunable: false,
+                granule_count: 1,
+            });
+        }
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let cancel = CancellationToken::new();
+
+        // 1. Direct verification of ASC NULLS LAST pre-scan cutoff + per-file coalescing.
+        let mut sched_res = FusedReservation::new("test_prescan_asc", &pool);
+        let (asc_morsels, _owned, asc_pre_pruned) = try_expand_zoned_granule_morsels(
+            &raw_morsels,
+            &session,
+            &store,
+            "event_time",
+            &DataType::Int64,
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+            5,
+            false,
+            0,
+            &mut sched_res,
+            &cancel,
+        )
+        .await
+        .expect("expand asc")
+        .expect("zoned asc morsels");
+        // Only f0 g1 [64..128), f0 g3 [192..256), and f1 g1 [64..128) survive -> 13 pruned!
+        assert_eq!(
+            asc_pre_pruned, 13,
+            "expected 13 of 16 granules pre-pruned by ASC max_bound cutoff"
+        );
+        // Surviving granules coalesce into ONE `VortexAccessPlan` per surviving file (2 total).
+        assert_eq!(
+            asc_morsels.len(),
+            2,
+            "expected surviving granules coalesced into 1 morsel per surviving file"
+        );
+        let f0_morsel = asc_morsels
+            .iter()
+            .find(|m| m.file_idx == 0)
+            .expect("file 0 morsel");
+        let f0_ranges = f0_morsel
+            .file
+            .extensions
+            .get::<VortexAccessPlan>()
+            .and_then(VortexAccessPlan::row_ranges)
+            .expect("file 0 row ranges");
+        assert_eq!(
+            f0_ranges,
+            &[64..128, 192..256],
+            "file 0 single VortexAccessPlan must contain only surviving granules"
+        );
+
+        // 2. Direct verification of DESC NULLS LAST: only f1 g7 [448..512) survives!
+        let mut sched_res_desc = FusedReservation::new("test_prescan_desc", &pool);
+        let (desc_morsels, _owned, desc_pre_pruned) = try_expand_zoned_granule_morsels(
+            &raw_morsels,
+            &session,
+            &store,
+            "event_time",
+            &DataType::Int64,
+            SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+            5,
+            false,
+            0,
+            &mut sched_res_desc,
+            &cancel,
+        )
+        .await
+        .expect("expand desc")
+        .expect("zoned desc morsels");
+        assert_eq!(desc_pre_pruned, 15, "only f1 g7 survives DESC cutoff=600");
+        assert_eq!(desc_morsels.len(), 1, "only 1 file survives DESC");
+        assert_eq!(desc_morsels[0].file_idx, 1);
+        assert_eq!(
+            desc_morsels[0]
+                .file
+                .extensions
+                .get::<VortexAccessPlan>()
+                .and_then(VortexAccessPlan::row_ranges),
+            Some(std::slice::from_ref(&(448..512)))
+        );
+
+        // 3. Direct verification of ASC NULLS FIRST LIMIT 2: f1 g1 has 2 NULLs -> cutoff = Null!
+        let mut sched_res_nf = FusedReservation::new("test_prescan_nf", &pool);
+        let (nf_morsels, _owned, nf_pre_pruned) = try_expand_zoned_granule_morsels(
+            &raw_morsels,
+            &session,
+            &store,
+            "event_time",
+            &DataType::Int64,
+            SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+            2,
+            false,
+            0,
+            &mut sched_res_nf,
+            &cancel,
+        )
+        .await
+        .expect("expand nf")
+        .expect("zoned nf morsels");
+        assert_eq!(
+            nf_pre_pruned, 15,
+            "all 15 non-null granules must be pre-pruned when 2 NULLs satisfy NULLS FIRST LIMIT 2"
+        );
+        assert_eq!(nf_morsels.len(), 1);
+        assert_eq!(nf_morsels[0].file_idx, 1);
+
+        // 4. End-to-end SQL parity across ASC/DESC and NULLS FIRST/LAST (including ties).
+        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
+        runtime.register_object_store(
+            &Url::parse("memory://topk-prescan/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url =
+            ListingTableUrl::parse("memory://topk-prescan/prescan_topk/").expect("table url");
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        ctx.register_table("t", table).expect("register");
+
+        let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        for (label, sql) in [
+            (
+                "asc_nulls_last_tie",
+                "SELECT event_time, tie_key, p1, p2, p3 FROM t ORDER BY event_time ASC NULLS LAST, tie_key ASC LIMIT 18",
+            ),
+            (
+                "asc_nulls_first",
+                "SELECT event_time, tie_key, p1, p2, p3 FROM t ORDER BY event_time ASC NULLS FIRST, tie_key ASC LIMIT 5",
+            ),
+            (
+                "desc_nulls_last",
+                "SELECT event_time, tie_key, p1, p2, p3 FROM t ORDER BY event_time DESC NULLS LAST, tie_key ASC LIMIT 5",
+            ),
+            (
+                "desc_nulls_first",
+                "SELECT event_time, tie_key, p1, p2, p3 FROM t ORDER BY event_time DESC NULLS FIRST, tie_key ASC LIMIT 5",
+            ),
+        ] {
+            let baseline = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let plan_for_fuse = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+            let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+
+            let out_schema = fused.schema();
+            let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+            let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
+                .await
+                .expect("fused");
+            let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
+            let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
+            assert_eq!(fused_cat, base_cat, "{label}: exact Top-K parity mismatch");
+
+            let metrics = topk_exec.metrics().expect("metrics");
+            let pruned = metrics
+                .sum_by_name(TOPK_GRANULES_PRUNED_METRIC)
+                .map_or(0, |v| v.as_usize());
+            let claimed = metrics
+                .sum_by_name(TOPK_GRANULES_CLAIMED_METRIC)
+                .map_or(0, |v| v.as_usize());
+            assert!(
+                pruned >= 13,
+                "{label}: expected >= 13 pruned granules, got {pruned}"
+            );
+            assert!(
+                claimed <= 2,
+                "{label}: expected at most 1 scan open per surviving file (<= 2), got claimed={claimed}"
+            );
+        }
+    }
+
+    /// Proves that filtered `ORDER BY col LIMIT K` (`predicate.is_some()`) does
+    /// NOT apply the unfiltered `max_bound` pre-scan cutoff (preserving winning
+    /// rows in late high-key granules) and batches granules into multi-granule
+    /// per-file waves instead of emitting one `open_scan_batches` per granule.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zoned_filtered_top_k_skips_unfiltered_cutoff_and_batches_into_waves() {
+        use std::num::NonZeroUsize;
+
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::execution::memory_pool::UnboundedMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use object_store::{ObjectStore, ObjectStoreExt as _};
+        use url::Url;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex::layout::LayoutStrategy;
+        use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
+        use vortex::layout::layouts::struct_::writer::StructStrategy;
+        use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+        use vortex_datafusion::VortexFormat;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, false),
+            Field::new("p1", DataType::Utf8, false),
+            Field::new("p2", DataType::Utf8, false),
+        ]));
+
+        // 2 files x 40 granules x 16 rows = 1,280 rows (80 granules total).
+        // Granules 0..39 have low event_time and tag="miss".
+        // Only granule 39 (highest event_time!) has tag="hit" — an unfiltered
+        // max_bound cutoff would wrongly drop granule 39!
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let mut raw_morsels = Vec::new();
+        for file_idx in 0..2_i64 {
+            let mut times = Vec::with_capacity(640);
+            let mut tags = Vec::with_capacity(640);
+            let mut p1s = Vec::with_capacity(640);
+            let mut p2s = Vec::with_capacity(640);
+            for g in 0..40_i64 {
+                for r in 0..16_i64 {
+                    if g == 39 {
+                        times.push(100_000 + file_idx * 100 + r);
+                        tags.push("hit".to_owned());
+                    } else {
+                        times.push(g * 100 + file_idx * 50 + r);
+                        tags.push("miss".to_owned());
+                    }
+                    p1s.push(format!("p1-{file_idx}-{g}-{r}"));
+                    p2s.push(format!("p2-{file_idx}-{g}-{r}"));
+                }
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(times)),
+                    Arc::new(StringArray::from(tags)),
+                    Arc::new(StringArray::from(p1s)),
+                    Arc::new(StringArray::from(p2s)),
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+
+            let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+            let chunked_flat: Arc<dyn LayoutStrategy> =
+                Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
+            let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
+                chunked_flat,
+                Arc::clone(&flat),
+                ZonedLayoutOptions {
+                    block_size: NonZeroUsize::new(16).expect("nonzero"),
+                    ..ZonedLayoutOptions::default()
+                },
+            ));
+            let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
+                zoned,
+                RepartitionWriterOptions {
+                    block_size_minimum: 0,
+                    block_len_multiple: 16,
+                    block_size_target: None,
+                    canonicalize: false,
+                },
+            ));
+            let root_strategy: Arc<dyn LayoutStrategy> =
+                Arc::new(StructStrategy::new(Arc::clone(&flat), repartition));
+
+            let path = ObjPath::from(format!("filtered_waves/part-{file_idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("open writer");
+            session
+                .write_options()
+                .with_strategy(root_strategy)
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown writer");
+
+            let meta = store.head(&path).await.expect("head");
+            raw_morsels.push(TopKMorsel {
+                group_idx: 0,
+                file: PartitionedFile::from(meta),
+                file_idx: u32::try_from(file_idx).expect("file_idx"),
+                granule_stats: None,
+                ordered_prunable: false,
+                granule_count: 1,
+            });
+        }
+
+        // 1. Direct verification: `has_predicate = true` skips unfiltered cutoff
+        //    (`pre_pruned == 0`), preserves all 80 granules, and batches them
+        //    into far fewer than 80 per-file wave morsels with monotone bounds.
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let cancel = CancellationToken::new();
+        let asc_opts = SortOptions {
+            descending: false,
+            nulls_first: false,
+        };
+        let mut sched_res = FusedReservation::new("test_filtered_waves", &pool);
+        let (wave_morsels, _owned, pre_pruned) = try_expand_zoned_granule_morsels(
+            &raw_morsels,
+            &session,
+            &store,
+            "event_time",
+            &DataType::Int64,
+            asc_opts,
+            5,
+            true,
+            0,
+            &mut sched_res,
+            &cancel,
+        )
+        .await
+        .expect("expand filtered")
+        .expect("filtered wave morsels");
+
+        assert_eq!(
+            pre_pruned, 0,
+            "filtered query must NOT apply unfiltered max_bound pre-scan cutoff"
+        );
+        let total_covered_granules: usize = wave_morsels.iter().map(|m| m.granule_count).sum();
+        assert_eq!(
+            total_covered_granules, 80,
+            "all 80 granules must be preserved in filtered waves"
+        );
+        assert!(
+            wave_morsels.len() <= 6,
+            "80 granules across 2 files must batch into <= 6 per-file wave morsels, got {}",
+            wave_morsels.len()
+        );
+        // Verify strict monotonicity of wave `best_possible` bounds.
+        let mut prev_best: Option<SortVal> = None;
+        for m in &wave_morsels {
+            assert!(
+                m.ordered_prunable,
+                "every wave morsel must be ordered_prunable"
+            );
+            let best = granule_best_possible_value(
+                m.granule_stats.as_ref().expect("wave granule_stats"),
+                &DataType::Int64,
+                asc_opts,
+            )
+            .expect("wave best_possible");
+            if let Some(ref pb) = prev_best {
+                assert_ne!(
+                    best.cmp_with(pb, asc_opts),
+                    Ordering::Less,
+                    "wave morsel best_possible must be monotonically non-decreasing"
+                );
+            }
+            prev_best = Some(best);
+        }
+
+        // 2. End-to-end SQL execution with pushed filter `WHERE tag = 'hit'`.
+        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
+        runtime.register_object_store(
+            &Url::parse("memory://topk-filtered-waves/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url = ListingTableUrl::parse("memory://topk-filtered-waves/filtered_waves/")
+            .expect("table url");
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        ctx.register_table("t", table).expect("register");
+
+        let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let sql = "SELECT event_time, tag, p1, p2 FROM t WHERE tag = 'hit' ORDER BY event_time ASC LIMIT 5";
+        let baseline = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let plan_for_fuse = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+        let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+
+        let out_schema = fused.schema();
+        let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+        let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
+            .await
+            .expect("fused");
+        let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
+        let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
+        assert_eq!(
+            fused_cat, base_cat,
+            "filtered Top-K must return exact rows from late high-key granule 39"
+        );
+        assert_eq!(fused_cat.num_rows(), 5);
+
+        let claimed = topk_exec
+            .metrics()
+            .and_then(|m| m.sum_by_name(TOPK_GRANULES_CLAIMED_METRIC))
+            .map_or(0, |v| v.as_usize());
+        assert!(
+            claimed <= 6,
+            "filtered 80-granule scan must open <= 6 per-file waves instead of 80 granules, got claimed={claimed}"
         );
     }
 }

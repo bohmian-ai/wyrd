@@ -17,23 +17,24 @@ use vortex::array::arrays::chunked::ChunkedArrayExt as _;
 use vortex::array::arrays::extension::ExtensionArrayExt as _;
 use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{Chunked, Extension, Slice, StructArray};
+use vortex::array::arrays::{Chunked, Extension, Primitive, Slice, StructArray};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::{DType, PType};
 use vortex::encodings::fastlanes::{
     BitPacked, BitPackedArrayExt as _, FL_CHUNK_SIZE, FastLanesChunkUnpack, FoR, FoRArrayExt as _,
-    FoRArraySlotsExt as _, FoRReferences, PreparedPrimitive, PrimitiveTileScratch, RLE,
-    RLEArraySlotsExt as _,
+    FoRArraySlotsExt as _, FoRReferences, PreparedPrimitive, PrimitiveTile, PrimitiveTileScratch,
+    RLE, RLEArraySlotsExt as _, TileValidity,
 };
 use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
+use vortex::mask::Mask;
 use vortex_datafusion::VortexScanBatch;
 
 use super::aggregate::ScalarAggAccumulator;
 use super::aggregate::update::{
-    SignedTileInt, UnsignedTileInt, update_count_star, update_from_arrow_array, update_tile_signed,
-    update_tile_unsigned,
+    SignedTileInt, TILE_MAX_WORDS, UnsignedTileInt, update_count_star, update_from_arrow_array,
+    update_tile_signed, update_tile_signed_words, update_tile_unsigned, update_tile_unsigned_words,
 };
 use super::memory::FusedReservation;
 use super::spec::{FusedScalarSpec, ScalarAggKind};
@@ -692,8 +693,289 @@ pub(crate) fn consume_scan_batch(
     }
 }
 
-/// Consumes one peeled column span using [`PreparedPrimitive`] when supported
-/// or generic Arrow fallback otherwise.
+/// Peels any outer [`Slice`] wrappers from `array`, accumulating the net row
+/// offset into `offset` without allocating a new wrapper array.
+fn peel_prim_slices(mut array: VortexArrayRef, mut offset: usize) -> (VortexArrayRef, usize) {
+    while let Some(sliced) = array.as_opt::<Slice>() {
+        offset = offset.saturating_add(sliced.slice_range().start);
+        array = sliced.child().clone();
+    }
+    (array, offset)
+}
+
+/// Copies the 64-bit validity words for the `start..end` (`<= 1,024`-row)
+/// window of `bits` into `out` and returns the number of words written
+/// (`(end - start).div_ceil(64)`).
+#[inline]
+fn extract_bit_buffer_words(
+    bits: &vortex::buffer::BitBuffer,
+    start: usize,
+    end: usize,
+    out: &mut [u64; TILE_MAX_WORDS],
+) -> usize {
+    let tile_len = end - start;
+    debug_assert!(tile_len <= FL_CHUNK_SIZE);
+    if tile_len == 0 {
+        return 0;
+    }
+    let sliced = bits.slice(start..end);
+    let chunks = sliced.chunks();
+    let mut count = 0_usize;
+    for word in &chunks {
+        out[count] = word;
+        count += 1;
+    }
+    if !tile_len.is_multiple_of(64) {
+        out[count] = chunks.remainder_bits();
+        count += 1;
+    }
+    count
+}
+
+/// Resolved conjoined validity for a zero-copy borrowed [`Primitive`] span.
+enum BorrowedValidity {
+    /// Every row in the span is valid.
+    AllValid,
+    /// Every row in the span is null.
+    AllNull,
+    /// Mixed validity backed by a materialized [`vortex::buffer::BitBuffer`].
+    Bits(vortex::buffer::BitBuffer),
+}
+
+/// Resolves the conjoined validity of a host-resident [`Primitive`] slice
+/// (`off..off + span_len`) and `ancestor`, pre-admitting any required validity
+/// bitmap bytes against `scan_ctx.reservation` before execution.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if validity bitmap admission
+/// fails, or [`DataFusionError::External`] if Vortex validity execution fails.
+fn resolve_borrowed_validity(
+    prim_array: &VortexArrayRef,
+    off: usize,
+    span_len: usize,
+    ancestor: &Validity,
+    scan_ctx: &mut ScalarScanBatchCtx<'_>,
+) -> DataFusionResult<BorrowedValidity> {
+    if matches!(ancestor, Validity::AllInvalid) {
+        return Ok(BorrowedValidity::AllNull);
+    }
+    let prim_validity = prim_array
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if matches!(prim_validity, Validity::AllInvalid) {
+        return Ok(BorrowedValidity::AllNull);
+    }
+
+    let ancestor_mixed = !matches!(ancestor, Validity::NonNullable | Validity::AllValid);
+    let prim_mixed = !matches!(prim_validity, Validity::NonNullable | Validity::AllValid);
+    if !ancestor_mixed && !prim_mixed {
+        return Ok(BorrowedValidity::AllValid);
+    }
+
+    let mask_bytes = span_len.div_ceil(8);
+    let mut validity_bytes = 0_usize;
+    if ancestor_mixed {
+        validity_bytes = validity_bytes.saturating_add(mask_bytes);
+    }
+    if prim_mixed {
+        validity_bytes = validity_bytes.saturating_add(mask_bytes);
+    }
+    if ancestor_mixed && prim_mixed {
+        validity_bytes = validity_bytes.saturating_add(mask_bytes);
+    }
+    let base_bytes = scan_ctx
+        .scratch
+        .reserved_bytes()
+        .saturating_add(scan_ctx.acc.allocated_bytes());
+    reserve_high_water(
+        scan_ctx.reservation,
+        base_bytes.saturating_add(validity_bytes),
+    )?;
+
+    let prim_sliced = if prim_mixed && (off != 0 || span_len != prim_array.len()) {
+        slice_validity(&prim_validity, off, span_len)?
+    } else {
+        prim_validity
+    };
+    let mask = match (prim_mixed, ancestor_mixed) {
+        (true, true) => {
+            let pm = prim_sliced
+                .execute_mask(span_len, scan_ctx.ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let am = ancestor
+                .execute_mask(span_len, scan_ctx.ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            pm & &am
+        }
+        (true, false) => prim_sliced
+            .execute_mask(span_len, scan_ctx.ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        (false, true) => ancestor
+            .execute_mask(span_len, scan_ctx.ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        (false, false) => unreachable!("checked above"),
+    };
+
+    Ok(match mask {
+        Mask::AllTrue(_) => BorrowedValidity::AllValid,
+        Mask::AllFalse(_) => BorrowedValidity::AllNull,
+        Mask::Values(vals) => {
+            let true_count = vals.true_count();
+            if true_count == span_len {
+                BorrowedValidity::AllValid
+            } else if true_count == 0 {
+                BorrowedValidity::AllNull
+            } else {
+                BorrowedValidity::Bits(vals.bit_buffer().clone())
+            }
+        }
+    })
+}
+
+/// Borrowed uncompressed host-resident [`Primitive`] slice descriptor passed
+/// into [`consume_borrowed_primitive`].
+struct BorrowedPrimitiveSpan<'a> {
+    /// Underlying Vortex array handle for validity resolution.
+    array: &'a VortexArrayRef,
+    /// Downcast [`Primitive`] view providing zero-copy native slice access.
+    prim: &'a vortex::array::ArrayView<'a, Primitive>,
+    /// Starting element offset inside `prim`.
+    off: usize,
+    /// Number of logical rows in this span.
+    len: usize,
+    /// Ancestor validity to conjoin with `array`'s own validity.
+    ancestor: &'a Validity,
+}
+
+/// Consumes an uncompressed host-resident [`Primitive`] span directly from its
+/// borrowed native slice without copying into [`PrimitiveTileScratch`], routing
+/// all-valid tiles to `on_all_valid` and mixed-validity 64-bit word tiles to
+/// `on_words`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if validity pre-admission
+/// fails, [`DataFusionError::Execution`] on cancellation, or
+/// [`DataFusionError::External`] if validity execution fails.
+fn consume_borrowed_primitive<T: FastLanesChunkUnpack>(
+    span: &BorrowedPrimitiveSpan<'_>,
+    agg_indices: &[usize],
+    scan_ctx: &mut ScalarScanBatchCtx<'_>,
+    mut on_all_valid: impl FnMut(&mut [super::aggregate::ScalarAggState], &[usize], &[T]),
+    mut on_words: impl FnMut(&mut [super::aggregate::ScalarAggState], &[usize], &[T], &[u64]),
+) -> DataFusionResult<()> {
+    let validity =
+        resolve_borrowed_validity(span.array, span.off, span.len, span.ancestor, scan_ctx)?;
+    let values = &span.prim.as_slice::<T>()[span.off..span.off + span.len];
+    match validity {
+        BorrowedValidity::AllNull => {
+            if let Some(diag) = scan_ctx.work_diag {
+                diag.prepared_tiles_consumed
+                    .add(span.len.div_ceil(FL_CHUNK_SIZE));
+            }
+        }
+        BorrowedValidity::AllValid => {
+            let mut row = 0_usize;
+            while row < span.len {
+                check_cancelled(scan_ctx.cancel)?;
+                let end = (row + FL_CHUNK_SIZE).min(span.len);
+                on_all_valid(scan_ctx.acc.states_mut(), agg_indices, &values[row..end]);
+                if let Some(diag) = scan_ctx.work_diag {
+                    diag.prepared_tiles_consumed.add(1);
+                }
+                row = end;
+            }
+        }
+        BorrowedValidity::Bits(bits) => {
+            let mut words = [0_u64; TILE_MAX_WORDS];
+            let mut row = 0_usize;
+            while row < span.len {
+                check_cancelled(scan_ctx.cancel)?;
+                let end = (row + FL_CHUNK_SIZE).min(span.len);
+                let word_count = extract_bit_buffer_words(&bits, row, end, &mut words);
+                on_words(
+                    scan_ctx.acc.states_mut(),
+                    agg_indices,
+                    &values[row..end],
+                    &words[..word_count],
+                );
+                if let Some(diag) = scan_ctx.work_diag {
+                    diag.prepared_tiles_consumed.add(1);
+                }
+                row = end;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Consumes an uncompressed host-resident signed [`Primitive`] span directly
+/// from its borrowed native slice without copying into [`PrimitiveTileScratch`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if validity pre-admission
+/// fails, [`DataFusionError::Execution`] on cancellation, or
+/// [`DataFusionError::External`] if validity execution fails.
+fn consume_borrowed_primitive_signed<T: FastLanesChunkUnpack + SignedTileInt>(
+    span: &BorrowedPrimitiveSpan<'_>,
+    agg_indices: &[usize],
+    scan_ctx: &mut ScalarScanBatchCtx<'_>,
+) -> DataFusionResult<()> {
+    consume_borrowed_primitive::<T>(
+        span,
+        agg_indices,
+        scan_ctx,
+        |states, idxs, vals| {
+            update_tile_signed(
+                states,
+                idxs,
+                PrimitiveTile {
+                    values: vals,
+                    validity: TileValidity::AllValid,
+                },
+            );
+        },
+        update_tile_signed_words,
+    )
+}
+
+/// Consumes an uncompressed host-resident unsigned [`Primitive`] span directly
+/// from its borrowed native slice without copying into [`PrimitiveTileScratch`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if validity pre-admission
+/// fails, [`DataFusionError::Execution`] on cancellation, or
+/// [`DataFusionError::External`] if validity execution fails.
+fn consume_borrowed_primitive_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
+    span: &BorrowedPrimitiveSpan<'_>,
+    agg_indices: &[usize],
+    scan_ctx: &mut ScalarScanBatchCtx<'_>,
+) -> DataFusionResult<()> {
+    consume_borrowed_primitive::<T>(
+        span,
+        agg_indices,
+        scan_ctx,
+        |states, idxs, vals| {
+            update_tile_unsigned(
+                states,
+                idxs,
+                PrimitiveTile {
+                    values: vals,
+                    validity: TileValidity::AllValid,
+                },
+            );
+        },
+        update_tile_unsigned_words,
+    )
+}
+
+/// Consumes one peeled column span using a zero-copy borrowed slice for
+/// eligible host-resident uncompressed [`Primitive`] arrays,
+/// [`PreparedPrimitive`] for compressed integer encodings, or generic Arrow
+/// fallback otherwise.
 fn consume_column_span(
     col_leaf: VortexArrayRef,
     span_off: usize,
@@ -703,11 +985,55 @@ fn consume_column_span(
     scan_ctx: &mut ScalarScanBatchCtx<'_>,
 ) -> DataFusionResult<()> {
     let unwrapped = unwrap_prim_extension(unwrap_shared(col_leaf));
-    let sliced = if span_off == 0 && span_len == unwrapped.len() {
-        unwrapped
+    let (peeled, net_off) = peel_prim_slices(unwrapped, span_off);
+
+    // Zero-copy borrowed native-slice fast path for contiguous host-resident
+    // uncompressed integer `Primitive` arrays: bypasses `PrimitiveTileScratch`
+    // allocation and per-tile scratch buffer copies.
+    if let Some(prim) = peeled.as_opt::<Primitive>()
+        && prim.buffer_handle().is_on_host()
+    {
+        let span = BorrowedPrimitiveSpan {
+            array: &peeled,
+            prim: &prim,
+            off: net_off,
+            len: span_len,
+            ancestor: &ancestor,
+        };
+        match prim.ptype() {
+            PType::I8 => {
+                return consume_borrowed_primitive_signed::<i8>(&span, agg_indices, scan_ctx);
+            }
+            PType::I16 => {
+                return consume_borrowed_primitive_signed::<i16>(&span, agg_indices, scan_ctx);
+            }
+            PType::I32 => {
+                return consume_borrowed_primitive_signed::<i32>(&span, agg_indices, scan_ctx);
+            }
+            PType::I64 => {
+                return consume_borrowed_primitive_signed::<i64>(&span, agg_indices, scan_ctx);
+            }
+            PType::U8 => {
+                return consume_borrowed_primitive_unsigned::<u8>(&span, agg_indices, scan_ctx);
+            }
+            PType::U16 => {
+                return consume_borrowed_primitive_unsigned::<u16>(&span, agg_indices, scan_ctx);
+            }
+            PType::U32 => {
+                return consume_borrowed_primitive_unsigned::<u32>(&span, agg_indices, scan_ctx);
+            }
+            PType::U64 => {
+                return consume_borrowed_primitive_unsigned::<u64>(&span, agg_indices, scan_ctx);
+            }
+            _ => {}
+        }
+    }
+
+    let sliced = if net_off == 0 && span_len == peeled.len() {
+        peeled
     } else {
-        unwrapped
-            .slice(span_off..span_off + span_len)
+        peeled
+            .slice(net_off..net_off + span_len)
             .map_err(|e| DataFusionError::External(Box::new(e)))?
     };
 
@@ -1143,5 +1469,240 @@ mod tests {
             est < naive_over_reserve / 4,
             "RLE estimate {est} B should be far below naive {naive_over_reserve} B"
         );
+    }
+
+    /// Proves that host-resident uncompressed [`PrimitiveArray`] inputs take
+    /// the zero-copy borrowed native-slice path without allocating
+    /// [`PrimitiveTileScratch`] buffers, preserve exact `COUNT`/`SUM`/`AVG`/
+    /// `MIN`/`MAX` across multi-tile all-valid and sliced mixed-validity
+    /// (array nulls conjoined with ancestor struct nulls) spans, emit
+    /// `prepared_tiles_consumed > 0` with `generic_decode_spans == 0`, and
+    /// enforce pre-admission memory refusal on tight pools.
+    ///
+    /// # Panics
+    ///
+    /// Panics if scratch buffers are allocated, aggregate values mismatch, or
+    /// memory pre-admission fails to reject an under-budgeted pool.
+    #[test]
+    fn zero_copy_borrowed_primitive_skips_scratch_and_preserves_mixed_validity_and_slices() {
+        use std::sync::Arc;
+
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use vortex::array::arrays::BoolArray;
+
+        use crate::oracle::fused::aggregate::ScalarAggState;
+        use crate::oracle::fused::test_support::PeakTrackingPool;
+
+        let vx_session = oracle_vortex_session();
+        let mut ctx = vx_session.create_execution_ctx();
+        let aggs = vec![
+            ScalarAggKind::Count {
+                col_idx: 0,
+                input_type: DataType::Int64,
+            },
+            ScalarAggKind::Sum {
+                col_idx: 0,
+                input_type: DataType::Int64,
+                output_type: DataType::Int64,
+                input_nullable: true,
+            },
+            ScalarAggKind::Avg {
+                col_idx: 0,
+                input_type: DataType::Int64,
+                input_nullable: true,
+            },
+            ScalarAggKind::Min {
+                col_idx: 0,
+                data_type: DataType::Int64,
+                input_nullable: true,
+            },
+            ScalarAggKind::Max {
+                col_idx: 0,
+                data_type: DataType::Int64,
+                input_nullable: true,
+            },
+        ];
+
+        // 1. AllValid multi-tile span (2,500 rows -> 3 tiles): zero scratch allocation,
+        //    zero additional MemoryPool growth beyond initial baseline.
+        let inner_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let pool = Arc::new(PeakTrackingPool::new(inner_pool));
+        let pool_dyn: Arc<dyn MemoryPool> = pool.clone();
+        let mut reservation = FusedReservation::new("borrowed-prim-all-valid", &pool_dyn);
+        let mut acc = ScalarAggAccumulator::new(&aggs);
+        let mut scratch = TypedTileScratch::default();
+        reservation
+            .sync_exact(scratch.reserved_bytes() + acc.allocated_bytes())
+            .expect("baseline reserve");
+        let grows_before = pool.grow_calls();
+
+        let all_valid_vals: Vec<i64> = (0..2_500_i64).map(|i| i * 3 - 500).collect();
+        let prim_all = PrimitiveArray::from_iter(all_valid_vals.iter().copied()).into_array();
+        let diag = WorkDiagnosticCounts {
+            prepared_tiles_consumed: Count::new(),
+            generic_decode_spans: Count::new(),
+        };
+        let mut scan_ctx = ScalarScanBatchCtx {
+            acc: &mut acc,
+            scratch: &mut scratch,
+            reservation: &mut reservation,
+            ctx: &mut ctx,
+            cancel: None,
+            work_diag: Some(&diag),
+        };
+        consume_column_span(
+            prim_all,
+            0,
+            all_valid_vals.len(),
+            Validity::NonNullable,
+            &[0, 1, 2, 3, 4],
+            &mut scan_ctx,
+        )
+        .expect("borrowed all-valid primitive");
+
+        assert_eq!(
+            scratch.raw_allocated_bytes(),
+            0,
+            "zero-copy primitive path must not allocate PrimitiveTileScratch"
+        );
+        assert_eq!(
+            pool.grow_calls(),
+            grows_before,
+            "AllValid borrowed primitive must trigger zero extra pool growth"
+        );
+        assert_eq!(diag.prepared_tiles_consumed.value(), 3);
+        assert_eq!(diag.generic_decode_spans.value(), 0);
+        let expected_sum: i64 = all_valid_vals.iter().sum();
+        assert!(matches!(acc.states()[0], ScalarAggState::Count(2_500)));
+        assert!(matches!(
+            acc.states()[1],
+            ScalarAggState::SumI64 { sum, has_value: true } if sum == expected_sum
+        ));
+        assert!(matches!(
+            acc.states()[3],
+            ScalarAggState::MinI64 {
+                value: -500,
+                has_value: true
+            }
+        ));
+        assert!(matches!(
+            acc.states()[4],
+            ScalarAggState::MaxI64 { value, has_value: true } if value == 2_499 * 3 - 500
+        ));
+
+        // 2. Sliced mixed-validity span (array nulls + ancestor struct nulls, span_off = 13,
+        //    span_len = 1,100) still skips PrimitiveTileScratch allocation and preserves exact
+        //    conjoined validity via 64-bit word popcount/CTZ kernels.
+        let total = 1_200_usize;
+        let span_off = 13_usize;
+        let span_len = 1_100_usize;
+        let raw_vals: Vec<Option<i64>> = (0..total)
+            .map(|i| (!i.is_multiple_of(5)).then_some(i64::try_from(i).expect("idx") * 11 - 4_000))
+            .collect();
+        let prim_nullable = PrimitiveArray::from_option_iter(raw_vals.iter().copied()).into_array();
+        let anc_bools: Vec<bool> = (0..span_len).map(|i| !i.is_multiple_of(7)).collect();
+        let ancestor =
+            Validity::Array(BoolArray::from_iter(anc_bools.iter().copied()).into_array());
+
+        let mut mix_acc = ScalarAggAccumulator::new(&aggs);
+        let mut mix_scratch = TypedTileScratch::default();
+        let mix_diag = WorkDiagnosticCounts {
+            prepared_tiles_consumed: Count::new(),
+            generic_decode_spans: Count::new(),
+        };
+        let mut mix_ctx = ScalarScanBatchCtx {
+            acc: &mut mix_acc,
+            scratch: &mut mix_scratch,
+            reservation: &mut reservation,
+            ctx: &mut ctx,
+            cancel: None,
+            work_diag: Some(&mix_diag),
+        };
+        consume_column_span(
+            prim_nullable,
+            span_off,
+            span_len,
+            ancestor,
+            &[0, 1, 2, 3, 4],
+            &mut mix_ctx,
+        )
+        .expect("borrowed sliced mixed-validity primitive");
+
+        assert_eq!(
+            mix_scratch.raw_allocated_bytes(),
+            0,
+            "mixed-validity borrowed primitive must not allocate PrimitiveTileScratch"
+        );
+        assert_eq!(mix_diag.prepared_tiles_consumed.value(), 2);
+        assert_eq!(mix_diag.generic_decode_spans.value(), 0);
+
+        let mut exp_cnt = 0_i64;
+        let mut exp_sum = 0_i64;
+        let mut exp_min = i64::MAX;
+        let mut exp_max = i64::MIN;
+        for (local_i, &anc_ok) in anc_bools.iter().enumerate() {
+            if anc_ok && let Some(v) = raw_vals[span_off + local_i] {
+                exp_cnt += 1;
+                exp_sum += v;
+                exp_min = exp_min.min(v);
+                exp_max = exp_max.max(v);
+            }
+        }
+        assert!(matches!(mix_acc.states()[0], ScalarAggState::Count(c) if c == exp_cnt));
+        assert!(matches!(
+            mix_acc.states()[1],
+            ScalarAggState::SumI64 { sum, has_value: true } if sum == exp_sum
+        ));
+        assert!(matches!(
+            mix_acc.states()[2],
+            ScalarAggState::Avg { sum, count } if count == u64::try_from(exp_cnt).expect("non-neg") && (sum - (exp_sum as f64)).abs() <= 1e-6
+        ));
+        assert!(matches!(
+            mix_acc.states()[3],
+            ScalarAggState::MinI64 { value, has_value: true } if value == exp_min
+        ));
+        assert!(matches!(
+            mix_acc.states()[4],
+            ScalarAggState::MaxI64 { value, has_value: true } if value == exp_max
+        ));
+
+        drop(reservation);
+        assert_eq!(pool.reserved(), 0);
+
+        // 3. Tight pool pre-admission refusal on mixed-validity borrowed primitive.
+        let big_len = 262_144_usize; // 32 KiB per validity bitmap
+        let big_prim = PrimitiveArray::from_option_iter(
+            (0..big_len).map(|i| (!i.is_multiple_of(3)).then_some(1_i64)),
+        )
+        .into_array();
+        let tight_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024));
+        let tight_pool = Arc::new(PeakTrackingPool::new(tight_inner));
+        let tight_dyn: Arc<dyn MemoryPool> = tight_pool.clone();
+        let mut tight_res = FusedReservation::new("borrowed-prim-oom", &tight_dyn);
+        let mut tight_acc = ScalarAggAccumulator::new(&aggs);
+        let mut tight_scratch = TypedTileScratch::default();
+        let mut tight_ctx = ScalarScanBatchCtx {
+            acc: &mut tight_acc,
+            scratch: &mut tight_scratch,
+            reservation: &mut tight_res,
+            ctx: &mut ctx,
+            cancel: None,
+            work_diag: None,
+        };
+        let err = consume_column_span(
+            big_prim,
+            0,
+            big_len,
+            Validity::NonNullable,
+            &[0, 1],
+            &mut tight_ctx,
+        )
+        .expect_err("tight 8 KiB pool must refuse 32 KiB borrowed validity bitmap");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        drop(tight_res);
+        assert_eq!(tight_pool.reserved(), 0);
     }
 }

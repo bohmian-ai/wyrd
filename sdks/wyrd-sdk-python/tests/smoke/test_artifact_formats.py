@@ -294,7 +294,7 @@ def artifact_env() -> Iterator[ArtifactSmokeEnv]:
 def _agent_prompt_text(artifact_ref: CardRef, read_kind: ReadKind) -> str:
     """Build the neutral inspection instruction (never leaks filename or expected fact)."""
     return (
-        f"Inspect the uploaded Artifact Card ARTIFACT_CARD={artifact_ref.kind}/"
+        f"Inspect the uploaded Artifact Card ARTIFACT_CARD=Artifact/"
         f"{artifact_ref.name}@{artifact_ref.version} using READ_KIND={read_kind}.\n"
         "You must:\n"
         "1. Discover the Artifact tools with wyrd_search_tools and inspect their schemas "
@@ -416,12 +416,18 @@ def _run_format_case(
         {"name": artifact_name, "version": "1.0.0"},
     )
     assert artifact_ref.uid is not None
+    env.server.flush_bifrost(to="published")
 
     verifier_name = f"inspect-{fixture.fmt}-{read_kind}-{suffix}"
+    service_name = f"svc-{fixture.fmt}-{read_kind}-{suffix}"
     verifier = _build_four_dialect_verifier(verifier_name, artifact_ref, read_kind, env.config)
-    service = Service(f"svc-{fixture.fmt}-{read_kind}-{suffix}").verified_by([verifier])
+    service = Service(service_name, "1.0.0").verified_by([verifier])
     WyrdState.declare(service, client=env.admin)
-    reviewer_state = WyrdState.declare(service, client=env.reviewer)
+    bundle_dir = Cards(env.admin).pull(
+        CardRef("Service", service_name, "1.0.0"),
+        tmp_path / f"bundle-{suffix}",
+    ).destination
+    reviewer_state = WyrdState.from_path(bundle_dir, env.reviewer)
 
     if env.mock is not None:
         env.mock.active_fixture = fixture
@@ -429,7 +435,7 @@ def _run_format_case(
 
     start = time.monotonic()
     with payload_capture_enabled(env.admin):
-        with reviewer_state.run(f"inspect-{fixture.fmt}-{read_kind}") as run:
+        with reviewer_state.run() as run:
             execution = run.observe.submit(verifier_name, trigger="inspect")
             assert isinstance(execution, Execution), f"expected queued Execution, got {execution!r}"
             result = execution.wait(WAIT_TIMEOUT_SECONDS)
@@ -599,23 +605,23 @@ def test_artifact_matrix_excludes_vertex_jev_and_gemini_decisions() -> None:
         "vertex" not in d and "jev" not in d and "decision" not in d for d in config.dialects
     )
     assert len(ALL_FIXTURES) == 13
-    assert len(ALL_CASES) == 17
+    assert len(ALL_CASES) == 16
 
 
 def test_artifact_partial_selection_labels_coverage_explicitly() -> None:
     full = resolve_selection({})
     assert full.is_partial is False
-    assert full.label == "full (17/17 cases)"
+    assert full.label == "full (16/16 cases)"
 
     partial_fmt = resolve_selection({ARTIFACT_FORMATS_ENV: "png,pdf"})
     assert partial_fmt.is_partial is True
     assert partial_fmt.cases == (("png", "image"), ("pdf", "image"), ("pdf", "text"))
-    assert partial_fmt.label.startswith("partial (3/17 cases:")
+    assert partial_fmt.label.startswith("partial (3/16 cases:")
 
     partial_kind = resolve_selection({ARTIFACT_READ_KINDS_ENV: "table"})
     assert partial_kind.is_partial is True
     assert partial_kind.cases == (("csv", "table"), ("xlsx", "table"))
-    assert partial_kind.label.startswith("partial (2/17 cases:")
+    assert partial_kind.label.startswith("partial (2/16 cases:")
 
 
 def test_artifact_fixture_facts_live_only_in_content_not_filenames_or_prompts() -> None:

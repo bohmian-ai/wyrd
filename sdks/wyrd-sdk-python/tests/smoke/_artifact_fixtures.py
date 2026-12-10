@@ -511,10 +511,15 @@ def _extract_turn_state(
                 fn_resp = part.get("function_response") or part.get("functionResponse")
                 if fn_resp:
                     resp = fn_resp.get("response", {})
-                    if (
-                        isinstance(resp, dict)
-                        and "result" in resp
-                        and isinstance(resp["result"], dict)
+                    if isinstance(resp, dict) and "content" in resp:
+                        raw_content = resp["content"]
+                        tool_results.append(
+                            json.loads(raw_content)
+                            if isinstance(raw_content, str)
+                            else raw_content
+                        )
+                    elif isinstance(resp, dict) and "result" in resp and isinstance(
+                        resp["result"], dict
                     ):
                         tool_results.append(resp["result"])
                     elif isinstance(resp, dict):
@@ -595,7 +600,7 @@ def _decide_next_action(
                 "verdict",
                 {
                     "outcome": "failed",
-                    "reason": "artifacts.list_files returned no files",
+                    "reason": f"artifacts.list_files returned no files: {results[4]}",
                     "citations": [],
                 },
             )

@@ -68,7 +68,7 @@ use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use super::distinct_exec::scan_batch_to_record_batch;
-use super::memory::FusedReservation;
+use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
 use super::top_k_scan::{
     SharedProbeDictCache, SpanProbeDictResolver, check_cancelled, prepared_primitive_aux_bytes,
     view_builder_ool_block_bytes,
@@ -2469,6 +2469,7 @@ async fn execute_unordered_limit_inner(
     let worker_cancel = attempt_cancel
         .as_ref()
         .map_or_else(CancellationToken::new, CancellationToken::child_token);
+    let _worker_cancel_guard = CancelOnDropGuard(worker_cancel.clone());
 
     crate::oracle::vortex_scan::bind_source_attempt_context(
         &spec.vortex_source,
@@ -2769,8 +2770,7 @@ async fn execute_unordered_limit_inner(
         .await;
         if let Err(err) = merge_res {
             worker_cancel.cancel();
-            join_set.abort_all();
-            while join_set.join_next().await.is_some() {}
+            abort_and_drain_join_set(&mut join_set).await;
             return Err(err);
         }
 
@@ -2905,14 +2905,12 @@ async fn execute_unordered_limit_inner(
             }
             Ok(Err(err)) => {
                 worker_cancel.cancel();
-                join_set.abort_all();
-                while join_set.join_next().await.is_some() {}
+                abort_and_drain_join_set(&mut join_set).await;
                 return Err(err);
             }
             Err(join_err) => {
                 worker_cancel.cancel();
-                join_set.abort_all();
-                while join_set.join_next().await.is_some() {}
+                abort_and_drain_join_set(&mut join_set).await;
                 return Err(DataFusionError::Execution(format!(
                     "FusedUnorderedLimitExec worker task failed: {join_err}"
                 )));
@@ -3800,6 +3798,262 @@ mod tests {
         assert!(
             max_peak_concurrent >= 2,
             "pilot escape must execute concurrently across workers (peak_concurrent_workers >= 2), got {max_peak_concurrent}"
+        );
+    }
+
+    /// Proves that dropping an active [`FusedUnorderedLimitExec`] stream while
+    /// concurrent Phase B workers are overlapped at a real `Barrier` and
+    /// holding live `FusedReservation`s immediately cancels `worker_cancel` via
+    /// `CancelOnDropGuard` (WITHOUT cancelling any external parent token),
+    /// drains all workers, and settles the `MemoryPool` to 0 bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unordered_limit_active_stream_drop_cancels_workers_and_settles_memory_to_zero() {
+        use super::super::test_support::ControlledObjectStore;
+
+        /// Routes `part-0.vortex` (Phase A pilot) directly to `inner` and
+        /// routes Phase B parts through `controlled` so concurrent Phase B
+        /// workers overlap at a `Barrier` and park while holding live memory.
+        #[derive(Debug)]
+        struct PhaseBControlledStore {
+            /// Underlying store serving planning and Phase A pilot reads.
+            inner: Arc<dyn ObjectStore>,
+            /// Barrier + park store serving Phase B worker reads.
+            controlled: Arc<ControlledObjectStore>,
+        }
+
+        impl PhaseBControlledStore {
+            /// Returns the target store for `location`.
+            fn route(&self, location: &ObjPath) -> &dyn ObjectStore {
+                if location.as_ref().ends_with("part-0.vortex") {
+                    self.inner.as_ref()
+                } else {
+                    self.controlled.as_ref()
+                }
+            }
+        }
+
+        impl fmt::Display for PhaseBControlledStore {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                f.write_str("PhaseBControlledStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for PhaseBControlledStore {
+            async fn put_opts(
+                &self,
+                location: &ObjPath,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjPath,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &ObjPath,
+                options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                self.route(location).get_opts(location, options).await
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &ObjPath,
+                ranges: &[std::ops::Range<u64>],
+            ) -> object_store::Result<Vec<bytes::Bytes>> {
+                self.route(location).get_ranges(location, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<ObjPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjPath>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&ObjPath>,
+            ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjPath>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &ObjPath,
+                to: &ObjPath,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, false),
+        ]));
+        for idx in 0..4_usize {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                    Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from(format!("ulim_drop/part-{idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&inner), &path)
+                .await
+                .expect("open writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown");
+        }
+
+        // Plan against the raw in-memory store so listing does not hit the barrier.
+        let plan_runtime = RuntimeEnvBuilder::new().build_arc().expect("plan runtime");
+        plan_runtime.register_object_store(
+            &Url::parse("memory://ulim-drop/").expect("url"),
+            Arc::clone(&inner),
+        );
+        let plan_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            plan_runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url = ListingTableUrl::parse("memory://ulim-drop/ulim_drop/").expect("url");
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        plan_ctx.register_table("t", table).expect("register");
+        let plan = plan_ctx
+            .sql("SELECT user_id, search_phrase, COUNT(*) FROM t GROUP BY user_id, search_phrase LIMIT 2")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = super::super::planner::fuse_vortex_plans(plan);
+        let exec = if fused.downcast_ref::<FusedUnorderedLimitExec>().is_some() {
+            fused
+        } else {
+            fused
+                .children()
+                .into_iter()
+                .find(|c| c.downcast_ref::<FusedUnorderedLimitExec>().is_some())
+                .cloned()
+                .expect("expected FusedUnorderedLimitExec")
+        };
+
+        // Execute with a plain `SessionContext` (NO external parent cancellation token)
+        // backed by a `ControlledObjectStore` barrier + park gate for Phase B.
+        let park_ready = Arc::new(tokio::sync::Notify::new());
+        let (_park_tx, park_rx) = tokio::sync::watch::channel(false);
+        let controlled = Arc::new(
+            ControlledObjectStore::with_overlap_barrier(Arc::clone(&inner), 2).with_park_gate(
+                2,
+                Arc::clone(&park_ready),
+                park_rx,
+            ),
+        );
+        let gated_store: Arc<dyn ObjectStore> = Arc::new(PhaseBControlledStore {
+            inner: Arc::clone(&inner),
+            controlled: Arc::clone(&controlled),
+        });
+        let pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
+        );
+        let exec_runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("exec runtime");
+        exec_runtime.register_object_store(
+            &Url::parse("memory://ulim-drop/").expect("url"),
+            gated_store,
+        );
+        let exec_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            exec_runtime,
+        );
+        let task_ctx = exec_ctx.task_ctx();
+
+        let notified = park_ready.notified();
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let stream_task = tokio::spawn(async move {
+            let mut stream = exec.execute(0, task_ctx).expect("execute");
+            tokio::select! {
+                biased;
+                _ = drop_rx => {
+                    drop(stream);
+                }
+                _ = stream.next() => {
+                    panic!("stream must remain parked at Phase B barrier until dropped");
+                }
+            }
+        });
+
+        notified.await;
+        assert!(
+            controlled.peak_active() >= 2,
+            "at least 2 Phase B workers must overlap concurrently at the barrier"
+        );
+        assert!(
+            pool.reserved() > 0,
+            "Phase B workers must hold live reservations before active stream drop"
+        );
+
+        let _ = drop_tx.send(());
+        stream_task.await.expect("join stream drop task");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        while (controlled.current_active() != 0 || pool.reserved() != 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            controlled.current_active(),
+            0,
+            "all Phase B worker I/O tasks must drain after active stream drop"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "MemoryPool must settle to 0 after active stream drop without external parent cancel"
         );
     }
 }

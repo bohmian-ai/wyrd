@@ -33,14 +33,14 @@ use tokio_util::sync::CancellationToken;
 use vortex::array::VortexSessionExecute as _;
 use vortex_datafusion::VortexSource;
 
-use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
+use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, RunningClaim};
 
 use super::aggregate::output::emit_scalar_batch;
 use super::aggregate::{ScalarAggAccumulator, ScalarAggState};
 use super::memory::FusedReservation;
 use super::scan::{
-    ScalarScanBatchCtx, TypedTileScratch, WorkDiagnosticCounts, consume_scan_batch,
-    reserve_high_water,
+    MIN_SCRATCH_RESERVATION_BYTES, ScalarScanBatchCtx, TypedTileScratch, WorkDiagnosticCounts,
+    consume_scan_batch, reserve_high_water,
 };
 use super::spec::{AggregateOutputMode, FusedScalarSpec};
 use super::{
@@ -462,14 +462,14 @@ async fn scan_morsel(
     Ok(())
 }
 
-/// Runs one independently spawned work-stealing scalar aggregate worker.
+/// Runs one independently spawned adaptive-claim scalar aggregate worker.
 ///
 /// Pre-admits worker-local scratch and accumulator bytes against a query-owned
-/// [`FusedReservation`] before allocating, drains `first_morsel` followed by
-/// stealable morsels from `shared.scheduler`, retains high-water headroom
-/// across all morsels, and releases scratch headroom once on teardown before
-/// handing the local accumulator and its retained reservation back to the
-/// coordinator.
+/// [`FusedReservation`] before allocating, drains `first_claim` followed by
+/// atomic-CAS claims (or split tails of busy peer claims) from
+/// `shared.scheduler`, retains high-water headroom across all morsels, and
+/// releases scratch headroom once on teardown before handing the local
+/// accumulator and its retained reservation back to the coordinator.
 ///
 /// # Errors
 ///
@@ -478,7 +478,7 @@ async fn scan_morsel(
 /// underlying object-store / Vortex decoding error.
 async fn run_scalar_worker(
     worker_idx: usize,
-    first_morsel: Morsel,
+    first_claim: RunningClaim,
     shared: Arc<ScalarWorkerShared>,
 ) -> DataFusionResult<(ScalarAggAccumulator, FusedReservation)> {
     if shared.cancel.is_cancelled() {
@@ -489,16 +489,19 @@ async fn run_scalar_worker(
         format!("FusedScalarAggregateExec[worker:{worker_idx}]"),
         &shared.pool,
     );
-    let required_scratch = TypedTileScratch::required_bytes_for_aggs(&shared.spec.aggs);
     let initial_acc_bytes = shared
         .spec
         .aggs
         .len()
         .saturating_mul(size_of::<ScalarAggState>());
-    reservation.sync_exact(required_scratch.saturating_add(initial_acc_bytes))?;
+    reservation.sync_exact(MIN_SCRATCH_RESERVATION_BYTES.saturating_add(initial_acc_bytes))?;
 
     let mut acc = ScalarAggAccumulator::new(&shared.spec.aggs);
-    let mut scratch = TypedTileScratch::for_aggs(&shared.spec.aggs);
+    // Keep tile scratch lazy so uncompressed host-resident Primitive spans take
+    // the zero-copy borrowed-slice path without ever allocating or reserving
+    // `PrimitiveTileScratch<T>`; compressed spans pre-admit and allocate their
+    // scratch slot on demand in `scan.rs`.
+    let mut scratch = TypedTileScratch::default();
     reserve_high_water(
         &mut reservation,
         scratch
@@ -517,16 +520,13 @@ async fn run_scalar_worker(
         work_diag: shared.work_diag.as_ref(),
     };
 
-    scan_morsel(
-        first_morsel,
-        &shared.spec,
-        &shared.object_store,
-        &mut scan_ctx,
-    )
-    .await?;
-
-    while let Some(morsel) = shared.scheduler.next_for_worker(worker_idx) {
-        scan_morsel(morsel, &shared.spec, &shared.object_store, &mut scan_ctx).await?;
+    let mut current_claim = Some(first_claim);
+    while let Some(claim) = current_claim {
+        while let Some(morsel) = claim.next_morsel() {
+            scan_morsel(morsel, &shared.spec, &shared.object_store, &mut scan_ctx).await?;
+        }
+        drop(claim);
+        current_claim = MorselScheduler::claim_for_worker(&shared.scheduler, worker_idx);
     }
 
     drop(scratch);
@@ -620,15 +620,15 @@ async fn execute_scalar_scan(
 
     let scheduler = Arc::new(MorselScheduler::new(scoped_config.as_ref(), worker_budget));
 
-    // Collect all bounded seed morsels (`W = worker_budget.min(morsels.len())`)
-    // BEFORE spawning any worker so fast workers cannot steal seeds and reduce
+    // Collect all bounded seed claims (`W = worker_budget.min(claims)`) BEFORE
+    // spawning any worker so fast workers cannot drain seeds and reduce
     // effective parallelism below `W`.
-    let mut seed_morsels = Vec::with_capacity(worker_budget);
+    let mut seed_claims = Vec::with_capacity(worker_budget);
     for worker_idx in 0..worker_budget {
-        let Some(first_morsel) = scheduler.next_for_worker(worker_idx) else {
+        let Some(first_claim) = MorselScheduler::claim_for_worker(&scheduler, worker_idx) else {
             break;
         };
-        seed_morsels.push((worker_idx, first_morsel));
+        seed_claims.push((worker_idx, first_claim));
     }
 
     let shared = Arc::new(ScalarWorkerShared {
@@ -641,10 +641,10 @@ async fn execute_scalar_scan(
     });
 
     let mut join_set = tokio::task::JoinSet::new();
-    for (worker_idx, first_morsel) in seed_morsels {
+    for (worker_idx, first_claim) in seed_claims {
         join_set.spawn(run_scalar_worker(
             worker_idx,
-            first_morsel,
+            first_claim,
             Arc::clone(&shared),
         ));
     }
@@ -1729,5 +1729,253 @@ mod tests {
             "expected ResourcesExhausted, got {err:?}"
         );
         assert_eq!(tiny_pool.reserved(), 0);
+    }
+
+    /// Proves through the real [`FusedScalarAggregateExec`] production path
+    /// that uncompressed host-resident nullable `Primitive` `Int64` Vortex
+    /// files never allocate `PrimitiveTileScratch<i64>` (`19,456` B): worker
+    /// peak memory on [`crate::oracle::fused::test_support::PeakTrackingPool`]
+    /// stays strictly below `size_of::<PrimitiveTileScratch<i64>>()`, settles
+    /// to `0`, reports `prepared_tiles_consumed >= 2` with
+    /// `generic_decode_spans == 0`, and produces exact `COUNT`/`SUM`/`MIN`/
+    /// `MAX` plus bit-exact `AVG` (`to_bits()`) on a rounding- and
+    /// cancellation-sensitive (`+/-2^54`) mixed-validity fixture.
+    ///
+    /// # Panics
+    ///
+    /// Panics if tile scratch is eagerly allocated, metrics deviate, or any
+    /// aggregate disagrees with expected values.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_scalar_exec_uncompressed_primitive_avoids_tile_scratch_allocation() {
+        use arrow::array::Float64Array as ArrowFloat64Array;
+        use vortex::array::IntoArray as _;
+        use vortex::encodings::fastlanes::{FL_CHUNK_SIZE, PrimitiveTileScratch};
+        use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
+
+        use crate::oracle::fused::test_support::PeakTrackingPool;
+
+        let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let schema = Arc::new(Schema::new(vec![Field::new("val", DataType::Int64, true)]));
+
+        // Build a 1,500-row uncompressed Vortex file containing a nullable
+        // host-resident `Primitive` Int64 column (crossing 2 1,024-row tiles)
+        // with alternating +/-2^54 cancellation pairs and mixed nulls so both
+        // the zero-copy borrowed-slice path and 64-bit word popcount/CTZ
+        // kernels are exercised end-to-end with bit-exact AVG parity.
+        let big = 1_i64 << 54;
+        let opts: Vec<Option<i64>> = (0..1_500_usize)
+            .map(|i| {
+                let valid = !(i / 4).is_multiple_of(5);
+                valid.then(|| {
+                    let sign = if (i / 4).is_multiple_of(2) { 1 } else { -1 };
+                    match i % 4 {
+                        0 => sign * big,
+                        1 => i64::try_from(i * 3 + 1).expect("fits"),
+                        2 => -sign * big,
+                        _ => -i64::try_from(i % 7).expect("fits") + 2,
+                    }
+                })
+            })
+            .collect();
+        let expected_cnt = i64::try_from(opts.iter().flatten().count()).expect("fits");
+        let expected_sum: i64 = opts
+            .iter()
+            .flatten()
+            .copied()
+            .fold(0_i64, i64::wrapping_add);
+        let expected_min = opts.iter().flatten().copied().min().expect("non-empty");
+        let expected_max = opts.iter().flatten().copied().max().expect("non-empty");
+        let expected_fp_sum: f64 = opts
+            .chunks(FL_CHUNK_SIZE)
+            .map(|chunk| {
+                arrow::compute::sum(&ArrowFloat64Array::from(
+                    chunk
+                        .iter()
+                        .map(|opt| opt.map(|v| v as f64))
+                        .collect::<Vec<_>>(),
+                ))
+                .unwrap_or(0.0)
+            })
+            .sum();
+        let expected_avg = expected_fp_sum / (expected_cnt as f64);
+
+        let prim = vortex::array::arrays::PrimitiveArray::from_option_iter(opts.iter().copied());
+        let struct_arr = vortex::array::arrays::StructArray::try_new(
+            vortex::dtype::FieldNames::from(["val"]),
+            vec![prim.into_array()],
+            opts.len(),
+            vortex::array::validity::Validity::NonNullable,
+        )
+        .expect("struct array");
+        let vx_session = oracle_vortex_session();
+        let strategy = WriteStrategyBuilder::from_session(&vx_session)
+            .with_btrblocks_builder(vortex::compressor::BtrBlocksCompressorBuilder::empty())
+            .build();
+        let mut raw = Vec::new();
+        vx_session
+            .write_options()
+            .with_strategy(strategy)
+            .write(&mut raw, struct_arr.into_array().to_array_stream())
+            .await
+            .expect("write uncompressed primitive vortex file");
+
+        let backing = Arc::new(InMemory::new());
+        let path = "tenant/uncompressed_i64.vortex";
+        backing
+            .put(&ObjectPath::from(path), raw.clone().into())
+            .await
+            .expect("put file");
+
+        let inner_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let pool = Arc::new(PeakTrackingPool::new(inner_pool));
+        let pool_dyn: Arc<dyn MemoryPool> = pool.clone();
+        let runtime_env = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool_dyn))
+                .build()
+                .expect("runtime env"),
+        );
+        runtime_env.register_object_store(
+            ObjectStoreUrl::parse("memory://scalar-test")
+                .expect("url")
+                .as_ref(),
+            backing as Arc<dyn ObjectStore>,
+        );
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_target_partitions(1))
+                .with_runtime(runtime_env),
+        );
+
+        let aggs = vec![
+            ScalarAggKind::Count {
+                col_idx: 0,
+                input_type: DataType::Int64,
+            },
+            ScalarAggKind::Sum {
+                col_idx: 0,
+                input_type: DataType::Int64,
+                output_type: DataType::Int64,
+                input_nullable: true,
+            },
+            ScalarAggKind::Avg {
+                col_idx: 0,
+                input_type: DataType::Int64,
+                input_nullable: true,
+            },
+            ScalarAggKind::Min {
+                col_idx: 0,
+                data_type: DataType::Int64,
+                input_nullable: true,
+            },
+            ScalarAggKind::Max {
+                col_idx: 0,
+                data_type: DataType::Int64,
+                input_nullable: true,
+            },
+        ];
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("cnt", DataType::Int64, false),
+            Field::new("sum_v", DataType::Int64, true),
+            Field::new("avg_v", DataType::Float64, true),
+            Field::new("min_v", DataType::Int64, true),
+            Field::new("max_v", DataType::Int64, true),
+        ]));
+        let vortex_source = Arc::new(
+            VortexSource::new(Arc::clone(&schema).into(), oracle_vortex_session())
+                .with_options(VortexTableOptions::default()),
+        );
+        let file_scan_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://scalar-test").expect("url"),
+            Arc::clone(&vortex_source)
+                as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        )
+        .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+            path,
+            raw.len() as u64,
+        )])])
+        .build();
+        let exec = Arc::new(FusedScalarAggregateExec::from_spec(FusedScalarSpec {
+            file_scan_config,
+            vortex_source,
+            aggs,
+            needed_scan_cols: vec![0],
+            col_to_aggs: vec![vec![0, 1, 2, 3, 4]],
+            output_schema,
+            output_mode: AggregateOutputMode::Single,
+            has_filter: false,
+        }));
+
+        let batches = collect(Arc::clone(&exec) as Arc<dyn ExecutionPlan>, task_ctx)
+            .await
+            .expect("collect uncompressed primitive scalar exec");
+        assert_eq!(batches.len(), 1);
+        let rb = &batches[0];
+        assert_eq!(
+            rb.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("cnt")
+                .value(0),
+            expected_cnt
+        );
+        assert_eq!(
+            rb.column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("sum")
+                .value(0),
+            expected_sum
+        );
+        let got_avg = rb
+            .column(2)
+            .as_any()
+            .downcast_ref::<ArrowFloat64Array>()
+            .expect("avg")
+            .value(0);
+        assert_eq!(
+            got_avg.to_bits(),
+            expected_avg.to_bits(),
+            "production AVG must match bit-exact 4-lane reference: got={got_avg} expected={expected_avg}"
+        );
+        assert_eq!(
+            rb.column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("min")
+                .value(0),
+            expected_min
+        );
+        assert_eq!(
+            rb.column(4)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("max")
+                .value(0),
+            expected_max
+        );
+
+        let metrics = exec.metrics().expect("metrics");
+        assert!(
+            metrics
+                .sum_by_name(PREPARED_TILES_CONSUMED_METRIC)
+                .map_or(0, |v| v.as_usize())
+                >= 2,
+            "expected >= 2 borrowed primitive tiles consumed"
+        );
+        assert_eq!(
+            metrics
+                .sum_by_name(GENERIC_DECODE_SPANS_METRIC)
+                .map_or(0, |v| v.as_usize()),
+            0,
+            "uncompressed primitive must not fall back to generic Arrow decode"
+        );
+        assert!(
+            pool.peak_reserved() < size_of::<PrimitiveTileScratch<i64>>(),
+            "production FusedScalarAggregateExec must NOT allocate PrimitiveTileScratch<i64> ({} B) for uncompressed primitive input; observed peak_reserved={} B",
+            size_of::<PrimitiveTileScratch<i64>>(),
+            pool.peak_reserved()
+        );
+        assert_eq!(pool.reserved(), 0);
     }
 }

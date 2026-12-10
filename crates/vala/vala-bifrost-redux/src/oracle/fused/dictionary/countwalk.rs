@@ -138,23 +138,6 @@ impl DictValuesSlice {
         }
     }
 
-    /// Returns an upper bound on the raw string/binary payload bytes stored in
-    /// this dictionary slice so callers can pre-admit worst-case key-arena
-    /// growth before interning keys.
-    #[inline]
-    #[must_use]
-    pub(crate) fn payload_bytes(&self) -> usize {
-        match self {
-            Self::Flat(retained) => retained.flat().bytes.len(),
-            Self::VarBinView { values, .. } => values
-                .data_buffers()
-                .iter()
-                .map(vortex::array::buffer::BufferHandle::len)
-                .sum::<usize>()
-                .saturating_add(values.len().saturating_mul(12)),
-        }
-    }
-
     /// Returns the heap bytes owned by a decoded non-`FlatDict`
     /// [`Self::VarBinView`] dictionary (`0` for shared file-cache
     /// [`Self::Flat`] dictionaries).
@@ -659,6 +642,103 @@ const RADIX_CANCEL_POLL_MASK: usize = 4_095;
 /// Software-pipelining lookahead distance (entries) for `prefetch_slice_element`
 /// and `FlatTagTable::prefetch` in Pass-2 live-code and radix-merge loops.
 const PREFETCH_AHEAD: usize = 16;
+
+/// Maximum number of live dictionary codes or fallback rows evaluated in a
+/// single derived-expression (`GROUP BY expr(col)`) chunk so expanding
+/// transforms (such as `concat`) cannot allocate unboundedly past the query
+/// memory pool ceiling before admission.
+const DERIVED_EXPR_CHUNK_ROWS: usize = 256;
+
+/// Tracks observed per-chunk derived-expression output growth so subsequent
+/// `<= DERIVED_EXPR_CHUNK_ROWS` chunks pre-admit expanding outputs (such as
+/// `concat`) BEFORE calling `PhysicalExpr::evaluate`.
+#[derive(Default)]
+struct DerivedExprChunkEstimator {
+    /// Total rows evaluated across prior chunks (`0` before chunk 0).
+    observed_rows: usize,
+    /// Maximum observed evaluated array bytes per row across prior chunks.
+    max_eval_bytes_per_row: usize,
+    /// Maximum observed fixed-point (`* 256`) output-to-input expansion ratio.
+    max_expansion_x256: usize,
+}
+
+impl DerivedExprChunkEstimator {
+    /// Estimates `(eval_output_bytes, est_row_payload_bytes)` for a chunk of
+    /// `chunk_len` rows carrying `input_payload_bytes` BEFORE calling
+    /// `PhysicalExpr::evaluate`.
+    #[inline]
+    fn estimate_before_eval(&self, chunk_len: usize, input_payload_bytes: usize) -> (usize, usize) {
+        let len = chunk_len.max(1);
+        let base_overhead = len.saturating_mul(20);
+        if self.observed_rows == 0 {
+            let eval_est = input_payload_bytes
+                .saturating_mul(2)
+                .saturating_add(base_overhead);
+            let row_est = input_payload_bytes.div_ceil(len);
+            (eval_est, row_est)
+        } else {
+            let by_ratio = input_payload_bytes
+                .saturating_mul(self.max_expansion_x256)
+                .div_ceil(256);
+            let by_row = len.saturating_mul(self.max_eval_bytes_per_row);
+            let eval_est = by_ratio
+                .max(by_row)
+                .max(input_payload_bytes.saturating_add(base_overhead));
+            let row_est = eval_est.div_ceil(len);
+            (eval_est, row_est)
+        }
+    }
+
+    /// Updates observed expansion statistics after evaluating a chunk of
+    /// `chunk_len` rows with `input_payload_bytes` input bytes and
+    /// `eval_bytes` evaluated Arrow array bytes.
+    #[inline]
+    fn record_chunk(&mut self, chunk_len: usize, input_payload_bytes: usize, eval_bytes: usize) {
+        let len = chunk_len.max(1);
+        self.observed_rows = self.observed_rows.saturating_add(len);
+        self.max_eval_bytes_per_row = self.max_eval_bytes_per_row.max(eval_bytes.div_ceil(len));
+        let ratio_x256 = eval_bytes
+            .saturating_mul(256)
+            .div_ceil(input_payload_bytes.max(1));
+        self.max_expansion_x256 = self.max_expansion_x256.max(ratio_x256);
+    }
+}
+
+/// Computes total string/binary payload bytes across a bounded Arrow slice
+/// without heap allocations, falling back to `col.get_array_memory_size()` for
+/// non-string/binary column types.
+fn arrow_slice_payload_bytes(col: &dyn Array) -> usize {
+    fn sum_accessor<A>(arr: A) -> usize
+    where
+        A: arrow::array::ArrayAccessor,
+        A::Item: AsRef<[u8]>,
+    {
+        let mut total = 0_usize;
+        for i in 0..arr.len() {
+            if !arr.is_null(i) {
+                total = total.saturating_add(arr.value(i).as_ref().len());
+            }
+        }
+        total
+    }
+
+    let any = col.as_any();
+    if let Some(arr) = any.downcast_ref::<StringArray>() {
+        sum_accessor(arr)
+    } else if let Some(arr) = any.downcast_ref::<StringViewArray>() {
+        sum_accessor(arr)
+    } else if let Some(arr) = any.downcast_ref::<LargeStringArray>() {
+        sum_accessor(arr)
+    } else if let Some(arr) = any.downcast_ref::<BinaryArray>() {
+        sum_accessor(arr)
+    } else if let Some(arr) = any.downcast_ref::<BinaryViewArray>() {
+        sum_accessor(arr)
+    } else if let Some(arr) = any.downcast_ref::<LargeBinaryArray>() {
+        sum_accessor(arr)
+    } else {
+        col.get_array_memory_size()
+    }
+}
 
 /// Columnar storage lane index for one aggregate slot in
 /// [`DictGroupAccumulator`].
@@ -1359,122 +1439,196 @@ impl DictGroupAccumulator {
                 }
 
                 if !valid_touched.is_empty() {
-                    if cancel.is_some_and(CancellationToken::is_cancelled) {
-                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                    }
-                    let compact_batch =
-                        build_live_codes_batch(&dict_slice, &valid_touched, source_field)?;
-                    let evaluated = expr
-                        .evaluate(&compact_batch)?
-                        .into_array(valid_touched.len())?;
                     let needs_registry = self.has_extremum();
-                    if let Some((ref mut reservation, external_bytes)) = pre_admit {
-                        let compact_bytes = compact_batch.get_array_memory_size();
-                        let eval_bytes = evaluated.get_array_memory_size();
-                        let acc_growth = self.estimate_arrow_growth(&evaluated);
-                        let reg_growth = if needs_registry {
-                            self.registry_growth_bytes(1)
-                                .saturating_add(dict_slice.owned_heap_bytes())
-                        } else {
-                            0
-                        };
-                        let target = external_bytes
-                            .saturating_add(self.allocated_bytes())
-                            .saturating_add(compact_bytes)
-                            .saturating_add(eval_bytes)
-                            .saturating_add(acc_growth)
-                            .saturating_add(reg_growth);
-                        reservation.sync(target)?;
-                    }
-                    if let Some(diag) = work_diag {
-                        diag.deferred_materializations.add(valid_touched.len());
-                    }
                     let is_sorted = dict_slice.is_sorted();
-                    let dict_slot = needs_registry.then(|| self.registry.register(dict_slice));
-                    let eval_ref = evaluated.as_ref();
-                    let n = valid_touched.len();
+                    let valid_touched_bytes =
+                        valid_touched.capacity().saturating_mul(size_of::<u32>());
+                    let mut dict_slot: Option<u32> = None;
+                    let mut estimator = DerivedExprChunkEstimator::default();
 
-                    // Walk evaluated keys with adjacent equal-derived-key run
-                    // collapse so consecutive dictionary codes mapping to the
-                    // same derived key perform ONE hash-table intern and ONE
-                    // count fold.
-                    let mut run_start = 0_usize;
-                    while run_start < n {
-                        if (run_start & RADIX_CANCEL_POLL_MASK) == 0
-                            && cancel.is_some_and(CancellationToken::is_cancelled)
-                        {
+                    for chunk_codes in valid_touched.chunks(DERIVED_EXPR_CHUNK_ROWS) {
+                        if cancel.is_some_and(CancellationToken::is_cancelled) {
                             return Err(DataFusionError::Execution("query cancelled".to_owned()));
                         }
-                        let first_code = valid_touched[run_start];
-                        let mut run_count = counter.count_of(first_code);
-                        let mut run_min_code = first_code;
-                        let mut run_max_code = first_code;
-                        let mut next_idx = run_start + 1;
-                        while next_idx < n && arrow_values_equal(eval_ref, run_start, next_idx) {
-                            if (next_idx & RADIX_CANCEL_POLL_MASK) == 0
+                        let chunk_len = chunk_codes.len();
+                        let mut chunk_input_bytes = 0_usize;
+                        for &code in chunk_codes {
+                            if let Some(bytes) = dict_slice.get_opt_bytes(code)? {
+                                chunk_input_bytes = chunk_input_bytes.saturating_add(bytes.len());
+                            }
+                        }
+
+                        // Pre-admit estimated chunk batch + expression output +
+                        // accumulator growth BEFORE building or evaluating the
+                        // chunk so expanding expressions cannot allocate
+                        // unboundedly past the memory pool ceiling.
+                        if let Some((ref mut reservation, external_bytes)) = pre_admit {
+                            let compact_est =
+                                chunk_input_bytes.saturating_add(chunk_len.saturating_mul(20));
+                            let (eval_est, est_row_bytes) =
+                                estimator.estimate_before_eval(chunk_len, chunk_input_bytes);
+                            let acc_growth_est = self.worst_case_growth_bytes_for_lengths(
+                                chunk_len,
+                                std::iter::repeat_n(est_row_bytes, chunk_len),
+                            );
+                            let reg_growth = if needs_registry && dict_slot.is_none() {
+                                self.registry_growth_bytes(1)
+                                    .saturating_add(dict_slice.owned_heap_bytes())
+                            } else {
+                                0
+                            };
+                            let pre_target = external_bytes
+                                .saturating_add(valid_touched_bytes)
+                                .saturating_add(self.allocated_bytes())
+                                .saturating_add(compact_est)
+                                .saturating_add(eval_est)
+                                .saturating_add(acc_growth_est)
+                                .saturating_add(reg_growth);
+                            reservation.sync(pre_target)?;
+                        }
+
+                        let compact_batch =
+                            build_live_codes_batch(&dict_slice, chunk_codes, source_field)?;
+                        let evaluated = expr.evaluate(&compact_batch)?.into_array(chunk_len)?;
+                        let eval_bytes = evaluated.get_array_memory_size();
+                        estimator.record_chunk(chunk_len, chunk_input_bytes, eval_bytes);
+
+                        // Reconcile exact post-evaluation output + arena growth
+                        // BEFORE interning any keys from this chunk.
+                        if let Some((ref mut reservation, external_bytes)) = pre_admit {
+                            let compact_bytes = compact_batch.get_array_memory_size();
+                            let acc_growth = self.estimate_arrow_growth(&evaluated);
+                            let reg_growth = if needs_registry && dict_slot.is_none() {
+                                self.registry_growth_bytes(1)
+                                    .saturating_add(dict_slice.owned_heap_bytes())
+                            } else {
+                                0
+                            };
+                            let target = external_bytes
+                                .saturating_add(valid_touched_bytes)
+                                .saturating_add(self.allocated_bytes())
+                                .saturating_add(compact_bytes)
+                                .saturating_add(eval_bytes)
+                                .saturating_add(acc_growth)
+                                .saturating_add(reg_growth);
+                            reservation.sync(target)?;
+                        }
+                        if let Some(diag) = work_diag {
+                            diag.deferred_materializations.add(chunk_len);
+                        }
+                        let active_dict_slot =
+                            if needs_registry {
+                                Some(*dict_slot.get_or_insert_with(|| {
+                                    self.registry.register(dict_slice.clone())
+                                }))
+                            } else {
+                                None
+                            };
+                        let eval_ref = evaluated.as_ref();
+
+                        // Walk evaluated keys with adjacent equal-derived-key run
+                        // collapse so consecutive dictionary codes mapping to the
+                        // same derived key perform ONE hash-table intern and ONE
+                        // count fold.
+                        let mut run_start = 0_usize;
+                        while run_start < chunk_len {
+                            if (run_start & RADIX_CANCEL_POLL_MASK) == 0
                                 && cancel.is_some_and(CancellationToken::is_cancelled)
                             {
                                 return Err(DataFusionError::Execution(
                                     "query cancelled".to_owned(),
                                 ));
                             }
-                            if next_idx + PREFETCH_AHEAD < n {
-                                prefetch_slice_element(&valid_touched, next_idx + PREFETCH_AHEAD);
+                            let first_code = chunk_codes[run_start];
+                            let mut run_count = counter.count_of(first_code);
+                            let mut run_min_code = first_code;
+                            let mut run_max_code = first_code;
+                            let mut next_idx = run_start + 1;
+                            while next_idx < chunk_len
+                                && arrow_values_equal(eval_ref, run_start, next_idx)
+                            {
+                                if (next_idx & RADIX_CANCEL_POLL_MASK) == 0
+                                    && cancel.is_some_and(CancellationToken::is_cancelled)
+                                {
+                                    return Err(DataFusionError::Execution(
+                                        "query cancelled".to_owned(),
+                                    ));
+                                }
+                                if next_idx + PREFETCH_AHEAD < chunk_len {
+                                    prefetch_slice_element(chunk_codes, next_idx + PREFETCH_AHEAD);
+                                }
+                                let c = chunk_codes[next_idx];
+                                run_count = run_count.saturating_add(counter.count_of(c));
+                                if needs_registry && is_sorted {
+                                    run_min_code = run_min_code.min(c);
+                                    run_max_code = run_max_code.max(c);
+                                }
+                                next_idx += 1;
                             }
-                            let c = valid_touched[next_idx];
-                            run_count = run_count.saturating_add(counter.count_of(c));
-                            if needs_registry && is_sorted {
-                                run_min_code = run_min_code.min(c);
-                                run_max_code = run_max_code.max(c);
+                            if run_start + PREFETCH_AHEAD < chunk_len {
+                                prefetch_slice_element(chunk_codes, run_start + PREFETCH_AHEAD);
                             }
-                            next_idx += 1;
-                        }
-                        if run_start + PREFETCH_AHEAD < n {
-                            prefetch_slice_element(&valid_touched, run_start + PREFETCH_AHEAD);
-                        }
-                        #[cfg(test)]
-                        {
-                            self.derived_key_interns = self.derived_key_interns.saturating_add(1);
-                        }
-                        let (group_id, is_new) =
-                            self.keys
-                                .intern_arrow_value(eval_ref, run_start, &self.registry)?;
-                        if is_new {
-                            self.push_new_group();
-                        }
-                        for lane in &mut self.count_lanes {
-                            lane[group_id] = lane[group_id].saturating_add(run_count);
-                        }
-                        if needs_registry {
-                            if is_sorted {
-                                self.update_extremums_from_dict_code(
-                                    group_id,
-                                    dict_slot,
-                                    run_min_code,
-                                )?;
-                                if run_max_code != run_min_code {
+                            #[cfg(test)]
+                            {
+                                self.derived_key_interns =
+                                    self.derived_key_interns.saturating_add(1);
+                            }
+                            let (group_id, is_new) = self.keys.intern_arrow_value(
+                                eval_ref,
+                                run_start,
+                                &self.registry,
+                            )?;
+                            if is_new {
+                                self.push_new_group();
+                            }
+                            for lane in &mut self.count_lanes {
+                                lane[group_id] = lane[group_id].saturating_add(run_count);
+                            }
+                            if needs_registry {
+                                if is_sorted {
                                     self.update_extremums_from_dict_code(
                                         group_id,
-                                        dict_slot,
-                                        run_max_code,
+                                        active_dict_slot,
+                                        run_min_code,
                                     )?;
-                                }
-                            } else {
-                                for (ext_idx, &c) in
-                                    valid_touched[run_start..next_idx].iter().enumerate()
-                                {
-                                    if (ext_idx & RADIX_CANCEL_POLL_MASK) == 0
-                                        && cancel.is_some_and(CancellationToken::is_cancelled)
-                                    {
-                                        return Err(DataFusionError::Execution(
-                                            "query cancelled".to_owned(),
-                                        ));
+                                    if run_max_code != run_min_code {
+                                        self.update_extremums_from_dict_code(
+                                            group_id,
+                                            active_dict_slot,
+                                            run_max_code,
+                                        )?;
                                     }
-                                    self.update_extremums_from_dict_code(group_id, dict_slot, c)?;
+                                } else {
+                                    for (ext_idx, &c) in
+                                        chunk_codes[run_start..next_idx].iter().enumerate()
+                                    {
+                                        if (ext_idx & RADIX_CANCEL_POLL_MASK) == 0
+                                            && cancel.is_some_and(CancellationToken::is_cancelled)
+                                        {
+                                            return Err(DataFusionError::Execution(
+                                                "query cancelled".to_owned(),
+                                            ));
+                                        }
+                                        self.update_extremums_from_dict_code(
+                                            group_id,
+                                            active_dict_slot,
+                                            c,
+                                        )?;
+                                    }
                                 }
                             }
+                            run_start = next_idx;
                         }
-                        run_start = next_idx;
+
+                        drop(evaluated);
+                        drop(compact_batch);
+                        if let Some((ref mut reservation, external_bytes)) = pre_admit {
+                            reservation.sync(
+                                external_bytes
+                                    .saturating_add(valid_touched_bytes)
+                                    .saturating_add(self.allocated_bytes()),
+                            )?;
+                        }
                     }
                 }
             } else {
@@ -1738,56 +1892,18 @@ impl DictGroupAccumulator {
         self.consume_fallback_arrow_with_reservation(source_array, ancestor_mask, &ctx, None)
     }
 
-    /// Variant of [`Self::consume_fallback_arrow`] that pre-admits evaluated
-    /// derived-expression output string growth against `pre_admit` BEFORE
-    /// interning into [`GroupKeyTable`] / [`StringArena`].
+    /// Interns all rows of `key_array` alongside their aligned `source_slice`
+    /// into [`Self::keys`] and dense aggregate lanes.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `pre_admit` rejects
-    /// the post-evaluation growth budget, or propagates any expression
-    /// evaluation or type mismatch error.
-    pub(crate) fn consume_fallback_arrow_with_reservation(
+    /// Propagates any Arrow value decoding or type mismatch error.
+    fn intern_fallback_rows(
         &mut self,
-        source_array: &ArrayRef,
-        ancestor_mask: Option<&Mask>,
-        ctx: &super::DictFlushCtx<'_>,
-        pre_admit: Option<(&mut FusedReservation, usize)>,
+        key_array: &dyn Array,
+        source_slice: &dyn Array,
     ) -> DataFusionResult<()> {
-        let source_field = ctx.source_field;
-        let key_expr = ctx.key_expr;
-        let work_diag = ctx.work_diag;
-        let len = source_array.len();
-        if len == 0 {
-            return Ok(());
-        }
-        if let Some(diag) = work_diag {
-            diag.full_string_fallback_rows.add(len);
-        }
-        let masked_source = apply_ancestor_mask_if_needed(source_array, ancestor_mask)?;
-        let key_array = if let Some(expr) = key_expr {
-            let schema = Arc::new(Schema::new(vec![Arc::clone(source_field)]));
-            let batch = RecordBatch::try_new(schema, vec![Arc::clone(&masked_source)])?;
-            let evaluated = expr.evaluate(&batch)?.into_array(len)?;
-            if let Some((reservation, external_bytes)) = pre_admit {
-                let ext_scratch = if self.has_extremum() {
-                    masked_source.get_array_memory_size()
-                } else {
-                    0
-                };
-                let target = external_bytes
-                    .saturating_add(self.allocated_bytes())
-                    .saturating_add(masked_source.get_array_memory_size())
-                    .saturating_add(evaluated.get_array_memory_size())
-                    .saturating_add(self.estimate_arrow_growth(&evaluated))
-                    .saturating_add(ext_scratch);
-                reservation.sync(target)?;
-            }
-            evaluated
-        } else {
-            Arc::clone(&masked_source)
-        };
-
+        let len = key_array.len();
         let needs_src_bytes = self.has_extremum();
         let needs_src_valid = self.has_count_same_col;
 
@@ -1796,7 +1912,7 @@ impl DictGroupAccumulator {
             for row in 0..len {
                 let (group_id, is_new) =
                     self.keys
-                        .intern_arrow_value(key_array.as_ref(), row, &self.registry)?;
+                        .intern_arrow_value(key_array, row, &self.registry)?;
                 if is_new {
                     self.push_new_group();
                 }
@@ -1810,12 +1926,12 @@ impl DictGroupAccumulator {
         for row in 0..len {
             let (group_id, is_new) =
                 self.keys
-                    .intern_arrow_value(key_array.as_ref(), row, &self.registry)?;
+                    .intern_arrow_value(key_array, row, &self.registry)?;
             if is_new {
                 self.push_new_group();
             }
             if needs_src_bytes {
-                let src_bytes = read_arrow_opt_bytes(masked_source.as_ref(), row)?;
+                let src_bytes = read_arrow_opt_bytes(source_slice, row)?;
                 for (agg_idx, kind) in self.aggs.iter().enumerate() {
                     match (self.agg_slots[agg_idx], kind) {
                         (AggLaneSlot::Count(lane_idx), DictGroupAggKind::CountStar) => {
@@ -1851,7 +1967,7 @@ impl DictGroupAccumulator {
             } else {
                 // `CountSameCol` (and optional `CountStar`), no extremums:
                 // check validity bitmap only without reading string bytes.
-                let is_valid = !masked_source.is_null(row);
+                let is_valid = !source_slice.is_null(row);
                 for (agg_idx, kind) in self.aggs.iter().enumerate() {
                     if let AggLaneSlot::Count(lane_idx) = self.agg_slots[agg_idx] {
                         let inc = match kind {
@@ -1866,6 +1982,103 @@ impl DictGroupAccumulator {
             }
         }
         Ok(())
+    }
+
+    /// Variant of [`Self::consume_fallback_arrow`] that evaluates any derived
+    /// `key_expr` in bounded `<= DERIVED_EXPR_CHUNK_ROWS` slices, pre-admitting
+    /// estimated chunk output growth BEFORE calling `evaluate` and reconciling
+    /// exact evaluated output + arena growth BEFORE interning into
+    /// [`GroupKeyTable`] / [`StringArena`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pre_admit` rejects
+    /// the pre-evaluation or post-evaluation growth budget,
+    /// [`DataFusionError::Execution`] on cancellation, or propagates any
+    /// expression evaluation or type mismatch error.
+    pub(crate) fn consume_fallback_arrow_with_reservation(
+        &mut self,
+        source_array: &ArrayRef,
+        ancestor_mask: Option<&Mask>,
+        ctx: &super::DictFlushCtx<'_>,
+        mut pre_admit: Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<()> {
+        let source_field = ctx.source_field;
+        let key_expr = ctx.key_expr;
+        let work_diag = ctx.work_diag;
+        let cancel = ctx.cancel;
+        let len = source_array.len();
+        if len == 0 {
+            return Ok(());
+        }
+        if let Some(diag) = work_diag {
+            diag.full_string_fallback_rows.add(len);
+        }
+        let masked_source = apply_ancestor_mask_if_needed(source_array, ancestor_mask)?;
+        if let Some(expr) = key_expr {
+            let schema = Arc::new(Schema::new(vec![Arc::clone(source_field)]));
+            let masked_bytes = masked_source.get_array_memory_size();
+            let has_extremum = self.has_extremum();
+            let mut estimator = DerivedExprChunkEstimator::default();
+            let mut offset = 0_usize;
+
+            while offset < len {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                let chunk_len = (len - offset).min(DERIVED_EXPR_CHUNK_ROWS);
+                let source_slice = masked_source.slice(offset, chunk_len);
+                let slice_input_bytes = arrow_slice_payload_bytes(source_slice.as_ref());
+                let ext_scratch = if has_extremum { slice_input_bytes } else { 0 };
+
+                if let Some((ref mut reservation, external_bytes)) = pre_admit {
+                    let (eval_est, est_row_bytes) =
+                        estimator.estimate_before_eval(chunk_len, slice_input_bytes);
+                    let acc_growth_est = self.worst_case_growth_bytes_for_lengths(
+                        chunk_len,
+                        std::iter::repeat_n(est_row_bytes, chunk_len),
+                    );
+                    let pre_target = external_bytes
+                        .saturating_add(self.allocated_bytes())
+                        .saturating_add(masked_bytes)
+                        .saturating_add(eval_est)
+                        .saturating_add(acc_growth_est)
+                        .saturating_add(ext_scratch);
+                    reservation.sync(pre_target)?;
+                }
+
+                let batch =
+                    RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&source_slice)])?;
+                let evaluated = expr.evaluate(&batch)?.into_array(chunk_len)?;
+                let eval_bytes = evaluated.get_array_memory_size();
+                estimator.record_chunk(chunk_len, slice_input_bytes, eval_bytes);
+
+                if let Some((ref mut reservation, external_bytes)) = pre_admit {
+                    let post_target = external_bytes
+                        .saturating_add(self.allocated_bytes())
+                        .saturating_add(masked_bytes)
+                        .saturating_add(eval_bytes)
+                        .saturating_add(self.estimate_arrow_growth(&evaluated))
+                        .saturating_add(ext_scratch);
+                    reservation.sync(post_target)?;
+                }
+
+                self.intern_fallback_rows(evaluated.as_ref(), source_slice.as_ref())?;
+                drop(evaluated);
+                drop(batch);
+                if let Some((ref mut reservation, external_bytes)) = pre_admit {
+                    reservation.sync(
+                        external_bytes
+                            .saturating_add(self.allocated_bytes())
+                            .saturating_add(masked_bytes),
+                    )?;
+                }
+                offset += chunk_len;
+            }
+            return Ok(());
+        }
+
+        self.intern_fallback_rows(masked_source.as_ref(), masked_source.as_ref())
     }
 
     /// Merges another file's [`DictGroupAccumulator`] into `self` by cross-file
@@ -4067,6 +4280,228 @@ mod tests {
             assert_eq!(*cnt, 64);
             assert_eq!(mn, &format!("https://host-{h:02}.com/path/0000/resource"));
             assert_eq!(mx, &format!("https://host-{h:02}.com/path/0031/resource"));
+        }
+    }
+
+    /// Proves that both `consume_live_codes_with_reservation` and
+    /// `consume_fallback_arrow_with_reservation` evaluate expanding derived
+    /// expressions (`concat`) in bounded `<= DERIVED_EXPR_CHUNK_ROWS` chunks,
+    /// pre-admitting estimated chunk output growth BEFORE calling `evaluate` so
+    /// an expanding transform stops with `ResourcesExhausted` well before
+    /// evaluating all 2,048 rows and settles the memory pool to `0`.
+    #[test]
+    fn expanding_derived_concat_evaluates_in_bounded_chunks_and_rejects_before_unbounded_eval() {
+        use std::fmt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use arrow::array::ArrayRef;
+        use arrow::record_batch::RecordBatch;
+        use datafusion::error::{DataFusionError, Result as DataFusionResult};
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::logical_expr::{ColumnarValue, ScalarUDF};
+        use datafusion::physical_expr::expressions::{Column, Literal};
+        use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+        use datafusion::scalar::ScalarValue;
+        use vortex::mask::Mask;
+
+        use super::DERIVED_EXPR_CHUNK_ROWS;
+        use crate::oracle::fused::dictionary::DictFlushCtx;
+        use crate::oracle::fused::memory::FusedReservation;
+
+        #[derive(Debug)]
+        struct BoundedEvalProbeExpr {
+            inner: Arc<dyn PhysicalExpr>,
+            max_batch_rows: Arc<AtomicUsize>,
+            total_evaluated_rows: Arc<AtomicUsize>,
+        }
+
+        impl fmt::Display for BoundedEvalProbeExpr {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "probe({})", self.inner)
+            }
+        }
+
+        impl PartialEq for BoundedEvalProbeExpr {
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(&self.inner, &other.inner)
+            }
+        }
+        impl Eq for BoundedEvalProbeExpr {}
+        impl std::hash::Hash for BoundedEvalProbeExpr {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                Arc::as_ptr(&self.inner).hash(state);
+            }
+        }
+
+        impl PhysicalExpr for BoundedEvalProbeExpr {
+            fn data_type(&self, input_schema: &Schema) -> DataFusionResult<DataType> {
+                self.inner.data_type(input_schema)
+            }
+
+            fn nullable(&self, input_schema: &Schema) -> DataFusionResult<bool> {
+                self.inner.nullable(input_schema)
+            }
+
+            fn evaluate(&self, batch: &RecordBatch) -> DataFusionResult<ColumnarValue> {
+                let rows = batch.num_rows();
+                self.max_batch_rows.fetch_max(rows, Ordering::Relaxed);
+                self.total_evaluated_rows.fetch_add(rows, Ordering::Relaxed);
+                self.inner.evaluate(batch)
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+                vec![&self.inner]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                children: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> DataFusionResult<Arc<dyn PhysicalExpr>> {
+                Ok(Arc::new(Self {
+                    inner: Arc::clone(&children[0]),
+                    max_batch_rows: Arc::clone(&self.max_batch_rows),
+                    total_evaluated_rows: Arc::clone(&self.total_evaluated_rows),
+                }))
+            }
+
+            fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.inner.fmt_sql(f)
+            }
+        }
+
+        let total_rows = 2_048_usize;
+        let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
+        let suffix = "x".repeat(2_048);
+        let concat_udf: Arc<ScalarUDF> = datafusion::functions::string::concat();
+        let concat_inner: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "concat",
+            concat_udf,
+            vec![
+                Arc::new(Column::new("url", 0)),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(suffix)))),
+            ],
+            Arc::new(Field::new("concat_url", DataType::Utf8, true)),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+
+        // 2 MiB pool: admits chunk 0 (256 * ~2 KiB = ~512 KiB eval + 1 MiB
+        // StringArena slab), but strictly rejects before all 2,048 rows (~4 MiB
+        // raw strings) can be evaluated or interned.
+        let tight_limit = 2 * 1024 * 1024;
+
+        // 1. Dictionary live-code path (`consume_live_codes_with_reservation`).
+        {
+            let max_rows = Arc::new(AtomicUsize::new(0));
+            let eval_rows = Arc::new(AtomicUsize::new(0));
+            let probe_expr: Arc<dyn PhysicalExpr> = Arc::new(BoundedEvalProbeExpr {
+                inner: Arc::clone(&concat_inner),
+                max_batch_rows: Arc::clone(&max_rows),
+                total_evaluated_rows: Arc::clone(&eval_rows),
+            });
+
+            let dict_vals =
+                VarBinViewArray::from_iter_str((0..total_rows).map(|i| format!("{i:04}")));
+            let dict_slice = DictValuesSlice::VarBinView {
+                values: dict_vals,
+                validity: Mask::new_true(total_rows),
+            };
+            let mut counter = SliceCodeCounter::default();
+            counter.prepare_for_dict(total_rows);
+            let codes: Vec<u32> = (0..total_rows)
+                .map(|i| u32::try_from(i).expect("code fits u32"))
+                .collect();
+            counter
+                .consume_tile(PrimitiveTile {
+                    values: &codes,
+                    validity: TileValidity::AllValid,
+                })
+                .expect("consume tile");
+
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+            {
+                let mut res = FusedReservation::new("test-chunked-dict-concat", &pool);
+                let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+                let ctx = DictFlushCtx {
+                    source_field: &source_field,
+                    key_expr: Some(&probe_expr),
+                    work_diag: None,
+                    cancel: None,
+                };
+                let err = acc
+                    .consume_live_codes_with_reservation(
+                        dict_slice,
+                        &counter,
+                        &ctx,
+                        Some((&mut res, 0)),
+                    )
+                    .expect_err("expanding concat over 2,048 live codes must hit tight pool");
+                assert!(
+                    matches!(err, DataFusionError::ResourcesExhausted(_)),
+                    "expected ResourcesExhausted, got {err:?}"
+                );
+            }
+            assert_eq!(pool.reserved(), 0, "pool must settle to 0 on drop");
+            assert!(
+                max_rows.load(Ordering::Relaxed) <= DERIVED_EXPR_CHUNK_ROWS,
+                "live-code evaluate batch exceeded chunk cap: {}",
+                max_rows.load(Ordering::Relaxed)
+            );
+            assert!(
+                eval_rows.load(Ordering::Relaxed) < total_rows,
+                "pre-eval chunk admission must stop before evaluating all {total_rows} live codes (evaluated={})",
+                eval_rows.load(Ordering::Relaxed)
+            );
+        }
+
+        // 2. Fallback Arrow path (`consume_fallback_arrow_with_reservation`).
+        {
+            let max_rows = Arc::new(AtomicUsize::new(0));
+            let eval_rows = Arc::new(AtomicUsize::new(0));
+            let probe_expr: Arc<dyn PhysicalExpr> = Arc::new(BoundedEvalProbeExpr {
+                inner: Arc::clone(&concat_inner),
+                max_batch_rows: Arc::clone(&max_rows),
+                total_evaluated_rows: Arc::clone(&eval_rows),
+            });
+
+            let source_array: ArrayRef = Arc::new(StringArray::from(
+                (0..total_rows)
+                    .map(|i| format!("{i:04}"))
+                    .collect::<Vec<_>>(),
+            ));
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+            {
+                let mut res = FusedReservation::new("test-chunked-fallback-concat", &pool);
+                let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+                let ctx = DictFlushCtx {
+                    source_field: &source_field,
+                    key_expr: Some(&probe_expr),
+                    work_diag: None,
+                    cancel: None,
+                };
+                let err = acc
+                    .consume_fallback_arrow_with_reservation(
+                        &source_array,
+                        None,
+                        &ctx,
+                        Some((&mut res, 0)),
+                    )
+                    .expect_err("expanding concat over 2,048 fallback rows must hit tight pool");
+                assert!(
+                    matches!(err, DataFusionError::ResourcesExhausted(_)),
+                    "expected ResourcesExhausted, got {err:?}"
+                );
+            }
+            assert_eq!(pool.reserved(), 0, "pool must settle to 0 on drop");
+            assert!(
+                max_rows.load(Ordering::Relaxed) <= DERIVED_EXPR_CHUNK_ROWS,
+                "fallback evaluate batch exceeded chunk cap: {}",
+                max_rows.load(Ordering::Relaxed)
+            );
+            assert!(
+                eval_rows.load(Ordering::Relaxed) < total_rows,
+                "pre-eval chunk admission must stop before evaluating all {total_rows} fallback rows (evaluated={})",
+                eval_rows.load(Ordering::Relaxed)
+            );
         }
     }
 }

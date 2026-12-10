@@ -578,10 +578,12 @@ fn try_fuse_dict_group_aggregate(
 
 /// Pushes a bounded `ORDER BY count DESC [key ASC/DESC] LIMIT N` bound into a
 /// local [`FusedDictGroupExec`] when `node` is a `SortExec(fetch=Some(N))`
-/// sitting directly over an eligible dictionary-group `AggregateExec` (with
-/// optional pass-through exchanges peeled), preserving the outer `SortExec`
-/// so `OFFSET`, tie-ordering, and schema contracts remain unchanged while
-/// materializing at most `N` winning output strings.
+/// sitting over an eligible completed (`Single` or `Final`, never `Partial`)
+/// dictionary-group `AggregateExec` — peeling optional pass-through exchanges
+/// and an optional pure `Column`/`Literal` `ProjectionExec` (such as Q34
+/// `SELECT 1, "URL", COUNT(*) AS c`) while remapping sort columns back to the
+/// aggregate output schema and preserving the outer `ProjectionExec` and
+/// `SortExec` so `OFFSET`, tie-ordering, and schema contracts remain unchanged.
 fn try_push_dict_group_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
     let sort = node.downcast_ref::<SortExec>()?;
     let limit = sort.fetch()?;
@@ -594,25 +596,65 @@ fn try_push_dict_group_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Ex
         return None;
     }
 
-    // Primary sort key must be a descending count aggregate column (`col_idx >= 1`).
+    // Peel optional exchange and optional pure `Column`/`Literal`
+    // `ProjectionExec` between `SortExec` and `AggregateExec`. Restricting to
+    // pure `Column`/`Literal` projections guarantees pruning losing groups
+    // before the projection cannot skip fallible or volatile expressions.
+    let after_sort_exchange = peel_exchange(sort.input());
+    let (between_proj, agg_candidate) =
+        if let Some(proj) = after_sort_exchange.downcast_ref::<ProjectionExec>() {
+            let is_pure_col_or_lit = proj.expr().iter().all(|pe| {
+                let expr_any = pe.expr.as_ref() as &dyn Any;
+                expr_any.downcast_ref::<Column>().is_some()
+                    || expr_any.downcast_ref::<Literal>().is_some()
+            });
+            if !is_pure_col_or_lit {
+                return None;
+            }
+            (
+                Some(Arc::clone(after_sort_exchange)),
+                peel_exchange(proj.input()),
+            )
+        } else {
+            (None, after_sort_exchange)
+        };
+
+    // Map a `SortExec` column index back to `AggregateExec`'s output column
+    // index (`0` = single group key, `1..` = aggregate slots).
+    let map_sort_col_to_agg = |sort_col_idx: usize| -> Option<usize> {
+        match &between_proj {
+            Some(proj_plan) => {
+                let proj = proj_plan.downcast_ref::<ProjectionExec>()?;
+                let proj_expr = proj.expr().get(sort_col_idx)?;
+                (proj_expr.expr.as_ref() as &dyn Any)
+                    .downcast_ref::<Column>()
+                    .map(Column::index)
+            }
+            None => Some(sort_col_idx),
+        }
+    };
+
+    // Primary sort key must be a descending count aggregate column (`agg_col >= 1`).
     let primary = sort_exprs.first();
     if !primary.options.descending {
         return None;
     }
-    let primary_col = (primary.expr.as_ref() as &dyn Any)
+    let primary_sort_col = (primary.expr.as_ref() as &dyn Any)
         .downcast_ref::<Column>()?
         .index();
-    if primary_col == 0 {
+    let primary_agg_col = map_sort_col_to_agg(primary_sort_col)?;
+    if primary_agg_col == 0 {
         return None;
     }
-    let count_agg_idx = primary_col - 1;
+    let count_agg_idx = primary_agg_col - 1;
 
-    // Optional secondary sort key must be the single group key (`Column(0)`).
+    // Optional secondary sort key must be the single group key (`agg_col == 0`).
     let key_tie_break = if let Some(sec) = sort_exprs.get(1) {
-        let sec_col = (sec.expr.as_ref() as &dyn Any)
+        let sec_sort_col = (sec.expr.as_ref() as &dyn Any)
             .downcast_ref::<Column>()?
             .index();
-        if sec_col != 0 {
+        let sec_agg_col = map_sort_col_to_agg(sec_sort_col)?;
+        if sec_agg_col != 0 {
             return None;
         }
         Some((sec.options.descending, sec.options.nulls_first))
@@ -620,10 +662,13 @@ fn try_push_dict_group_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Ex
         None
     };
 
-    let agg = peel_exchange(sort.input()).downcast_ref::<AggregateExec>()?;
+    let agg = agg_candidate.downcast_ref::<AggregateExec>()?;
     let fused = try_fuse_dict_group_aggregate(agg, false)?;
     let dict_exec = fused.downcast_ref::<FusedDictGroupExec>()?;
-    if !matches!(dict_exec.spec().output_mode, AggregateOutputMode::Single) {
+    if !matches!(
+        dict_exec.spec().output_mode,
+        AggregateOutputMode::Single | AggregateOutputMode::Final
+    ) {
         return None;
     }
     let agg_kind = dict_exec.spec().aggs.get(count_agg_idx)?;
@@ -640,9 +685,19 @@ fn try_push_dict_group_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Ex
             count_agg_idx,
             key_tie_break,
         })));
+    let new_sort_child = if let Some(proj_plan) = between_proj {
+        proj_plan
+            .replace_children(
+                vec![bounded],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .ok()?
+    } else {
+        bounded
+    };
     node.clone()
         .replace_children(
-            vec![bounded],
+            vec![new_sort_child],
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )
         .ok()

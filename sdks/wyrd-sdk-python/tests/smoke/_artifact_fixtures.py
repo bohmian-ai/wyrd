@@ -371,13 +371,14 @@ class ArtifactMockReceiver:
 def _parse_prompt_target(prompt_text: str) -> tuple[dict[str, str], ReadKind]:
     """Extract target Artifact Card ref and requested read_kind from the agent prompt."""
     card_match = re.search(
-        r"ARTIFACT_CARD=([^\s/]+)/([^\s@]+)@([^\s,.;]+)",
+        r"ARTIFACT_CARD=([^\s/]+)/([^\s@]+)@([^\s,;]+)",
         prompt_text,
     )
     kind_match = re.search(r"READ_KIND=(image|table|text)", prompt_text)
     if not card_match or not kind_match:
         raise ValueError(f"prompt missing ARTIFACT_CARD or READ_KIND: {prompt_text!r}")
     kind_name, name, version = card_match.groups()
+    version = version.rstrip(".")
     raw_kind = kind_match.group(1)
     read_kind: ReadKind
     if raw_kind == "image":
@@ -514,12 +515,12 @@ def _extract_turn_state(
                     if isinstance(resp, dict) and "content" in resp:
                         raw_content = resp["content"]
                         tool_results.append(
-                            json.loads(raw_content)
-                            if isinstance(raw_content, str)
-                            else raw_content
+                            json.loads(raw_content) if isinstance(raw_content, str) else raw_content
                         )
-                    elif isinstance(resp, dict) and "result" in resp and isinstance(
-                        resp["result"], dict
+                    elif (
+                        isinstance(resp, dict)
+                        and "result" in resp
+                        and isinstance(resp["result"], dict)
                     ):
                         tool_results.append(resp["result"])
                     elif isinstance(resp, dict):

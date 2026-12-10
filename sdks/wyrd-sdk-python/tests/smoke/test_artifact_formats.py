@@ -248,7 +248,11 @@ def artifact_env() -> Iterator[ArtifactSmokeEnv]:
             provider_base_url=mock.url if mock else None,
         ) as server,
     ):
-        admin = WyrdClient(server_url=server.base_url, credential=server.api_key)
+        admin = WyrdClient(
+            server_url=server.base_url,
+            credential=server.api_key,
+            grpc_url=server.grpc_url,
+        )
         for provider in ARTIFACT_PROVIDERS:
             _deploy_artifact_provider(
                 admin, provider, config.keys[provider], config.models[provider]
@@ -280,7 +284,11 @@ def artifact_env() -> Iterator[ArtifactSmokeEnv]:
                 {"resource": "tool", "action": "invoke", "scope": {"tool": tool_name}}
             )
         reviewer_key = server.scoped_api_key("artifact_inspector", permissions)
-        reviewer = WyrdClient(server_url=server.base_url, credential=reviewer_key)
+        reviewer = WyrdClient(
+            server_url=server.base_url,
+            credential=reviewer_key,
+            grpc_url=server.grpc_url,
+        )
         yield ArtifactSmokeEnv(
             server=server,
             admin=admin,
@@ -423,10 +431,14 @@ def _run_format_case(
     verifier = _build_four_dialect_verifier(verifier_name, artifact_ref, read_kind, env.config)
     service = Service(service_name, "1.0.0").verified_by([verifier])
     WyrdState.declare(service, client=env.admin)
-    bundle_dir = Cards(env.admin).pull(
-        CardRef("Service", service_name, "1.0.0"),
-        tmp_path / f"bundle-{suffix}",
-    ).destination
+    bundle_dir = (
+        Cards(env.admin)
+        .pull(
+            CardRef("Service", service_name, "1.0.0"),
+            tmp_path / f"bundle-{suffix}",
+        )
+        .destination
+    )
     reviewer_state = WyrdState.from_path(bundle_dir, env.reviewer)
 
     if env.mock is not None:

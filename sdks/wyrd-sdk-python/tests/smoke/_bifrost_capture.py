@@ -21,7 +21,8 @@ from typing import Any, Literal
 
 import httpx
 from PIL import Image
-from wyrd.bifrost import Bifrost, QueryParam
+from pydantic import BaseModel, ConfigDict
+from wyrd.bifrost import Bifrost
 from wyrd.cards import CardRef
 from wyrd.client import WyrdClient
 from wyrd.gateway_admin import Gateway, GatewayCapturePolicyWrite
@@ -70,26 +71,33 @@ def payload_capture_enabled(admin: WyrdClient) -> Generator[None]:
         gateway.put_capture_policy(restore)
 
 
-def _decode_variant(value: Any) -> Any:
-    """Normalize a Bifrost Variant value returned by PyArrow into Python JSON types."""
-    if value is None:
-        return None
-    if isinstance(value, (dict, list, int, float, bool)):
-        return value
-    if isinstance(value, (bytes, bytearray)):
-        return json.loads(value.decode("utf-8"))
-    if isinstance(value, str):
-        try:
-            return json.loads(value)
-        except json.JSONDecodeError:
-            return value
-    return value
+class _GatewayCallRow(BaseModel):
+    """Typed projection of ``bifrost.gateway.calls`` with decoded Variant payloads."""
+
+    model_config = ConfigDict(extra="allow")
+
+    call_id: str
+    ingress_dialect: str
+    requested_model: dict[str, Any]
+    resolved_model: dict[str, Any] | None = None
+    outcome: str
+    usage: list[dict[str, Any]] | None = None
+    capture_policy_version: int
+    request_payload: Any = None
+    response_payload: Any = None
+    payload_object_refs: list[dict[str, Any]] = []
 
 
-def _query_bifrost(
-    admin: WyrdClient, sql: str, params: list[QueryParam] | None = None
-) -> list[dict[str, Any]]:
-    return Bifrost(client=admin).sql(sql, params=params).to_arrow().to_pylist()
+class _TraceSpanRow(BaseModel):
+    """Typed projection of ``bifrost.traces.spans`` with decoded Variant attributes."""
+
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+    attributes: dict[str, Any] = {}
+    gen_ai_operation_name: str | None = None
+    gen_ai_provider_name: str | None = None
+    gen_ai_request_model: str | None = None
 
 
 def _fetch_payload_object(server: WyrdTestServer, admin: WyrdClient, digest: str) -> bytes:
@@ -97,7 +105,7 @@ def _fetch_payload_object(server: WyrdTestServer, admin: WyrdClient, digest: str
     token = admin.access_token()
     response = httpx.get(
         f"{server.base_url}/v1/gateway/payload-objects/{digest}",
-        headers={"authorization": f"Bearer {token}"},
+        headers={"X-Wyrd-Access-Token": f"Bearer {token}"},
         timeout=30.0,
     )
     assert response.status_code == 200, (
@@ -109,13 +117,13 @@ def _fetch_payload_object(server: WyrdTestServer, admin: WyrdClient, digest: str
     return raw
 
 
-def _sum_usage(calls: list[dict[str, Any]]) -> tuple[int, int, int]:
+def _sum_usage(calls: list[_GatewayCallRow]) -> tuple[int, int, int]:
     """Return ``(input_tokens, output_tokens, reasoning_tokens)`` across ``calls``."""
     input_tokens = 0
     output_tokens = 0
     reasoning_tokens = 0
     for row in calls:
-        for entry in row.get("usage") or []:
+        for entry in row.usage or []:
             dim = entry.get("dimension")
             qty = int(float(entry.get("quantity", "0")))
             if dim == "input_tokens":
@@ -127,55 +135,26 @@ def _sum_usage(calls: list[dict[str, Any]]) -> tuple[int, int, int]:
     return input_tokens, output_tokens, reasoning_tokens
 
 
-def _extract_open_result_from_payload(payload_text: str) -> dict[str, Any] | None:
-    """Extract the parsed ``artifacts.open`` tool result JSON embedded in a gateway request."""
-    # Locate JSON objects carrying `"original"` and `"content"` inside the serialized request.
-    # Both nested strings (escaped JSON in OpenAI/Anthropic) and structured objects (Gemini)
-    # are supported.
-    decoder = json.JSONDecoder()
-    # First check unescaped JSON objects.
-    idx = 0
-    while True:
-        pos = payload_text.find('"original"', idx)
-        if pos == -1:
-            break
-        start = payload_text.rfind("{", 0, pos)
-        if start != -1:
-            try:
-                obj, _ = decoder.raw_decode(payload_text[start:])
-                if (
-                    isinstance(obj, dict)
-                    and "original" in obj
-                    and "content" in obj
-                    and "sha256" in obj
-                ):
-                    return obj
-            except json.JSONDecodeError:
-                pass
-        idx = pos + 1
-
-    # Also inspect JSON-encoded string literals (e.g. tool message content strings).
-    idx = 0
-    while True:
-        pos = payload_text.find('\\"original\\"', idx)
-        if pos == -1:
-            break
-        quote_start = payload_text.rfind('"', 0, pos)
-        if quote_start != -1:
-            try:
-                unescaped, _ = decoder.raw_decode(payload_text[quote_start:])
-                if isinstance(unescaped, str):
-                    parsed = json.loads(unescaped)
-                    if (
-                        isinstance(parsed, dict)
-                        and "original" in parsed
-                        and "content" in parsed
-                        and "sha256" in parsed
-                    ):
-                        return parsed
-            except json.JSONDecodeError:
-                pass
-        idx = pos + 1
+def _extract_open_result_from_payload(payload: Any) -> dict[str, Any] | None:
+    """Recursively find the ``artifacts.open`` tool result dict inside a decoded gateway request."""
+    if isinstance(payload, dict):
+        if "original" in payload and "content" in payload and "sha256" in payload:
+            return payload
+        for value in payload.values():
+            found = _extract_open_result_from_payload(value)
+            if found is not None:
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = _extract_open_result_from_payload(item)
+            if found is not None:
+                return found
+    elif isinstance(payload, str) and payload.startswith("{") and '"original"' in payload:
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError:
+            return None
+        return _extract_open_result_from_payload(parsed)
     return None
 
 
@@ -246,8 +225,8 @@ def verify_bifrost_capture_and_collect_telemetry(
     """Verify Bifrost gateway capture, spans, and tool continuity for all 4 checks."""
     server.flush_bifrost(to="published")
 
-    call_rows = _query_bifrost(
-        admin,
+    bifrost = Bifrost(client=admin)
+    call_rows = bifrost.sql(
         "SELECT call_id, ingress_dialect, requested_model, resolved_model, outcome, "
         "usage, capture_policy_version, request_payload, response_payload, "
         "payload_object_refs, started_at "
@@ -255,41 +234,41 @@ def verify_bifrost_capture_and_collect_telemetry(
         "WHERE run_id = $1 "
         "ORDER BY started_at",
         params=[run_id],
+        model=_GatewayCallRow,
     )
     assert call_rows, f"no bifrost.gateway.calls rows published for run_id={run_id}"
 
-    span_rows = _query_bifrost(
-        admin,
+    span_rows = bifrost.sql(
         "SELECT trace_id, span_id, name, attributes, gen_ai_operation_name, "
         "gen_ai_provider_name, gen_ai_request_model "
         "FROM bifrost.traces.spans "
         "WHERE run_id = $1",
         params=[run_id],
+        model=_TraceSpanRow,
     )
     assert span_rows, f"no bifrost.traces.spans rows published for run_id={run_id}"
 
     # Build call_id -> matching spans correlation map strictly by recorded gateway_call_id.
-    spans_by_call_id: dict[str, list[dict[str, Any]]] = {}
+    spans_by_call_id: dict[str, list[_TraceSpanRow]] = {}
     for span in span_rows:
-        attrs = _decode_variant(span.get("attributes")) or {}
-        if isinstance(attrs, dict):
-            gcid = attrs.get("gateway_call_id") or attrs.get("wyrd.gateway.call_id")
-            if isinstance(gcid, str):
-                spans_by_call_id.setdefault(gcid, []).append(span)
+        attrs = span.attributes
+        gcid = attrs.get("gateway_call_id") or attrs.get("wyrd.gateway.call_id")
+        if isinstance(gcid, str):
+            spans_by_call_id.setdefault(gcid, []).append(span)
 
-    calls_by_ingress: dict[str, list[dict[str, Any]]] = {}
+    calls_by_ingress: dict[str, list[_GatewayCallRow]] = {}
     for row in call_rows:
-        assert row["outcome"] == "succeeded", f"gateway call failed: {row}"
-        assert row["request_payload"] is not None, (
-            f"request_payload is null (metadata-only capture?): call_id={row['call_id']}"
+        assert row.outcome == "succeeded", f"gateway call failed: {row}"
+        assert row.request_payload is not None, (
+            f"request_payload is null (metadata-only capture?): call_id={row.call_id}"
         )
-        assert row["response_payload"] is not None, (
-            f"response_payload is null (metadata-only capture?): call_id={row['call_id']}"
+        assert row.response_payload is not None, (
+            f"response_payload is null (metadata-only capture?): call_id={row.call_id}"
         )
-        assert row["call_id"] in spans_by_call_id, (
-            f"gateway call_id={row['call_id']} has no correlated bifrost.traces.spans row"
+        assert row.call_id in spans_by_call_id, (
+            f"gateway call_id={row.call_id} has no correlated bifrost.traces.spans row"
         )
-        calls_by_ingress.setdefault(row["ingress_dialect"], []).append(row)
+        calls_by_ingress.setdefault(row.ingress_dialect, []).append(row)
 
     reqs_by_id = {req["id"]: req for req in details["outcome"]["requirements"]}
     telemetry: list[CheckTelemetry] = []
@@ -305,14 +284,13 @@ def verify_bifrost_capture_and_collect_telemetry(
         )
 
         # Find the post-open captured request carrying the artifacts.open tool result.
-        post_open_call: dict[str, Any] | None = None
+        post_open_call: _GatewayCallRow | None = None
         post_open_result: dict[str, Any] | None = None
         post_open_req_text = ""
         for row in dialect_calls:
-            req_obj = _decode_variant(row["request_payload"])
-            req_text = json.dumps(req_obj)
+            req_text = json.dumps(row.request_payload)
             if work_path in req_text and fixture.sha256 in req_text:
-                parsed_open = _extract_open_result_from_payload(req_text)
+                parsed_open = _extract_open_result_from_payload(row.request_payload)
                 if parsed_open is not None:
                     post_open_call = row
                     post_open_result = parsed_open
@@ -338,10 +316,10 @@ def verify_bifrost_capture_and_collect_telemetry(
         )
 
         if read_kind == "image":
-            refs = post_open_call.get("payload_object_refs") or []
+            refs = post_open_call.payload_object_refs
             assert refs, (
                 f"{dialect}: image read_kind captured no payload_object_refs in "
-                f"call_id={post_open_call['call_id']}"
+                f"call_id={post_open_call.call_id}"
             )
             matched_refs = [r for r in refs if r["digest"] in post_open_req_text]
             assert matched_refs, (
@@ -376,15 +354,14 @@ def verify_bifrost_capture_and_collect_telemetry(
             )
 
         # Verify the final captured response_payload carries the expected fact.
-        final_resp = _decode_variant(dialect_calls[-1]["response_payload"])
-        final_resp_text = json.dumps(final_resp)
+        final_resp_text = json.dumps(dialect_calls[-1].response_payload)
         assert fixture.expected_fact in final_resp_text, (
             f"{dialect}: final captured response_payload missing expected fact "
             f"{fixture.expected_fact!r}"
         )
 
         # Record per-check telemetry.
-        resolved = dialect_calls[-1].get("resolved_model") or dialect_calls[-1]["requested_model"]
+        resolved = dialect_calls[-1].resolved_model or dialect_calls[-1].requested_model
         actual_model = resolved.get("model", "unknown")
         in_tok, out_tok, reason_tok = _sum_usage(dialect_calls)
         telemetry.append(

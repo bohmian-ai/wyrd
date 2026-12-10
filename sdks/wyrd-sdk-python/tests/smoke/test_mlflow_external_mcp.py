@@ -13,18 +13,24 @@ Live execution requires ``WYRD_SMOKE_MLFLOW_LIVE=1`` in addition to
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import json
+import re
 import struct
 import sys
 import threading
 import time
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 from wyrd import verify
 from wyrd.bifrost import Bifrost
@@ -46,11 +52,14 @@ from ._mlflow_lifecycle import (
     OPENAI_MODEL_OVERRIDE_ENV,
     OPENAI_MODEL_PIN,
     TRIAL_EXPECTED_METRICS,
+    TRIAL_EXPECTED_PARAMS,
+    TRIAL_PLOT_ARTIFACT_PATH,
     ExternalMlflowTarget,
     LocalMlflowProvisioning,
     MlflowServiceLifecycle,
     MlflowSmokeConfig,
     MlflowSmokeSetupError,
+    RecordedMlflowTrial,
     build_trial_plot_png,
     is_mlflow_live_enabled,
     load_mlflow_smoke_config,
@@ -58,7 +67,15 @@ from ._mlflow_lifecycle import (
     record_mlflow_trial,
     resolve_openai_model,
     summarize_gateway_usage,
+    verify_streamable_http_trial_retrieval,
 )
+
+GATEWAY_CALLS_READBACK_SQL = (
+    "SELECT call_id, requested_model, resolved_model, outcome, usage, "
+    "request_payload, payload_object_refs "
+    "FROM bifrost.gateway.calls ORDER BY started_at"
+)
+"""Bifrost SQL readback selecting ``requested_model`` and ``resolved_model`` (never bare ``model``)."""
 
 
 class MlflowReviewReport(BaseModel):
@@ -118,8 +135,9 @@ def _make_mcp_probe_handler(
     tools: list[dict[str, Any]],
     *,
     use_sse: bool = False,
+    tool_call_handler: Callable[[str, Mapping[str, Any]], dict[str, Any]] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
-    """Build a minimal Streamable HTTP JSON-RPC handler for offline probe tests."""
+    """Build a minimal Streamable HTTP JSON-RPC handler for offline probe & preflight tests."""
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -138,7 +156,7 @@ def _make_mcp_probe_handler(
                 return
 
             if method == "initialize":
-                payload = {
+                payload: dict[str, Any] = {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
@@ -153,6 +171,15 @@ def _make_mcp_probe_handler(
                     "id": req_id,
                     "result": {"tools": tools},
                 }
+            elif method == "tools/call" and tool_call_handler is not None:
+                params = body.get("params") or {}
+                tool_name = str(params.get("name") or "")
+                arguments = params.get("arguments") or {}
+                outcome = tool_call_handler(tool_name, arguments)
+                if "error" in outcome:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "error": outcome["error"]}
+                else:
+                    payload = {"jsonrpc": "2.0", "id": req_id, "result": outcome}
             else:
                 payload = {
                     "jsonrpc": "2.0",
@@ -200,21 +227,169 @@ def _deploy_openai_luna(admin: WyrdClient, api_key: str) -> None:
     Gateway(admin).put_deployment(deployment)
 
 
-def _request_carries_image_media(row: Mapping[str, Any]) -> bool:
-    """True when a captured Bifrost gateway call carries actual image media to the model."""
-    refs = row.get("payload_object_refs") or []
-    for ref in refs:
-        if isinstance(ref, Mapping):
-            mime = str(ref.get("mime_type") or ref.get("content_type") or "").lower()
-            if mime.startswith("image/") or int(ref.get("size_bytes") or 0) > 0:
-                return True
-    payload = row.get("request_payload")
-    if payload is None:
+def _extract_model_id(model_field: Any) -> str:
+    """Extract the model name from a Bifrost ``requested_model`` or ``resolved_model`` field."""
+    if isinstance(model_field, Mapping):
+        return str(model_field.get("model") or "")
+    if isinstance(model_field, str):
+        stripped = model_field.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                return stripped
+            if isinstance(parsed, Mapping):
+                return str(parsed.get("model") or "")
+        return stripped
+    return ""
+
+
+def _assert_gateway_calls_model(
+    call_rows: Sequence[Mapping[str, Any]],
+    expected_model: str,
+) -> None:
+    """Assert every captured Bifrost gateway call requested and resolved ``expected_model``."""
+    assert call_rows, "expected captured Bifrost gateway calls"
+    for row in call_rows:
+        requested = _extract_model_id(row.get("requested_model"))
+        resolved = _extract_model_id(row.get("resolved_model"))
+        effective = resolved or requested
+        assert effective == expected_model, (
+            f"unexpected gateway call model: requested={row.get('requested_model')!r}, "
+            f"resolved={row.get('resolved_model')!r}, expected={expected_model!r}"
+        )
+        if requested:
+            assert requested == expected_model, (
+                f"unexpected requested_model: {row.get('requested_model')!r} != {expected_model!r}"
+            )
+
+
+def _fetch_payload_object(
+    base_url: str,
+    access_token: str,
+    digest: str,
+    *,
+    timeout_seconds: float = 30.0,
+) -> bytes:
+    """Resolve captured binary bytes via ``GET /v1/gateway/payload-objects/{digest}``."""
+    response = httpx.get(
+        f"{base_url.rstrip('/')}/v1/gateway/payload-objects/{digest}",
+        headers={"X-Wyrd-Access-Token": f"Bearer {access_token}"},
+        timeout=timeout_seconds,
+    )
+    assert response.status_code == 200, (
+        f"payload object fetch failed for {digest}: {response.status_code} {response.text}"
+    )
+    raw = response.content
+    expected_hex = digest.removeprefix("sha256:")
+    computed_hex = hashlib.sha256(raw).hexdigest()
+    assert computed_hex == expected_hex, (
+        f"payload object digest mismatch: sha256:{computed_hex} != {digest}"
+    )
+    return raw
+
+
+def _matches_trial_plot_visual_signature(img: Image.Image) -> bool:
+    """True when decoded RGB pixels match ``build_trial_plot_png()``'s bar-height/color layout.
+
+    Verifies:
+    - Left bar (x ~ 50/240) is blue
+    - Middle bar (x ~ 120/240) is red and strictly taller than both flanking blue bars
+    - Right bar (x ~ 190/240) is blue
+    """
+    rgb = img.convert("RGB")
+    width, height = rgb.size
+    if width < 30 or height < 30:
         return False
-    serialized = payload if isinstance(payload, str) else json.dumps(payload)
-    return any(
-        marker in serialized
-        for marker in ("data:image/", '"input_image"', '"image_url"', "wyrd_binary_ref")
+
+    def _column_counts(x_frac: float) -> tuple[int, int]:
+        x = min(max(round(width * x_frac), 0), width - 1)
+        red_pixels = 0
+        blue_pixels = 0
+        for y in range(height):
+            pixel = rgb.getpixel((x, y))
+            assert isinstance(pixel, tuple)
+            r, g, b = int(pixel[0]), int(pixel[1]), int(pixel[2])
+            if r > b + 40 and r > g + 40:
+                red_pixels += 1
+            elif b > r + 40 and b > g + 30:
+                blue_pixels += 1
+        return red_pixels, blue_pixels
+
+    left_red, left_blue = _column_counts(50 / 240)
+    mid_red, mid_blue = _column_counts(120 / 240)
+    right_red, right_blue = _column_counts(190 / 240)
+
+    return (
+        left_blue > 0
+        and right_blue > 0
+        and mid_red > 0
+        and left_red == 0
+        and right_red == 0
+        and mid_blue == 0
+        and mid_red > left_blue * 1.5
+        and mid_red > right_blue * 1.5
+    )
+
+
+def _assert_recorded_plot_delivered(
+    call_rows: Sequence[Mapping[str, Any]],
+    *,
+    base_url: str,
+    access_token: str,
+    expected_plot_sha256: str,
+) -> str:
+    """Resolve captured ``payload_object_refs`` and prove the recorded trial plot image was sent.
+
+    Rejects non-image MIME types (e.g. ``application/json``, ``text/plain``), undecodable
+    binaries, and unrelated images that do not match the recorded trial plot's SHA-256 or
+    decoded bar-chart visual signature.
+    """
+    inspected: list[str] = []
+    for row in call_rows:
+        refs = row.get("payload_object_refs") or []
+        payload = row.get("request_payload")
+        req_text = (
+            ""
+            if payload is None
+            else (payload if isinstance(payload, str) else json.dumps(payload))
+        )
+        for ref in refs:
+            if not isinstance(ref, Mapping):
+                continue
+            mime = str(ref.get("content_type") or ref.get("mime_type") or "").strip().lower()
+            digest = str(ref.get("digest") or "").strip()
+            inspected.append(f"{digest or '<missing-digest>'} ({mime or '<missing-mime>'})")
+            if not mime.startswith("image/") or not digest:
+                continue
+            if req_text and digest not in req_text:
+                continue
+
+            raw = _fetch_payload_object(base_url, access_token, digest)
+            if not raw:
+                continue
+            declared_size = ref.get("size_bytes")
+            if declared_size is not None and len(raw) != int(declared_size):
+                continue
+            if mime == "image/png" and not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                continue
+
+            try:
+                with Image.open(io.BytesIO(raw)) as img:
+                    img.load()
+                    if img.width <= 0 or img.height <= 0:
+                        continue
+                    if mime == "image/png" and img.format != "PNG":
+                        continue
+                    exact_match = hashlib.sha256(raw).hexdigest() == expected_plot_sha256
+                    if exact_match or _matches_trial_plot_visual_signature(img):
+                        return digest
+            except (UnidentifiedImageError, OSError, ValueError):
+                continue
+
+    raise AssertionError(
+        "no captured gateway request delivered the recorded trial plot image; "
+        f"inspected payload_object_refs={inspected}"
     )
 
 
@@ -500,6 +675,317 @@ def test_usage_report_aggregates_gateway_tokens_and_reasoning() -> None:
     assert "reasoning_tokens=75" in line
 
 
+def test_gateway_readback_sql_uses_requested_and_resolved_model_columns() -> None:
+    """Readback SQL selects ``requested_model`` and ``resolved_model`` and never bare ``model``."""
+    match = re.search(
+        r"SELECT\s+(?P<cols>.+?)\s+FROM\s+bifrost\.gateway\.calls",
+        GATEWAY_CALLS_READBACK_SQL,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    assert match is not None, GATEWAY_CALLS_READBACK_SQL
+    columns = [col.strip().lower() for col in match.group("cols").split(",")]
+    assert "requested_model" in columns, columns
+    assert "resolved_model" in columns, columns
+    assert "model" not in columns, (
+        f"bare `model` column is invalid on bifrost.gateway.calls: {columns}"
+    )
+
+    _assert_gateway_calls_model(
+        [
+            {
+                "requested_model": {"deployment": "openai", "model": OPENAI_MODEL_PIN},
+                "resolved_model": {"deployment": "openai", "model": OPENAI_MODEL_PIN},
+            },
+            {
+                "requested_model": {"deployment": "openai", "model": OPENAI_MODEL_PIN},
+                "resolved_model": None,
+            },
+        ],
+        OPENAI_MODEL_PIN,
+    )
+
+    with pytest.raises(AssertionError, match="unexpected gateway call model"):
+        _assert_gateway_calls_model(
+            [
+                {
+                    "requested_model": {"deployment": "openai", "model": OPENAI_MODEL_PIN},
+                    "resolved_model": {"deployment": "openai", "model": "gpt-4o"},
+                }
+            ],
+            OPENAI_MODEL_PIN,
+        )
+
+
+def test_plot_delivery_rejects_non_image_and_unrelated_images_and_accepts_trial_plot() -> None:
+    """Plot delivery check rejects non-image refs & unrelated images, and accepts the trial plot."""
+    trial_png = build_trial_plot_png()
+    trial_sha256 = hashlib.sha256(trial_png).hexdigest()
+    trial_digest = f"sha256:{trial_sha256}"
+
+    # Re-encoded PNG with different compression (different SHA-256, identical visual bar signature).
+    reencoded_buf = io.BytesIO()
+    with Image.open(io.BytesIO(trial_png)) as original_img:
+        original_img.save(reencoded_buf, format="PNG", compress_level=1)
+    reencoded_png = reencoded_buf.getvalue()
+    assert hashlib.sha256(reencoded_png).hexdigest() != trial_sha256
+    reencoded_digest = f"sha256:{hashlib.sha256(reencoded_png).hexdigest()}"
+
+    # Unrelated valid PNG (solid green 240x160 image).
+    unrelated_buf = io.BytesIO()
+    Image.new("RGB", (240, 160), (40, 200, 60)).save(unrelated_buf, format="PNG")
+    unrelated_png = unrelated_buf.getvalue()
+    unrelated_digest = f"sha256:{hashlib.sha256(unrelated_png).hexdigest()}"
+
+    json_bytes = b'{"artifact": "plots/trial_figure.png", "size_bytes": 1234}'
+    json_digest = f"sha256:{hashlib.sha256(json_bytes).hexdigest()}"
+
+    text_bytes = b"plain text tool output"
+    text_digest = f"sha256:{hashlib.sha256(text_bytes).hexdigest()}"
+
+    blobs: dict[str, bytes] = {
+        trial_digest: trial_png,
+        reencoded_digest: reencoded_png,
+        unrelated_digest: unrelated_png,
+        json_digest: json_bytes,
+        text_digest: text_bytes,
+    }
+    expected_token = "test-access-token-123"
+
+    class _PayloadObjectHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.headers.get("X-Wyrd-Access-Token") != f"Bearer {expected_token}":
+                self.send_response(401)
+                self.end_headers()
+                return
+            prefix = "/v1/gateway/payload-objects/"
+            if not self.path.startswith(prefix):
+                self.send_response(404)
+                self.end_headers()
+                return
+            digest = self.path[len(prefix) :]
+            data = blobs.get(digest)
+            if data is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with _local_http_server(_PayloadObjectHandler) as base_url:
+        # 1. Non-image binary refs (application/json and text/plain) must fail.
+        non_image_rows = [
+            {
+                "request_payload": {"ref": json_digest, "text_ref": text_digest},
+                "payload_object_refs": [
+                    {
+                        "digest": json_digest,
+                        "content_type": "application/json",
+                        "size_bytes": len(json_bytes),
+                    },
+                    {
+                        "digest": text_digest,
+                        "content_type": "text/plain",
+                        "size_bytes": len(text_bytes),
+                    },
+                ],
+            }
+        ]
+        with pytest.raises(AssertionError, match="recorded trial plot image"):
+            _assert_recorded_plot_delivered(
+                non_image_rows,
+                base_url=base_url,
+                access_token=expected_token,
+                expected_plot_sha256=trial_sha256,
+            )
+
+        # 2. An unrelated valid image must fail.
+        unrelated_rows = [
+            {
+                "request_payload": {"image": unrelated_digest},
+                "payload_object_refs": [
+                    {
+                        "digest": unrelated_digest,
+                        "content_type": "image/png",
+                        "size_bytes": len(unrelated_png),
+                    }
+                ],
+            }
+        ]
+        with pytest.raises(AssertionError, match="recorded trial plot image"):
+            _assert_recorded_plot_delivered(
+                unrelated_rows,
+                base_url=base_url,
+                access_token=expected_token,
+                expected_plot_sha256=trial_sha256,
+            )
+
+        # 3. Real recorded trial plot PNG passes.
+        trial_rows = [
+            {
+                "request_payload": {"image": trial_digest},
+                "payload_object_refs": [
+                    {
+                        "digest": trial_digest,
+                        "content_type": "image/png",
+                        "size_bytes": len(trial_png),
+                    }
+                ],
+            }
+        ]
+        assert (
+            _assert_recorded_plot_delivered(
+                trial_rows,
+                base_url=base_url,
+                access_token=expected_token,
+                expected_plot_sha256=trial_sha256,
+            )
+            == trial_digest
+        )
+
+        # 4. Re-encoded trial plot PNG matching the visual bar-chart signature also passes.
+        reencoded_rows = [
+            {
+                "request_payload": {"image": reencoded_digest},
+                "payload_object_refs": [
+                    {
+                        "digest": reencoded_digest,
+                        "content_type": "image/png",
+                        "size_bytes": len(reencoded_png),
+                    }
+                ],
+            }
+        ]
+        assert (
+            _assert_recorded_plot_delivered(
+                reencoded_rows,
+                base_url=base_url,
+                access_token=expected_token,
+                expected_plot_sha256=trial_sha256,
+            )
+            == reencoded_digest
+        )
+
+
+def test_preflight_trial_retrieval_rejects_metadata_only_or_error_and_accepts_real_png() -> None:
+    """Preflight fails on metadata-only or erroring artifact tools and passes on real PNG bytes."""
+    trial_png = build_trial_plot_png()
+    trial = RecordedMlflowTrial(
+        experiment_id="exp-42",
+        experiment_name="wyrd-smoke-preflight",
+        run_id="run-abc-123",
+        run_name="trial-alpha-01",
+        params=dict(TRIAL_EXPECTED_PARAMS),
+        metrics=dict(TRIAL_EXPECTED_METRICS),
+        artifact_path=TRIAL_PLOT_ARTIFACT_PATH,
+        plot_sha256=hashlib.sha256(trial_png).hexdigest(),
+    )
+    tools = [
+        {
+            "name": "get_run",
+            "description": "Retrieve an MLflow run and its metrics",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"run_id": {"type": "string"}},
+            },
+        },
+        {
+            "name": "download_artifact",
+            "description": "Download an artifact plot image for a run",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string"},
+                    "path": {"type": "string"},
+                },
+            },
+        },
+    ]
+
+    def _run_ok(tool_name: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        assert args.get("run_id") == trial.run_id
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {"run_id": trial.run_id, "experiment_id": trial.experiment_id}
+                    ),
+                }
+            ]
+        }
+
+    # Case 1: Advertises download_artifact, but tools/call returns metadata-only JSON.
+    def _metadata_only_call(tool_name: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        if tool_name == "get_run":
+            return _run_ok(tool_name, args)
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "path": trial.artifact_path,
+                            "is_dir": False,
+                            "file_size": len(trial_png),
+                        }
+                    ),
+                }
+            ]
+        }
+
+    with _local_http_server(
+        _make_mcp_probe_handler(tools, tool_call_handler=_metadata_only_call)
+    ) as base_url:
+        caps = probe_streamable_http_capabilities(f"{base_url}/mcp")
+        with pytest.raises(MlflowSmokeSetupError, match="metadata-only or non-image"):
+            verify_streamable_http_trial_retrieval(caps, trial)
+
+    # Case 2: Advertises download_artifact, but tools/call returns an MCP tool error.
+    def _error_call(tool_name: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        if tool_name == "get_run":
+            return _run_ok(tool_name, args)
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": "artifact downloads are not supported"}],
+        }
+
+    with _local_http_server(
+        _make_mcp_probe_handler(tools, tool_call_handler=_error_call)
+    ) as base_url:
+        caps = probe_streamable_http_capabilities(f"{base_url}/mcp")
+        with pytest.raises(MlflowSmokeSetupError, match="tool returned error"):
+            verify_streamable_http_trial_retrieval(caps, trial)
+
+    # Case 3: Returns real base64-encoded PNG bytes in an MCP image block.
+    def _real_png_call(tool_name: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        if tool_name == "get_run":
+            return _run_ok(tool_name, args)
+        assert args.get("run_id") == trial.run_id
+        assert args.get("path") == trial.artifact_path
+        return {
+            "content": [
+                {
+                    "type": "image",
+                    "mimeType": "image/png",
+                    "data": base64.b64encode(trial_png).decode("ascii"),
+                }
+            ]
+        }
+
+    with _local_http_server(
+        _make_mcp_probe_handler(tools, tool_call_handler=_real_png_call)
+    ) as base_url:
+        caps = probe_streamable_http_capabilities(f"{base_url}/mcp")
+        retrieved = verify_streamable_http_trial_retrieval(caps, trial)
+        assert retrieved == trial_png
+
+
 # ---------------------------------------------------------------------------
 # Isolated MLflow + Streamable HTTP MCP live journey (Scenario 5)
 # ---------------------------------------------------------------------------
@@ -525,6 +1011,9 @@ def test_mlflow_external_mcp_review_live(tmp_path: Path) -> None:
 
         # Lazily import MLflow SDK and record one deterministic completed Run + real PNG plot.
         trial = record_mlflow_trial(endpoints.tracking_uri)
+
+        # Verify live MCP retrieval of the recorded trial & usable plot bytes BEFORE any provider call.
+        verify_streamable_http_trial_retrieval(capabilities, trial)
 
         with WyrdTestServer(
             mutate_env=False,
@@ -718,20 +1207,13 @@ def test_mlflow_external_mcp_review_live(tmp_path: Path) -> None:
                 # Prove actual plot media reached the model via Bifrost gateway call capture.
                 server.flush_bifrost()
                 bifrost = Bifrost(client=admin)
-                call_rows = (
-                    bifrost.sql(
-                        "SELECT call_id, model, outcome, usage, request_payload, "
-                        "payload_object_refs FROM bifrost.gateway.calls ORDER BY started_at"
-                    )
-                    .to_arrow()
-                    .to_pylist()
-                )
-                assert call_rows, "expected captured Bifrost gateway calls"
-                assert all(
-                    config.openai_model in str(row.get("model") or "") for row in call_rows
-                ), [row.get("model") for row in call_rows]
-                assert any(_request_carries_image_media(row) for row in call_rows), (
-                    "no captured gateway request carried actual plot image media to the model"
+                call_rows = bifrost.sql(GATEWAY_CALLS_READBACK_SQL).to_arrow().to_pylist()
+                _assert_gateway_calls_model(call_rows, config.openai_model)
+                _assert_recorded_plot_delivered(
+                    call_rows,
+                    base_url=server.base_url,
+                    access_token=admin.access_token(),
+                    expected_plot_sha256=trial.plot_sha256,
                 )
 
                 usage_report = summarize_gateway_usage(

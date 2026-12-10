@@ -15,10 +15,13 @@ MCP processes. When provisioning locally, ``mcp-proxy`` bridges MLflow's stdio
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib
+import io
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -27,13 +30,14 @@ import tempfile
 import time
 import zlib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Protocol
 from urllib.parse import urlparse
 
 import httpx
+from PIL import Image, UnidentifiedImageError
 
 MLFLOW_LIVE_FLAG = "WYRD_SMOKE_MLFLOW_LIVE"
 """Explicit opt-in required to run the live MLflow external-MCP smoke (must be ``"1"``)."""
@@ -172,6 +176,7 @@ class McpCapabilities:
     experiment_run_tools: tuple[str, ...]
     metric_tools: tuple[str, ...]
     plot_artifact_tools: tuple[str, ...]
+    tool_schemas: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -371,18 +376,14 @@ def _is_plot_artifact_content_tool(tool: Mapping[str, Any]) -> bool:
     return has_noun and has_verb
 
 
-def probe_streamable_http_capabilities(
-    mcp_url: str,
-    *,
-    timeout_seconds: float = 15.0,
-) -> McpCapabilities:
-    """Verify Streamable HTTP transport and required MLflow experiment/metric/plot tools.
+_DATA_IMAGE_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=\s]+)")
 
-    Runs strictly over HTTP (``initialize`` -> ``notifications/initialized`` -> ``tools/list``)
-    before any provider call is made. Raises ``MlflowSmokeSetupError`` on unreachable
-    endpoints, non-MCP responses, or missing required capabilities.
-    """
-    endpoint_url = validate_streamable_http_url(mcp_url)
+
+def _open_mcp_session(
+    client: httpx.Client,
+    endpoint_url: str,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Perform Streamable HTTP ``initialize`` and ``notifications/initialized`` handshake."""
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
@@ -397,32 +398,75 @@ def probe_streamable_http_capabilities(
             "clientInfo": {"name": "wyrd-mlflow-smoke-probe", "version": "1.0.0"},
         },
     }
+    init_resp = client.post(endpoint_url, headers=headers, json=init_body)
+    if init_resp.status_code < 200 or init_resp.status_code >= 300:
+        raise MlflowSmokeSetupError(
+            f"Streamable HTTP MCP initialize failed at {endpoint_url}: HTTP {init_resp.status_code}"
+        )
+    init_payload = _decode_jsonrpc_response(init_resp, endpoint_url, "initialize")
+    if "error" in init_payload:
+        raise MlflowSmokeSetupError(
+            f"Streamable HTTP MCP initialize returned error at {endpoint_url}: "
+            f"{init_payload['error']}"
+        )
+    session_id = init_resp.headers.get("mcp-session-id")
+    session_headers = dict(headers)
+    if session_id:
+        session_headers["Mcp-Session-Id"] = session_id
+
+    # Best-effort MCP initialized notification (202/204/200 are all valid).
+    client.post(
+        endpoint_url,
+        headers=session_headers,
+        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+    )
+    return session_headers, init_payload
+
+
+def _call_mcp_tool(
+    client: httpx.Client,
+    endpoint_url: str,
+    session_headers: Mapping[str, str],
+    *,
+    req_id: int,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Invoke one MCP tool via Streamable HTTP ``tools/call`` and return its JSON-RPC payload."""
+    resp = client.post(
+        endpoint_url,
+        headers=dict(session_headers),
+        json={
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": dict(arguments)},
+        },
+    )
+    if resp.status_code < 200 or resp.status_code >= 300:
+        raise MlflowSmokeSetupError(
+            f"Streamable HTTP MCP tools/call({tool_name}) failed at {endpoint_url}: "
+            f"HTTP {resp.status_code}"
+        )
+    return _decode_jsonrpc_response(resp, endpoint_url, f"tools/call({tool_name})")
+
+
+def probe_streamable_http_capabilities(
+    mcp_url: str,
+    *,
+    timeout_seconds: float = 15.0,
+) -> McpCapabilities:
+    """Verify Streamable HTTP transport and required MLflow experiment/metric/plot tools.
+
+    Runs strictly over HTTP (``initialize`` -> ``notifications/initialized`` -> ``tools/list``)
+    before any provider call is made. Raises ``MlflowSmokeSetupError`` on unreachable
+    endpoints, non-MCP responses, or missing required capabilities.
+    """
+    endpoint_url = validate_streamable_http_url(mcp_url)
 
     try:
         with httpx.Client(timeout=timeout_seconds) as client:
-            init_resp = client.post(endpoint_url, headers=headers, json=init_body)
-            if init_resp.status_code < 200 or init_resp.status_code >= 300:
-                raise MlflowSmokeSetupError(
-                    f"Streamable HTTP MCP initialize failed at {endpoint_url}: "
-                    f"HTTP {init_resp.status_code}"
-                )
-            init_payload = _decode_jsonrpc_response(init_resp, endpoint_url, "initialize")
-            if "error" in init_payload:
-                raise MlflowSmokeSetupError(
-                    f"Streamable HTTP MCP initialize returned error at {endpoint_url}: "
-                    f"{init_payload['error']}"
-                )
-            session_id = init_resp.headers.get("mcp-session-id")
-            session_headers = dict(headers)
-            if session_id:
-                session_headers["Mcp-Session-Id"] = session_id
-
-            # Best-effort MCP initialized notification (202/204/200 are all valid).
-            client.post(
-                endpoint_url,
-                headers=session_headers,
-                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-            )
+            session_headers, init_payload = _open_mcp_session(client, endpoint_url)
 
             list_resp = client.post(
                 endpoint_url,
@@ -461,6 +505,11 @@ def probe_streamable_http_capabilities(
         item for item in raw_tools if isinstance(item, dict) and isinstance(item.get("name"), str)
     ]
     tool_names = tuple(str(tool["name"]) for tool in tools)
+    tool_schemas: dict[str, Mapping[str, Any]] = {
+        str(tool["name"]): tool["inputSchema"]
+        for tool in tools
+        if isinstance(tool.get("inputSchema"), Mapping)
+    }
     experiment_run_tools = tuple(
         str(tool["name"])
         for tool in tools
@@ -499,7 +548,292 @@ def probe_streamable_http_capabilities(
         experiment_run_tools=experiment_run_tools,
         metric_tools=metric_tools,
         plot_artifact_tools=plot_artifact_tools,
+        tool_schemas=tool_schemas,
     )
+
+
+def _validate_image_bytes(raw: bytes) -> bool:
+    """Return ``True`` when ``raw`` decodes as a valid image with positive dimensions."""
+    if not raw:
+        return False
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            img.load()
+            return img.width > 0 and img.height > 0
+    except (UnidentifiedImageError, OSError, ValueError):
+        return False
+
+
+def _decode_base64_image(encoded: str) -> bytes | None:
+    """Decode base64 image data and return the bytes only when they form a valid image."""
+    try:
+        raw = base64.b64decode(encoded.strip(), validate=False)
+    except ValueError:
+        return None
+    return raw if _validate_image_bytes(raw) else None
+
+
+def _try_fetch_image_reference(ref: str, *, client: httpx.Client) -> bytes | None:
+    """Resolve a data URI, local file path, or HTTP(S) URL to valid image bytes if possible."""
+    text = ref.strip()
+    if not text:
+        return None
+
+    data_match = _DATA_IMAGE_RE.search(text)
+    if data_match is not None:
+        return _decode_base64_image(data_match.group(1))
+
+    parsed = urlparse(text)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        try:
+            resp = client.get(text)
+        except httpx.HTTPError:
+            return None
+        if 200 <= resp.status_code < 300 and _validate_image_bytes(resp.content):
+            return resp.content
+        return None
+
+    if parsed.scheme == "file" and parsed.path:
+        candidate_path = Path(parsed.path)
+    elif "\n" not in text and len(text) <= 512 and ("/" in text or "\\" in text):
+        candidate_path = Path(text)
+    else:
+        return None
+
+    try:
+        if candidate_path.is_file():
+            raw = candidate_path.read_bytes()
+            if _validate_image_bytes(raw):
+                return raw
+    except OSError:
+        return None
+    return None
+
+
+def _extract_image_from_mapping(obj: Mapping[str, Any], *, client: httpx.Client) -> bytes | None:
+    """Inspect a JSON object for inline image bytes or a fetchable image path/URL."""
+    for b64_key in ("data", "blob", "image_base64", "content_base64"):
+        raw_val = obj.get(b64_key)
+        if isinstance(raw_val, str):
+            mime = str(obj.get("mimeType") or obj.get("mime_type") or "").lower()
+            if not mime or mime.startswith("image/"):
+                decoded = _decode_base64_image(raw_val)
+                if decoded is not None:
+                    return decoded
+    for ref_key in ("download_url", "url", "uri", "local_path", "file_path", "path"):
+        ref_val = obj.get(ref_key)
+        if isinstance(ref_val, str):
+            fetched = _try_fetch_image_reference(ref_val, client=client)
+            if fetched is not None:
+                return fetched
+    return None
+
+
+def _extract_usable_plot_bytes(result: Mapping[str, Any], *, client: httpx.Client) -> bytes | None:
+    """Extract valid plot/image bytes from an MCP ``tools/call`` result, rejecting metadata-only."""
+    content = result.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, Mapping):
+                continue
+            block_type = str(block.get("type") or "").lower()
+            if block_type == "image":
+                mime = str(block.get("mimeType") or block.get("mime_type") or "").lower()
+                data = block.get("data")
+                if mime.startswith("image/") and isinstance(data, str):
+                    decoded = _decode_base64_image(data)
+                    if decoded is not None:
+                        return decoded
+            elif block_type == "resource":
+                resource = block.get("resource")
+                if isinstance(resource, Mapping):
+                    extracted = _extract_image_from_mapping(resource, client=client)
+                    if extracted is not None:
+                        return extracted
+            elif block_type == "text":
+                text = block.get("text")
+                if not isinstance(text, str):
+                    continue
+                direct = _try_fetch_image_reference(text, client=client)
+                if direct is not None:
+                    return direct
+                stripped = text.strip()
+                if stripped.startswith("{") and stripped.endswith("}"):
+                    try:
+                        parsed = json.loads(stripped)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, Mapping):
+                        extracted = _extract_image_from_mapping(parsed, client=client)
+                        if extracted is not None:
+                            return extracted
+
+    structured = result.get("structuredContent")
+    if isinstance(structured, Mapping):
+        return _extract_image_from_mapping(structured, client=client)
+    return None
+
+
+def _build_experiment_run_tool_args(
+    tool_name: str,
+    schema: Mapping[str, Any],
+    trial: RecordedMlflowTrial,
+) -> dict[str, Any]:
+    """Build ``tools/call`` arguments for an experiment/run MCP tool using its schema."""
+    props = schema.get("properties") if isinstance(schema.get("properties"), Mapping) else {}
+    if props:
+        args: dict[str, Any] = {}
+        for key in props:
+            lower = str(key).lower()
+            if lower in {"run_id", "run_uuid"}:
+                args[str(key)] = trial.run_id
+            elif lower == "experiment_id":
+                args[str(key)] = trial.experiment_id
+            elif lower == "experiment_ids":
+                args[str(key)] = [trial.experiment_id]
+            elif lower in {"experiment_name", "name"}:
+                args[str(key)] = trial.experiment_name
+            elif lower in {"filter", "filter_string"}:
+                args[str(key)] = ""
+        if args:
+            return args
+
+    lower_name = tool_name.lower()
+    if "search_run" in lower_name:
+        return {"experiment_ids": [trial.experiment_id]}
+    if "experiment" in lower_name and "run" not in lower_name:
+        return {"experiment_id": trial.experiment_id}
+    return {"run_id": trial.run_id}
+
+
+def _build_plot_artifact_tool_args(
+    schema: Mapping[str, Any],
+    trial: RecordedMlflowTrial,
+) -> dict[str, Any]:
+    """Build ``tools/call`` arguments for a plot/artifact retrieval MCP tool using its schema."""
+    props = schema.get("properties") if isinstance(schema.get("properties"), Mapping) else {}
+    if props:
+        args: dict[str, Any] = {}
+        for key in props:
+            lower = str(key).lower()
+            if lower in {"run_id", "run_uuid"}:
+                args[str(key)] = trial.run_id
+            elif lower in {"path", "artifact_path", "file_path", "filename"}:
+                args[str(key)] = trial.artifact_path
+            elif lower in {"artifact_uri", "uri"}:
+                args[str(key)] = f"runs:/{trial.run_id}/{trial.artifact_path}"
+            elif lower == "experiment_id":
+                args[str(key)] = trial.experiment_id
+        if args:
+            return args
+    return {"run_id": trial.run_id, "path": trial.artifact_path}
+
+
+def verify_streamable_http_trial_retrieval(
+    capabilities: McpCapabilities,
+    trial: RecordedMlflowTrial,
+    *,
+    timeout_seconds: float = 15.0,
+) -> bytes:
+    """Verify live MCP retrieval of the recorded trial run and usable plot bytes.
+
+    Runs over Streamable HTTP ``tools/call`` after recording the trial and BEFORE any
+    Wyrd ``observe.submit`` or provider call. Raises ``MlflowSmokeSetupError`` if the
+    discovered experiment/run tool cannot inspect the recorded trial or if the discovered
+    plot/artifact tool returns metadata-only, an error, or unusable non-image content.
+    """
+    endpoint_url = validate_streamable_http_url(capabilities.endpoint_url)
+    req_id = 10
+
+    try:
+        with httpx.Client(timeout=timeout_seconds) as client:
+            session_headers, _ = _open_mcp_session(client, endpoint_url)
+
+            # 1. Verify at least one experiment/run tool can retrieve the recorded trial.
+            ordered_run_tools = sorted(
+                capabilities.experiment_run_tools,
+                key=lambda name: (0 if "get_run" in name.lower() else 1, name),
+            )
+            run_errors: list[str] = []
+            run_verified = False
+            for tool_name in ordered_run_tools:
+                req_id += 1
+                schema = capabilities.tool_schemas.get(tool_name, {})
+                args = _build_experiment_run_tool_args(tool_name, schema, trial)
+                payload = _call_mcp_tool(
+                    client,
+                    endpoint_url,
+                    session_headers,
+                    req_id=req_id,
+                    tool_name=tool_name,
+                    arguments=args,
+                )
+                if "error" in payload:
+                    run_errors.append(f"{tool_name}: JSON-RPC error {payload['error']}")
+                    continue
+                result = payload.get("result")
+                if not isinstance(result, Mapping) or result.get("isError") is True:
+                    run_errors.append(f"{tool_name}: tool returned error {result!r}")
+                    continue
+                serialized = json.dumps(result)
+                if (
+                    trial.run_id in serialized
+                    or trial.experiment_id in serialized
+                    or trial.experiment_name in serialized
+                ):
+                    run_verified = True
+                    break
+                run_errors.append(
+                    f"{tool_name}: response did not reference recorded run {trial.run_id!r} "
+                    f"or experiment {trial.experiment_id!r}"
+                )
+
+            if not run_verified:
+                raise MlflowSmokeSetupError(
+                    f"Streamable HTTP MCP endpoint {endpoint_url} failed live experiment/run "
+                    f"retrieval preflight for recorded run {trial.run_id!r}: "
+                    + "; ".join(run_errors)
+                )
+
+            # 2. Verify at least one plot/artifact tool returns usable image/plot bytes.
+            plot_errors: list[str] = []
+            for tool_name in capabilities.plot_artifact_tools:
+                req_id += 1
+                schema = capabilities.tool_schemas.get(tool_name, {})
+                args = _build_plot_artifact_tool_args(schema, trial)
+                payload = _call_mcp_tool(
+                    client,
+                    endpoint_url,
+                    session_headers,
+                    req_id=req_id,
+                    tool_name=tool_name,
+                    arguments=args,
+                )
+                if "error" in payload:
+                    plot_errors.append(f"{tool_name}: JSON-RPC error {payload['error']}")
+                    continue
+                result = payload.get("result")
+                if not isinstance(result, Mapping) or result.get("isError") is True:
+                    plot_errors.append(f"{tool_name}: tool returned error {result!r}")
+                    continue
+                plot_bytes = _extract_usable_plot_bytes(result, client=client)
+                if plot_bytes is not None:
+                    return plot_bytes
+                plot_errors.append(
+                    f"{tool_name}: returned metadata-only or non-image content without usable "
+                    "plot bytes"
+                )
+
+            raise MlflowSmokeSetupError(
+                f"Streamable HTTP MCP endpoint {endpoint_url} failed live plot/artifact "
+                f"retrieval preflight for {trial.artifact_path!r} (run {trial.run_id!r}): "
+                + "; ".join(plot_errors)
+            )
+    except httpx.HTTPError as exc:
+        raise MlflowSmokeSetupError(
+            f"Streamable HTTP MCP endpoint {endpoint_url} failed during live trial retrieval "
+            f"preflight: {exc}"
+        ) from exc
 
 
 def _reserve_loopback_port() -> int:

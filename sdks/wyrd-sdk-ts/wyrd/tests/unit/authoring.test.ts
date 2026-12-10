@@ -710,3 +710,31 @@ test("a Zod object as the whole inputs declares one slot per property", () => {
   });
   expect(() => verifier.plan()).not.toThrow();
 });
+
+test("agent run_config context budget defaults, overrides, and invalid rejection", () => {
+  const defaultAgent = judge();
+  expect("run_config" in (defaultAgent.spec() as Record<string, unknown>)).toBe(false);
+  expect(() => defaultAgent.validate()).not.toThrow();
+
+  const overridden = judge().runConfig({
+    max_context_tokens: 64_000,
+    context_overflow: "stop",
+    compact_at_percent: 80,
+  });
+  expect((overridden.spec() as { run_config?: unknown }).run_config).toEqual({
+    max_context_tokens: 64_000,
+    context_overflow: "stop",
+    compact_at_percent: 80,
+  });
+  expect(() => overridden.validate()).not.toThrow();
+
+  for (const invalidConfig of [
+    { max_context_tokens: 0 },
+    { compact_at_percent: 0 },
+    { compact_at_percent: 101 },
+    { context_overflow: "truncate" as never },
+  ]) {
+    const broken = judge().runConfig(invalidConfig);
+    expect(invalid(broken)).toBeTruthy();
+  }
+});

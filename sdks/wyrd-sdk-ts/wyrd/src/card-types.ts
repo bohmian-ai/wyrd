@@ -230,6 +230,24 @@ export interface ActionExtract {
  */
 export interface AgentRunConfigSpec {
   /**
+   * Percentage of `max_context_tokens` (`1..=100`) at which compaction triggers.
+   *
+   * Defaults to [`DEFAULT_COMPACT_AT_PERCENT`] (`90`) when omitted.
+   */
+  readonly compact_at_percent?: number | null;
+  /**
+   * Policy when active context approaches or exceeds `max_context_tokens`.
+   *
+   * Defaults to [`DEFAULT_CONTEXT_OVERFLOW`] (`compact`) when omitted.
+   */
+  readonly context_overflow?: ContextOverflow | null;
+  /**
+   * Maximum active context budget in tokens before overflow policy applies.
+   *
+   * Defaults to [`DEFAULT_MAX_CONTEXT_TOKENS`] (`300_000`) when omitted.
+   */
+  readonly max_context_tokens?: number | null;
+  /**
    * Maximum loop iterations before the agent stops.
    */
   readonly max_iterations?: number | null;
@@ -2347,6 +2365,12 @@ export interface ContentBlockText {
  * `context_capture`; absent means `Full`.
  */
 export type ContextCapture = "full" | "hash" | "redact";
+
+/**
+ * Policy applied when an Agent's active context approaches or exceeds its
+ * configured token budget.
+ */
+export type ContextOverflow = "compact" | "stop";
 
 /**
  * Copy one revision into a new independent asset.

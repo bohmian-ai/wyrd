@@ -684,15 +684,10 @@ fn request_contains_image_b64(request: &ProviderRequest, expected_b64: &str) -> 
 /// resolving `SYSTEM` read authority fails.
 async fn verification_query_caller(server: &WyrdTestServer) -> (PrincipalId, ScheduledQueryCaller) {
     let tenant = server.data_tenant_id();
-    let catalog = server.bifrost_catalog();
-    for table in ["execution_inputs", "execution_outputs", "execution_events"] {
-        let definition =
-            vala_bifrost_redux::tables::builtin_table("verification", table).expect("built-in");
-        catalog
-            .ensure_builtin(tenant, definition, Attribution::unresolved())
-            .await
-            .expect("built-in verification table registers");
-    }
+    server
+        .ensure_builtin_tables_for_test(tenant)
+        .await
+        .expect("built-in tables register");
     let mut conn = server
         .tenant_conn_for(tenant)
         .await
@@ -716,13 +711,13 @@ async fn verification_query_caller(server: &WyrdTestServer) -> (PrincipalId, Sch
 }
 
 /// Build a [`StateRow`] identifying one queued execution for [`RunState`]
-/// persistence and recovery tests.
+/// persistence and recovery tests, attributing rows to the registered
+/// `card_uid`.
 ///
 /// # Panics
 /// Panics if a generated UUIDv7 fails to construct a [`CardUid`].
-fn test_state_row(execution_id: ExecutionId, system: PrincipalId) -> StateRow {
+fn test_state_row(execution_id: ExecutionId, card_uid: CardUid, system: PrincipalId) -> StateRow {
     let verifier_uid = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("verifier uid");
-    let card_uid = CardUid::from_uuid(uuid::Uuid::now_v7()).expect("card uid");
     StateRow {
         execution_id,
         identity: stand_in_identity(&verifier_uid, &card_uid),
@@ -970,7 +965,11 @@ async fn hosted_inspect_compact_recover_and_reread_pinned_run() {
     for use_native in [false, true] {
         let mode = if use_native { "native" } else { "summary" };
         let execution_id = ExecutionId::new_v7();
-        let state_row = test_state_row(execution_id, system_principal);
+        let state_row = test_state_row(
+            execution_id,
+            artifact_a.uid.clone().expect("artifact_a uid"),
+            system_principal,
+        );
         let session_scope = format!("{}:{execution_id}", server.data_tenant_id());
         let step_id = TaskId::new("inspect_run_a").expect("valid task id");
         let full_session_id =
@@ -2305,8 +2304,42 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     let system_actor = PrincipalId::new(uuid::Uuid::now_v7());
     let accepted_caller = Caller::accepted(&accepted, system_actor);
 
-    // Run Phase 1 of an accepted AgentExecutor invocation with in-memory HostedSessionStore.
-    let auth_session = Arc::new(HostedSessionStore::in_memory());
+    // Bootstrap an admin client for declaring subject Cards and external MCP Cards.
+    let Bootstrap::User { jwt: admin_jwt, .. } = server
+        .bootstrap_user("external-mcp-admin", &["admin"])
+        .await
+        .expect("admin bootstraps")
+    else {
+        panic!("expected user bootstrap");
+    };
+    let http_client = client(
+        server.base_url().expect("bound server base url"),
+        &admin_jwt,
+    );
+    let cards = Cards::connect_with(&http_client)
+        .await
+        .expect("cards connects");
+    let auth_subject =
+        declare_run_artifact(&cards, "auth-subject", ROC_A_PNG_B64, PREDICTIONS_A_CSV).await;
+    let (system_principal, query_caller) = verification_query_caller(&server).await;
+
+    // Run Phase 1 of an accepted AgentExecutor invocation with RunState-backed HostedSessionStore.
+    let auth_execution_id = ExecutionId::new_v7();
+    let auth_state_row = test_state_row(
+        auth_execution_id,
+        auth_subject.uid.clone().expect("auth subject uid"),
+        system_principal,
+    );
+    let auth_run_state = recover_run_state(
+        &server,
+        auth_state_row,
+        CancellationToken::new(),
+        &query_caller,
+    )
+    .await;
+    let auth_session = Arc::new(HostedSessionStore::for_run_state(Arc::clone(
+        &auth_run_state,
+    )));
     let auth_scope = "accepted-authority-exec".to_owned();
     let auth_step_id = TaskId::new("audit_query").expect("task id");
     let journal = Arc::new(RecordingJournal::default());
@@ -2652,21 +2685,6 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         let _ = axum::serve(mcp_listener, mcp_app).await;
     });
 
-    let Bootstrap::User { jwt: admin_jwt, .. } = server
-        .bootstrap_user("external-mcp-admin", &["admin"])
-        .await
-        .expect("admin bootstraps")
-    else {
-        panic!("expected user bootstrap");
-    };
-    let http_client = client(
-        server.base_url().expect("bound server base url"),
-        &admin_jwt,
-    );
-    let cards = Cards::connect_with(&http_client)
-        .await
-        .expect("cards connects");
-
     let temp = tempfile::tempdir().expect("tempdir");
     let mcp_yaml = temp.path().join("external_mcp.yaml");
     std::fs::write(
@@ -2683,14 +2701,17 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         .expect("Mcp Card declares")
         .root;
 
-    let (mcp_system_principal, mcp_query_caller) = verification_query_caller(&server).await;
     let mcp_execution_id = ExecutionId::new_v7();
-    let mcp_state_row = test_state_row(mcp_execution_id, mcp_system_principal);
+    let mcp_state_row = test_state_row(
+        mcp_execution_id,
+        mcp_card.uid.clone().expect("mcp card uid"),
+        system_principal,
+    );
     let mcp_run_state_phase1 = recover_run_state(
         &server,
         mcp_state_row.clone(),
         CancellationToken::new(),
-        &mcp_query_caller,
+        &query_caller,
     )
     .await;
     let mcp_caller = caller_with(
@@ -2952,7 +2973,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
         &server,
         mcp_state_row,
         CancellationToken::new(),
-        &mcp_query_caller,
+        &query_caller,
     )
     .await;
     let mcp_recovered_store = Arc::new(HostedSessionStore::for_run_state(mcp_run_state_phase2));

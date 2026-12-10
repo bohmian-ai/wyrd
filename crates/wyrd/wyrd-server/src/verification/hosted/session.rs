@@ -2,17 +2,14 @@
 //!
 //! [`HostedSessionStore`] persists Skald [`SessionTurn`] records and
 //! [`skald_agent::SessionCompaction`] checkpoints through the authoritative
-//! lease-fenced [`RunState`] (`bifrost.verification.execution_events`) for
-//! queued executions, or an execution-scoped in-memory map for direct
-//! (non-queued) executions, with zero local scratch files and zero blocking
-//! filesystem I/O.
+//! lease-fenced [`RunState`] (`bifrost.verification.execution_events`), with
+//! zero local scratch files and zero blocking filesystem I/O.
 //!
 //! [`HostedJournal`] emits structured `tracing` events for every
 //! [`JournalEvent`], including context accounting and compaction events,
 //! without recording credentials or secret material.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use skald_agent::{
@@ -23,24 +20,16 @@ use wyrd_spec::ids::ExecutionId;
 
 use crate::verification::state::RunState;
 
-/// Storage backend backing one [`HostedSessionStore`].
-enum SessionBackend {
-    /// Lease-fenced execution state backed by `bifrost.verification.execution_events`.
-    RunState(Arc<RunState>),
-    /// Execution-scoped in-memory history for direct (non-queued) executions.
-    InMemory(Mutex<HashMap<String, Vec<SessionTurn>>>),
-}
-
 /// Authoritative [`SessionMemory`] persisting hosted Agent turns and
-/// compaction checkpoints without local scratch files.
+/// compaction checkpoints through a lease-fenced [`RunState`].
 ///
-/// Queued executions delegate reads and writes directly to their lease-fenced
-/// [`RunState`], so recovered attempts on any replica resume strictly from the
-/// accepted `bifrost.verification.execution_events` revision. Direct
-/// executions use an execution-scoped in-memory map with no filesystem I/O.
+/// Reads and writes delegate directly to [`RunState`], so recovered attempts
+/// on any replica resume strictly from the accepted
+/// `bifrost.verification.execution_events` revision with zero local scratch
+/// files and zero filesystem I/O.
 pub struct HostedSessionStore {
-    /// Backing store for this execution's Agent session turns.
-    backend: SessionBackend,
+    /// Lease-fenced execution state backing this execution's Agent sessions.
+    run_state: Arc<RunState>,
 }
 
 impl HostedSessionStore {
@@ -48,18 +37,7 @@ impl HostedSessionStore {
     /// execution.
     #[must_use]
     pub const fn for_run_state(run_state: Arc<RunState>) -> Self {
-        Self {
-            backend: SessionBackend::RunState(run_state),
-        }
-    }
-
-    /// Create an execution-scoped in-memory hosted session store for direct
-    /// (non-queued) executions.
-    #[must_use]
-    pub fn in_memory() -> Self {
-        Self {
-            backend: SessionBackend::InMemory(Mutex::new(HashMap::new())),
-        }
+        Self { run_state }
     }
 }
 
@@ -81,57 +59,34 @@ impl SessionMemory for HostedSessionStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        match &self.backend {
-            SessionBackend::RunState(run_state) => {
-                let raw = run_state.agent_session_turns(session_id.as_str());
-                let start = raw.len().saturating_sub(limit);
-                let mut turns = Vec::with_capacity(raw.len() - start);
-                for value in raw.into_iter().skip(start) {
-                    let turn: SessionTurn = serde_json::from_value(value)
-                        .map_err(|error| SessionError::RecentFailed(error.to_string()))?;
-                    turns.push(turn);
-                }
-                Ok(turns)
-            }
-            SessionBackend::InMemory(map) => {
-                let guard = map.lock().unwrap_or_else(PoisonError::into_inner);
-                let Some(turns) = guard.get(session_id.as_str()) else {
-                    return Ok(Vec::new());
-                };
-                let start = turns.len().saturating_sub(limit);
-                Ok(turns[start..].to_vec())
-            }
+        let raw = self
+            .run_state
+            .agent_session_turns(session_id.as_str(), limit);
+        let mut turns = Vec::with_capacity(raw.len());
+        for value in raw {
+            let turn: SessionTurn = serde_json::from_value(value)
+                .map_err(|error| SessionError::RecentFailed(error.to_string()))?;
+            turns.push(turn);
         }
+        Ok(turns)
     }
 
     /// Append one [`SessionTurn`] (including any compaction checkpoint) for
-    /// `session_id`.
+    /// `session_id` into the backing [`RunState`].
     ///
     /// When `turn` carries a compaction checkpoint, superseded prior turns for
-    /// `session_id` are pruned so retained state stays bounded.
+    /// `session_id` are pruned by [`RunState::record_agent_session_turn`] so
+    /// retained state stays bounded.
     ///
     /// # Errors
     /// Returns [`SessionError::AppendFailed`] when serializing `turn` fails or
     /// the backing [`RunState`] writer has lost its lease.
     async fn append(&self, session_id: &SessionId, turn: SessionTurn) -> Result<(), SessionError> {
-        match &self.backend {
-            SessionBackend::RunState(run_state) => {
-                let value = serde_json::to_value(&turn)
-                    .map_err(|error| SessionError::AppendFailed(error.to_string()))?;
-                run_state
-                    .record_agent_session_turn(session_id.as_str(), value)
-                    .map_err(|error| SessionError::AppendFailed(error.to_string()))
-            }
-            SessionBackend::InMemory(map) => {
-                let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
-                let turns = guard.entry(session_id.as_str().to_owned()).or_default();
-                if turn.compaction.is_some() {
-                    turns.clear();
-                }
-                turns.push(turn);
-                Ok(())
-            }
-        }
+        let value = serde_json::to_value(&turn)
+            .map_err(|error| SessionError::AppendFailed(error.to_string()))?;
+        self.run_state
+            .record_agent_session_turn(session_id.as_str(), value)
+            .map_err(|error| SessionError::AppendFailed(error.to_string()))
     }
 }
 

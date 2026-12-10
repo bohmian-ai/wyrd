@@ -666,17 +666,19 @@ impl RunState {
         self.writer.lock().state.approvals.clone()
     }
 
-    /// Persisted hosted Agent session turns recorded for `session_id` in the
-    /// live state, in append order.
+    /// Up to `limit` most recent persisted hosted Agent session turns recorded
+    /// for `session_id` in the live state, in append order.
     #[must_use]
-    pub fn agent_session_turns(&self, session_id: &str) -> Vec<serde_json::Value> {
-        self.writer
-            .lock()
-            .state
-            .agent_sessions
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default()
+    pub fn agent_session_turns(&self, session_id: &str, limit: usize) -> Vec<serde_json::Value> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let held = self.writer.lock();
+        let Some(turns) = held.state.agent_sessions.get(session_id) else {
+            return Vec::new();
+        };
+        let start = turns.len().saturating_sub(limit);
+        turns[start..].to_vec()
     }
 
     /// Record one serialized hosted Agent session turn for `session_id` in the
@@ -1957,10 +1959,14 @@ mod tests {
             )
             .expect("post-checkpoint turn records");
 
-        let turns = state.agent_session_turns(session_id);
+        let turns = state.agent_session_turns(session_id, 10);
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0]["content"], "compacted");
         assert_eq!(turns[1]["content"], "after");
+        let trailing = state.agent_session_turns(session_id, 1);
+        assert_eq!(trailing.len(), 1);
+        assert_eq!(trailing[0]["content"], "after");
+        assert!(state.agent_session_turns(session_id, 0).is_empty());
 
         scribe
             .release
@@ -1978,7 +1984,7 @@ mod tests {
             .expect_err("lease-lost writer must refuse session turn writes");
         assert!(matches!(err, StateError::Stale));
         assert_eq!(
-            state.agent_session_turns(session_id).len(),
+            state.agent_session_turns(session_id, 10).len(),
             2,
             "refused stale write must not mutate live state"
         );

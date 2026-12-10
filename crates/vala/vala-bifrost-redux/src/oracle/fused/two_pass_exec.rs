@@ -29,7 +29,7 @@
 //! diagnostics are enabled and delegates unchanged to the ordinary plan.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
 use std::mem::size_of;
@@ -98,7 +98,7 @@ use super::admission::{
     TwoPassAdmissionSpec, estimate_flat_tag_table_bytes, mix_u64,
 };
 use super::aggregate::update::{SignedTileInt, UnsignedTileInt};
-use super::dictionary::countwalk::{DictRegistry, DictValuesSlice};
+use super::dictionary::countwalk::DictValuesSlice;
 use super::keys::strings::{
     BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, StringArena,
 };
@@ -1360,11 +1360,13 @@ impl<T: Copy> Pass1RawPrimBuf<T> {
     }
 }
 
-/// Compact bare Pass-1 primitive duplicate set (`i64` or `u64`) storing only
-/// distinct keys plus a 1-bit duplicate flag per key (zero `u64` counts).
+/// Compact bare Pass-1 primitive duplicate set (`i64` or `u64`) storing
+/// distinct keys, cached 64-bit hashes (so `FlatTagTable` resizes never
+/// recompute key hashes), and a 1-bit duplicate flag per key.
 struct Pass1PrimBare<T: Copy + Eq> {
     table: FlatTagTable<u32>,
     keys: Vec<T>,
+    hashes: Vec<u64>,
     dup_bits: DupBitset,
     has_null: bool,
     reservation: FusedReservation,
@@ -1376,6 +1378,7 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
         Self {
             table: FlatTagTable::new(),
             keys: Vec::new(),
+            hashes: Vec::new(),
             dup_bits: DupBitset::default(),
             has_null: false,
             reservation: FusedReservation::new("FusedTwoPassTopK::pass1", pool),
@@ -1388,6 +1391,7 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
         self.table
             .allocation_size()
             .saturating_add(self.keys.capacity().saturating_mul(size_of::<T>()))
+            .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.dup_bits.allocated_bytes())
     }
 
@@ -1408,6 +1412,7 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
         } else {
             self.keys.capacity()
         };
+        let per_elem = size_of::<T>().saturating_add(size_of::<u64>());
         let cur_table = self.table.allocation_size();
         let table_growing = next_len > self.table.capacity();
         let table_est = if table_growing {
@@ -1415,35 +1420,30 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
         } else {
             cur_table
         };
-        let keys_est = if vec_growing {
+        let vecs_est = if vec_growing {
             self.keys
                 .capacity()
                 .saturating_add(projected_cap)
-                .saturating_mul(size_of::<T>())
+                .saturating_mul(per_elem)
         } else {
-            projected_cap.saturating_mul(size_of::<T>())
+            projected_cap.saturating_mul(per_elem)
         };
         let projected = table_est
-            .saturating_add(keys_est)
+            .saturating_add(vecs_est)
             .saturating_add(DupBitset::estimate_bytes(projected_cap));
         self.reservation.sync(projected)?;
         Ok(table_growing || vec_growing)
     }
 
     /// Records a collapsed run of `val` (`is_dup = run_len >= 2`) using
-    /// precomputed hash `h`.
+    /// precomputed hash `h`, reusing cached hashes on table resize so `hash_fn`
+    /// is never re-invoked.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new
     /// distinct key exceeds the memory pool.
-    fn record_run_with_hash(
-        &mut self,
-        val: T,
-        h: u64,
-        is_dup: bool,
-        hash_fn: impl Fn(T) -> u64,
-    ) -> DataFusionResult<()> {
+    fn record_run_with_hash(&mut self, val: T, h: u64, is_dup: bool) -> DataFusionResult<()> {
         if let Some(&slot) = self.table.find(h, |&s| self.keys[s as usize] == val) {
             self.dup_bits.mark_dup(slot as usize);
             return Ok(());
@@ -1452,10 +1452,11 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
         let slot = self.keys.len();
         let next_idx = u32::try_from(slot).expect("pass1 keys fit in u32");
         self.keys.push(val);
+        self.hashes.push(h);
         self.dup_bits.push_bit(slot, is_dup);
-        let keys_ref = &self.keys;
+        let hashes_ref = &self.hashes;
         self.table
-            .insert_unique(h, next_idx, |&s| hash_fn(keys_ref[s as usize]));
+            .insert_unique(h, next_idx, |&s| hashes_ref[s as usize]);
         if grew {
             self.reservation.sync_exact(self.allocated_bytes())?;
         }
@@ -1467,8 +1468,6 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
     /// 4,096 entries. Consumes `raw_buf` so its reservation is released
     /// immediately on return.
     ///
-    /// Returns the number of owner hash computations performed.
-    ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] on memory exhaustion or
@@ -1478,19 +1477,17 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
         raw_buf: Pass1RawPrimBuf<T>,
         hash_fn: impl Fn(T) -> u64,
         cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<usize> {
+    ) -> DataFusionResult<()> {
         self.has_null |= raw_buf.has_null;
-        let mut hashes = 0usize;
         for (idx, &val) in raw_buf.keys.iter().enumerate() {
             if (idx & CANCEL_POLL_MASK) == 0 {
                 check_cancelled(cancel)?;
             }
             let h = hash_fn(val);
-            hashes = hashes.saturating_add(1);
-            self.record_run_with_hash(val, h, raw_buf.dup_bits.is_dup(idx), &hash_fn)?;
+            self.record_run_with_hash(val, h, raw_buf.dup_bits.is_dup(idx))?;
         }
         drop(raw_buf);
-        Ok(hashes)
+        Ok(())
     }
 }
 
@@ -1749,8 +1746,6 @@ struct Pass1PrimOwnerOut<T> {
     singletons: Vec<T>,
     has_null: bool,
     eliminated_rows: u64,
-    #[cfg(test)]
-    owner_hash_calls: usize,
     _reservation: FusedReservation,
 }
 
@@ -1782,24 +1777,18 @@ fn finalize_pass1_prim_owner<T: Copy + Ord>(
     cancel: &CancellationToken,
 ) -> DataFusionResult<Pass1PrimOwnerOut<T>> {
     let mut dst = Pass1PrimBare::new(pool);
-    let mut owner_hash_calls = 0usize;
     for raw_buf in raw_bufs {
         if !raw_buf.is_empty() {
-            owner_hash_calls = owner_hash_calls.saturating_add(dst.fold_raw_buf(
-                raw_buf,
-                &hash_fn,
-                Some(cancel),
-            )?);
+            dst.fold_raw_buf(raw_buf, &hash_fn, Some(cancel))?;
         }
     }
-    #[cfg(not(test))]
-    let _ = owner_hash_calls;
     let (repeated, singletons, eliminated_rows) =
         select_bare_prim_candidates_split(&mut dst, &spec, Some(cancel))?;
     let has_null = dst.has_null;
     let mut reservation = dst.reservation;
     drop(dst.table);
     drop(dst.keys);
+    drop(dst.hashes);
     drop(dst.dup_bits);
     let live_bytes = repeated
         .capacity()
@@ -1811,8 +1800,6 @@ fn finalize_pass1_prim_owner<T: Copy + Ord>(
         singletons,
         has_null,
         eliminated_rows,
-        #[cfg(test)]
-        owner_hash_calls,
         _reservation: reservation,
     })
 }
@@ -3407,6 +3394,97 @@ fn ingest_pass1_arrow_array(
 // Pass 2: Parallel scalar-probe-first survivor-only + compact CompositeGroupTable
 // ============================================================================
 
+/// O(1)-deduplicating pinned dictionary registry backing zero-copy
+/// [`CompactBytesKey::Dict`] handles across Pass-2 workers, group tables, and
+/// [`WinningRows`].
+///
+/// Deduplicates identical [`DictValuesSlice`] buffers in O(1) via an
+/// identity-keyed [`HashMap`] so merging many chunks or partitions is never
+/// quadratic, and exposes exact/projected byte accounting for strict
+/// [`FusedReservation`] pre-admission.
+#[derive(Default)]
+struct IndexedDictRegistry {
+    dicts: Vec<DictValuesSlice>,
+    index: HashMap<(u8, usize, usize), u32>,
+}
+
+impl IndexedDictRegistry {
+    /// Registers `dict` in O(1) expected time, reusing an existing slot when
+    /// the identical buffer identity is already pinned.
+    #[inline]
+    fn register(&mut self, dict: DictValuesSlice) -> u32 {
+        let id = dict.identity_key();
+        if let Some(&slot) = self.index.get(&id) {
+            return slot;
+        }
+        let slot = u32::try_from(self.dicts.len()).expect("dict slot fits in u32");
+        self.dicts.push(dict);
+        self.index.insert(id, slot);
+        slot
+    }
+
+    /// Borrows the pinned [`DictValuesSlice`] at `dict_slot`.
+    #[inline]
+    fn get(&self, dict_slot: u32) -> &DictValuesSlice {
+        &self.dicts[dict_slot as usize]
+    }
+
+    /// Returns the slice of pinned dictionaries.
+    #[inline]
+    fn dicts(&self) -> &[DictValuesSlice] {
+        &self.dicts
+    }
+
+    /// Returns live allocated heap bytes for both the slice vector and O(1)
+    /// identity map.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        self.dicts
+            .capacity()
+            .saturating_mul(size_of::<DictValuesSlice>())
+            .saturating_add(
+                self.index
+                    .capacity()
+                    .saturating_mul(size_of::<((u8, usize, usize), u32)>() + 1),
+            )
+    }
+
+    /// Estimates worst-case bytes needed to grow this registry by up to
+    /// `additional` new entries (covering coexisting old + new buffers on
+    /// reallocation).
+    #[inline]
+    fn estimate_growth_bytes(&self, additional: usize) -> usize {
+        if additional == 0 {
+            return 0;
+        }
+        let needed = self.dicts.len().saturating_add(additional);
+        let next_vec_cap = if needed > self.dicts.capacity() {
+            needed
+                .next_power_of_two()
+                .max(self.dicts.capacity().saturating_mul(2))
+                .max(4)
+        } else {
+            0
+        };
+        let next_map_cap = if needed > self.index.capacity() {
+            needed
+                .saturating_mul(2)
+                .next_power_of_two()
+                .max(self.index.capacity().saturating_mul(2))
+                .max(8)
+        } else {
+            0
+        };
+        next_vec_cap
+            .saturating_mul(size_of::<DictValuesSlice>())
+            .saturating_add(next_map_cap.saturating_mul(size_of::<((u8, usize, usize), u32)>() + 1))
+    }
+}
+
+/// Bitmask for polling cancellation every 256 dictionary registrations during
+/// cross-worker and winner compaction merges.
+const DICT_CANCEL_POLL_MASK: usize = 255;
+
 /// Zero-allocation borrowed scalar or composite column value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BorrowedKeyVal<'a> {
@@ -3458,7 +3536,7 @@ impl CompactBytesKey {
     fn as_bytes<'a>(
         self,
         arena: &'a StringArena,
-        dicts: &'a DictRegistry,
+        dicts: &'a IndexedDictRegistry,
         inline_buf: &'a mut [u8; INLINE_STR_MAX],
     ) -> &'a [u8] {
         match self {
@@ -3476,7 +3554,7 @@ impl CompactBytesKey {
 
     /// Returns `true` when this stored key equals raw `bytes`.
     #[inline]
-    fn eq_raw_bytes(self, bytes: &[u8], arena: &StringArena, dicts: &DictRegistry) -> bool {
+    fn eq_raw_bytes(self, bytes: &[u8], arena: &StringArena, dicts: &IndexedDictRegistry) -> bool {
         match self {
             Self::Arena(k) => k.eq_raw_bytes(bytes, arena),
             Self::Dict {
@@ -3499,12 +3577,13 @@ enum CompactKeyCol {
     Bytes(Vec<Option<CompactBytesKey>>),
 }
 
-/// Borrowed backing stores (`StringArena` + `DictRegistry`) for resolving
-/// [`CompactBytesKey`] values during cross-table equality comparisons.
+/// Borrowed backing stores (`StringArena` + `IndexedDictRegistry`) for
+/// resolving [`CompactBytesKey`] values during cross-table equality
+/// comparisons.
 #[derive(Clone, Copy)]
 struct KeyBacking<'a> {
     arena: &'a StringArena,
-    dicts: &'a DictRegistry,
+    dicts: &'a IndexedDictRegistry,
 }
 
 impl CompactKeyCol {
@@ -3571,8 +3650,8 @@ impl CompactKeyCol {
         slot: usize,
         val: BorrowedKeyVal<'_>,
         arena: &StringArena,
-        dicts: &DictRegistry,
-        worker_dicts: Option<&DictRegistry>,
+        dicts: &IndexedDictRegistry,
+        worker_dicts: Option<&IndexedDictRegistry>,
     ) -> bool {
         match (self, val) {
             (Self::Int64(v), BorrowedKeyVal::Null) => v[slot].is_none(),
@@ -3742,8 +3821,8 @@ impl CompactKeyCol {
         &mut self,
         val: BorrowedKeyVal<'_>,
         arena: &mut StringArena,
-        dicts: &mut DictRegistry,
-        worker_dicts: Option<&DictRegistry>,
+        dicts: &mut IndexedDictRegistry,
+        worker_dicts: Option<&IndexedDictRegistry>,
         hasher: &LocalByteHasher,
     ) -> DataFusionResult<()> {
         match (self, val) {
@@ -3806,7 +3885,7 @@ struct CompositeGroupTable {
     arena_used_bytes: usize,
     /// Pinned [`DictValuesSlice`] entries referenced by zero-copy
     /// [`CompactBytesKey::Dict`] handles in [`Self::cols`].
-    dicts: DictRegistry,
+    dicts: IndexedDictRegistry,
     hasher: LocalByteHasher,
     reservation: FusedReservation,
 }
@@ -3833,7 +3912,7 @@ impl CompositeGroupTable {
             cols,
             arena: StringArena::default(),
             arena_used_bytes: 0,
-            dicts: DictRegistry::default(),
+            dicts: IndexedDictRegistry::default(),
             hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
             reservation: FusedReservation::new("FusedTwoPassTopK::pass2", pool),
         })
@@ -3907,11 +3986,10 @@ impl CompositeGroupTable {
         let arena_projected =
             cur_arena.saturating_add(self.arena.estimate_growth_for_lengths([extra_arena_bytes]));
         let arena_growing = arena_projected > cur_arena;
-        let dict_est = self.dicts.allocated_bytes().saturating_add(
-            extra_dict_slots
-                .saturating_mul(2)
-                .saturating_mul(size_of::<DictValuesSlice>()),
-        );
+        let dict_est = self
+            .dicts
+            .allocated_bytes()
+            .saturating_add(self.dicts.estimate_growth_bytes(extra_dict_slots));
         let projected = table_est
             .saturating_add(vecs_est)
             .saturating_add(arena_projected)
@@ -3930,7 +4008,7 @@ impl CompositeGroupTable {
     fn add_group_with_hash(
         &mut self,
         vals: &[BorrowedKeyVal<'_>],
-        worker_dicts: Option<&DictRegistry>,
+        worker_dicts: Option<&IndexedDictRegistry>,
         hash: u64,
         delta: u64,
     ) -> DataFusionResult<()> {
@@ -3991,29 +4069,40 @@ impl CompositeGroupTable {
         Ok(())
     }
 
-    /// Registers every dictionary from `src_dicts` into `self.dicts`,
-    /// pre-admitting any registry growth and returning a `src_slot -> dst_slot`
-    /// remap vector.
+    /// Registers every dictionary from `src_dicts` into `self.dicts` in O(1)
+    /// per dictionary, pre-admitting both the temporary remap vector and
+    /// registry growth before allocating, and polling `cancel` every 256
+    /// dictionaries.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if pre-admission fails.
-    fn merge_dict_registry(&mut self, src_dicts: &DictRegistry) -> DataFusionResult<Vec<u32>> {
-        if src_dicts.dicts().is_empty() {
+    /// Returns [`DataFusionError::ResourcesExhausted`] if pre-admission fails
+    /// or [`DataFusionError::Execution`] on cancellation.
+    fn merge_dict_registry(
+        &mut self,
+        src_dicts: &IndexedDictRegistry,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<Vec<u32>> {
+        let src_len = src_dicts.dicts().len();
+        if src_len == 0 {
             return Ok(Vec::new());
         }
-        let extra_bytes = src_dicts
-            .dicts()
-            .len()
-            .saturating_mul(2)
-            .saturating_mul(size_of::<DictValuesSlice>());
+        let slot_map_bytes = src_len.saturating_mul(size_of::<u32>());
+        let extra_bytes = self
+            .dicts
+            .estimate_growth_bytes(src_len)
+            .saturating_add(slot_map_bytes);
         self.reservation
             .sync(self.allocated_bytes().saturating_add(extra_bytes))?;
-        let mut slot_map = Vec::with_capacity(src_dicts.dicts().len());
-        for d in src_dicts.dicts() {
+        let mut slot_map = Vec::with_capacity(src_len);
+        for (i, d) in src_dicts.dicts().iter().enumerate() {
+            if (i & DICT_CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
             slot_map.push(self.dicts.register(d.clone()));
         }
-        self.reservation.sync_exact(self.allocated_bytes())?;
+        self.reservation
+            .sync_exact(self.allocated_bytes().saturating_add(slot_map_bytes))?;
         Ok(slot_map)
     }
 
@@ -4053,7 +4142,7 @@ impl CompositeGroupTable {
         max_groups: usize,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<bool> {
-        let dict_slot_map = self.merge_dict_registry(&other.dicts)?;
+        let dict_slot_map = self.merge_dict_registry(&other.dicts, cancel)?;
         for src_slot in 0..other.len() {
             if (src_slot & CANCEL_POLL_MASK) == 0 {
                 check_cancelled(cancel)?;
@@ -4120,9 +4209,14 @@ impl CompositeGroupTable {
             self.table
                 .insert_unique(hash, slot, |&s| hashes_ref[s as usize]);
             if grew {
-                self.reservation.sync_exact(self.allocated_bytes())?;
+                self.reservation
+                    .sync_exact(self.allocated_bytes().saturating_add(
+                        dict_slot_map.capacity().saturating_mul(size_of::<u32>()),
+                    ))?;
             }
         }
+        drop(dict_slot_map);
+        self.reservation.sync_exact(self.allocated_bytes())?;
         Ok(true)
     }
 }
@@ -4152,7 +4246,8 @@ fn hash_composite_probe(vals: &[BorrowedKeyVal<'_>], hasher: &LocalByteHasher) -
 struct Pass2WorkerShards {
     shards: Vec<CompositeGroupTable>,
     part_mask: usize,
-    worker_dicts: DictRegistry,
+    worker_dicts: IndexedDictRegistry,
+    worker_dict_reservation: FusedReservation,
     hasher: LocalByteHasher,
 }
 
@@ -4176,9 +4271,33 @@ impl Pass2WorkerShards {
         Ok(Self {
             shards,
             part_mask: p - 1,
-            worker_dicts: DictRegistry::default(),
+            worker_dicts: IndexedDictRegistry::default(),
+            worker_dict_reservation: FusedReservation::new("FusedTwoPassTopK::pass2_dicts", pool),
             hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
         })
+    }
+
+    /// Registers a pinned [`DictValuesSlice`] in [`Self::worker_dicts`] in O(1),
+    /// pre-admitting projected growth against [`Self::worker_dict_reservation`]
+    /// before allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
+    /// refuses projected dictionary-registry growth.
+    fn register_worker_dict(&mut self, dict: DictValuesSlice) -> DataFusionResult<u32> {
+        let cur_bytes = self.worker_dicts.allocated_bytes();
+        let growth = self.worker_dicts.estimate_growth_bytes(1);
+        if growth > 0 {
+            self.worker_dict_reservation
+                .sync(cur_bytes.saturating_add(growth))?;
+        }
+        let slot = self.worker_dicts.register(dict);
+        let actual = self.worker_dicts.allocated_bytes();
+        if actual != cur_bytes {
+            self.worker_dict_reservation.sync_exact(actual)?;
+        }
+        Ok(slot)
     }
 
     /// Hashes `vals` once and routes the composite group update into its
@@ -4205,7 +4324,7 @@ struct WinningRows {
     cols: Vec<CompactKeyCol>,
     counts: Vec<u64>,
     arena: StringArena,
-    dicts: DictRegistry,
+    dicts: IndexedDictRegistry,
     _reservation: FusedReservation,
 }
 
@@ -4234,8 +4353,14 @@ impl WinningRows {
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Self> {
         let n = winning_slots.len();
+        let src_dict_len = table.dicts.dicts().len();
+        let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass2_winners", pool);
+        let used_flags_bytes = src_dict_len.saturating_mul(size_of::<bool>());
+        if used_flags_bytes > 0 {
+            reservation.sync(used_flags_bytes)?;
+        }
         let mut arena_needed = 0usize;
-        let mut used_dict_slots = vec![false; table.dicts.dicts().len()];
+        let mut used_dict_slots = vec![false; src_dict_len];
         for (i, &slot) in winning_slots.iter().enumerate() {
             if (i & CANCEL_POLL_MASK) == 0 {
                 check_cancelled(cancel)?;
@@ -4256,21 +4381,28 @@ impl WinningRows {
             .iter()
             .map(|c| n.saturating_mul(c.elem_bytes()))
             .sum();
+        let mut dicts = IndexedDictRegistry::default();
+        let dict_growth = dicts.estimate_growth_bytes(dict_count);
+        let slot_map_bytes = src_dict_len.saturating_mul(size_of::<u32>());
         let est_bytes = n
             .saturating_mul(size_of::<u64>())
             .saturating_add(col_vec_bytes)
             .saturating_add(arena_needed)
-            .saturating_add(dict_count.saturating_mul(size_of::<DictValuesSlice>()));
-        let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass2_winners", pool);
-        reservation.sync_exact(est_bytes)?;
+            .saturating_add(dict_growth)
+            .saturating_add(used_flags_bytes)
+            .saturating_add(slot_map_bytes);
+        reservation.sync(est_bytes)?;
 
-        let mut dicts = DictRegistry::default();
-        let mut dict_slot_map = vec![0u32; table.dicts.dicts().len()];
+        let mut dict_slot_map = vec![0u32; src_dict_len];
         for (src_idx, &used) in used_dict_slots.iter().enumerate() {
+            if (src_idx & DICT_CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
             if used {
                 dict_slot_map[src_idx] = dicts.register(table.dicts.dicts()[src_idx].clone());
             }
         }
+        drop(used_dict_slots);
 
         let mut cols: Vec<CompactKeyCol> = table
             .cols
@@ -4288,6 +4420,7 @@ impl WinningRows {
             }
             counts.push(acc.lo);
         }
+        drop(dict_slot_map);
         let actual: usize = cols
             .iter()
             .map(CompactKeyCol::allocated_bytes)
@@ -4309,6 +4442,11 @@ impl WinningRows {
     /// into a single [`WinningRows`] (used when a bounded owner partition split
     /// into sub-partitions and reduces their winners back to `<= retention`).
     ///
+    /// Imports ONLY dictionaries actually referenced by the selected winning
+    /// rows using O(1) pointer-keyed deduplication, pre-admitting all temporary
+    /// remap buffers and retained dictionary entries before allocation and
+    /// polling `cancel` cooperatively.
+    ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
@@ -4322,8 +4460,12 @@ impl WinningRows {
     ) -> DataFusionResult<Self> {
         let n = refs.len();
         let num_cols = parts.first().map_or(0, |p| p.cols.len());
+        let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass2_winners", pool);
+
+        // Pass 1: measure arena bytes and collect ONLY `(part_idx, dict_slot)`
+        // pairs actually referenced by selected winning rows.
         let mut arena_needed = 0usize;
-        let mut dict_est_slots = 0usize;
+        let mut raw_ref_count = 0usize;
         for (i, &(p_idx, row_idx)) in refs.iter().enumerate() {
             if (i & CANCEL_POLL_MASK) == 0 {
                 check_cancelled(cancel)?;
@@ -4335,23 +4477,57 @@ impl WinningRows {
                 if let CompactKeyCol::Bytes(v) = col
                     && matches!(v[row_idx], Some(CompactBytesKey::Dict { .. }))
                 {
-                    dict_est_slots = dict_est_slots.saturating_add(1);
+                    raw_ref_count = raw_ref_count.saturating_add(1);
                 }
             }
         }
+
+        // Pre-admit output vectors, arena, referenced dictionary registry, and
+        // temporary sparse remap table BEFORE allocating any of them.
         let col_vec_bytes: usize = parts.first().map_or(0, |p| {
             p.cols
                 .iter()
                 .map(|c| n.saturating_mul(c.elem_bytes()))
                 .sum()
         });
+        let mut dicts = IndexedDictRegistry::default();
+        let dict_growth = dicts.estimate_growth_bytes(raw_ref_count);
+        let remap_cap = if raw_ref_count == 0 {
+            0
+        } else {
+            raw_ref_count.saturating_mul(2).next_power_of_two().max(8)
+        };
+        let remap_bytes = remap_cap.saturating_mul(size_of::<((usize, u32), u32)>() + 1);
         let est_bytes = n
             .saturating_mul(size_of::<u64>())
             .saturating_add(col_vec_bytes)
             .saturating_add(arena_needed)
-            .saturating_add(dict_est_slots.saturating_mul(size_of::<DictValuesSlice>()));
-        let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass2_winners", pool);
-        reservation.sync_exact(est_bytes)?;
+            .saturating_add(dict_growth)
+            .saturating_add(remap_bytes);
+        reservation.sync(est_bytes)?;
+
+        let mut remap: HashMap<(usize, u32), u32> = HashMap::with_capacity(raw_ref_count);
+        let mut registered = 0usize;
+        for (i, &(p_idx, row_idx)) in refs.iter().enumerate() {
+            if (i & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            let part = &parts[p_idx];
+            for col in &part.cols {
+                if let CompactKeyCol::Bytes(v) = col
+                    && let Some(CompactBytesKey::Dict { dict_slot, .. }) = v[row_idx]
+                    && let std::collections::hash_map::Entry::Vacant(e) =
+                        remap.entry((p_idx, dict_slot))
+                {
+                    if (registered & DICT_CANCEL_POLL_MASK) == 0 {
+                        check_cancelled(cancel)?;
+                    }
+                    let dst_slot = dicts.register(part.dicts.get(dict_slot).clone());
+                    e.insert(dst_slot);
+                    registered = registered.saturating_add(1);
+                }
+            }
+        }
 
         let mut cols: Vec<CompactKeyCol> = if let Some(first) = parts.first() {
             first
@@ -4364,31 +4540,54 @@ impl WinningRows {
         };
         let mut counts = Vec::with_capacity(n);
         let mut arena = StringArena::with_capacity(arena_needed);
-        let mut dicts = DictRegistry::default();
-        let mut part_slot_maps: Vec<Vec<u32>> = Vec::with_capacity(parts.len());
-        for part in parts {
-            let mut sm = Vec::with_capacity(part.dicts.dicts().len());
-            for d in part.dicts.dicts() {
-                sm.push(dicts.register(d.clone()));
-            }
-            part_slot_maps.push(sm);
-        }
         for (i, &(p_idx, row_idx)) in refs.iter().enumerate() {
             if (i & CANCEL_POLL_MASK) == 0 {
                 check_cancelled(cancel)?;
             }
             let part = &parts[p_idx];
             for (dst_col, src_col) in cols.iter_mut().zip(&part.cols) {
-                dst_col.push_from_other(
-                    &mut arena,
-                    src_col,
-                    row_idx,
-                    &part.arena,
-                    &part_slot_maps[p_idx],
-                )?;
+                match (dst_col, src_col) {
+                    (CompactKeyCol::Int64(dst), CompactKeyCol::Int64(src)) => {
+                        dst.push(src[row_idx]);
+                    }
+                    (CompactKeyCol::UInt64(dst), CompactKeyCol::UInt64(src)) => {
+                        dst.push(src[row_idx]);
+                    }
+                    (CompactKeyCol::Bool(dst), CompactKeyCol::Bool(src)) => {
+                        dst.push(src[row_idx]);
+                    }
+                    (CompactKeyCol::Bytes(dst), CompactKeyCol::Bytes(src)) => match src[row_idx] {
+                        None => dst.push(None),
+                        Some(CompactBytesKey::Arena(k)) => {
+                            let mut buf = [0u8; INLINE_STR_MAX];
+                            let bytes = k.as_bytes(&part.arena, &mut buf);
+                            dst.push(Some(CompactBytesKey::Arena(
+                                HashedStringKey::from_bytes_with_hash(bytes, k.hash(), &mut arena),
+                            )));
+                        }
+                        Some(CompactBytesKey::Dict {
+                            hash,
+                            dict_slot,
+                            code,
+                        }) => {
+                            let mapped = remap[&(p_idx, dict_slot)];
+                            dst.push(Some(CompactBytesKey::Dict {
+                                hash,
+                                dict_slot: mapped,
+                                code,
+                            }));
+                        }
+                    },
+                    _ => {
+                        return Err(DataFusionError::Internal(
+                            "winning rows compaction column type mismatch".to_owned(),
+                        ));
+                    }
+                }
             }
             counts.push(part.counts[row_idx]);
         }
+        drop(remap);
         let actual: usize = cols
             .iter()
             .map(CompactKeyCol::allocated_bytes)
@@ -4706,17 +4905,23 @@ struct BoundedOwnerSplitCtx<'a> {
     out_winners: Vec<WinningRows>,
     split_count: usize,
     max_observed_groups: usize,
+    /// Test-only hook invoked once a recursive sub-partition (`split_depth >= 1`)
+    /// has merged entries into a live bounded table (with live reservation held).
+    #[cfg(test)]
+    on_subpartition_live: Option<&'a dyn Fn(u8, usize)>,
 }
 
 /// Folds `ctx.shards` for recursive hash-bit sub-partition `(split_depth,
 /// split_path)` into a bounded [`CompositeGroupTable`] (`<= owner_group_limit`
-/// groups). When the sub-partition overflows `owner_group_limit` and
-/// `split_depth < MAX_OWNER_SPLIT_DEPTH`, drops the partial table immediately
-/// and recursively splits 8-way on the next 3 hash bits.
+/// groups). When the sub-partition overflows `owner_group_limit`, drops the
+/// partial table immediately and recursively splits 8-way on the next 3 hash
+/// bits; returns [`DataFusionError::ResourcesExhausted`] if
+/// [`MAX_OWNER_SPLIT_DEPTH`] is exhausted while still exceeding the ceiling.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+/// Returns [`DataFusionError`] on cancellation, max-depth owner-bound
+/// exhaustion, or memory exhaustion.
 fn fold_bounded_owner_subpartition(
     ctx: &mut BoundedOwnerSplitCtx<'_>,
     split_depth: u8,
@@ -4724,11 +4929,7 @@ fn fold_bounded_owner_subpartition(
 ) -> DataFusionResult<()> {
     check_cancelled(Some(ctx.cancel))?;
     let mut dst = CompositeGroupTable::try_new(&ctx.spec.group_scan_cols, ctx.pool)?;
-    let enforce_limit = if split_depth < MAX_OWNER_SPLIT_DEPTH {
-        ctx.owner_group_limit.max(1)
-    } else {
-        usize::MAX
-    };
+    let enforce_limit = ctx.owner_group_limit.max(1);
     let mut overflowed = false;
     for src in ctx.shards {
         if src.is_empty() {
@@ -4747,14 +4948,27 @@ fn fold_bounded_owner_subpartition(
     }
     if overflowed {
         // Release the partial table and its reservation immediately before
-        // recursing into 8 disjoint hash-bit sub-partitions.
+        // recursing into 8 disjoint hash-bit sub-partitions or failing closed.
         drop(dst);
+        if split_depth >= MAX_OWNER_SPLIT_DEPTH {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "Pass-2 bounded owner merge exhausted max split depth ({MAX_OWNER_SPLIT_DEPTH}) \
+                 while exceeding owner group ceiling ({enforce_limit})"
+            )));
+        }
         ctx.split_count = ctx.split_count.saturating_add(1);
         for sub in 0..OWNER_SPLIT_FANOUT {
             let next_path = (split_path << 3) | (sub as u64);
             fold_bounded_owner_subpartition(ctx, split_depth + 1, next_path)?;
         }
         return Ok(());
+    }
+    #[cfg(test)]
+    if split_depth >= 1
+        && !dst.is_empty()
+        && let Some(hook) = ctx.on_subpartition_live
+    {
+        hook(split_depth, dst.len());
     }
     ctx.max_observed_groups = ctx.max_observed_groups.max(dst.len());
     if let Some(w) = extract_table_winners(dst, ctx.spec, ctx.pool, ctx.cancel)? {
@@ -4898,6 +5112,8 @@ fn finalize_pass2_owner_partition_with_limit(
         out_winners: Vec::new(),
         split_count: 0,
         max_observed_groups: 0,
+        #[cfg(test)]
+        on_subpartition_live: None,
     };
     fold_bounded_owner_subpartition(&mut split_ctx, 0, 0)?;
     let BoundedOwnerSplitCtx {
@@ -4941,7 +5157,7 @@ fn finalize_pass2_owner_partition(
 fn borrowed_col_sort_val<'a>(
     col: &'a CompactKeyCol,
     arena: &'a StringArena,
-    dicts: &'a DictRegistry,
+    dicts: &'a IndexedDictRegistry,
     slot: usize,
     inline_buf: &'a mut [u8; INLINE_STR_MAX],
 ) -> BorrowedSortVal<'a> {
@@ -5379,7 +5595,7 @@ fn consume_pass2_scan_batch(
                         let arrow_codes = target_codes
                             .execute_arrow(None, bctx.ctx)
                             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                        let dict_slot = bctx.shards.worker_dicts.register(dict_slice);
+                        let dict_slot = bctx.shards.register_worker_dict(dict_slice)?;
                         col_inputs.push(Pass2ColData::Dict {
                             codes: arrow_codes,
                             dict_slot,
@@ -6006,7 +6222,7 @@ fn extract_dict_code_u32(codes: &dyn Array, row: usize) -> DataFusionResult<Opti
 #[inline]
 fn extract_pass2_col_val<'a>(
     col: &'a Pass2ColData,
-    worker_dicts: &'a DictRegistry,
+    worker_dicts: &'a IndexedDictRegistry,
     row: usize,
 ) -> DataFusionResult<BorrowedKeyVal<'a>> {
     match col {
@@ -9518,7 +9734,7 @@ mod tests {
         .expect("admission spec");
 
         let cancel = CancellationToken::new();
-        let mut total_owner_hashes = 0usize;
+        let actual_hash_invocations = AtomicUsize::new(0);
         let mut total_repeated = 0usize;
         for bufs in buckets {
             if bufs.is_empty() {
@@ -9528,16 +9744,19 @@ mod tests {
                 bufs,
                 admission_spec,
                 &pool,
-                |v: i64| mix_u64(v.cast_unsigned()),
+                |v: i64| {
+                    actual_hash_invocations.fetch_add(1, AtomicOrdering::Relaxed);
+                    mix_u64(v.cast_unsigned())
+                },
                 &cancel,
             )
             .expect("owner fold");
-            total_owner_hashes += out.owner_hash_calls;
             total_repeated += out.repeated.len();
         }
         assert_eq!(
-            total_owner_hashes, total_scattered_runs,
-            "partition owner must hash each scattered run exactly once"
+            actual_hash_invocations.load(AtomicOrdering::Relaxed),
+            total_scattered_runs,
+            "partition owner must invoke mix_u64 strictly once per scattered run (zero resize recomputation)"
         );
         assert_eq!(total_repeated, 4 * 12);
         assert_eq!(pool.reserved(), 0);
@@ -9603,7 +9822,13 @@ mod tests {
 
         let group_scan_cols = vec![(0, DataType::Int64), (1, DataType::Utf8)];
         let mut w1 = Pass2WorkerShards::try_new(&group_scan_cols, 1, &pool).expect("w1");
-        let slot1 = w1.worker_dicts.register(resolved1.clone());
+        let slot1 = w1
+            .register_worker_dict(resolved1.clone())
+            .expect("register worker dict 1");
+        assert!(
+            w1.worker_dict_reservation.reserved() > 0,
+            "worker_dicts registration must be accounted on worker_dict_reservation"
+        );
         let scalar_arr1: ArrayRef = Arc::new(Int64Array::from(vec![10, 10, 20, 10, 20]));
         let codes_arrow1: ArrayRef = Arc::new(UInt32Array::from(vec![0, 0, 1, 0, 1]));
         let cols1 = vec![
@@ -9645,7 +9870,9 @@ mod tests {
             reservation: None,
         }));
         let mut w2 = Pass2WorkerShards::try_new(&group_scan_cols, 1, &pool).expect("w2");
-        let slot2 = w2.worker_dicts.register(DictValuesSlice::Flat(retained2));
+        let slot2 = w2
+            .register_worker_dict(DictValuesSlice::Flat(retained2))
+            .expect("register worker dict 2");
         let scalar_arr2: ArrayRef = Arc::new(Int64Array::from(vec![10, 30]));
         let codes_arrow2: ArrayRef = Arc::new(UInt32Array::from(vec![0, 1]));
         let cols2 = vec![
@@ -9845,52 +10072,164 @@ mod tests {
         drop(winners);
         assert_eq!(pool.reserved(), 0);
 
-        // 3. Live OOM during bounded owner split settles pool to 0.
-        let oom_pool_cap = 4 * 1024 * 1024usize;
-        let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(oom_pool_cap));
-        let oom_shards = build_two_shards(&oom_pool);
-        let live_before_merge = oom_pool.reserved();
-        assert!(live_before_merge > 0);
-        // Shrink available headroom by pinning a reservation so the split table
-        // hits OOM mid-merge.
-        let mut pin = FusedReservation::new("oom_pin", &oom_pool);
-        let remaining = oom_pool_cap.saturating_sub(live_before_merge);
-        pin.sync_exact(remaining.saturating_sub(512))
-            .expect("pin headroom");
-        let oom_err =
-            finalize_pass2_owner_partition_with_limit(oom_shards, &spec, &oom_pool, &cancel, 32)
-                .err()
-                .expect("tight pool must fail bounded split with OOM");
-        assert!(
-            matches!(oom_err, DataFusionError::ResourcesExhausted(_)),
-            "expected ResourcesExhausted, got {oom_err}"
-        );
-        drop(pin);
-        assert_eq!(
-            oom_pool.reserved(),
-            0,
-            "bounded owner split OOM must settle pool to 0"
-        );
+        // 3. Live mid-split boundary OOM: enough headroom to pass depth-0
+        //    overflow and enter `split_depth >= 1`, then fail right on the next
+        //    sub-partition table allocation and settle `oom_pool.reserved() == 0`.
+        {
+            let oom_pool_cap = 8 * 1024 * 1024usize;
+            let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(oom_pool_cap));
+            let oom_shards = build_two_shards(&oom_pool);
+            let shards_bytes = oom_pool.reserved();
+            assert!(shards_bytes > 0);
+            let split_entered = std::sync::atomic::AtomicBool::new(false);
+            let pin_cell = std::sync::Mutex::new(FusedReservation::new("mid_split_pin", &oom_pool));
+            let hook = |depth: u8, groups: usize| {
+                assert!(depth >= 1 && groups > 0);
+                if !split_entered.swap(true, AtomicOrdering::AcqRel) {
+                    let used = oom_pool.reserved();
+                    assert!(
+                        used > shards_bytes,
+                        "sub-partition must hold live reservation before OOM trigger"
+                    );
+                    let remaining = oom_pool_cap.saturating_sub(used);
+                    let mut guard = pin_cell.lock().expect("pin lock");
+                    guard
+                        .sync_exact(remaining.saturating_sub(64))
+                        .expect("pin remaining headroom mid-split");
+                }
+            };
+            let mut oom_ctx = BoundedOwnerSplitCtx {
+                shards: &oom_shards,
+                spec: &spec,
+                pool: &oom_pool,
+                cancel: &cancel,
+                owner_group_limit: 32,
+                out_winners: Vec::new(),
+                split_count: 0,
+                max_observed_groups: 0,
+                on_subpartition_live: Some(&hook),
+            };
+            let oom_err = fold_bounded_owner_subpartition(&mut oom_ctx, 0, 0)
+                .expect_err("mid-split boundary OOM must return Err");
+            assert!(
+                split_entered.load(AtomicOrdering::Acquire) && oom_ctx.split_count > 0,
+                "OOM must occur strictly AFTER entering recursive splitting"
+            );
+            assert!(
+                matches!(oom_err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got {oom_err}"
+            );
+            drop(oom_ctx);
+            drop(oom_shards);
+            drop(pin_cell);
+            assert_eq!(
+                oom_pool.reserved(),
+                0,
+                "mid-split boundary OOM must settle pool to 0"
+            );
+        }
 
-        // 4. Live cancellation during bounded owner split settles pool to 0.
-        let cancel_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-        let cancel_shards = build_two_shards(&cancel_pool);
-        let pre_cancelled = CancellationToken::new();
-        pre_cancelled.cancel();
-        let cancel_err = finalize_pass2_owner_partition_with_limit(
-            cancel_shards,
-            &spec,
-            &cancel_pool,
-            &pre_cancelled,
-            32,
-        )
-        .err()
-        .expect("cancelled bounded split must return error");
-        assert!(cancel_err.to_string().contains("cancelled"));
-        assert_eq!(
-            cancel_pool.reserved(),
-            0,
-            "cancelled bounded owner split must settle pool to 0"
-        );
+        // 4. Live mid-split cancellation: token is NOT cancelled before start;
+        //    it cancels ONLY after `split_depth >= 1` holds live sub-partition
+        //    reservations, aborting remaining sub-partitions and settling to 0.
+        {
+            let cancel_pool: Arc<dyn MemoryPool> =
+                Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+            let cancel_shards = build_two_shards(&cancel_pool);
+            let shards_bytes = cancel_pool.reserved();
+            let live_cancel = CancellationToken::new();
+            let hook_fired = std::sync::atomic::AtomicBool::new(false);
+            let hook = |depth: u8, groups: usize| {
+                assert!(depth >= 1 && groups > 0);
+                assert!(
+                    cancel_pool.reserved() > shards_bytes,
+                    "sub-partition must hold live reservation at cancellation point"
+                );
+                hook_fired.store(true, AtomicOrdering::Release);
+                live_cancel.cancel();
+            };
+            let mut cancel_ctx = BoundedOwnerSplitCtx {
+                shards: &cancel_shards,
+                spec: &spec,
+                pool: &cancel_pool,
+                cancel: &live_cancel,
+                owner_group_limit: 32,
+                out_winners: Vec::new(),
+                split_count: 0,
+                max_observed_groups: 0,
+                on_subpartition_live: Some(&hook),
+            };
+            let cancel_err = fold_bounded_owner_subpartition(&mut cancel_ctx, 0, 0)
+                .expect_err("mid-split cancellation must return Err");
+            assert!(
+                hook_fired.load(AtomicOrdering::Acquire) && cancel_ctx.split_count > 0,
+                "cancellation must trigger strictly mid-split"
+            );
+            assert!(cancel_err.to_string().contains("cancelled"));
+            drop(cancel_ctx);
+            drop(cancel_shards);
+            assert_eq!(
+                cancel_pool.reserved(),
+                0,
+                "mid-split cancellation must settle pool to 0"
+            );
+        }
+
+        // 5. Strict owner ceiling at MAX_OWNER_SPLIT_DEPTH fails closed with
+        //    ResourcesExhausted (never substitutes usize::MAX) and settles to 0.
+        {
+            let max_depth_pool: Arc<dyn MemoryPool> =
+                Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+            let mut colliding = CompositeGroupTable::try_new(&group_scan_cols, &max_depth_pool)
+                .expect("colliding shard");
+            // Insert two distinct groups sharing `hash = 0` so both match
+            // `split_path = 0` at `MAX_OWNER_SPLIT_DEPTH`, forcing overflow on
+            // the 1-group ceiling.
+            colliding
+                .add_group_with_hash(
+                    &[
+                        BorrowedKeyVal::Int64(1),
+                        BorrowedKeyVal::Bytes(b"url_a"),
+                        BorrowedKeyVal::Bytes(b"phrase_a"),
+                    ],
+                    None,
+                    0,
+                    1,
+                )
+                .expect("add group 1");
+            colliding
+                .add_group_with_hash(
+                    &[
+                        BorrowedKeyVal::Int64(2),
+                        BorrowedKeyVal::Bytes(b"url_b"),
+                        BorrowedKeyVal::Bytes(b"phrase_b"),
+                    ],
+                    None,
+                    0,
+                    1,
+                )
+                .expect("add group 2");
+            let max_depth_shards = vec![colliding];
+            let mut md_ctx = BoundedOwnerSplitCtx {
+                shards: &max_depth_shards,
+                spec: &spec,
+                pool: &max_depth_pool,
+                cancel: &cancel,
+                owner_group_limit: 1,
+                out_winners: Vec::new(),
+                split_count: 0,
+                max_observed_groups: 0,
+                on_subpartition_live: None,
+            };
+            let md_err = fold_bounded_owner_subpartition(&mut md_ctx, MAX_OWNER_SPLIT_DEPTH, 0)
+                .expect_err("overflow at MAX_OWNER_SPLIT_DEPTH must fail closed");
+            assert!(
+                matches!(md_err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted at max split depth, got {md_err}"
+            );
+            drop(md_ctx);
+            drop(max_depth_shards);
+            assert_eq!(max_depth_pool.reserved(), 0);
+        }
     }
 }

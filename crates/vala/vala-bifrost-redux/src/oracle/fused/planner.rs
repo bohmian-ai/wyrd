@@ -54,7 +54,7 @@ use super::distinct::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, Rider
 use super::distinct_exec::{FusedDistinctRidersExec, FusedDistinctRidersSpec};
 use super::grouped_exec::{FusedDictGroupExec, FusedDictGroupSpec};
 use super::keys::is_supported_group_key_type;
-use super::merge::RiderKind;
+use super::merge::{DistinctTopKOrderBy, DistinctTopKSpec, RiderKind};
 use super::spec::{AggregateOutputMode, FusedScalarSpec, ScalarAggKind};
 use super::top_k_scan::VortexTopKScanExec;
 use super::two_pass_exec::{
@@ -118,6 +118,12 @@ fn rewrite_fused_plans(
         // over a fused dictionary-group aggregate materializes only `<= N`
         // winning output strings while keeping the outer `SortExec` intact.
         if let Some(rewritten) = try_push_dict_group_top_k(&node) {
+            return rewritten;
+        }
+        // Journey 3.4 Top-K pushdown: `SortExec(ORDER BY distinct_or_rider, fetch=N)`
+        // over a fused distinct+riders aggregate prunes each completed hash
+        // partition into a bounded Top-K heap and emits only `<= N` winning rows.
+        if let Some(rewritten) = try_push_distinct_top_k(&node) {
             return rewritten;
         }
     }
@@ -683,6 +689,132 @@ fn try_push_dict_group_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Ex
         Arc::new(dict_exec.with_top_k_cloned(Some(DictTopKSpec {
             limit,
             count_agg_idx,
+            key_tie_break,
+        })));
+    let new_sort_child = if let Some(proj_plan) = between_proj {
+        proj_plan
+            .replace_children(
+                vec![bounded],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .ok()?
+    } else {
+        bounded
+    };
+    node.clone()
+        .replace_children(
+            vec![new_sort_child],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .ok()
+}
+
+/// Pushes `SortExec(ORDER BY distinct_count_or_rider [DESC|ASC], fetch = N)`
+/// into an eligible [`FusedDistinctRidersExec`] (`Single` or `Final` mode only,
+/// never `Partial`) so each completed hash partition reduces immediately into a
+/// bounded Top-K heap and only `<= N` winning rows are materialized.
+///
+/// Traverses optional exchange nodes and an optional pure `Column`/`Literal`
+/// `ProjectionExec` between `SortExec` and `AggregateExec`, keeping the outer
+/// `ProjectionExec` and `SortExec` intact so `OFFSET`, tie-ordering, and schema
+/// contracts remain unchanged.
+fn try_push_distinct_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    let sort = node.downcast_ref::<SortExec>()?;
+    let limit = sort.fetch()?;
+    if limit == 0 {
+        return None;
+    }
+
+    let sort_exprs = sort.expr();
+    if sort_exprs.is_empty() || sort_exprs.len() > 2 {
+        return None;
+    }
+
+    let after_sort_exchange = peel_exchange(sort.input());
+    let (between_proj, agg_candidate) =
+        if let Some(proj) = after_sort_exchange.downcast_ref::<ProjectionExec>() {
+            let is_pure_col_or_lit = proj.expr().iter().all(|pe| {
+                let expr_any = pe.expr.as_ref() as &dyn Any;
+                expr_any.downcast_ref::<Column>().is_some()
+                    || expr_any.downcast_ref::<Literal>().is_some()
+            });
+            if !is_pure_col_or_lit {
+                return None;
+            }
+            (
+                Some(Arc::clone(after_sort_exchange)),
+                peel_exchange(proj.input()),
+            )
+        } else {
+            (None, after_sort_exchange)
+        };
+
+    let map_sort_col_to_agg = |sort_col_idx: usize| -> Option<usize> {
+        match &between_proj {
+            Some(proj_plan) => {
+                let proj = proj_plan.downcast_ref::<ProjectionExec>()?;
+                let proj_expr = proj.expr().get(sort_col_idx)?;
+                (proj_expr.expr.as_ref() as &dyn Any)
+                    .downcast_ref::<Column>()
+                    .map(Column::index)
+            }
+            None => Some(sort_col_idx),
+        }
+    };
+
+    let agg = agg_candidate.downcast_ref::<AggregateExec>()?;
+    let fused = try_fuse_distinct_riders_aggregate(agg, false)?;
+    let distinct_exec = fused.downcast_ref::<FusedDistinctRidersExec>()?;
+    let spec = distinct_exec.spec();
+    if !matches!(
+        spec.distinct_spec.output_mode,
+        AggregateOutputMode::Single | AggregateOutputMode::Final
+    ) {
+        return None;
+    }
+    spec.distinct_spec.group_col.as_ref()?;
+
+    let primary = sort_exprs.first();
+    let primary_sort_col = (primary.expr.as_ref() as &dyn Any)
+        .downcast_ref::<Column>()?
+        .index();
+    let primary_agg_col = map_sort_col_to_agg(primary_sort_col)?;
+    let primary_raw_col = *spec.output_col_remap.get(primary_agg_col)?;
+    if primary_raw_col == 0 {
+        return None;
+    }
+    let num_distincts = spec.distinct_spec.distincts.len();
+    let order_by = if primary_raw_col <= num_distincts {
+        DistinctTopKOrderBy::DistinctCount(primary_raw_col - 1)
+    } else {
+        let rider_idx = primary_raw_col - 1 - num_distincts;
+        if rider_idx >= spec.distinct_spec.riders.len() {
+            return None;
+        }
+        DistinctTopKOrderBy::Rider(rider_idx)
+    };
+
+    let key_tie_break = if let Some(sec) = sort_exprs.get(1) {
+        let sec_sort_col = (sec.expr.as_ref() as &dyn Any)
+            .downcast_ref::<Column>()?
+            .index();
+        let sec_agg_col = map_sort_col_to_agg(sec_sort_col)?;
+        let sec_raw_col = *spec.output_col_remap.get(sec_agg_col)?;
+        if sec_raw_col != 0 {
+            return None;
+        }
+        Some((sec.options.descending, sec.options.nulls_first))
+    } else {
+        None
+    };
+
+    let bounded: Arc<dyn ExecutionPlan> =
+        Arc::new(distinct_exec.with_top_k_cloned(Some(DistinctTopKSpec {
+            limit,
+            offset: 0,
+            order_by,
+            descending: primary.options.descending,
+            nulls_first: primary.options.nulls_first,
             key_tie_break,
         })));
     let new_sort_child = if let Some(proj_plan) = between_proj {

@@ -1594,6 +1594,81 @@ mod tests {
 
     #[test]
     fn compact_admit_set_pre_admits_before_alloc_and_releases_on_drop() {
+        /// Fixed-limit memory pool whose `try_grow` refusal returns an empty
+        /// `ResourcesExhausted` error with zero heap allocations, isolating
+        /// table/prefilter allocations under `count_thread_allocations`.
+        #[derive(Debug)]
+        struct ZeroAllocLimitPool {
+            limit: usize,
+            reserved: std::sync::atomic::AtomicUsize,
+        }
+
+        impl ZeroAllocLimitPool {
+            fn new(limit: usize) -> Self {
+                Self {
+                    limit,
+                    reserved: std::sync::atomic::AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl std::fmt::Display for ZeroAllocLimitPool {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "ZeroAllocLimitPool(limit={})", self.limit)
+            }
+        }
+
+        impl MemoryPool for ZeroAllocLimitPool {
+            fn name(&self) -> &'static str {
+                "ZeroAllocLimitPool"
+            }
+
+            fn grow(
+                &self,
+                _reservation: &datafusion::execution::memory_pool::MemoryReservation,
+                additional: usize,
+            ) {
+                self.reserved.fetch_add(additional, AtomicOrdering::SeqCst);
+            }
+
+            fn shrink(
+                &self,
+                _reservation: &datafusion::execution::memory_pool::MemoryReservation,
+                shrink: usize,
+            ) {
+                self.reserved.fetch_sub(shrink, AtomicOrdering::SeqCst);
+            }
+
+            fn try_grow(
+                &self,
+                _reservation: &datafusion::execution::memory_pool::MemoryReservation,
+                additional: usize,
+            ) -> DataFusionResult<()> {
+                let mut cur = self.reserved.load(AtomicOrdering::SeqCst);
+                loop {
+                    let Some(next) = cur.checked_add(additional) else {
+                        return Err(DataFusionError::ResourcesExhausted(String::new()));
+                    };
+                    if next > self.limit {
+                        return Err(DataFusionError::ResourcesExhausted(String::new()));
+                    }
+                    match self.reserved.compare_exchange_weak(
+                        cur,
+                        next,
+                        AtomicOrdering::SeqCst,
+                        AtomicOrdering::SeqCst,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+
+            fn reserved(&self) -> usize {
+                self.reserved.load(AtomicOrdering::SeqCst)
+            }
+        }
+
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
         {
             let set = FlatU64AdmitSet::try_from_keys(
@@ -1650,19 +1725,63 @@ mod tests {
         }
         assert_eq!(pool.reserved(), 0);
 
-        // Tight pool (32 B) must fail pre-admission BEFORE allocating a 1-key FlatTagTable (~96 B).
-        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32));
-        let err = FlatU64AdmitSet::try_from_keys(
-            vec![1],
-            false,
-            0,
-            FusedReservation::new("test_tight_admit", &tight),
-            None,
-        )
-        .err()
-        .expect("32 B pool must refuse FlatU64AdmitSet pre-admission");
+        // Tight pool (32 B) must fail pre-admission BEFORE allocating
+        // FlatTagTable or TwoBitPrefilter storage (`refused_allocs == baseline`).
+        let tight_keys = vec![1_u64];
+        let est_bytes = tight_keys
+            .capacity()
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(estimate_flat_tag_table_bytes(tight_keys.len()))
+            .saturating_add(estimate_prefilter_bytes(tight_keys.len()));
+        let baseline_pool: Arc<dyn MemoryPool> = Arc::new(ZeroAllocLimitPool::new(32));
+        let mut baseline_res = FusedReservation::new("test_tight_admit", &baseline_pool);
+        let (baseline_out, baseline_refusal_allocs) =
+            crate::oracle::fused::test_support::count_thread_allocations(|| {
+                baseline_res.sync_exact(est_bytes)
+            });
+        assert!(matches!(
+            baseline_out,
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(baseline_refusal_allocs, 0);
+        drop(baseline_res);
+        assert_eq!(baseline_pool.reserved(), 0);
+
+        let tight: Arc<dyn MemoryPool> = Arc::new(ZeroAllocLimitPool::new(32));
+        let tight_res = FusedReservation::new("test_tight_admit", &tight);
+        let (refused_out, refused_allocs) =
+            crate::oracle::fused::test_support::count_thread_allocations(|| {
+                FlatU64AdmitSet::try_from_keys(tight_keys, false, 0, tight_res, None)
+            });
+        let err = refused_out
+            .err()
+            .expect("32 B pool must refuse FlatU64AdmitSet pre-admission");
         assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(
+            refused_allocs, baseline_refusal_allocs,
+            "refused FlatU64AdmitSet::try_from_keys must perform zero table/prefilter \
+             allocations beyond sync_exact refusal baseline (got {refused_allocs}, baseline {baseline_refusal_allocs})"
+        );
         assert_eq!(tight.reserved(), 0);
+
+        // Generous pool succeeds and allocates table + prefilter storage above
+        // the refusal baseline (proving allocation-count non-vacuity).
+        let generous: Arc<dyn MemoryPool> = Arc::new(ZeroAllocLimitPool::new(1024 * 1024));
+        let generous_keys: Vec<u64> = (0..64).collect();
+        let generous_res = FusedReservation::new("test_generous_admit", &generous);
+        let (generous_out, generous_allocs) =
+            crate::oracle::fused::test_support::count_thread_allocations(|| {
+                FlatU64AdmitSet::try_from_keys(generous_keys, false, 0, generous_res, None)
+            });
+        let generous_set = generous_out.expect("generous pool must admit FlatU64AdmitSet");
+        assert!(
+            generous_allocs > baseline_refusal_allocs,
+            "generous FlatU64AdmitSet::try_from_keys must allocate table/prefilter above \
+             refusal baseline (got {generous_allocs}, baseline {baseline_refusal_allocs})"
+        );
+        assert!(generous_set.is_admitted(42));
+        drop(generous_set);
+        assert_eq!(generous.reserved(), 0);
     }
 
     /// Verifies [`estimate_flat_tag_table_bytes`] matches DataFusion's exact

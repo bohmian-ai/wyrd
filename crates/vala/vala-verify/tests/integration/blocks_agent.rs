@@ -4699,10 +4699,15 @@ async fn bound_media_holds_only_its_guard_through_the_call() {
 /// [`AgentExecutor`] runs.
 #[derive(Default)]
 struct CapturingJournal {
+    /// Captured journal events in append order.
     events: Mutex<Vec<JournalEvent>>,
 }
 
 impl CapturingJournal {
+    /// Return a cloned snapshot of all recorded journal events.
+    ///
+    /// # Panics
+    /// Panics if the mutex is poisoned.
     fn snapshot(&self) -> Vec<JournalEvent> {
         self.events.lock().expect("unpoisoned").clone()
     }
@@ -4710,8 +4715,73 @@ impl CapturingJournal {
 
 #[async_trait]
 impl Journal for CapturingJournal {
+    /// Append `event` to the in-memory log.
+    ///
+    /// # Errors
+    /// Never fails.
     async fn append(&self, event: JournalEvent) -> Result<(), JournalError> {
         self.events.lock().expect("unpoisoned").push(event);
+        Ok(())
+    }
+}
+
+/// In-memory [`skald_agent::SessionMemory`] capturing session turns and
+/// compaction checkpoints across hosted [`AgentExecutor`] invocations.
+#[derive(Default)]
+struct CapturingSession {
+    /// Persisted turns keyed by session ID string.
+    sessions: Mutex<BTreeMap<String, Vec<skald_agent::SessionTurn>>>,
+}
+
+impl CapturingSession {
+    /// Return a snapshot of turns recorded for `session_id`.
+    ///
+    /// # Panics
+    /// Panics if the mutex is poisoned.
+    fn turns_for(&self, session_id: &str) -> Vec<skald_agent::SessionTurn> {
+        self.sessions
+            .lock()
+            .expect("unpoisoned")
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl skald_agent::SessionMemory for CapturingSession {
+    /// Return up to `limit` most recent turns persisted for `session_id`.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn recent(
+        &self,
+        session_id: &skald_agent::SessionId,
+        limit: usize,
+    ) -> Result<Vec<skald_agent::SessionTurn>, skald_agent::SessionError> {
+        let guard = self.sessions.lock().expect("unpoisoned");
+        let Some(turns) = guard.get(session_id.as_str()) else {
+            return Ok(Vec::new());
+        };
+        let start = turns.len().saturating_sub(limit);
+        Ok(turns[start..].to_vec())
+    }
+
+    /// Persist `turn` under `session_id`.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn append(
+        &self,
+        session_id: &skald_agent::SessionId,
+        turn: skald_agent::SessionTurn,
+    ) -> Result<(), skald_agent::SessionError> {
+        self.sessions
+            .lock()
+            .expect("unpoisoned")
+            .entry(session_id.as_str().to_owned())
+            .or_default()
+            .push(turn);
         Ok(())
     }
 }
@@ -4719,14 +4789,20 @@ impl Journal for CapturingJournal {
 /// Scripted [`Provider`] recording every normal and native compaction request
 /// sent through [`AgentExecutor`].
 struct CompactionProvider {
+    /// Provider name reported to the registry.
     name: ProviderName,
+    /// Queued scripted responses for normal model calls.
     calls: Mutex<VecDeque<Result<ProviderResponse, ProviderError>>>,
+    /// Queued scripted responses for native compaction calls.
     compactions: Mutex<VecDeque<Result<Option<NativeCompactionResult>, ProviderError>>>,
+    /// Recorded normal requests in dispatch order.
     seen_calls: Mutex<Vec<ProviderRequest>>,
+    /// Recorded native compaction requests in dispatch order.
     seen_compactions: Mutex<Vec<ProviderRequest>>,
 }
 
 impl CompactionProvider {
+    /// Create a scripted provider with queued `calls` and `compactions`.
     fn new(
         calls: impl IntoIterator<Item = Result<ProviderResponse, ProviderError>>,
         compactions: impl IntoIterator<Item = Result<Option<NativeCompactionResult>, ProviderError>>,
@@ -4740,10 +4816,18 @@ impl CompactionProvider {
         }
     }
 
+    /// Return all recorded normal model requests.
+    ///
+    /// # Panics
+    /// Panics if the mutex is poisoned.
     fn seen_calls(&self) -> Vec<ProviderRequest> {
         self.seen_calls.lock().expect("unpoisoned").clone()
     }
 
+    /// Return all recorded native compaction requests.
+    ///
+    /// # Panics
+    /// Panics if the mutex is poisoned.
     fn seen_compactions(&self) -> Vec<ProviderRequest> {
         self.seen_compactions.lock().expect("unpoisoned").clone()
     }
@@ -4751,6 +4835,10 @@ impl CompactionProvider {
 
 #[async_trait]
 impl Provider for CompactionProvider {
+    /// Record `request` and pop the next scripted normal response.
+    ///
+    /// # Errors
+    /// Returns the scripted [`ProviderError`] when queued.
     async fn send(&self, request: &ProviderRequest) -> Result<ProviderResponse, ProviderError> {
         self.seen_calls
             .lock()
@@ -4763,6 +4851,10 @@ impl Provider for CompactionProvider {
             .expect("scripted provider call")
     }
 
+    /// Refuse streaming; not exercised by compaction fixtures.
+    ///
+    /// # Errors
+    /// Always returns [`ProviderError::bad_request`].
     async fn stream(&self, _request: &ProviderRequest) -> Result<ProviderStream, ProviderError> {
         Err(ProviderError::bad_request(
             "test",
@@ -4770,10 +4862,15 @@ impl Provider for CompactionProvider {
         ))
     }
 
+    /// Return the configured provider name.
     fn name(&self) -> ProviderName {
         self.name.clone()
     }
 
+    /// Record `request` and pop the next scripted native compaction result.
+    ///
+    /// # Errors
+    /// Returns the scripted [`ProviderError`] when queued.
     async fn compact(
         &self,
         request: &ProviderRequest,
@@ -4793,27 +4890,36 @@ impl Provider for CompactionProvider {
 /// A `fs.read` double returning a large deterministic payload so the hosted
 /// tool loop crosses a small test `max_context_tokens` budget.
 struct LargeRead {
+    /// Payload text returned on every invocation.
     payload: String,
 }
 
 #[async_trait]
 impl AgentTool for LargeRead {
+    /// Return the built-in `fs.read` tool name.
     fn name(&self) -> &str {
         BuiltinTool::FsRead.as_str()
     }
 
+    /// Return a short tool description.
     fn description(&self) -> &'static str {
         "read a workspace file"
     }
 
+    /// Return a permissive object input schema.
     fn input_schema(&self) -> Value {
         json!({"type": "object"})
     }
 
+    /// Return a permissive object output schema.
     fn output_schema(&self) -> Value {
         json!({"type": "object"})
     }
 
+    /// Return the configured large payload attributed to `art-run-a`.
+    ///
+    /// # Errors
+    /// Never fails.
     async fn invoke(&self, _args: Value) -> Result<Value, ToolError> {
         Ok(json!({
             "artifact_id": "art-run-a",
@@ -4824,11 +4930,16 @@ impl AgentTool for LargeRead {
 
 /// Static toolset serving [`LargeRead`] through the hosted discovery controls.
 struct LargeReadToolset {
+    /// Payload text passed to [`LargeRead`].
     payload: String,
 }
 
 #[async_trait]
 impl AgentToolset for LargeReadToolset {
+    /// Open a tool session exposing [`LargeRead`].
+    ///
+    /// # Errors
+    /// Never fails.
     async fn open(
         &self,
         _id: &TaskId,
@@ -5080,7 +5191,7 @@ async fn hosted_agent_executor_compacts_natively_and_journals_events() {
         Arc::new(NoRegistry),
     )
     .with_toolset(Arc::new(LargeReadToolset {
-        payload: "evidence-token ".repeat(1_200),
+        payload: "evidence-token ".repeat(350),
     }))
     .with_journal(Arc::clone(&journal) as Arc<dyn Journal>);
 
@@ -5091,9 +5202,9 @@ async fn hosted_agent_executor_compacts_natively_and_journals_events() {
             tool_names: vec![BuiltinTool::FsRead.as_str().to_owned()],
             tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec {
-                max_context_tokens: Some(2_200),
+                max_context_tokens: Some(3_000),
                 context_overflow: Some(ContextOverflow::Compact),
-                compact_at_percent: Some(85),
+                compact_at_percent: Some(50),
                 ..AgentRunConfigSpec::default()
             },
             verified_by: Vec::new(),
@@ -5252,7 +5363,7 @@ async fn hosted_agent_executor_falls_back_to_summary_compaction_with_tools_disab
         Arc::new(NoRegistry),
     )
     .with_toolset(Arc::new(LargeReadToolset {
-        payload: "evidence-token ".repeat(1_200),
+        payload: "evidence-token ".repeat(350),
     }))
     .with_journal(Arc::clone(&journal) as Arc<dyn Journal>);
 
@@ -5263,9 +5374,9 @@ async fn hosted_agent_executor_falls_back_to_summary_compaction_with_tools_disab
             tool_names: vec![BuiltinTool::FsRead.as_str().to_owned()],
             tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec {
-                max_context_tokens: Some(2_200),
+                max_context_tokens: Some(3_000),
                 context_overflow: Some(ContextOverflow::Compact),
-                compact_at_percent: Some(85),
+                compact_at_percent: Some(50),
                 ..AgentRunConfigSpec::default()
             },
             verified_by: Vec::new(),
@@ -5318,4 +5429,183 @@ async fn hosted_agent_executor_falls_back_to_summary_compaction_with_tools_disab
     assert!(compacted.2.total_tokens() < compacted.1.total_tokens());
     let usage = compacted.3.expect("compaction usage recorded");
     assert_eq!(usage.input_tokens + usage.output_tokens, 748);
+}
+
+/// Hosted [`AgentExecutor`] with session persistence records native compaction
+/// checkpoints under the block's deterministic [`skald_agent::SessionId`] and
+/// replays the persisted continuation on a subsequent recovered invocation
+/// without replaying completed tool calls.
+///
+/// # Panics
+/// Panics when the first run fails to persist a compaction checkpoint or when
+/// the recovered run fails to replay the opaque compaction item.
+#[tokio::test]
+async fn hosted_agent_executor_persists_and_recovers_session_checkpoint() {
+    let prompt = openai_responses(
+        "gpt-test",
+        OpenAiResponsesOptions {
+            instructions: Some("Inspect evidence and return final status.".to_owned()),
+            messages: vec!["Inspect {{task}}".to_owned()],
+            settings: skald_spec::wire::openai_responses::OpenAiResponsesSettings {
+                max_output_tokens: Some(64),
+                ..Default::default()
+            },
+            ..OpenAiResponsesOptions::default()
+        },
+    )
+    .expect("responses prompt");
+
+    let session = Arc::new(CapturingSession::default());
+    let first_tool_call = ProviderResponse::OpenAiResponses(OpenAiResponsesResponse {
+        id: "resp_1".to_owned(),
+        object: "response".to_owned(),
+        model: "gpt-test".to_owned(),
+        status: "completed".to_owned(),
+        created_at: 0,
+        output: vec![OpenAiResponseItem::FunctionCall {
+            call_id: "call_read_1".to_owned(),
+            name: "wyrd_tool".to_owned(),
+            arguments: json!({"tool": "fs.read", "arguments": {}}).to_string(),
+        }],
+        usage: None,
+        previous_response_id: None,
+    });
+    let native_compaction = NativeCompactionResult {
+        continuation: vec![MessageNum::OpenAiResponses(vec![
+            OpenAiResponseItem::Compaction {
+                id: Some("cmp_persisted_1".to_owned()),
+                encrypted_content: "opaque-persisted-continuation".to_owned(),
+            },
+        ])],
+        usage: Some(TokenUsage {
+            input_tokens: 900,
+            output_tokens: 45,
+            ..Default::default()
+        }),
+    };
+    let phase1_answer = ProviderResponse::OpenAiResponses(OpenAiResponsesResponse {
+        id: "resp_2".to_owned(),
+        object: "response".to_owned(),
+        model: "gpt-test".to_owned(),
+        status: "completed".to_owned(),
+        created_at: 0,
+        output: vec![OpenAiResponseItem::Message {
+            role: "assistant".to_owned(),
+            content: vec![OpenAiResponseContentPart::OutputText {
+                text: "phase1-done".to_owned(),
+            }],
+        }],
+        usage: None,
+        previous_response_id: None,
+    });
+
+    let provider1 = Arc::new(CompactionProvider::new(
+        [Ok(first_tool_call), Ok(phase1_answer)],
+        [Ok(Some(native_compaction))],
+    ));
+    let mut registry1 = ProviderRegistry::new();
+    registry1.register(Arc::clone(&provider1) as Arc<dyn Provider>);
+    let executor1 = AgentExecutor::new(
+        Arc::new(registry1),
+        Arc::new(NoRegistry),
+        Arc::new(NoRegistry),
+    )
+    .with_toolset(Arc::new(LargeReadToolset {
+        payload: "evidence-token ".repeat(1_200),
+    }))
+    .with_session(
+        Arc::clone(&session) as Arc<dyn skald_agent::SessionMemory>,
+        "exec-42",
+    );
+
+    let call = AgentCall {
+        agent: InlineableRef::Inline(Box::new(AgentSpec {
+            prompt: InlineableRef::Inline(Box::new(prompt.into_native())),
+            execution_route: ExecutionRoute::Native {},
+            tool_names: vec![BuiltinTool::FsRead.as_str().to_owned()],
+            tool_sources: Vec::new(),
+            run_config: AgentRunConfigSpec {
+                max_context_tokens: Some(2_200),
+                context_overflow: Some(ContextOverflow::Compact),
+                compact_at_percent: Some(85),
+                ..AgentRunConfigSpec::default()
+            },
+            verified_by: Vec::new(),
+        })),
+        inputs: BTreeMap::new(),
+        workspace: BTreeMap::new(),
+    };
+    let inputs = BTreeMap::from([(
+        "task".to_owned(),
+        CallInput {
+            value: CallValue::Json(json!("Run A plot and table").into()),
+            sources: BTreeSet::new(),
+        },
+    )]);
+
+    let out1 = step(&executor1, &call, inputs.clone())
+        .await
+        .expect("phase 1 succeeds and persists checkpoint");
+    assert_eq!(out1.output, json!("phase1-done"));
+    let persisted = session.turns_for("exec-42:step:summarize:-:-");
+    assert!(
+        persisted.iter().any(|turn| turn.compaction.is_some()),
+        "AgentExecutor must persist compaction checkpoint under block session id"
+    );
+
+    // Phase 2: fresh executor sharing the same session store and scope resumes
+    // from the persisted compaction checkpoint.
+    let phase2_answer = ProviderResponse::OpenAiResponses(OpenAiResponsesResponse {
+        id: "resp_3".to_owned(),
+        object: "response".to_owned(),
+        model: "gpt-test".to_owned(),
+        status: "completed".to_owned(),
+        created_at: 0,
+        output: vec![OpenAiResponseItem::Message {
+            role: "assistant".to_owned(),
+            content: vec![OpenAiResponseContentPart::OutputText {
+                text: "phase2-recovered".to_owned(),
+            }],
+        }],
+        usage: None,
+        previous_response_id: None,
+    });
+    let provider2 = Arc::new(CompactionProvider::new([Ok(phase2_answer)], []));
+    let mut registry2 = ProviderRegistry::new();
+    registry2.register(Arc::clone(&provider2) as Arc<dyn Provider>);
+    let executor2 = AgentExecutor::new(
+        Arc::new(registry2),
+        Arc::new(NoRegistry),
+        Arc::new(NoRegistry),
+    )
+    .with_toolset(Arc::new(LargeReadToolset {
+        payload: "unused".to_owned(),
+    }))
+    .with_session(
+        Arc::clone(&session) as Arc<dyn skald_agent::SessionMemory>,
+        "exec-42",
+    );
+
+    let out2 = step(&executor2, &call, inputs)
+        .await
+        .expect("phase 2 recovers from persisted session checkpoint");
+    assert_eq!(out2.output, json!("phase2-recovered"));
+    let seen2 = provider2.seen_calls();
+    assert_eq!(seen2.len(), 1);
+    let ProviderRequest::OpenAiResponses(req2) = &seen2[0] else {
+        panic!("expected OpenAiResponses request on recovery");
+    };
+    let replayed = matches!(
+        &req2.input,
+        skald_spec::wire::openai_responses::OpenAiResponsesInput::Items(items)
+            if items.iter().any(|item| matches!(
+                item,
+                OpenAiResponseItem::Compaction { encrypted_content, .. }
+                    if encrypted_content == "opaque-persisted-continuation"
+            ))
+    );
+    assert!(
+        replayed,
+        "recovered AgentExecutor invocation must replay persisted compaction checkpoint"
+    );
 }

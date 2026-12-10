@@ -3,7 +3,7 @@
 //! [`AgentExecutor`] resolves each call's exact Agent and Prompt, binds the
 //! call's explicit inputs to the Prompt placeholders, applies the per-call
 //! execution route, attaches only the declared built-in tools, and runs
-//! [`Agent::run_prompt`]. A step Agent returns data shaped by its Prompt's
+//! [`Agent::run_prompt_with_session`]. A step Agent returns data shaped by its Prompt's
 //! response schema; a check Agent gets the same declared tools and
 //! workspace and returns the closed [`Verdict`]. Nothing is cached between calls, so one executor runs
 //! any number of distinct Agents, and no call can see another's media,
@@ -17,8 +17,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use skald_agent::{
-    Agent, AgentError, Journal, ReviewOutputFn, WyrdGatewayCaller, agent_error_retryable,
-    run_config_from_agent_run_config_spec,
+    Agent, AgentError, Journal, ReviewOutputFn, SessionId, SessionMemory, WyrdGatewayCaller,
+    agent_error_retryable, run_config_from_agent_run_config_spec,
 };
 use skald_prompt::Prompt;
 use skald_providers::ProviderError;
@@ -213,6 +213,9 @@ pub struct AgentExecutor {
     /// Optional run journal recording shared Skald Agent events, including
     /// context accounting and compaction events.
     journal: Option<Arc<dyn Journal>>,
+    /// Optional session store and execution scope prefix for persisting turns
+    /// and compaction checkpoints across attempts of the same logical block.
+    session: Option<(Arc<dyn SessionMemory>, String)>,
 }
 
 impl AgentExecutor {
@@ -234,6 +237,7 @@ impl AgentExecutor {
             routes: BTreeMap::new(),
             schemas: Arc::default(),
             journal: None,
+            session: None,
         }
     }
 
@@ -242,6 +246,19 @@ impl AgentExecutor {
     #[must_use]
     pub fn with_journal(mut self, journal: Arc<dyn Journal>) -> Self {
         self.journal = Some(journal);
+        self
+    }
+
+    /// Persist Agent turns and compaction checkpoints in `session`, deriving
+    /// a deterministic [`SessionId`] per logical step or check under `scope`
+    /// so a recovered attempt resumes the same compacted continuation.
+    #[must_use]
+    pub fn with_session(
+        mut self,
+        session: Arc<dyn SessionMemory>,
+        scope: impl Into<String>,
+    ) -> Self {
+        self.session = Some((session, scope.into()));
         self
     }
 
@@ -557,6 +574,12 @@ impl AgentExecutor {
         if let Some(journal) = &self.journal {
             agent = agent.with_journal(Arc::clone(journal));
         }
+        let session_id = if let Some((memory, scope)) = &self.session {
+            agent = agent.with_session(Arc::clone(memory));
+            Some(block_session_id(scope, block))
+        } else {
+            None
+        };
         if let Some(session) = &session {
             agent = agent.before_model(session.halt_before_model());
         }
@@ -572,7 +595,7 @@ impl AgentExecutor {
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        let run = agent.run_prompt(&self.providers, &prompt, &borrowed);
+        let run = agent.run_prompt_with_session(&self.providers, &prompt, &borrowed, session_id);
         let run = match &session {
             Some(session) => tokio::select! {
                 run = run => Some(run),
@@ -1091,6 +1114,27 @@ pub(crate) fn render(value: &Value) -> String {
         Value::String(text) => text.clone(),
         other => other.to_string(),
     }
+}
+
+/// Derive the deterministic [`SessionId`] for one logical block invocation
+/// under `scope`, independent of `attempt` so retries and recovery resume
+/// the same persisted continuation.
+fn block_session_id<B>(scope: &str, block: &BlockCall<'_, B>) -> SessionId {
+    let kind = match block.position {
+        Position::Step => Cow::Borrowed("step"),
+        Position::StepCheck { step } => Cow::Owned(format!("step_check:{}", step.as_str())),
+        Position::VerifierCheck => Cow::Borrowed("verifier_check"),
+    };
+    let item = block
+        .item_index
+        .map_or_else(|| "-".to_owned(), |index| index.to_string());
+    let iteration = block
+        .iteration_index
+        .map_or_else(|| "-".to_owned(), |index| index.to_string());
+    SessionId::new(format!(
+        "{scope}:{kind}:{}:{item}:{iteration}",
+        block.id.as_str()
+    ))
 }
 
 #[cfg(test)]

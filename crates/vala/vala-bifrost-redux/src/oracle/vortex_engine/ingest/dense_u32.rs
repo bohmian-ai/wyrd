@@ -430,7 +430,7 @@ fn update_single_agg_direct(
                 compacted: None,
                 offset,
                 ..
-            } if codes_validity.all_true() && row_indices.is_none() => {
+            } if codes_validity.all_true() => {
                 let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
                 if !cached.validity.all_true() {
                     return Ok(false);
@@ -440,6 +440,7 @@ fn update_single_agg_direct(
                     (num_aggs, agg_idx),
                     (codes, *offset, &cached.values),
                     slot_indices,
+                    row_indices,
                     scratch.ctx,
                 )
             }
@@ -969,7 +970,8 @@ fn update_avg_prim(
 }
 
 /// Direct `AVG` accumulation over a non-null dictionary-encoded primitive column
-/// (such as dictionary-evaluated `octet_length(URL)`).
+/// (such as dictionary-evaluated `octet_length(URL)`), preserving per-code
+/// folding without expanding a row-level `f64` lane.
 ///
 /// # Errors
 ///
@@ -980,10 +982,64 @@ fn update_avg_dict(
     agg_pos: (usize, usize),
     dict: (&super::super::vector::DictCodes, usize, &PrimitiveArray),
     slot_indices: &[u32],
+    row_indices: Option<&[u32]>,
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> DataFusionResult<bool> {
     let (num_aggs, agg_idx) = agg_pos;
     let (codes, offset, dict_vals) = dict;
+    if let Some(rows) = row_indices {
+        let super::super::vector::DictCodes::Primitive(code_prim) = codes else {
+            return Ok(false);
+        };
+        macro_rules! fold_selected {
+            ($dv:expr, $to_f64:expr) => {{
+                match code_prim.ptype() {
+                    PType::U8 => {
+                        let cs = code_prim.as_slice::<u8>();
+                        for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
+                            let code = usize::from(cs[offset + r as usize]);
+                            if let Some(f) = ($to_f64)($dv[code]) {
+                                accs[(s as usize) * num_aggs + agg_idx].update_avg_f64(f);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    PType::U16 => {
+                        let cs = code_prim.as_slice::<u16>();
+                        for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
+                            let code = usize::from(cs[offset + r as usize]);
+                            if let Some(f) = ($to_f64)($dv[code]) {
+                                accs[(s as usize) * num_aggs + agg_idx].update_avg_f64(f);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    PType::U32 => {
+                        let cs = code_prim.as_slice::<u32>();
+                        for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
+                            let code = cs[offset + r as usize] as usize;
+                            if let Some(f) = ($to_f64)($dv[code]) {
+                                accs[(s as usize) * num_aggs + agg_idx].update_avg_f64(f);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                }
+            }};
+        }
+        return match dict_vals.ptype() {
+            PType::I16 => fold_selected!(dict_vals.as_slice::<i16>(), |v| Some(f64::from(v))),
+            PType::I32 => fold_selected!(dict_vals.as_slice::<i32>(), |v| Some(f64::from(v))),
+            PType::I64 => fold_selected!(dict_vals.as_slice::<i64>(), |v: i64| v.to_f64()),
+            PType::U16 => fold_selected!(dict_vals.as_slice::<u16>(), |v| Some(f64::from(v))),
+            PType::U32 => fold_selected!(dict_vals.as_slice::<u32>(), |v| Some(f64::from(v))),
+            PType::U64 => fold_selected!(dict_vals.as_slice::<u64>(), |v: u64| v.to_f64()),
+            PType::F32 => fold_selected!(dict_vals.as_slice::<f32>(), |v| Some(f64::from(v))),
+            PType::F64 => fold_selected!(dict_vals.as_slice::<f64>(), Some),
+            _ => Ok(false),
+        };
+    }
     let count = slot_indices.len();
     match dict_vals.ptype() {
         PType::I16 => {

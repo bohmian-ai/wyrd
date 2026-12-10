@@ -71,6 +71,85 @@ pub(crate) const TOPK_PAYLOAD_ROWS_GATHERED_METRIC: &str = "topk_payload_rows_ga
 /// grouped `LIMIT` execution.
 pub(crate) const UNORDERED_LIMIT_LOCKED_GROUPS_METRIC: &str = "unordered_limit_locked_groups";
 
+/// Pinned substrate-diagnostic counter name for physical scans built during a
+/// query.
+pub(crate) const SCANS_BUILT_METRIC: &str = "scans_built";
+
+/// Pinned substrate-diagnostic counter name for storage files opened during a
+/// query.
+pub(crate) const FILES_OPENED_METRIC: &str = "files_opened";
+
+/// Pinned substrate-diagnostic counter name for column segments scanned during
+/// a query.
+pub(crate) const SEGMENTS_SCANNED_METRIC: &str = "segments_scanned";
+
+/// Pinned substrate-diagnostic counter name for encoded bytes read during a
+/// query.
+pub(crate) const BYTES_READ_METRIC: &str = "bytes_read";
+
+/// Pinned substrate-diagnostic counter name for group/distinct hashes computed
+/// during a query.
+pub(crate) const HASHES_COMPUTED_METRIC: &str = "hashes_computed";
+
+/// Pinned substrate-diagnostic counter name for dictionary slices materialized
+/// during a query.
+pub(crate) const DICT_SLICES_MATERIALIZED_METRIC: &str = "dict_slices_materialized";
+
+/// Pinned substrate-diagnostic timing name for nanoseconds spent scheduling
+/// scan work.
+pub(crate) const SCAN_SCHEDULE_NS_METRIC: &str = "scan_schedule_ns";
+
+/// Pinned substrate-diagnostic timing name for nanoseconds spent decoding
+/// storage segments.
+pub(crate) const DECODE_NS_METRIC: &str = "decode_ns";
+
+/// Pinned substrate-diagnostic timing name for nanoseconds spent ingesting
+/// decoded rows into operators.
+pub(crate) const INGEST_NS_METRIC: &str = "ingest_ns";
+
+/// Pinned substrate-diagnostic timing name for nanoseconds spent merging
+/// partial operator states.
+pub(crate) const MERGE_NS_METRIC: &str = "merge_ns";
+
+/// Execution stage whose elapsed nanoseconds are tracked on [`QueryProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubstrateStage {
+    /// Scan scheduling and partition dispatch stage.
+    ScanSchedule,
+    /// Columnar segment decode stage.
+    Decode,
+    /// Operator row/tile ingest stage.
+    Ingest,
+    /// Cross-partition state merge stage.
+    Merge,
+}
+
+/// Point-in-time snapshot of substrate counters and per-stage nanosecond
+/// timings accumulated on one [`QueryProfile`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SubstrateDiagnosticsSnapshot {
+    /// Total physical scans built.
+    pub(crate) scans_built: u64,
+    /// Total storage files opened.
+    pub(crate) files_opened: u64,
+    /// Total column segments scanned.
+    pub(crate) segments_scanned: u64,
+    /// Total encoded bytes read.
+    pub(crate) bytes_read: u64,
+    /// Total hashes computed.
+    pub(crate) hashes_computed: u64,
+    /// Total dictionary slices materialized.
+    pub(crate) dict_slices_materialized: u64,
+    /// Total nanoseconds spent scheduling scans.
+    pub(crate) scan_schedule_ns: u64,
+    /// Total nanoseconds spent decoding segments.
+    pub(crate) decode_ns: u64,
+    /// Total nanoseconds spent ingesting rows/tiles.
+    pub(crate) ingest_ns: u64,
+    /// Total nanoseconds spent merging partial states.
+    pub(crate) merge_ns: u64,
+}
+
 /// Process-launch environment variable that opts into Oracle query work
 /// diagnostics capture.
 const WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
@@ -228,6 +307,35 @@ fn is_work_diagnostic_event(event: &str) -> bool {
     event
         .rsplit_once('.')
         .is_some_and(|(_, metric)| is_work_diagnostic_metric(metric))
+}
+
+/// Returns `true` when `name` is one of the pinned substrate counter or
+/// per-stage nanosecond metric names folded directly into [`QueryProfile`].
+#[inline]
+fn is_substrate_diagnostic_metric(name: &str) -> bool {
+    matches!(
+        name,
+        SCANS_BUILT_METRIC
+            | FILES_OPENED_METRIC
+            | SEGMENTS_SCANNED_METRIC
+            | BYTES_READ_METRIC
+            | HASHES_COMPUTED_METRIC
+            | DICT_SLICES_MATERIALIZED_METRIC
+            | SCAN_SCHEDULE_NS_METRIC
+            | DECODE_NS_METRIC
+            | INGEST_NS_METRIC
+            | MERGE_NS_METRIC
+    )
+}
+
+/// Returns `true` when an operator-qualified profile event key
+/// (`<operator>.<metric>`) belongs to a substrate diagnostic counter or stage
+/// timing emitted under `Oracle.<metric>`.
+#[inline]
+fn is_substrate_diagnostic_event(event: &str) -> bool {
+    event
+        .rsplit_once('.')
+        .is_some_and(|(_, metric)| is_substrate_diagnostic_metric(metric))
 }
 
 /// Reads the active W3C trace identifier from the current span, preferring a
@@ -615,6 +723,26 @@ pub(crate) struct QueryProfile {
     /// revision above the cut's, each followed by a fresh pin under the same
     /// profile.
     pub(crate) selection_retries: StepCount,
+    /// Substrate counter: physical scans built for this query.
+    scans_built: AtomicU64,
+    /// Substrate counter: storage files opened for this query.
+    files_opened: AtomicU64,
+    /// Substrate counter: column segments scanned for this query.
+    segments_scanned: AtomicU64,
+    /// Substrate counter: encoded bytes read for this query.
+    bytes_read: AtomicU64,
+    /// Substrate counter: group/distinct hashes computed for this query.
+    hashes_computed: AtomicU64,
+    /// Substrate counter: dictionary slices materialized for this query.
+    dict_slices_materialized: AtomicU64,
+    /// Per-stage timing: nanoseconds spent scheduling scans.
+    scan_schedule_ns: AtomicU64,
+    /// Per-stage timing: nanoseconds spent decoding segments.
+    decode_ns: AtomicU64,
+    /// Per-stage timing: nanoseconds spent ingesting rows/tiles.
+    ingest_ns: AtomicU64,
+    /// Per-stage timing: nanoseconds spent merging partial states.
+    merge_ns: AtomicU64,
     /// Operator metrics folded from the executed root when its owner released
     /// it.
     operators: Mutex<BTreeMap<String, ProfileValue>>,
@@ -701,6 +829,92 @@ impl QueryProfile {
         self.enabled
     }
 
+    /// Records `count` physical scans built; no-op when profiling is disabled.
+    #[inline]
+    pub(crate) fn record_scan_built(&self, count: u64) {
+        if self.enabled && count > 0 {
+            self.scans_built.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Records `count` storage files opened; no-op when profiling is disabled.
+    #[inline]
+    pub(crate) fn record_file_opened(&self, count: u64) {
+        if self.enabled && count > 0 {
+            self.files_opened.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Records `count` column segments scanned; no-op when profiling is
+    /// disabled.
+    #[inline]
+    pub(crate) fn record_segments_scanned(&self, count: u64) {
+        if self.enabled && count > 0 {
+            self.segments_scanned.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Records `bytes` of encoded storage read; no-op when profiling is
+    /// disabled.
+    #[inline]
+    pub(crate) fn record_bytes_read(&self, bytes: u64) {
+        if self.enabled && bytes > 0 {
+            self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// Records `count` hashes computed; no-op when profiling is disabled.
+    #[inline]
+    pub(crate) fn record_hashes_computed(&self, count: u64) {
+        if self.enabled && count > 0 {
+            self.hashes_computed.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Records `count` dictionary slices materialized; no-op when profiling is
+    /// disabled.
+    #[inline]
+    pub(crate) fn record_dict_slice_materialized(&self, count: u64) {
+        if self.enabled && count > 0 {
+            self.dict_slices_materialized
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Records `nanos` elapsed in `stage`; no-op when profiling is disabled.
+    #[inline]
+    pub(crate) fn record_stage_ns(&self, stage: SubstrateStage, nanos: u64) {
+        if !self.enabled || nanos == 0 {
+            return;
+        }
+        let target = match stage {
+            SubstrateStage::ScanSchedule => &self.scan_schedule_ns,
+            SubstrateStage::Decode => &self.decode_ns,
+            SubstrateStage::Ingest => &self.ingest_ns,
+            SubstrateStage::Merge => &self.merge_ns,
+        };
+        target.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    /// Returns a point-in-time snapshot of all substrate counters and per-stage
+    /// nanosecond totals recorded on this profile.
+    #[inline]
+    #[must_use]
+    pub(crate) fn substrate_snapshot(&self) -> SubstrateDiagnosticsSnapshot {
+        SubstrateDiagnosticsSnapshot {
+            scans_built: self.scans_built.load(Ordering::Relaxed),
+            files_opened: self.files_opened.load(Ordering::Relaxed),
+            segments_scanned: self.segments_scanned.load(Ordering::Relaxed),
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
+            hashes_computed: self.hashes_computed.load(Ordering::Relaxed),
+            dict_slices_materialized: self.dict_slices_materialized.load(Ordering::Relaxed),
+            scan_schedule_ns: self.scan_schedule_ns.load(Ordering::Relaxed),
+            decode_ns: self.decode_ns.load(Ordering::Relaxed),
+            ingest_ns: self.ingest_ns.load(Ordering::Relaxed),
+            merge_ns: self.merge_ns.load(Ordering::Relaxed),
+        }
+    }
+
     /// Creates a profile with explicit `enabled` state and work diagnostics
     /// disabled (used by [`DISABLED_QUERY_PROFILE`] and unit tests that
     /// inspect [`Self::events`] directly).
@@ -716,6 +930,16 @@ impl QueryProfile {
             admission: StepTime::new(enabled),
             audit_bind: StepTime::new(enabled),
             selection_retries: StepCount::new(),
+            scans_built: AtomicU64::new(0),
+            files_opened: AtomicU64::new(0),
+            segments_scanned: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            hashes_computed: AtomicU64::new(0),
+            dict_slices_materialized: AtomicU64::new(0),
+            scan_schedule_ns: AtomicU64::new(0),
+            decode_ns: AtomicU64::new(0),
+            ingest_ns: AtomicU64::new(0),
+            merge_ns: AtomicU64::new(0),
             operators: Mutex::new(BTreeMap::new()),
             work_diagnostics: None,
         }
@@ -752,15 +976,18 @@ impl QueryProfile {
         if let Some(diag) = work_diag {
             diag.folded.store(true, Ordering::Relaxed);
         }
-        Self::fold_plan(root, &mut operators, work_diag);
-        if work_diag.is_none() {
-            operators.retain(|event, _| !is_work_diagnostic_event(event));
-        }
+        self.fold_plan(root, &mut operators, work_diag);
+        operators.retain(|event, _| {
+            !is_substrate_diagnostic_event(event)
+                && (work_diag.is_some() || !is_work_diagnostic_event(event))
+        });
     }
 
-    /// Collects every event: the Oracle's steps, then each operator's metrics.
+    /// Collects every event: the Oracle's steps, substrate counters/timings,
+    /// and each operator's metrics.
     fn events(&self) -> BTreeMap<String, ProfileValue> {
         let mut events = BTreeMap::new();
+        let substrate = self.substrate_snapshot();
         for (name, val) in [
             ("cut_read", self.cut_read.value()),
             ("cut_materialize", self.cut_materialize.value()),
@@ -770,16 +997,30 @@ impl QueryProfile {
             ("scan_sizing", self.scan_sizing.value()),
             ("admission", self.admission.value()),
             ("audit_bind", self.audit_bind.value()),
+            (SCAN_SCHEDULE_NS_METRIC, substrate.scan_schedule_ns),
+            (DECODE_NS_METRIC, substrate.decode_ns),
+            (INGEST_NS_METRIC, substrate.ingest_ns),
+            (MERGE_NS_METRIC, substrate.merge_ns),
         ] {
             events.insert(
                 format!("{ORACLE_EVENT}.{name}"),
                 ProfileValue::Nanoseconds(val),
             );
         }
-        events.insert(
-            format!("{ORACLE_EVENT}.selection_retries"),
-            ProfileValue::Count(self.selection_retries.value()),
-        );
+        for (name, val) in [
+            ("selection_retries", self.selection_retries.value()),
+            (SCANS_BUILT_METRIC, substrate.scans_built),
+            (FILES_OPENED_METRIC, substrate.files_opened),
+            (SEGMENTS_SCANNED_METRIC, substrate.segments_scanned),
+            (BYTES_READ_METRIC, substrate.bytes_read),
+            (HASHES_COMPUTED_METRIC, substrate.hashes_computed),
+            (
+                DICT_SLICES_MATERIALIZED_METRIC,
+                substrate.dict_slices_materialized,
+            ),
+        ] {
+            events.insert(format!("{ORACLE_EVENT}.{name}"), ProfileValue::Count(val));
+        }
         events.extend(
             self.operators
                 .lock()
@@ -792,18 +1033,70 @@ impl QueryProfile {
 
     /// Folds one operator's metrics and then its children's.
     ///
+    /// Substrate counters and per-stage nanosecond metrics emitted by operators
+    /// are folded directly into [`QueryProfile`]'s inline atomic accumulators.
     /// When `work_diagnostics` is `Some`, also sums all 11 opt-in REQ-011
     /// work-diagnostic counters across the executed plan tree (including
     /// remote stages folded once on the leader).
     /// When `work_diagnostics` is `None`, omits work-diagnostic metric keys so
     /// installing an ordinary `metrics` recorder alone never emits them.
     fn fold_plan(
+        &self,
         plan: &dyn ExecutionPlan,
         events: &mut BTreeMap<String, ProfileValue>,
         work_diagnostics: Option<&WorkDiagnostics>,
     ) {
         if let Some(metrics) = plan.metrics() {
             ProfileValue::fold(plan.name(), &metrics, events);
+            for metric in metrics.iter() {
+                match metric.value() {
+                    MetricValue::Count { name, count } => {
+                        let amount = u64::try_from(count.value()).unwrap_or(u64::MAX);
+                        match name.as_ref() {
+                            SCANS_BUILT_METRIC => self.record_scan_built(amount),
+                            FILES_OPENED_METRIC => self.record_file_opened(amount),
+                            SEGMENTS_SCANNED_METRIC => self.record_segments_scanned(amount),
+                            BYTES_READ_METRIC => self.record_bytes_read(amount),
+                            HASHES_COMPUTED_METRIC => self.record_hashes_computed(amount),
+                            DICT_SLICES_MATERIALIZED_METRIC => {
+                                self.record_dict_slice_materialized(amount);
+                            }
+                            SCAN_SCHEDULE_NS_METRIC => {
+                                self.record_stage_ns(SubstrateStage::ScanSchedule, amount);
+                            }
+                            DECODE_NS_METRIC => {
+                                self.record_stage_ns(SubstrateStage::Decode, amount);
+                            }
+                            INGEST_NS_METRIC => {
+                                self.record_stage_ns(SubstrateStage::Ingest, amount);
+                            }
+                            MERGE_NS_METRIC => {
+                                self.record_stage_ns(SubstrateStage::Merge, amount);
+                            }
+                            _ => {}
+                        }
+                    }
+                    MetricValue::Time { name, time } => {
+                        let amount = u64::try_from(time.value()).unwrap_or(u64::MAX);
+                        match name.as_ref() {
+                            SCAN_SCHEDULE_NS_METRIC => {
+                                self.record_stage_ns(SubstrateStage::ScanSchedule, amount);
+                            }
+                            DECODE_NS_METRIC => {
+                                self.record_stage_ns(SubstrateStage::Decode, amount);
+                            }
+                            INGEST_NS_METRIC => {
+                                self.record_stage_ns(SubstrateStage::Ingest, amount);
+                            }
+                            MERGE_NS_METRIC => {
+                                self.record_stage_ns(SubstrateStage::Merge, amount);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if let Some(diag) = work_diagnostics {
                 let mut executed_partitions = BTreeSet::new();
                 let mut observed_partitions = BTreeSet::new();
@@ -895,7 +1188,7 @@ impl QueryProfile {
             diag.record_work_observations(0, 1);
         }
         for child in plan.children() {
-            Self::fold_plan(child.as_ref(), events, work_diagnostics);
+            self.fold_plan(child.as_ref(), events, work_diagnostics);
         }
     }
 }
@@ -911,6 +1204,7 @@ impl Drop for QueryProfile {
         if !self.enabled {
             return;
         }
+        let substrate = self.substrate_snapshot();
         if let Some(diag) = self.work_diagnostics.as_deref() {
             let evidence_status = diag.evidence_status();
             let span = tracing::Span::current();
@@ -952,6 +1246,19 @@ impl Drop for QueryProfile {
                     UNORDERED_LIMIT_LOCKED_GROUPS_METRIC,
                     unordered_limit_locked_groups,
                 );
+                span.record(SCANS_BUILT_METRIC, substrate.scans_built);
+                span.record(FILES_OPENED_METRIC, substrate.files_opened);
+                span.record(SEGMENTS_SCANNED_METRIC, substrate.segments_scanned);
+                span.record(BYTES_READ_METRIC, substrate.bytes_read);
+                span.record(HASHES_COMPUTED_METRIC, substrate.hashes_computed);
+                span.record(
+                    DICT_SLICES_MATERIALIZED_METRIC,
+                    substrate.dict_slices_materialized,
+                );
+                span.record(SCAN_SCHEDULE_NS_METRIC, substrate.scan_schedule_ns);
+                span.record(DECODE_NS_METRIC, substrate.decode_ns);
+                span.record(INGEST_NS_METRIC, substrate.ingest_ns);
+                span.record(MERGE_NS_METRIC, substrate.merge_ns);
                 tracing::info!(
                     target: "vala_bifrost_redux::oracle::profile",
                     trace_id = %trace_id,
@@ -967,6 +1274,16 @@ impl Drop for QueryProfile {
                     two_pass_declined = two_pass_declined,
                     topk_payload_rows_gathered = topk_payload_rows_gathered,
                     unordered_limit_locked_groups = unordered_limit_locked_groups,
+                    scans_built = substrate.scans_built,
+                    files_opened = substrate.files_opened,
+                    segments_scanned = substrate.segments_scanned,
+                    bytes_read = substrate.bytes_read,
+                    hashes_computed = substrate.hashes_computed,
+                    dict_slices_materialized = substrate.dict_slices_materialized,
+                    scan_schedule_ns = substrate.scan_schedule_ns,
+                    decode_ns = substrate.decode_ns,
+                    ingest_ns = substrate.ingest_ns,
+                    merge_ns = substrate.merge_ns,
                     "Oracle query work diagnostics"
                 );
             }
@@ -975,8 +1292,8 @@ impl Drop for QueryProfile {
             ProfileFamily::ORACLE_QUERY.emit(&self.events());
             return;
         }
-        // Fast path when DEBUG is off: emit static Oracle step counters without
-        // allocating a BTreeMap or formatted Strings for the 9 Oracle steps.
+        // Fast path when DEBUG is off: emit static Oracle step, substrate, and
+        // stage counters without allocating a BTreeMap or formatted Strings.
         for (event, val) in [
             ("Oracle.cut_read", self.cut_read.value()),
             ("Oracle.cut_materialize", self.cut_materialize.value()),
@@ -986,15 +1303,28 @@ impl Drop for QueryProfile {
             ("Oracle.scan_sizing", self.scan_sizing.value()),
             ("Oracle.admission", self.admission.value()),
             ("Oracle.audit_bind", self.audit_bind.value()),
+            ("Oracle.scan_schedule_ns", substrate.scan_schedule_ns),
+            ("Oracle.decode_ns", substrate.decode_ns),
+            ("Oracle.ingest_ns", substrate.ingest_ns),
+            ("Oracle.merge_ns", substrate.merge_ns),
         ] {
             metrics::counter!("oracle_query_profile_nanoseconds_total", "event" => event)
                 .increment(val);
         }
-        metrics::counter!(
-            "oracle_query_profile_count_total",
-            "event" => "Oracle.selection_retries"
-        )
-        .increment(self.selection_retries.value());
+        for (event, val) in [
+            ("Oracle.selection_retries", self.selection_retries.value()),
+            ("Oracle.scans_built", substrate.scans_built),
+            ("Oracle.files_opened", substrate.files_opened),
+            ("Oracle.segments_scanned", substrate.segments_scanned),
+            ("Oracle.bytes_read", substrate.bytes_read),
+            ("Oracle.hashes_computed", substrate.hashes_computed),
+            (
+                "Oracle.dict_slices_materialized",
+                substrate.dict_slices_materialized,
+            ),
+        ] {
+            metrics::counter!("oracle_query_profile_count_total", "event" => event).increment(val);
+        }
         let operators = self
             .operators
             .lock()
@@ -2059,5 +2389,207 @@ mod tests {
             events[1].counts.get(super::CODE_DOMAIN_ROWS_METRIC),
             Some(&110)
         );
+    }
+
+    /// Disabled [`QueryProfile`] ignores all substrate counter and per-stage
+    /// nanosecond recording calls, leaving [`QueryProfile::substrate_snapshot`]
+    /// at all zeros.
+    #[test]
+    fn disabled_profile_ignores_substrate_and_stage_recordings() {
+        let profile = QueryProfile::with_enabled(false);
+        profile.record_scan_built(3);
+        profile.record_file_opened(5);
+        profile.record_segments_scanned(11);
+        profile.record_bytes_read(4096);
+        profile.record_hashes_computed(128);
+        profile.record_dict_slice_materialized(7);
+        profile.record_stage_ns(super::SubstrateStage::ScanSchedule, 100);
+        profile.record_stage_ns(super::SubstrateStage::Decode, 200);
+        profile.record_stage_ns(super::SubstrateStage::Ingest, 300);
+        profile.record_stage_ns(super::SubstrateStage::Merge, 400);
+
+        assert_eq!(
+            profile.substrate_snapshot(),
+            super::SubstrateDiagnosticsSnapshot::default(),
+            "disabled profile must remain zeroed after all substrate recordings"
+        );
+    }
+
+    /// Enabled [`QueryProfile`] accumulates direct substrate/stage recordings
+    /// and folded operator metrics without double-counting, emits them in
+    /// `ProfileFamily::ORACLE_QUERY` (`events()` and `DEBUG`-off counters),
+    /// and includes them in `INFO "Oracle query work diagnostics"` records.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any substrate counter or stage nanosecond total is missing or
+    /// double-counted across snapshot, profile events, metrics, or work logs.
+    #[test]
+    fn enabled_profile_records_folds_and_emits_substrate_and_stage_metrics() {
+        use datafusion::physical_plan::metrics::MetricBuilder;
+
+        let plan = SyntheticWorkPlan::new(
+            SyntheticWorkCounts {
+                prepared_tiles: 4,
+                generic_spans: 1,
+                ..SyntheticWorkCounts::default()
+            },
+            Vec::new(),
+        );
+        MetricBuilder::new(&plan.metrics)
+            .counter(super::SCANS_BUILT_METRIC, 0)
+            .add(2);
+        MetricBuilder::new(&plan.metrics)
+            .counter(super::BYTES_READ_METRIC, 0)
+            .add(1024);
+        MetricBuilder::new(&plan.metrics)
+            .subset_time(super::DECODE_NS_METRIC, 0)
+            .add_duration(std::time::Duration::from_nanos(250));
+
+        let (recorder, counts) = RecordingMetrics::new();
+        let (subscriber, captured) = WorkEventCaptureSubscriber::new();
+        metrics::with_local_recorder(&recorder, || {
+            tracing::subscriber::with_default(subscriber, || {
+                let mut profile = QueryProfile::with_options(true, true);
+                profile
+                    .work_diagnostics
+                    .as_deref_mut()
+                    .expect("work diagnostics")
+                    .trace_id = Some("1234567890abcdef1234567890abcdef".to_owned());
+
+                profile.record_scan_built(1);
+                profile.record_file_opened(4);
+                profile.record_segments_scanned(16);
+                profile.record_bytes_read(2048);
+                profile.record_hashes_computed(512);
+                profile.record_dict_slice_materialized(9);
+                profile.record_stage_ns(super::SubstrateStage::ScanSchedule, 100);
+                profile.record_stage_ns(super::SubstrateStage::Decode, 750);
+                profile.record_stage_ns(super::SubstrateStage::Ingest, 300);
+                profile.record_stage_ns(super::SubstrateStage::Merge, 400);
+
+                profile.fold_root(plan.as_ref());
+
+                let snap = profile.substrate_snapshot();
+                assert_eq!(
+                    snap,
+                    super::SubstrateDiagnosticsSnapshot {
+                        scans_built: 3,
+                        files_opened: 4,
+                        segments_scanned: 16,
+                        bytes_read: 3072,
+                        hashes_computed: 512,
+                        dict_slices_materialized: 9,
+                        scan_schedule_ns: 100,
+                        decode_ns: 1000,
+                        ingest_ns: 300,
+                        merge_ns: 400,
+                    }
+                );
+
+                let events = profile.events();
+                assert_eq!(
+                    events.get("Oracle.scans_built"),
+                    Some(&ProfileValue::Count(3))
+                );
+                assert_eq!(
+                    events.get("Oracle.files_opened"),
+                    Some(&ProfileValue::Count(4))
+                );
+                assert_eq!(
+                    events.get("Oracle.segments_scanned"),
+                    Some(&ProfileValue::Count(16))
+                );
+                assert_eq!(
+                    events.get("Oracle.bytes_read"),
+                    Some(&ProfileValue::Count(3072))
+                );
+                assert_eq!(
+                    events.get("Oracle.hashes_computed"),
+                    Some(&ProfileValue::Count(512))
+                );
+                assert_eq!(
+                    events.get("Oracle.dict_slices_materialized"),
+                    Some(&ProfileValue::Count(9))
+                );
+                assert_eq!(
+                    events.get("Oracle.scan_schedule_ns"),
+                    Some(&ProfileValue::Nanoseconds(100))
+                );
+                assert_eq!(
+                    events.get("Oracle.decode_ns"),
+                    Some(&ProfileValue::Nanoseconds(1000))
+                );
+                assert_eq!(
+                    events.get("Oracle.ingest_ns"),
+                    Some(&ProfileValue::Nanoseconds(300))
+                );
+                assert_eq!(
+                    events.get("Oracle.merge_ns"),
+                    Some(&ProfileValue::Nanoseconds(400))
+                );
+                assert!(
+                    !events.contains_key("SyntheticWorkPlan.scans_built"),
+                    "substrate metrics must be folded under Oracle.* without duplicate operator keys: {events:?}"
+                );
+                assert!(
+                    !events.contains_key("SyntheticWorkPlan.decode_ns"),
+                    "stage metrics must be folded under Oracle.* without duplicate operator keys: {events:?}"
+                );
+
+                drop(profile);
+            });
+        });
+
+        let emitted = counts.lock().expect("counts lock");
+        for (metric, expected) in [
+            ("Oracle.scans_built", 3),
+            ("Oracle.files_opened", 4),
+            ("Oracle.segments_scanned", 16),
+            ("Oracle.bytes_read", 3072),
+            ("Oracle.hashes_computed", 512),
+            ("Oracle.dict_slices_materialized", 9),
+        ] {
+            let key = format!("oracle_query_profile_count_total[event={metric}]");
+            assert_eq!(
+                emitted.get(&key).copied(),
+                Some(expected),
+                "missing or wrong emitted substrate counter {key}: {emitted:?}"
+            );
+        }
+        for (metric, expected) in [
+            ("Oracle.scan_schedule_ns", 100),
+            ("Oracle.decode_ns", 1000),
+            ("Oracle.ingest_ns", 300),
+            ("Oracle.merge_ns", 400),
+        ] {
+            let key = format!("oracle_query_profile_nanoseconds_total[event={metric}]");
+            assert_eq!(
+                emitted.get(&key).copied(),
+                Some(expected),
+                "missing or wrong emitted stage timing {key}: {emitted:?}"
+            );
+        }
+
+        let work_events = captured.lock().expect("events lock");
+        assert_eq!(work_events.len(), 1);
+        let ev = &work_events[0];
+        assert_eq!(
+            ev.strings.get("evidence_status").map(String::as_str),
+            Some("complete")
+        );
+        assert_eq!(ev.counts.get(super::SCANS_BUILT_METRIC), Some(&3));
+        assert_eq!(ev.counts.get(super::FILES_OPENED_METRIC), Some(&4));
+        assert_eq!(ev.counts.get(super::SEGMENTS_SCANNED_METRIC), Some(&16));
+        assert_eq!(ev.counts.get(super::BYTES_READ_METRIC), Some(&3072));
+        assert_eq!(ev.counts.get(super::HASHES_COMPUTED_METRIC), Some(&512));
+        assert_eq!(
+            ev.counts.get(super::DICT_SLICES_MATERIALIZED_METRIC),
+            Some(&9)
+        );
+        assert_eq!(ev.counts.get(super::SCAN_SCHEDULE_NS_METRIC), Some(&100));
+        assert_eq!(ev.counts.get(super::DECODE_NS_METRIC), Some(&1000));
+        assert_eq!(ev.counts.get(super::INGEST_NS_METRIC), Some(&300));
+        assert_eq!(ev.counts.get(super::MERGE_NS_METRIC), Some(&400));
     }
 }

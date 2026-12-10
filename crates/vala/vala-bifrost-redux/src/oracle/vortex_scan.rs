@@ -2774,6 +2774,15 @@ pub(super) fn vortex_source(
     vortex_source_with_options(objects, tenant, schema, true, None)
 }
 
+/// Target row count per aligned Vortex execution batch across initial sources,
+/// follower binding, and cached-plan rebinding.
+///
+/// Matches Vortex V2's `MAX_ROWS_PER_CHUNK` (`8 * 8,192 = 65,536`) so eligible
+/// aggregate and bulk scans avoid 8× `RecordBatch` slicing overhead while
+/// `PreparedVortexIndex` preserves `8,192`-row pruning granules and selective
+/// Top-K / `LIMIT` paths keep their own scheduling and early-stop bounds.
+pub(super) const VORTEX_EXECUTION_BATCH_ROWS: usize = 65_536;
+
 /// Like `vortex_source`, with explicit control over whether warehouse
 /// segment cache misses are admitted into the node's [`RangeCache`] and
 /// per-file `VortexTableOptions::scan_concurrency`.
@@ -2799,7 +2808,7 @@ pub(super) fn vortex_source_with_options(
     if let Some(concurrency) = scan_concurrency {
         source = source.with_scan_concurrency(concurrency);
     }
-    tenant_reads(source, objects, tenant, cache_writes).with_batch_size(8_192)
+    tenant_reads(source, objects, tenant, cache_writes).with_batch_size(VORTEX_EXECUTION_BATCH_ROWS)
 }
 
 /// The codec that carries a Vortex file scan in a distributed stage plan.
@@ -2841,7 +2850,7 @@ pub(super) fn bind_warehouse_source_with_options(
         tenant,
         cache_writes,
     )
-    .with_batch_size(8_192)
+    .with_batch_size(VORTEX_EXECUTION_BATCH_ROWS)
 }
 
 /// Clones `source` with fresh DataFusion/Vortex metric registries and scan
@@ -2859,7 +2868,7 @@ pub(super) fn bind_warehouse_vortex_source_fresh(
         tenant,
         cache_writes,
     )
-    .with_batch_size(8_192);
+    .with_batch_size(VORTEX_EXECUTION_BATCH_ROWS);
     bound.downcast_ref::<VortexSource>().map_or_else(
         || Arc::new(source.clone_with_fresh_metrics()),
         |vx| Arc::new(vx.clone()),
@@ -5847,7 +5856,8 @@ pub(crate) mod tests {
                 &schema,
                 true,
                 Some(1),
-            );
+            )
+            .with_batch_size(8_192);
             let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
                 .with_file_group(FileGroup::new(vec![PartitionedFile::new(
                     path.to_string(),
@@ -11052,5 +11062,164 @@ pub(crate) mod tests {
             final_stats.flat_dict_builds, 2,
             "concurrent sync cold misses must build FlatDict exactly once"
         );
+    }
+
+    /// Verifies that [`VORTEX_EXECUTION_BATCH_ROWS`] (`65,536`) is applied
+    /// consistently across initial sources ([`vortex_source_with_options`]),
+    /// follower binding ([`bind_warehouse_source_with_options`]), and
+    /// cached-plan rebinding ([`bind_warehouse_vortex_source_fresh`]),
+    /// preserving aligned `65,536`-row batches, exact final partial tails, and
+    /// selective `LIMIT` bounds on both direct `FileOpener` and
+    /// `DataSourceExec` paths.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction, object-store writes, opener/scan
+    /// execution, aligned `65,536`-row + partial-tail batch sizing, exact row
+    /// sums, or selective `LIMIT` enforcement fail.
+    #[tokio::test]
+    async fn vortex_execution_batch_65k_consistent_across_initial_follower_and_rebind() {
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+
+        const PARTIAL_TAIL: usize = 1_234;
+        const TOTAL_ROWS: usize = VORTEX_EXECUTION_BATCH_ROWS + PARTIAL_TAIL;
+        let ids: Vec<i64> = (0..i64::try_from(TOTAL_ROWS).expect("rows fit i64")).collect();
+        let expected_sum: i64 = ids.iter().sum();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                "1".to_owned(),
+            )])),
+        ]));
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+                .expect("65k batch fixture");
+        let file = Bytes::from(write_sealed(&batch, &[], *FIXTURE_TENANT));
+        let size = file.len() as u64;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let path = Path::from("tenant/batch_65k.vortex");
+        warehouse
+            .storage()
+            .objects()
+            .put(&path, file.into())
+            .await
+            .expect("put vortex file");
+
+        let initial_source = vortex_source_with_options(
+            &HotObjects::Warehouse(Arc::clone(&warehouse)),
+            *FIXTURE_TENANT,
+            &schema,
+            true,
+            Some(1),
+        );
+        let base_vx = initial_source
+            .downcast_ref::<VortexSource>()
+            .expect("VortexSource")
+            .clone();
+        let follower_source =
+            bind_warehouse_source_with_options(&base_vx, &warehouse, *FIXTURE_TENANT, true);
+        let rebound_source: Arc<dyn FileSource> =
+            bind_warehouse_vortex_source_fresh(&base_vx, &warehouse, *FIXTURE_TENANT, true);
+
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_batch_size(VORTEX_EXECUTION_BATCH_ROWS),
+        );
+        for (label, source) in [
+            ("initial", initial_source),
+            ("follower", follower_source),
+            ("rebind", rebound_source),
+        ] {
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::clone(&source))
+                    .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+                        path.to_string(),
+                        size,
+                    )]))
+                    .build();
+
+            // 1. Direct FileOpener path (used by fused aggregate scans) respects the source's
+            //    own 65,536-row batch size without relying on SessionConfig.
+            let opener = source
+                .create_file_opener(Arc::clone(warehouse.storage().objects()), &config, 0)
+                .unwrap_or_else(|e| panic!("{label} create_file_opener failed: {e}"));
+            let mut direct_stream = opener
+                .open(PartitionedFile::new(path.to_string(), size))
+                .unwrap_or_else(|e| panic!("{label} open failed: {e}"))
+                .await
+                .unwrap_or_else(|e| panic!("{label} open future failed: {e}"));
+            let mut direct_batches: Vec<RecordBatch> = Vec::new();
+            while let Some(item) = direct_stream.next().await {
+                direct_batches
+                    .push(item.unwrap_or_else(|e| panic!("{label} direct stream failed: {e}")));
+            }
+            let direct_counts: Vec<usize> =
+                direct_batches.iter().map(RecordBatch::num_rows).collect();
+            assert_eq!(
+                direct_counts,
+                vec![VORTEX_EXECUTION_BATCH_ROWS, PARTIAL_TAIL],
+                "{label}: direct opener must emit aligned 65,536-row batch + final partial batch"
+            );
+
+            // 2. DataSourceExec path with 65K session config preserves exact rows and sum.
+            let exec = DataSourceExec::from_data_source(config);
+            let batches = datafusion::physical_plan::collect(exec, ctx.task_ctx())
+                .await
+                .unwrap_or_else(|e| panic!("{label} scan failed: {e}"));
+            let row_counts: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+            assert_eq!(
+                row_counts.iter().sum::<usize>(),
+                TOTAL_ROWS,
+                "{label}: exact total row count"
+            );
+            assert!(
+                row_counts.contains(&VORTEX_EXECUTION_BATCH_ROWS),
+                "{label}: expected a 65,536-row batch, got {row_counts:?}"
+            );
+            assert!(
+                row_counts.contains(&PARTIAL_TAIL),
+                "{label}: expected final partial batch of {PARTIAL_TAIL} rows, got {row_counts:?}"
+            );
+            let actual_sum: i64 = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("id column")
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .sum();
+            assert_eq!(actual_sum, expected_sum, "{label}: exact row values");
+        }
+
+        // Verify selective LIMIT scheduling still stops cleanly at the requested limit.
+        let limit_source = vortex_source_with_options(
+            &HotObjects::Warehouse(Arc::clone(&warehouse)),
+            *FIXTURE_TENANT,
+            &schema,
+            true,
+            Some(1),
+        );
+        let limit_config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), limit_source)
+                .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+                    path.to_string(),
+                    size,
+                )]))
+                .with_limit(Some(10))
+                .build();
+        let limit_exec = DataSourceExec::from_data_source(limit_config);
+        let limit_batches = datafusion::physical_plan::collect(limit_exec, ctx.task_ctx())
+            .await
+            .expect("limit scan");
+        let limit_rows: usize = limit_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(limit_rows, 10, "selective LIMIT scan must emit exact limit");
     }
 }

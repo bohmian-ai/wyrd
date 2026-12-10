@@ -34,8 +34,8 @@ use vortex::array::arrays::ConstantArray;
 use vortex::arrow::ExecuteArrowExt as _;
 
 use super::german_str::{
-    GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes, mix_u64,
-    mix_u128,
+    DictHandle, GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes,
+    mix_u64, mix_u128,
 };
 use super::top_k::BorrowedSortVal;
 use super::vector::{
@@ -536,13 +536,404 @@ impl FixedPlusStrSchema {
     }
 }
 
-/// Fallback schema encoding arbitrary multi-column keys via Arrow [`RowConverter`].
+/// Integer comparison operator supported by native [`CaseIntPred`] evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntCmpOp {
+    /// Equal (`=`).
+    Eq,
+    /// Not equal (`<>` / `!=`).
+    NotEq,
+    /// Less than (`<`).
+    Lt,
+    /// Less than or equal (`<=`).
+    LtEq,
+    /// Greater than (`>`).
+    Gt,
+    /// Greater than or equal (`>=`).
+    GtEq,
+}
+
+impl IntCmpOp {
+    /// Flips the comparison operator when swapping left and right operands.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn flip(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::NotEq => Self::NotEq,
+            Self::Lt => Self::Gt,
+            Self::LtEq => Self::GtEq,
+            Self::Gt => Self::Lt,
+            Self::GtEq => Self::LtEq,
+        }
+    }
+
+    /// Evaluates `lhs <self> rhs` for signed 64-bit integers.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn eval_i64(self, lhs: i64, rhs: i64) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::NotEq => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::LtEq => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::GtEq => lhs >= rhs,
+        }
+    }
+
+    /// Evaluates `lhs <self> rhs` for unsigned 64-bit integers.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn eval_u64(self, lhs: u64, rhs: u64) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::NotEq => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::LtEq => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::GtEq => lhs >= rhs,
+        }
+    }
+}
+
+/// Native integer predicate tree for `CASE WHEN <pred> THEN <str_col> ELSE <const> END`.
+///
+/// Evaluated with exact SQL three-valued logic (`NULL` propagates through
+/// `AND`/`OR`/`NOT`, and `CASE WHEN NULL ...` takes the `ELSE` branch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CaseIntPred {
+    /// Signed integer column comparison (`proj_col <op> rhs`).
+    ColCmpI64 {
+        /// Column index inside `DecodedSegment::columns`.
+        proj_col: usize,
+        /// Comparison operator.
+        op: IntCmpOp,
+        /// Right-hand signed integer literal.
+        rhs: i64,
+    },
+    /// Unsigned 64-bit integer column comparison (`proj_col <op> rhs`).
+    ColCmpU64 {
+        /// Column index inside `DecodedSegment::columns`.
+        proj_col: usize,
+        /// Comparison operator.
+        op: IntCmpOp,
+        /// Right-hand unsigned 64-bit integer literal.
+        rhs: u64,
+    },
+    /// Conjunction (`lhs AND rhs`) with SQL three-valued logic.
+    And(Box<Self>, Box<Self>),
+    /// Disjunction (`lhs OR rhs`) with SQL three-valued logic.
+    Or(Box<Self>, Box<Self>),
+    /// Negation (`NOT inner`) with SQL three-valued logic.
+    Not(Box<Self>),
+}
+
+/// Native `CASE WHEN <pred> THEN <dict_col> ELSE <else_bytes> END` selection
+/// evaluated as [`DictHandle`] selection without materializing string payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CaseDictSelect {
+    /// Native integer predicate evaluated with SQL three-valued logic.
+    pub(crate) pred: CaseIntPred,
+    /// Constant bytes returned when `pred` is `false` or `NULL`, or `None` for `ELSE NULL`.
+    pub(crate) else_bytes: Option<Vec<u8>>,
+}
+
+/// One string/binary key column inside [`CompositeDictKeySchema`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompositeStrCol {
+    /// Source string column index inside `DecodedSegment::columns`.
+    pub(crate) proj_col: usize,
+    /// Arrow output data type (`Utf8`, `LargeUtf8`, `Utf8View`, `Binary`, `LargeBinary`, `BinaryView`).
+    pub(crate) data_type: DataType,
+    /// Whether this output column may contain SQL `NULL`.
+    pub(crate) nullable: bool,
+    /// Optional native `CASE` handle selection over `proj_col` and a constant.
+    pub(crate) case_sel: Option<CaseDictSelect>,
+}
+
+/// Output slot selector normalizing column order for [`CompositeDictKeySchema`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompositeOutputSlot {
+    /// Emit fixed column at index `i` in `fixed_schema.cols`.
+    Fixed(usize),
+    /// Emit string column at index `i` in `str_cols`.
+    Str(usize),
+}
+
+/// Composite key schema packing `0..=128` bits of fixed-width columns plus
+/// `1..=64` string/binary columns represented as packed [`DictHandle`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompositeDictKeySchema {
+    /// Packed fixed-width columns (may be empty for pure multi-string keys).
+    pub(crate) fixed_schema: FixedKeySchema,
+    /// Fixed-width header class: `0` (0 B), `1` (8 B), or `2` (16 B).
+    pub(crate) fixed_class: u8,
+    /// String/binary columns represented via packed [`DictHandle`]s.
+    pub(crate) str_cols: Vec<CompositeStrCol>,
+    /// Output column order mapping back to original SQL `GROUP BY` order.
+    pub(crate) output_order: Vec<CompositeOutputSlot>,
+}
+
+impl CompositeDictKeySchema {
+    /// Attempts to build a [`CompositeDictKeySchema`] from `key_cols` and
+    /// optional per-key [`CaseDictSelect`] overrides.
+    ///
+    /// Returns `None` if any column is neither fixed-width nor string/binary,
+    /// if fixed columns exceed 128 bits, or if the string column count is `0`
+    /// or exceeds `64`.
+    #[must_use]
+    pub(crate) fn try_new(
+        key_cols: &[(usize, FieldRef)],
+        case_selects: &[Option<CaseDictSelect>],
+    ) -> Option<Self> {
+        let mut fixed_specs: Vec<(usize, DataType, bool)> = Vec::new();
+        let mut str_cols: Vec<CompositeStrCol> = Vec::new();
+        let mut output_order: Vec<CompositeOutputSlot> = Vec::with_capacity(key_cols.len());
+
+        for (idx, (proj_col, field)) in key_cols.iter().enumerate() {
+            let dt = field.data_type();
+            if is_str_or_bin_type(dt) {
+                let case_sel = case_selects.get(idx).cloned().flatten();
+                output_order.push(CompositeOutputSlot::Str(str_cols.len()));
+                str_cols.push(CompositeStrCol {
+                    proj_col: *proj_col,
+                    data_type: dt.clone(),
+                    nullable: field.is_nullable(),
+                    case_sel,
+                });
+            } else if fixed_bit_width(dt).is_some() {
+                if case_selects.get(idx).is_some_and(Option::is_some) {
+                    return None;
+                }
+                output_order.push(CompositeOutputSlot::Fixed(fixed_specs.len()));
+                fixed_specs.push((*proj_col, dt.clone(), field.is_nullable()));
+            } else {
+                return None;
+            }
+        }
+        if str_cols.is_empty() || str_cols.len() > 64 {
+            return None;
+        }
+        let fixed_schema = if fixed_specs.is_empty() {
+            FixedKeySchema {
+                cols: Vec::new(),
+                total_bits: 0,
+                single_col_null_side: false,
+            }
+        } else {
+            FixedKeySchema::try_new(&fixed_specs, 128, false)?
+        };
+        let fixed_class = if fixed_schema.cols.is_empty() {
+            0
+        } else if fixed_schema.total_bits <= 64 {
+            1
+        } else {
+            2
+        };
+        Some(Self {
+            fixed_schema,
+            fixed_class,
+            str_cols,
+            output_order,
+        })
+    }
+
+    /// Byte length of the packed fixed-width header (`0`, `8`, or `16`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn fixed_bytes(&self) -> usize {
+        match self.fixed_class {
+            0 => 0,
+            1 => 8,
+            _ => 16,
+        }
+    }
+
+    /// Byte length of the string null-validity bitmask (`1` or `8`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn valid_bytes(&self) -> usize {
+        if self.str_cols.len() <= 8 { 1 } else { 8 }
+    }
+
+    /// Total arena record byte length for one composite key.
+    #[inline]
+    #[must_use]
+    pub(crate) fn record_bytes(&self) -> usize {
+        self.fixed_bytes() + self.valid_bytes() + self.str_cols.len() * 8
+    }
+
+    /// Decodes a slice of composite key [`GermanStr`] records back into Arrow
+    /// output arrays in original SQL `GROUP BY` order.
+    ///
+    /// Materializes output strings lazily only for surviving keys in `keys`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if UTF-8 decoding fails or an
+    /// unsupported string/binary output type is requested.
+    pub(crate) fn decode_keys(
+        &self,
+        keys: &[GermanStr],
+        store: &StrStore<'_>,
+    ) -> DataFusionResult<Vec<ArrayRef>> {
+        let fixed_bytes = self.fixed_bytes();
+        let valid_bytes = self.valid_bytes();
+        let header_bytes = fixed_bytes + valid_bytes;
+
+        let fixed_arrays = if self.fixed_schema.cols.is_empty() {
+            Vec::new()
+        } else {
+            let mut words = Vec::with_capacity(keys.len());
+            for &k in keys {
+                let rec = store.resolve_out_of_line(k);
+                let w = if fixed_bytes == 8 {
+                    u128::from(u64::from_le_bytes([
+                        rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7],
+                    ]))
+                } else {
+                    u128::from_le_bytes([
+                        rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7], rec[8],
+                        rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15],
+                    ])
+                };
+                words.push(w);
+            }
+            self.fixed_schema.decode_u128_keys(&words)
+        };
+
+        let mut str_arrays = Vec::with_capacity(self.str_cols.len());
+        for (s_idx, str_col) in self.str_cols.iter().enumerate() {
+            let handle_off = header_bytes + s_idx * 8;
+            let arr = decode_composite_str_col(
+                &str_col.data_type,
+                keys,
+                (fixed_bytes, valid_bytes, s_idx, handle_off),
+                store,
+            )?;
+            str_arrays.push(arr);
+        }
+
+        let mut out = Vec::with_capacity(self.output_order.len());
+        for slot in &self.output_order {
+            match *slot {
+                CompositeOutputSlot::Fixed(i) => out.push(Arc::clone(&fixed_arrays[i])),
+                CompositeOutputSlot::Str(i) => out.push(Arc::clone(&str_arrays[i])),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Decodes one string column from composite [`GermanStr`] records into an Arrow
+/// string/binary array matching `dt`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on invalid UTF-8 or unsupported output type.
+fn decode_composite_str_col(
+    dt: &DataType,
+    keys: &[GermanStr],
+    offsets: (usize, usize, usize, usize),
+    store: &StrStore<'_>,
+) -> DataFusionResult<ArrayRef> {
+    let (fixed_bytes, valid_bytes, s_idx, handle_off) = offsets;
+    let resolve_opt = |k: GermanStr| -> Option<&[u8]> {
+        let rec = store.resolve_out_of_line(k);
+        let valid_mask = if valid_bytes == 1 {
+            u64::from(rec[fixed_bytes])
+        } else {
+            u64::from_le_bytes([
+                rec[fixed_bytes],
+                rec[fixed_bytes + 1],
+                rec[fixed_bytes + 2],
+                rec[fixed_bytes + 3],
+                rec[fixed_bytes + 4],
+                rec[fixed_bytes + 5],
+                rec[fixed_bytes + 6],
+                rec[fixed_bytes + 7],
+            ])
+        };
+        if ((valid_mask >> s_idx) & 1) == 0 {
+            return None;
+        }
+        let handle = DictHandle::from_le_bytes([
+            rec[handle_off],
+            rec[handle_off + 1],
+            rec[handle_off + 2],
+            rec[handle_off + 3],
+            rec[handle_off + 4],
+            rec[handle_off + 5],
+            rec[handle_off + 6],
+            rec[handle_off + 7],
+        ]);
+        Some(store.dict_handle_bytes(handle))
+    };
+
+    macro_rules! build_utf8 {
+        ($builder:expr) => {{
+            let mut b = $builder;
+            for &k in keys {
+                if let Some(bytes) = resolve_opt(k) {
+                    let s = std::str::from_utf8(bytes).map_err(|e| {
+                        DataFusionError::Execution(format!("invalid UTF-8 string key: {e}"))
+                    })?;
+                    b.append_value(s);
+                } else {
+                    b.append_null();
+                }
+            }
+            Ok(Arc::new(b.finish()))
+        }};
+    }
+
+    match dt {
+        DataType::Utf8View => build_utf8!(StringViewBuilder::with_capacity(keys.len())),
+        DataType::Utf8 => build_utf8!(StringBuilder::with_capacity(keys.len(), keys.len() * 16)),
+        DataType::LargeUtf8 => {
+            build_utf8!(LargeStringBuilder::with_capacity(
+                keys.len(),
+                keys.len() * 16
+            ))
+        }
+        DataType::Binary => {
+            let mut b = BinaryBuilder::with_capacity(keys.len(), keys.len() * 16);
+            for &k in keys {
+                b.append_option(resolve_opt(k));
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::LargeBinary => {
+            let mut b = LargeBinaryBuilder::with_capacity(keys.len(), keys.len() * 16);
+            for &k in keys {
+                b.append_option(resolve_opt(k));
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::BinaryView => {
+            let mut b = BinaryViewBuilder::with_capacity(keys.len());
+            for &k in keys {
+                b.append_option(resolve_opt(k));
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported string/binary output type: {other:?}"
+        ))),
+    }
+}
+
+/// Multi-column key schema using packed [`DictHandle`] composite records when
+/// eligible, falling back to Arrow [`RowConverter`] otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowBytesKeySchema {
     /// Column indices inside the scan's needed-column projection.
     pub(crate) proj_cols: Vec<usize>,
     /// Output fields in SQL `GROUP BY` order.
     pub(crate) fields: Vec<FieldRef>,
+    /// Optional packed [`DictHandle`] composite key schema avoiding Arrow row encoding.
+    pub(crate) composite: Option<CompositeDictKeySchema>,
 }
 
 impl RowBytesKeySchema {
@@ -591,16 +982,20 @@ impl RowBytesKeySchema {
         Ok(out)
     }
 
-    /// Decodes a slice of row-encoded [`GermanStr`] keys back into Arrow arrays.
+    /// Decodes a slice of composite or row-encoded [`GermanStr`] keys back into
+    /// Arrow arrays.
     ///
     /// # Errors
     ///
-    /// Returns a [`DataFusionError`] if Arrow row decoding fails.
+    /// Returns a [`DataFusionError`] if composite or Arrow row decoding fails.
     pub(crate) fn decode_keys(
         &self,
         keys: &[GermanStr],
         store: &StrStore<'_>,
     ) -> DataFusionResult<Vec<ArrayRef>> {
+        if let Some(composite) = &self.composite {
+            return composite.decode_keys(keys, store);
+        }
         let converter = self.converter()?;
         let parser = converter.parser();
         let mut owned_bytes: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
@@ -639,6 +1034,26 @@ pub(crate) enum KeyLayout {
 }
 
 impl KeyLayout {
+    /// Selects the narrowest orthogonal [`KeyLayout`] strictly from the key
+    /// columns' types, nullability, total bit width, and optional native `CASE`
+    /// dictionary-handle selections.
+    #[must_use]
+    pub(crate) fn choose_with_case(
+        key_cols: &[(usize, FieldRef)],
+        case_selects: &[Option<CaseDictSelect>],
+    ) -> Self {
+        if case_selects.iter().any(Option::is_some)
+            && let Some(composite) = CompositeDictKeySchema::try_new(key_cols, case_selects)
+        {
+            return Self::RowBytes(RowBytesKeySchema {
+                proj_cols: key_cols.iter().map(|(c, _)| *c).collect(),
+                fields: key_cols.iter().map(|(_, f)| Arc::clone(f)).collect(),
+                composite: Some(composite),
+            });
+        }
+        Self::choose(key_cols)
+    }
+
     /// Selects the narrowest orthogonal [`KeyLayout`] strictly from the key
     /// columns' types, nullability, and total bit width.
     #[must_use]
@@ -700,9 +1115,11 @@ impl KeyLayout {
             }
         }
 
+        let composite = CompositeDictKeySchema::try_new(key_cols, &[]);
         Self::RowBytes(RowBytesKeySchema {
             proj_cols: key_cols.iter().map(|(c, _)| *c).collect(),
             fields: key_cols.iter().map(|(_, f)| Arc::clone(f)).collect(),
+            composite,
         })
     }
 
@@ -728,6 +1145,7 @@ impl KeyLayout {
             Self::FixedU128(_) => "FixedU128",
             Self::GermanStr(_) => "GermanStr",
             Self::FixedPlusStr(_) => "FixedPlusStr",
+            Self::RowBytes(s) if s.composite.is_some() => "RowBytes(CompositeDict)",
             Self::RowBytes(_) => "RowBytes",
         }
     }

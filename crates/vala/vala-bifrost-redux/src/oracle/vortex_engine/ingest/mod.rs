@@ -16,6 +16,7 @@
 //!   [`super::partitions::IngestOutput`] so ingest buffers remain accounted until
 //!   the merge stage drains and drops them.
 
+mod composite;
 mod dense_u32;
 mod dictionary;
 mod locked;
@@ -745,22 +746,36 @@ impl WorkerState {
                 res?;
             }
             Self::RowBytes { schema, state } => {
-                let converter = if let Some(c) = bufs.row_converter.as_ref() {
-                    c
-                } else {
-                    bufs.row_converter = Some(schema.converter()?);
-                    bufs.row_converter.as_ref().expect("just initialized")
-                };
-                let keys = schema.encode_segment(seg, converter, scratch.arena, scratch.ctx)?;
                 let mut khs = std::mem::take(&mut bufs.str_khs);
-                khs.clear();
-                khs.reserve(keys.len());
-                let empty_store = StrStore::single(&[], scratch.arena.as_slice());
-                for gs in keys {
-                    let h = empty_store.hash_with(gs, scratch.hasher);
-                    khs.push((HashedGermanStr::new(gs, h), h));
-                }
-                let res: DataFusionResult<()> = (|| {
+                let encode_res = if let Some(composite) = &schema.composite {
+                    let mut fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+                    let r = composite::encode_composite_segment(
+                        composite,
+                        seg,
+                        scratch,
+                        &mut fixed_keys,
+                        &mut khs,
+                    );
+                    bufs.fixed_keys = fixed_keys;
+                    r
+                } else {
+                    let converter = if let Some(c) = bufs.row_converter.as_ref() {
+                        c
+                    } else {
+                        bufs.row_converter = Some(schema.converter()?);
+                        bufs.row_converter.as_ref().expect("just initialized")
+                    };
+                    let keys = schema.encode_segment(seg, converter, scratch.arena, scratch.ctx)?;
+                    khs.clear();
+                    khs.reserve(keys.len());
+                    let empty_store = StrStore::single(&[], scratch.arena.as_slice());
+                    for gs in keys {
+                        let h = empty_store.hash_with(gs, scratch.hasher);
+                        khs.push((HashedGermanStr::new(gs, h), h));
+                    }
+                    Ok(())
+                };
+                let res: DataFusionResult<()> = encode_res.and_then(|()| {
                     let (resolved, work) =
                         bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
                     state.ingest_segment_selection(
@@ -772,7 +787,7 @@ impl WorkerState {
                         work,
                     );
                     Ok(())
-                })();
+                });
                 bufs.str_khs = khs;
                 res?;
             }

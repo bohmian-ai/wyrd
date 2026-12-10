@@ -1172,6 +1172,11 @@ impl DictGroupAccumulator {
     /// Folds extremum lanes of `src` at `src_gid` into `self` at `group_id`,
     /// remapping deferred dictionary slots and updating
     /// [`Self::owned_extremum_bytes`] in `O(1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if a deferred dictionary code is
+    /// out of bounds during extremum comparison.
     fn merge_group_extremums_from(
         &mut self,
         group_id: usize,
@@ -1216,19 +1221,22 @@ impl DictGroupAccumulator {
     /// ONLY those winners (and any dictionaries referenced by their deferred
     /// extremums) into a tiny compact [`DictGroupAccumulator`].
     ///
-    /// Used after a key-disjoint radix partition has merged ALL workers'
-    /// contributions so the full partition and its memory reservation can be
-    /// dropped immediately before moving to the next partition.
+    /// Pre-admits the simultaneous peak (`self.allocated_bytes() + compact_est
+    /// + winners_scratch`) on `reservation` BEFORE allocating the compact
+    /// destination while `self` is still live. The caller drops `self` and then
+    /// reconciles `reservation` down to `compact.allocated_bytes()`.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` rejects the
-    /// Top-K heap reservation, or [`DataFusionError::Internal`] if
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` or
+    /// `reservation` rejects the Top-K selection heap or simultaneous compact
+    /// destination pre-admission, or [`DataFusionError::Internal`] if
     /// `spec.count_agg_idx` is not a `COUNT` aggregate.
     pub(crate) fn compact_to_top_k(
         &self,
         spec: DictTopKSpec,
         pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+        reservation: &mut crate::oracle::fused::memory::FusedReservation,
     ) -> DataFusionResult<Self> {
         if !self.supports_top_k(spec) {
             return Err(DataFusionError::Internal(format!(
@@ -1241,12 +1249,84 @@ impl DictGroupAccumulator {
         if winners.is_empty() {
             return Ok(Self::new(&self.aggs));
         }
-        let payload_bytes: usize = winners
-            .iter()
-            .map(|&(_, g)| self.keys.keys()[g].out_of_line_bytes())
-            .sum();
-        let mut compact = Self::with_capacity_and_arena(&self.aggs, winners.len(), payload_bytes);
+
+        // Compute exact upper bound for the compact destination while `self`
+        // is still live, and pre-admit on `reservation` BEFORE allocating.
+        let w = winners.len();
         let needs_extremum = self.has_extremum();
+        let mut regular_payload_bytes = 0_usize;
+        let mut regular_count = 0_usize;
+        let mut max_regular_len = 0_usize;
+        let mut oversized_bytes = 0_usize;
+        let mut oversized_count = 0_usize;
+        let mut owned_ext_bytes = 0_usize;
+        for &(_, g) in &winners {
+            let key_bytes = self.keys.keys()[g].out_of_line_bytes();
+            if key_bytes > 0 {
+                if key_bytes > STRING_ARENA_SLAB_BYTES {
+                    oversized_bytes = oversized_bytes.saturating_add(key_bytes);
+                    oversized_count = oversized_count.saturating_add(1);
+                } else {
+                    regular_payload_bytes = regular_payload_bytes.saturating_add(key_bytes);
+                    regular_count = regular_count.saturating_add(1);
+                    max_regular_len = max_regular_len.max(key_bytes);
+                }
+            }
+            if needs_extremum {
+                for lane in &self.extremum_lanes {
+                    owned_ext_bytes = owned_ext_bytes.saturating_add(lane[g].allocated_bytes());
+                }
+            }
+        }
+        let payload_bytes = regular_payload_bytes.saturating_add(oversized_bytes);
+        let min_buckets = GroupKeyTable::bucket_capacity_for_groups(w);
+        let table_meta = min_buckets
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(w.saturating_mul(size_of::<GroupKey>()))
+            .saturating_add(w.saturating_mul(size_of::<u64>()));
+        let arena_est = StringArena::estimate_fresh_slab_bytes(
+            regular_payload_bytes,
+            regular_count,
+            max_regular_len,
+            oversized_bytes,
+            oversized_count,
+        );
+        let lane_bytes = w
+            .saturating_mul(self.count_lanes.len())
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(
+                w.saturating_mul(self.extremum_lanes.len())
+                    .saturating_mul(size_of::<DeferredStringExtremum>()),
+            )
+            .saturating_add(owned_ext_bytes);
+        let registry_bytes = if needs_extremum {
+            let total_dicts = self.registry.dicts().len();
+            let max_referenced = total_dicts.min(w.saturating_mul(self.extremum_lanes.len()));
+            let registry_cap = if max_referenced == 0 {
+                0
+            } else {
+                max_referenced.max(4).next_power_of_two()
+            };
+            registry_cap
+                .saturating_mul(size_of::<DictValuesSlice>())
+                .saturating_add(total_dicts.saturating_mul(size_of::<Option<u32>>()))
+        } else {
+            0
+        };
+        let winners_scratch = winners
+            .capacity()
+            .saturating_mul(size_of::<(usize, usize)>());
+        let compact_est = table_meta
+            .saturating_add(arena_est)
+            .saturating_add(lane_bytes)
+            .saturating_add(registry_bytes);
+        reservation.sync_exact(
+            self.allocated_bytes()
+                .saturating_add(compact_est)
+                .saturating_add(winners_scratch),
+        )?;
+
+        let mut compact = Self::with_capacity_and_arena(&self.aggs, w, payload_bytes);
         let mut lazy_remap: Vec<Option<u32>> = if needs_extremum {
             vec![None; self.registry.dicts().len()]
         } else {

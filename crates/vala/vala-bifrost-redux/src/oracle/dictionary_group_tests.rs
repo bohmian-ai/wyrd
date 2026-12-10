@@ -1361,6 +1361,20 @@ fn find_fused_dict_group_exec(
     None
 }
 
+/// Returns `true` when `plan` contains a `ProjectionExec` whose subtree
+/// directly contains a [`FusedDictGroupExec`] (proving Q34 Top-K pushdown
+/// traversed `ProjectionExec` and preserved it above the fused operator).
+fn has_projection_over_fused_dict_group(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if let Some(proj) = plan.downcast_ref::<datafusion::physical_plan::projection::ProjectionExec>()
+        && find_fused_dict_group_exec(proj.input()).is_some()
+    {
+        return true;
+    }
+    plan.children()
+        .into_iter()
+        .any(has_projection_over_fused_dict_group)
+}
+
 /// Real-file SQL proof for Q33 (`SELECT url, COUNT(*) AS c ... ORDER BY c DESC LIMIT 10`)
 /// and Q34 (`SELECT 1, url, COUNT(*) AS c ... GROUP BY 1, url ORDER BY c DESC LIMIT 10`):
 ///
@@ -1448,6 +1462,11 @@ async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
     let q33_exec =
         find_fused_dict_group_exec(&q33_plan).expect("Q33 plan must contain FusedDictGroupExec");
     assert_eq!(
+        q33_exec.spec().output_mode,
+        crate::oracle::fused::spec::AggregateOutputMode::Final,
+        "Q33 multi-partition SQL must push Top-K into completed Final mode"
+    );
+    assert_eq!(
         q33_exec.top_k(),
         Some(DictTopKSpec {
             limit: 10,
@@ -1455,6 +1474,11 @@ async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
             key_tie_break: None,
         }),
         "Q33 must push exact DictTopKSpec(limit=10, count_agg_idx=0, key_tie_break=None)"
+    );
+    assert_eq!(
+        q33_exec.metrics().and_then(|m| m.output_rows()),
+        Some(10),
+        "FusedDictGroupExec itself must emit only 10 rows into Arrow before outer SortExec"
     );
     let mut q33_actual: Vec<(String, i64)> = Vec::new();
     let mut q33_emitted_str_bytes = 0_usize;
@@ -1502,8 +1526,17 @@ async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
     )
     .await
     .expect("Q34 must succeed");
+    assert!(
+        has_projection_over_fused_dict_group(&q34_plan),
+        "Q34 plan must retain ProjectionExec directly above FusedDictGroupExec"
+    );
     let q34_exec =
         find_fused_dict_group_exec(&q34_plan).expect("Q34 plan must contain FusedDictGroupExec");
+    assert_eq!(
+        q34_exec.spec().output_mode,
+        crate::oracle::fused::spec::AggregateOutputMode::Final,
+        "Q34 multi-partition SQL must push Top-K into completed Final mode"
+    );
     assert_eq!(
         q34_exec.top_k(),
         Some(DictTopKSpec {
@@ -1512,6 +1545,11 @@ async fn q33_and_q34_real_sql_push_exact_dict_top_k_spec_and_preserve_order() {
             key_tie_break: None,
         }),
         "Q34 must push exact DictTopKSpec(limit=10) through ProjectionExec"
+    );
+    assert_eq!(
+        q34_exec.metrics().and_then(|m| m.output_rows()),
+        Some(10),
+        "Q34 FusedDictGroupExec itself must emit only 10 rows into Arrow before ProjectionExec/SortExec"
     );
     let mut q34_actual: Vec<(i64, String, i64)> = Vec::new();
     let mut q34_emitted_str_bytes = 0_usize;
@@ -1645,6 +1683,11 @@ async fn large_offset_dict_sql_pushes_limit_plus_offset_retention_bound() {
     let exec = find_fused_dict_group_exec(&plan)
         .expect("large-offset SQL must contain FusedDictGroupExec");
     assert_eq!(
+        exec.spec().output_mode,
+        crate::oracle::fused::spec::AggregateOutputMode::Final,
+        "large-offset SQL must push Top-K into completed Final mode"
+    );
+    assert_eq!(
         exec.top_k(),
         Some(DictTopKSpec {
             limit: 1010,
@@ -1652,6 +1695,11 @@ async fn large_offset_dict_sql_pushes_limit_plus_offset_retention_bound() {
             key_tie_break: Some((false, false)),
         }),
         "LIMIT 10 OFFSET 1000 must push retention bound 1010 into FusedDictGroupExec"
+    );
+    assert_eq!(
+        exec.metrics().and_then(|m| m.output_rows()),
+        Some(1010),
+        "large-offset FusedDictGroupExec itself must emit only 1010 rows into Arrow before outer SortExec/GlobalLimitExec"
     );
 
     let mut actual: Vec<(String, i64)> = Vec::new();

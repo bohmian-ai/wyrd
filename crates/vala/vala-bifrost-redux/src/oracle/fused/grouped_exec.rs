@@ -841,10 +841,13 @@ async fn merge_partials_parallel_radix(
                 // merged ALL workers' contributions for its key-disjoint hash
                 // slice, so retaining only its `<= limit` winners and dropping
                 // the full partition + reservation immediately is exact.
+                // `compact_to_top_k` pre-admits `full + compact + scratch` on
+                // `part_res` before allocating; `part_acc` is dropped BEFORE
+                // shrinking `part_res` to `compact.allocated_bytes()`.
                 if let Some(tk) = per_part_top_k
                     && part_acc.len() > tk.limit
                 {
-                    let compact = part_acc.compact_to_top_k(tk, Some(&pool_w))?;
+                    let compact = part_acc.compact_to_top_k(tk, Some(&pool_w), &mut part_res)?;
                     drop(part_acc);
                     part_res.sync_exact(compact.allocated_bytes())?;
                     local_merged.push((compact, part_res));
@@ -1619,7 +1622,7 @@ mod tests {
         assert_eq!(full_pool_dyn.reserved(), 0);
 
         let topk_peak_pool = Arc::new(crate::oracle::fused::test_support::PeakTrackingPool::new(
-            Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024)),
+            Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)),
         ));
         let topk_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&topk_peak_pool) as Arc<dyn MemoryPool>;
         let tp0 = build_skewed_partial(0, &topk_pool_dyn);

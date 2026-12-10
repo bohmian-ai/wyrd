@@ -1110,17 +1110,17 @@ async fn topk_unordered_limit_int16_scatter_and_dict_distinct_parity() {
     let q34_base_plan = ctx
         .sql(q34_sql)
         .await
-        .unwrap()
+        .expect("parse Q34 SQL")
         .create_physical_plan()
         .await
-        .unwrap();
+        .expect("plan Q34 baseline");
     let q34_fused_plan = fuse_vortex_plans(
         ctx.sql(q34_sql)
             .await
-            .unwrap()
+            .expect("parse Q34 SQL for fusion")
             .create_physical_plan()
             .await
-            .unwrap(),
+            .expect("plan Q34 for fusion"),
     );
     let q34_explain = displayable(q34_fused_plan.as_ref())
         .indent(true)
@@ -1129,8 +1129,12 @@ async fn topk_unordered_limit_int16_scatter_and_dict_distinct_parity() {
         q34_explain.contains("FusedDictGroupExec") && q34_explain.contains("top_k_limit=3"),
         "Q34-style query must push top_k_limit=3 into FusedDictGroupExec through ProjectionExec:\n{q34_explain}"
     );
-    let q34_base_batches = collect(q34_base_plan, ctx.task_ctx()).await.unwrap();
-    let q34_fused_batches = collect(q34_fused_plan, ctx.task_ctx()).await.unwrap();
+    let q34_base_batches = collect(q34_base_plan, ctx.task_ctx())
+        .await
+        .expect("collect Q34 baseline");
+    let q34_fused_batches = collect(q34_fused_plan, ctx.task_ctx())
+        .await
+        .expect("collect Q34 fused");
     let format_ordered_rows = |batches: &[RecordBatch]| -> Vec<String> {
         let mut out = Vec::new();
         for b in batches {

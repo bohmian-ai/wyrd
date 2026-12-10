@@ -139,20 +139,15 @@ impl StringArena {
         }
         // Any payload that overflows `rem` allocates at least one 1 MiB slab
         // (or an exact oversized slab if a single string exceeds 1 MiB). For
-        // payloads > 1 MiB, adjacent slabs hold > 1 MiB together, so at most
-        // `ceil(2 * payload / 1 MiB)` slabs can be allocated even under
-        // adversarial ~512 KiB strings; smaller payloads <= 1 MiB fit in at
-        // most 1 new 1 MiB slab.
+        // payloads <= 1 MiB, all strings fit in at most 1 new 1 MiB slab; for
+        // larger payloads, `ceil(overflow / 1 MiB) + 1` covers exact slabs plus
+        // one slab of tail slack without 2x payload over-reservation.
         let (new_slabs, slab_bytes) = if additional_payload_bytes <= STRING_ARENA_SLAB_BYTES {
             (1_usize, STRING_ARENA_SLAB_BYTES)
         } else {
-            let slabs = additional_payload_bytes
-                .saturating_mul(2)
-                .div_ceil(STRING_ARENA_SLAB_BYTES)
-                .max(1);
-            let bytes = slabs
-                .saturating_mul(STRING_ARENA_SLAB_BYTES)
-                .max(additional_payload_bytes);
+            let overflow = additional_payload_bytes.saturating_sub(rem);
+            let slabs = overflow.div_ceil(STRING_ARENA_SLAB_BYTES).saturating_add(1);
+            let bytes = slabs.saturating_mul(STRING_ARENA_SLAB_BYTES).max(overflow);
             (slabs, bytes)
         };
         let next_chunks_len = self.chunks.len().saturating_add(new_slabs);
@@ -555,7 +550,8 @@ mod tests {
             );
         }
 
-        // 3. Growth pre-admission from empty arena covers impending 1 MiB slab.
+        // 3. Growth pre-admission from empty arena covers impending 1 MiB slab
+        //    and avoids 2x payload over-reservation on multi-slab growth.
         let mut growing = StringArena::default();
         let growth_est = growing.worst_case_growth_bytes(100);
         assert!(growth_est >= STRING_ARENA_SLAB_BYTES);
@@ -564,6 +560,17 @@ mod tests {
             growth_est >= growing.allocated_bytes(),
             "worst_case_growth_bytes ({growth_est}) must cover impending 1 MiB slab ({})",
             growing.allocated_bytes()
+        );
+        let multi_growth_est = StringArena::default().worst_case_growth_bytes(total_payload);
+        assert!(
+            multi_growth_est < total_payload.saturating_mul(2),
+            "worker growth estimate ({multi_growth_est}) must avoid 2x payload over-reservation ({})",
+            total_payload * 2
+        );
+        assert!(
+            multi_growth_est >= arena_multi.allocated_bytes(),
+            "worker growth estimate ({multi_growth_est}) must cover multi-slab actual ({})",
+            arena_multi.allocated_bytes()
         );
 
         // 4. Oversized string (> 1 MiB) gets a dedicated slab and is covered.

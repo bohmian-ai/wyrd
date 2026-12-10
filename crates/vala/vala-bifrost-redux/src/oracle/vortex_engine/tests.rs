@@ -1104,13 +1104,57 @@ async fn topk_unordered_limit_int16_scatter_and_dict_distinct_parity() {
     let ctx = setup_vortex_table(&[batch], 4, None).await;
 
     // 1. Q34-style `SELECT 1, k_str, COUNT(*) AS c ... GROUP BY 1, k_str ORDER BY c DESC LIMIT 3`
-    //    must push `top_k=3` through the pass-through `ProjectionExec(1, k_str, c)`!
-    assert_sql_parity(
-        &ctx,
-        "SELECT 1, k_str, COUNT(*) AS c FROM t GROUP BY 1, k_str ORDER BY c DESC, k_str ASC LIMIT 3",
-        "top_k=3",
-    )
-    .await;
+    //    must push `top_k_limit=3` into `FusedDictGroupExec` through the
+    //    `ProjectionExec(1, k_str, c)` and preserve exact ORDER BY output order!
+    let q34_sql = "SELECT 1, k_str, COUNT(*) AS c FROM t GROUP BY 1, k_str ORDER BY c DESC, k_str ASC LIMIT 3";
+    let q34_base_plan = ctx
+        .sql(q34_sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let q34_fused_plan = fuse_vortex_plans(
+        ctx.sql(q34_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    let q34_explain = displayable(q34_fused_plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        q34_explain.contains("FusedDictGroupExec") && q34_explain.contains("top_k_limit=3"),
+        "Q34-style query must push top_k_limit=3 into FusedDictGroupExec through ProjectionExec:\n{q34_explain}"
+    );
+    let q34_base_batches = collect(q34_base_plan, ctx.task_ctx()).await.unwrap();
+    let q34_fused_batches = collect(q34_fused_plan, ctx.task_ctx()).await.unwrap();
+    let format_ordered_rows = |batches: &[RecordBatch]| -> Vec<String> {
+        let mut out = Vec::new();
+        for b in batches {
+            for r in 0..b.num_rows() {
+                let row: Vec<String> = b
+                    .columns()
+                    .iter()
+                    .map(|c| {
+                        arrow::util::display::array_value_to_string(c.as_ref(), r)
+                            .unwrap_or_else(|_| "<err>".to_owned())
+                    })
+                    .collect();
+                out.push(row.join("|"));
+            }
+        }
+        out
+    };
+    let q34_base_ordered = format_ordered_rows(&q34_base_batches);
+    let q34_fused_ordered = format_ordered_rows(&q34_fused_batches);
+    assert_eq!(q34_fused_ordered.len(), 3);
+    assert_eq!(
+        q34_fused_ordered, q34_base_ordered,
+        "Q34 fused output must match baseline in exact ORDER BY order"
+    );
 
     // 2. Q17-style `SELECT k_i64_null, k_str, COUNT(*) FROM t GROUP BY k_i64_null, k_str LIMIT 3`
     //    (nullable Int64 = 65 bits + Utf8 -> MUST choose FixedPlusStr, NOT RowBytes, AND fire unordered_limit=3!)

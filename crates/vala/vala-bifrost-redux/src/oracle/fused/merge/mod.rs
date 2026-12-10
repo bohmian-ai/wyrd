@@ -13,15 +13,18 @@ pub(crate) mod radix;
 pub(crate) mod table;
 
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::DataType;
 use datafusion::common::hash_utils::LocalByteHasher;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use tokio_util::sync::CancellationToken;
 
 use crate::oracle::fused::distinct::{
-    DISTINCT_PARTITIONS, DistinctPartitionChunks, DistinctScalar,
+    DISTINCT_PARALLEL_THRESHOLD, DISTINCT_PARTITIONS, DedupContext, DistinctPartitionChunks,
+    DistinctScalar,
 };
 use crate::oracle::fused::memory::MEMORY_SYNC_GRANULARITY;
 use crate::oracle::fused::spec::AggregateOutputMode;
@@ -137,6 +140,21 @@ impl TrackedReservation {
         Ok(())
     }
 
+    /// Pre-admits growth so at least `needed_bytes` are reserved without
+    /// shrinking existing headroom when `needed_bytes <= self.reserved`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
+    /// the query memory pool cannot admit the growth delta.
+    pub(crate) fn try_grow_to(&mut self, needed_bytes: usize) -> DataFusionResult<()> {
+        if needed_bytes > self.reserved {
+            self.reservation.try_grow(needed_bytes - self.reserved)?;
+            self.reserved = needed_bytes;
+        }
+        Ok(())
+    }
+
     /// Shrinks up to `bytes` from this reservation, returning the actual number
     /// of bytes shrunk.
     pub(crate) fn shrink_up_to(&mut self, bytes: usize) -> usize {
@@ -177,6 +195,21 @@ impl IngestReservationPool {
                     break;
                 }
                 bytes -= res.shrink_up_to(bytes);
+            }
+        }
+    }
+
+    /// Shrinks excess reserved bytes down to `target_bytes` while keeping at
+    /// least `target_bytes` continuously charged with zero release/reacquire gap.
+    pub(crate) fn shrink_to(&self, target_bytes: usize) {
+        if let Ok(mut guard) = self.reservations.lock() {
+            let total: usize = guard.iter().map(TrackedReservation::reserved_bytes).sum();
+            let mut excess = total.saturating_sub(target_bytes);
+            for res in guard.iter_mut() {
+                if excess == 0 {
+                    break;
+                }
+                excess -= res.shrink_up_to(excess);
             }
         }
     }
@@ -255,14 +288,16 @@ impl RadixSplitSpec {
     }
 }
 
-/// Compact 16-byte copyable byte-slice reference stored inside a [`ByteArena`]
-/// with a precomputed 64-bit hash.
+/// Compact copyable byte-slice reference stored inside a [`ByteArena`]
+/// with its owning worker `arena_id` and precomputed 64-bit hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ArenaStr {
-    /// Byte offset into the owning [`ByteArena`].
+    /// Byte offset into the owning worker buffer of [`ByteArena`].
     pub(crate) offset: u32,
-    /// Byte length inside the owning [`ByteArena`].
+    /// Byte length inside the owning worker buffer of [`ByteArena`].
     pub(crate) len: u32,
+    /// Worker buffer index within a combined [`ByteArena`].
+    pub(crate) arena_id: u32,
     /// Precomputed 64-bit hash of the byte slice.
     pub(crate) hash: u64,
 }
@@ -272,27 +307,92 @@ impl ArenaStr {
     pub(crate) const ZERO: Self = Self {
         offset: 0,
         len: 0,
+        arena_id: 0,
         hash: 0,
     };
 }
 
 /// Contiguous, safe, append-only byte arena backing [`ArenaStr`] group keys and
-/// string/binary `COUNT(DISTINCT)` values.
-#[derive(Debug, Default)]
+/// string/binary `COUNT(DISTINCT)` values across single- or multi-worker scans.
+#[derive(Debug)]
 pub(crate) struct ByteArena {
-    /// Contiguous byte buffer.
-    bytes: Vec<u8>,
+    /// Starting arena id owned by `buffers[0]` (`worker_idx` during parallel
+    /// ingest, `0` after [`Self::combine`]).
+    base_id: u32,
+    /// Contiguous byte buffers (`len == 1` per worker during ingest, `len == W`
+    /// after zero-copy [`Self::combine`]).
+    buffers: Vec<Vec<u8>>,
+}
+
+impl Default for ByteArena {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ByteArena {
-    /// Creates an empty [`ByteArena`].
+    /// Creates an empty single-worker [`ByteArena`] with `arena_id = 0`.
     #[must_use]
-    pub(crate) const fn new() -> Self {
-        Self { bytes: Vec::new() }
+    pub(crate) fn new() -> Self {
+        Self::for_worker(0)
     }
 
-    /// Appends `slice` into the arena and returns its compact [`ArenaStr`]
-    /// handle with a precomputed 64-bit hash.
+    /// Creates an empty worker-local [`ByteArena`] tagging every interned
+    /// [`ArenaStr`] with `worker_id` so multiple worker arenas can be combined
+    /// in `O(W)` with zero byte copies.
+    #[must_use]
+    pub(crate) fn for_worker(worker_id: u32) -> Self {
+        Self {
+            base_id: worker_id,
+            buffers: vec![Vec::new()],
+        }
+    }
+
+    /// Combines multiple worker-local [`ByteArena`]s into one read-only multi-
+    /// buffer arena in `O(W)` time with zero byte copies.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a worker `base_id` cannot fit in `usize` on the target platform.
+    #[must_use]
+    pub(crate) fn combine(arenas: Vec<Self>) -> Self {
+        if arenas.is_empty() {
+            return Self::new();
+        }
+        let max_id = arenas
+            .iter()
+            .map(|a| usize::try_from(a.base_id).expect("arena base_id fits in usize"))
+            .max()
+            .unwrap_or(0);
+        let mut buffers = vec![Vec::new(); max_id.saturating_add(1)];
+        for arena in arenas {
+            let slot = usize::try_from(arena.base_id).expect("arena base_id fits in usize");
+            if let Some(buf) = arena.buffers.into_iter().next() {
+                buffers[slot] = buf;
+            }
+        }
+        Self {
+            base_id: 0,
+            buffers,
+        }
+    }
+
+    /// Returns the additional capacity bytes required if `slice_len` bytes are
+    /// appended to the active buffer, or `0` when existing capacity suffices.
+    #[inline]
+    #[must_use]
+    pub(crate) fn growth_bytes_for(&self, slice_len: usize) -> usize {
+        let buf = &self.buffers[0];
+        let needed_len = buf.len().saturating_add(slice_len);
+        if needed_len <= buf.capacity() {
+            return 0;
+        }
+        let doubled = buf.capacity().saturating_mul(2).max(64);
+        doubled.max(needed_len).saturating_sub(buf.capacity())
+    }
+
+    /// Appends `slice` into the active buffer and returns its compact
+    /// [`ArenaStr`] handle with a precomputed 64-bit hash.
     ///
     /// # Errors
     ///
@@ -303,28 +403,35 @@ impl ByteArena {
         slice: &[u8],
         hasher: &LocalByteHasher,
     ) -> DataFusionResult<ArenaStr> {
-        let offset = u32::try_from(self.bytes.len()).map_err(|_| {
-            datafusion::error::DataFusionError::ResourcesExhausted(
+        let buf = &mut self.buffers[0];
+        let offset = u32::try_from(buf.len()).map_err(|_| {
+            DataFusionError::ResourcesExhausted(
                 "fused distinct byte arena offset exceeded u32::MAX".to_owned(),
             )
         })?;
         let len = u32::try_from(slice.len()).map_err(|_| {
-            datafusion::error::DataFusionError::ResourcesExhausted(
+            DataFusionError::ResourcesExhausted(
                 "fused distinct byte slice length exceeded u32::MAX".to_owned(),
             )
         })?;
-        self.bytes.extend_from_slice(slice);
+        buf.extend_from_slice(slice);
         let hash = hasher.hash_bytes(slice);
-        Ok(ArenaStr { offset, len, hash })
+        Ok(ArenaStr {
+            offset,
+            len,
+            arena_id: self.base_id,
+            hash,
+        })
     }
 
     /// Returns the borrowed byte slice referenced by `handle`.
     #[inline]
     #[must_use]
     pub(crate) fn as_bytes(&self, handle: ArenaStr) -> &[u8] {
+        let buf_idx = handle.arena_id.wrapping_sub(self.base_id) as usize;
         let start = handle.offset as usize;
         let end = start + handle.len as usize;
-        &self.bytes[start..end]
+        &self.buffers[buf_idx][start..end]
     }
 
     /// Returns `true` when `a` and `b` reference identical byte sequences.
@@ -334,11 +441,19 @@ impl ByteArena {
         a.hash == b.hash && a.len == b.len && self.as_bytes(a) == self.as_bytes(b)
     }
 
-    /// Returns total heap bytes allocated by this arena.
+    /// Returns total heap bytes allocated by this arena across all buffers.
     #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        self.bytes.capacity()
+        self.buffers.iter().map(Vec::capacity).sum()
+    }
+
+    /// Returns total used byte length across all buffers.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn len_bytes(&self) -> usize {
+        self.buffers.iter().map(Vec::len).sum()
     }
 }
 
@@ -858,38 +973,46 @@ pub(crate) fn merged_groups_bytes<K: MergeGroupKey>(groups: &[MergedGroup<K>]) -
     groups.iter().map(MergedGroup::allocated_bytes).sum()
 }
 
-/// Merged partition output paired with its live [`TrackedReservation`],
+/// Merged partition output paired with its live [`TrackedReservation`]s,
 /// ensuring returned groups remain governed by the query memory pool until
-/// consumed or dropped.
+/// consumed or dropped with zero release/reacquire gap.
 pub(crate) struct MergedPartition<K: MergeGroupKey> {
     /// Merged groups produced for this partition.
     pub(crate) groups: Vec<MergedGroup<K>>,
-    /// Live query-pool reservation covering [`Self::groups`] until drop.
-    reservation: TrackedReservation,
+    /// Live query-pool reservations covering [`Self::groups`] until drop.
+    reservations: Vec<TrackedReservation>,
 }
 
 impl<K: MergeGroupKey> std::fmt::Debug for MergedPartition<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reserved: usize = self
+            .reservations
+            .iter()
+            .map(TrackedReservation::reserved_bytes)
+            .sum();
         f.debug_struct("MergedPartition")
             .field("groups_len", &self.groups.len())
-            .field("reserved_bytes", &self.reservation.reserved_bytes())
+            .field("reserved_bytes", &reserved)
             .finish()
     }
 }
 
 impl<K: MergeGroupKey> MergedPartition<K> {
-    /// Splits this merged partition into its groups and live reservation so
+    /// Splits this merged partition into its groups and live reservations so
     /// callers can retain memory governance through final output emission.
     #[must_use]
-    pub(crate) fn into_parts(self) -> (Vec<MergedGroup<K>>, TrackedReservation) {
-        (self.groups, self.reservation)
+    pub(crate) fn into_parts(self) -> (Vec<MergedGroup<K>>, Vec<TrackedReservation>) {
+        (self.groups, self.reservations)
     }
 
     /// Returns bytes currently reserved for this partition's live groups.
     #[cfg(test)]
     #[must_use]
-    pub(crate) const fn reserved_bytes(&self) -> usize {
-        self.reservation.reserved_bytes()
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.reservations
+            .iter()
+            .map(TrackedReservation::reserved_bytes)
+            .sum()
     }
 }
 
@@ -909,6 +1032,11 @@ pub(crate) struct PartitionMergeContext<'a> {
     pub(crate) memory_pool: &'a Arc<dyn MemoryPool>,
     /// Optional ingest reservation pool drained as chunks are consumed.
     pub(crate) ingest_res: Option<&'a IngestReservationPool>,
+    /// Maximum worker threads permitted for parallel large-bucket dedup /
+    /// sub-bucket merging (`1` disables nested thread fanout).
+    pub(crate) max_dedup_threads: usize,
+    /// Optional query cancellation token checked across merge and dedup granules.
+    pub(crate) cancel: Option<&'a CancellationToken>,
 }
 
 /// Merges one radix partition's rider chunks and co-routed `COUNT(DISTINCT)`
@@ -940,13 +1068,16 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
     ctx: &PartitionMergeContext<'_>,
     direct_threshold: usize,
 ) -> DataFusionResult<MergedPartition<K>> {
+    if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
     let total_rows: usize = rider_chunks.iter().map(RiderChunk::len).sum();
     let total_pairs: usize = distinct_chunks.iter().map(|(_, c)| c.total_pairs()).sum();
     let mut tracked = TrackedReservation::new("FusedDistinct::merge_partition", ctx.memory_pool);
     if total_rows == 0 && total_pairs == 0 {
         return Ok(MergedPartition {
             groups: Vec::new(),
-            reservation: tracked,
+            reservations: vec![tracked],
         });
     }
 
@@ -968,6 +1099,9 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         tracked.sync_exact(prev_alloc)?;
 
         for chunk in rider_chunks {
+            if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let freed = chunk.allocated_bytes();
             table.merge_rider_chunk(&chunk, ctx, &mut tracked, 0, &mut prev_alloc)?;
             drop(chunk);
@@ -982,7 +1116,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         tracked.sync_exact(merged_groups_bytes(&out))?;
         return Ok(MergedPartition {
             groups: out,
-            reservation: tracked,
+            reservations: vec![tracked],
         });
     }
 
@@ -1018,10 +1152,156 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         .sum();
     tracked.sync_exact(remaining_bucket_bytes)?;
 
+    if buckets.len() > 1
+        && ctx.max_dedup_threads > 1
+        && total_rows.saturating_add(total_pairs) >= DISTINCT_PARALLEL_THRESHOLD
+    {
+        let num_threads = ctx.max_dedup_threads.min(buckets.len());
+        let bucket_slots: Vec<Mutex<Option<radix::RadixBucket<K>>>> =
+            buckets.into_iter().map(|b| Mutex::new(Some(b))).collect();
+        let sb_tracked = Mutex::new((tracked, remaining_bucket_bytes));
+        let next_idx = AtomicUsize::new(0);
+        let sub_ctx = PartitionMergeContext {
+            rider_kinds: ctx.rider_kinds,
+            num_distincts: ctx.num_distincts,
+            mode: ctx.mode,
+            arena: ctx.arena,
+            hasher: ctx.hasher,
+            memory_pool: ctx.memory_pool,
+            ingest_res: ctx.ingest_res,
+            max_dedup_threads: 1,
+            cancel: ctx.cancel,
+        };
+        let worker_results: Vec<DataFusionResult<(Vec<MergedGroup<K>>, TrackedReservation)>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..num_threads)
+                    .map(|w_idx| {
+                        let bucket_slots = &bucket_slots;
+                        let sb_tracked = &sb_tracked;
+                        let next_idx = &next_idx;
+                        let sub_ctx = &sub_ctx;
+                        s.spawn(move || {
+                            let mut w_tracked = TrackedReservation::new(
+                                format!("FusedDistinct::merge_sub_bucket[{w_idx}]"),
+                                sub_ctx.memory_pool,
+                            );
+                            let mut table = MergeTable::new(
+                                sub_ctx.rider_kinds,
+                                sub_ctx.num_distincts,
+                                collect_values,
+                            );
+                            let mut local_groups = Vec::new();
+                            let mut local_groups_bytes = 0usize;
+                            loop {
+                                if sub_ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
+                                    return Err(DataFusionError::Execution(
+                                        "query cancelled".to_owned(),
+                                    ));
+                                }
+                                let idx = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
+                                if idx >= bucket_slots.len() {
+                                    break;
+                                }
+                                let bucket_opt = {
+                                    let mut guard = bucket_slots[idx].lock().map_err(|_| {
+                                        DataFusionError::Execution(
+                                            "merge sub-bucket lock poisoned".to_owned(),
+                                        )
+                                    })?;
+                                    guard.take()
+                                };
+                                let Some(bucket) = bucket_opt else {
+                                    continue;
+                                };
+                                let bucket_bytes = bucket.allocated_bytes();
+                                if bucket.is_empty() {
+                                    drop(bucket);
+                                } else {
+                                    table.clear();
+                                    let mut prev_alloc = table.allocated_bytes();
+                                    w_tracked
+                                        .sync(local_groups_bytes.saturating_add(prev_alloc))?;
+                                    table.merge_rider_chunk(
+                                        &bucket.riders,
+                                        sub_ctx,
+                                        &mut w_tracked,
+                                        local_groups_bytes,
+                                        &mut prev_alloc,
+                                    )?;
+                                    let bucket_distincts: Vec<(usize, DistinctPartitionChunks<K>)> =
+                                        bucket
+                                            .distinct
+                                            .into_iter()
+                                            .map(|(agg_idx, chunks, _)| (agg_idx, chunks))
+                                            .collect();
+                                    apply_distinct_chunks(
+                                        &mut table,
+                                        bucket_distincts,
+                                        sub_ctx,
+                                        &mut w_tracked,
+                                        local_groups_bytes,
+                                    )?;
+                                    let drained = table.drain_groups();
+                                    local_groups_bytes = local_groups_bytes
+                                        .saturating_add(merged_groups_bytes(&drained));
+                                    local_groups.extend(drained);
+                                }
+                                if bucket_bytes > 0 {
+                                    let mut guard = sb_tracked.lock().map_err(|_| {
+                                        DataFusionError::Execution(
+                                            "merge sub-bucket reservation lock poisoned".to_owned(),
+                                        )
+                                    })?;
+                                    guard.1 = guard.1.saturating_sub(bucket_bytes);
+                                    let rem = guard.1;
+                                    guard.0.sync(rem)?;
+                                }
+                            }
+                            drop(table);
+                            w_tracked.sync_exact(merged_groups_bytes(&local_groups))?;
+                            Ok((local_groups, w_tracked))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().map_err(|_| {
+                            DataFusionError::Execution(
+                                "merge sub-bucket worker panicked".to_owned(),
+                            )
+                        })?
+                    })
+                    .collect()
+            });
+
+        let (mut tracked, _) = sb_tracked.into_inner().map_err(|_| {
+            DataFusionError::Execution("merge sub-bucket reservation lock poisoned".to_owned())
+        })?;
+        tracked.sync_exact(0)?;
+
+        let mut all_groups = Vec::new();
+        let mut worker_reservations = Vec::with_capacity(worker_results.len());
+        for res in worker_results {
+            let (groups, w_res) = res?;
+            all_groups.extend(groups);
+            if w_res.reserved_bytes() > 0 {
+                worker_reservations.push(w_res);
+            }
+        }
+        return Ok(MergedPartition {
+            groups: all_groups,
+            reservations: worker_reservations,
+        });
+    }
+
     let mut table = MergeTable::new(ctx.rider_kinds, ctx.num_distincts, collect_values);
     let mut all_groups = Vec::new();
     let mut all_groups_bytes = 0usize;
     for bucket in buckets.drain(..) {
+        if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
         let bucket_bytes = bucket.allocated_bytes();
         if bucket.is_empty() {
             remaining_bucket_bytes = remaining_bucket_bytes.saturating_sub(bucket_bytes);
@@ -1059,12 +1339,18 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
     tracked.sync_exact(merged_groups_bytes(&all_groups))?;
     Ok(MergedPartition {
         groups: all_groups,
-        reservation: tracked,
+        reservations: vec![tracked],
     })
 }
 
 /// Deduplicates each distinct aggregate's chunks and records either exact counts
 /// (`Single`/`Final`) or unique values (`Partial`) into `table`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or
+/// [`DataFusionError::ResourcesExhausted`] if table or dedup memory exceeds
+/// `ctx.memory_pool`.
 fn apply_distinct_chunks<K: MergeGroupKey>(
     table: &mut MergeTable<K>,
     distinct_chunks: Vec<(usize, DistinctPartitionChunks<K>)>,
@@ -1072,46 +1358,47 @@ fn apply_distinct_chunks<K: MergeGroupKey>(
     tracked: &mut TrackedReservation,
     base_bytes: usize,
 ) -> DataFusionResult<()> {
+    let dedup_ctx = DedupContext {
+        arena: ctx.arena,
+        hasher: ctx.hasher,
+        memory_pool: ctx.memory_pool,
+        ingest_res: ctx.ingest_res,
+        max_dedup_threads: ctx.max_dedup_threads,
+        cancel: ctx.cancel,
+        #[cfg(test)]
+        workers_probe: None,
+    };
     let mut prev_alloc = table.allocated_bytes();
     for (distinct_idx, chunks) in distinct_chunks {
+        if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
         if ctx.mode.is_partial() {
-            chunks.dedup_values(
-                ctx.arena,
-                ctx.hasher,
-                ctx.memory_pool,
-                ctx.ingest_res,
-                |group_key, val| {
-                    let h = group_key.hash_key(ctx.arena, ctx.hasher);
-                    let (slot, _) =
-                        table.probe_or_insert(group_key, h, ctx.rider_kinds, ctx.arena, ctx.hasher);
-                    table.add_distinct_value(slot, distinct_idx, val);
-                    let cur = table.allocated_bytes();
-                    if cur > prev_alloc {
-                        prev_alloc = cur;
-                        tracked.sync(base_bytes.saturating_add(cur))?;
-                    }
-                    Ok(())
-                },
-            )?;
+            chunks.dedup_values(&dedup_ctx, |group_key, val| {
+                let h = group_key.hash_key(ctx.arena, ctx.hasher);
+                let (slot, _) =
+                    table.probe_or_insert(group_key, h, ctx.rider_kinds, ctx.arena, ctx.hasher);
+                table.add_distinct_value(slot, distinct_idx, val);
+                let cur = table.allocated_bytes();
+                if cur > prev_alloc {
+                    prev_alloc = cur;
+                    tracked.sync(base_bytes.saturating_add(cur))?;
+                }
+                Ok(())
+            })?;
         } else {
-            chunks.dedup_counts(
-                ctx.arena,
-                ctx.hasher,
-                ctx.memory_pool,
-                ctx.ingest_res,
-                |group_key, delta| {
-                    let h = group_key.hash_key(ctx.arena, ctx.hasher);
-                    let (slot, _) =
-                        table.probe_or_insert(group_key, h, ctx.rider_kinds, ctx.arena, ctx.hasher);
-                    table.add_distinct_count(slot, distinct_idx, delta);
-                    let cur = table.allocated_bytes();
-                    if cur > prev_alloc {
-                        prev_alloc = cur;
-                        tracked.sync(base_bytes.saturating_add(cur))?;
-                    }
-                    Ok(())
-                },
-            )?;
+            chunks.dedup_counts(&dedup_ctx, |group_key, delta| {
+                let h = group_key.hash_key(ctx.arena, ctx.hasher);
+                let (slot, _) =
+                    table.probe_or_insert(group_key, h, ctx.rider_kinds, ctx.arena, ctx.hasher);
+                table.add_distinct_count(slot, distinct_idx, delta);
+                let cur = table.allocated_bytes();
+                if cur > prev_alloc {
+                    prev_alloc = cur;
+                    tracked.sync(base_bytes.saturating_add(cur))?;
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(())

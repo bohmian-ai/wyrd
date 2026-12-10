@@ -2052,7 +2052,7 @@ impl Oracle {
                 .map_err(|_| BifrostError::QueryExecutionFailed)?,
         );
         let snapshot = self.cluster.snapshot();
-        let profile = profile::QueryProfile::new_if_enabled()
+        let profile = profile::QueryProfile::new_if_enabled_with_trace(context.trace_id.as_deref())
             .unwrap_or_else(profile::QueryProfile::disabled_shared);
         let planned = self
             .planner

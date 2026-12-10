@@ -286,14 +286,19 @@ struct WorkDiagnostics {
     /// Number of participating work-diagnostic operator/partition contributions
     /// that executed without reporting any REQ-011 work-diagnostic counter.
     missing_work_contributions: AtomicU64,
+    /// Whether [`QueryProfile::fold_root`] folded an executed plan into this
+    /// record (`false` distinguishes an unfolded/abandoned profile from a
+    /// folded plan that executed zero fused diagnostic operators).
+    folded: std::sync::atomic::AtomicBool,
 }
 
 impl WorkDiagnostics {
-    /// Allocates fresh zero-initialized work-diagnostic accumulators and
-    /// captures the current request's trace identity when present.
-    fn new() -> Self {
+    /// Allocates fresh zero-initialized work-diagnostic accumulators carrying
+    /// the caller's explicit request trace identity when present (falling back
+    /// to the active tracing span's trace identity at creation time).
+    fn new(trace_id: Option<&str>) -> Self {
         Self {
-            trace_id: current_trace_id(),
+            trace_id: trace_id.map(str::to_owned).or_else(current_trace_id),
             prepared_tiles_consumed: AtomicU64::new(0),
             generic_decode_spans: AtomicU64::new(0),
             code_domain_rows: AtomicU64::new(0),
@@ -307,6 +312,7 @@ impl WorkDiagnostics {
             unordered_limit_locked_groups: AtomicU64::new(0),
             observed_work_contributions: AtomicU64::new(0),
             missing_work_contributions: AtomicU64::new(0),
+            folded: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -471,7 +477,7 @@ impl WorkDiagnostics {
     fn evidence_status(&self) -> WorkEvidenceStatus {
         let observed = self.observed_work_contributions.load(Ordering::Relaxed);
         let missing = self.missing_work_contributions.load(Ordering::Relaxed);
-        if observed == 0 {
+        if !self.folded.load(Ordering::Relaxed) || (observed == 0 && missing > 0) {
             WorkEvidenceStatus::Unavailable
         } else if missing > 0 {
             WorkEvidenceStatus::Partial
@@ -659,12 +665,25 @@ impl QueryProfile {
     /// (`DEBUG` tracing, a non-noop `metrics` recorder, or explicit
     /// `WYRD_ORACLE_WORK_DIAGNOSTICS=1`); returns `None` when disabled so warm
     /// queries pay zero heap allocation.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new_if_enabled() -> Option<Arc<Self>> {
+        Self::new_if_enabled_with_trace(None)
+    }
+
+    /// Allocates a new [`QueryProfile`] pinned to `trace_id` when profiling is
+    /// enabled (`DEBUG` tracing, a non-noop `metrics` recorder, or explicit
+    /// `WYRD_ORACLE_WORK_DIAGNOSTICS=1`).
+    ///
+    /// Retaining the request's explicit `trace_id` prevents asynchronous stream
+    /// settlement or Drop-time context switches from emitting an unrelated
+    /// ambient trace identity.
+    #[must_use]
+    pub(crate) fn new_if_enabled_with_trace(trace_id: Option<&str>) -> Option<Arc<Self>> {
         let work_diag = work_diagnostics_enabled();
         let enabled =
             work_diag || tracing::enabled!(tracing::Level::DEBUG) || metrics_recorder_installed();
-        enabled.then(|| Arc::new(Self::with_options(true, work_diag)))
+        enabled.then(|| Arc::new(Self::with_options_and_trace(true, work_diag, trace_id)))
     }
 
     /// Returns a cheap clone of the process-wide disabled [`QueryProfile`],
@@ -704,10 +723,18 @@ impl QueryProfile {
 
     /// Creates a profile with explicit `enabled` and `work_diag` states,
     /// allocating [`WorkDiagnostics`] only when both are `true`.
+    #[cfg(test)]
     fn with_options(enabled: bool, work_diag: bool) -> Self {
+        Self::with_options_and_trace(enabled, work_diag, None)
+    }
+
+    /// Creates a profile with explicit `enabled`, `work_diag`, and `trace_id`
+    /// states, allocating [`WorkDiagnostics`] only when both booleans are
+    /// `true`.
+    fn with_options_and_trace(enabled: bool, work_diag: bool, trace_id: Option<&str>) -> Self {
         let mut profile = Self::with_enabled(enabled);
         if enabled && work_diag {
-            profile.work_diagnostics = Some(Box::new(WorkDiagnostics::new()));
+            profile.work_diagnostics = Some(Box::new(WorkDiagnostics::new(trace_id)));
         }
         profile
     }
@@ -722,6 +749,9 @@ impl QueryProfile {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let work_diag = self.work_diagnostics.as_deref();
+        if let Some(diag) = work_diag {
+            diag.folded.store(true, Ordering::Relaxed);
+        }
         Self::fold_plan(root, &mut operators, work_diag);
         if work_diag.is_none() {
             operators.retain(|event, _| !is_work_diagnostic_event(event));
@@ -885,12 +915,7 @@ impl Drop for QueryProfile {
             let evidence_status = diag.evidence_status();
             let span = tracing::Span::current();
             span.record("evidence_status", evidence_status.as_str());
-            let trace_id = diag
-                .trace_id
-                .as_deref()
-                .map(str::to_owned)
-                .or_else(current_trace_id)
-                .unwrap_or_default();
+            let trace_id = diag.trace_id.as_deref().unwrap_or_default();
             if evidence_status == WorkEvidenceStatus::Unavailable {
                 tracing::info!(
                     target: "vala_bifrost_redux::oracle::profile",

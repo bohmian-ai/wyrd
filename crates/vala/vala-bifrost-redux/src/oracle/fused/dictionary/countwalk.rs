@@ -97,6 +97,23 @@ impl DictValuesSlice {
         }
     }
 
+    /// Returns an upper bound on the raw string/binary payload bytes stored in
+    /// this dictionary slice so callers can pre-admit worst-case key-arena
+    /// growth before interning keys.
+    #[inline]
+    #[must_use]
+    pub(crate) fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Flat(retained) => retained.flat().bytes.len(),
+            Self::VarBinView { values, .. } => values
+                .data_buffers()
+                .iter()
+                .map(vortex::array::buffer::BufferHandle::len)
+                .sum::<usize>()
+                .saturating_add(values.len().saturating_mul(12)),
+        }
+    }
+
     /// Returns `true` when dictionary codes are strictly lexicographically
     /// sorted (`code_a < code_b` implies `val_a < val_b`).
     #[inline]
@@ -400,15 +417,6 @@ impl DictGroupAggState {
             }
         }
     }
-
-    /// Estimates heap bytes owned by this aggregate state.
-    #[must_use]
-    fn allocated_bytes(&self) -> usize {
-        match self {
-            Self::Count(_) => 0,
-            Self::Extremum(e) => e.allocated_bytes(),
-        }
-    }
 }
 
 /// Cross-file dictionary-domain grouped aggregate accumulator.
@@ -421,6 +429,9 @@ pub(crate) struct DictGroupAccumulator {
     registry: DictRegistry,
     /// Ordered aggregate descriptors.
     aggs: Vec<DictGroupAggKind>,
+    /// Incremental heap byte total for per-group state vectors and owned
+    /// fallback extremum buffers, keeping [`Self::allocated_bytes`] `O(1)`.
+    group_state_bytes: usize,
 }
 
 impl DictGroupAccumulator {
@@ -432,7 +443,20 @@ impl DictGroupAccumulator {
             groups: Vec::new(),
             registry: DictRegistry::default(),
             aggs: aggs.to_vec(),
+            group_state_bytes: 0,
         }
+    }
+
+    /// Appends a freshly initialized per-group state row and updates
+    /// [`Self::group_state_bytes`] in `O(1)`.
+    #[inline]
+    fn push_new_group(&mut self) {
+        let row: Vec<DictGroupAggState> = self.aggs.iter().map(DictGroupAggState::new).collect();
+        self.group_state_bytes = self.group_state_bytes.saturating_add(
+            row.capacity()
+                .saturating_mul(size_of::<DictGroupAggState>()),
+        );
+        self.groups.push(row);
     }
 
     /// Pass 2 live-code countwalk: evaluates `key_expr` ONLY on
@@ -518,8 +542,7 @@ impl DictGroupAccumulator {
         code: u32,
     ) -> DataFusionResult<()> {
         if is_new {
-            let row = self.aggs.iter().map(DictGroupAggState::new).collect();
-            self.groups.push(row);
+            self.push_new_group();
         }
         let flat = self.registry.get(dict_slot);
         let states = &mut self.groups[group_id];
@@ -561,10 +584,8 @@ impl DictGroupAccumulator {
         } else {
             self.keys.intern_null()
         };
-        let aggs = &self.aggs;
         if is_new {
-            let row = aggs.iter().map(DictGroupAggState::new).collect();
-            self.groups.push(row);
+            self.push_new_group();
         }
         for (state, kind) in self.groups[group_id].iter_mut().zip(self.aggs.iter()) {
             if matches!(kind, DictGroupAggKind::CountStar)
@@ -610,8 +631,7 @@ impl DictGroupAccumulator {
             let (group_id, is_new) = self.keys.intern_arrow_value(key_array.as_ref(), row)?;
             let src_bytes = read_arrow_opt_bytes(masked_source.as_ref(), row)?;
             if is_new {
-                let init_row = self.aggs.iter().map(DictGroupAggState::new).collect();
-                self.groups.push(init_row);
+                self.push_new_group();
             }
             let states = &mut self.groups[group_id];
             for (state, kind) in states.iter_mut().zip(self.aggs.iter()) {
@@ -626,12 +646,24 @@ impl DictGroupAccumulator {
                     }
                     (DictGroupAggState::Extremum(ext), DictGroupAggKind::MinSameCol { .. }) => {
                         if let Some(b) = src_bytes {
+                            let before = ext.allocated_bytes();
                             ext.update_owned_bytes(b, &self.registry, true)?;
+                            let after = ext.allocated_bytes();
+                            self.group_state_bytes = self
+                                .group_state_bytes
+                                .saturating_sub(before)
+                                .saturating_add(after);
                         }
                     }
                     (DictGroupAggState::Extremum(ext), DictGroupAggKind::MaxSameCol { .. }) => {
                         if let Some(b) = src_bytes {
+                            let before = ext.allocated_bytes();
                             ext.update_owned_bytes(b, &self.registry, false)?;
+                            let after = ext.allocated_bytes();
+                            self.group_state_bytes = self
+                                .group_state_bytes
+                                .saturating_sub(before)
+                                .saturating_add(after);
                         }
                     }
                     _ => {}
@@ -660,8 +692,7 @@ impl DictGroupAccumulator {
         for (other_key, other_states) in other.keys.keys().iter().zip(other.groups) {
             let (group_id, is_new) = self.keys.intern_from_other(*other_key, other.keys.arena());
             if is_new {
-                let row = self.aggs.iter().map(DictGroupAggState::new).collect();
-                self.groups.push(row);
+                self.push_new_group();
             }
             let target_states = &mut self.groups[group_id];
             for ((dst, src), kind) in target_states
@@ -691,7 +722,13 @@ impl DictGroupAccumulator {
                             }
                             other_ext => other_ext,
                         };
+                        let before = a.allocated_bytes();
                         a.merge_from(remapped, &self.registry, true)?;
+                        let after = a.allocated_bytes();
+                        self.group_state_bytes = self
+                            .group_state_bytes
+                            .saturating_sub(before)
+                            .saturating_add(after);
                     }
                     (
                         DictGroupAggState::Extremum(a),
@@ -707,7 +744,13 @@ impl DictGroupAccumulator {
                             }
                             other_ext => other_ext,
                         };
+                        let before = a.allocated_bytes();
                         a.merge_from(remapped, &self.registry, false)?;
+                        let after = a.allocated_bytes();
+                        self.group_state_bytes = self
+                            .group_state_bytes
+                            .saturating_sub(before)
+                            .saturating_add(after);
                     }
                     _ => {}
                 }
@@ -778,22 +821,10 @@ impl DictGroupAccumulator {
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
     }
 
-    /// Estimates heap bytes currently allocated by this accumulator.
+    /// Estimates heap bytes currently allocated by this accumulator in `O(1)`.
+    #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let group_bytes: usize = self
-            .groups
-            .iter()
-            .map(|row| {
-                row.capacity()
-                    .saturating_mul(size_of::<DictGroupAggState>())
-                    .saturating_add(
-                        row.iter()
-                            .map(DictGroupAggState::allocated_bytes)
-                            .sum::<usize>(),
-                    )
-            })
-            .sum();
         self.keys
             .allocated_bytes()
             .saturating_add(
@@ -801,7 +832,7 @@ impl DictGroupAccumulator {
                     .capacity()
                     .saturating_mul(size_of::<Vec<DictGroupAggState>>()),
             )
-            .saturating_add(group_bytes)
+            .saturating_add(self.group_state_bytes)
             .saturating_add(self.registry.allocated_bytes())
     }
 }

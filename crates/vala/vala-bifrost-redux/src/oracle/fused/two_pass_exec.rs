@@ -1825,7 +1825,7 @@ fn combine_pass1_prim_owners<T: Copy + Ord>(
     eliminated_rows = eliminated_rows.saturating_add((total_singletons - heap_cap) as u64);
     drop(owners);
 
-    FlatU64AdmitSet::try_from_keys(raw_keys, admit_null, eliminated_rows, reservation)
+    FlatU64AdmitSet::try_from_keys(raw_keys, admit_null, eliminated_rows, reservation, cancel)
 }
 
 /// Combines pruned per-partition byte-key Pass-1 owner outputs into the final
@@ -1854,8 +1854,21 @@ fn combine_pass1_bytes_owners(
         o.reservation
             .sync_exact(existing_bytes.saturating_add(combined_vec_bytes))?;
         let mut keys = Vec::with_capacity(total);
-        keys.extend(o.repeated);
-        keys.extend(o.singletons);
+        let mut copied = 0usize;
+        for k in o.repeated {
+            if (copied & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            copied += 1;
+            keys.push(k);
+        }
+        for k in o.singletons {
+            if (copied & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            copied += 1;
+            keys.push(k);
+        }
         o.reservation.sync_exact(
             keys.capacity()
                 .saturating_mul(size_of::<HashedStringKey>())
@@ -1867,6 +1880,7 @@ fn combine_pass1_bytes_owners(
             o.has_null,
             o.eliminated_rows,
             o.reservation,
+            cancel,
         );
     }
 
@@ -1993,6 +2007,7 @@ fn combine_pass1_bytes_owners(
         admit_null,
         eliminated_rows,
         reservation,
+        cancel,
     )
 }
 
@@ -2285,12 +2300,14 @@ async fn run_pass1_parallel(
                 false,
                 0,
                 FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+                cancel.as_ref(),
             )?),
             ScalarKeyFamily::U64 => CompactAdmitSet::U64(FlatU64AdmitSet::try_from_keys(
                 Vec::new(),
                 false,
                 0,
                 FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+                cancel.as_ref(),
             )?),
             ScalarKeyFamily::Bool => CompactAdmitSet::Bool(FlatBoolAdmitSet::new(
                 false,
@@ -2306,6 +2323,7 @@ async fn run_pass1_parallel(
                     false,
                     0,
                     FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+                    cancel.as_ref(),
                 )?)
             }
         });
@@ -3806,7 +3824,7 @@ impl WinningRows {
     /// Estimates output Arrow batch bytes for `indices` across every unique
     /// projected column in `spec.output_col_map`.
     fn estimate_emit_bytes(&self, spec: &FusedTwoPassTopKSpec, indices: &[usize]) -> usize {
-        estimate_output_batch_bytes_inner(spec, indices.len(), |group_pos| {
+        estimate_output_batch_bytes_inner(spec, indices.len(), |group_pos, is_view| {
             let mut total_payload = 0usize;
             let mut out_of_line = 0usize;
             if let CompactKeyCol::Bytes(v) = &self.cols[group_pos] {
@@ -3820,8 +3838,19 @@ impl WinningRows {
                         }
                     }
                 }
+                if is_view {
+                    let Some(bs) = view_builder_fixed_block_size(out_of_line) else {
+                        return 0;
+                    };
+                    return exact_view_builder_block_bytes(
+                        indices.iter().filter_map(|&idx| {
+                            v[idx].map(|k| k.as_bytes(&self.arena, &mut inline_buf).len())
+                        }),
+                        bs as usize,
+                    );
+                }
             }
-            (total_payload, out_of_line)
+            total_payload
         })
     }
 }
@@ -3834,7 +3863,7 @@ fn estimate_multi_partition_emit_bytes(
     parts: &[WinningRows],
     refs: &[(usize, usize)],
 ) -> usize {
-    estimate_output_batch_bytes_inner(spec, refs.len(), |group_pos| {
+    estimate_output_batch_bytes_inner(spec, refs.len(), |group_pos, is_view| {
         let mut total_payload = 0usize;
         let mut out_of_line = 0usize;
         let mut inline_buf = [0u8; INLINE_STR_MAX];
@@ -3849,7 +3878,22 @@ fn estimate_multi_partition_emit_bytes(
                 }
             }
         }
-        (total_payload, out_of_line)
+        if is_view {
+            let Some(bs) = view_builder_fixed_block_size(out_of_line) else {
+                return 0;
+            };
+            return exact_view_builder_block_bytes(
+                refs.iter().filter_map(|&(p_idx, row_idx)| {
+                    if let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[group_pos] {
+                        v[row_idx].map(|k| k.as_bytes(&parts[p_idx].arena, &mut inline_buf).len())
+                    } else {
+                        None
+                    }
+                }),
+                bs as usize,
+            );
+        }
+        total_payload
     })
 }
 
@@ -3867,13 +3911,39 @@ fn view_builder_fixed_block_size(out_of_line_bytes: usize) -> Option<u32> {
     }
 }
 
+/// Simulates exact Next-Fit fixed data-block packing for Arrow
+/// `StringViewBuilder` / `BinaryViewBuilder` configured with
+/// `.with_fixed_block_size(block_size)` over actual winner byte lengths,
+/// accurately accounting for block fragmentation and oversized (`> block_size`)
+/// values with zero heap allocations.
+fn exact_view_builder_block_bytes(
+    lengths: impl IntoIterator<Item = usize>,
+    block_size: usize,
+) -> usize {
+    let mut total_bytes = 0usize;
+    let mut cur_used = 0usize;
+    for len in lengths {
+        if len <= INLINE_STR_MAX {
+            continue;
+        }
+        if cur_used == 0 || cur_used.saturating_add(len) > block_size {
+            total_bytes = total_bytes.saturating_add(len.max(block_size));
+            cur_used = if len >= block_size { 0 } else { len };
+        } else {
+            cur_used = cur_used.saturating_add(len);
+        }
+    }
+    total_bytes
+}
+
 /// Shared accurate output Arrow allocation estimator covering every unique
 /// projected column in `spec.output_col_map` (buffers, offsets, null bitmaps,
-/// alignment, fixed view-builder blocks, and temporary conversion vectors).
+/// alignment, exact Next-Fit fixed view-builder blocks, and temporary
+/// conversion vectors).
 fn estimate_output_batch_bytes_inner(
     spec: &FusedTwoPassTopKSpec,
     num_rows: usize,
-    mut bytes_payload_for_group: impl FnMut(usize) -> (usize, usize),
+    mut bytes_for_group: impl FnMut(usize, bool) -> usize,
 ) -> usize {
     let mut total = spec
         .output_col_map
@@ -3903,7 +3973,7 @@ fn estimate_output_batch_bytes_inner(
                 let dt = spec.output_schema.field(out_idx).data_type();
                 let col_est = match dt {
                     DataType::Utf8 | DataType::Binary => {
-                        let (payload, _) = bytes_payload_for_group(pos);
+                        let payload = bytes_for_group(pos, false);
                         payload
                             .saturating_add(
                                 num_rows.saturating_add(1).saturating_mul(size_of::<i32>()),
@@ -3912,7 +3982,7 @@ fn estimate_output_batch_bytes_inner(
                             .saturating_add(64)
                     }
                     DataType::LargeUtf8 | DataType::LargeBinary => {
-                        let (payload, _) = bytes_payload_for_group(pos);
+                        let payload = bytes_for_group(pos, false);
                         payload
                             .saturating_add(
                                 num_rows.saturating_add(1).saturating_mul(size_of::<i64>()),
@@ -3921,17 +3991,7 @@ fn estimate_output_batch_bytes_inner(
                             .saturating_add(64)
                     }
                     DataType::Utf8View | DataType::BinaryView => {
-                        let (_, out_of_line) = bytes_payload_for_group(pos);
-                        let block_bytes =
-                            if let Some(bs) = view_builder_fixed_block_size(out_of_line) {
-                                let bs_usize = bs as usize;
-                                out_of_line
-                                    .div_ceil(bs_usize)
-                                    .saturating_add(1)
-                                    .saturating_mul(bs_usize)
-                            } else {
-                                0
-                            };
+                        let block_bytes = bytes_for_group(pos, true);
                         block_bytes
                             .saturating_add(num_rows.saturating_mul(16))
                             .saturating_add(null_bitmap_bytes)
@@ -6959,6 +7019,7 @@ mod tests {
                 false,
                 3,
                 FusedReservation::new("arrow_test_admit", &pool),
+                None,
             )
             .expect("admit"),
         );
@@ -8101,5 +8162,26 @@ mod tests {
             ]
         );
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies [`exact_view_builder_block_bytes`] accounts for Next-Fit fixed
+    /// block fragmentation (e.g. `6 * 1_048_577` B on 2 MiB blocks -> 12 MiB),
+    /// oversized values (`> block_size`), and inline (`<= 12 B`) values.
+    #[test]
+    fn exact_view_builder_block_bytes_handles_fragmentation_and_oversized() {
+        let two_mib = 2 * 1024 * 1024;
+        // 6 values of (1 MiB + 1 B) cannot share a 2 MiB block -> 6 blocks = 12 MiB.
+        let fragmented = [1_048_577_usize; 6];
+        assert_eq!(
+            exact_view_builder_block_bytes(fragmented, two_mib),
+            6 * two_mib
+        );
+        // Inline values (<= 12 B) allocate zero blocks.
+        assert_eq!(exact_view_builder_block_bytes([0, 4, 12], 16 * 1024), 0);
+        // Oversized value (> block_size) allocates its exact length.
+        assert_eq!(
+            exact_view_builder_block_bytes([3 * 1024 * 1024, 100], two_mib),
+            3 * 1024 * 1024 + two_mib
+        );
     }
 }

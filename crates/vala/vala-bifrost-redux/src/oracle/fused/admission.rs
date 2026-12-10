@@ -76,8 +76,9 @@ use std::mem::size_of;
 
 use arrow::datatypes::DataType;
 use datafusion::common::hash_utils::LocalByteHasher;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+use tokio_util::sync::CancellationToken;
 
 use super::keys::strings::{BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, StringArena};
 use super::memory::FusedReservation;
@@ -653,19 +654,23 @@ pub(crate) struct FlatU64AdmitSet {
 
 impl FlatU64AdmitSet {
     /// Builds a [`FlatU64AdmitSet`] from already-deduplicated `keys`,
-    /// pre-admitting the projected table footprint before allocating and
-    /// reconciling the reservation to exact live bytes before returning.
+    /// pre-admitting the projected table footprint before allocating, polling
+    /// `cancel` every 4,096 keys, and reconciling the reservation to exact live
+    /// bytes before returning.
     ///
     /// # Errors
     ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// `reservation` cannot admit the table storage.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` cannot
+    /// admit the table storage, or [`DataFusionError::Execution`] if `cancel`
+    /// is triggered.
     pub(crate) fn try_from_keys(
         keys: Vec<u64>,
         admit_null: bool,
         eliminated_rows: u64,
         mut reservation: FusedReservation,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Self> {
+        const POLL_MASK: usize = 4095;
         let est_bytes = keys
             .capacity()
             .saturating_mul(size_of::<u64>())
@@ -673,6 +678,9 @@ impl FlatU64AdmitSet {
         reservation.sync_exact(est_bytes)?;
         let mut table = FlatTagTable::with_capacity(keys.len());
         for (slot, &key) in keys.iter().enumerate() {
+            if (slot & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let h = mix_u64(key);
             let idx = u32::try_from(slot).expect("admitted key slot fits in u32");
             table.insert_unique(h, idx, |&s| mix_u64(keys[s as usize]));
@@ -774,27 +782,34 @@ pub(crate) struct FlatBytesAdmitSet {
 impl FlatBytesAdmitSet {
     /// Builds a [`FlatBytesAdmitSet`] by taking ownership of deduplicated
     /// `source_keys` and `source_arena`, pre-admitting both source and new set
-    /// storage before allocating, dropping the owned source buffers, and
-    /// reconciling the reservation to exact live bytes before returning.
+    /// storage before allocating, polling `cancel` every 4,096 keys, dropping
+    /// the owned source buffers, and reconciling the reservation to exact live
+    /// bytes before returning.
     ///
     /// # Errors
     ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// `reservation` cannot admit the coexisting source and candidate set.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` cannot
+    /// admit the coexisting source and candidate set, or
+    /// [`DataFusionError::Execution`] if `cancel` is triggered.
     pub(crate) fn try_from_owned_keys(
         source_keys: Vec<HashedStringKey>,
         source_arena: StringArena,
         admit_null: bool,
         eliminated_rows: u64,
         mut reservation: FusedReservation,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Self> {
+        const POLL_MASK: usize = 4095;
         let source_bytes = source_keys
             .capacity()
             .saturating_mul(size_of::<HashedStringKey>())
             .saturating_add(source_arena.allocated_bytes());
         let mut arena_needed = 0usize;
         let mut inline_buf = [0u8; INLINE_STR_MAX];
-        for &k in &source_keys {
+        for (idx, &k) in source_keys.iter().enumerate() {
+            if (idx & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let b = k.as_bytes(&source_arena, &mut inline_buf);
             if b.len() > INLINE_STR_MAX {
                 arena_needed = arena_needed.saturating_add(b.len());
@@ -812,6 +827,9 @@ impl FlatBytesAdmitSet {
         let mut keys = Vec::with_capacity(source_keys.len());
         let mut table = FlatTagTable::with_capacity(source_keys.len());
         for (slot, &src) in source_keys.iter().enumerate() {
+            if (slot & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let b = src.as_bytes(&source_arena, &mut inline_buf);
             let k = HashedStringKey::from_bytes_with_hash(b, src.hash(), &mut arena);
             let h = k.hash();
@@ -1357,6 +1375,7 @@ mod tests {
                 true,
                 15,
                 FusedReservation::new("test_i64_admit", &pool),
+                None,
             )
             .expect("admit i64 set");
             let i64_set = CompactAdmitSet::I64(set);
@@ -1387,6 +1406,7 @@ mod tests {
                 false,
                 50,
                 FusedReservation::new("test_bytes_admit", &pool),
+                None,
             )
             .expect("admit bytes set");
             let bytes_set = CompactAdmitSet::Bytes(set);
@@ -1407,6 +1427,7 @@ mod tests {
             false,
             0,
             FusedReservation::new("test_tight_admit", &tight),
+            None,
         )
         .err()
         .expect("32 B pool must refuse FlatU64AdmitSet pre-admission");

@@ -7,6 +7,8 @@
 //! [`super::work_diagnostics_enabled`] is `false`, zero work-diagnostic counter
 //! state is allocated or registered on the operator's `MetricsSet`.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 #[cfg(test)]
@@ -34,7 +36,10 @@ use vortex::array::arrays::dict::DictArraySlotsExt as _;
 use vortex::array::arrays::extension::ExtensionArrayExt as _;
 use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{Chunked, Dict, Extension, Slice, StructArray as VortexStructArray};
+use vortex::array::arrays::{
+    Chunked, Constant, Dict, Extension, Slice, Struct as VortexStruct,
+    StructArray as VortexStructArray,
+};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, VortexSessionExecute as _};
 use vortex::arrow::ExecuteArrowExt as _;
@@ -452,8 +457,182 @@ impl ExecutionPlan for FusedDistinctRidersExec {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Thread-local counter incremented right before `execute_arrow` in
+    /// [`PreparedDistinctCol::materialize_fallback_chunk`] so expansion-sensitive
+    /// OOM tests prove refusal strictly precedes Arrow materialization.
+    static EXECUTE_ARROW_ENTRIES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Resets the test-only `execute_arrow` entry counter on the current thread.
+#[cfg(test)]
+fn reset_execute_arrow_entries() {
+    EXECUTE_ARROW_ENTRIES.with(|c| c.set(0));
+}
+
+/// Returns the test-only `execute_arrow` entry count on the current thread.
+#[cfg(test)]
+fn execute_arrow_entries() -> usize {
+    EXECUTE_ARROW_ENTRIES.with(Cell::get)
+}
+
+/// Returns the decoded byte width of a fixed-width Arrow [`DataType`], or
+/// `None` for variable-width / nested types.
+fn arrow_fixed_byte_width(dt: &DataType) -> Option<usize> {
+    match dt {
+        DataType::Int8 | DataType::UInt8 => Some(1),
+        DataType::Int16 | DataType::UInt16 | DataType::Float16 => Some(2),
+        DataType::Int32
+        | DataType::UInt32
+        | DataType::Float32
+        | DataType::Date32
+        | DataType::Time32(_) => Some(4),
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date64
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_) => Some(8),
+        DataType::Decimal128(_, _) | DataType::Interval(_) => Some(16),
+        DataType::Decimal256(_, _) => Some(32),
+        DataType::FixedSizeBinary(w) => usize::try_from(*w).ok(),
+        _ => None,
+    }
+}
+
+/// Estimates a conservative decoded Arrow buffer upper bound in bytes for a
+/// single Vortex array converted to `target_dt` over `row_count` rows, BEFORE
+/// `execute_arrow` allocates.
+///
+/// Accounts for compressed encodings whose encoded `nbytes()` is far smaller
+/// than their decoded Arrow representation (`Constant`, `Dict`, `BitPacked`,
+/// `RLE`, `FoR`, `FSST`, `Chunked`, `Struct`), returning at least
+/// `array.nbytes()`.
+fn estimate_vortex_decoded_array_bytes(
+    array: &VortexArrayRef,
+    target_dt: &DataType,
+    row_count: usize,
+) -> usize {
+    let unwrapped = unwrap_shared(array.clone());
+    let encoded_bytes = usize::try_from(unwrapped.nbytes()).unwrap_or(usize::MAX);
+    let validity_bytes = row_count.div_ceil(8);
+
+    if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
+        let mut total = 0usize;
+        for chunk in chunked.chunks() {
+            let chunk_rows = chunk.len().min(row_count);
+            total = total.saturating_add(estimate_vortex_decoded_array_bytes(
+                &chunk, target_dt, chunk_rows,
+            ));
+        }
+        return total.max(encoded_bytes);
+    }
+
+    if let Some(struct_arr) = unwrapped.as_opt::<VortexStruct>()
+        && let DataType::Struct(fields) = target_dt
+    {
+        let mut total = validity_bytes;
+        for (field_arr, field) in struct_arr.iter_unmasked_fields().zip(fields.iter()) {
+            total = total.saturating_add(estimate_vortex_decoded_array_bytes(
+                field_arr,
+                field.data_type(),
+                row_count,
+            ));
+        }
+        return total.max(encoded_bytes);
+    }
+
+    if let Some(constant) = unwrapped.as_opt::<Constant>() {
+        let scalar = constant.scalar();
+        let payload = if let Some(w) = arrow_fixed_byte_width(target_dt) {
+            row_count.saturating_mul(w)
+        } else if matches!(target_dt, DataType::Boolean) {
+            row_count.div_ceil(8)
+        } else {
+            let elem_bytes = match target_dt {
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => scalar
+                    .as_utf8_opt()
+                    .and_then(|s| s.value())
+                    .map_or(0, |v| v.len()),
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView => scalar
+                    .as_binary_opt()
+                    .and_then(|b| b.value())
+                    .map_or(0, vortex::buffer::Buffer::len),
+                _ => 16,
+            };
+            row_count
+                .saturating_mul(elem_bytes)
+                .saturating_add(row_count.saturating_mul(16))
+        };
+        return payload.saturating_add(validity_bytes).max(encoded_bytes);
+    }
+
+    if let Some(dict) = unwrapped.as_opt::<Dict>() {
+        let codes = dict.codes();
+        let values = dict.values();
+        if let DataType::Dictionary(key_dt, val_dt) = target_dt {
+            let codes_bytes = estimate_vortex_decoded_array_bytes(codes, key_dt, row_count);
+            let vals_bytes = estimate_vortex_decoded_array_bytes(values, val_dt, values.len());
+            return codes_bytes
+                .saturating_add(vals_bytes)
+                .saturating_add(validity_bytes)
+                .max(encoded_bytes);
+        }
+        // Expanding a dictionary into a flat Arrow column can materialize up
+        // to `row_count * max_or_avg_value_bytes` plus offsets/views.
+        let vals_decoded = estimate_vortex_decoded_array_bytes(values, target_dt, values.len());
+        let per_row_est = if values.is_empty() {
+            16
+        } else {
+            vals_decoded.div_ceil(values.len()).max(16)
+        };
+        return row_count
+            .saturating_mul(per_row_est)
+            .saturating_add(row_count.saturating_mul(16))
+            .saturating_add(validity_bytes)
+            .max(vals_decoded)
+            .max(encoded_bytes);
+    }
+
+    let logical_dt = match target_dt {
+        DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
+        other => other,
+    };
+    if let Some(w) = arrow_fixed_byte_width(logical_dt) {
+        return row_count
+            .saturating_mul(w)
+            .saturating_add(validity_bytes)
+            .max(encoded_bytes);
+    }
+    match logical_dt {
+        DataType::Boolean => row_count
+            .div_ceil(8)
+            .saturating_add(validity_bytes)
+            .max(encoded_bytes),
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => encoded_bytes
+            .saturating_mul(8)
+            .saturating_add(row_count.saturating_mul(16))
+            .saturating_add(validity_bytes),
+        _ => encoded_bytes
+            .max(row_count.saturating_mul(16))
+            .saturating_add(validity_bytes),
+    }
+}
+
 /// Converts one [`VortexScanBatch`] into an Arrow [`RecordBatch`] matching
 /// `raw_schema`, returning `Ok(None)` for empty batches.
+///
+/// Callers must pre-admit a decoded-size upper bound against
+/// [`FusedReservation`] before calling this helper and reconcile the live
+/// reservation to `batch.get_array_memory_size()` while the returned batch
+/// remains alive.
 ///
 /// # Errors
 ///
@@ -911,6 +1090,11 @@ struct TileColsScratch {
     /// (tests only; must remain 0).
     #[cfg(test)]
     reallocs: usize,
+    /// Test-only fault-injection hook that performs a small heap allocation
+    /// during lane recycling to verify [`super::test_support::WorkerAllocScope`]
+    /// catches recycling allocations.
+    #[cfg(test)]
+    inject_recycle_alloc: bool,
 }
 
 impl TileColsScratch {
@@ -923,17 +1107,22 @@ impl TileColsScratch {
             reuses: 0,
             #[cfg(test)]
             reallocs: 0,
+            #[cfg(test)]
+            inject_recycle_alloc: false,
         }
     }
 
-    /// Borrows a zero-allocation `num_raw_cols`-element lane slice initialized
-    /// to `None` for the duration of one tile, then clears and recycles the
-    /// backing allocation in place without freeing it.
-    fn with_lanes<'a, R>(
-        &mut self,
-        num_raw_cols: usize,
-        f: impl FnOnce(&mut [Option<TileColumn<'a>>]) -> R,
-    ) -> R {
+    /// Enables test-only allocation injection during lane recycling.
+    #[cfg(test)]
+    #[must_use]
+    const fn with_recycle_alloc_injection(mut self) -> Self {
+        self.inject_recycle_alloc = true;
+        self
+    }
+
+    /// Prepares the `num_raw_cols`-element lane vector in place from
+    /// [`Self::storage`] without reallocating when capacity is sufficient.
+    fn take_lanes<'a>(&mut self, num_raw_cols: usize) -> Vec<Option<TileColumn<'a>>> {
         #[cfg(test)]
         let (ptr_before, cap_before) = (self.storage.as_ptr(), self.storage.capacity());
 
@@ -952,9 +1141,46 @@ impl TileColsScratch {
             }
         }
 
-        let res = f(&mut lanes);
+        lanes
+    }
+
+    /// Clears `lanes` and recycles its backing allocation into [`Self::storage`]
+    /// without freeing or reallocating.
+    fn recycle_lanes(&mut self, mut lanes: Vec<Option<TileColumn<'_>>>) {
         lanes.clear();
         self.storage = lanes.into_iter().map(|_| None).collect();
+        #[cfg(test)]
+        if self.inject_recycle_alloc {
+            let _ = std::hint::black_box(Vec::<u8>::with_capacity(64));
+        }
+    }
+
+    /// Borrows a zero-allocation `num_raw_cols`-element lane slice initialized
+    /// to `None` for the duration of one tile, then clears and recycles the
+    /// backing allocation in place without freeing it.
+    ///
+    /// Under `#[cfg(test)]`, both lane setup ([`Self::take_lanes`]) and lane
+    /// recycling ([`Self::recycle_lanes`]) execute inside
+    /// [`super::test_support::run_in_worker_hot_loop_scope`] while `f` owns
+    /// any legitimate aggregator state growth outside the scope.
+    fn with_lanes<'a, R>(
+        &mut self,
+        num_raw_cols: usize,
+        f: impl FnOnce(&mut [Option<TileColumn<'a>>]) -> R,
+    ) -> R {
+        #[cfg(test)]
+        let mut lanes: Vec<Option<TileColumn<'a>>> =
+            super::test_support::run_in_worker_hot_loop_scope(|| self.take_lanes(num_raw_cols));
+        #[cfg(not(test))]
+        let mut lanes: Vec<Option<TileColumn<'a>>> = self.take_lanes(num_raw_cols);
+
+        let res = f(&mut lanes);
+
+        #[cfg(test)]
+        super::test_support::run_in_worker_hot_loop_scope(|| self.recycle_lanes(lanes));
+        #[cfg(not(test))]
+        self.recycle_lanes(lanes);
+
         res
     }
 
@@ -1057,29 +1283,7 @@ impl PreparedDistinctCol {
         else {
             return 0;
         };
-        let encoded_bytes = usize::try_from(array.nbytes()).unwrap_or(usize::MAX);
-        let bitmap_bytes = tile_len.div_ceil(8);
-        let logical_dt = match target_field.data_type() {
-            DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
-            other => other,
-        };
-        match logical_dt {
-            DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Binary
-            | DataType::LargeBinary
-            | DataType::BinaryView => {
-                // Conservative unscaled upper bound: up to 8x FSST expansion
-                // across the span (safe even for skewed tiles with long strings)
-                // plus 16 B/row views/offsets and validity bitmap.
-                encoded_bytes
-                    .saturating_mul(8)
-                    .saturating_add(tile_len.saturating_mul(16))
-                    .saturating_add(bitmap_bytes)
-            }
-            _ => tile_len.saturating_mul(16).saturating_add(bitmap_bytes),
-        }
+        estimate_vortex_decoded_array_bytes(array, target_field.data_type(), tile_len)
     }
 
     /// Pre-materializes the reusable [`PrimitiveTileScratch`] slot in `scratch`
@@ -1238,6 +1442,8 @@ impl PreparedDistinctCol {
         } else {
             array.slice(abs_start..abs_end).map_err(map_err)?
         };
+        #[cfg(test)]
+        EXECUTE_ARROW_ENTRIES.with(|c| c.set(c.get().saturating_add(1)));
         let arrow_arr = slice_arr
             .execute_arrow(Some(target_field), ctx)
             .map_err(map_err)?;
@@ -1489,6 +1695,28 @@ fn prepared_aux_bytes<T: FastLanesChunkUnpack>(
     bytes
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Thread-local counter incremented right before [`PreparedPrimitive::try_new`]
+    /// (after pre-admission succeeds in [`try_prepare_primitive_admitted`]) so
+    /// boundary-OOM tests prove refusal strictly precedes preparation allocation.
+    static PREPARED_ENTRIES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Resets the test-only [`PreparedPrimitive::try_new`] entry counter on the
+/// current thread.
+#[cfg(test)]
+fn reset_prepared_entries() {
+    PREPARED_ENTRIES.with(|c| c.set(0));
+}
+
+/// Returns the test-only [`PreparedPrimitive::try_new`] entry count on the
+/// current thread.
+#[cfg(test)]
+fn prepared_entries() -> usize {
+    PREPARED_ENTRIES.with(Cell::get)
+}
+
 /// Pre-admits [`prepared_aux_bytes`] against `scratch_res` via
 /// [`reserve_high_water`] BEFORE calling [`PreparedPrimitive::try_new`], and
 /// accumulates retained auxiliary bytes into `prepared_aux_total` when
@@ -1513,6 +1741,8 @@ fn try_prepare_primitive_admitted<T: FastLanesChunkUnpack>(
         .saturating_add(aux)
         .max(MIN_SCRATCH_RESERVATION_BYTES);
     reserve_high_water(scratch_res, needed)?;
+    #[cfg(test)]
+    PREPARED_ENTRIES.with(|c| c.set(c.get().saturating_add(1)));
     let prepared =
         PreparedPrimitive::<T>::try_new(span.clone(), std::slice::from_ref(ancestor), ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -1936,35 +2166,43 @@ fn consume_distinct_scan_batch(
                                 prepared_cols.iter().zip(col_scratches.iter_mut())
                             {
                                 #[cfg(test)]
-                                let tc =
-                                    if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
-                                        prep.decode_tile(
-                                            tile_start,
-                                            tile_len,
-                                            chunk_start,
-                                            scratch,
-                                            ancestor_mask.as_ref(),
-                                        )?
-                                    } else {
-                                        super::test_support::run_in_worker_hot_loop_scope(|| {
-                                            prep.decode_tile(
+                                if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
+                                    let tc = prep.decode_tile(
+                                        tile_start,
+                                        tile_len,
+                                        chunk_start,
+                                        scratch,
+                                        ancestor_mask.as_ref(),
+                                    )?;
+                                    super::test_support::run_in_worker_hot_loop_scope(|| {
+                                        lanes[*col_idx] = Some(tc);
+                                    });
+                                } else {
+                                    super::test_support::run_in_worker_hot_loop_scope(
+                                        || -> DataFusionResult<()> {
+                                            let tc = prep.decode_tile(
                                                 tile_start,
                                                 tile_len,
                                                 chunk_start,
                                                 scratch,
                                                 ancestor_mask.as_ref(),
-                                            )
-                                        })?
-                                    };
+                                            )?;
+                                            lanes[*col_idx] = Some(tc);
+                                            Ok(())
+                                        },
+                                    )?;
+                                }
                                 #[cfg(not(test))]
-                                let tc = prep.decode_tile(
-                                    tile_start,
-                                    tile_len,
-                                    chunk_start,
-                                    scratch,
-                                    ancestor_mask.as_ref(),
-                                )?;
-                                lanes[*col_idx] = Some(tc);
+                                {
+                                    let tc = prep.decode_tile(
+                                        tile_start,
+                                        tile_len,
+                                        chunk_start,
+                                        scratch,
+                                        ancestor_mask.as_ref(),
+                                    )?;
+                                    lanes[*col_idx] = Some(tc);
+                                }
                             }
                             aggregator.ingest_tile(tile_len, lanes)
                         })?;
@@ -3414,6 +3652,7 @@ mod tests {
         let cap_before = tile_cols.capacity();
 
         let mut agg = FusedDistinctAggregator::new(spec.clone(), Arc::clone(&pool), None);
+        super::reset_prepared_entries();
         consume_distinct_scan_batch(
             VortexScanBatch::Vortex(struct_arr.clone()),
             &raw_schema,
@@ -3426,6 +3665,10 @@ mod tests {
             None,
         )
         .expect("consume compressed span 1");
+        assert!(
+            super::prepared_entries() > 0,
+            "Part 1 must enter PreparedPrimitive::try_new so prepared_entries counter is non-vacuous"
+        );
 
         assert_eq!(tile_cols.reuses(), 64, "must serve all 64 1,024-row tiles");
         assert_eq!(
@@ -3493,6 +3736,7 @@ mod tests {
         let mut tight_tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
         let mut tight_agg = FusedDistinctAggregator::new(spec, Arc::clone(&tight_pool), None);
 
+        super::reset_prepared_entries();
         let err = consume_distinct_scan_batch(
             VortexScanBatch::Vortex(struct_arr),
             &raw_schema,
@@ -3508,6 +3752,11 @@ mod tests {
         assert!(
             matches!(err, DataFusionError::ResourcesExhausted(_)),
             "expected ResourcesExhausted during preparation, got {err:?}"
+        );
+        assert_eq!(
+            super::prepared_entries(),
+            0,
+            "preparation boundary OOM must refuse strictly BEFORE PreparedPrimitive::try_new"
         );
         assert_eq!(
             tight_tile_cols.reuses(),
@@ -3729,5 +3978,208 @@ mod tests {
             0,
             "dropping/draining stream must settle output FusedReservation to 0"
         );
+    }
+
+    /// Non-vacuity self-test proving [`TileColsScratch::with_lanes`] executes
+    /// both lane setup and lane recycling inside
+    /// [`crate::oracle::fused::test_support::WorkerAllocScope`] (while keeping
+    /// legitimate aggregator state growth inside the closure outside the scope)
+    /// so any heap allocation injected into lane setup or recycling is caught.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tile_cols_scratch_worker_alloc_scope_catches_setup_and_recycle_allocations() {
+        use crate::oracle::fused::test_support::WorkerAllocScope;
+
+        // 1. Pre-sized scratch performs 0 allocations in setup & recycle, while
+        //    aggregator growth inside the closure remains outside the scope.
+        let mut sized = TileColsScratch::with_capacity(4);
+        let scope = WorkerAllocScope::enter().await;
+        sized.with_lanes(4, |lanes| {
+            let _agg_growth = std::hint::black_box(Vec::<u8>::with_capacity(256));
+            lanes[0] = None;
+        });
+        assert_eq!(scope.observed_spans(), 2, "setup + recycle spans must run");
+        assert_eq!(
+            scope.observed_allocs(),
+            0,
+            "pre-sized lane setup/recycle must perform 0 heap allocations"
+        );
+        drop(scope);
+
+        // 2. Undersized scratch forces a heap allocation in lane setup
+        //    (`resize_with`), which WorkerAllocScope MUST catch.
+        let mut undersized = TileColsScratch::with_capacity(0);
+        let scope = WorkerAllocScope::enter().await;
+        undersized.with_lanes(4, |_lanes| {});
+        assert!(
+            scope.observed_allocs() > 0,
+            "WorkerAllocScope must catch heap allocation inside TileColsScratch lane setup"
+        );
+        drop(scope);
+
+        // 3. Fault-injected allocation inside lane recycling MUST be caught by
+        //    WorkerAllocScope.
+        let mut recycle_alloc = TileColsScratch::with_capacity(4).with_recycle_alloc_injection();
+        let scope = WorkerAllocScope::enter().await;
+        recycle_alloc.with_lanes(4, |_lanes| {});
+        assert!(
+            scope.observed_allocs() > 0,
+            "WorkerAllocScope must catch heap allocation inside TileColsScratch lane recycling"
+        );
+        drop(scope);
+    }
+
+    /// Expansion-sensitive refusal test proving [`consume_distinct_scan_batch`]
+    /// pre-admits a decoded-size bound against [`FusedReservation`] BEFORE
+    /// invoking Vortex `execute_arrow` on compressed fallback input (tiny
+    /// encoded `nbytes()`, huge decoded Arrow size), refuses with
+    /// `ResourcesExhausted` at `execute_arrow_entries == 0`, and retains the
+    /// reconciled decoded charge while the fallback chunk lives on a generous
+    /// pool.
+    #[test]
+    fn arrow_fallback_refuses_compressed_expansion_before_execute_arrow() {
+        use datafusion::error::DataFusionError;
+        use vortex::array::arrays::ConstantArray;
+        use vortex::encodings::fastlanes::bitpack_compress::bitpack_encode;
+        use vortex::scalar::Scalar;
+
+        let session = VortexSession::empty();
+        let mut ctx = session.create_execution_ctx();
+
+        // 65,536 rows: Constant 256-byte string (~256 B encoded -> >= 16 MiB
+        // decoded via ArrowFallback) + 4-bit BitPacked i64 (~32 KiB encoded).
+        let n = 65_536usize;
+        let payload_str = "A".repeat(256);
+        let str_const = ConstantArray::new(Scalar::from(payload_str.as_str()), n).into_array();
+        let num_prim = PrimitiveArray::new(
+            Buffer::from_iter((0..n).map(|i| i64::try_from(i % 16).expect("fits"))),
+            Validity::NonNullable,
+        );
+        let num_bp = bitpack_encode(&num_prim, 4, None, &mut ctx)
+            .expect("bitpack")
+            .into_array();
+        let struct_arr = VortexStructArray::try_new(
+            FieldNames::from(["s", "v"]),
+            vec![str_const, num_bp],
+            n,
+            Validity::NonNullable,
+        )
+        .expect("vortex struct")
+        .into_array();
+
+        let encoded_bytes = usize::try_from(struct_arr.nbytes()).expect("fits");
+        assert!(
+            encoded_bytes < 64 * 1024,
+            "compressed Vortex struct must be tiny (< 64 KiB), got {encoded_bytes} B"
+        );
+
+        let raw_schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let spec = FusedDistinctSpec {
+            group_col: Some((0, DataType::Utf8)),
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                data_type: DataType::Int64,
+                val_kind: DistinctValKind::I64,
+            }],
+            riders: vec![RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            }],
+            output_mode: AggregateOutputMode::Single,
+        };
+        let needed_cols = collect_needed_columns(&spec);
+        let initial_scratch = estimate_tile_scratch_bytes(&needed_cols, &raw_schema);
+
+        // 1. Tight pool: 4x larger than compressed `nbytes()` + initial scratch,
+        //    but far below the >= 16 MiB decoded Arrow string buffer -> MUST
+        //    fail with ResourcesExhausted strictly BEFORE `execute_arrow`.
+        let tight_limit = initial_scratch + encoded_bytes * 4;
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+        let mut tight_scratch_res = FusedReservation::new("test_tight_fallback", &tight_pool);
+        tight_scratch_res
+            .sync_exact(initial_scratch)
+            .expect("initial scratch fits");
+        let mut tight_col_scratches: Vec<ColTileScratch> = needed_cols
+            .iter()
+            .map(|_| ColTileScratch::default())
+            .collect();
+        let mut tight_tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
+        let mut tight_agg =
+            FusedDistinctAggregator::new(spec.clone(), Arc::clone(&tight_pool), None);
+
+        super::reset_execute_arrow_entries();
+        let err = consume_distinct_scan_batch(
+            VortexScanBatch::Vortex(struct_arr.clone()),
+            &raw_schema,
+            &needed_cols,
+            &mut tight_col_scratches,
+            &mut tight_tile_cols,
+            &mut tight_scratch_res,
+            &mut tight_agg,
+            &mut ctx,
+            None,
+        )
+        .expect_err("expanded fallback chunk exceeding tight pool must return ResourcesExhausted");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        assert_eq!(
+            super::execute_arrow_entries(),
+            0,
+            "ResourcesExhausted must fire strictly BEFORE execute_arrow allocates"
+        );
+        drop((
+            tight_agg,
+            tight_tile_cols,
+            tight_col_scratches,
+            tight_scratch_res,
+        ));
+        assert_eq!(tight_pool.reserved(), 0);
+
+        // 2. Generous pool: succeeds, enters `execute_arrow` once for the
+        //    fallback chunk, retains the decoded reservation, and settles to 0.
+        let generous_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+        let mut gen_scratch_res = FusedReservation::new("test_gen_fallback", &generous_pool);
+        gen_scratch_res
+            .sync_exact(initial_scratch)
+            .expect("initial scratch fits");
+        let mut gen_col_scratches: Vec<ColTileScratch> = needed_cols
+            .iter()
+            .map(|_| ColTileScratch::default())
+            .collect();
+        let mut gen_tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
+        let mut gen_agg = FusedDistinctAggregator::new(spec, Arc::clone(&generous_pool), None);
+
+        super::reset_execute_arrow_entries();
+        consume_distinct_scan_batch(
+            VortexScanBatch::Vortex(struct_arr),
+            &raw_schema,
+            &needed_cols,
+            &mut gen_col_scratches,
+            &mut gen_tile_cols,
+            &mut gen_scratch_res,
+            &mut gen_agg,
+            &mut ctx,
+            None,
+        )
+        .expect("generous pool fallback consume succeeds");
+        assert_eq!(
+            super::execute_arrow_entries(),
+            1,
+            "fallback chunk must enter execute_arrow once on generous pool"
+        );
+        assert!(
+            gen_scratch_res.reserved() >= n * 256,
+            "scratch reservation must retain decoded Arrow string payload ({} < {})",
+            gen_scratch_res.reserved(),
+            n * 256
+        );
+        drop((gen_tile_cols, gen_col_scratches, gen_scratch_res));
+        let out = gen_agg.finish_final().expect("finish");
+        assert_eq!(out.num_rows(), 1);
+        assert_eq!(generous_pool.reserved(), 0);
     }
 }

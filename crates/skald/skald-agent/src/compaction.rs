@@ -197,6 +197,8 @@ pub(crate) fn apply_summary_candidate(split: SummarySplit, summary_text: String)
     candidate
 }
 
+/// Returns whether any provider-native continuation message already carries a
+/// `user` turn.
 fn continuation_has_user_message(messages: &[MessageNum]) -> bool {
     messages.iter().any(|msg| match msg {
         MessageNum::OpenAi(m) => m.role == "user",
@@ -209,6 +211,7 @@ fn continuation_has_user_message(messages: &[MessageNum]) -> bool {
     })
 }
 
+/// Formats one conversation turn as untrusted data for the summary prompt.
 fn format_turn_for_summary(out: &mut String, turn: &ConversationTurn) {
     match turn {
         ConversationTurn::System { content } => {
@@ -244,6 +247,7 @@ fn format_turn_for_summary(out: &mut String, turn: &ConversationTurn) {
     }
 }
 
+/// Formats a provider-native assistant message into plain-text summary input.
 fn format_message_num(out: &mut String, message: &MessageNum) {
     match message {
         MessageNum::OpenAi(msg) => {
@@ -371,6 +375,7 @@ mod tests {
     };
     use crate::conversation::{Conversation, ConversationTurn};
 
+    /// Builds an OpenAI Chat assistant text message fixture.
     fn assistant_text(text: &str) -> MessageNum {
         MessageNum::OpenAi(Box::new(OpenAiChatMessage {
             role: "assistant".to_owned(),

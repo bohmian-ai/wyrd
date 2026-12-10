@@ -156,12 +156,13 @@ mod tests {
 
     use super::RunConfig;
 
-    /// `RunConfig::default` enforces the REQ-018 defaults (300_000 / compact / 90)
-    /// and `RunConfig::validate` rejects zero budgets and out-of-range trigger
-    /// percentages.
+    /// `RunConfig::default` sets the expected context-budget defaults
+    /// (`300_000` tokens / `compact` / `90%`) and `RunConfig::validate` rejects
+    /// zero budgets and out-of-range trigger percentages.
     ///
     /// # Panics
-    /// Panics if defaults or validation outcomes do not match REQ-018.
+    /// Panics if defaults or validation outcomes do not match the context-budget
+    /// invariants.
     #[test]
     fn run_config_defaults_and_validation() {
         let defaults = RunConfig::default();

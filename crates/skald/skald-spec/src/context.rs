@@ -439,6 +439,13 @@ fn is_image_mime_type(mime_type: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
 }
 
+/// Computes a conservative input-token bound for an OpenAI Chat Completions
+/// request, including messages, tools, tool choice, and response format.
+///
+/// # Errors
+///
+/// Returns [`ContextAccountingError::Unsupported`] for audio/file payloads or
+/// images on unrecognized models.
 fn count_openai_chat_input(request: &OpenAiChatRequest) -> Result<u64, ContextAccountingError> {
     const DIALECT: &str = "open_ai_chat_completion";
     let mut total: u64 = 3; // assistant reply priming
@@ -596,6 +603,12 @@ fn count_openai_chat_input(request: &OpenAiChatRequest) -> Result<u64, ContextAc
     Ok(total)
 }
 
+/// Computes a conservative input-token bound for OpenAI Responses content parts.
+///
+/// # Errors
+///
+/// Returns [`ContextAccountingError::Unsupported`] for `input_file` parts or
+/// images on unrecognized models.
 fn count_openai_responses_parts(
     parts: &[OpenAiResponseContentPart],
     model: &str,
@@ -609,11 +622,8 @@ fn count_openai_responses_parts(
                 total = total.saturating_add(conservative_text_tokens(text));
             }
             OpenAiResponseContentPart::InputImage { detail, .. } => {
-                total = total.saturating_add(openai_image_tokens(
-                    DIALECT,
-                    model,
-                    detail.as_deref(),
-                )?);
+                total =
+                    total.saturating_add(openai_image_tokens(DIALECT, model, detail.as_deref())?);
             }
             OpenAiResponseContentPart::InputFile { .. } => {
                 return Err(ContextAccountingError::unsupported(
@@ -626,6 +636,13 @@ fn count_openai_responses_parts(
     Ok(total)
 }
 
+/// Computes a conservative input-token bound for an OpenAI Responses request,
+/// including instructions, input items, tools, tool choice, and response schema.
+///
+/// # Errors
+///
+/// Returns [`ContextAccountingError::Unsupported`] for `input_file` items or
+/// images on unrecognized models.
 fn count_openai_responses_input(
     request: &OpenAiResponsesRequest,
 ) -> Result<u64, ContextAccountingError> {
@@ -666,8 +683,8 @@ fn count_openai_responses_input(
                         total = total.saturating_add(conservative_text_tokens(text));
                     }
                     OpenAiFunctionCallOutput::Parts(parts) => {
-                        total =
-                            total.saturating_add(count_openai_responses_parts(parts, &request.model)?);
+                        total = total
+                            .saturating_add(count_openai_responses_parts(parts, &request.model)?);
                     }
                 }
             }
@@ -846,6 +863,12 @@ fn count_openai_responses_input(
     Ok(total)
 }
 
+/// Computes a conservative input-token bound for Anthropic content blocks.
+///
+/// # Errors
+///
+/// Returns [`ContextAccountingError::Unsupported`] for remote/binary documents,
+/// `file_id` images, non-image MIME types, or images on unrecognized models.
 fn count_anthropic_blocks(
     blocks: &[AnthropicContentBlock],
     model: &str,
@@ -958,6 +981,12 @@ fn count_anthropic_blocks(
     Ok(total)
 }
 
+/// Computes a conservative input-token bound for an Anthropic Messages request.
+///
+/// # Errors
+///
+/// Returns [`ContextAccountingError::Unsupported`] when any content block
+/// cannot be bounded locally.
 fn count_anthropic_input(
     request: &AnthropicMessagesRequest,
 ) -> Result<u64, ContextAccountingError> {
@@ -1022,6 +1051,12 @@ fn count_anthropic_input(
     Ok(total)
 }
 
+/// Computes a conservative input-token bound for one Gemini `GoogleContent` item.
+///
+/// # Errors
+///
+/// Returns [`ContextAccountingError::Unsupported`] for non-image inline or
+/// file media payloads.
 fn count_google_content(content: &GoogleContent) -> Result<u64, ContextAccountingError> {
     const DIALECT: &str = "gemini_generate_content";
     let mut total = 4u64.saturating_add(conservative_text_tokens(&content.role));
@@ -1089,6 +1124,7 @@ fn count_google_content(content: &GoogleContent) -> Result<u64, ContextAccountin
     Ok(total)
 }
 
+/// Computes a conservative input-token bound for one Gemini tool declaration.
 fn count_google_tool(tool: &GoogleTool) -> u64 {
     let mut total: u64 = 0;
     if let Some(declarations) = &tool.function_declarations {
@@ -1120,6 +1156,13 @@ fn count_google_tool(tool: &GoogleTool) -> u64 {
     total
 }
 
+/// Computes a conservative input-token bound for a Gemini or Vertex
+/// GenerateContent request.
+///
+/// # Errors
+///
+/// Returns [`ContextAccountingError::Unsupported`] when any content part
+/// carries media that cannot be bounded locally.
 fn count_google_input(
     request: &GoogleGenerateContentRequest,
 ) -> Result<u64, ContextAccountingError> {
@@ -1718,7 +1761,10 @@ mod tests {
         for (model, expected_min) in [
             ("gpt-4.1-mini", OPENAI_GPT41_MINI_IMAGE_CONSERVATIVE_TOKENS),
             ("gpt-4.1-nano", OPENAI_GPT41_NANO_IMAGE_CONSERVATIVE_TOKENS),
-            ("o4-mini-2025-04-16", OPENAI_O4_MINI_IMAGE_CONSERVATIVE_TOKENS),
+            (
+                "o4-mini-2025-04-16",
+                OPENAI_O4_MINI_IMAGE_CONSERVATIVE_TOKENS,
+            ),
         ] {
             let req: OpenAiChatRequest = serde_json::from_value(json!({
                 "model": model,

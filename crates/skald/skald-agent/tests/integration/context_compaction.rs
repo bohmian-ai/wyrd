@@ -1,6 +1,6 @@
-//! Tier 2 integration tests for shared context accounting, native-first
+//! Integration tests for shared context accounting, native-first
 //! compaction, bounded same-model summary fallback, negative/failure invariants,
-//! and compacted session continuation (TASK-007 / REQ-018, REQ-019, REQ-020).
+//! and compacted session continuation.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -443,11 +443,13 @@ fn registry(provider: Arc<ScriptedProvider>) -> ProviderRegistry {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 1: Defaults, small request without compaction, invalid/impossible config
+// Defaults, small request without compaction, and impossible reserve validation
 // ---------------------------------------------------------------------------
 
+/// A small request admits without compaction, populates `context_usage` on the
+/// run and callbacks, and records `ContextAccounted` without `ContextCompacted`.
 #[tokio::test]
-async fn scenario_1_small_request_admits_without_compaction_and_records_usage() {
+async fn small_request_admits_without_compaction_and_records_usage() {
     let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
     provider.push_response(chat_text_response("ok", Some((50, 10))));
     let journal = Arc::new(RecordingJournal::new());
@@ -493,8 +495,9 @@ async fn scenario_1_small_request_admits_without_compaction_and_records_usage() 
     );
 }
 
+/// Impossible reserved-output + headroom budgets fail before any provider dispatch.
 #[tokio::test]
-async fn scenario_1_rejects_impossible_reserves_before_dispatch() {
+async fn rejects_impossible_reserves_before_dispatch() {
     let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
     let agent =
         Agent::from_resolved("bad-reserves", chat_prompt(Some(960))).with_run_config(RunConfig {
@@ -513,11 +516,13 @@ async fn scenario_1_rejects_impossible_reserves_before_dispatch() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 2: Preflight accounts for final outgoing request (hooks, tools, media)
+// Preflight accounting of final outgoing requests (hooks, tools, media)
 // ---------------------------------------------------------------------------
 
+/// Preflight accounting inspects the final outgoing request after `before_model`
+/// hooks, attached tool definitions, and tool-returned image media.
 #[tokio::test]
-async fn scenario_2_preflight_accounts_final_request_with_hooks_tools_and_media() {
+async fn preflight_accounts_final_request_with_hooks_tools_and_media() {
     let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
     provider.push_response(chat_tool_call_response(
         "c1",
@@ -579,11 +584,13 @@ async fn scenario_2_preflight_accounts_final_request_with_hooks_tools_and_media(
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 3: Native compaction recount, opaque replay, events, charged usage
+// Native compaction recount, opaque replay, events, and charged usage
 // ---------------------------------------------------------------------------
 
+/// Provider-native compaction recounts the rebuilt request, replays opaque
+/// continuation items verbatim, journals `ContextCompacted`, and charges usage.
 #[tokio::test]
-async fn scenario_3_native_compaction_replays_opaque_state_and_charges_usage() {
+async fn native_compaction_replays_opaque_state_and_charges_usage() {
     let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
     // Iteration 0 preflight: fits (300 + 100 = 400 < 800 trigger).
     provider.push_count(InputTokenCount {
@@ -690,11 +697,13 @@ async fn scenario_3_native_compaction_replays_opaque_state_and_charges_usage() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 4: Same-model summary fallback with tools disabled & boundary safety
+// Same-model summary fallback with tools disabled & exchange-boundary safety
 // ---------------------------------------------------------------------------
 
+/// Summary fallback uses the same model with tools and schemas disabled,
+/// frames summarized evidence as untrusted data, and preserves the recent exchange.
 #[tokio::test]
-async fn scenario_4_summary_fallback_disables_tools_and_preserves_recent_exchange() {
+async fn summary_fallback_disables_tools_and_preserves_recent_exchange() {
     let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
     // Iteration 0: fits -> tool call 1 (inspects run-A / art-001 with adversarial text).
     provider.push_count(InputTokenCount {
@@ -823,12 +832,14 @@ async fn scenario_4_summary_fallback_disables_tools_and_preserves_recent_exchang
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 5: Stop, immutable oversized, unsupported accounting, failed/ineffective
+// Stop mode, immutable oversized input, unsupported accounting, failed/ineffective
 // compaction, bounded transient retry, and timeout preservation
 // ---------------------------------------------------------------------------
 
+/// `ContextOverflow::Stop` fails with `SKALD_AGENT_413_CONTEXT_OVERFLOW`
+/// without attempting compaction or dispatching an over-budget call.
 #[tokio::test]
-async fn scenario_5_stop_mode_fails_without_compaction_or_over_budget_call() {
+async fn stop_mode_fails_without_compaction_or_over_budget_call() {
     let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
     provider.push_count(InputTokenCount {
         input_tokens: 950,
@@ -851,8 +862,10 @@ async fn scenario_5_stop_mode_fails_without_compaction_or_over_budget_call() {
     assert!(provider.sent_requests().is_empty());
 }
 
+/// Immutable oversized single-turn input and unsupported accounting both fail
+/// explicitly before dispatching a provider call.
 #[tokio::test]
-async fn scenario_5_immutable_oversized_and_unsupported_accounting_fail_explicitly() {
+async fn immutable_oversized_and_unsupported_accounting_fail_explicitly() {
     // Subcase A: Immutable oversized single turn cannot be compacted.
     let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
     provider.push_count(InputTokenCount {
@@ -890,8 +903,10 @@ async fn scenario_5_immutable_oversized_and_unsupported_accounting_fail_explicit
     assert!(provider.sent_requests().is_empty());
 }
 
+/// Over-budget post-compaction recount fails once without looping, dispatching,
+/// or committing a rejected checkpoint to session memory.
 #[tokio::test]
-async fn scenario_5_ineffective_compaction_fails_once_without_loop_or_session_corruption() {
+async fn ineffective_compaction_fails_once_without_loop_or_session_corruption() {
     let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
     provider.push_count(InputTokenCount {
         input_tokens: 300,
@@ -1026,8 +1041,9 @@ async fn non_reducing_compaction_within_budget_is_rejected_without_checkpoint_or
     }
 }
 
+/// Transient compaction failures retry up to the bounded limit before failing.
 #[tokio::test]
-async fn scenario_5_compaction_transient_retry_is_bounded() {
+async fn compaction_transient_retry_is_bounded() {
     // 1 transient 503 followed by success -> recovers within retry bound.
     let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
     provider.push_count(InputTokenCount {
@@ -1101,8 +1117,9 @@ async fn scenario_5_compaction_transient_retry_is_bounded() {
     assert_eq!(failing.compact_requests().len(), 3);
 }
 
+/// Slow compaction calls respect the run's configured timeout.
 #[tokio::test]
-async fn scenario_5_compaction_respects_existing_run_timeout() {
+async fn compaction_respects_existing_run_timeout() {
     let provider = Arc::new(
         ScriptedProvider::new(ProviderName::OpenAi).with_compact_delay(Duration::from_millis(200)),
     );
@@ -1126,8 +1143,9 @@ async fn scenario_5_compaction_respects_existing_run_timeout() {
     assert_eq!(err.code(), "SKALD_AGENT_504_TIMEOUT");
 }
 
+/// Empty summary output fails compaction without admitting an over-budget call.
 #[tokio::test]
-async fn scenario_5_empty_summary_fails_without_admitting_over_budget_request() {
+async fn empty_summary_fails_without_admitting_over_budget_request() {
     let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
     provider.push_count(InputTokenCount {
         input_tokens: 200,

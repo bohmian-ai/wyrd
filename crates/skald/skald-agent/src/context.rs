@@ -463,8 +463,10 @@ mod tests {
     use super::{CompactionMethod, ContextAccounting, ContextDecision, ContextPolicy};
     use crate::run::RunConfig;
 
+    /// Default `ContextPolicy` derived from `RunConfig::default` uses the
+    /// expected budget, overflow mode, trigger percentage, and headroom.
     #[test]
-    fn default_policy_matches_req_018_defaults() {
+    fn default_policy_matches_expected_defaults() {
         let policy = ContextPolicy::from_run_config(&RunConfig::default())
             .expect("default RunConfig produces a valid policy");
         assert_eq!(policy.max_context_tokens(), 300_000);
@@ -475,6 +477,8 @@ mod tests {
         assert_eq!(policy.effective_trigger_tokens(), 270_000);
     }
 
+    /// Equal `ContextUsage` values from different adapters produce identical
+    /// admission/compaction decisions.
     #[test]
     fn equal_context_usage_from_different_adapters_produces_identical_decisions() {
         let policy = ContextPolicy::from_run_config(&RunConfig {
@@ -526,6 +530,8 @@ mod tests {
         ));
     }
 
+    /// Compaction triggers earlier than the nominal percentage when reserving
+    /// safe compaction headroom requires it.
     #[test]
     fn compacts_earlier_than_nominal_trigger_when_safe_headroom_requires_it() {
         // 99% of 300_000 is 297_000, but 4_096 headroom caps the trigger at 295_904.
@@ -570,6 +576,7 @@ mod tests {
         ));
     }
 
+    /// Impossible reserved-output or headroom configurations fail validation.
     #[test]
     fn impossible_reserves_are_rejected_explicitly() {
         let compact_policy = ContextPolicy::from_run_config(&RunConfig {
@@ -647,6 +654,9 @@ mod tests {
         ));
     }
 
+    /// `ContextAccounting` tracks preflight usage, rejects over-budget or
+    /// non-reducing recounts, preserves recorded compaction token usage, and
+    /// commits effective compactions.
     #[test]
     fn accounting_tracks_current_usage_compaction_recount_and_token_usage() {
         let mut accounting = ContextAccounting::new(&RunConfig {

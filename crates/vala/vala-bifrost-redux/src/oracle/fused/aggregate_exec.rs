@@ -607,7 +607,6 @@ async fn execute_scalar_scan(
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -626,14 +625,10 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::{ExecutionPlan, collect};
     use datafusion::prelude::SessionConfig;
-    use futures_util::stream::BoxStream;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjectPath;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-        ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    };
-    use tokio::sync::{Barrier, Notify};
+    use object_store::{ObjectStore, ObjectStoreExt as _};
+    use tokio::sync::Notify;
     use vortex_datafusion::{VortexSource, VortexTableOptions};
     use wyrd_spec::DataTenantId;
     use wyrd_spec::vala::api::QueryClass;
@@ -751,224 +746,7 @@ mod tests {
         }
     }
 
-    /// RAII guard tracking live concurrent object-store reads strictly inside
-    /// active worker execution (dropped before returning from the read and well
-    /// before coordinator handoff).
-    struct ActiveReadGuard<'a> {
-        active: &'a AtomicUsize,
-    }
-
-    impl Drop for ActiveReadGuard<'_> {
-        fn drop(&mut self) {
-            self.active.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
-    /// Test [`ObjectStore`] wrapper over [`InMemory`] that deterministically
-    /// synchronizes concurrent worker reads via a one-shot barrier, optionally
-    /// holds reads open until cancelled, or injects a read failure while a
-    /// sibling worker is live.
-    #[derive(Debug)]
-    struct ControlledObjectStore {
-        inner: Arc<InMemory>,
-        active_reads: AtomicUsize,
-        peak_active_reads: AtomicUsize,
-        barrier: Option<Arc<Barrier>>,
-        barrier_participants: usize,
-        barrier_arrivals: AtomicUsize,
-        hold_reads: bool,
-        two_active_notify: Option<Arc<Notify>>,
-        fail_path: Option<String>,
-    }
-
-    impl ControlledObjectStore {
-        /// Wraps `inner` with an optional 2-worker one-shot synchronization
-        /// barrier to deterministically prove concurrent worker overlap.
-        fn with_barrier(inner: Arc<InMemory>, participants: usize) -> Self {
-            Self {
-                inner,
-                active_reads: AtomicUsize::new(0),
-                peak_active_reads: AtomicUsize::new(0),
-                barrier: (participants >= 2).then(|| Arc::new(Barrier::new(participants))),
-                barrier_participants: participants,
-                barrier_arrivals: AtomicUsize::new(0),
-                hold_reads: false,
-                two_active_notify: None,
-                fail_path: None,
-            }
-        }
-
-        /// Wraps `inner` so worker reads park after notifying `two_active_notify`
-        /// once `>= 2` workers are concurrently inside active reads.
-        fn holding_until_cancelled(inner: Arc<InMemory>, two_active_notify: Arc<Notify>) -> Self {
-            Self {
-                inner,
-                active_reads: AtomicUsize::new(0),
-                peak_active_reads: AtomicUsize::new(0),
-                barrier: None,
-                barrier_participants: 0,
-                barrier_arrivals: AtomicUsize::new(0),
-                hold_reads: true,
-                two_active_notify: Some(two_active_notify),
-                fail_path: None,
-            }
-        }
-
-        /// Wraps `inner` so 2 workers meet at a barrier, then `fail_path` fails
-        /// immediately while the sibling worker stays parked until aborted.
-        fn failing_one_while_sibling_live(inner: Arc<InMemory>, fail_path: String) -> Self {
-            Self {
-                inner,
-                active_reads: AtomicUsize::new(0),
-                peak_active_reads: AtomicUsize::new(0),
-                barrier: Some(Arc::new(Barrier::new(2))),
-                barrier_participants: 2,
-                barrier_arrivals: AtomicUsize::new(0),
-                hold_reads: true,
-                two_active_notify: None,
-                fail_path: Some(fail_path),
-            }
-        }
-
-        /// Returns the peak number of concurrently active worker reads observed.
-        fn peak_active_reads(&self) -> usize {
-            self.peak_active_reads.load(Ordering::SeqCst)
-        }
-
-        /// Enters an active worker read, updating overlap counters and running
-        /// any configured barrier, hold, or fault injection.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`object_store::Error::Generic`] if the overlap barrier
-        /// times out or if `location` matches the configured fault-injection
-        /// path.
-        async fn enter_read(
-            &self,
-            location: &ObjectPath,
-        ) -> object_store::Result<ActiveReadGuard<'_>> {
-            let active = self.active_reads.fetch_add(1, Ordering::SeqCst) + 1;
-            self.peak_active_reads.fetch_max(active, Ordering::SeqCst);
-            let guard = ActiveReadGuard {
-                active: &self.active_reads,
-            };
-
-            if let Some(notify) = &self.two_active_notify
-                && active >= 2
-            {
-                notify.notify_waiters();
-            }
-
-            if let Some(barrier) = &self.barrier
-                && self.barrier_arrivals.fetch_add(1, Ordering::SeqCst) < self.barrier_participants
-            {
-                let res = tokio::time::timeout(Duration::from_secs(5), barrier.wait()).await;
-                if res.is_err() {
-                    return Err(object_store::Error::Generic {
-                        store: "ControlledObjectStore",
-                        source: "timed out waiting for concurrent worker overlap".into(),
-                    });
-                }
-            }
-
-            if let Some(fail_path) = &self.fail_path
-                && location.as_ref() == fail_path
-            {
-                return Err(object_store::Error::Generic {
-                    store: "ControlledObjectStore",
-                    source: "injected worker read failure".into(),
-                });
-            }
-
-            if self.hold_reads {
-                std::future::pending::<()>().await;
-            }
-
-            Ok(guard)
-        }
-    }
-
-    impl fmt::Display for ControlledObjectStore {
-        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-            write!(f, "ControlledObjectStore")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ObjectStore for ControlledObjectStore {
-        async fn put_opts(
-            &self,
-            location: &ObjectPath,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
-            self.inner.put_opts(location, payload, opts).await
-        }
-
-        async fn put_multipart_opts(
-            &self,
-            location: &ObjectPath,
-            opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
-        }
-
-        async fn get_opts(
-            &self,
-            location: &ObjectPath,
-            options: GetOptions,
-        ) -> object_store::Result<GetResult> {
-            let _guard = self.enter_read(location).await?;
-            self.inner.get_opts(location, options).await
-        }
-
-        async fn get_ranges(
-            &self,
-            location: &ObjectPath,
-            ranges: &[Range<u64>],
-        ) -> object_store::Result<Vec<Bytes>> {
-            let _guard = self.enter_read(location).await?;
-            self.inner.get_ranges(location, ranges).await
-        }
-
-        fn delete_stream(
-            &self,
-            locations: BoxStream<'static, object_store::Result<ObjectPath>>,
-        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
-            self.inner.delete_stream(locations)
-        }
-
-        fn list(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-
-        fn list_with_offset(
-            &self,
-            prefix: Option<&ObjectPath>,
-            offset: &ObjectPath,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.inner.list_with_offset(prefix, offset)
-        }
-
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> object_store::Result<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-
-        async fn copy_opts(
-            &self,
-            from: &ObjectPath,
-            to: &ObjectPath,
-            options: CopyOptions,
-        ) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-    }
+    use crate::oracle::fused::test_support::ControlledObjectStore;
 
     /// Writes a compact Vortex file containing `count` rows of `(wyrd_ingested_at, val: Int8)`
     /// encoded via FastLanes (eligible for [`vortex::encodings::fastlanes::PreparedPrimitive`])
@@ -1201,8 +979,8 @@ mod tests {
         }
 
         for width in [1_usize, 2, 4] {
-            let store = Arc::new(ControlledObjectStore::with_barrier(
-                Arc::clone(&backing),
+            let store = Arc::new(ControlledObjectStore::with_overlap_barrier(
+                Arc::clone(&backing) as Arc<dyn ObjectStore>,
                 if width >= 2 { 2 } else { 1 },
             ));
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
@@ -1297,9 +1075,9 @@ mod tests {
             );
             if width >= 2 {
                 assert!(
-                    store.peak_active_reads() >= 2,
+                    store.peak_active() >= 2,
                     "width={width}: expected >= 2 overlapping active worker reads, got {}",
-                    store.peak_active_reads()
+                    store.peak_active()
                 );
             }
             assert_eq!(pool.reserved(), 0, "width={width}: pool must settle to 0");
@@ -1307,7 +1085,10 @@ mod tests {
 
         // Partial mode restricted to partition 1 (2 files) with 2-worker overlap barrier
         // and full verification of all 6 Partial intermediate state columns.
-        let partial_store = Arc::new(ControlledObjectStore::with_barrier(Arc::clone(&backing), 2));
+        let partial_store = Arc::new(ControlledObjectStore::with_overlap_barrier(
+            Arc::clone(&backing) as Arc<dyn ObjectStore>,
+            2,
+        ));
         let partial_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
         let partial_env = Arc::new(
             RuntimeEnvBuilder::new()
@@ -1343,9 +1124,9 @@ mod tests {
             .expect("partition 1 batch")
             .expect("partition 1 ok");
         assert!(
-            partial_store.peak_active_reads() >= 2,
+            partial_store.peak_active() >= 2,
             "Partial mode with 2 files must overlap >= 2 workers, got {}",
-            partial_store.peak_active_reads()
+            partial_store.peak_active()
         );
         assert_eq!(
             p1_batch
@@ -1641,10 +1422,14 @@ mod tests {
 
         // 1. In-flight coordinator cancellation with >= 2 live workers holding charged memory.
         let two_active = Arc::new(Notify::new());
-        let hold_store = Arc::new(ControlledObjectStore::holding_until_cancelled(
-            Arc::clone(&backing),
-            Arc::clone(&two_active),
-        ));
+        let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let hold_store = Arc::new(
+            ControlledObjectStore::with_overlap_barrier(
+                Arc::clone(&backing) as Arc<dyn ObjectStore>,
+                1,
+            )
+            .with_park_gate(2, Arc::clone(&two_active), release_rx),
+        );
         let cancel_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
         let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
         let cancel_token = grant.cancellation.clone();
@@ -1692,10 +1477,12 @@ mod tests {
         );
 
         // 2. Sibling-error abort-and-drain: p0 fails while p1 is live with charged memory.
-        let fail_store = Arc::new(ControlledObjectStore::failing_one_while_sibling_live(
-            backing,
-            p0.to_owned(),
-        ));
+        let (_fail_release_tx, fail_release_rx) = tokio::sync::watch::channel(false);
+        let fail_store = Arc::new(
+            ControlledObjectStore::with_overlap_barrier(backing as Arc<dyn ObjectStore>, 2)
+                .with_fail_on_path(p0.to_owned())
+                .with_park_gate(2, Arc::new(Notify::new()), fail_release_rx),
+        );
         let err_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
         let err_env = Arc::new(
             RuntimeEnvBuilder::new()
@@ -1727,7 +1514,7 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(
-            fail_store.peak_active_reads() >= 2,
+            fail_store.peak_active() >= 2,
             "sibling worker must have been live concurrently"
         );
         assert_eq!(

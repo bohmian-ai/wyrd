@@ -1800,7 +1800,7 @@ async fn run_phase_b_worker(
     shared_dicts: Arc<SharedBorrowedDictRegistry>,
     pool: Arc<dyn MemoryPool>,
     attempt_cancel: Option<CancellationToken>,
-) -> DataFusionResult<Vec<i64>> {
+) -> DataFusionResult<(Vec<i64>, FusedReservation)> {
     let mut worker_res = FusedReservation::new("FusedUnorderedLimitExec[worker]", &pool);
     let base_bytes = matcher
         .num_groups()
@@ -1882,7 +1882,7 @@ async fn run_phase_b_worker(
         .await?;
     }
 
-    Ok(local_counts)
+    Ok((local_counts, worker_res))
 }
 
 /// Scans all selected files in two phases: Phase A locks up to `spec.limit`
@@ -1981,7 +1981,13 @@ async fn execute_unordered_limit_inner(
     let vx_session = spec.vortex_source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
 
-    let entry_stride = size_of::<Vec<CompositeKeyVal>>().saturating_add(size_of::<i64>() + 16);
+    // Conservatively cover `locked_keys`, `pilot_counts`, and `pilot_map`
+    // (including hash-table load-factor and control-byte overhead) per entry.
+    let entry_stride = size_of::<Vec<CompositeKeyVal>>()
+        .saturating_mul(3)
+        .saturating_add(size_of::<i64>())
+        .saturating_add(size_of::<usize>().saturating_mul(2))
+        .saturating_add(32);
     let init_cap = spec.limit.min(1024);
     let mut reservation = FusedReservation::new("FusedUnorderedLimitExec", &pool);
     reservation.sync_exact(init_cap.saturating_mul(entry_stride))?;
@@ -2162,7 +2168,7 @@ async fn execute_unordered_limit_inner(
         }
     }
 
-    let mut join_set: JoinSet<DataFusionResult<Vec<i64>>> = JoinSet::new();
+    let mut join_set: JoinSet<DataFusionResult<(Vec<i64>, FusedReservation)>> = JoinSet::new();
     for (worker_idx, initial_stream, initial_morsel) in seeds {
         let scheduler = Arc::clone(&scheduler);
         let spec = Arc::clone(&spec);
@@ -2187,7 +2193,7 @@ async fn execute_unordered_limit_inner(
 
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok(Ok(worker_counts)) => {
+            Ok(Ok((worker_counts, _worker_res))) => {
                 for (dst, &src) in pilot_counts.iter_mut().zip(&worker_counts) {
                     *dst = dst.saturating_add(src);
                 }

@@ -4119,68 +4119,7 @@ mod tests {
     /// allocation or exceed a tight `GreedyMemoryPool`.
     #[tokio::test]
     async fn primary_tie_borrows_secondary_string_without_allocating_losing_candidates() {
-        /// MemoryPool wrapper recording peak transient reserved bytes and grow calls
-        /// so the test proves zero transient candidate allocations on losing primary ties.
-        #[derive(Debug)]
-        struct PeakTrackingPool {
-            /// Underlying greedy memory pool enforcing the tight byte ceiling.
-            inner: datafusion::execution::memory_pool::GreedyMemoryPool,
-            /// Highest reserved byte count observed across all `grow`/`try_grow` calls.
-            peak_reserved: AtomicUsize,
-            /// Total number of `grow`/`try_grow` invocations observed.
-            grow_calls: AtomicUsize,
-        }
-
-        impl Display for PeakTrackingPool {
-            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-                Display::fmt(&self.inner, f)
-            }
-        }
-
-        impl datafusion::execution::memory_pool::MemoryPool for PeakTrackingPool {
-            fn grow(
-                &self,
-                reservation: &datafusion::execution::memory_pool::MemoryReservation,
-                additional: usize,
-            ) {
-                self.grow_calls.fetch_add(1, AtomicOrdering::Relaxed);
-                self.inner.grow(reservation, additional);
-                self.peak_reserved
-                    .fetch_max(self.inner.reserved(), AtomicOrdering::Relaxed);
-            }
-
-            fn shrink(
-                &self,
-                reservation: &datafusion::execution::memory_pool::MemoryReservation,
-                shrink: usize,
-            ) {
-                self.inner.shrink(reservation, shrink);
-            }
-
-            fn try_grow(
-                &self,
-                reservation: &datafusion::execution::memory_pool::MemoryReservation,
-                additional: usize,
-            ) -> DataFusionResult<()> {
-                self.grow_calls.fetch_add(1, AtomicOrdering::Relaxed);
-                self.inner.try_grow(reservation, additional)?;
-                self.peak_reserved
-                    .fetch_max(self.inner.reserved(), AtomicOrdering::Relaxed);
-                Ok(())
-            }
-
-            fn reserved(&self) -> usize {
-                self.inner.reserved()
-            }
-
-            fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
-                self.inner.memory_limit()
-            }
-
-            fn name(&self) -> &str {
-                self.inner.name()
-            }
-        }
+        use crate::oracle::fused::test_support::PeakTrackingPool;
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("event_time", DataType::Int64, false),
@@ -4230,11 +4169,9 @@ mod tests {
         // + heap backing, strictly smaller than adding one 32 KiB `huge_loser` candidate!
         let mut primary_tile_scratch = TopKPrimaryScratch::for_data_type(&DataType::Int64);
         let pool_limit = primary_tile_scratch.allocated_bytes() + 4 * 1024;
-        let peak_pool = Arc::new(PeakTrackingPool {
-            inner: datafusion::execution::memory_pool::GreedyMemoryPool::new(pool_limit),
-            peak_reserved: AtomicUsize::new(0),
-            grow_calls: AtomicUsize::new(0),
-        });
+        let peak_pool = Arc::new(PeakTrackingPool::new(Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(pool_limit),
+        )));
         let tight_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
             Arc::clone(&peak_pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
         let mut tracked = FusedReservation::new("tie_test", &tight_pool);
@@ -4290,8 +4227,8 @@ mod tests {
         .expect("initial K=2 rows");
 
         // Snapshot reservation grows and peak BEFORE processing the 32 KiB losing tie rows.
-        let grows_after_winners = peak_pool.grow_calls.load(AtomicOrdering::Relaxed);
-        let peak_after_winners = peak_pool.peak_reserved.load(AtomicOrdering::Relaxed);
+        let grows_after_winners = peak_pool.grow_calls();
+        let peak_after_winners = peak_pool.peak_reserved();
 
         let seg_losers = DecodedSegment {
             len: 2,
@@ -4325,12 +4262,12 @@ mod tests {
         );
 
         assert_eq!(
-            peak_pool.grow_calls.load(AtomicOrdering::Relaxed),
+            peak_pool.grow_calls(),
             grows_after_winners,
             "losing primary-tie rows must trigger ZERO reservation grows or candidate allocations"
         );
         assert_eq!(
-            peak_pool.peak_reserved.load(AtomicOrdering::Relaxed),
+            peak_pool.peak_reserved(),
             peak_after_winners,
             "peak transient reservation must not increase during losing primary-tie rows"
         );

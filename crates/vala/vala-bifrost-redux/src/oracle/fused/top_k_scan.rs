@@ -766,6 +766,10 @@ impl SortVal {
                 StatScalar::U64(v),
                 DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64,
             ) => Some(Self::U64(*v)),
+            (
+                StatScalar::I64(v),
+                DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64,
+            ) if *v >= 0 => Some(Self::U64((*v).cast_unsigned())),
             (StatScalar::F64(v), DataType::Float32 | DataType::Float64) => Some(Self::F64(*v)),
             (StatScalar::Bool(v), DataType::Boolean) => Some(Self::Bool(*v)),
             (
@@ -1005,7 +1009,8 @@ pub(crate) fn evaluate_part_zone_walk(
 /// be proved.
 ///
 /// Accounts for `exact`, `null_count`, `non_null`, `NULLS FIRST`/`NULLS LAST`,
-/// and IEEE-754 `NaN` ordering in `DESC` mode (`+NaN > +inf` under `total_cmp`).
+/// and IEEE-754 `NaN` ordering in both `ASC` (`-NaN < -inf`) and `DESC`
+/// (`+NaN > +inf`) modes under `total_cmp`.
 #[must_use]
 pub(crate) fn granule_best_possible_value(
     granule: &GranuleStats,
@@ -1015,10 +1020,7 @@ pub(crate) fn granule_best_possible_value(
     if !granule.exact {
         return None;
     }
-    if matches!(dt, DataType::Float32 | DataType::Float64)
-        && opts.descending
-        && granule.nan_count != Some(0)
-    {
+    if matches!(dt, DataType::Float32 | DataType::Float64) && granule.nan_count != Some(0) {
         return None;
     }
     let may_have_nulls = match granule.null_count {
@@ -1283,6 +1285,9 @@ struct TopKScanSpec {
     narrow_types: Vec<DataType>,
     /// Optional Iceberg field ID of the leading sort column for Option-A ZoneWalk.
     leading_field_id: Option<u32>,
+    /// Column name of the leading sort column in the Vortex file schema (used
+    /// to read per-granule `Zoned` layout bounds when `PartSortEvidence` is absent).
+    leading_col_name: String,
     /// When `Some`, maps each `output_schema` column `c` to its index in `sort_exprs`
     /// so Phase 2 can be skipped completely.
     direct_emit_map: Option<Vec<usize>>,
@@ -1476,6 +1481,7 @@ impl VortexTopKScanExec {
             .get(sort_scan_indices[0])
             .and_then(|f| f.metadata().get("PARQUET:field_id"))
             .and_then(|raw| raw.parse::<u32>().ok());
+        let leading_col_name = scan_schema.field(sort_scan_indices[0]).name().clone();
 
         // Check if every projected output column is covered by a sort key (skip Phase 2!).
         let mut direct_map = Vec::with_capacity(output_col_indices.len());
@@ -1490,8 +1496,11 @@ impl VortexTopKScanExec {
         }
         let direct_emit_map = can_skip_phase2.then_some(direct_map);
 
-        // Build Phase 1 narrow projection: `[sort_cols..., row_index()]`.
-        let mut proj_exprs: Vec<ProjectionExpr> = Vec::with_capacity(narrow_scan_cols.len() + 1);
+        // Build Phase 1 narrow projection: `[sort_cols...]` when direct-emitting
+        // (Phase 2 is skipped so row indices are never needed), or
+        // `[sort_cols..., row_index()]` when Phase 2 late materialization runs.
+        let mut proj_exprs: Vec<ProjectionExpr> =
+            Vec::with_capacity(narrow_scan_cols.len() + usize::from(direct_emit_map.is_none()));
         for &scan_idx in &narrow_scan_cols {
             let field = scan_schema.field(scan_idx);
             proj_exprs.push(ProjectionExpr::new(
@@ -1499,10 +1508,12 @@ impl VortexTopKScanExec {
                 field.name().clone(),
             ));
         }
-        proj_exprs.push(ProjectionExpr::new(
-            vortex_datafusion::row_index(),
-            ROW_INDEX_COL_NAME,
-        ));
+        if direct_emit_map.is_none() {
+            proj_exprs.push(ProjectionExpr::new(
+                vortex_datafusion::row_index(),
+                ROW_INDEX_COL_NAME,
+            ));
+        }
         let narrow_proj = ProjectionExprs::from(proj_exprs);
         let phase1_file_source = vortex_source.try_pushdown_projection(&narrow_proj).ok()??;
         let phase1_source = phase1_file_source.downcast_ref::<VortexSource>()?.clone();
@@ -1635,6 +1646,7 @@ impl VortexTopKScanExec {
             sort_narrow_indices,
             narrow_types,
             leading_field_id,
+            leading_col_name,
             direct_emit_map,
             skip,
             fetch,
@@ -1946,7 +1958,7 @@ impl VortexTopKScanExec {
                     .map(|m| partitioned_file_owned_bytes(&m.file))
                     .max()
                     .unwrap_or(0);
-                let expanded = expand_split_morsels(
+                let (split_morsels, split_owned_bytes) = expand_split_morsels(
                     &scheduler,
                     &path_to_idx,
                     live_base_bytes,
@@ -1954,7 +1966,33 @@ impl VortexTopKScanExec {
                     &mut sched_res,
                 )?;
                 drop(scheduler);
-                expanded
+                let caller_live_bytes = raw_sched_bytes
+                    .saturating_add(
+                        split_morsels
+                            .capacity()
+                            .saturating_mul(size_of::<TopKMorsel>()),
+                    )
+                    .saturating_add(split_owned_bytes);
+                let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
+                let primary_opts = spec.sort_options[0];
+                if let Some((zoned_morsels, zoned_owned_bytes)) = try_expand_zoned_granule_morsels(
+                    &raw_morsels,
+                    spec.phase1_source.vortex_session(),
+                    &object_store,
+                    &spec.leading_col_name,
+                    primary_dt,
+                    primary_opts,
+                    caller_live_bytes,
+                    &mut sched_res,
+                    &worker_cancel,
+                )
+                .await?
+                {
+                    drop(split_morsels);
+                    (zoned_morsels, zoned_owned_bytes)
+                } else {
+                    (split_morsels, split_owned_bytes)
+                }
             };
         drop(raw_morsels);
         drop(file_caches);
@@ -1983,8 +2021,11 @@ impl VortexTopKScanExec {
             decoded_onpair_cache,
             Some(worker_cancel.clone()),
         ));
-        let needed_cols: Arc<[usize]> =
-            Arc::from((0..=spec.narrow_types.len()).collect::<Vec<_>>());
+        let needed_cols: Arc<[usize]> = if spec.direct_emit_map.is_some() {
+            Arc::from((0..spec.narrow_types.len()).collect::<Vec<_>>())
+        } else {
+            Arc::from((0..=spec.narrow_types.len()).collect::<Vec<_>>())
+        };
 
         // Pre-admit the global merge heap BEFORE running startup or spawning
         // Phase 1 workers so an early OOM failure never leaves detached workers
@@ -2910,11 +2951,34 @@ fn partitioned_file_owned_bytes(file: &PartitionedFile) -> usize {
         .saturating_add(ext_map_bytes)
 }
 
-/// Sums the owned heap bytes of all [`PartitionedFile`] clones inside `morsels`.
+/// Estimates heap bytes owned by one [`StatScalar`].
+#[inline]
+const fn stat_scalar_heap_bytes(scalar: &StatScalar) -> usize {
+    match scalar {
+        StatScalar::Bytes(v) => v.capacity(),
+        _ => 0,
+    }
+}
+
+/// Estimates heap bytes owned by one [`GranuleStats`]'s variable-length bounds.
+#[inline]
+fn granule_stats_heap_bytes(stats: &GranuleStats) -> usize {
+    stats
+        .min
+        .as_ref()
+        .map_or(0, stat_scalar_heap_bytes)
+        .saturating_add(stats.max.as_ref().map_or(0, stat_scalar_heap_bytes))
+}
+
+/// Sums the owned heap bytes of all [`PartitionedFile`] clones and optional
+/// [`GranuleStats`] variable-length bounds inside `morsels`.
 fn morsels_owned_bytes(morsels: &[TopKMorsel]) -> usize {
     morsels
         .iter()
-        .map(|m| partitioned_file_owned_bytes(&m.file))
+        .map(|m| {
+            partitioned_file_owned_bytes(&m.file)
+                .saturating_add(m.granule_stats.as_ref().map_or(0, granule_stats_heap_bytes))
+        })
         .fold(0_usize, usize::saturating_add)
 }
 
@@ -3080,6 +3144,1034 @@ fn expand_split_morsels(
         });
     }
     Ok((split_morsels, split_owned_bytes))
+}
+
+/// Maximum concurrent Vortex file opens when reading per-granule `Zoned`
+/// statistics for the leading sort column.
+const ZONED_BOUND_READ_CONCURRENCY: usize = 16;
+
+/// Canonicalizes a `Zoned` stats `min`/`max` column into `Vec<Option<StatScalar>>`,
+/// unwrapping `DType::Extension` (e.g., `Timestamp`/`Date`) into its storage array.
+fn extract_zoned_stat_scalars(
+    arr: &VortexArrayRef,
+    exec: &mut ExecutionCtx,
+) -> Vec<Option<StatScalar>> {
+    use vortex::array::arrays::bool::BoolArrayExt as _;
+    use vortex::array::arrays::extension::ExtensionArrayExt as _;
+    use vortex::array::arrays::{BoolArray, ExtensionArray, PrimitiveArray};
+    use vortex::array::dtype::{DType, PType};
+
+    let len = arr.len();
+    match arr.dtype() {
+        DType::Extension(_) => {
+            let Ok(ext) = arr.clone().execute::<ExtensionArray>(exec) else {
+                return vec![None; len];
+            };
+            extract_zoned_stat_scalars(ext.storage_array(), exec)
+        }
+        DType::Primitive(_, _) => {
+            let Ok(prim) = arr.clone().execute::<PrimitiveArray>(exec) else {
+                return vec![None; len];
+            };
+            let Ok(mask) = prim.validity().and_then(|v| v.execute_mask(len, exec)) else {
+                return vec![None; len];
+            };
+            let all_valid = matches!(mask, Mask::AllTrue(_));
+            let mut out = Vec::with_capacity(len);
+            match prim.ptype() {
+                PType::I8 => {
+                    for (i, &v) in prim.as_slice::<i8>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::I64(i64::from(v))),
+                        );
+                    }
+                }
+                PType::I16 => {
+                    for (i, &v) in prim.as_slice::<i16>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::I64(i64::from(v))),
+                        );
+                    }
+                }
+                PType::I32 => {
+                    for (i, &v) in prim.as_slice::<i32>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::I64(i64::from(v))),
+                        );
+                    }
+                }
+                PType::I64 => {
+                    for (i, &v) in prim.as_slice::<i64>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(StatScalar::I64(v)));
+                    }
+                }
+                PType::U8 => {
+                    for (i, &v) in prim.as_slice::<u8>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::U64(u64::from(v))),
+                        );
+                    }
+                }
+                PType::U16 => {
+                    for (i, &v) in prim.as_slice::<u16>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::U64(u64::from(v))),
+                        );
+                    }
+                }
+                PType::U32 => {
+                    for (i, &v) in prim.as_slice::<u32>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::U64(u64::from(v))),
+                        );
+                    }
+                }
+                PType::U64 => {
+                    for (i, &v) in prim.as_slice::<u64>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(StatScalar::U64(v)));
+                    }
+                }
+                PType::F16 => {
+                    for (i, &v) in prim
+                        .as_slice::<vortex::array::dtype::half::f16>()
+                        .iter()
+                        .enumerate()
+                    {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::F64(f64::from(v))),
+                        );
+                    }
+                }
+                PType::F32 => {
+                    for (i, &v) in prim.as_slice::<f32>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::F64(f64::from(v))),
+                        );
+                    }
+                }
+                PType::F64 => {
+                    for (i, &v) in prim.as_slice::<f64>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(StatScalar::F64(v)));
+                    }
+                }
+            }
+            out
+        }
+        DType::Bool(_) => {
+            let Ok(bool_arr) = arr.clone().execute::<BoolArray>(exec) else {
+                return vec![None; len];
+            };
+            let Ok(mask) = bool_arr.validity().and_then(|v| v.execute_mask(len, exec)) else {
+                return vec![None; len];
+            };
+            let all_valid = matches!(mask, Mask::AllTrue(_));
+            let bits = bool_arr.to_bit_buffer();
+            (0..len)
+                .map(|i| (all_valid || mask.value(i)).then(|| StatScalar::Bool(bits.value(i))))
+                .collect()
+        }
+        DType::Utf8(_) | DType::Binary(_) => {
+            let Ok(vbv) = arr.clone().execute::<VarBinViewArray>(exec) else {
+                return vec![None; len];
+            };
+            let Ok(mask) = vbv.validity().and_then(|v| v.execute_mask(len, exec)) else {
+                return vec![None; len];
+            };
+            let all_valid = matches!(mask, Mask::AllTrue(_));
+            (0..len)
+                .map(|i| {
+                    (all_valid || mask.value(i))
+                        .then(|| StatScalar::Bytes(vbv.bytes_at(i).as_slice().to_vec()))
+                })
+                .collect()
+        }
+        _ => vec![None; len],
+    }
+}
+
+/// Canonicalizes a boolean truncation flag column from a `Zoned` stats struct.
+fn extract_zoned_bool_flags(arr: &VortexArrayRef, exec: &mut ExecutionCtx) -> Vec<bool> {
+    use vortex::array::arrays::BoolArray;
+    use vortex::array::arrays::bool::BoolArrayExt as _;
+
+    let len = arr.len();
+    let Ok(bool_arr) = arr.clone().execute::<BoolArray>(exec) else {
+        return vec![true; len];
+    };
+    let Ok(mask) = bool_arr.validity().and_then(|v| v.execute_mask(len, exec)) else {
+        return vec![true; len];
+    };
+    let all_valid = matches!(mask, Mask::AllTrue(_));
+    let bits = bool_arr.to_bit_buffer();
+    (0..len)
+        .map(|i| (all_valid || mask.value(i)) && bits.value(i))
+        .collect()
+}
+
+/// Canonicalizes an unsigned integer count column (`null_count` / `nan_count`)
+/// from a `Zoned` stats struct.
+fn extract_zoned_u64_counts(arr: &VortexArrayRef, exec: &mut ExecutionCtx) -> Vec<Option<u64>> {
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::dtype::PType;
+
+    let len = arr.len();
+    let Ok(prim) = arr.clone().execute::<PrimitiveArray>(exec) else {
+        return vec![None; len];
+    };
+    let Ok(mask) = prim.validity().and_then(|v| v.execute_mask(len, exec)) else {
+        return vec![None; len];
+    };
+    let all_valid = matches!(mask, Mask::AllTrue(_));
+    let mut out = Vec::with_capacity(len);
+    match prim.ptype() {
+        PType::U8 => {
+            for (i, &v) in prim.as_slice::<u8>().iter().enumerate() {
+                out.push((all_valid || mask.value(i)).then_some(u64::from(v)));
+            }
+        }
+        PType::U16 => {
+            for (i, &v) in prim.as_slice::<u16>().iter().enumerate() {
+                out.push((all_valid || mask.value(i)).then_some(u64::from(v)));
+            }
+        }
+        PType::U32 => {
+            for (i, &v) in prim.as_slice::<u32>().iter().enumerate() {
+                out.push((all_valid || mask.value(i)).then_some(u64::from(v)));
+            }
+        }
+        PType::U64 => {
+            for (i, &v) in prim.as_slice::<u64>().iter().enumerate() {
+                out.push((all_valid || mask.value(i)).then_some(v));
+            }
+        }
+        PType::I32 => {
+            for (i, &v) in prim.as_slice::<i32>().iter().enumerate() {
+                out.push(
+                    (all_valid || mask.value(i))
+                        .then(|| u64::try_from(v).ok())
+                        .flatten(),
+                );
+            }
+        }
+        PType::I64 => {
+            for (i, &v) in prim.as_slice::<i64>().iter().enumerate() {
+                out.push(
+                    (all_valid || mask.value(i))
+                        .then(|| u64::try_from(v).ok())
+                        .flatten(),
+                );
+            }
+        }
+        _ => out.resize(len, None),
+    }
+    out
+}
+
+/// One contiguous `Zoned` layout span inside a column's layout tree.
+struct ZonedLayoutSpan {
+    /// Cumulative file-relative starting row index of this `Zoned` span.
+    row_offset: u64,
+    /// Row count owned strictly by this `Zoned` span.
+    row_count: u64,
+    /// Number of zones recorded in this `Zoned` span's stats child.
+    nzones: usize,
+    /// Zone length (rows per full zone) in this `Zoned` span.
+    zone_len: usize,
+    /// Whether the underlying column dtype is nullable.
+    col_nullable: bool,
+    /// Whether the underlying column dtype is floating-point (`F16`/`F32`/`F64`).
+    is_float_col: bool,
+    /// Reference to the `Zoned` layout node.
+    layout: vortex::layout::LayoutRef,
+}
+
+/// Opened Vortex file paired with its leading column layout and pre-counted
+/// `Zoned` span count (discovered with zero `Vec<ZonedLayoutSpan>` allocation
+/// so spans are pre-admitted on `sched_res` before materialization).
+struct OpenedZonedColumnHeader {
+    /// Opened Vortex file handle providing `segment_source`.
+    file: vortex::file::VortexFile,
+    /// Total row count of the file.
+    row_count: u64,
+    /// Root column layout for the leading sort column (empty file -> `None`).
+    col_layout: Option<vortex::layout::LayoutRef>,
+    /// Exact number of `ZonedLayoutSpan`s beneath `col_layout`.
+    span_count: usize,
+    /// Total number of zones across all `Zoned` spans beneath `col_layout`.
+    total_nzones: usize,
+}
+
+/// Opened Vortex file paired with its materialized, pre-admitted contiguous
+/// `Zoned` layout spans for the leading sort column.
+struct OpenedZonedColumnPlan {
+    /// Opened Vortex file handle providing `segment_source`.
+    file: vortex::file::VortexFile,
+    /// Total row count of the file.
+    row_count: u64,
+    /// Ordered, contiguous `Zoned` spans covering `0..row_count`.
+    spans: Vec<ZonedLayoutSpan>,
+}
+
+/// Zero-allocation pre-pass that counts the exact `(span_count, total_nzones)`
+/// beneath `layout` and validates complete contiguous `Zoned` coverage of
+/// `layout.row_count()`.
+fn count_zoned_spans(layout: &vortex::layout::LayoutRef) -> Option<(usize, usize)> {
+    use vortex::layout::layouts::chunked::Chunked;
+    use vortex::layout::layouts::zoned::Zoned;
+
+    if let Some(zoned) = layout.as_opt::<Zoned>() {
+        let zone_len = zoned.zone_len();
+        let nzones = zoned.nzones();
+        if zone_len == 0 || nzones == 0 {
+            return None;
+        }
+        return Some((1, nzones));
+    }
+
+    if layout.is::<Chunked>() {
+        let nslots = layout.nslots();
+        if nslots == 0 {
+            return (layout.row_count() == 0).then_some((0, 0));
+        }
+        let mut spans = 0_usize;
+        let mut nzones = 0_usize;
+        let mut covered = 0_u64;
+        for slot in 0..nslots {
+            let Some(child) = layout.slot(slot).ok()? else {
+                continue;
+            };
+            let child_rows = child.row_count();
+            if child_rows == 0 {
+                continue;
+            }
+            let (s, z) = count_zoned_spans(&child)?;
+            spans = spans.saturating_add(s);
+            nzones = nzones.saturating_add(z);
+            covered = covered.saturating_add(child_rows);
+        }
+        return (covered == layout.row_count()).then_some((spans, nzones));
+    }
+
+    let data_child = layout.slot(0).ok().flatten()?;
+    if data_child.row_count() != layout.row_count() {
+        return None;
+    }
+    count_zoned_spans(&data_child)
+}
+
+/// Recursively collects every `Zoned` layout span beneath `layout` in exact
+/// row order with cumulative file-relative row offsets into pre-reserved `out`.
+///
+/// Returns `false` if ANY branch lacks `Zoned` coverage or fails to match
+/// `layout.row_count()` contiguously so callers decline expansion instead of
+/// dropping chunks or extending bounds past a chunk boundary.
+fn collect_zoned_spans(
+    layout: &vortex::layout::LayoutRef,
+    row_offset: u64,
+    out: &mut Vec<ZonedLayoutSpan>,
+) -> bool {
+    use vortex::array::dtype::{DType, PType};
+    use vortex::layout::layouts::chunked::Chunked;
+    use vortex::layout::layouts::zoned::Zoned;
+
+    if let Some(zoned) = layout.as_opt::<Zoned>() {
+        let zone_len = zoned.zone_len();
+        let nzones = zoned.nzones();
+        if zone_len == 0 || nzones == 0 {
+            return false;
+        }
+        let col_nullable = layout.dtype().is_nullable();
+        let is_float_col = matches!(
+            layout.dtype(),
+            DType::Primitive(PType::F16 | PType::F32 | PType::F64, _)
+        );
+        out.push(ZonedLayoutSpan {
+            row_offset,
+            row_count: layout.row_count(),
+            nzones,
+            zone_len,
+            col_nullable,
+            is_float_col,
+            layout: layout.clone(),
+        });
+        return true;
+    }
+
+    if layout.is::<Chunked>() {
+        let nslots = layout.nslots();
+        if nslots == 0 {
+            return layout.row_count() == 0;
+        }
+        let mut cursor = row_offset;
+        for slot in 0..nslots {
+            let Ok(maybe_child) = layout.slot(slot) else {
+                return false;
+            };
+            let Some(child) = maybe_child else {
+                continue;
+            };
+            let child_rows = child.row_count();
+            if child_rows == 0 {
+                continue;
+            }
+            if !collect_zoned_spans(&child, cursor, out) {
+                return false;
+            }
+            cursor = cursor.saturating_add(child_rows);
+        }
+        return cursor == row_offset.saturating_add(layout.row_count());
+    }
+
+    // Single-data-child wrappers (e.g. `Bloom(Zoned, filter)` or
+    // `Bloom(Chunked(Zoned..), filter)`): recurse ONLY into slot 0 when slot 0
+    // covers the exact same row count as `layout`.
+    let Ok(Some(data_child)) = layout.slot(0) else {
+        return false;
+    };
+    if data_child.row_count() != layout.row_count() {
+        return false;
+    }
+    collect_zoned_spans(&data_child, row_offset, out)
+}
+
+/// Opens one unsliced Vortex file and counts its `Zoned` layout spans for
+/// `leading_col_name` with zero `Vec<ZonedLayoutSpan>` or stats-array
+/// allocation so callers can pre-admit span storage on `sched_res` first.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+async fn open_primary_col_zoned_header(
+    session: &VortexSession,
+    object_store: &Arc<dyn datafusion::object_store::ObjectStore>,
+    file: &PartitionedFile,
+    leading_col_name: &str,
+    cancel: &CancellationToken,
+) -> DataFusionResult<Option<OpenedZonedColumnHeader>> {
+    use vortex::file::OpenOptionsSessionExt as _;
+
+    check_cancelled(Some(cancel))?;
+    let open_fut = session
+        .open_options()
+        .with_file_size(file.object_meta.size)
+        .open_object_store(object_store, file.object_meta.location.clone());
+    let opened = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        res = open_fut => match res {
+            Ok(f) => f,
+            Err(_) => return Ok(None),
+        },
+    };
+
+    let row_count = opened.row_count();
+    if row_count == 0 {
+        return Ok(Some(OpenedZonedColumnHeader {
+            file: opened,
+            row_count: 0,
+            col_layout: None,
+            span_count: 0,
+            total_nzones: 0,
+        }));
+    }
+    let Some(struct_fields) = opened.footer().dtype().as_struct_fields_opt() else {
+        return Ok(None);
+    };
+    let Some(col_idx) = struct_fields.find(leading_col_name) else {
+        return Ok(None);
+    };
+    // In Vortex `StructLayout`, slot 0 is reserved for optional struct validity
+    // and field `col_idx` always occupies slot `col_idx + 1`.
+    let Ok(Some(col_layout)) = opened.footer().layout().slot(col_idx + 1) else {
+        return Ok(None);
+    };
+    if col_layout.row_count() != row_count {
+        return Ok(None);
+    }
+
+    let Some((span_count, total_nzones)) = count_zoned_spans(&col_layout) else {
+        return Ok(None);
+    };
+
+    Ok(Some(OpenedZonedColumnHeader {
+        file: opened,
+        row_count,
+        col_layout: Some(col_layout),
+        span_count,
+        total_nzones,
+    }))
+}
+
+/// Materializes an [`OpenedZonedColumnHeader`] into an [`OpenedZonedColumnPlan`]
+/// after the caller has pre-admitted `header.span_count * size_of::<ZonedLayoutSpan>()`
+/// against `sched_res`.
+fn materialize_zoned_column_plan(header: OpenedZonedColumnHeader) -> Option<OpenedZonedColumnPlan> {
+    let Some(col_layout) = header.col_layout else {
+        return Some(OpenedZonedColumnPlan {
+            file: header.file,
+            row_count: 0,
+            spans: Vec::new(),
+        });
+    };
+    let mut spans = Vec::with_capacity(header.span_count);
+    if !collect_zoned_spans(&col_layout, 0, &mut spans) {
+        return None;
+    }
+    let mut expected_cursor = 0_u64;
+    for span in &spans {
+        if span.row_offset != expected_cursor {
+            return None;
+        }
+        expected_cursor = expected_cursor.saturating_add(span.row_count);
+    }
+    if expected_cursor != header.row_count {
+        return None;
+    }
+    Some(OpenedZonedColumnPlan {
+        file: header.file,
+        row_count: header.row_count,
+        spans,
+    })
+}
+
+/// Test convenience helper that opens and materializes one file's zoned plan.
+#[cfg(test)]
+async fn open_primary_col_zoned_plan(
+    session: &VortexSession,
+    object_store: &Arc<dyn datafusion::object_store::ObjectStore>,
+    file: &PartitionedFile,
+    leading_col_name: &str,
+    cancel: &CancellationToken,
+) -> DataFusionResult<Option<OpenedZonedColumnPlan>> {
+    let header =
+        open_primary_col_zoned_header(session, object_store, file, leading_col_name, cancel)
+            .await?;
+    Ok(header.and_then(materialize_zoned_column_plan))
+}
+
+/// Decodes every `Zoned` span in `plan` into contiguous file-relative
+/// [`GranuleStats`] with chunk-local row clamping.
+///
+/// Returns `Ok(None)` if any span lacks readable stats or fails to cover
+/// `0..plan.row_count` contiguously.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+async fn read_zoned_plan_granules(
+    session: &VortexSession,
+    plan: &OpenedZonedColumnPlan,
+    cancel: &CancellationToken,
+) -> DataFusionResult<Option<Vec<GranuleStats>>> {
+    use vortex::array::arrays::StructArray;
+    use vortex::array::arrays::struct_::StructArrayExt as _;
+    use vortex::layout::LayoutReaderContext;
+
+    if plan.row_count == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let total_nzones: usize = plan
+        .spans
+        .iter()
+        .map(|s| s.nzones)
+        .fold(0_usize, usize::saturating_add);
+    let mut granules = Vec::with_capacity(total_nzones);
+
+    for span in &plan.spans {
+        check_cancelled(Some(cancel))?;
+        let Ok(Some(stats_layout)) = span.layout.slot(1) else {
+            return Ok(None);
+        };
+        let Ok(reader) = stats_layout.new_reader(
+            Arc::from("topk_zoned_bounds"),
+            plan.file.segment_source(),
+            session,
+            &LayoutReaderContext::default(),
+        ) else {
+            return Ok(None);
+        };
+        let Ok(expr) = vortex::expr::root().bind(stats_layout.dtype()) else {
+            return Ok(None);
+        };
+        let Ok(eval_fut) = reader.projection_evaluation(
+            &(0..span.nzones as u64),
+            &expr,
+            vortex::array::MaskFuture::ready(Mask::new_true(span.nzones)),
+        ) else {
+            return Ok(None);
+        };
+        let stats_arr = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            res = eval_fut => match res {
+                Ok(a) => a,
+                Err(_) => return Ok(None),
+            },
+        };
+        let mut exec = session.create_execution_ctx();
+        let Ok(stats) = stats_arr.execute::<StructArray>(&mut exec) else {
+            return Ok(None);
+        };
+        let names = stats.names();
+        let find_col = |prefixes: &[&str]| -> Option<usize> {
+            names.iter().position(|n| {
+                let s = n.as_ref();
+                prefixes.iter().any(|p| s == *p || s.starts_with(p))
+            })
+        };
+        let min_idx = find_col(&["min", "vortex.min", "vortex.bounded_min"]);
+        let max_idx = find_col(&["max", "vortex.max", "vortex.bounded_max"]);
+        if min_idx.is_none() && max_idx.is_none() {
+            return Ok(None);
+        }
+        let min_trunc_idx = find_col(&["min_is_truncated"]);
+        let max_trunc_idx = find_col(&["max_is_truncated"]);
+        let null_idx = find_col(&["null_count", "vortex.null_count"]);
+        let nan_idx = find_col(&["nan_count", "vortex.nan_count"]);
+
+        let mins = min_idx.map(|i| extract_zoned_stat_scalars(stats.unmasked_field(i), &mut exec));
+        let maxs = max_idx.map(|i| extract_zoned_stat_scalars(stats.unmasked_field(i), &mut exec));
+        let min_truncs =
+            min_trunc_idx.map(|i| extract_zoned_bool_flags(stats.unmasked_field(i), &mut exec));
+        let max_truncs =
+            max_trunc_idx.map(|i| extract_zoned_bool_flags(stats.unmasked_field(i), &mut exec));
+        let nulls = null_idx.map(|i| extract_zoned_u64_counts(stats.unmasked_field(i), &mut exec));
+        let nans = nan_idx.map(|i| extract_zoned_u64_counts(stats.unmasked_field(i), &mut exec));
+
+        let mut mins_iter = mins.map(IntoIterator::into_iter);
+        let mut maxs_iter = maxs.map(IntoIterator::into_iter);
+        let mut chunk_covered = 0_u64;
+        for z in 0..stats.len() {
+            let local_start = (z as u64).saturating_mul(span.zone_len as u64);
+            let local_end = local_start
+                .saturating_add(span.zone_len as u64)
+                .min(span.row_count);
+            if local_start >= local_end {
+                continue;
+            }
+            let zone_rows = local_end.saturating_sub(local_start);
+            let start = span.row_offset.saturating_add(local_start);
+            let end = span.row_offset.saturating_add(local_end);
+            chunk_covered = local_end;
+
+            let mut exact = true;
+            let min = mins_iter.as_mut().and_then(Iterator::next).flatten();
+            let max = maxs_iter.as_mut().and_then(Iterator::next).flatten();
+            if min_truncs
+                .as_ref()
+                .and_then(|v| v.get(z).copied())
+                .unwrap_or(false)
+                || max_truncs
+                    .as_ref()
+                    .and_then(|v| v.get(z).copied())
+                    .unwrap_or(false)
+            {
+                exact = false;
+            }
+            let null_count = match nulls.as_ref().and_then(|v| v.get(z).copied().flatten()) {
+                Some(nc) => Some(nc),
+                None if !span.col_nullable => Some(0),
+                None => {
+                    exact = false;
+                    None
+                }
+            };
+            let nan_count = match nans.as_ref().and_then(|v| v.get(z).copied().flatten()) {
+                Some(nc) => Some(nc),
+                None if !span.is_float_col => Some(0),
+                None => {
+                    exact = false;
+                    None
+                }
+            };
+            let non_null = null_count
+                .map(|nc| u32::try_from(zone_rows.saturating_sub(nc)).unwrap_or(u32::MAX));
+            granules.push(GranuleStats {
+                row_range: (start, end),
+                min,
+                max,
+                non_null,
+                null_count: null_count.map(|nc| u32::try_from(nc).unwrap_or(u32::MAX)),
+                nan_count: nan_count.map(|nc| u32::try_from(nc).unwrap_or(u32::MAX)),
+                sum_i128: None,
+                sum_overflow: false,
+                dict_code_range: None,
+                exact,
+            });
+        }
+        if chunk_covered != span.row_count {
+            return Ok(None);
+        }
+    }
+
+    // Final exact contiguous coverage guard over `[0, plan.row_count)`.
+    let mut cursor = 0_u64;
+    for g in &granules {
+        if g.row_range.0 != cursor || g.row_range.1 <= g.row_range.0 {
+            return Ok(None);
+        }
+        cursor = g.row_range.1;
+    }
+    if cursor != plan.row_count {
+        return Ok(None);
+    }
+    Ok(Some(granules))
+}
+
+/// Attempts to expand unsliced Vortex files in `raw_morsels` into per-granule
+/// [`TopKMorsel`]s ordered by exact `Zoned` leading-column bounds (`min` ASC or
+/// `max` DESC, preserving `NULLS FIRST`/`NULLS LAST`, `NaN`s, and ties).
+///
+/// Unprunable files/granules are placed ahead of the monotonically ordered
+/// prunable suffix (`ordered_prunable = true`) so early-stop never skips an
+/// unbounded morsel. Every file clone, stats decode, granule vector,
+/// classification vector, and expanded morsel vector is pre-admitted on
+/// `sched_res` BEFORE allocating; on exhaustion, transient buffers are dropped,
+/// `sched_res` is restored to `caller_live_bytes`, and `Ok(None)` is returned
+/// for clean fallback to `split_morsels`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "zoned granule expansion binds session, store, primary sort metadata, reservation, and cancel token"
+)]
+async fn try_expand_zoned_granule_morsels(
+    raw_morsels: &[TopKMorsel],
+    session: &VortexSession,
+    object_store: &Arc<dyn datafusion::object_store::ObjectStore>,
+    leading_col_name: &str,
+    primary_dt: &DataType,
+    primary_opts: SortOptions,
+    caller_live_bytes: usize,
+    sched_res: &mut FusedReservation,
+    cancel: &CancellationToken,
+) -> DataFusionResult<Option<(Vec<TopKMorsel>, usize)>> {
+    /// Exact per-zone temporary decode vector overhead (`GranuleStats` plus
+    /// `mins`, `maxs`, `min_truncs`, `max_truncs`, `nulls`, `nans` vectors)
+    /// charged BEFORE decoding `Zoned` stats arrays.
+    const PER_ZONE_DECODE_VEC_BYTES: usize = size_of::<GranuleStats>()
+        + size_of::<Option<StatScalar>>() * 2
+        + size_of::<bool>() * 2
+        + size_of::<Option<u64>>() * 2;
+    let per_zone_payload_est = if matches!(
+        primary_dt,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    ) {
+        384_usize
+    } else {
+        128_usize
+    };
+    let per_zone_decode_est_bytes = PER_ZONE_DECODE_VEC_BYTES.saturating_add(per_zone_payload_est);
+
+    let mut unsliced_count = 0_usize;
+    let mut unsliced_owned_bytes = 0_usize;
+    for m in raw_morsels {
+        if m.file.range.is_none() && m.file.extensions.get::<VortexAccessPlan>().is_none() {
+            unsliced_count = unsliced_count.saturating_add(1);
+            unsliced_owned_bytes =
+                unsliced_owned_bytes.saturating_add(partitioned_file_owned_bytes(&m.file));
+        }
+    }
+    if unsliced_count == 0 {
+        return Ok(None);
+    }
+
+    // 1. Pre-admit `unsliced_files` clones and header table BEFORE cloning.
+    let unsliced_vec_bytes = unsliced_count
+        .saturating_mul(size_of::<(usize, PartitionedFile)>())
+        .saturating_add(unsliced_owned_bytes);
+    let opened_headers_vec_bytes =
+        unsliced_count.saturating_mul(size_of::<(usize, Option<OpenedZonedColumnHeader>)>());
+    if sched_res
+        .sync_exact(
+            caller_live_bytes
+                .saturating_add(unsliced_vec_bytes)
+                .saturating_add(opened_headers_vec_bytes),
+        )
+        .is_err()
+    {
+        return Ok(None);
+    }
+
+    let mut unsliced_files: Vec<(usize, PartitionedFile)> = Vec::with_capacity(unsliced_count);
+    for (idx, m) in raw_morsels.iter().enumerate() {
+        if m.file.range.is_none() && m.file.extensions.get::<VortexAccessPlan>().is_none() {
+            unsliced_files.push((idx, m.file.clone()));
+        }
+    }
+
+    // 2. Open files concurrently and count `Zoned` spans + `total_nzones`
+    //    WITHOUT allocating `Vec<ZonedLayoutSpan>` or decoding stats arrays.
+    let opened_results: Vec<(usize, DataFusionResult<Option<OpenedZonedColumnHeader>>)> =
+        futures_util::stream::iter(unsliced_files)
+            .map(|(idx, file)| async move {
+                let res = open_primary_col_zoned_header(
+                    session,
+                    object_store,
+                    &file,
+                    leading_col_name,
+                    cancel,
+                )
+                .await;
+                (idx, res)
+            })
+            .buffer_unordered(ZONED_BOUND_READ_CONCURRENCY)
+            .collect()
+            .await;
+
+    let mut opened_headers: Vec<(usize, OpenedZonedColumnHeader)> =
+        Vec::with_capacity(unsliced_count);
+    let mut total_nzones = 0_usize;
+    let mut total_spans = 0_usize;
+    for (idx, res) in opened_results {
+        if let Some(header) = res? {
+            total_spans = total_spans.saturating_add(header.span_count);
+            total_nzones = total_nzones.saturating_add(header.total_nzones);
+            opened_headers.push((idx, header));
+        }
+    }
+    if total_nzones <= 1 {
+        drop(opened_headers);
+        let _ = sched_res.sync_exact(caller_live_bytes);
+        return Ok(None);
+    }
+
+    // 3. Pre-admit `Vec<ZonedLayoutSpan>` materialization + decoded `Zoned`
+    //    stats buffers + temporary decode vectors + `per_morsel_granules`
+    //    BEFORE materializing any span vector or reading any stats segments.
+    let headers_live_bytes = opened_headers
+        .capacity()
+        .saturating_mul(size_of::<(usize, OpenedZonedColumnHeader)>());
+    let opened_plans_live_bytes = opened_headers
+        .len()
+        .saturating_mul(size_of::<(usize, OpenedZonedColumnPlan)>())
+        .saturating_add(total_spans.saturating_mul(size_of::<ZonedLayoutSpan>()));
+    let per_morsel_slot_bytes = raw_morsels
+        .len()
+        .saturating_mul(size_of::<Option<Vec<GranuleStats>>>());
+    let stats_decode_est_bytes = total_nzones.saturating_mul(per_zone_decode_est_bytes);
+    if sched_res
+        .sync_exact(
+            caller_live_bytes
+                .saturating_add(headers_live_bytes)
+                .saturating_add(opened_plans_live_bytes)
+                .saturating_add(per_morsel_slot_bytes)
+                .saturating_add(stats_decode_est_bytes),
+        )
+        .is_err()
+    {
+        drop(opened_headers);
+        let _ = sched_res.sync_exact(caller_live_bytes);
+        return Ok(None);
+    }
+
+    let mut opened_plans: Vec<(usize, OpenedZonedColumnPlan)> =
+        Vec::with_capacity(opened_headers.len());
+    for (idx, header) in opened_headers {
+        if let Some(plan) = materialize_zoned_column_plan(header) {
+            opened_plans.push((idx, plan));
+        }
+    }
+
+    let decoded_results: Vec<(usize, DataFusionResult<Option<Vec<GranuleStats>>>)> =
+        futures_util::stream::iter(opened_plans)
+            .map(|(idx, plan)| async move {
+                let res = read_zoned_plan_granules(session, &plan, cancel).await;
+                (idx, res)
+            })
+            .buffer_unordered(ZONED_BOUND_READ_CONCURRENCY)
+            .collect()
+            .await;
+
+    let mut per_morsel_granules: Vec<Option<Vec<GranuleStats>>> = vec![None; raw_morsels.len()];
+    let mut granules_live_bytes = per_morsel_granules
+        .capacity()
+        .saturating_mul(size_of::<Option<Vec<GranuleStats>>>());
+    let mut total_granules_decoded = 0_usize;
+    let mut prunable_count = 0_usize;
+    let mut unprunable_count = 0_usize;
+    let mut prunable_best_heap_bytes = 0_usize;
+    for (idx, res) in decoded_results {
+        if let Some(granules) = res? {
+            granules_live_bytes = granules_live_bytes.saturating_add(
+                granules
+                    .capacity()
+                    .saturating_mul(size_of::<GranuleStats>()),
+            );
+            for g in &granules {
+                granules_live_bytes =
+                    granules_live_bytes.saturating_add(granule_stats_heap_bytes(g));
+            }
+            total_granules_decoded = total_granules_decoded.saturating_add(granules.len());
+            per_morsel_granules[idx] = Some(granules);
+        }
+    }
+
+    // Count classification sizes and variable-length `SortVal` heap bytes BEFORE
+    // allocating `unprunable_indices` and `prunable_granules`.
+    for maybe_granules in &per_morsel_granules {
+        let Some(granules) = maybe_granules else {
+            unprunable_count = unprunable_count.saturating_add(1);
+            continue;
+        };
+        for g in granules {
+            if let Some(best) = granule_best_possible_value(g, primary_dt, primary_opts) {
+                prunable_count = prunable_count.saturating_add(1);
+                prunable_best_heap_bytes =
+                    prunable_best_heap_bytes.saturating_add(best.heap_bytes());
+            } else {
+                unprunable_count = unprunable_count.saturating_add(1);
+            }
+        }
+    }
+
+    if prunable_count <= 1 || total_granules_decoded == 0 {
+        drop(per_morsel_granules);
+        let _ = sched_res.sync_exact(caller_live_bytes);
+        return Ok(None);
+    }
+
+    // 4. Pre-admit `unprunable_indices` + `prunable_granules` + merge-sort
+    //    scratch (`slice::sort_by` allocates at most `len / 2` elements) BEFORE
+    //    allocating classification vectors.
+    let unprunable_vec_bytes =
+        unprunable_count.saturating_mul(size_of::<(usize, Option<(u64, u64)>)>());
+    let prunable_vec_bytes = prunable_count
+        .saturating_mul(size_of::<(SortVal, usize, usize, GranuleStats)>())
+        .saturating_add(prunable_best_heap_bytes);
+    let sort_scratch_bytes =
+        (prunable_count / 2).saturating_mul(size_of::<(SortVal, usize, usize, GranuleStats)>());
+    if sched_res
+        .sync_exact(
+            caller_live_bytes
+                .saturating_add(granules_live_bytes)
+                .saturating_add(unprunable_vec_bytes)
+                .saturating_add(prunable_vec_bytes)
+                .saturating_add(sort_scratch_bytes),
+        )
+        .is_err()
+    {
+        drop(per_morsel_granules);
+        let _ = sched_res.sync_exact(caller_live_bytes);
+        return Ok(None);
+    }
+
+    let mut unprunable_indices: Vec<(usize, Option<(u64, u64)>)> =
+        Vec::with_capacity(unprunable_count);
+    let mut prunable_granules: Vec<(SortVal, usize, usize, GranuleStats)> =
+        Vec::with_capacity(prunable_count);
+
+    for (m_idx, maybe_granules) in per_morsel_granules.into_iter().enumerate() {
+        let Some(granules) = maybe_granules else {
+            unprunable_indices.push((m_idx, None));
+            continue;
+        };
+        for (g_idx, granule) in granules.into_iter().enumerate() {
+            if let Some(best) = granule_best_possible_value(&granule, primary_dt, primary_opts) {
+                prunable_granules.push((best, m_idx, g_idx, granule));
+            } else {
+                unprunable_indices.push((m_idx, Some(granule.row_range)));
+            }
+        }
+    }
+
+    prunable_granules.sort_by(|a, b| {
+        a.0.cmp_with(&b.0, primary_opts)
+            .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+    });
+
+    // 5. Pre-admit `expanded: Vec<TopKMorsel>` (including file clones AND
+    //    variable-length `GranuleStats` bounds) alongside the live transient
+    //    vectors BEFORE allocating `expanded`.
+    let total_morsels = unprunable_indices
+        .len()
+        .saturating_add(prunable_granules.len());
+    let est_expanded_owned_bytes: usize = unprunable_indices
+        .iter()
+        .map(|&(m_idx, _)| partitioned_file_owned_bytes(&raw_morsels[m_idx].file))
+        .chain(prunable_granules.iter().map(|(_, m_idx, _, g)| {
+            partitioned_file_owned_bytes(&raw_morsels[*m_idx].file)
+                .saturating_add(granule_stats_heap_bytes(g))
+        }))
+        .fold(0_usize, usize::saturating_add);
+    let expanded_vec_bytes = total_morsels
+        .saturating_mul(size_of::<TopKMorsel>())
+        .saturating_add(est_expanded_owned_bytes);
+    let transient_live_bytes = unprunable_indices
+        .capacity()
+        .saturating_mul(size_of::<(usize, Option<(u64, u64)>)>())
+        .saturating_add(prunable_granules.capacity().saturating_mul(size_of::<(
+            SortVal,
+            usize,
+            usize,
+            GranuleStats,
+        )>()))
+        .saturating_add(prunable_best_heap_bytes);
+    if sched_res
+        .sync_exact(
+            caller_live_bytes
+                .saturating_add(transient_live_bytes)
+                .saturating_add(expanded_vec_bytes),
+        )
+        .is_err()
+    {
+        drop(unprunable_indices);
+        drop(prunable_granules);
+        let _ = sched_res.sync_exact(caller_live_bytes);
+        return Ok(None);
+    }
+
+    let mut expanded = Vec::with_capacity(total_morsels);
+    let mut expanded_owned_bytes = 0_usize;
+
+    for (m_idx, row_range) in unprunable_indices {
+        let base = &raw_morsels[m_idx];
+        let mut file = base.file.clone();
+        if let Some((start, end)) = row_range {
+            file.extensions
+                .insert(VortexAccessPlan::default().with_row_range(start..end));
+        }
+        expanded_owned_bytes =
+            expanded_owned_bytes.saturating_add(partitioned_file_owned_bytes(&file));
+        expanded.push(TopKMorsel {
+            group_idx: base.group_idx,
+            file,
+            file_idx: base.file_idx,
+            granule_stats: None,
+            ordered_prunable: false,
+        });
+    }
+
+    for (_best, m_idx, _g_idx, granule) in prunable_granules {
+        let base = &raw_morsels[m_idx];
+        let (start, end) = granule.row_range;
+        let mut file = base.file.clone();
+        file.extensions
+            .insert(VortexAccessPlan::default().with_row_range(start..end));
+        expanded_owned_bytes = expanded_owned_bytes
+            .saturating_add(partitioned_file_owned_bytes(&file))
+            .saturating_add(granule_stats_heap_bytes(&granule));
+        expanded.push(TopKMorsel {
+            group_idx: base.group_idx,
+            file,
+            file_idx: base.file_idx,
+            granule_stats: Some(granule),
+            ordered_prunable: true,
+        });
+    }
+
+    Ok(Some((expanded, expanded_owned_bytes)))
 }
 
 /// Footer-derived uncompressed-size state for Phase 2 payload pre-admission.
@@ -3549,23 +4641,28 @@ async fn run_phase1_worker(
                     continue;
                 }
                 check_cancelled(Some(&worker_cancel))?;
-                let row_idx_col = seg.columns.last().expect("row_index column present");
-                let pre_row_idx_base = heap_bytes
-                    .saturating_add(
-                        heap.capacity()
-                            .saturating_mul(std::mem::size_of::<HeapEntry>()),
-                    )
-                    .saturating_add(primary_tile_scratch.allocated_bytes());
-                let (row_indices, row_idx_buf_bytes) = extract_row_indices(
-                    row_idx_col,
-                    seg.len,
-                    &mut row_idx_buf,
-                    &mut row_idx_valid_buf,
-                    &mut tracked,
-                    pre_row_idx_base,
-                    &mut resolver,
-                    &mut ctx,
-                )?;
+                let (row_indices, row_idx_buf_bytes) = if spec.direct_emit_map.is_some() {
+                    (None, 0_usize)
+                } else {
+                    let row_idx_col = seg.columns.last().expect("row_index column present");
+                    let pre_row_idx_base = heap_bytes
+                        .saturating_add(
+                            heap.capacity()
+                                .saturating_mul(std::mem::size_of::<HeapEntry>()),
+                        )
+                        .saturating_add(primary_tile_scratch.allocated_bytes());
+                    let (ids, bytes) = extract_row_indices(
+                        row_idx_col,
+                        seg.len,
+                        &mut row_idx_buf,
+                        &mut row_idx_valid_buf,
+                        &mut tracked,
+                        pre_row_idx_base,
+                        &mut resolver,
+                        &mut ctx,
+                    )?;
+                    (Some(ids), bytes)
+                };
 
                 let seg_res = ingest_general_segment(
                     seg,
@@ -3943,7 +5040,7 @@ fn try_ingest_prepared_primary<T: FastLanesChunkUnpack + PrimarySortInt>(
     offset: usize,
     seg_len: usize,
     seg: &DecodedSegment,
-    row_indices: &[u64],
+    row_indices: Option<&[u64]>,
     file_idx: u32,
     spec: &TopKScanSpec,
     heap: &mut BinaryHeap<HeapEntry>,
@@ -3987,7 +5084,7 @@ fn try_ingest_prepared_primary<T: FastLanesChunkUnpack + PrimarySortInt>(
     let primary_opts = spec.sort_options[0];
 
     let mut tile_start = 0_usize;
-    let mut candidates = [0_u16; FL_CHUNK_SIZE];
+    let mut candidates: [(u16, Option<T>); FL_CHUNK_SIZE] = [(0, None); FL_CHUNK_SIZE];
     while tile_start < seg_len {
         check_cancelled(cancel)?;
         let tile_end = (tile_start + FL_CHUNK_SIZE).min(seg_len);
@@ -4015,9 +5112,10 @@ fn try_ingest_prepared_primary<T: FastLanesChunkUnpack + PrimarySortInt>(
                     };
                     tile_ok && (!check_outer_mask || validity.value(offset + r))
                 };
+                let val_opt = is_valid.then_some(raw_v);
                 if let Some(worst_key) = worst_primary {
                     let ord = cmp_opt_against_sort_val(
-                        is_valid.then_some(raw_v),
+                        val_opt,
                         worst_key,
                         primary_opts,
                         PrimarySortInt::cmp_sort_val,
@@ -4026,7 +5124,7 @@ fn try_ingest_prepared_primary<T: FastLanesChunkUnpack + PrimarySortInt>(
                         continue;
                     }
                 }
-                candidates[cand_len] = u16::try_from(local_r).unwrap_or(u16::MAX);
+                candidates[cand_len] = (u16::try_from(local_r).unwrap_or(u16::MAX), val_opt);
                 cand_len += 1;
             }
             Ok(cand_len)
@@ -4039,39 +5137,24 @@ fn try_ingest_prepared_primary<T: FastLanesChunkUnpack + PrimarySortInt>(
             run_tile()?
         };
 
-        if cand_len > 0 {
-            let tile = prepared
-                .decode_tile(tile_start..tile_end, tile_scratch)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            for &local_r_u16 in &candidates[..cand_len] {
-                let local_r = usize::from(local_r_u16);
-                let r = tile_start + local_r;
-                let row_idx = row_indices[r];
-                let is_valid = if all_outer_null {
-                    false
-                } else {
-                    let tile_ok = match tile.validity {
-                        TileValidity::AllNull => false,
-                        TileValidity::AllValid => true,
-                        TileValidity::Mask(m) => m[local_r],
-                    };
-                    tile_ok && (!check_outer_mask || validity.value(offset + r))
-                };
-                consider_primary_row(
-                    is_valid.then_some(tile.values[local_r]),
-                    r,
-                    file_idx,
-                    row_idx,
-                    seg,
-                    spec,
-                    heap,
-                    heap_bytes,
-                    extra_scratch_bytes,
-                    tracked,
-                    resolver,
-                    ctx,
-                )?;
-            }
+        for &(local_r_u16, val_opt) in &candidates[..cand_len] {
+            let local_r = usize::from(local_r_u16);
+            let r = tile_start + local_r;
+            let row_idx = row_indices.map_or(r as u64, |ids| ids[r]);
+            consider_primary_row(
+                val_opt,
+                r,
+                file_idx,
+                row_idx,
+                seg,
+                spec,
+                heap,
+                heap_bytes,
+                extra_scratch_bytes,
+                tracked,
+                resolver,
+                ctx,
+            )?;
         }
         tile_start = tile_end;
     }
@@ -4096,7 +5179,7 @@ fn ingest_primary_slice<T: PrimarySortInt>(
     nulls: Option<&arrow::buffer::NullBuffer>,
     offset: usize,
     seg: &DecodedSegment,
-    row_indices: &[u64],
+    row_indices: Option<&[u64]>,
     file_idx: u32,
     spec: &TopKScanSpec,
     heap: &mut BinaryHeap<HeapEntry>,
@@ -4107,7 +5190,7 @@ fn ingest_primary_slice<T: PrimarySortInt>(
     ctx: &mut ExecutionCtx,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
-    let slice = &values[offset..offset + row_indices.len()];
+    let slice = &values[offset..offset + seg.len];
     let heap_limit = spec.heap_limit();
     let primary_opts = spec.sort_options[0];
     let mut tile_start = 0_usize;
@@ -4158,7 +5241,7 @@ fn ingest_primary_slice<T: PrimarySortInt>(
                 row_val,
                 r,
                 file_idx,
-                row_indices[r],
+                row_indices.map_or(r as u64, |ids| ids[r]),
                 seg,
                 spec,
                 heap,
@@ -4190,7 +5273,7 @@ fn try_ingest_arrow_primary_primitive(
     dt: &DataType,
     offset: usize,
     seg: &DecodedSegment,
-    row_indices: &[u64],
+    row_indices: Option<&[u64]>,
     file_idx: u32,
     spec: &TopKScanSpec,
     heap: &mut BinaryHeap<HeapEntry>,
@@ -4272,7 +5355,7 @@ fn try_ingest_arrow_primary_primitive(
 )]
 fn ingest_general_segment(
     seg: &DecodedSegment,
-    row_indices: &[u64],
+    row_indices: Option<&[u64]>,
     file_idx: u32,
     spec: &TopKScanSpec,
     heap: &mut BinaryHeap<HeapEntry>,
@@ -4495,7 +5578,8 @@ fn ingest_general_segment(
         return Ok(());
     }
 
-    for (r, &row_idx) in row_indices.iter().enumerate() {
+    for r in 0..seg.len {
+        let row_idx = row_indices.map_or(r as u64, |ids| ids[r]);
         if (r & CANCEL_POLL_ROW_MASK) == 0 {
             check_cancelled(cancel)?;
         }
@@ -6380,7 +7464,7 @@ mod tests {
         };
         ingest_general_segment(
             &seg_init,
-            &[0, 1],
+            Some(&[0, 1]),
             0,
             &exec.spec,
             &mut heap,
@@ -6416,7 +7500,7 @@ mod tests {
         };
         ingest_general_segment(
             &seg_losers,
-            &[2, 3],
+            Some(&[2, 3]),
             0,
             &exec.spec,
             &mut heap,
@@ -6461,7 +7545,7 @@ mod tests {
         };
         ingest_general_segment(
             &seg_final_winner,
-            &[4],
+            Some(&[4]),
             0,
             &exec.spec,
             &mut heap,
@@ -6755,7 +7839,7 @@ mod tests {
         let prepared_counter = datafusion::physical_plan::metrics::Count::new();
         ingest_general_segment(
             &seg,
-            &row_indices,
+            Some(&row_indices),
             0,
             &exec.spec,
             &mut heap,
@@ -9876,6 +10960,762 @@ mod tests {
             footer_varlen_uncompressed_bytes(vfile.footer(), &projected),
             None,
             "nested Struct<meta, wide_utf8> with partial leaf stats (`wide_utf8` missing) must fail closed (None)"
+        );
+    }
+
+    /// Proves that `VortexTopKScanExec` reads exact per-granule `Zoned` bounds
+    /// directly from Vortex files WITHOUT `PartSortEvidence`, orders granules
+    /// by `min` (ASC) / `max` (DESC), prunes strictly worse granules beyond
+    /// the K-th winning bound, and preserves exact results across ties and
+    /// `NULLS FIRST` / `NULLS LAST`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn top_k_scan_zoned_bounds_order_prune_ties_and_nulls_exact() {
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use url::Url;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex_datafusion::VortexFormat;
+
+        // 5 columns so `raw_out_indices.len() > sort_col_count + 1` (wide Q23 shape)
+        // admits VortexTopKScanExec without requiring `PartSortEvidence`.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, true),
+            Field::new("tie_key", DataType::Utf8, false),
+            Field::new("p1", DataType::Utf8, false),
+            Field::new("p2", DataType::Utf8, false),
+            Field::new("p3", DataType::Int64, false),
+        ]));
+
+        // 4 files with intentionally out-of-order ranges + a tie across files 1 & 2
+        // (event_time = 20 with tie_key = "z_high" in file 1 and "a_low" in file 2)
+        // plus NULLs in file 3 so NULLS FIRST / NULLS LAST are both exercised.
+        let part_rows: Vec<(Vec<Option<i64>>, Vec<&str>)> = vec![
+            (vec![Some(100), Some(110), Some(120)], vec!["d", "e", "f"]),
+            (vec![Some(10), Some(20), Some(25)], vec!["m", "z_high", "n"]),
+            (vec![Some(20), Some(30), Some(40)], vec!["a_low", "p", "q"]),
+            (vec![None, Some(200), Some(210)], vec!["null_row", "x", "y"]),
+        ];
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        for (idx, (times, ties)) in part_rows.into_iter().enumerate() {
+            let n = times.len();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(times)),
+                    Arc::new(StringArray::from(ties)),
+                    Arc::new(StringArray::from(vec![format!("p1-{idx}"); n])),
+                    Arc::new(StringArray::from(vec![format!("p2-{idx}"); n])),
+                    Arc::new(Int64Array::from(vec![i64::try_from(idx).expect("idx"); n])),
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from(format!("zoned_topk/part-{idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("open writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown writer");
+        }
+
+        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
+        runtime.register_object_store(
+            &Url::parse("memory://topk-zoned/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url =
+            ListingTableUrl::parse("memory://topk-zoned/zoned_topk/").expect("table url");
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        ctx.register_table("t", table).expect("register");
+
+        let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+
+        for (label, sql) in [
+            (
+                "asc_nulls_last_tie_at_k",
+                "SELECT event_time, tie_key, p1, p2, p3 FROM t ORDER BY event_time ASC NULLS LAST, tie_key ASC LIMIT 2",
+            ),
+            (
+                "asc_nulls_first",
+                "SELECT event_time, tie_key, p1, p2, p3 FROM t ORDER BY event_time ASC NULLS FIRST, tie_key ASC LIMIT 2",
+            ),
+            (
+                "desc_nulls_last",
+                "SELECT event_time, tie_key, p1, p2, p3 FROM t ORDER BY event_time DESC NULLS LAST, tie_key ASC LIMIT 2",
+            ),
+            (
+                "desc_nulls_first",
+                "SELECT event_time, tie_key, p1, p2, p3 FROM t ORDER BY event_time DESC NULLS FIRST, tie_key ASC LIMIT 2",
+            ),
+        ] {
+            let baseline = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let plan_for_fuse = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+            let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+
+            let out_schema = fused.schema();
+            let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+            let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
+                .await
+                .expect("fused");
+            let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
+            let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
+            assert_eq!(fused_cat, base_cat, "{label}: exact Top-K parity mismatch");
+
+            let pruned = topk_exec
+                .metrics()
+                .and_then(|m| m.sum_by_name(TOPK_GRANULES_PRUNED_METRIC))
+                .map_or(0, |v| v.as_usize());
+            assert!(
+                pruned > 0,
+                "{label}: expected Zoned granule bound ordering + early stop to prune strictly worse granules, got pruned={pruned}"
+            );
+        }
+    }
+
+    /// Proves that direct-emit `Q26`-shaped queries (`SELECT search_phrase ...
+    /// ORDER BY event_time, search_phrase LIMIT K`) skip `row_index()` projection
+    /// and extraction in Phase 1 while returning exact Top-K results.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn top_k_scan_direct_emit_q26_skips_row_index_projection_and_extraction() {
+        use datafusion::common::ScalarValue;
+        use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::datasource::memory::DataSourceExec;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use url::Url;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex_datafusion::VortexFormat;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, false),
+        ]));
+        let batch0 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![30, 10, 20])),
+                Arc::new(StringArray::from(vec!["beta", "", "zeta"])),
+            ],
+        )
+        .expect("batch0");
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![20, 5, 40])),
+                Arc::new(StringArray::from(vec!["alpha", "", "gamma"])),
+            ],
+        )
+        .expect("batch1");
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        for (idx, batch) in [&batch0, &batch1].into_iter().enumerate() {
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from(format!("direct_emit_q26/part-{idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("open writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown writer");
+        }
+
+        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
+        runtime.register_object_store(
+            &Url::parse("memory://topk-direct-q26/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url =
+            ListingTableUrl::parse("memory://topk-direct-q26/direct_emit_q26/").expect("table url");
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        ctx.register_table("t", table).expect("register");
+
+        let sql = "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time ASC, search_phrase ASC LIMIT 2";
+        let baseline = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let bounds = [(10_i64, 30_i64), (5_i64, 40_i64)];
+        let bounded_plan = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan")
+            .transform_up(|node| {
+                let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let mut next_cfg = fsc.clone();
+                let mut i = 0_usize;
+                next_cfg.file_groups = next_cfg
+                    .file_groups
+                    .into_iter()
+                    .map(|group| {
+                        let files = group
+                            .into_inner()
+                            .into_iter()
+                            .map(|mut file| {
+                                let (lo, hi) = bounds[i % bounds.len()];
+                                i += 1;
+                                file.statistics = Some(Arc::new(Statistics {
+                                    num_rows: Precision::Exact(3),
+                                    total_byte_size: Precision::Absent,
+                                    column_statistics: vec![
+                                        ColumnStatistics {
+                                            null_count: Precision::Exact(0),
+                                            min_value: Precision::Exact(ScalarValue::Int64(Some(
+                                                lo,
+                                            ))),
+                                            max_value: Precision::Exact(ScalarValue::Int64(Some(
+                                                hi,
+                                            ))),
+                                            ..ColumnStatistics::new_unknown()
+                                        },
+                                        ColumnStatistics::new_unknown(),
+                                    ],
+                                }));
+                                file
+                            })
+                            .collect();
+                        datafusion::datasource::physical_plan::FileGroup::new(files)
+                    })
+                    .collect();
+                Ok(Transformed::yes(Arc::new(DataSourceExec::new(Arc::new(
+                    next_cfg,
+                )))))
+            })
+            .expect("transform")
+            .data;
+
+        let fused = super::super::planner::fuse_vortex_plans(bounded_plan);
+        let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+        assert!(
+            topk_exec.skips_phase2(),
+            "Q26 output is covered by sort keys and must direct-emit (skip Phase 2)"
+        );
+
+        // Verify Phase 1 physical projection omits `ROW_INDEX_COL_NAME`.
+        let first_file = topk_exec.spec.file_scan_config.file_groups[0].files()[0].clone();
+        let mut p1_stream = topk_exec
+            .spec
+            .phase1_source
+            .open_scan_batches(
+                Arc::clone(&store),
+                &topk_exec.spec.phase1_config,
+                0,
+                first_file,
+            )
+            .expect("open phase1")
+            .await
+            .expect("phase1 stream");
+        let first_batch = p1_stream
+            .next()
+            .await
+            .expect("phase1 batch")
+            .expect("phase1 batch ok");
+        let phase1_fields: Vec<String> = match first_batch {
+            vortex_datafusion::VortexScanBatch::Vortex(arr) => arr
+                .dtype()
+                .as_struct_fields_opt()
+                .expect("struct dtype")
+                .names()
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
+            vortex_datafusion::VortexScanBatch::Arrow(rb) => rb
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect(),
+        };
+        assert_eq!(
+            phase1_fields,
+            vec!["event_time".to_owned(), "search_phrase".to_owned()],
+            "direct-emit Q26 Phase 1 projection must NOT include row_index()"
+        );
+
+        let out_schema = fused.schema();
+        let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+        let fused_batches = collect(fused, ctx.task_ctx()).await.expect("fused");
+        let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
+        let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
+        assert_eq!(fused_cat, base_cat, "Q26 direct-emit exact Top-K mismatch");
+    }
+
+    /// Proves multi-chunk `Chunked(Zoned, Zoned)` layouts traverse ALL chunks
+    /// with cumulative row offsets and chunk-local row clamping (never dropping
+    /// later chunks or extending a short chunk-final granule across chunk
+    /// boundaries).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn top_k_scan_multi_chunk_zoned_covers_all_chunks_with_chunk_local_clamping() {
+        use std::num::NonZeroUsize;
+
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use object_store::{ObjectStore, ObjectStoreExt as _};
+        use url::Url;
+        use vortex::array::stream::ArrayStreamAdapter;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex::layout::LayoutStrategy;
+        use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
+        use vortex::layout::layouts::struct_::writer::StructStrategy;
+        use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+        use vortex_datafusion::VortexFormat;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("p1", DataType::Utf8, false),
+            Field::new("p2", DataType::Utf8, false),
+            Field::new("p3", DataType::Int64, false),
+        ]));
+
+        // Chunk 0 (5 rows, zone_len=4 -> zones [0..4), [4..5) short final granule).
+        let chunk0 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![100, 110, 120, 130, 140])),
+                Arc::new(StringArray::from(vec![
+                    "c0-0", "c0-1", "c0-2", "c0-3", "c0-4",
+                ])),
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e"])),
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4])),
+            ],
+        )
+        .expect("chunk0");
+        // Chunk 1 (5 rows, zone_len=4 -> zones [5..9), [9..10); winning rows 1 & 2 live here!).
+        let chunk1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![50, 1, 60, 2, 200])),
+                Arc::new(StringArray::from(vec![
+                    "c1-0", "win1", "c1-2", "win2", "c1-4",
+                ])),
+                Arc::new(StringArray::from(vec!["f", "g", "h", "i", "j"])),
+                Arc::new(Int64Array::from(vec![5, 6, 7, 8, 9])),
+            ],
+        )
+        .expect("chunk1");
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let v_chunk0 = session
+            .arrow()
+            .from_arrow_record_batch(chunk0.clone(), &chunk0.schema())
+            .expect("chunk0 to vortex");
+        let v_chunk1 = session
+            .arrow()
+            .from_arrow_record_batch(chunk1.clone(), &chunk1.schema())
+            .expect("chunk1 to vortex");
+        let dtype = v_chunk0.dtype().clone();
+
+        // Build explicit `Struct(Chunked(Repartition(Zoned(block_size=4))))`
+        // strategy so each streamed chunk becomes its own `Zoned` child inside
+        // a `Chunked` parent with a short final granule `(4, 5)` in chunk 0.
+        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+        let chunked_flat: Arc<dyn LayoutStrategy> =
+            Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
+        let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
+            chunked_flat,
+            Arc::clone(&flat),
+            ZonedLayoutOptions {
+                block_size: NonZeroUsize::new(4).expect("nonzero"),
+                ..ZonedLayoutOptions::default()
+            },
+        ));
+        let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
+            zoned,
+            RepartitionWriterOptions {
+                block_size_minimum: 0,
+                block_len_multiple: 4,
+                block_size_target: None,
+                canonicalize: false,
+            },
+        ));
+        let chunked_zoned: Arc<dyn LayoutStrategy> =
+            Arc::new(ChunkedLayoutStrategy::new(repartition));
+        let root_strategy: Arc<dyn LayoutStrategy> =
+            Arc::new(StructStrategy::new(Arc::clone(&flat), chunked_zoned));
+
+        let stream = ArrayStreamAdapter::new(
+            dtype,
+            futures_util::stream::iter([Ok(v_chunk0), Ok(v_chunk1)]),
+        );
+        let path = ObjPath::from("multi_chunk_zoned/part-0.vortex");
+        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+            .await
+            .expect("open writer");
+        session
+            .write_options()
+            .with_strategy(root_strategy)
+            .write(&mut writer, stream)
+            .await
+            .expect("write vortex");
+        vortex::io::VortexWrite::shutdown(&mut writer)
+            .await
+            .expect("shutdown writer");
+
+        let meta = store.head(&path).await.expect("head");
+        let pf = PartitionedFile::from(meta);
+        let cancel = CancellationToken::new();
+        let plan = open_primary_col_zoned_plan(&session, &store, &pf, "event_time", &cancel)
+            .await
+            .expect("open plan")
+            .expect("multi-chunk zoned plan must be discovered");
+        assert_eq!(
+            plan.spans.len(),
+            2,
+            "expected both Chunked(Zoned) spans to be discovered"
+        );
+        let granules = read_zoned_plan_granules(&session, &plan, &cancel)
+            .await
+            .expect("read granules")
+            .expect("granules must decode contiguously");
+        let ranges: Vec<(u64, u64)> = granules.iter().map(|g| g.row_range).collect();
+        assert_eq!(
+            ranges,
+            vec![(0, 4), (4, 5), (5, 9), (9, 10)],
+            "chunk-final granule (4, 5) must clamp to chunk 0 and chunk 1 must start at offset 5"
+        );
+
+        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
+        runtime.register_object_store(
+            &Url::parse("memory://topk-multichunk/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url = ListingTableUrl::parse("memory://topk-multichunk/multi_chunk_zoned/")
+            .expect("table url");
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        ctx.register_table("t", table).expect("register");
+
+        let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let sql = "SELECT event_time, p1, p2, p3 FROM t ORDER BY event_time ASC LIMIT 2";
+        let baseline = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let plan_for_fuse = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+        let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+
+        let out_schema = fused.schema();
+        let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+        let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
+            .await
+            .expect("fused");
+        let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
+        let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
+        assert_eq!(
+            fused_cat, base_cat,
+            "multi-chunk Zoned Top-K must include winning rows from chunk 1"
+        );
+        let pruned = topk_exec
+            .metrics()
+            .and_then(|m| m.sum_by_name(TOPK_GRANULES_PRUNED_METRIC))
+            .map_or(0, |v| v.as_usize());
+        assert!(
+            pruned > 0,
+            "multi-chunk Zoned Top-K must prune strictly worse granules from chunk 0 / chunk 1 tail, got pruned={pruned}"
+        );
+    }
+
+    /// Proves that float `ASC` Top-K declines pruning for any granule with
+    /// `nan_count != Some(0)` so negative `NaN` (`-NaN < -inf` under
+    /// `total_cmp`) is NEVER skipped when `Zoned` min statistics omit NaNs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn top_k_scan_float_asc_never_prunes_negative_nan_granule() {
+        use arrow::array::Float64Array;
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use url::Url;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex_datafusion::VortexFormat;
+
+        // Unit-level bound check: ASC must also refuse pruning when `nan_count != Some(0)`.
+        let mut g_nan = make_granule(
+            (0, 3),
+            Some(StatScalar::F64(100.0)),
+            Some(StatScalar::F64(200.0)),
+            Some(3),
+            Some(0),
+            true,
+        );
+        g_nan.nan_count = Some(1);
+        let asc_nulls_last = SortOptions {
+            descending: false,
+            nulls_first: false,
+        };
+        assert!(
+            !can_prune_granule(
+                &g_nan,
+                &DataType::Float64,
+                &SortVal::F64(1.0),
+                asc_nulls_last
+            ),
+            "float ASC granule with nan_count > 0 must NEVER be pruned (may hold -NaN)"
+        );
+        g_nan.nan_count = None;
+        assert!(
+            !can_prune_granule(
+                &g_nan,
+                &DataType::Float64,
+                &SortVal::F64(1.0),
+                asc_nulls_last
+            ),
+            "float ASC granule with unknown nan_count must NEVER be pruned"
+        );
+
+        // End-to-end check with negative NaN alongside large finite values in part-2.
+        let neg_nan = f64::from_bits(0xFFF8_0000_0000_0000);
+        assert!(neg_nan.is_nan() && neg_nan.is_sign_negative());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("score", DataType::Float64, false),
+            Field::new("p1", DataType::Utf8, false),
+            Field::new("p2", DataType::Utf8, false),
+            Field::new("p3", DataType::Int64, false),
+        ]));
+        let parts = [
+            vec![1.0_f64, 2.0, 3.0],
+            vec![10.0_f64, 20.0, 30.0],
+            vec![neg_nan, 100.0, 200.0],
+        ];
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        for (idx, vals) in parts.into_iter().enumerate() {
+            let n = vals.len();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Float64Array::from(vals)),
+                    Arc::new(StringArray::from(vec![format!("p1-{idx}"); n])),
+                    Arc::new(StringArray::from(vec![format!("p2-{idx}"); n])),
+                    Arc::new(Int64Array::from(vec![i64::try_from(idx).expect("idx"); n])),
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from(format!("neg_nan_asc/part-{idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("open writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown writer");
+        }
+
+        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
+        runtime.register_object_store(
+            &Url::parse("memory://topk-neg-nan/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url =
+            ListingTableUrl::parse("memory://topk-neg-nan/neg_nan_asc/").expect("table url");
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        ctx.register_table("t", table).expect("register");
+
+        let sql = "SELECT score, p1, p2, p3 FROM t ORDER BY score ASC LIMIT 2";
+        let baseline = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let plan_for_fuse = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+        assert!(
+            find_top_k_exec(&fused).is_some(),
+            "expected VortexTopKScanExec for wide Float64 Top-K"
+        );
+
+        let out_schema = fused.schema();
+        let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+        let fused_batches = collect(fused, ctx.task_ctx()).await.expect("fused");
+        let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
+        let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
+
+        let base_scores = base_cat
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("base f64");
+        let fused_scores = fused_cat
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("fused f64");
+        assert_eq!(fused_scores.len(), 2);
+        assert!(
+            fused_scores.value(0).is_nan() && fused_scores.value(0).is_sign_negative(),
+            "negative NaN must win ASC Top-K, got {:?}",
+            fused_scores.value(0)
+        );
+        assert_eq!(
+            fused_scores.value(0).to_bits(),
+            base_scores.value(0).to_bits(),
+            "row 0 bit-level parity with baseline"
+        );
+        assert_eq!(
+            fused_scores.value(1).to_bits(),
+            base_scores.value(1).to_bits(),
+            "row 1 bit-level parity with baseline"
         );
     }
 }

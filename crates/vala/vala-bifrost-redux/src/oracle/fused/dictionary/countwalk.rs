@@ -17,7 +17,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::array::{
@@ -42,7 +42,9 @@ use vortex::mask::Mask;
 
 use super::DictWorkDiagnosticCounts;
 use super::front_light::SliceCodeCounter;
-use crate::oracle::fused::keys::strings::{STRING_ARENA_SLAB_BYTES, StringArena};
+use crate::oracle::fused::keys::strings::{
+    BYTE_HASHER_SEED, INLINE_STR_MAX, STRING_ARENA_SLAB_BYTES, StringArena,
+};
 use crate::oracle::fused::keys::{GroupKey, GroupKeyTable};
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::fused::spec::AggregateOutputMode;
@@ -3767,6 +3769,1401 @@ fn read_arrow_opt_bytes(array: &dyn Array, row: usize) -> DataFusionResult<Optio
     }
 }
 
+/// Sentinel [`CompactHashRecord::dict_slot`] value indicating that
+/// [`CompactHashRecord::code`] indexes a non-dictionary fallback group inside
+/// [`CompactWorkerRegistry::fallback_acc`].
+pub(crate) const COMPACT_FALLBACK_DICT_SLOT: u32 = u32::MAX;
+
+/// Compact 24-byte fingerprint-count record emitted per positive-count
+/// dictionary code without reading string bytes during scan or scatter.
+///
+/// Partitioned across `P` owner radix partitions by top bits of [`Self::hash`]
+/// so equal strings from any worker or dictionary slice always land in the same
+/// owner partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub(crate) struct CompactHashRecord {
+    /// Cached 64-bit string fingerprint (`LocalByteHasher` with `BYTE_HASHER_SEED`).
+    pub(crate) hash: u64,
+    /// Positive row count for `(dict_slot, code)` in this slice (`>= 1`).
+    pub(crate) count: u64,
+    /// Local slot index in the emitting worker's [`DictRegistry`], or
+    /// [`COMPACT_FALLBACK_DICT_SLOT`] for a non-dictionary fallback group.
+    pub(crate) dict_slot: u32,
+    /// Dictionary code within `registry.get(dict_slot)`, or fallback group
+    /// index when `dict_slot == COMPACT_FALLBACK_DICT_SLOT`.
+    pub(crate) code: u32,
+}
+
+const _: () = {
+    assert!(size_of::<CompactHashRecord>() == 24);
+};
+
+/// Maps a 64-bit string `hash` to its owner radix partition index in
+/// `0..num_parts` (`num_parts` must be a non-zero power of two) using the top
+/// bits of `hash`, keeping low bits unconstrained for per-partition open
+/// addressing.
+#[inline]
+#[must_use]
+pub(crate) fn compact_partition_index(hash: u64, num_parts: usize) -> usize {
+    if num_parts <= 1 {
+        return 0;
+    }
+    debug_assert!(num_parts.is_power_of_two());
+    let shift = 64 - num_parts.trailing_zeros();
+    usize::try_from(hash >> shift).unwrap_or(0)
+}
+
+/// Read-only dictionary and fallback key registry retained per scan worker so
+/// parallel compact merge workers can resolve candidate `(worker_idx, dict_slot, code)`
+/// contributions to exact byte slices during Top-K verification.
+pub(crate) struct CompactWorkerRegistry {
+    /// Pinned dictionary slices observed by this scan worker.
+    registry: DictRegistry,
+    /// Optional non-dictionary fallback accumulator populated only when a
+    /// worker encountered flat-string or Arrow fallback spans.
+    fallback_acc: Option<DictGroupAccumulator>,
+}
+
+impl CompactWorkerRegistry {
+    /// Resolves `(dict_slot, code)` to its exact byte slice with zero heap
+    /// allocation, borrowing directly from the pinned dictionary slice or
+    /// `fallback_acc`'s string arena (using caller-supplied `inline_buf` for
+    /// inline `<= 12`-byte fallback keys).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if a dictionary code or fallback
+    /// group index is out of bounds or unexpectedly `NULL`.
+    pub(crate) fn resolve_bytes<'a>(
+        &'a self,
+        dict_slot: u32,
+        code: u32,
+        inline_buf: &'a mut [u8; INLINE_STR_MAX],
+    ) -> DataFusionResult<&'a [u8]> {
+        if dict_slot == COMPACT_FALLBACK_DICT_SLOT {
+            let acc = self.fallback_acc.as_ref().ok_or_else(|| {
+                DataFusionError::Internal("missing fallback accumulator for compact record".into())
+            })?;
+            let grp = code as usize;
+            let key = *acc.keys().keys().get(grp).ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "fallback group index {grp} out of bounds for len={}",
+                    acc.keys().len()
+                ))
+            })?;
+            let bytes = key
+                .str_bytes(acc.keys().arena(), acc.registry(), inline_buf)
+                .ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "fallback compact record at group {grp} is not a valid string key"
+                    ))
+                })?;
+            return Ok(bytes);
+        }
+        let dict = self
+            .registry
+            .dicts()
+            .get(dict_slot as usize)
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "compact dict_slot {dict_slot} out of bounds for len={}",
+                    self.registry.dicts().len()
+                ))
+            })?;
+        dict.get_opt_bytes(code)?.ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "compact dict record ({dict_slot}, {code}) resolved to NULL"
+            ))
+        })
+    }
+
+    /// Constructs a [`CompactWorkerRegistry`] directly from a [`DictRegistry`]
+    /// for unit tests exercising exact collision resolution.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_registry_for_test(registry: DictRegistry) -> Self {
+        Self {
+            registry,
+            fallback_acc: None,
+        }
+    }
+}
+
+/// Worker-local compact fingerprint-count collector for single-dictionary
+/// `COUNT(*)` / `COUNT(col)` Top-K queries.
+///
+/// Bypasses worker-local generic `GroupKeyTable` interning completely on
+/// dictionary spans: for each positive-count code, emits a 24-byte
+/// [`CompactHashRecord`] directly into `num_parts` radix partitions using
+/// cached [`DictValuesSlice::entry_hashes`] with zero string-byte reads.
+pub(crate) struct CompactFingerprintCollector {
+    /// Pinned dictionary slices referenced by emitted [`CompactHashRecord`]s.
+    registry: DictRegistry,
+    /// `num_parts` radix-partitioned record buffers (length is a non-zero power
+    /// of two).
+    partitions: Vec<Vec<CompactHashRecord>>,
+    /// Total `NULL` rows observed by this worker across dictionary and fallback
+    /// spans.
+    null_count: u64,
+    /// Whether at least one SQL `NULL` key was observed by this worker
+    /// (tracked independently of [`Self::null_count`] so `COUNT(key)` with
+    /// no `COUNT(*)` still emits `(NULL, 0)` on fallback inputs).
+    has_null_group: bool,
+    /// Total non-null records emitted across all partitions.
+    total_records: usize,
+    /// Deterministic 64-bit byte hasher matching `FlatDict::compute_entry_hashes`
+    /// (used only for non-`FlatDict` `VarBinView` dictionaries lacking cached
+    /// hashes).
+    hasher: datafusion::common::hash_utils::LocalByteHasher,
+    /// Lazily allocated fallback accumulator used ONLY when a scan batch
+    /// contains non-dictionary flat-string spans.
+    fallback_acc: Option<DictGroupAccumulator>,
+    /// Aggregate kinds mirrored for lazy fallback accumulator creation.
+    aggs: Vec<DictGroupAggKind>,
+}
+
+impl CompactFingerprintCollector {
+    /// Creates an empty collector partitioned into `num_parts` radix buckets
+    /// (`num_parts` must be a non-zero power of two).
+    #[must_use]
+    pub(crate) fn new(aggs: &[DictGroupAggKind], num_parts: usize) -> Self {
+        let parts = num_parts.max(1).next_power_of_two();
+        Self {
+            registry: DictRegistry::default(),
+            partitions: vec![Vec::new(); parts],
+            null_count: 0,
+            has_null_group: false,
+            total_records: 0,
+            hasher: datafusion::common::hash_utils::LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+            fallback_acc: None,
+            aggs: aggs.to_vec(),
+        }
+    }
+
+    /// Returns `true` when this collector has observed zero records and zero
+    /// `NULL` rows.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.total_records == 0
+            && self.null_count == 0
+            && !self.has_null_group
+            && self
+                .fallback_acc
+                .as_ref()
+                .is_none_or(DictGroupAccumulator::is_empty)
+    }
+
+    /// Returns a conservative upper bound on additional registry bytes needed
+    /// to pin `additional_dicts` new dictionary slices.
+    #[inline]
+    #[must_use]
+    pub(crate) fn registry_growth_bytes(&self, additional_dicts: usize) -> usize {
+        self.registry.worst_case_growth_bytes(additional_dicts)
+    }
+
+    /// Returns exact heap bytes currently allocated by this collector's
+    /// partition buffers, pinned dictionary registry, and optional fallback
+    /// accumulator.
+    #[inline]
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let part_headers = self
+            .partitions
+            .capacity()
+            .saturating_mul(size_of::<Vec<CompactHashRecord>>());
+        let part_elems: usize = self
+            .partitions
+            .iter()
+            .map(|p| p.capacity().saturating_mul(size_of::<CompactHashRecord>()))
+            .sum();
+        part_headers
+            .saturating_add(part_elems)
+            .saturating_add(self.registry.allocated_bytes())
+            .saturating_add(
+                self.fallback_acc
+                    .as_ref()
+                    .map_or(0, DictGroupAccumulator::allocated_bytes),
+            )
+    }
+
+    /// Pushes `record` into radix partition `part_idx`, pre-admitting vector
+    /// capacity growth against `pre_admit` BEFORE reallocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+    /// rejects partition buffer growth.
+    #[inline]
+    fn push_record_reserved(
+        &mut self,
+        part_idx: usize,
+        record: CompactHashRecord,
+        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<()> {
+        let part = &mut self.partitions[part_idx];
+        if part.len() == part.capacity() {
+            let old_cap = part.capacity();
+            let new_cap = if old_cap == 0 {
+                256
+            } else {
+                old_cap.saturating_mul(2)
+            };
+            let grow_bytes = new_cap
+                .saturating_sub(old_cap)
+                .saturating_mul(size_of::<CompactHashRecord>());
+            if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
+                let target = external_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(grow_bytes);
+                reservation.sync(target)?;
+            }
+            self.partitions[part_idx].reserve_exact(new_cap - old_cap);
+        }
+        self.partitions[part_idx].push(record);
+        self.total_records = self.total_records.saturating_add(1);
+        Ok(())
+    }
+
+    /// Emits one [`CompactHashRecord`] per positive-count dictionary code in
+    /// `counter` directly into `self.partitions` without interning into a
+    /// worker-local hash table or reading string bytes when `dict_slice` has
+    /// cached [`DictValuesSlice::entry_hashes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation,
+    /// [`DataFusionError::ResourcesExhausted`] on memory-pool refusal, or
+    /// [`DataFusionError::Internal`] if a dictionary code is out of bounds.
+    pub(crate) fn consume_live_codes_with_reservation(
+        &mut self,
+        dict_slice: DictValuesSlice,
+        counter: &SliceCodeCounter,
+        cancel: Option<&CancellationToken>,
+        mut pre_admit: Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<()> {
+        let mut total_null_count = counter.null_count();
+        if counter.live_code_count() > 0 {
+            let dict_slot = self.registry.register(dict_slice.clone());
+            let cached_hashes = dict_slice.entry_hashes();
+            let num_parts = self.partitions.len();
+            let dense = counter.is_dense();
+
+            if dense {
+                for (idx, &cnt) in counter.counts().iter().enumerate() {
+                    if (idx & RADIX_CANCEL_POLL_MASK) == 0
+                        && cancel.is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let code = u32::try_from(idx).expect("dictionary code fits in u32");
+                    let count = u64::from(cnt);
+                    let hash = if let Some(hashes) = cached_hashes {
+                        *hashes.get(idx).ok_or_else(|| {
+                            DataFusionError::Internal(format!(
+                                "dictionary code {code} out of bounds for dict_len={}",
+                                hashes.len()
+                            ))
+                        })?
+                    } else {
+                        let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
+                            total_null_count = total_null_count.saturating_add(count);
+                            continue;
+                        };
+                        self.hasher.hash_bytes(bytes)
+                    };
+                    let part_idx = compact_partition_index(hash, num_parts);
+                    self.push_record_reserved(
+                        part_idx,
+                        CompactHashRecord {
+                            hash,
+                            count,
+                            dict_slot,
+                            code,
+                        },
+                        &mut pre_admit,
+                    )?;
+                }
+            } else {
+                for (i, &code) in counter.touched().iter().enumerate() {
+                    if (i & RADIX_CANCEL_POLL_MASK) == 0
+                        && cancel.is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    let count = counter.count_of(code);
+                    if count == 0 {
+                        continue;
+                    }
+                    let hash = if let Some(hashes) = cached_hashes {
+                        *hashes.get(code as usize).ok_or_else(|| {
+                            DataFusionError::Internal(format!(
+                                "dictionary code {code} out of bounds for dict_len={}",
+                                hashes.len()
+                            ))
+                        })?
+                    } else {
+                        let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
+                            total_null_count = total_null_count.saturating_add(count);
+                            continue;
+                        };
+                        self.hasher.hash_bytes(bytes)
+                    };
+                    let part_idx = compact_partition_index(hash, num_parts);
+                    self.push_record_reserved(
+                        part_idx,
+                        CompactHashRecord {
+                            hash,
+                            count,
+                            dict_slot,
+                            code,
+                        },
+                        &mut pre_admit,
+                    )?;
+                }
+            }
+        }
+        if total_null_count > 0 {
+            self.has_null_group = true;
+            self.null_count = self.null_count.saturating_add(total_null_count);
+        }
+        Ok(())
+    }
+
+    /// Consumes a non-dictionary Arrow fallback array into the lazily created
+    /// [`Self::fallback_acc`], preserving exactness on mixed dict + flat files.
+    ///
+    /// # Errors
+    ///
+    /// Propagates memory-pool exhaustion, cancellation, or decoding errors from
+    /// [`DictGroupAccumulator::consume_fallback_arrow_with_reservation`].
+    pub(crate) fn consume_fallback_arrow_with_reservation(
+        &mut self,
+        col: &ArrayRef,
+        ancestor_mask: Option<&Mask>,
+        ctx: &super::DictFlushCtx<'_>,
+        pre_admit: Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<()> {
+        let non_fallback_bytes = self.allocated_bytes().saturating_sub(
+            self.fallback_acc
+                .as_ref()
+                .map_or(0, DictGroupAccumulator::allocated_bytes),
+        );
+        let acc = self
+            .fallback_acc
+            .get_or_insert_with(|| DictGroupAccumulator::new(&self.aggs));
+        let mapped_pre_admit =
+            pre_admit.map(|(res, ext)| (res, ext.saturating_add(non_fallback_bytes)));
+        acc.consume_fallback_arrow_with_reservation(col, ancestor_mask, ctx, mapped_pre_admit)
+    }
+
+    /// Estimates worst-case growth for consuming a fallback Arrow column.
+    #[must_use]
+    pub(crate) fn estimate_arrow_growth(&self, col: &ArrayRef) -> usize {
+        if let Some(acc) = &self.fallback_acc {
+            acc.estimate_arrow_growth(col)
+        } else {
+            DictGroupAccumulator::new(&self.aggs).estimate_arrow_growth(col)
+        }
+    }
+
+    /// Emits any groups accumulated in [`Self::fallback_acc`] into
+    /// [`Self::partitions`] using [`COMPACT_FALLBACK_DICT_SLOT`] without an
+    /// intermediate staging vector, and records any fallback `NULL` group
+    /// independently of its aggregate count (preserving `(NULL, 0)` for
+    /// `COUNT(key)` queries without `COUNT(*)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if partition growth
+    /// exceeds the query memory pool.
+    pub(crate) fn finalize_fallback_into_partitions(
+        &mut self,
+        reservation: &mut FusedReservation,
+    ) -> DataFusionResult<()> {
+        if self
+            .fallback_acc
+            .as_ref()
+            .is_none_or(DictGroupAccumulator::is_empty)
+        {
+            self.fallback_acc = None;
+            return Ok(());
+        }
+        let count_lane_idx = self
+            .aggs
+            .iter()
+            .position(|a| matches!(a, DictGroupAggKind::CountStar))
+            .unwrap_or(0);
+        let fallback_is_count_star = matches!(
+            self.aggs.get(count_lane_idx),
+            Some(DictGroupAggKind::CountStar)
+        );
+        let mut cur_allocated = self.allocated_bytes();
+        let num_parts = self.partitions.len();
+        let acc = self
+            .fallback_acc
+            .as_ref()
+            .expect("non-empty fallback_acc checked above");
+        let fallback_count_lane = match acc.agg_slots.get(count_lane_idx) {
+            Some(AggLaneSlot::Count(idx)) => *idx,
+            _ => 0,
+        };
+        for grp_idx in 0..acc.keys.len() {
+            let key = acc.keys.keys()[grp_idx];
+            let count = acc.count_lanes[fallback_count_lane][grp_idx];
+            if matches!(key, GroupKey::Null) {
+                self.has_null_group = true;
+                if fallback_is_count_star {
+                    self.null_count = self.null_count.saturating_add(count);
+                }
+                continue;
+            }
+            if count == 0 {
+                continue;
+            }
+            let hash = acc.keys.hashes()[grp_idx];
+            let part_idx = compact_partition_index(hash, num_parts);
+            let code = u32::try_from(grp_idx).expect("fallback group index fits in u32");
+            let part = &mut self.partitions[part_idx];
+            if part.len() == part.capacity() {
+                let old_cap = part.capacity();
+                let new_cap = if old_cap == 0 {
+                    256
+                } else {
+                    old_cap.saturating_mul(2)
+                };
+                let grow_bytes = new_cap
+                    .saturating_sub(old_cap)
+                    .saturating_mul(size_of::<CompactHashRecord>());
+                reservation.sync(cur_allocated.saturating_add(grow_bytes))?;
+                part.reserve_exact(new_cap - old_cap);
+                cur_allocated = cur_allocated.saturating_add(grow_bytes);
+            }
+            part.push(CompactHashRecord {
+                hash,
+                count,
+                dict_slot: COMPACT_FALLBACK_DICT_SLOT,
+                code,
+            });
+            self.total_records = self.total_records.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Consumes this collector into
+    /// `(worker_registry, partitions, null_count, has_null_group)`.
+    #[must_use]
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        CompactWorkerRegistry,
+        Vec<Vec<CompactHashRecord>>,
+        u64,
+        bool,
+    ) {
+        (
+            CompactWorkerRegistry {
+                registry: self.registry,
+                fallback_acc: self.fallback_acc,
+            },
+            self.partitions,
+            self.null_count,
+            self.has_null_group,
+        )
+    }
+}
+
+/// Exact verified winner `(key_bytes, count)` produced by
+/// [`CompactHashBucketTable::resolve_exact_top_k`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompactConfirmedWinner {
+    /// Exact non-null UTF-8/binary key bytes.
+    pub(crate) key_bytes: Vec<u8>,
+    /// Exact summed row count across all workers and dictionary slices.
+    pub(crate) count: u64,
+}
+
+/// Returns the exact heap byte footprint (vector capacity plus owned key
+/// payload capacities) retained by a slice/vector of [`CompactConfirmedWinner`].
+#[inline]
+#[must_use]
+pub(crate) fn compact_winners_allocated_bytes(winners: &Vec<CompactConfirmedWinner>) -> usize {
+    let vec_bytes = winners
+        .capacity()
+        .saturating_mul(size_of::<CompactConfirmedWinner>());
+    let payload_bytes: usize = winners.iter().map(|w| w.key_bytes.capacity()).sum();
+    vec_bytes.saturating_add(payload_bytes)
+}
+
+/// Bounded max-heap wrapper over [`CompactConfirmedWinner`] ordered so the
+/// **worst** retained winner sits at the root (`BinaryHeap::peek`).
+#[derive(Clone, Debug)]
+struct CompactWinnerHeapEntry {
+    /// Exact verified non-null winner.
+    winner: CompactConfirmedWinner,
+    /// Secondary key sort direction (`true` = `DESC`, `false` = `ASC`).
+    key_descending: bool,
+}
+
+impl CompactWinnerHeapEntry {
+    /// Compares two non-null winners in desired output order (`count DESC`,
+    /// then `key_bytes` in `key_descending` order).
+    #[inline]
+    fn cmp_best_first(&self, other: &Self) -> Ordering {
+        other.winner.count.cmp(&self.winner.count).then_with(|| {
+            if self.key_descending {
+                other.winner.key_bytes.cmp(&self.winner.key_bytes)
+            } else {
+                self.winner.key_bytes.cmp(&other.winner.key_bytes)
+            }
+        })
+    }
+}
+
+impl PartialEq for CompactWinnerHeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_best_first(other) == Ordering::Equal
+    }
+}
+
+impl Eq for CompactWinnerHeapEntry {}
+
+impl PartialOrd for CompactWinnerHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CompactWinnerHeapEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_best_first(other)
+    }
+}
+
+/// 16-byte open-addressed hash-count bucket inside [`CompactHashBucketTable`].
+///
+/// `total_count == 0` unambiguously marks an empty slot (since every emitted
+/// [`CompactHashRecord`] has `count >= 1`), allowing `hash == 0` without a
+/// separate occupied bitmap.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct CompactHashBucket {
+    /// 64-bit string hash.
+    hash: u64,
+    /// Exact upper bound on any single string's count in this hash bucket
+    /// (`0` = empty slot).
+    total_count: u64,
+}
+
+const _: () = {
+    assert!(size_of::<CompactHashBucket>() == 16);
+};
+
+/// Tight, memory-reserved open-addressed `(hash -> total_count)` aggregation
+/// table reused across owner radix partitions on one merge worker.
+pub(crate) struct CompactHashBucketTable {
+    /// Power-of-two slot array (`len == 0` until first insert).
+    slots: Vec<CompactHashBucket>,
+    /// Number of occupied slots (`total_count > 0`).
+    occupied: usize,
+}
+
+impl CompactHashBucketTable {
+    /// Creates an empty hash-bucket table with zero initial allocation.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            occupied: 0,
+        }
+    }
+
+    /// Returns exact heap bytes currently allocated by [`Self::slots`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(size_of::<CompactHashBucket>())
+    }
+
+    /// Zeroes all slots in place while retaining the backing allocation for
+    /// reuse across subsequent radix partitions.
+    pub(crate) fn clear_retain_capacity(&mut self) {
+        if self.occupied > 0 {
+            self.slots.fill(CompactHashBucket::default());
+            self.occupied = 0;
+        }
+    }
+
+    /// Grows the open-addressed slot array to `new_cap` (power of two),
+    /// pre-admitting both old and new tables on `reservation` before
+    /// allocating and shrinking back once the old table is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` or
+    /// fallible allocation rejects the new table size.
+    fn grow_to(
+        &mut self,
+        new_cap: usize,
+        reservation: &mut FusedReservation,
+        external_bytes: usize,
+    ) -> DataFusionResult<()> {
+        debug_assert!(new_cap.is_power_of_two());
+        let new_bytes = new_cap.saturating_mul(size_of::<CompactHashBucket>());
+        let peak_bytes = external_bytes
+            .saturating_add(self.allocated_bytes())
+            .saturating_add(new_bytes);
+        reservation.sync_exact(peak_bytes)?;
+
+        let mut new_slots: Vec<CompactHashBucket> = Vec::new();
+        new_slots.try_reserve_exact(new_cap).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!(
+                "CompactHashBucketTable allocation failed for {new_cap} slots: {e}"
+            ))
+        })?;
+        new_slots.resize(new_cap, CompactHashBucket::default());
+
+        let mask = new_cap - 1;
+        for bucket in &self.slots {
+            if bucket.total_count == 0 {
+                continue;
+            }
+            let mut idx = usize::try_from(bucket.hash).unwrap_or(0) & mask;
+            loop {
+                if new_slots[idx].total_count == 0 {
+                    new_slots[idx] = *bucket;
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        self.slots = new_slots;
+        reservation.sync_exact(external_bytes.saturating_add(self.allocated_bytes()))?;
+        Ok(())
+    }
+
+    /// Inserts `(hash, count)` into this table (adding to `total_count` when
+    /// `hash` is already present), growing under `reservation` when load factor
+    /// would exceed 70%.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if table growth fails
+    /// memory admission.
+    #[inline]
+    pub(crate) fn insert_or_add(
+        &mut self,
+        hash: u64,
+        count: u64,
+        reservation: &mut FusedReservation,
+        external_bytes: usize,
+    ) -> DataFusionResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let cap = self.slots.len();
+        if cap == 0 || (self.occupied.saturating_add(1)).saturating_mul(10) >= cap.saturating_mul(7)
+        {
+            let new_cap = if cap == 0 {
+                1_024
+            } else {
+                cap.saturating_mul(2)
+            };
+            self.grow_to(new_cap, reservation, external_bytes)?;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = usize::try_from(hash).unwrap_or(0) & mask;
+        loop {
+            let slot = &mut self.slots[idx];
+            if slot.total_count == 0 {
+                slot.hash = hash;
+                slot.total_count = count;
+                self.occupied = self.occupied.saturating_add(1);
+                return Ok(());
+            }
+            if slot.hash == hash {
+                slot.total_count = slot.total_count.saturating_add(count);
+                return Ok(());
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Aggregates all [`CompactHashRecord`]s in `part_chunks` into this table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation or
+    /// [`DataFusionError::ResourcesExhausted`] if memory admission fails.
+    pub(crate) fn ingest_partition(
+        &mut self,
+        part_chunks: &[(u32, Vec<CompactHashRecord>)],
+        reservation: &mut FusedReservation,
+        external_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
+        self.clear_retain_capacity();
+        let mut seen = 0_usize;
+        for (_, records) in part_chunks {
+            for &rec in records {
+                if (seen & RADIX_CANCEL_POLL_MASK) == 0
+                    && cancel.is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                seen = seen.saturating_add(1);
+                self.insert_or_add(rec.hash, rec.count, reservation, external_bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves the exact Top-`spec.limit` non-null strings from this
+    /// partition's aggregated hash buckets using exact byte equality.
+    ///
+    /// Each hash bucket's `total_count` is an exact upper bound on any single
+    /// string's count in that bucket. The loop resolves highest-`total_count`
+    /// candidate buckets by grouping their `(worker_idx, dict_slot, code, count)`
+    /// contributions via exact byte equality (`DictValuesSlice::get_opt_bytes`)
+    /// until no unresolved bucket's `total_count` can reach the `k`-th
+    /// confirmed exact count (strictly preserving tie-breaking and hash
+    /// collisions).
+    ///
+    /// Returns `(winners, winners_reservation)` where `winners_reservation`
+    /// continuously retains the exact vector capacity and copied key payload
+    /// bytes of `winners` across ownership transfer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation,
+    /// [`DataFusionError::ResourcesExhausted`] if candidate scratch or winner
+    /// storage exceeds `pool`, or [`DataFusionError::Internal`] if dictionary
+    /// lookup fails.
+    pub(crate) fn resolve_exact_top_k(
+        &self,
+        part_chunks: &[(u32, Vec<CompactHashRecord>)],
+        workers: &[CompactWorkerRegistry],
+        spec: DictTopKSpec,
+        cancel: Option<&CancellationToken>,
+        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    ) -> DataFusionResult<(Vec<CompactConfirmedWinner>, FusedReservation)> {
+        let mut winners_res = FusedReservation::new("FusedDictGroupExec[compact_winners]", pool);
+        let limit = spec.limit;
+        if limit == 0 || self.occupied == 0 {
+            return Ok((Vec::new(), winners_res));
+        }
+        let (key_descending, _) = spec.key_tie_break.unwrap_or((false, false));
+
+        // Pre-admit the LIMIT-sized confirmed heap BEFORE allocating.
+        let effective_limit = limit.min(self.occupied);
+        let confirmed_heap_cap = effective_limit.saturating_add(1);
+        let confirmed_heap_bytes =
+            confirmed_heap_cap.saturating_mul(size_of::<CompactWinnerHeapEntry>());
+        winners_res.sync_exact(confirmed_heap_bytes)?;
+        let mut confirmed_buf: Vec<CompactWinnerHeapEntry> = Vec::new();
+        confirmed_buf
+            .try_reserve_exact(confirmed_heap_cap)
+            .map_err(|e| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "CompactConfirmedWinner heap allocation failed: {e}"
+                ))
+            })?;
+        let mut confirmed_state = ConfirmedHeapState {
+            heap: BinaryHeap::from(confirmed_buf),
+            heap_bytes: confirmed_heap_bytes,
+            payload_bytes: 0,
+            limit,
+            key_descending,
+            reservation: &mut winners_res,
+        };
+
+        let mut scratch_res = FusedReservation::new("FusedDictGroupExec[compact_resolve]", pool);
+        let mut resolved_hashes: HashSet<u64> = HashSet::new();
+        let mut batch_size = limit.max(16).saturating_mul(2).min(self.occupied);
+
+        loop {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let threshold = if confirmed_state.heap.len() == limit {
+                confirmed_state.heap.peek().map_or(0, |w| w.winner.count)
+            } else {
+                0
+            };
+
+            // Pre-admit candidate heap, batch vector, hash->batch map, outer
+            // contribution vecs, and next resolved_hashes growth BEFORE
+            // allocating any of them.
+            let cand_heap_cap = batch_size.saturating_add(1);
+            let next_resolved_cap = resolved_hashes
+                .capacity()
+                .max(resolved_hashes.len().saturating_add(batch_size));
+            let batch_base_bytes = cand_heap_cap
+                .saturating_mul(size_of::<std::cmp::Reverse<(u64, u64)>>())
+                .saturating_add(batch_size.saturating_mul(size_of::<(u64, u64)>()))
+                .saturating_add(batch_size.saturating_mul(size_of::<(u64, usize)>() * 2))
+                .saturating_add(batch_size.saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()))
+                .saturating_add(next_resolved_cap.saturating_mul(size_of::<u64>() * 2));
+            scratch_res.sync_exact(batch_base_bytes)?;
+
+            let mut cand_heap_buf: Vec<std::cmp::Reverse<(u64, u64)>> = Vec::new();
+            cand_heap_buf
+                .try_reserve_exact(cand_heap_cap)
+                .map_err(|e| {
+                    DataFusionError::ResourcesExhausted(format!(
+                        "compact candidate heap allocation failed: {e}"
+                    ))
+                })?;
+            let mut cand_heap: BinaryHeap<std::cmp::Reverse<(u64, u64)>> =
+                BinaryHeap::from(cand_heap_buf);
+            let mut max_remaining_unresolved = 0_u64;
+
+            for (slot_idx, bucket) in self.slots.iter().enumerate() {
+                if (slot_idx & RADIX_CANCEL_POLL_MASK) == 0
+                    && cancel.is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                if bucket.total_count == 0 {
+                    continue;
+                }
+                if confirmed_state.heap.len() == limit && bucket.total_count < threshold {
+                    continue;
+                }
+                if resolved_hashes.contains(&bucket.hash) {
+                    continue;
+                }
+                if cand_heap.len() < batch_size {
+                    cand_heap.push(std::cmp::Reverse((bucket.total_count, bucket.hash)));
+                } else if let Some(&std::cmp::Reverse((min_cnt, _))) = cand_heap.peek() {
+                    if bucket.total_count > min_cnt {
+                        if let Some(std::cmp::Reverse((evicted_cnt, _))) = cand_heap.pop() {
+                            max_remaining_unresolved = max_remaining_unresolved.max(evicted_cnt);
+                        }
+                        cand_heap.push(std::cmp::Reverse((bucket.total_count, bucket.hash)));
+                    } else {
+                        max_remaining_unresolved = max_remaining_unresolved.max(bucket.total_count);
+                    }
+                }
+            }
+
+            if cand_heap.is_empty() {
+                break;
+            }
+
+            let mut batch: Vec<(u64, u64)> = Vec::with_capacity(cand_heap.len());
+            batch.extend(cand_heap.into_iter().map(|std::cmp::Reverse(pair)| pair));
+            batch.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+            // Build a 256-bit register bloom filter + hash->batch_idx map so
+            // scanning `part_chunks` rejects non-candidate hashes in ~2 cycles.
+            let mut bloom = [0_u64; 4];
+            let mut batch_map: HashMap<u64, usize> = HashMap::with_capacity(batch.len());
+            for (b_idx, &(_, h)) in batch.iter().enumerate() {
+                batch_map.insert(h, b_idx);
+                let bit1 = usize::try_from(h & 255).unwrap_or(0);
+                let bit2 = usize::try_from((h >> 16) & 255).unwrap_or(0);
+                bloom[bit1 >> 6] |= 1_u64 << (bit1 & 63);
+                bloom[bit2 >> 6] |= 1_u64 << (bit2 & 63);
+            }
+
+            let mut batch_contribs: Vec<Vec<(u32, u32, u32, u64)>> = vec![Vec::new(); batch.len()];
+            let mut contrib_cap_bytes = 0_usize;
+            let mut scanned = 0_usize;
+            for &(worker_idx, ref records) in part_chunks {
+                for &rec in records {
+                    if (scanned & RADIX_CANCEL_POLL_MASK) == 0
+                        && cancel.is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    scanned = scanned.saturating_add(1);
+                    let bit1 = usize::try_from(rec.hash & 255).unwrap_or(0);
+                    let bit2 = usize::try_from((rec.hash >> 16) & 255).unwrap_or(0);
+                    if (bloom[bit1 >> 6] & (1_u64 << (bit1 & 63))) == 0
+                        || (bloom[bit2 >> 6] & (1_u64 << (bit2 & 63))) == 0
+                    {
+                        continue;
+                    }
+                    if let Some(&b_idx) = batch_map.get(&rec.hash) {
+                        let slot_vec = &mut batch_contribs[b_idx];
+                        if slot_vec.len() == slot_vec.capacity() {
+                            let old_cap = slot_vec.capacity();
+                            let new_cap = if old_cap == 0 {
+                                4
+                            } else {
+                                old_cap.saturating_mul(2)
+                            };
+                            let grow_bytes = new_cap
+                                .saturating_sub(old_cap)
+                                .saturating_mul(size_of::<(u32, u32, u32, u64)>());
+                            scratch_res.sync_exact(
+                                batch_base_bytes
+                                    .saturating_add(contrib_cap_bytes)
+                                    .saturating_add(grow_bytes),
+                            )?;
+                            slot_vec.reserve_exact(new_cap - old_cap);
+                            contrib_cap_bytes = contrib_cap_bytes.saturating_add(grow_bytes);
+                        }
+                        slot_vec.push((worker_idx, rec.dict_slot, rec.code, rec.count));
+                    }
+                }
+            }
+
+            let mut proved_done = false;
+            for (b_idx, &(bucket_total_count, bucket_hash)) in batch.iter().enumerate() {
+                if confirmed_state.heap.len() == limit
+                    && confirmed_state
+                        .heap
+                        .peek()
+                        .is_some_and(|w| bucket_total_count < w.winner.count)
+                {
+                    proved_done = true;
+                    break;
+                }
+                resolved_hashes.insert(bucket_hash);
+                let contribs = &batch_contribs[b_idx];
+                if contribs.len() == 1 {
+                    let (w_idx, dict_slot, code, cnt) = contribs[0];
+                    let mut inline_buf = [0_u8; INLINE_STR_MAX];
+                    let bytes =
+                        workers[w_idx as usize].resolve_bytes(dict_slot, code, &mut inline_buf)?;
+                    confirmed_state.push_winner(bytes, cnt)?;
+                } else {
+                    // Pre-admit the per-bucket exact-equality collision map
+                    // BEFORE allocating.
+                    let collision_map_bytes = contribs
+                        .len()
+                        .saturating_mul(size_of::<(Cow<'_, [u8]>, u64)>().saturating_mul(2));
+                    let mut exact_map_charged = collision_map_bytes;
+                    scratch_res.sync_exact(
+                        batch_base_bytes
+                            .saturating_add(contrib_cap_bytes)
+                            .saturating_add(exact_map_charged),
+                    )?;
+                    let mut exact_groups: HashMap<Cow<'_, [u8]>, u64> =
+                        HashMap::with_capacity(contribs.len());
+                    for &(w_idx, dict_slot, code, cnt) in contribs {
+                        if dict_slot == COMPACT_FALLBACK_DICT_SLOT {
+                            let mut inline_buf = [0_u8; INLINE_STR_MAX];
+                            let bytes = workers[w_idx as usize].resolve_bytes(
+                                dict_slot,
+                                code,
+                                &mut inline_buf,
+                            )?;
+                            if let Some(existing) = exact_groups.get_mut(bytes) {
+                                *existing = existing.saturating_add(cnt);
+                            } else {
+                                exact_map_charged = exact_map_charged.saturating_add(bytes.len());
+                                scratch_res.sync_exact(
+                                    batch_base_bytes
+                                        .saturating_add(contrib_cap_bytes)
+                                        .saturating_add(exact_map_charged),
+                                )?;
+                                let mut owned = Vec::new();
+                                owned.try_reserve_exact(bytes.len()).map_err(|e| {
+                                    DataFusionError::ResourcesExhausted(format!(
+                                        "compact collision key allocation failed: {e}"
+                                    ))
+                                })?;
+                                owned.extend_from_slice(bytes);
+                                exact_groups.insert(Cow::Owned(owned), cnt);
+                            }
+                        } else {
+                            let dict = workers[w_idx as usize]
+                                .registry
+                                .dicts()
+                                .get(dict_slot as usize)
+                                .ok_or_else(|| {
+                                    DataFusionError::Internal(format!(
+                                        "compact dict_slot {dict_slot} out of bounds for len={}",
+                                        workers[w_idx as usize].registry.dicts().len()
+                                    ))
+                                })?;
+                            let bytes = dict.get_opt_bytes(code)?.ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "compact dict record ({dict_slot}, {code}) resolved to NULL"
+                                ))
+                            })?;
+                            *exact_groups.entry(Cow::Borrowed(bytes)).or_insert(0) += cnt;
+                        }
+                    }
+                    for (bytes, exact_cnt) in exact_groups {
+                        confirmed_state.push_winner(bytes.as_ref(), exact_cnt)?;
+                    }
+                    scratch_res.sync_exact(batch_base_bytes.saturating_add(contrib_cap_bytes))?;
+                }
+            }
+
+            if proved_done {
+                break;
+            }
+            if confirmed_state.heap.len() == limit
+                && confirmed_state
+                    .heap
+                    .peek()
+                    .is_some_and(|w| max_remaining_unresolved < w.winner.count)
+            {
+                break;
+            }
+            if max_remaining_unresolved == 0 {
+                break;
+            }
+            batch_size = batch_size.saturating_mul(2).min(self.occupied);
+        }
+
+        drop(resolved_hashes);
+        drop(scratch_res);
+
+        let confirmed_payload_bytes = confirmed_state.payload_bytes;
+        let final_heap_bytes = confirmed_state.heap_bytes;
+        let mut heap_entries: Vec<CompactWinnerHeapEntry> = confirmed_state.heap.into_vec();
+        heap_entries.sort_unstable_by(CompactWinnerHeapEntry::cmp_best_first);
+        let out_vec_bytes = heap_entries
+            .len()
+            .saturating_mul(size_of::<CompactConfirmedWinner>());
+        winners_res.sync_exact(
+            final_heap_bytes
+                .saturating_add(confirmed_payload_bytes)
+                .saturating_add(out_vec_bytes),
+        )?;
+        let mut winners: Vec<CompactConfirmedWinner> = Vec::with_capacity(heap_entries.len());
+        winners.extend(heap_entries.into_iter().map(|e| e.winner));
+        winners_res.sync_exact(compact_winners_allocated_bytes(&winners))?;
+        Ok((winners, winners_res))
+    }
+}
+
+/// Mutable bounded Top-K winner heap plus its continuous memory reservation.
+struct ConfirmedHeapState<'a> {
+    /// Max-heap keeping the worst retained winner at the root.
+    heap: BinaryHeap<CompactWinnerHeapEntry>,
+    /// Fixed pre-admitted heap backing byte charge.
+    heap_bytes: usize,
+    /// Exact sum of `key_bytes.capacity()` currently stored in [`Self::heap`].
+    payload_bytes: usize,
+    /// Maximum winners to retain (`spec.limit`).
+    limit: usize,
+    /// Secondary key sort direction (`true` = `DESC`, `false` = `ASC`).
+    key_descending: bool,
+    /// Continuous memory reservation covering [`Self::heap`] and copied key
+    /// payloads.
+    reservation: &'a mut FusedReservation,
+}
+
+impl ConfirmedHeapState<'_> {
+    /// Inserts one exact `(bytes, count)` candidate into [`Self::heap`],
+    /// pre-admitting copied key payload bytes on [`Self::reservation`] BEFORE
+    /// allocating and shrinking on eviction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if
+    /// [`Self::reservation`] rejects the copied key payload bytes.
+    fn push_winner(&mut self, bytes: &[u8], count: u64) -> DataFusionResult<()> {
+        let should_insert = if self.heap.len() < self.limit {
+            true
+        } else if let Some(worst) = self.heap.peek() {
+            match count.cmp(&worst.winner.count) {
+                Ordering::Greater => true,
+                Ordering::Less => false,
+                Ordering::Equal => {
+                    if self.key_descending {
+                        bytes > worst.winner.key_bytes.as_slice()
+                    } else {
+                        bytes < worst.winner.key_bytes.as_slice()
+                    }
+                }
+            }
+        } else {
+            false
+        };
+        if !should_insert {
+            return Ok(());
+        }
+
+        // If collision expansion causes the heap to grow beyond its initial
+        // `min(limit, occupied) + 1` capacity, pre-admit the new heap backing
+        // capacity BEFORE growing (bounded by `limit + 1`).
+        if self.heap.len() < self.limit && self.heap.len() == self.heap.capacity() {
+            let target_cap = self
+                .heap
+                .capacity()
+                .saturating_mul(2)
+                .max(self.heap.len().saturating_add(1))
+                .min(self.limit.saturating_add(1));
+            let next_heap_bytes = target_cap.saturating_mul(size_of::<CompactWinnerHeapEntry>());
+            self.reservation
+                .sync_exact(next_heap_bytes.saturating_add(self.payload_bytes))?;
+            self.heap.reserve_exact(target_cap - self.heap.len());
+            self.heap_bytes = self
+                .heap
+                .capacity()
+                .saturating_mul(size_of::<CompactWinnerHeapEntry>());
+        }
+
+        // Pre-admit the new key payload BEFORE allocating `Vec<u8>`.
+        self.reservation.sync_exact(
+            self.heap_bytes
+                .saturating_add(self.payload_bytes)
+                .saturating_add(bytes.len()),
+        )?;
+        let mut key_bytes = Vec::new();
+        key_bytes.try_reserve_exact(bytes.len()).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!(
+                "compact winner key allocation failed: {e}"
+            ))
+        })?;
+        key_bytes.extend_from_slice(bytes);
+        let added_cap = key_bytes.capacity();
+
+        if self.heap.len() == self.limit
+            && let Some(evicted) = self.heap.pop()
+        {
+            self.payload_bytes = self
+                .payload_bytes
+                .saturating_sub(evicted.winner.key_bytes.capacity());
+        }
+        self.payload_bytes = self.payload_bytes.saturating_add(added_cap);
+        self.heap.push(CompactWinnerHeapEntry {
+            winner: CompactConfirmedWinner { key_bytes, count },
+            key_descending: self.key_descending,
+        });
+        self.reservation
+            .sync_exact(self.heap_bytes.saturating_add(self.payload_bytes))?;
+        Ok(())
+    }
+}
+
+/// Borrowed output emission options for [`merge_and_emit_compact_top_k`].
+pub(crate) struct CompactEmitOpts<'a> {
+    /// Total `NULL` row count across all workers (`0` when `CountSameCol`-only
+    /// or no `NULL`s).
+    pub(crate) total_null_count: u64,
+    /// Whether at least one SQL `NULL` key was observed (tracked independently
+    /// of [`Self::total_null_count`] so `COUNT(key)` emits `(NULL, 0)`).
+    pub(crate) has_null_group: bool,
+    /// Ordered grouped count aggregates matching `output_schema` columns `1..`.
+    pub(crate) aggs: &'a [DictGroupAggKind],
+    /// Count-descending Top-K specification.
+    pub(crate) top_k: DictTopKSpec,
+    /// Exact Arrow output schema.
+    pub(crate) output_schema: &'a SchemaRef,
+    /// Exact Arrow output [`DataType`] of the group key column.
+    pub(crate) key_output_type: &'a DataType,
+}
+
+/// Merges key-disjoint exact [`CompactConfirmedWinner`]s from all owner
+/// partitions plus the optional global `NULL` group (`opts.has_null_group ||
+/// opts.total_null_count > 0`) into the final Top-`opts.top_k.limit`
+/// [`RecordBatch`] in exact `(count DESC, key_tie_break)` order, pre-admitting
+/// and retaining emitted batch bytes on `output_res`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on memory-pool refusal, UTF-8 validation error,
+/// unsupported key output type, or `RecordBatch::try_new` failure.
+pub(crate) fn merge_and_emit_compact_top_k(
+    partition_winners: Vec<CompactConfirmedWinner>,
+    opts: &CompactEmitOpts<'_>,
+    output_res: &mut FusedReservation,
+) -> DataFusionResult<RecordBatch> {
+    let top_k = opts.top_k;
+    let aggs = opts.aggs;
+    let output_schema = opts.output_schema;
+    let key_output_type = opts.key_output_type;
+    let total_null_count = opts.total_null_count;
+    let has_null_group = opts.has_null_group;
+
+    if top_k.limit == 0 {
+        return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
+    }
+    let (key_descending, key_nulls_first) = top_k.key_tie_break.unwrap_or((false, false));
+
+    // Pre-admit candidate sorting vector header before allocating.
+    let cand_cap = partition_winners.len().saturating_add(1);
+    let cand_vec_bytes = cand_cap.saturating_mul(size_of::<(Option<Vec<u8>>, u64, u64)>());
+    output_res.sync_exact(cand_vec_bytes)?;
+
+    // Represent global candidates with `Option<Vec<u8>>` (`None` = SQL NULL)
+    // and primary sort count derived from `aggs[top_k.count_agg_idx]`.
+    let mut candidates: Vec<(Option<Vec<u8>>, u64, u64)> = Vec::with_capacity(cand_cap);
+    for w in partition_winners {
+        // For any non-null key, both `CountStar` and `CountSameCol` equal `w.count`.
+        candidates.push((Some(w.key_bytes), w.count, w.count));
+    }
+    if has_null_group || total_null_count > 0 {
+        let null_sort_count = match aggs.get(top_k.count_agg_idx) {
+            Some(DictGroupAggKind::CountStar) => total_null_count,
+            Some(DictGroupAggKind::CountSameCol) => 0,
+            _ => {
+                return Err(DataFusionError::Internal(format!(
+                    "compact Top-K count_agg_idx={} is not a COUNT aggregate",
+                    top_k.count_agg_idx
+                )));
+            }
+        };
+        candidates.push((None, null_sort_count, total_null_count));
+    }
+
+    if candidates.is_empty() {
+        return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
+    }
+
+    candidates.sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| match (&a.0, &b.0) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => {
+                if key_nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (Some(_), None) => {
+                if key_nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (Some(ka), Some(kb)) => {
+                if key_descending {
+                    kb.cmp(ka)
+                } else {
+                    ka.cmp(kb)
+                }
+            }
+        })
+    });
+    candidates.truncate(top_k.limit);
+
+    let num_rows = candidates.len();
+    let payload_bytes: usize = candidates
+        .iter()
+        .map(|(k, _, _)| k.as_ref().map_or(0, Vec::len))
+        .sum();
+    let est_bytes = payload_bytes
+        .saturating_add(num_rows.saturating_mul(16 + aggs.len().saturating_mul(8)))
+        .saturating_add(num_rows.div_ceil(8))
+        .saturating_add(256);
+    output_res.sync_exact(cand_vec_bytes.saturating_add(est_bytes))?;
+
+    let key_col: ArrayRef = match key_output_type {
+        DataType::Utf8 => {
+            let mut builder = StringBuilder::with_capacity(num_rows, payload_bytes);
+            for (k, _, _) in &candidates {
+                match k {
+                    Some(bytes) => {
+                        let s = std::str::from_utf8(bytes).map_err(|e| {
+                            DataFusionError::Execution(format!("invalid UTF-8 group key: {e}"))
+                        })?;
+                        builder.append_value(s);
+                    }
+                    None => builder.append_null(),
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        DataType::LargeUtf8 => {
+            let mut builder = LargeStringBuilder::with_capacity(num_rows, payload_bytes);
+            for (k, _, _) in &candidates {
+                match k {
+                    Some(bytes) => {
+                        let s = std::str::from_utf8(bytes).map_err(|e| {
+                            DataFusionError::Execution(format!("invalid UTF-8 group key: {e}"))
+                        })?;
+                        builder.append_value(s);
+                    }
+                    None => builder.append_null(),
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        DataType::Utf8View => {
+            let mut builder = StringViewBuilder::with_capacity(num_rows);
+            for (k, _, _) in &candidates {
+                match k {
+                    Some(bytes) => {
+                        let s = std::str::from_utf8(bytes).map_err(|e| {
+                            DataFusionError::Execution(format!("invalid UTF-8 group key: {e}"))
+                        })?;
+                        builder.append_value(s);
+                    }
+                    None => builder.append_null(),
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        DataType::Binary => {
+            let mut builder = BinaryBuilder::with_capacity(num_rows, payload_bytes);
+            for (k, _, _) in &candidates {
+                match k {
+                    Some(bytes) => builder.append_value(bytes),
+                    None => builder.append_null(),
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        DataType::LargeBinary => {
+            let mut builder = LargeBinaryBuilder::with_capacity(num_rows, payload_bytes);
+            for (k, _, _) in &candidates {
+                match k {
+                    Some(bytes) => builder.append_value(bytes),
+                    None => builder.append_null(),
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        DataType::BinaryView => {
+            let mut builder = BinaryViewBuilder::with_capacity(num_rows);
+            for (k, _, _) in &candidates {
+                match k {
+                    Some(bytes) => builder.append_value(bytes),
+                    None => builder.append_null(),
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        other => {
+            return Err(DataFusionError::NotImplemented(format!(
+                "unsupported compact Top-K key output type: {other:?}"
+            )));
+        }
+    };
+
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(1 + aggs.len());
+    columns.push(key_col);
+    for kind in aggs {
+        let mut builder = Int64Builder::with_capacity(num_rows);
+        for (key_opt, _, raw_count) in &candidates {
+            let val = match (key_opt.is_some(), kind) {
+                (true, DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol)
+                | (false, DictGroupAggKind::CountStar) => *raw_count,
+                (false, DictGroupAggKind::CountSameCol) => 0,
+                _ => {
+                    return Err(DataFusionError::Internal(
+                        "non-COUNT aggregate in compact Top-K emission".to_owned(),
+                    ));
+                }
+            };
+            builder.append_value(i64::try_from(val).unwrap_or(i64::MAX));
+        }
+        columns.push(Arc::new(builder.finish()));
+    }
+
+    let batch = RecordBatch::try_new(Arc::clone(output_schema), columns)
+        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+    output_res.sync_exact(batch.get_array_memory_size())?;
+    Ok(batch)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -5629,5 +7026,583 @@ mod tests {
             "MergeSlotRemapScratch must reuse its single flat allocation across partitions"
         );
         assert_eq!(scratch.allocated_bytes(), scratch_bytes_before);
+    }
+
+    /// Compact fingerprint-count Top-K exactness across multiple dictionary
+    /// slices and multiple workers with duplicate strings and NULLs.
+    #[test]
+    fn compact_fingerprint_top_k_multi_slice_duplicates_exact() {
+        use super::{
+            CompactEmitOpts, CompactFingerprintCollector, CompactHashBucketTable,
+            CompactWorkerRegistry, merge_and_emit_compact_top_k,
+        };
+        use crate::oracle::fused::memory::FusedReservation;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+
+        let make_slice = |vals: &[Option<&str>], ctx: &mut vortex::array::ExecutionCtx| {
+            let vbv = VarBinViewArray::from_iter_nullable_str(vals.iter().copied());
+            let validity = vbv
+                .validity()
+                .and_then(|v| v.execute_mask(vbv.len(), ctx))
+                .expect("validity mask");
+            DictValuesSlice::VarBinView {
+                values: vbv,
+                validity,
+            }
+        };
+
+        // Worker 0 sees slice A and slice B with overlapping keys and NULLs.
+        let slice_a = make_slice(
+            &[Some("url_a"), Some("url_b"), Some("url_c"), None],
+            &mut ctx,
+        );
+        let slice_b = make_slice(&[Some("url_b"), Some("url_d"), Some("url_a")], &mut ctx);
+        // Worker 1 sees slice C with overlapping keys ("url_a", "url_c", "url_e").
+        let slice_c = make_slice(&[Some("url_c"), Some("url_e"), Some("url_a")], &mut ctx);
+
+        let aggs = vec![DictGroupAggKind::CountStar];
+        let num_parts = 4;
+
+        let mut w0 = CompactFingerprintCollector::new(&aggs, num_parts);
+        let mut w0_res = FusedReservation::new("w0", &pool);
+        {
+            let mut c = SliceCodeCounter::default();
+            c.prepare_for_dict(4);
+            // url_a: 10, url_b: 7, url_c: 5, NULL: 12
+            let codes: Vec<u32> = std::iter::repeat_n(0, 10)
+                .chain(std::iter::repeat_n(1, 7))
+                .chain(std::iter::repeat_n(2, 5))
+                .chain(std::iter::repeat_n(3, 12))
+                .collect();
+            c.consume_tile(PrimitiveTile {
+                values: &codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("consume tile");
+            w0.consume_live_codes_with_reservation(slice_a, &c, None, Some((&mut w0_res, 0)))
+                .expect("w0 slice_a");
+        }
+        {
+            let mut c = SliceCodeCounter::default();
+            c.prepare_for_dict(3);
+            // url_b: 8, url_d: 15, url_a: 4
+            let codes: Vec<u32> = std::iter::repeat_n(0, 8)
+                .chain(std::iter::repeat_n(1, 15))
+                .chain(std::iter::repeat_n(2, 4))
+                .collect();
+            c.consume_tile(PrimitiveTile {
+                values: &codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("consume tile");
+            w0.consume_live_codes_with_reservation(slice_b, &c, None, Some((&mut w0_res, 0)))
+                .expect("w0 slice_b");
+        }
+
+        let mut w1 = CompactFingerprintCollector::new(&aggs, num_parts);
+        let mut w1_res = FusedReservation::new("w1", &pool);
+        {
+            let mut c = SliceCodeCounter::default();
+            c.prepare_for_dict(3);
+            // url_c: 10, url_e: 15, url_a: 6
+            let codes: Vec<u32> = std::iter::repeat_n(0, 10)
+                .chain(std::iter::repeat_n(1, 15))
+                .chain(std::iter::repeat_n(2, 6))
+                .collect();
+            c.consume_tile(PrimitiveTile {
+                values: &codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("consume tile");
+            w1.consume_live_codes_with_reservation(slice_c, &c, None, Some((&mut w1_res, 0)))
+                .expect("w1 slice_c");
+        }
+
+        // Exact totals:
+        // url_a = 10 + 4 + 6 = 20
+        // url_b = 7 + 8 = 15
+        // url_c = 5 + 10 = 15
+        // url_d = 15
+        // url_e = 15
+        // NULL  = 12
+        let (reg0, parts0, null0, has_null0) = w0.into_parts();
+        let (reg1, parts1, null1, has_null1) = w1.into_parts();
+        let registries: Vec<CompactWorkerRegistry> = vec![reg0, reg1];
+        let total_nulls = null0 + null1;
+        let has_null_group = has_null0 || has_null1;
+        assert_eq!(total_nulls, 12);
+        assert!(has_null_group);
+
+        let top_k = DictTopKSpec {
+            limit: 3,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)), // key ASC NULLS LAST
+        };
+        let mut table = CompactHashBucketTable::new();
+        let mut table_res = FusedReservation::new("merge", &pool);
+        let mut all_winners = Vec::new();
+        let mut all_winner_res = Vec::new();
+        for p in 0..num_parts {
+            let mut chunks = Vec::new();
+            if !parts0[p].is_empty() {
+                chunks.push((0_u32, parts0[p].clone()));
+            }
+            if !parts1[p].is_empty() {
+                chunks.push((1_u32, parts1[p].clone()));
+            }
+            if chunks.is_empty() {
+                continue;
+            }
+            table
+                .ingest_partition(&chunks, &mut table_res, 0, None)
+                .expect("ingest");
+            let (mut w, w_res) = table
+                .resolve_exact_top_k(&chunks, &registries, top_k, None, &pool)
+                .expect("resolve");
+            all_winners.append(&mut w);
+            all_winner_res.push(w_res);
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8, true),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let mut out_res = FusedReservation::new("out", &pool);
+        let batch = merge_and_emit_compact_top_k(
+            all_winners,
+            &CompactEmitOpts {
+                total_null_count: total_nulls,
+                has_null_group,
+                aggs: &aggs,
+                top_k,
+                output_schema: &schema,
+                key_output_type: &DataType::Utf8,
+            },
+            &mut out_res,
+        )
+        .expect("emit");
+        drop(all_winner_res);
+        let keys = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64");
+        let rows: Vec<(Option<&str>, i64)> = (0..batch.num_rows())
+            .map(|i| ((!keys.is_null(i)).then(|| keys.value(i)), counts.value(i)))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (Some("url_a"), 20),
+                (Some("url_b"), 15),
+                (Some("url_c"), 15),
+            ]
+        );
+        drop(batch);
+        drop(out_res);
+        drop(table);
+        drop(table_res);
+        drop(w0_res);
+        drop(w1_res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Deliberate 64-bit hash-collision test proving that two distinct strings
+    /// sharing the exact same 64-bit hash are split by exact byte equality and
+    /// that the unresolved-bucket upper-bound loop continues across multiple
+    /// candidate batches until the true Top-K (including key tie-breaking) is
+    /// mathematically proven exact.
+    #[test]
+    fn compact_fingerprint_top_k_deliberate_hash_collision_exact_and_upper_bound_loop() {
+        use super::{
+            CompactHashBucketTable, CompactHashRecord, CompactWorkerRegistry, DictRegistry,
+        };
+        use crate::oracle::fused::memory::FusedReservation;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+
+        // Build two dictionary slices containing distinct strings that will be
+        // forced onto identical 64-bit hashes.
+        let mut dict_vals: Vec<String> = vec![
+            "collide_alpha".to_owned(), // code 0
+            "collide_beta".to_owned(),  // code 1
+            "true_winner".to_owned(),   // code 2
+            "collide_aaa".to_owned(),   // code 3
+        ];
+        // Add 40 pairs of colliding strings (total_count = 60 each, split 30+30)
+        // plus one uncollided string "deep_real_winner" (count = 50) to force
+        // the upper-bound loop across multiple candidate batches!
+        for i in 0..40 {
+            dict_vals.push(format!("pair_{i:02}_left"));
+            dict_vals.push(format!("pair_{i:02}_right"));
+        }
+        dict_vals.push("deep_real_winner".to_owned());
+        let deep_winner_code = u32::try_from(dict_vals.len() - 1).expect("fits u32");
+
+        let refs: Vec<Option<&str>> = dict_vals.iter().map(|s| Some(s.as_str())).collect();
+        let vbv = VarBinViewArray::from_iter_nullable_str(refs);
+        let validity = vbv
+            .validity()
+            .and_then(|v| v.execute_mask(vbv.len(), &mut ctx))
+            .expect("mask");
+        let slice = DictValuesSlice::VarBinView {
+            values: vbv,
+            validity,
+        };
+        let mut reg = DictRegistry::default();
+        let slot = reg.register(slice);
+        let workers = vec![CompactWorkerRegistry::from_registry_for_test(reg)];
+
+        // Case 1: Colliding bucket (total=100: alpha=45 across 2 records, beta=55
+        // across 2 records) vs true_winner (80) vs collide_aaa (55).
+        let collided_hash: u64 = 0xDEAD_BEEF_0000_0001;
+        let chunks_case1 = vec![(
+            0_u32,
+            vec![
+                CompactHashRecord {
+                    hash: collided_hash,
+                    count: 20,
+                    dict_slot: slot,
+                    code: 0, // collide_alpha (+20)
+                },
+                CompactHashRecord {
+                    hash: collided_hash,
+                    count: 25,
+                    dict_slot: slot,
+                    code: 0, // collide_alpha (+25 = 45)
+                },
+                CompactHashRecord {
+                    hash: collided_hash,
+                    count: 30,
+                    dict_slot: slot,
+                    code: 1, // collide_beta (+30)
+                },
+                CompactHashRecord {
+                    hash: collided_hash,
+                    count: 25,
+                    dict_slot: slot,
+                    code: 1, // collide_beta (+25 = 55)
+                },
+                CompactHashRecord {
+                    hash: 0xDEAD_BEEF_0000_0002,
+                    count: 80,
+                    dict_slot: slot,
+                    code: 2, // true_winner (80)
+                },
+                CompactHashRecord {
+                    hash: 0xDEAD_BEEF_0000_0003,
+                    count: 55,
+                    dict_slot: slot,
+                    code: 3, // collide_aaa (55)
+                },
+            ],
+        )];
+
+        let mut table = CompactHashBucketTable::new();
+        let mut table_res = FusedReservation::new("collision_table", &pool);
+        table
+            .ingest_partition(&chunks_case1, &mut table_res, 0, None)
+            .expect("ingest case1");
+
+        // ASC tie-break: true_winner (80), collide_aaa (55) beats collide_beta (55).
+        let (asc_winners, asc_res) = table
+            .resolve_exact_top_k(
+                &chunks_case1,
+                &workers,
+                DictTopKSpec {
+                    limit: 2,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((false, false)),
+                },
+                None,
+                &pool,
+            )
+            .expect("resolve asc");
+        assert_eq!(
+            asc_winners
+                .iter()
+                .map(|w| (String::from_utf8_lossy(&w.key_bytes).into_owned(), w.count))
+                .collect::<Vec<_>>(),
+            vec![
+                ("true_winner".to_owned(), 80),
+                ("collide_aaa".to_owned(), 55),
+            ]
+        );
+        drop(asc_winners);
+        drop(asc_res);
+
+        // DESC tie-break: true_winner (80), collide_beta (55) beats collide_aaa (55).
+        let (desc_winners, desc_res) = table
+            .resolve_exact_top_k(
+                &chunks_case1,
+                &workers,
+                DictTopKSpec {
+                    limit: 2,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((true, false)),
+                },
+                None,
+                &pool,
+            )
+            .expect("resolve desc");
+        assert_eq!(
+            desc_winners
+                .iter()
+                .map(|w| (String::from_utf8_lossy(&w.key_bytes).into_owned(), w.count))
+                .collect::<Vec<_>>(),
+            vec![
+                ("true_winner".to_owned(), 80),
+                ("collide_beta".to_owned(), 55),
+            ]
+        );
+        drop(desc_winners);
+        drop(desc_res);
+
+        // Case 2: 40 colliding buckets (each total=60 = 30+30) sit above
+        // `deep_real_winner` (count=50). Initial batch size for limit=1 is 32,
+        // so batch 1 resolves 32 colliding buckets (all max exact count 30) and
+        // MUST continue to batch 2 to discover `deep_real_winner` (50)!
+        let mut records_case2 = Vec::new();
+        for i in 0..40_u32 {
+            let h = 0xCAFE_0000_0000_0000_u64 + u64::from(i);
+            let left_code = 4 + i * 2;
+            let right_code = left_code + 1;
+            records_case2.push(CompactHashRecord {
+                hash: h,
+                count: 30,
+                dict_slot: slot,
+                code: left_code,
+            });
+            records_case2.push(CompactHashRecord {
+                hash: h,
+                count: 30,
+                dict_slot: slot,
+                code: right_code,
+            });
+        }
+        records_case2.push(CompactHashRecord {
+            hash: 0xCAFE_FFFF_FFFF_FFFF,
+            count: 50,
+            dict_slot: slot,
+            code: deep_winner_code,
+        });
+        let chunks_case2 = vec![(0_u32, records_case2)];
+        table
+            .ingest_partition(&chunks_case2, &mut table_res, 0, None)
+            .expect("ingest case2");
+        let (deep_winners, deep_res) = table
+            .resolve_exact_top_k(
+                &chunks_case2,
+                &workers,
+                DictTopKSpec {
+                    limit: 1,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((false, false)),
+                },
+                None,
+                &pool,
+            )
+            .expect("resolve case2");
+        assert_eq!(deep_winners.len(), 1);
+        assert_eq!(deep_winners[0].key_bytes, b"deep_real_winner");
+        assert_eq!(deep_winners[0].count, 50);
+
+        drop(deep_winners);
+        drop(deep_res);
+        drop(table);
+        drop(table_res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Regression test for `SELECT key, COUNT(key) ... GROUP BY key ORDER BY c DESC LIMIT 10`
+    /// on `[NULL, 'a']` via the non-dictionary fallback path: NULL-group presence
+    /// must be tracked independently of `COUNT(key) == 0` so `(NULL, 0)` is
+    /// preserved alongside `("a", 1)`.
+    #[test]
+    fn compact_fingerprint_top_k_fallback_count_same_col_preserves_null_group() {
+        use super::{
+            CompactEmitOpts, CompactFingerprintCollector, CompactHashBucketTable,
+            merge_and_emit_compact_top_k,
+        };
+        use crate::oracle::fused::dictionary::DictFlushCtx;
+        use crate::oracle::fused::memory::FusedReservation;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let aggs = vec![DictGroupAggKind::CountSameCol];
+        let mut collector = CompactFingerprintCollector::new(&aggs, 4);
+        let mut res = FusedReservation::new("fallback_null_count_same_col", &pool);
+
+        let source_field = Arc::new(Field::new("k", DataType::Utf8, true));
+        let fallback_col: arrow::array::ArrayRef =
+            Arc::new(StringArray::from(vec![None, Some("a")]));
+        let flush_ctx = DictFlushCtx {
+            source_field: &source_field,
+            key_expr: None,
+            work_diag: None,
+            cancel: None,
+        };
+        collector
+            .consume_fallback_arrow_with_reservation(
+                &fallback_col,
+                None,
+                &flush_ctx,
+                Some((&mut res, 0)),
+            )
+            .expect("consume fallback");
+        collector
+            .finalize_fallback_into_partitions(&mut res)
+            .expect("finalize fallback");
+
+        let (reg, parts, null_cnt, has_null_group) = collector.into_parts();
+        assert!(has_null_group, "NULL group must be tracked for COUNT(key)");
+        assert_eq!(null_cnt, 0);
+
+        let top_k = DictTopKSpec {
+            limit: 10,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        };
+        let registries = vec![reg];
+        let mut table = CompactHashBucketTable::new();
+        let mut table_res = FusedReservation::new("merge", &pool);
+        let mut all_winners = Vec::new();
+        let mut all_winner_res = Vec::new();
+        for p in parts {
+            if p.is_empty() {
+                continue;
+            }
+            let chunks = vec![(0_u32, p)];
+            table
+                .ingest_partition(&chunks, &mut table_res, 0, None)
+                .expect("ingest");
+            let (mut w, w_res) = table
+                .resolve_exact_top_k(&chunks, &registries, top_k, None, &pool)
+                .expect("resolve");
+            all_winners.append(&mut w);
+            all_winner_res.push(w_res);
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let mut out_res = FusedReservation::new("out", &pool);
+        let batch = merge_and_emit_compact_top_k(
+            all_winners,
+            &CompactEmitOpts {
+                total_null_count: null_cnt,
+                has_null_group,
+                aggs: &aggs,
+                top_k,
+                output_schema: &schema,
+                key_output_type: &DataType::Utf8,
+            },
+            &mut out_res,
+        )
+        .expect("emit");
+        drop(all_winner_res);
+
+        let keys = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64");
+        let rows: Vec<(Option<&str>, i64)> = (0..batch.num_rows())
+            .map(|i| ((!keys.is_null(i)).then(|| keys.value(i)), counts.value(i)))
+            .collect();
+        assert_eq!(rows, vec![(Some("a"), 1), (None, 0)]);
+
+        drop(batch);
+        drop(out_res);
+        drop(table);
+        drop(table_res);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Tight `MemoryPool` rejection test for [`CompactHashBucketTable::resolve_exact_top_k`]:
+    /// proves winner-heap, candidate-scratch, and copied-payload reservations
+    /// reject BEFORE allocation and settle to zero reserved bytes on error.
+    #[test]
+    fn compact_fingerprint_top_k_tight_pool_rejects_before_allocation_and_settles_to_zero() {
+        use super::{
+            CompactHashBucketTable, CompactHashRecord, CompactWorkerRegistry, DictRegistry,
+        };
+        use crate::oracle::fused::memory::FusedReservation;
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let big_str = "x".repeat(8 * 1024);
+        let vbv = VarBinViewArray::from_iter_nullable_str([Some(big_str.as_str())]);
+        let validity = vbv
+            .validity()
+            .and_then(|v| v.execute_mask(vbv.len(), &mut ctx))
+            .expect("mask");
+        let mut reg = DictRegistry::default();
+        let slot = reg.register(DictValuesSlice::VarBinView {
+            values: vbv,
+            validity,
+        });
+        let workers = vec![CompactWorkerRegistry::from_registry_for_test(reg)];
+
+        let ingest_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mut table = CompactHashBucketTable::new();
+        let mut table_res = FusedReservation::new("table", &ingest_pool);
+        let chunks = vec![(
+            0_u32,
+            vec![CompactHashRecord {
+                hash: 0x1234_5678,
+                count: 5,
+                dict_slot: slot,
+                code: 0,
+            }],
+        )];
+        table
+            .ingest_partition(&chunks, &mut table_res, 0, None)
+            .expect("ingest");
+
+        // Tight pool (4 KiB): smaller than the 8 KiB winner key payload, so
+        // `push_winner` MUST return `ResourcesExhausted` BEFORE allocating and
+        // release all reservations back to 0.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024));
+        let err = table
+            .resolve_exact_top_k(
+                &chunks,
+                &workers,
+                DictTopKSpec {
+                    limit: 1,
+                    count_agg_idx: 0,
+                    key_tie_break: None,
+                },
+                None,
+                &tight_pool,
+            )
+            .err()
+            .expect("tight pool must reject oversized copied winner payload");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got: {err}"
+        );
+        assert_eq!(tight_pool.reserved(), 0);
     }
 }

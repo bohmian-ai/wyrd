@@ -1174,6 +1174,140 @@ fn decode_front_coded_default_charged(
     Ok(array)
 }
 
+/// Single-flight coordination slot for cold front-coded dictionary estimation
+/// and decompression inside [`FrontCodedDictCache`], ensuring concurrent
+/// workers hitting the same uncached [`FlatDictKey`] wait on one leader
+/// instead of redundantly decompressing and prefix-scanning the dictionary.
+struct ColdFrontCodedFlight {
+    /// Completion flag guarded by a mutex for both synchronous `Condvar` waits
+    /// and race-free async `Notify` registration.
+    done: std::sync::Mutex<bool>,
+    /// Condition variable waking synchronous follower threads on completion.
+    condvar: std::sync::Condvar,
+    /// Async notifier waking asynchronous follower tasks on completion.
+    notify: tokio::sync::Notify,
+}
+
+impl ColdFrontCodedFlight {
+    /// Creates an incomplete single-flight slot.
+    fn new() -> Self {
+        Self {
+            done: std::sync::Mutex::new(false),
+            condvar: std::sync::Condvar::new(),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Marks the leader finished and wakes all waiting sync and async followers.
+    fn complete(&self) {
+        {
+            let mut done = self
+                .done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *done = true;
+        }
+        self.condvar.notify_all();
+        self.notify.notify_waiters();
+    }
+
+    /// Blocks the current thread until the leader completes or `cancel` fires.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if `cancel` is triggered before leader completion.
+    fn wait_sync(&self, cancel: &CancellationToken) -> VortexResult<()> {
+        let mut done = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*done {
+            if cancel.is_cancelled() {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary preparation cancelled"
+                ));
+            }
+            let (guard, _) = self
+                .condvar
+                .wait_timeout(done, std::time::Duration::from_millis(5))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            done = guard;
+        }
+        Ok(())
+    }
+
+    /// Asynchronously awaits leader completion without blocking a worker thread,
+    /// returning promptly if `cancel` fires.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if `cancel` is triggered before leader completion.
+    async fn wait_async(&self, cancel: &CancellationToken) -> VortexResult<()> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let done = self
+                    .done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *done {
+                    return Ok(());
+                }
+            }
+            if cancel.is_cancelled() {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary preparation cancelled"
+                ));
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(vortex::error::vortex_err!(
+                        "front-coded dictionary preparation cancelled"
+                    ));
+                }
+                () = notified => {}
+            }
+        }
+    }
+}
+
+/// RAII guard releasing a [`FlatDictKey`] single-flight slot and waking all
+/// waiting followers on leader completion, error, cancellation, or panic.
+struct ColdFrontCodedLeaderGuard<'a> {
+    /// Owning in-flight map on [`FrontCodedDictCache`].
+    map: &'a std::sync::Mutex<HashMap<FlatDictKey, Arc<ColdFrontCodedFlight>>>,
+    /// Dictionary key owned by this leader.
+    key: FlatDictKey,
+    /// Shared slot waited on by followers.
+    slot: Arc<ColdFrontCodedFlight>,
+}
+
+impl Drop for ColdFrontCodedLeaderGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(current) = guard.get(&self.key)
+                && Arc::ptr_eq(current, &self.slot)
+            {
+                guard.remove(&self.key);
+            }
+        }
+        self.slot.complete();
+    }
+}
+
+/// Result of attempting to claim cold-decode leadership for a [`FlatDictKey`].
+enum ColdFlightAcquire<'a> {
+    /// Entry was already resident or became resident while waiting on a leader.
+    Cached(Arc<ChargedEntry<FlatDict>>),
+    /// Caller is the sole leader responsible for estimating and building `key`.
+    Leader(ColdFrontCodedLeaderGuard<'a>),
+}
+
 /// Session-scoped front-coded dictionary cache shared across V2 (`SharePlan`)
 /// and V1 (`DictReader`) scans, admitting expanded offsets + payload bytes into
 /// `ImmutableFileCache::flat_dicts` under real `(col_id, dict_slice_id)`
@@ -1186,6 +1320,9 @@ struct FrontCodedDictCache {
     /// Mapping `(object, values_segment_id) -> (col_id, dict_slice_id)`
     /// populated on file validation.
     dict_slices: Arc<RwLock<HashMap<DictSliceSegmentKey, DictSliceCoords>>>,
+    /// Single-flight gate coalescing concurrent cold misses BEFORE
+    /// decompression and prefix-scanning inside [`Self::estimate_cold_miss`].
+    cold_in_flight: std::sync::Mutex<HashMap<FlatDictKey, Arc<ColdFrontCodedFlight>>>,
 }
 
 impl fmt::Debug for FrontCodedDictCache {
@@ -1222,6 +1359,115 @@ enum FrontCodedEstimate {
 }
 
 impl FrontCodedDictCache {
+    /// Constructs a new session-scoped [`FrontCodedDictCache`].
+    fn new(
+        immutable_file_cache: Arc<ImmutableFileCache>,
+        attempt: Arc<VortexAttemptContext>,
+        dict_slices: Arc<RwLock<HashMap<DictSliceSegmentKey, DictSliceCoords>>>,
+    ) -> Self {
+        Self {
+            immutable_file_cache,
+            attempt,
+            dict_slices,
+            cold_in_flight: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Synchronously claims single-flight leadership for a cold [`FlatDictKey`]
+    /// before decompression or prefix-scanning, waiting on any active leader
+    /// and returning [`ColdFlightAcquire::Cached`] if the entry becomes
+    /// resident.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if `cancel` fires while waiting on a leader.
+    fn acquire_cold_flight_sync(
+        &self,
+        key: FlatDictKey,
+        cancel: &CancellationToken,
+    ) -> VortexResult<ColdFlightAcquire<'_>> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary preparation cancelled"
+                ));
+            }
+            if let Some(entry) = self.immutable_file_cache.get_flat_dict(&key) {
+                return Ok(ColdFlightAcquire::Cached(entry));
+            }
+            let wait_slot = {
+                let mut flights = self
+                    .cold_in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = self.immutable_file_cache.get_flat_dict(&key) {
+                    return Ok(ColdFlightAcquire::Cached(entry));
+                }
+                if let Some(slot) = flights.get(&key) {
+                    Some(Arc::clone(slot))
+                } else {
+                    let slot = Arc::new(ColdFrontCodedFlight::new());
+                    flights.insert(key, Arc::clone(&slot));
+                    return Ok(ColdFlightAcquire::Leader(ColdFrontCodedLeaderGuard {
+                        map: &self.cold_in_flight,
+                        key,
+                        slot,
+                    }));
+                }
+            };
+            if let Some(slot) = wait_slot {
+                slot.wait_sync(cancel)?;
+            }
+        }
+    }
+
+    /// Asynchronously claims single-flight leadership for a cold
+    /// [`FlatDictKey`] before decompression or prefix-scanning, awaiting any
+    /// active leader without blocking a worker thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if `cancel` fires while waiting on a leader.
+    async fn acquire_cold_flight_async(
+        &self,
+        key: FlatDictKey,
+        cancel: &CancellationToken,
+    ) -> VortexResult<ColdFlightAcquire<'_>> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary preparation cancelled"
+                ));
+            }
+            if let Some(entry) = self.immutable_file_cache.get_flat_dict(&key) {
+                return Ok(ColdFlightAcquire::Cached(entry));
+            }
+            let wait_slot = {
+                let mut flights = self
+                    .cold_in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = self.immutable_file_cache.get_flat_dict(&key) {
+                    return Ok(ColdFlightAcquire::Cached(entry));
+                }
+                if let Some(slot) = flights.get(&key) {
+                    Some(Arc::clone(slot))
+                } else {
+                    let slot = Arc::new(ColdFrontCodedFlight::new());
+                    flights.insert(key, Arc::clone(&slot));
+                    return Ok(ColdFlightAcquire::Leader(ColdFrontCodedLeaderGuard {
+                        map: &self.cold_in_flight,
+                        key,
+                        slot,
+                    }));
+                }
+            };
+            if let Some(slot) = wait_slot {
+                slot.wait_async(cancel).await?;
+            }
+        }
+    }
+
     /// Resolves the canonical [`FlatDictKey`] for `identity` in O(1) without
     /// inspecting dictionary values.
     fn resolve_key(&self, identity: SegmentIdentity) -> FlatDictKey {
@@ -1371,12 +1617,16 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
             return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
         };
         let key = self.resolve_key(identity);
-        if let Some(entry) = self.immutable_file_cache.get_flat_dict(&key) {
-            return Ok(varbin_array_from_retained_flat_dict(
-                RetainedFlatDict::Cached(entry),
-                dtype,
-            ));
-        }
+        let cancel = self.attempt.cancellation_token();
+        let _leader_guard = match self.acquire_cold_flight_sync(key, &cancel)? {
+            ColdFlightAcquire::Cached(entry) => {
+                return Ok(varbin_array_from_retained_flat_dict(
+                    RetainedFlatDict::Cached(entry),
+                    dtype,
+                ));
+            }
+            ColdFlightAcquire::Leader(guard) => guard,
+        };
         let (estimated, precomputed_payload_bytes, canonical_values, _staging_res) =
             match self.estimate_cold_miss(&values, exec_ctx)? {
                 FrontCodedEstimate::Ready {
@@ -1395,7 +1645,6 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                     return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
                 }
             };
-        let cancel = self.attempt.cancellation_token();
         let outcome = match self
             .immutable_file_cache
             .try_get_or_insert_flat_dict_cancellable(key, estimated, Some(&cancel), || {
@@ -1464,12 +1713,16 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                 return decode_front_coded_default_charged(values, &mut exec_ctx, &self.attempt);
             };
             let key = self.resolve_key(identity);
-            if let Some(entry) = self.immutable_file_cache.get_flat_dict(&key) {
-                return Ok(varbin_array_from_retained_flat_dict(
-                    RetainedFlatDict::Cached(entry),
-                    dtype,
-                ));
-            }
+            let cancel = self.attempt.cancellation_token();
+            let _leader_guard = match self.acquire_cold_flight_async(key, &cancel).await? {
+                ColdFlightAcquire::Cached(entry) => {
+                    return Ok(varbin_array_from_retained_flat_dict(
+                        RetainedFlatDict::Cached(entry),
+                        dtype,
+                    ));
+                }
+                ColdFlightAcquire::Leader(guard) => guard,
+            };
             let mut exec_ctx = session.create_execution_ctx();
             let (estimated, precomputed_payload_bytes, canonical_values, _staging_res) =
                 match self.estimate_cold_miss(&values, &mut exec_ctx)? {
@@ -1493,7 +1746,6 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                         );
                     }
                 };
-            let cancel = self.attempt.cancellation_token();
             let outcome = match self
                 .immutable_file_cache
                 .try_get_or_insert_flat_dict_async(key, estimated, Some(&cancel), || async {
@@ -2776,11 +3028,7 @@ fn tenant_reads(
                 }),
             ))
             .with_some(vortex::layout::layouts::dict::FrontCodedDictSession::new(
-                Arc::new(FrontCodedDictCache {
-                    immutable_file_cache: file_cache,
-                    attempt,
-                    dict_slices,
-                }),
+                Arc::new(FrontCodedDictCache::new(file_cache, attempt, dict_slices)),
             ));
     }
     let source = source
@@ -8547,11 +8795,11 @@ pub(crate) mod tests {
                 (ObjectIdentity::from_path(path.as_ref(), None), 901_u32),
                 (501_u32, 0_u32),
             )])));
-            let fc_cache = FrontCodedDictCache {
-                immutable_file_cache: Arc::clone(file_cache),
-                attempt: VortexAttemptContext::new(),
-                dict_slices: slice_map,
-            };
+            let fc_cache = FrontCodedDictCache::new(
+                Arc::clone(file_cache),
+                VortexAttemptContext::new(),
+                slice_map,
+            );
             let tenant_b_vals = make_tagged_fc_values(other_tenant, "gamma-tenant-b", 901);
             let mut exec_ctx = oracle_vortex_session().create_execution_ctx();
             let decoded_b = fc_cache
@@ -8678,11 +8926,11 @@ pub(crate) mod tests {
                 Some(Arc::clone(&tight_pool)
                     as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
             );
-            let fc_cache = FrontCodedDictCache {
-                immutable_file_cache: Arc::clone(file_cache),
-                attempt: Arc::clone(&tight_attempt),
-                dict_slices: Arc::new(RwLock::new(HashMap::new())),
-            };
+            let fc_cache = FrontCodedDictCache::new(
+                Arc::clone(file_cache),
+                Arc::clone(&tight_attempt),
+                Arc::new(RwLock::new(HashMap::new())),
+            );
 
             let builds_before = file_cache.dict_hot_path_stats().flat_dict_builds;
             let sync_err = fc_cache
@@ -8751,11 +8999,11 @@ pub(crate) mod tests {
                 Some(Arc::clone(&ample_pool)
                     as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
             );
-            let ample_fc_cache = FrontCodedDictCache {
-                immutable_file_cache: Arc::clone(file_cache),
-                attempt: Arc::clone(&ample_attempt),
-                dict_slices: Arc::new(RwLock::new(HashMap::new())),
-            };
+            let ample_fc_cache = FrontCodedDictCache::new(
+                Arc::clone(file_cache),
+                Arc::clone(&ample_attempt),
+                Arc::new(RwLock::new(HashMap::new())),
+            );
             let borrowed_dict = ample_fc_cache
                 .decode_front_coded_async(tagged_fc, &session)
                 .await
@@ -8897,11 +9145,11 @@ pub(crate) mod tests {
                 Some(Arc::clone(&tight_pool)
                     as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
             );
-            let fc_cache_tight = FrontCodedDictCache {
-                immutable_file_cache: Arc::clone(file_cache),
-                attempt: Arc::clone(&tight_attempt),
-                dict_slices: Arc::new(RwLock::new(HashMap::new())),
-            };
+            let fc_cache_tight = FrontCodedDictCache::new(
+                Arc::clone(file_cache),
+                Arc::clone(&tight_attempt),
+                Arc::new(RwLock::new(HashMap::new())),
+            );
             let builds_before = file_cache.dict_hot_path_stats().flat_dict_builds;
             let err = fc_cache_tight
                 .decode_front_coded(tagged_compressed.clone(), &mut exec_ctx)
@@ -8928,11 +9176,11 @@ pub(crate) mod tests {
                 Some(Arc::clone(&ample_pool)
                     as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
             );
-            let fc_cache_ample = Arc::new(FrontCodedDictCache {
-                immutable_file_cache: Arc::clone(file_cache),
-                attempt: Arc::clone(&ample_attempt),
-                dict_slices: Arc::new(RwLock::new(HashMap::new())),
-            });
+            let fc_cache_ample = Arc::new(FrontCodedDictCache::new(
+                Arc::clone(file_cache),
+                Arc::clone(&ample_attempt),
+                Arc::new(RwLock::new(HashMap::new())),
+            ));
             let lp_task = tokio::spawn({
                 let cache = Arc::clone(&fc_cache_ample);
                 let arr = tagged_compressed.clone();
@@ -10689,5 +10937,194 @@ pub(crate) mod tests {
                 "warm validate_file must re-register cached dict slice coordinates"
             );
         }
+    }
+
+    /// Concurrent cold misses against [`FrontCodedDictCache`] for the same
+    /// compressed front-coded dictionary must coalesce BEFORE decompression and
+    /// prefix-scanning so only 1 leader runs `estimate_cold_miss` and builds
+    /// the [`FlatDict`] (`prefix_scans == 1`, `flat_dict_builds == 1`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn front_coded_dict_cache_single_flight_cold_miss_decodes_once() {
+        use futures_util::TryStreamExt as _;
+        use vortex::compressor::BtrBlocksCompressorBuilder;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::layout::layouts::dict::FrontCodedDictCache as _;
+
+        let session = oracle_vortex_session();
+        let mut exec_ctx = session.create_execution_ctx();
+        let shared_prefix = "https://example.com/single-flight-front-coded/";
+        let raw_strs: Vec<String> = (0..128)
+            .map(|i| format!("{shared_prefix}entry-{i:04}"))
+            .collect();
+        let raw_refs: Vec<Option<&str>> = raw_strs.iter().map(|s| Some(s.as_str())).collect();
+        let fc_arr = encode_front_coded_test_utf8(&raw_refs);
+        let compressed_leaf = BtrBlocksCompressorBuilder::from_session(&session)
+            .build()
+            .compress(&fc_arr, &mut exec_ctx)
+            .expect("compress front-coded leaf");
+
+        let serialize_tagged = |path_str: &'static str, seg_id: u32| {
+            let sess = session.clone();
+            let leaf = compressed_leaf.clone();
+            async move {
+                let mut buf = Vec::new();
+                sess.write_options()
+                    .write(&mut buf, leaf.to_array_stream())
+                    .await
+                    .expect("serialize compressed leaf");
+                let tagged = SegmentExternalOwner::tag_buffer(
+                    ByteBuffer::from(buf),
+                    SegmentIdentity {
+                        tenant_id: *FIXTURE_TENANT,
+                        object: ObjectIdentity::from_path(path_str, None),
+                        segment_id: seg_id,
+                    },
+                    *blake3::hash(path_str.as_bytes()).as_bytes(),
+                );
+                let opened = sess
+                    .open_options()
+                    .open_buffer(tagged)
+                    .expect("open tagged leaf");
+                let mut stream = opened
+                    .scan()
+                    .expect("scan")
+                    .into_array_stream()
+                    .expect("stream");
+                stream.try_next().await.expect("next").expect("chunk")
+            }
+        };
+
+        // 1. Async concurrent cold misses: pause leader inside `try_get_or_insert_flat_dict_async`
+        //    so all 7 followers deterministically arrive while the leader is in-flight.
+        let file_cache = Arc::new(ImmutableFileCache::new(64 * 1024 * 1024, None));
+        let pause = crate::storage::file_cache::TestFlightPause::new();
+        file_cache.set_flat_dict_pause(Some(Arc::clone(&pause)));
+
+        let attempt = VortexAttemptContext::new();
+        let pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+        attempt.bind(
+            None,
+            Some(Arc::clone(&pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+        );
+        let fc_cache = Arc::new(FrontCodedDictCache::new(
+            Arc::clone(&file_cache),
+            Arc::clone(&attempt),
+            Arc::new(RwLock::new(HashMap::new())),
+        ));
+        let tagged_async = serialize_tagged("tenant/single_flight_async.vortex", 71).await;
+
+        let leader = tokio::spawn({
+            let cache = Arc::clone(&fc_cache);
+            let arr = tagged_async.clone();
+            let sess = session.clone();
+            async move { cache.decode_front_coded_async(arr, &sess).await }
+        });
+        pause.wait_leader_entered().await;
+
+        let mut followers = Vec::new();
+        for _ in 0..7 {
+            let cache = Arc::clone(&fc_cache);
+            let arr = tagged_async.clone();
+            let sess = session.clone();
+            followers.push(tokio::spawn(async move {
+                cache.decode_front_coded_async(arr, &sess).await
+            }));
+        }
+        // Yield briefly so followers enter `acquire_cold_flight_async` and park
+        // on the single-flight slot before the leader completes.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        // While the leader is paused, only the leader has run `estimate_cold_miss`.
+        assert_eq!(
+            file_cache.dict_hot_path_stats().prefix_scans,
+            1,
+            "followers must wait on cold single-flight before prefix scanning"
+        );
+
+        pause.release();
+        file_cache.set_flat_dict_pause(None);
+
+        let leader_arr = leader
+            .await
+            .expect("leader join")
+            .expect("leader decode succeeds");
+        for f in followers {
+            let arr = f
+                .await
+                .expect("follower join")
+                .expect("follower decode succeeds");
+            assert_eq!(arr.len(), raw_strs.len());
+        }
+        assert_eq!(leader_arr.len(), raw_strs.len());
+
+        let async_stats = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            async_stats.prefix_scans, 1,
+            "concurrent async cold misses must prefix-scan exactly once"
+        );
+        assert_eq!(
+            async_stats.flat_dict_builds, 1,
+            "concurrent async cold misses must build FlatDict exactly once"
+        );
+
+        // 2. Sync concurrent cold misses via `decode_front_coded`.
+        let sync_pause = crate::storage::file_cache::TestFlightPause::new();
+        file_cache.set_flat_dict_pause(Some(Arc::clone(&sync_pause)));
+        let tagged_sync = serialize_tagged("tenant/single_flight_sync.vortex", 72).await;
+
+        let sync_leader = tokio::task::spawn_blocking({
+            let cache = Arc::clone(&fc_cache);
+            let arr = tagged_sync.clone();
+            let sess = session.clone();
+            move || {
+                let mut ctx = sess.create_execution_ctx();
+                cache.decode_front_coded(arr, &mut ctx)
+            }
+        });
+        sync_pause.wait_leader_entered().await;
+
+        let mut sync_followers = Vec::new();
+        for _ in 0..3 {
+            let cache = Arc::clone(&fc_cache);
+            let arr = tagged_sync.clone();
+            let sess = session.clone();
+            sync_followers.push(tokio::task::spawn_blocking(move || {
+                let mut ctx = sess.create_execution_ctx();
+                cache.decode_front_coded(arr, &mut ctx)
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        assert_eq!(
+            file_cache.dict_hot_path_stats().prefix_scans,
+            2,
+            "sync followers must wait on cold single-flight before prefix scanning"
+        );
+
+        sync_pause.release();
+        file_cache.set_flat_dict_pause(None);
+
+        let sync_leader_arr = sync_leader
+            .await
+            .expect("sync leader join")
+            .expect("sync leader decode succeeds");
+        assert_eq!(sync_leader_arr.len(), raw_strs.len());
+        for f in sync_followers {
+            let arr = f
+                .await
+                .expect("sync follower join")
+                .expect("sync follower decode succeeds");
+            assert_eq!(arr.len(), raw_strs.len());
+        }
+
+        let final_stats = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            final_stats.prefix_scans, 2,
+            "concurrent sync cold misses must prefix-scan exactly once"
+        );
+        assert_eq!(
+            final_stats.flat_dict_builds, 2,
+            "concurrent sync cold misses must build FlatDict exactly once"
+        );
     }
 }

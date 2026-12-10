@@ -1732,11 +1732,10 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
     // Profitability & scalar-key selection gate (`second_read_pays`): feed
     // scan statistics (row count, per-column NDV, null counts, byte widths),
     // retention bound (`LIMIT + OFFSET`), and filter presence into the cost
-    // model. Declines all-fixed-width shapes (e.g., Q40/Q41), low-cardinality
-    // scalar keys, and uncosted/unprofitable distributions cleanly back to
-    // parallel `VortexAggregateExec`, while admitting high-cardinality
-    // `FixedPlusStr` shapes (e.g., Q16 `UserID + SearchPhrase`) when statistics
-    // show Pass-1 singleton elimination pays for the second scan.
+    // model. Declines all-fixed-width shapes (e.g., Q40/Q41), single-varlen
+    // `FixedPlusStr` shapes (e.g., Q14/Q16), low-cardinality scalar keys, and
+    // uncosted/unprofitable distributions cleanly back to parallel
+    // `VortexAggregateExec`.
     let scan_stats = leaf.file_scan_config.statistics();
     let estimated_rows = scan_stats.num_rows.get_value().copied();
     let avg_row_bytes = estimated_rows.and_then(|rows| {
@@ -1913,10 +1912,10 @@ fn try_fuse_ordered_top_k_scan(
     // the output carries wide payload columns (`output_col_count > sort_col_count + 1`,
     // e.g. Q23 `SELECT *`), at least one genuinely deferred payload column that
     // is neither a sort key nor already read by the pushed filter predicate, or
-    // a numeric/temporal leading sort key eligible for ZoneWalk bound pruning /
-    // large-scan late string materialization (e.g. Q24/Q26 `ORDER BY EventTime`).
-    // Ineligible narrow shapes (e.g. Q25 `ORDER BY SearchPhrase`, or tiny
-    // single-file unindexed scans) stay on DataFusion's vectorized `SortExec`.
+    // a numeric/temporal leading sort key with proven exact sort-key bounds
+    // making the scan bound-prunable (ZoneWalk / exact per-granule or per-file
+    // min/max statistics). Narrow queries without deferred payload or proven
+    // pruning bounds stay on DataFusion's vectorized `SortExec`.
     if raw_out_indices.len() <= raw_lex_ordering.len() + 1 {
         let pred_col_names: std::collections::HashSet<String> = leaf
             .vortex_source
@@ -1941,7 +1940,6 @@ fn try_fuse_ordered_top_k_scan(
             &leaf.file_scan_config,
             &leaf.raw_schema,
             &raw_lex_ordering[0],
-            skip.saturating_add(fetch),
         );
         if !has_deferred_payload && !has_numeric_advantage {
             return None;
@@ -1990,15 +1988,14 @@ const fn is_numeric_orderable_top_k_key(dt: &DataType) -> bool {
 }
 
 /// Returns `true` when a narrow ordered Top-K scan with a numeric/temporal
-/// leading sort key benefits from [`VortexTopKScanExec`] (either via Option-A
-/// ZoneWalk granule pruning on at least one unsliced part, or across multi-file
-/// / large scans where Phase-1 numeric filtering avoids materializing losing
-/// string payload rows into DataFusion `SortExec`).
+/// leading sort key has proven exact sort-key bounds making the scan
+/// bound-prunable in [`VortexTopKScanExec`] (either via Option-A ZoneWalk /
+/// exact multi-granule [`PreparedFileIndex`] bounds on at least one unsliced
+/// file, or exact per-file min/max statistics across multiple unsliced files).
 fn has_narrow_numeric_top_k_advantage(
     file_scan_config: &FileScanConfig,
     raw_schema: &SchemaRef,
     leading_sort: &PhysicalSortExpr,
-    heap_limit: usize,
 ) -> bool {
     let Some(leading_col) = (leading_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
     else {
@@ -2017,7 +2014,7 @@ fn has_narrow_numeric_top_k_advantage(
         .get("PARQUET:field_id")
         .and_then(|raw| raw.parse::<u32>().ok())
     {
-        let zone_walk_eligible = file_scan_config
+        let evidence_prunable = file_scan_config
             .file_groups
             .iter()
             .flat_map(|g| g.files().iter())
@@ -2031,7 +2028,7 @@ fn has_narrow_numeric_top_k_advantage(
                         .extensions
                         .get::<super::top_k_scan::PartSortEvidence>()
                         .is_some_and(|ev| {
-                            matches!(
+                            if matches!(
                                 super::top_k_scan::evaluate_part_zone_walk(
                                     ev,
                                     leading_field_id,
@@ -2039,24 +2036,72 @@ fn has_narrow_numeric_top_k_advantage(
                                     leading_sort.options,
                                 ),
                                 super::top_k_scan::ZoneWalkEligibility::Eligible { .. }
-                            )
+                            ) {
+                                return true;
+                            }
+                            ev.prepared_index.as_ref().is_some_and(|idx| {
+                                idx.columns
+                                    .iter()
+                                    .find(|c| c.col_id == leading_field_id)
+                                    .is_some_and(|col| {
+                                        col.granules.len() > 1
+                                            && col.granules.iter().all(|g| g.exact)
+                                    })
+                            })
                         })
             });
-        if zone_walk_eligible {
+        if evidence_prunable {
             return true;
         }
     }
 
-    let total_files: usize = file_scan_config
+    // Check whether multiple unsliced files carry exact per-file leading-key
+    // bounds (`min_value` for ASC, `max_value` for DESC, plus exact null count
+    // when `NULLS FIRST` on a nullable column) so the scan is bound-prunable.
+    let Ok(file_col_idx) = file_scan_config
+        .file_schema()
+        .index_of(leading_field.name())
+    else {
+        return false;
+    };
+    let exact_bounded_files = file_scan_config
         .file_groups
         .iter()
-        .map(|g| g.files().len())
-        .sum();
-    if total_files > 1 {
-        return true;
-    }
-    let est_rows = file_scan_config.statistics().num_rows.get_value().copied();
-    est_rows.is_some_and(|rows| rows >= 4_096 && rows > heap_limit.saturating_mul(16))
+        .flat_map(|g| g.files().iter())
+        .filter(|file| {
+            file.range.is_none()
+                && file
+                    .extensions
+                    .get::<vortex_datafusion::VortexAccessPlan>()
+                    .is_none()
+                && file.statistics.as_ref().is_some_and(|stats| {
+                    stats
+                        .column_statistics
+                        .get(file_col_idx)
+                        .is_some_and(|col_stat| {
+                            let bound_exact = if leading_sort.options.descending {
+                                matches!(
+                                    col_stat.max_value,
+                                    datafusion::common::stats::Precision::Exact(_)
+                                )
+                            } else {
+                                matches!(
+                                    col_stat.min_value,
+                                    datafusion::common::stats::Precision::Exact(_)
+                                )
+                            };
+                            let null_ok = !leading_sort.options.nulls_first
+                                || !leading_field.is_nullable()
+                                || matches!(
+                                    col_stat.null_count,
+                                    datafusion::common::stats::Precision::Exact(_)
+                                );
+                            bound_exact && null_ok
+                        })
+                })
+        })
+        .count();
+    exact_bounded_files > 1
 }
 
 // ---------------------------------------------------------------------------
@@ -2713,19 +2758,24 @@ mod tests {
         );
     }
 
-    /// Proves narrow ordered Top-K admission for numeric/temporal leading sort
-    /// keys:
-    /// - Multi-file Q24 (`ORDER BY event_time LIMIT 2`) and Q26
-    ///   (`ORDER BY event_time, search_phrase LIMIT 2`) admit
-    ///   [`VortexTopKScanExec`] and match DataFusion baseline bit-for-bit.
+    /// Proves narrow ordered Top-K admission requires proven exact sort-key
+    /// bounds (not merely `total_files > 1`):
+    /// - Multi-file Q24/Q26 WITHOUT exact sort-key bounds decline
+    ///   [`VortexTopKScanExec`] and stay on DataFusion's `SortExec`.
+    /// - Multi-file Q24/Q26 WITH exact per-file sort-key bounds admit
+    ///   [`VortexTopKScanExec`] and match DataFusion baseline.
     /// - Multi-file Q25 (`ORDER BY search_phrase LIMIT 2`, leading key `Utf8`)
-    ///   still declines [`VortexTopKScanExec`].
+    ///   declines [`VortexTopKScanExec`] even when bounds exist.
     #[tokio::test]
-    async fn narrow_numeric_top_k_admits_multi_file_q24_q26_and_declines_q25() {
+    async fn narrow_numeric_top_k_requires_exact_sort_key_bounds() {
         use arrow::compute::concat_batches;
+        use datafusion::common::ScalarValue;
+        use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
+        use datafusion::common::tree_node::{Transformed, TreeNode};
         use datafusion::datasource::listing::{
             ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
         };
+        use datafusion::datasource::memory::DataSourceExec;
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
         use datafusion::physical_plan::collect;
         use datafusion::prelude::SessionConfig;
@@ -2743,6 +2793,93 @@ mod tests {
                 return true;
             }
             plan.children().into_iter().any(contains_top_k)
+        }
+
+        fn attach_exact_event_time_bounds(
+            plan: Arc<dyn ExecutionPlan>,
+            bounds: &[(i64, i64)],
+        ) -> Arc<dyn ExecutionPlan> {
+            plan.transform_up(|node| {
+                let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let mut next_cfg = fsc.clone();
+                let mut file_i = 0_usize;
+                next_cfg.file_groups = next_cfg
+                    .file_groups
+                    .into_iter()
+                    .map(|group| {
+                        let files = group
+                            .into_inner()
+                            .into_iter()
+                            .map(|mut file| {
+                                let (lo, hi) = bounds[file_i % bounds.len()];
+                                file_i += 1;
+                                let stats = Statistics {
+                                    num_rows: Precision::Exact(3),
+                                    total_byte_size: Precision::Absent,
+                                    column_statistics: vec![
+                                        ColumnStatistics {
+                                            null_count: Precision::Exact(0),
+                                            min_value: Precision::Exact(ScalarValue::Int64(Some(
+                                                lo,
+                                            ))),
+                                            max_value: Precision::Exact(ScalarValue::Int64(Some(
+                                                hi,
+                                            ))),
+                                            ..ColumnStatistics::new_unknown()
+                                        },
+                                        ColumnStatistics::new_unknown(),
+                                    ],
+                                };
+                                file.statistics = Some(Arc::new(stats));
+                                file
+                            })
+                            .collect();
+                        datafusion::datasource::physical_plan::FileGroup::new(files)
+                    })
+                    .collect();
+                Ok(Transformed::yes(Arc::new(DataSourceExec::new(Arc::new(
+                    next_cfg,
+                )))))
+            })
+            .expect("transform")
+            .data
+        }
+
+        fn strip_file_statistics(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+            plan.transform_up(|node| {
+                let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let mut next_cfg = fsc.clone();
+                next_cfg.file_groups = next_cfg
+                    .file_groups
+                    .into_iter()
+                    .map(|group| {
+                        let files = group
+                            .into_inner()
+                            .into_iter()
+                            .map(|mut file| {
+                                file.statistics = None;
+                                file
+                            })
+                            .collect();
+                        datafusion::datasource::physical_plan::FileGroup::new(files)
+                    })
+                    .collect();
+                Ok(Transformed::yes(Arc::new(DataSourceExec::new(Arc::new(
+                    next_cfg,
+                )))))
+            })
+            .expect("transform")
+            .data
         }
 
         let schema = Arc::new(Schema::new(vec![
@@ -2806,6 +2943,40 @@ mod tests {
         let table = Arc::new(ListingTable::try_new(table_cfg).expect("listing table"));
         ctx.register_table("t", table).expect("register");
 
+        // 1. Without exact sort-key bounds (even with `total_files > 1`),
+        //    narrow Q24/Q26/Q25 all decline.
+        for (label, sql) in [
+            (
+                "Q24_unbounded",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time LIMIT 2",
+            ),
+            (
+                "Q26_unbounded",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time, search_phrase LIMIT 2",
+            ),
+            (
+                "Q25_unbounded",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY search_phrase LIMIT 2",
+            ),
+        ] {
+            let plan = strip_file_statistics(
+                ctx.sql(sql)
+                    .await
+                    .expect("sql")
+                    .create_physical_plan()
+                    .await
+                    .expect("plan"),
+            );
+            let fused = fuse_vortex_plans(plan);
+            assert!(
+                !contains_top_k(&fused),
+                "{label}: narrow Top-K without exact bounds must NOT admit VortexTopKScanExec"
+            );
+        }
+
+        // 2. With exact sort-key bounds, Q24 and Q26 admit VortexTopKScanExec
+        //    and match baseline; Q25 (Utf8 leading key) still declines.
+        let file_bounds = [(10_i64, 30_i64), (5_i64, 40_i64)];
         for (label, sql, expect_admitted) in [
             (
                 "Q24",
@@ -2830,13 +3001,15 @@ mod tests {
                 .create_physical_plan()
                 .await
                 .expect("plan");
-            let plan_for_fuse = ctx
-                .sql(sql)
-                .await
-                .expect("sql")
-                .create_physical_plan()
-                .await
-                .expect("plan");
+            let plan_for_fuse = attach_exact_event_time_bounds(
+                ctx.sql(sql)
+                    .await
+                    .expect("sql")
+                    .create_physical_plan()
+                    .await
+                    .expect("plan"),
+                &file_bounds,
+            );
             let fused = fuse_vortex_plans(plan_for_fuse);
             assert_eq!(
                 contains_top_k(&fused),
@@ -2849,7 +3022,6 @@ mod tests {
             let fused_batches = collect(fused, ctx.task_ctx()).await.expect("fused");
             let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
             let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
-            // On Q24 (ties on event_time=20), verify exact multiset; on Q26/Q25, exact order.
             if label == "Q24" {
                 let mut base_vals: Vec<&str> = base_cat
                     .column(0)

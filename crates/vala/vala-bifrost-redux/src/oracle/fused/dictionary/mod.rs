@@ -31,7 +31,7 @@ use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex::mask::Mask;
 use vortex_datafusion::VortexScanBatch;
 
-use self::countwalk::{DictGroupAccumulator, DictValuesSlice};
+use self::countwalk::{CompactFingerprintCollector, DictGroupAccumulator, DictValuesSlice};
 use self::front_light::{CodeTileScratch, SliceCodeCounter, count_prepared_dict_codes};
 use crate::storage::file_cache::extract_retained_flat_dict;
 
@@ -209,11 +209,206 @@ impl RetainedDictState {
         Ok(())
     }
 
+    /// Flushes any accumulated live codes and `NULL` counts for the currently
+    /// bound dictionary directly into `collector` as compact 24-byte
+    /// fingerprint-count records without worker-local string interning,
+    /// clearing ONLY touched slots afterward.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, memory-pool reservation refusal, or dictionary
+    /// bounds errors from
+    /// [`CompactFingerprintCollector::consume_live_codes_with_reservation`].
+    pub(crate) fn flush_compact(
+        &mut self,
+        collector: &mut CompactFingerprintCollector,
+        scratch: &CodeTileScratch,
+        cancel: Option<&CancellationToken>,
+        reservation: &mut crate::oracle::fused::memory::FusedReservation,
+    ) -> DataFusionResult<()> {
+        if !self.counter.has_pending() {
+            return Ok(());
+        }
+        let Some(bound) = self.bound.as_ref() else {
+            self.counter.clear_touched();
+            return Ok(());
+        };
+        let reg_growth = collector
+            .registry_growth_bytes(1)
+            .saturating_add(bound.dict_slice.owned_heap_bytes());
+        let external_bytes = scratch
+            .reserved_bytes()
+            .saturating_add(self.allocated_bytes());
+        let target = external_bytes
+            .saturating_add(collector.allocated_bytes())
+            .saturating_add(reg_growth);
+        reservation.sync(target)?;
+
+        collector.consume_live_codes_with_reservation(
+            bound.dict_slice.clone(),
+            &self.counter,
+            cancel,
+            Some((reservation, external_bytes)),
+        )?;
+        self.counter.clear_touched();
+        #[cfg(test)]
+        {
+            self.flush_count = self.flush_count.saturating_add(1);
+        }
+        reservation.sync(
+            scratch
+                .reserved_bytes()
+                .saturating_add(collector.allocated_bytes())
+                .saturating_add(self.allocated_bytes()),
+        )?;
+        Ok(())
+    }
+
     /// Releases the bound dictionary handle after flushing so pinned dictionary
     /// buffers do not outlive the scan worker.
     pub(crate) fn unbind(&mut self) {
         self.counter.clear_touched();
         self.bound = None;
+    }
+}
+
+/// Target sink for [`consume_dict_scan_batch_inner`], sharing Pass-1 Vortex
+/// wrapper peeling and prepared tile counting across both generic and compact
+/// Top-K execution paths.
+enum DictBatchTarget<'a> {
+    /// Generic worker-local dictionary group accumulator.
+    Generic(&'a mut DictGroupAccumulator),
+    /// Compact fingerprint-count collector bypassing worker-local string
+    /// interning for single-dictionary `COUNT(*)` / `COUNT(col)` Top-K queries.
+    Compact(&'a mut CompactFingerprintCollector),
+}
+
+impl DictBatchTarget<'_> {
+    /// Returns exact live heap bytes owned by the target sink.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Generic(acc) => acc.allocated_bytes(),
+            Self::Compact(collector) => collector.allocated_bytes(),
+        }
+    }
+
+    /// Returns whether the target tracks `MIN`/`MAX` extremums.
+    #[inline]
+    fn has_extremum(&self) -> bool {
+        match self {
+            Self::Generic(acc) => acc.has_extremum(),
+            Self::Compact(_) => false,
+        }
+    }
+
+    /// Estimates worst-case growth for consuming a fallback Arrow column.
+    #[inline]
+    fn estimate_arrow_growth(&self, col: &arrow::array::ArrayRef) -> usize {
+        match self {
+            Self::Generic(acc) => acc.estimate_arrow_growth(col),
+            Self::Compact(collector) => collector.estimate_arrow_growth(col),
+        }
+    }
+
+    /// Flushes `dict_state` into this sink.
+    fn flush_state(
+        &mut self,
+        dict_state: &mut RetainedDictState,
+        scratch: &CodeTileScratch,
+        ctx: &DictFlushCtx<'_>,
+        reservation: &mut crate::oracle::fused::memory::FusedReservation,
+    ) -> DataFusionResult<()> {
+        match self {
+            Self::Generic(acc) => dict_state.flush(acc, scratch, ctx, reservation),
+            Self::Compact(collector) => {
+                dict_state.flush_compact(collector, scratch, ctx.cancel, reservation)
+            }
+        }
+    }
+
+    /// Consumes a fallback Arrow column into this sink.
+    fn consume_fallback_arrow(
+        &mut self,
+        col: &arrow::array::ArrayRef,
+        ancestor_mask: Option<&Mask>,
+        ctx: &DictFlushCtx<'_>,
+        pre_admit: Option<(&mut crate::oracle::fused::memory::FusedReservation, usize)>,
+    ) -> DataFusionResult<()> {
+        match self {
+            Self::Generic(acc) => {
+                acc.consume_fallback_arrow_with_reservation(col, ancestor_mask, ctx, pre_admit)
+            }
+            Self::Compact(collector) => collector.consume_fallback_arrow_with_reservation(
+                col,
+                ancestor_mask,
+                ctx,
+                pre_admit,
+            ),
+        }
+    }
+}
+
+/// Borrowed execution context for [`consume_dict_scan_batch_compact`].
+pub(crate) struct CompactDictScanBatchCtx<'a> {
+    /// Column index into the raw `DataSourceExec` output schema.
+    pub(crate) source_scan_col: usize,
+    /// Arrow field metadata for `source_scan_col`.
+    pub(crate) source_field: &'a FieldRef,
+    /// Target worker-local compact fingerprint-count collector.
+    pub(crate) collector: &'a mut CompactFingerprintCollector,
+    /// Reusable `<= 1,024`-code tile scratch buffer.
+    pub(crate) scratch: &'a mut CodeTileScratch,
+    /// Worker-retained `(cnt, touched)` dictionary counter state across spans.
+    pub(crate) dict_state: &'a mut RetainedDictState,
+    /// Vortex execution context.
+    pub(crate) ctx: &'a mut ExecutionCtx,
+    /// Optional cancellation token checked across spans and tiles.
+    pub(crate) cancel: Option<&'a CancellationToken>,
+    /// Optional REQ-011 work-diagnostic counters.
+    pub(crate) work_diag: Option<&'a DictWorkDiagnosticCounts>,
+    /// Query-owned memory reservation charged BEFORE allocating temporary
+    /// countwalk buffers, dictionary entries, or partition growth.
+    pub(crate) reservation: &'a mut crate::oracle::fused::memory::FusedReservation,
+}
+
+/// Internal borrowed execution context shared by [`consume_dict_scan_batch`]
+/// and [`consume_dict_scan_batch_compact`].
+struct InnerScanBatchCtx<'a> {
+    /// Column index into the raw `DataSourceExec` output schema.
+    source_scan_col: usize,
+    /// Arrow field metadata for `source_scan_col`.
+    source_field: &'a FieldRef,
+    /// Optional single-column `GROUP BY` transform rewritten to `Column(0)`.
+    key_expr: Option<&'a Arc<dyn PhysicalExpr>>,
+    /// Target sink (generic accumulator or compact collector).
+    target: DictBatchTarget<'a>,
+    /// Reusable `<= 1,024`-code tile scratch buffer.
+    scratch: &'a mut CodeTileScratch,
+    /// Worker-retained `(cnt, touched)` dictionary counter state across spans.
+    dict_state: &'a mut RetainedDictState,
+    /// Vortex execution context.
+    ctx: &'a mut ExecutionCtx,
+    /// Optional cancellation token checked across spans and tiles.
+    cancel: Option<&'a CancellationToken>,
+    /// Optional REQ-011 work-diagnostic counters.
+    work_diag: Option<&'a DictWorkDiagnosticCounts>,
+    /// Query-owned memory reservation.
+    reservation: &'a mut crate::oracle::fused::memory::FusedReservation,
+}
+
+impl InnerScanBatchCtx<'_> {
+    /// Syncs the query-owned reservation to the current live scratch,
+    /// retained counter, and target sink bytes plus `extra_bytes` of
+    /// pre-admitted headroom.
+    fn sync_reservation(&mut self, extra_bytes: usize) -> DataFusionResult<()> {
+        let target = self
+            .scratch
+            .reserved_bytes()
+            .saturating_add(self.dict_state.allocated_bytes())
+            .saturating_add(self.target.allocated_bytes())
+            .saturating_add(extra_bytes);
+        self.reservation.sync(target)
     }
 }
 
@@ -240,26 +435,6 @@ pub(crate) struct DictScanBatchCtx<'a> {
     /// Query-owned memory reservation charged BEFORE allocating temporary
     /// countwalk buffers, dictionary entries, or key-arena growth.
     pub(crate) reservation: &'a mut crate::oracle::fused::memory::FusedReservation,
-}
-
-impl DictScanBatchCtx<'_> {
-    /// Syncs the query-owned reservation to the current live scratch,
-    /// retained counter, and accumulator bytes plus `extra_bytes` of
-    /// pre-admitted headroom.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
-    /// cannot admit the requested byte total.
-    fn sync_reservation(&mut self, extra_bytes: usize) -> DataFusionResult<()> {
-        let target = self
-            .scratch
-            .reserved_bytes()
-            .saturating_add(self.dict_state.allocated_bytes())
-            .saturating_add(self.acc.allocated_bytes())
-            .saturating_add(extra_bytes);
-        self.reservation.sync(target)
-    }
 }
 
 /// Checks `cancel` and returns a cancellation execution error if triggered.
@@ -420,6 +595,56 @@ pub(crate) fn consume_dict_scan_batch(
     batch: VortexScanBatch,
     scan_ctx: &mut DictScanBatchCtx<'_>,
 ) -> DataFusionResult<()> {
+    let mut inner = InnerScanBatchCtx {
+        source_scan_col: scan_ctx.source_scan_col,
+        source_field: scan_ctx.source_field,
+        key_expr: scan_ctx.key_expr,
+        target: DictBatchTarget::Generic(scan_ctx.acc),
+        scratch: scan_ctx.scratch,
+        dict_state: scan_ctx.dict_state,
+        ctx: scan_ctx.ctx,
+        cancel: scan_ctx.cancel,
+        work_diag: scan_ctx.work_diag,
+        reservation: scan_ctx.reservation,
+    };
+    consume_dict_scan_batch_inner(batch, &mut inner)
+}
+
+/// Consumes one [`VortexScanBatch`] into `scan_ctx.collector` using the compact
+/// fingerprint-count Top-K path, sharing Pass-1 wrapper peeling, ancestor
+/// validity preservation, and prepared code-tile counting with
+/// [`consume_dict_scan_batch`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation,
+/// [`DataFusionError::ResourcesExhausted`] on memory-pool refusal, or
+/// propagates any Vortex decoding or Arrow conversion error.
+pub(crate) fn consume_dict_scan_batch_compact(
+    batch: VortexScanBatch,
+    scan_ctx: &mut CompactDictScanBatchCtx<'_>,
+) -> DataFusionResult<()> {
+    let mut inner = InnerScanBatchCtx {
+        source_scan_col: scan_ctx.source_scan_col,
+        source_field: scan_ctx.source_field,
+        key_expr: None,
+        target: DictBatchTarget::Compact(scan_ctx.collector),
+        scratch: scan_ctx.scratch,
+        dict_state: scan_ctx.dict_state,
+        ctx: scan_ctx.ctx,
+        cancel: scan_ctx.cancel,
+        work_diag: scan_ctx.work_diag,
+        reservation: scan_ctx.reservation,
+    };
+    consume_dict_scan_batch_inner(batch, &mut inner)
+}
+
+/// Shared implementation for [`consume_dict_scan_batch`] and
+/// [`consume_dict_scan_batch_compact`].
+fn consume_dict_scan_batch_inner(
+    batch: VortexScanBatch,
+    scan_ctx: &mut InnerScanBatchCtx<'_>,
+) -> DataFusionResult<()> {
     check_cancelled(scan_ctx.cancel)?;
     match batch {
         VortexScanBatch::Arrow(rb) => {
@@ -433,13 +658,13 @@ pub(crate) fn consume_dict_scan_batch(
             } else {
                 0
             };
-            let ext_scratch = if scan_ctx.acc.has_extremum() {
+            let ext_scratch = if scan_ctx.target.has_extremum() {
                 col_bytes
             } else {
                 0
             };
             let fallback_headroom = scan_ctx
-                .acc
+                .target
                 .estimate_arrow_growth(col)
                 .saturating_add(expr_scratch)
                 .saturating_add(ext_scratch);
@@ -454,7 +679,7 @@ pub(crate) fn consume_dict_scan_batch(
                 work_diag: scan_ctx.work_diag,
                 cancel: scan_ctx.cancel,
             };
-            let res = scan_ctx.acc.consume_fallback_arrow_with_reservation(
+            let res = scan_ctx.target.consume_fallback_arrow(
                 col,
                 None,
                 &flush_ctx,
@@ -523,8 +748,8 @@ pub(crate) fn consume_dict_scan_batch(
 
                         let bound_ready = if fast_same_dict {
                             if scan_ctx.dict_state.counter.would_overflow_span(span_len) {
-                                scan_ctx.dict_state.flush(
-                                    scan_ctx.acc,
+                                scan_ctx.target.flush_state(
+                                    scan_ctx.dict_state,
                                     scan_ctx.scratch,
                                     &DictFlushCtx {
                                         source_field: scan_ctx.source_field,
@@ -549,8 +774,8 @@ pub(crate) fn consume_dict_scan_batch(
                                         b.values_ref = values;
                                     }
                                     if scan_ctx.dict_state.counter.would_overflow_span(span_len) {
-                                        scan_ctx.dict_state.flush(
-                                            scan_ctx.acc,
+                                        scan_ctx.target.flush_state(
+                                            scan_ctx.dict_state,
                                             scan_ctx.scratch,
                                             &DictFlushCtx {
                                                 source_field: scan_ctx.source_field,
@@ -565,8 +790,8 @@ pub(crate) fn consume_dict_scan_batch(
                                     // Flush the previous dictionary's touched codes
                                     // and clear ONLY touched slots before binding
                                     // the new dictionary.
-                                    scan_ctx.dict_state.flush(
-                                        scan_ctx.acc,
+                                    scan_ctx.target.flush_state(
+                                        scan_ctx.dict_state,
                                         scan_ctx.scratch,
                                         &DictFlushCtx {
                                             source_field: scan_ctx.source_field,
@@ -680,7 +905,7 @@ pub(crate) fn consume_dict_scan_batch(
                     } else {
                         0
                     };
-                    let ext_scratch = if scan_ctx.acc.has_extremum() {
+                    let ext_scratch = if scan_ctx.target.has_extremum() {
                         arr_bytes
                     } else {
                         0
@@ -691,7 +916,7 @@ pub(crate) fn consume_dict_scan_batch(
                         0
                     };
                     let fallback_headroom = arr_bytes
-                        .saturating_add(scan_ctx.acc.estimate_arrow_growth(&arrow_arr))
+                        .saturating_add(scan_ctx.target.estimate_arrow_growth(&arrow_arr))
                         .saturating_add(expr_scratch)
                         .saturating_add(ext_scratch)
                         .saturating_add(mask_scratch);
@@ -707,7 +932,7 @@ pub(crate) fn consume_dict_scan_batch(
                         work_diag: scan_ctx.work_diag,
                         cancel: scan_ctx.cancel,
                     };
-                    scan_ctx.acc.consume_fallback_arrow_with_reservation(
+                    scan_ctx.target.consume_fallback_arrow(
                         &arrow_arr,
                         ancestor_mask.as_ref(),
                         &flush_ctx,

@@ -36,8 +36,12 @@ pub(crate) struct MergeScratch<K: GroupKey> {
     pub(crate) row_scratch: Vec<AccSlot>,
     /// Reusable 1-pass radix sub-bucket flushed buffers (`clear()`ed per partition).
     pub(crate) sb_flushed: Vec<FlushedPart<K>>,
+    /// Reusable 1-pass radix sub-bucket flushed key hashes aligned with [`Self::sb_flushed`].
+    pub(crate) sb_flushed_hashes: Vec<Vec<u64>>,
     /// Reusable 1-pass radix sub-bucket scatter buffers (`clear()`ed per partition).
     pub(crate) sb_scattered: Vec<PartitionScatter<K>>,
+    /// Reusable 1-pass radix sub-bucket scatter key hashes aligned with [`Self::sb_scattered`].
+    pub(crate) sb_scattered_hashes: Vec<Vec<u64>>,
 }
 
 impl<K: GroupKey> MergeScratch<K> {
@@ -47,36 +51,59 @@ impl<K: GroupKey> MergeScratch<K> {
             sb_indices: Vec::new(),
             row_scratch: Vec::with_capacity(num_aggs),
             sb_flushed: Vec::new(),
+            sb_flushed_hashes: Vec::new(),
             sb_scattered: Vec::new(),
+            sb_scattered_hashes: Vec::new(),
         }
     }
 
-    /// Clears and sizes `sb_flushed` and `sb_scattered` to `num_buckets` while
-    /// preserving all inner vector capacities across partitions.
+    /// Clears and sizes `sb_flushed`, `sb_flushed_hashes`, `sb_scattered`, and
+    /// `sb_scattered_hashes` to `num_buckets` while preserving all inner vector
+    /// capacities across partitions.
     pub(crate) fn prepare_sb_buffers(&mut self, num_buckets: usize, scatter_spec: &ScatterSpec) {
         for fl in &mut self.sb_flushed {
             fl.clear();
         }
+        for fh in &mut self.sb_flushed_hashes {
+            fh.clear();
+        }
         for sp in &mut self.sb_scattered {
             sp.clear();
         }
+        for sh in &mut self.sb_scattered_hashes {
+            sh.clear();
+        }
         self.sb_flushed.truncate(num_buckets);
+        self.sb_flushed_hashes.truncate(num_buckets);
         self.sb_scattered.truncate(num_buckets);
+        self.sb_scattered_hashes.truncate(num_buckets);
         while self.sb_flushed.len() < num_buckets {
             self.sb_flushed.push(FlushedPart {
                 keys: Vec::new(),
                 accs: Vec::new(),
             });
         }
+        while self.sb_flushed_hashes.len() < num_buckets {
+            self.sb_flushed_hashes.push(Vec::new());
+        }
         while self.sb_scattered.len() < num_buckets {
             self.sb_scattered.push(PartitionScatter::new(scatter_spec));
+        }
+        while self.sb_scattered_hashes.len() < num_buckets {
+            self.sb_scattered_hashes.push(Vec::new());
         }
     }
 
     /// Returns heap bytes retained by all reusable scratch vectors (including
-    /// retained 1-pass sub-bucket capacities).
+    /// retained 1-pass sub-bucket capacities and carried hash vectors).
     #[inline]
     pub(crate) fn allocated_bytes(&self) -> usize {
+        let hash_bytes: usize = self
+            .sb_flushed_hashes
+            .iter()
+            .chain(self.sb_scattered_hashes.iter())
+            .map(|v| v.capacity().saturating_mul(size_of::<u64>()))
+            .sum();
         self.sb_indices
             .capacity()
             .saturating_add(
@@ -85,6 +112,7 @@ impl<K: GroupKey> MergeScratch<K> {
                     .saturating_mul(size_of::<AccSlot>()),
             )
             .saturating_add(estimate_sb_bytes(&self.sb_flushed, &self.sb_scattered))
+            .saturating_add(hash_bytes)
     }
 }
 
@@ -94,12 +122,16 @@ pub(crate) struct MergeTable<K: GroupKey> {
     pub(crate) table: FlatTagTable<u32>,
     /// Dense group keys indexed by group slot.
     pub(crate) keys: Vec<K>,
-    /// Cached 64-bit hashes indexed by group slot (populated only when `K::STORES_HASH`).
+    /// Cached canonical 64-bit hashes indexed by group slot so table growth
+    /// and rehash never recompute key hashes.
     pub(crate) hashes: Vec<u64>,
     /// Compact word-packed accumulators (`keys.len() * word_layout.stride`).
     pub(crate) acc_words: Vec<u64>,
     /// Word layout mapping each aggregate to its 1-word (8 B) or 2-word (16 B) offset.
     pub(crate) word_layout: AccWordLayout,
+    /// Cached maximum `keys.len()` before any of `table`, `keys`, `hashes`, or
+    /// `acc_words` requires growth, avoiding per-row division and capacity checks.
+    fast_insert_limit: usize,
 }
 
 impl<K: GroupKey> MergeTable<K> {
@@ -111,7 +143,31 @@ impl<K: GroupKey> MergeTable<K> {
             hashes: Vec::new(),
             acc_words: Vec::new(),
             word_layout: AccWordLayout::new(aggs),
+            fast_insert_limit: 0,
         }
+    }
+
+    /// Recomputes [`Self::fast_insert_limit`] from current table and vector capacities.
+    #[inline]
+    fn compute_fast_insert_limit(&self) -> usize {
+        const GROUP_WIDTH: usize = 16;
+        const BYTES_PER_SLOT: usize = size_of::<u8>() + size_of::<u32>();
+        let cur_bytes = self.table.allocation_size();
+        let cap = cur_bytes.saturating_sub(GROUP_WIDTH) / BYTES_PER_SLOT;
+        let table_limit = if cap == 0 {
+            0
+        } else {
+            cap.saturating_sub(cap >> 2)
+        };
+        let acc_limit = self
+            .acc_words
+            .capacity()
+            .checked_div(self.word_layout.stride)
+            .unwrap_or(usize::MAX);
+        table_limit
+            .min(self.keys.capacity())
+            .min(self.hashes.capacity())
+            .min(acc_limit)
     }
 
     /// Estimates heap bytes required by [`Self::try_with_capacity`] so callers
@@ -121,11 +177,7 @@ impl<K: GroupKey> MergeTable<K> {
         let word_layout = AccWordLayout::new(aggs);
         let table_est = estimate_flat_tag_table_bytes(cap);
         let key_bytes = cap.saturating_mul(size_of::<K>());
-        let hash_bytes = if K::STORES_HASH {
-            cap.saturating_mul(size_of::<u64>())
-        } else {
-            0
-        };
+        let hash_bytes = cap.saturating_mul(size_of::<u64>());
         let acc_bytes = cap
             .saturating_mul(word_layout.stride)
             .saturating_mul(size_of::<u64>());
@@ -153,19 +205,54 @@ impl<K: GroupKey> MergeTable<K> {
         tracked.try_grow_to(base_bytes.saturating_add(est_bytes))?;
         let word_layout = AccWordLayout::new(aggs);
         let stride = word_layout.stride;
-        let table = Self {
+        let mut table = Self {
             table: FlatTagTable::with_capacity(cap),
             keys: Vec::with_capacity(cap),
-            hashes: if K::STORES_HASH {
-                Vec::with_capacity(cap)
-            } else {
-                Vec::new()
-            },
+            hashes: Vec::with_capacity(cap),
             acc_words: Vec::with_capacity(cap.saturating_mul(stride)),
             word_layout,
+            fast_insert_limit: 0,
         };
+        table.fast_insert_limit = table.compute_fast_insert_limit();
         tracked.sync(base_bytes.saturating_add(table.allocated_bytes()))?;
         Ok(table)
+    }
+
+    /// Best-effort initial pre-sizing of an empty reusable [`MergeTable`] for
+    /// `cap` groups before probing its first leaf bucket, eliminating
+    /// incremental doubling rehashes on high-cardinality leaves while falling
+    /// back gracefully to incremental growth under tight memory budgets.
+    pub(crate) fn try_reserve_initial(
+        &mut self,
+        cap: usize,
+        aggs: &[AggKind],
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) -> bool {
+        if cap == 0 || self.table.allocation_size() > 0 || !self.keys.is_empty() {
+            return false;
+        }
+        let est_bytes = Self::estimate_capacity_bytes(cap, aggs);
+        if tracked
+            .try_grow_to(base_bytes.saturating_add(est_bytes))
+            .is_err()
+        {
+            return false;
+        }
+        self.table = FlatTagTable::with_capacity(cap);
+        if self.keys.capacity() < cap {
+            self.keys.reserve_exact(cap);
+        }
+        if self.hashes.capacity() < cap {
+            self.hashes.reserve_exact(cap);
+        }
+        let acc_needed = cap.saturating_mul(self.word_layout.stride);
+        if self.acc_words.capacity() < acc_needed {
+            self.acc_words.reserve_exact(acc_needed);
+        }
+        self.fast_insert_limit = self.compute_fast_insert_limit();
+        let _ = tracked.sync(base_bytes.saturating_add(self.allocated_bytes()));
+        true
     }
 
     /// Clears all entries while retaining heap allocations for reuse across sub-buckets.
@@ -193,9 +280,7 @@ impl<K: GroupKey> MergeTable<K> {
     fn next_insert_peak_growth_bytes(&self) -> (usize, usize) {
         let table_peak = flat_tag_table_next_growth_peak(&self.table);
         let mut vec_growth = vec_growth_bytes_for(&self.keys, 1);
-        if K::STORES_HASH {
-            vec_growth = vec_growth.saturating_add(vec_growth_bytes_for(&self.hashes, 1));
-        }
+        vec_growth = vec_growth.saturating_add(vec_growth_bytes_for(&self.hashes, 1));
         vec_growth = vec_growth.saturating_add(vec_growth_bytes_for(
             &self.acc_words,
             self.word_layout.stride,
@@ -207,6 +292,9 @@ impl<K: GroupKey> MergeTable<K> {
     /// `FlatTagTable` replacement peak and independent vector growth against
     /// `tracked` BEFORE mutating state (and probing first at capacity
     /// boundaries so duplicate keys never trigger false OOM).
+    ///
+    /// Reuses cached canonical hashes from [`Self::hashes`] on every
+    /// `FlatTagTable` rehash rather than recomputing key hashes.
     ///
     /// # Errors
     ///
@@ -229,35 +317,40 @@ impl<K: GroupKey> MergeTable<K> {
         hash: u64,
         aggs: &[AggKind],
         store: &StrStore<'_>,
-        hasher: &LocalByteHasher,
+        _hasher: &LocalByteHasher,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<(usize, bool)> {
         let th = table_hash(hash);
-        let (table_peak, vec_growth) = self.next_insert_peak_growth_bytes();
-        let total_peak = table_peak.saturating_add(vec_growth);
+        let at_growth_boundary = self.keys.len() >= self.fast_insert_limit;
+        let mut table_peak = 0usize;
         let mut old_table_bytes = 0usize;
-        if total_peak > 0 {
-            let keys_ref: &[K] = &self.keys;
-            let hashes_ref: &[u64] = &self.hashes;
-            let found = if K::STORES_HASH {
-                self.table.find(th, |&slot| {
-                    let s = slot as usize;
-                    hashes_ref[s] == hash && keys_ref[s].eq_key(key, store)
-                })
-            } else {
-                self.table
-                    .find(th, |&slot| keys_ref[slot as usize].eq_key(key, store))
-            };
-            if let Some(&existing) = found {
-                return Ok((existing as usize, false));
+        if at_growth_boundary {
+            let (tp, vec_growth) = self.next_insert_peak_growth_bytes();
+            table_peak = tp;
+            let total_peak = tp.saturating_add(vec_growth);
+            if total_peak > 0 {
+                let keys_ref: &[K] = &self.keys;
+                let hashes_ref: &[u64] = &self.hashes;
+                let found = if K::STORES_HASH {
+                    self.table.find(th, |&slot| {
+                        let s = slot as usize;
+                        hashes_ref[s] == hash && keys_ref[s].eq_key(key, store)
+                    })
+                } else {
+                    self.table
+                        .find(th, |&slot| keys_ref[slot as usize].eq_key(key, store))
+                };
+                if let Some(&existing) = found {
+                    return Ok((existing as usize, false));
+                }
+                old_table_bytes = self.table.allocation_size();
+                tracked.try_grow_to(
+                    base_bytes
+                        .saturating_add(self.allocated_bytes())
+                        .saturating_add(total_peak),
+                )?;
             }
-            old_table_bytes = self.table.allocation_size();
-            tracked.try_grow_to(
-                base_bytes
-                    .saturating_add(self.allocated_bytes())
-                    .saturating_add(total_peak),
-            )?;
         }
 
         let next_idx = u32::try_from(self.keys.len()).expect("partition groups fit in u32");
@@ -277,28 +370,30 @@ impl<K: GroupKey> MergeTable<K> {
             self.table.get_or_insert_with(
                 th,
                 |&slot| keys_ref[slot as usize].eq_key(key, store),
-                |&slot| table_hash(keys_ref[slot as usize].hash_key(store, hasher)),
+                |&slot| table_hash(hashes_ref[slot as usize]),
                 || next_idx,
             )
         };
         if inserted {
             self.keys.push(key);
-            if K::STORES_HASH {
-                self.hashes.push(hash);
-            }
-            if self.word_layout.stride > 0 {
+            self.hashes.push(hash);
+            if at_growth_boundary && self.word_layout.stride > 0 {
                 self.acc_words.reserve(self.word_layout.stride);
             }
             self.word_layout.init_group(&mut self.acc_words, aggs);
-            if table_peak > 0 && old_table_bytes > 0 {
-                tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
+            if at_growth_boundary {
+                self.fast_insert_limit = self.compute_fast_insert_limit();
+                if table_peak > 0 && old_table_bytes > 0 {
+                    tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
+                }
             }
         }
         Ok((idx as usize, inserted))
     }
 
     /// Shared prefetch-ring, probe/insert, and incremental memory-accounting
-    /// driver over `keys`, invoking `on_slot(acc_words, word_layout, slot, row_idx)`
+    /// driver over `keys`, reusing precomputed canonical `hashes` when
+    /// non-empty and invoking `on_slot(acc_words, word_layout, slot, row_idx)`
     /// inline after each probe.
     ///
     /// # Errors
@@ -308,41 +403,60 @@ impl<K: GroupKey> MergeTable<K> {
     #[inline]
     fn probe_and_update_stream(
         &mut self,
-        keys_and_mask: (&[K], u128),
+        keys_and_mask: (&[K], &[u64], u128),
         ctx: &MergeContext<'_>,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
         prev_alloc: &mut usize,
         mut on_slot: impl FnMut(&mut [u64], &AccWordLayout, usize, usize),
     ) -> DataFusionResult<()> {
-        let (keys, key_mask) = keys_and_mask;
+        let (keys, hashes, key_mask) = keys_and_mask;
         let MergeContext {
             aggs,
             store,
             hasher,
             ..
         } = *ctx;
-        let mut ring = [0u64; PREFETCH_DIST];
         let len = keys.len();
         let prime = len.min(PREFETCH_DIST);
-        for (slot_i, &k) in keys[..prime].iter().enumerate() {
-            let h = k.mask_key(key_mask).hash_key(store, hasher);
-            ring[slot_i] = h;
-            self.table.prefetch(table_hash(h));
-        }
-        for i in 0..len {
-            let h = ring[i % PREFETCH_DIST];
-            let ahead = i + PREFETCH_DIST;
-            if ahead < len {
-                let ah = keys[ahead].mask_key(key_mask).hash_key(store, hasher);
-                ring[ahead % PREFETCH_DIST] = ah;
-                self.table.prefetch(table_hash(ah));
-                prefetch_slice_element(keys, ahead);
+        if hashes.is_empty() {
+            let mut ring = [0u64; PREFETCH_DIST];
+            for (slot_i, &k) in keys[..prime].iter().enumerate() {
+                let h = k.mask_key(key_mask).hash_key(store, hasher);
+                ring[slot_i] = h;
+                self.table.prefetch(table_hash(h));
             }
-            let pure_k = keys[i].mask_key(key_mask);
-            let (slot, _inserted) =
-                self.try_probe_or_insert(pure_k, h, aggs, store, hasher, tracked, base_bytes)?;
-            on_slot(&mut self.acc_words, &self.word_layout, slot, i);
+            for i in 0..len {
+                let h = ring[i % PREFETCH_DIST];
+                let ahead = i + PREFETCH_DIST;
+                if ahead < len {
+                    let ah = keys[ahead].mask_key(key_mask).hash_key(store, hasher);
+                    ring[ahead % PREFETCH_DIST] = ah;
+                    self.table.prefetch(table_hash(ah));
+                    prefetch_slice_element(keys, ahead);
+                }
+                let pure_k = keys[i].mask_key(key_mask);
+                let (slot, _inserted) =
+                    self.try_probe_or_insert(pure_k, h, aggs, store, hasher, tracked, base_bytes)?;
+                on_slot(&mut self.acc_words, &self.word_layout, slot, i);
+            }
+        } else {
+            debug_assert_eq!(hashes.len(), len);
+            for &h in &hashes[..prime] {
+                self.table.prefetch(table_hash(h));
+            }
+            for i in 0..len {
+                let h = hashes[i];
+                let ahead = i + PREFETCH_DIST;
+                if ahead < len {
+                    self.table.prefetch(table_hash(hashes[ahead]));
+                    prefetch_slice_element(keys, ahead);
+                }
+                let pure_k = keys[i].mask_key(key_mask);
+                let (slot, _inserted) =
+                    self.try_probe_or_insert(pure_k, h, aggs, store, hasher, tracked, base_bytes)?;
+                on_slot(&mut self.acc_words, &self.word_layout, slot, i);
+            }
         }
         let cur_alloc = self.allocated_bytes();
         if cur_alloc != *prev_alloc {
@@ -352,8 +466,8 @@ impl<K: GroupKey> MergeTable<K> {
         Ok(())
     }
 
-    /// Merges one pre-aggregated [`FlushedPart`] into `self` using the
-    /// zero-allocation `[u64; PREFETCH_DIST]` hash ring buffer.
+    /// Merges one pre-aggregated [`FlushedPart`] into `self`, computing hashes
+    /// on the fly via the prefetch ring buffer.
     ///
     /// # Errors
     ///
@@ -367,13 +481,32 @@ impl<K: GroupKey> MergeTable<K> {
         base_bytes: usize,
         prev_alloc: &mut usize,
     ) -> DataFusionResult<()> {
+        self.merge_flushed_chunk_with_hashes(chunk, &[], ctx, tracked, base_bytes, prev_alloc)
+    }
+
+    /// Merges one pre-aggregated [`FlushedPart`] into `self`, reusing
+    /// precomputed canonical `hashes` when non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if incremental memory
+    /// reservation hits the task memory pool limit.
+    pub(crate) fn merge_flushed_chunk_with_hashes(
+        &mut self,
+        chunk: &FlushedPart<K>,
+        hashes: &[u64],
+        ctx: &MergeContext<'_>,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+        prev_alloc: &mut usize,
+    ) -> DataFusionResult<()> {
         let aggs = ctx.aggs;
         let store = ctx.store;
         let num_aggs = aggs.len();
         let is_single_count_star = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
         if is_single_count_star {
             self.probe_and_update_stream(
-                (&chunk.keys, u128::MAX),
+                (&chunk.keys, hashes, u128::MAX),
                 ctx,
                 tracked,
                 base_bytes,
@@ -384,7 +517,7 @@ impl<K: GroupKey> MergeTable<K> {
             )
         } else {
             self.probe_and_update_stream(
-                (&chunk.keys, u128::MAX),
+                (&chunk.keys, hashes, u128::MAX),
                 ctx,
                 tracked,
                 base_bytes,
@@ -438,13 +571,14 @@ impl<K: GroupKey> MergeTable<K> {
     /// reservation hits the task memory pool limit.
     fn merge_scattered_inline(
         &mut self,
-        keys: &[K],
+        keys_and_hashes: (&[K], &[u64]),
         inline: &InlinePayloadSpec,
         ctx: &MergeContext<'_>,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
         prev_alloc: &mut usize,
     ) -> DataFusionResult<()> {
+        let (keys, hashes) = keys_and_hashes;
         let stride = self.word_layout.stride;
         match inline.fast_plan {
             InlineFastPlan::CountStarSumI64Avg {
@@ -456,7 +590,7 @@ impl<K: GroupKey> MergeTable<K> {
                 avg_shift,
                 avg_kind,
             } => self.probe_and_update_stream(
-                (keys, inline.key_mask),
+                (keys, hashes, inline.key_mask),
                 ctx,
                 tracked,
                 base_bytes,
@@ -478,7 +612,7 @@ impl<K: GroupKey> MergeTable<K> {
                 sum_shift,
                 sum_kind,
             } => self.probe_and_update_stream(
-                (keys, inline.key_mask),
+                (keys, hashes, inline.key_mask),
                 ctx,
                 tracked,
                 base_bytes,
@@ -498,7 +632,7 @@ impl<K: GroupKey> MergeTable<K> {
                 avg_shift,
                 avg_kind,
             } => self.probe_and_update_stream(
-                (keys, inline.key_mask),
+                (keys, hashes, inline.key_mask),
                 ctx,
                 tracked,
                 base_bytes,
@@ -516,7 +650,7 @@ impl<K: GroupKey> MergeTable<K> {
                 sum_shift,
                 sum_kind,
             } => self.probe_and_update_stream(
-                (keys, inline.key_mask),
+                (keys, hashes, inline.key_mask),
                 ctx,
                 tracked,
                 base_bytes,
@@ -534,7 +668,7 @@ impl<K: GroupKey> MergeTable<K> {
                 let agg_to_col = &ctx.scatter_spec.agg_to_col;
                 let num_aggs = aggs.len();
                 self.probe_and_update_stream(
-                    (keys, inline.key_mask),
+                    (keys, hashes, inline.key_mask),
                     ctx,
                     tracked,
                     base_bytes,
@@ -579,14 +713,20 @@ impl<K: GroupKey> MergeTable<K> {
         let store = ctx.store;
         let num_aggs = aggs.len();
         if let Some(inline) = &scatter_spec.inline_payload {
-            return self
-                .merge_scattered_inline(sp.keys, inline, ctx, tracked, base_bytes, prev_alloc);
+            return self.merge_scattered_inline(
+                (sp.keys, sp.hashes),
+                inline,
+                ctx,
+                tracked,
+                base_bytes,
+                prev_alloc,
+            );
         }
         let is_single_count_star = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
         let has_rle = !sp.run_lens.is_empty();
         if is_single_count_star {
             self.probe_and_update_stream(
-                (sp.keys, u128::MAX),
+                (sp.keys, sp.hashes, u128::MAX),
                 ctx,
                 tracked,
                 base_bytes,
@@ -602,7 +742,7 @@ impl<K: GroupKey> MergeTable<K> {
             )
         } else {
             self.probe_and_update_stream(
-                (sp.keys, u128::MAX),
+                (sp.keys, sp.hashes, u128::MAX),
                 ctx,
                 tracked,
                 base_bytes,
@@ -924,5 +1064,79 @@ mod tests {
         drop(table);
         drop(tracked);
         assert_eq!(exact_pool.reserved(), 0);
+    }
+
+    /// Verifies that [`MergeTable`] caches canonical 64-bit hashes for fixed-width
+    /// `u128` keys across multiple `FlatTagTable` growth/rehash cycles, pre-sizes
+    /// via [`MergeTable::try_reserve_initial`] (and falls back cleanly under tight
+    /// pools), and releases all memory reservations on drop.
+    #[test]
+    fn merge_table_reuses_cached_hashes_across_growth_and_rehash() {
+        let aggs = [AggKind::CountStar];
+        let store = StrStore::new(&[], &[]);
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let mut tracked = TrackedReservation::new("merge_table_u128_rehash", &pool);
+
+        // 1. Incremental growth from empty triggers multiple FlatTagTable rehashes
+        //    and populates `hashes` for every inserted `u128` key.
+        let mut table = MergeTable::<u128>::new(&aggs);
+        for k in 0_u128..512 {
+            let h = k.hash_key(&store, &hasher);
+            let (slot, inserted) = table
+                .try_probe_or_insert(k, h, &aggs, &store, &hasher, &mut tracked, 0)
+                .expect("insert u128");
+            assert!(inserted);
+            assert_eq!(slot, usize::try_from(k).expect("fits usize"));
+        }
+        assert_eq!(table.keys.len(), 512);
+        assert_eq!(table.hashes.len(), 512);
+        for i in 0..512usize {
+            let k = table.keys[i];
+            let stored_h = table.hashes[i];
+            let expected_h = k.hash_key(&store, &hasher);
+            assert_eq!(stored_h, expected_h);
+            let (slot, inserted) = table
+                .try_probe_or_insert(k, expected_h, &aggs, &store, &hasher, &mut tracked, 0)
+                .expect("duplicate probe u128");
+            assert!(!inserted);
+            assert_eq!(slot, i);
+        }
+        drop(table);
+        drop(tracked);
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. `try_reserve_initial` pre-sizes cleanly when budget allows and falls
+        //    back gracefully without mutating state under a tight pool.
+        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+        let mut tiny_res = TrackedReservation::new("merge_table_init_tight", &tiny_pool);
+        let mut tight_table = MergeTable::<u128>::new(&aggs);
+        assert!(!tight_table.try_reserve_initial(4096, &aggs, &mut tiny_res, 0));
+        assert_eq!(tight_table.table.allocation_size(), 0);
+        drop(tight_table);
+        drop(tiny_res);
+        assert_eq!(tiny_pool.reserved(), 0);
+
+        let mut ok_res = TrackedReservation::new("merge_table_init_ok", &pool);
+        let mut pre_table = MergeTable::<u128>::new(&aggs);
+        assert!(pre_table.try_reserve_initial(256, &aggs, &mut ok_res, 0));
+        assert!(pre_table.fast_insert_limit >= 256);
+        let alloc_before = pre_table.table.allocation_size();
+        for k in 0_u128..256 {
+            let h = k.hash_key(&store, &hasher);
+            let (_, inserted) = pre_table
+                .try_probe_or_insert(k, h, &aggs, &store, &hasher, &mut ok_res, 0)
+                .expect("pre-sized insert");
+            assert!(inserted);
+        }
+        assert_eq!(
+            pre_table.table.allocation_size(),
+            alloc_before,
+            "pre-sized table must not rehash within initial capacity"
+        );
+        drop(pre_table);
+        drop(ok_res);
+        assert_eq!(pool.reserved(), 0);
     }
 }

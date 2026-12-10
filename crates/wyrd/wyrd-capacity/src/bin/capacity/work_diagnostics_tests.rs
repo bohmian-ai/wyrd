@@ -7,8 +7,9 @@ use wyrd_capacity::profile::{ProfileMode, ProfileNote};
 use wyrd_capacity::release_server::Host;
 
 use super::{
-    ClickBenchConfig, ClickBenchRunMode, LoadMetrics, QueryTiming, ReportContext,
-    build_result_json, clickbench_server_env, render_summary_markdown,
+    ClickBenchConfig, ClickBenchRunMode, ClickBenchRunner, LoadMetrics, QueryTiming, ReportContext,
+    WorkDiagnosticsMode, build_result_json, clickbench_server_env,
+    render_diagnostics_console_table, render_summary_markdown,
 };
 
 /// Environment variable that opts a launched `wyrd-server` into Oracle
@@ -46,6 +47,7 @@ fn sample_config(profile: Option<ProfileMode>) -> ClickBenchConfig {
         tuned: false,
         allow_dirty: false,
         profile,
+        diagnostics: WorkDiagnosticsMode::Disabled,
     }
 }
 
@@ -78,7 +80,7 @@ fn sample_timings() -> Vec<QueryTiming> {
 /// unprofiled and heap-only runs regardless of `--tuned`.
 #[test]
 fn work_diagnostics_env_enabled_only_for_cpu_profile() {
-    let cpu_default = clickbench_server_env(false, Some(ProfileMode::Cpu));
+    let cpu_default = clickbench_server_env(false, Some(ProfileMode::Cpu), false);
     assert!(
         cpu_default.contains(&(ORACLE_WORK_DIAGNOSTICS_ENV, "1")),
         "CPU diagnostic launch must set {ORACLE_WORK_DIAGNOSTICS_ENV}=1; got {cpu_default:?}"
@@ -90,28 +92,43 @@ fn work_diagnostics_env_enabled_only_for_cpu_profile() {
         "CPU-only diagnostic launch must not enable benchmark snapshot endpoint; got {cpu_default:?}"
     );
 
-    let cpu_tuned = clickbench_server_env(true, Some(ProfileMode::Cpu));
+    let cpu_tuned = clickbench_server_env(true, Some(ProfileMode::Cpu), false);
     assert!(
         cpu_tuned.contains(&(ORACLE_WORK_DIAGNOSTICS_ENV, "1")),
         "tuned CPU diagnostic launch must set {ORACLE_WORK_DIAGNOSTICS_ENV}=1; got {cpu_tuned:?}"
     );
 
-    let both_default = clickbench_server_env(false, Some(ProfileMode::Both));
+    let both_default = clickbench_server_env(false, Some(ProfileMode::Both), false);
     assert!(
         both_default.contains(&(ORACLE_WORK_DIAGNOSTICS_ENV, "1")),
         "combined CPU+heap diagnostic launch must set {ORACLE_WORK_DIAGNOSTICS_ENV}=1; got {both_default:?}"
     );
 
+    let diag_only = clickbench_server_env(false, None, true);
+    assert!(
+        diag_only.contains(&(ORACLE_WORK_DIAGNOSTICS_ENV, "1")),
+        "--diagnostics launch must set {ORACLE_WORK_DIAGNOSTICS_ENV}=1; got {diag_only:?}"
+    );
+    assert!(
+        !diag_only
+            .iter()
+            .any(|(k, _)| *k == "WYRD_METRICS_BENCHMARK_SNAPSHOT"),
+        "--diagnostics alone must not enable benchmark snapshot endpoint; got {diag_only:?}"
+    );
+
     for (label, env) in [
-        ("unprofiled default", clickbench_server_env(false, None)),
-        ("unprofiled tuned", clickbench_server_env(true, None)),
+        (
+            "unprofiled default",
+            clickbench_server_env(false, None, false),
+        ),
+        ("unprofiled tuned", clickbench_server_env(true, None, false)),
         (
             "heap-only default",
-            clickbench_server_env(false, Some(ProfileMode::Heap)),
+            clickbench_server_env(false, Some(ProfileMode::Heap), false),
         ),
         (
             "heap-only tuned",
-            clickbench_server_env(true, Some(ProfileMode::Heap)),
+            clickbench_server_env(true, Some(ProfileMode::Heap), false),
         ),
     ] {
         assert!(
@@ -522,7 +539,7 @@ fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
             two_pass_declined: Some(2),
             topk_payload_rows_gathered: Some(5),
             unordered_limit_locked_groups: Some(10),
-            extra: std::collections::BTreeMap::new(),
+            ..WorkCounts::default()
         }
     );
 
@@ -541,7 +558,7 @@ fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
             two_pass_declined: Some(0),
             topk_payload_rows_gathered: Some(10),
             unordered_limit_locked_groups: Some(0),
-            extra: std::collections::BTreeMap::new(),
+            ..WorkCounts::default()
         }
     );
 
@@ -560,7 +577,7 @@ fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
             two_pass_declined: Some(1),
             topk_payload_rows_gathered: Some(13),
             unordered_limit_locked_groups: Some(14),
-            extra: std::collections::BTreeMap::new(),
+            ..WorkCounts::default()
         }
     );
 
@@ -863,4 +880,276 @@ fn work_diagnostics_correlates_real_tracing_subscriber_output_out_of_order() {
     assert_eq!(report.repetitions[3].status, EvidenceStatus::Unavailable);
     assert_eq!(report.repetitions[3].counts.prepared_tiles_consumed, None);
     assert_eq!(report.repetitions[3].counts.generic_decode_spans, None);
+}
+
+/// Verifies round-trip parsing, multi-operator accumulation, JSON
+/// serialization, and backward-compatible default-zero deserialization for
+/// the 6 substrate counters and 4 per-stage nanosecond timings.
+#[test]
+fn work_diagnostics_round_trips_and_aggregates_substrate_counters_and_stage_timings() {
+    use super::work_diagnostics::{
+        EvidenceStatus, WorkCounts, WorkDiagnosticsCollector, WorkDiagnosticsReport,
+        write_work_diagnostics_json,
+    };
+
+    let mut collector = WorkDiagnosticsCollector::new();
+    let trace_info = "aaaa1111aaaa1111aaaa1111aaaa1111".to_owned();
+    let trace_json = "bbbb2222bbbb2222bbbb2222bbbb2222".to_owned();
+    let trace_blob = "cccc3333cccc3333cccc3333cccc3333".to_owned();
+
+    collector.register_repetition(0, 0, trace_info.clone());
+    collector.register_repetition(0, 1, trace_json.clone());
+    collector.register_repetition(1, 0, trace_blob.clone());
+
+    let log_lines = [
+        // 1. Plain INFO work diagnostics line carrying substrate counters + stage ns.
+        format!(
+            "2026-12-10T22:40:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_info} evidence_status=complete prepared_tiles_consumed=4 generic_decode_spans=0 scans_built=2 files_opened=6 segments_scanned=48 bytes_read=1048576 hashes_computed=12000 dict_slices_materialized=3 scan_schedule_ns=150000 decode_ns=1200000 ingest_ns=450000 merge_ns=200000"
+        ),
+        // 2. JSON log line carrying substrate counters + stage ns.
+        format!(
+            "{{\"target\":\"vala_bifrost_redux::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_json}\",\"evidence_status\":\"complete\",\"prepared_tiles_consumed\":5,\"generic_decode_spans\":0,\"scans_built\":3,\"files_opened\":8,\"segments_scanned\":64,\"bytes_read\":2097152,\"hashes_computed\":25000,\"dict_slices_materialized\":5,\"scan_schedule_ns\":250000,\"decode_ns\":1800000,\"ingest_ns\":600000,\"merge_ns\":350000}}}}"
+        ),
+        // 3. ProfileFamily DEBUG blob with `ns` suffixes and multi-operator accumulation.
+        format!(
+            "2026-12-10T22:40:00.003Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=1 ScanA.generic_decode_spans=0 ScanA.scans_built=1 ScanB.scans_built=2 ScanA.files_opened=3 ScanB.files_opened=4 ScanA.segments_scanned=10 ScanB.segments_scanned=15 ScanA.bytes_read=1000 ScanB.bytes_read=2500 ScanA.hashes_computed=40 ScanB.hashes_computed=60 ScanA.dict_slices_materialized=2 ScanB.dict_slices_materialized=1 Oracle.scan_schedule_ns=100000ns Oracle.decode_ns=200000ns Oracle.ingest_ns=300000ns Oracle.merge_ns=400000ns\""
+        ),
+    ];
+
+    collector.ingest_log_lines(log_lines.iter().map(String::as_str));
+    let report = collector.finalize();
+    assert_eq!(report.unmatched_profile_records, 0);
+    assert_eq!(report.repetitions.len(), 3);
+
+    // 0: plain INFO line
+    assert_eq!(report.repetitions[0].status, EvidenceStatus::Complete);
+    assert_eq!(report.repetitions[0].counts.scans_built, 2);
+    assert_eq!(report.repetitions[0].counts.files_opened, 6);
+    assert_eq!(report.repetitions[0].counts.segments_scanned, 48);
+    assert_eq!(report.repetitions[0].counts.bytes_read, 1_048_576);
+    assert_eq!(report.repetitions[0].counts.hashes_computed, 12_000);
+    assert_eq!(report.repetitions[0].counts.dict_slices_materialized, 3);
+    assert_eq!(report.repetitions[0].counts.scan_schedule_ns, 150_000);
+    assert_eq!(report.repetitions[0].counts.decode_ns, 1_200_000);
+    assert_eq!(report.repetitions[0].counts.ingest_ns, 450_000);
+    assert_eq!(report.repetitions[0].counts.merge_ns, 200_000);
+
+    // 1: JSON line
+    assert_eq!(report.repetitions[1].status, EvidenceStatus::Complete);
+    assert_eq!(report.repetitions[1].counts.scans_built, 3);
+    assert_eq!(report.repetitions[1].counts.files_opened, 8);
+    assert_eq!(report.repetitions[1].counts.segments_scanned, 64);
+    assert_eq!(report.repetitions[1].counts.bytes_read, 2_097_152);
+    assert_eq!(report.repetitions[1].counts.hashes_computed, 25_000);
+    assert_eq!(report.repetitions[1].counts.dict_slices_materialized, 5);
+    assert_eq!(report.repetitions[1].counts.scan_schedule_ns, 250_000);
+    assert_eq!(report.repetitions[1].counts.decode_ns, 1_800_000);
+    assert_eq!(report.repetitions[1].counts.ingest_ns, 600_000);
+    assert_eq!(report.repetitions[1].counts.merge_ns, 350_000);
+
+    // 2: Profile blob aggregated across ScanA + ScanB with `ns` suffixes stripped
+    assert_eq!(report.repetitions[2].status, EvidenceStatus::Complete);
+    assert_eq!(report.repetitions[2].counts.scans_built, 3);
+    assert_eq!(report.repetitions[2].counts.files_opened, 7);
+    assert_eq!(report.repetitions[2].counts.segments_scanned, 25);
+    assert_eq!(report.repetitions[2].counts.bytes_read, 3500);
+    assert_eq!(report.repetitions[2].counts.hashes_computed, 100);
+    assert_eq!(report.repetitions[2].counts.dict_slices_materialized, 3);
+    assert_eq!(report.repetitions[2].counts.scan_schedule_ns, 100_000);
+    assert_eq!(report.repetitions[2].counts.decode_ns, 200_000);
+    assert_eq!(report.repetitions[2].counts.ingest_ns, 300_000);
+    assert_eq!(report.repetitions[2].counts.merge_ns, 400_000);
+
+    // JSON round-trip preserves all substrate and stage timing fields.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let json_path =
+        write_work_diagnostics_json(dir.path(), &report).expect("write work_diagnostics.json");
+    let parsed: WorkDiagnosticsReport =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read artifact"))
+            .expect("parse work_diagnostics.json");
+    assert_eq!(parsed, report);
+
+    // Backward-compatible deserialization: legacy JSON omitting the 10 new
+    // fields defaults them all to 0.
+    let legacy_json = r#"{
+        "prepared_tiles_consumed": 7,
+        "generic_decode_spans": 1,
+        "code_domain_rows": null,
+        "deferred_materializations": null,
+        "full_string_fallback_rows": null,
+        "fused_distinct_rider_rows": null,
+        "two_pass_admitted_keys": null,
+        "two_pass_eliminated_rows": null,
+        "two_pass_declined": null,
+        "topk_payload_rows_gathered": null,
+        "unordered_limit_locked_groups": null
+    }"#;
+    let legacy: WorkCounts = serde_json::from_str(legacy_json).expect("legacy JSON parses");
+    assert_eq!(legacy.prepared_tiles_consumed, Some(7));
+    assert_eq!(legacy.generic_decode_spans, Some(1));
+    assert_eq!(legacy.scans_built, 0);
+    assert_eq!(legacy.files_opened, 0);
+    assert_eq!(legacy.segments_scanned, 0);
+    assert_eq!(legacy.bytes_read, 0);
+    assert_eq!(legacy.hashes_computed, 0);
+    assert_eq!(legacy.dict_slices_materialized, 0);
+    assert_eq!(legacy.scan_schedule_ns, 0);
+    assert_eq!(legacy.decode_ns, 0);
+    assert_eq!(legacy.ingest_ns, 0);
+    assert_eq!(legacy.merge_ns, 0);
+
+    // Console diagnostics table pairs best hot latency with substrate/stage stats.
+    let timings = vec![
+        QueryTiming {
+            query_id: 0,
+            sql: "SELECT COUNT(*) FROM bifrost.datasets.hits".to_owned(),
+            run_secs: vec![Some(0.015), Some(0.003)],
+            rows: Some(1),
+            error: None,
+            run_rows: vec![None, None],
+            sample_col_names: None,
+        },
+        QueryTiming {
+            query_id: 1,
+            sql: "SELECT COUNT(*) FROM bifrost.datasets.hits WHERE AdvEngineID <> 0".to_owned(),
+            run_secs: vec![Some(0.005)],
+            rows: Some(1),
+            error: None,
+            run_rows: vec![None],
+            sample_col_names: None,
+        },
+    ];
+    let table = render_diagnostics_console_table(&timings, &report);
+    assert!(table.contains("### Query Substrate Diagnostics"), "{table}");
+    assert!(
+        table.contains(
+            "| Q00 | 3.0 | 3 | 8 | 64 | 2097152 | 25000 | 5 | 0.25 | 1.80 | 0.60 | 0.35 |"
+        ),
+        "expected Q00 best-hot run (run_idx=1) row in console table:\n{table}"
+    );
+    assert!(
+        table.contains("| Q01 | 5.0 | 3 | 7 | 25 | 3500 | 100 | 3 | 0.10 | 0.20 | 0.30 | 0.40 |"),
+        "expected Q01 row in console table:\n{table}"
+    );
+}
+
+/// Verifies that `--diagnostics` parses independently of `--profile`, defaults
+/// to `false`, enables work diagnostics in summary rendering, and does not
+/// alter `result.json` schema.
+#[test]
+fn work_diagnostics_cli_flag_is_opt_in_and_independent_of_profile() {
+    let default_runner =
+        ClickBenchRunner::parse_args(&[], std::path::Path::new(".")).expect("default parses");
+    assert_eq!(
+        default_runner.config.diagnostics,
+        WorkDiagnosticsMode::Disabled
+    );
+    assert_eq!(default_runner.config.profile, None);
+    assert!(!default_runner.config.work_diagnostics_enabled());
+
+    let diag_args = vec!["--diagnostics".to_owned()];
+    let diag_runner = ClickBenchRunner::parse_args(&diag_args, std::path::Path::new("."))
+        .expect("--diagnostics parses");
+    assert_eq!(diag_runner.config.diagnostics, WorkDiagnosticsMode::Enabled);
+    assert_eq!(diag_runner.config.profile, None);
+    assert!(diag_runner.config.work_diagnostics_enabled());
+
+    let load = sample_load_metrics();
+    let host = sample_host();
+    let timings = sample_timings();
+    let profile_note = ProfileNote::default();
+    let mut cfg = sample_config(None);
+    cfg.diagnostics = WorkDiagnosticsMode::Enabled;
+    let md = render_summary_markdown(&ReportContext {
+        host: &host,
+        commit: "deadbeef",
+        dirty: false,
+        config: &cfg,
+        load: &load,
+        timings: &timings,
+        profile_note: &profile_note,
+        verified: true,
+        failures: &[],
+    });
+    assert!(
+        md.to_ascii_lowercase().contains("work diagnostics"),
+        "--diagnostics summary must include Work Diagnostics section:\n{md}"
+    );
+}
+
+/// Verifies that merging two settled records for the same `trace_id` detects
+/// explicit `0` vs non-zero conflicts (marking the repetition `Partial`),
+/// while still filling in genuinely omitted fields cleanly; and verifies that
+/// [`render_diagnostics_console_table`] never pairs a different repetition's
+/// counters beside the fastest run's latency when the fastest run is unavailable.
+#[test]
+fn work_diagnostics_detects_explicit_zero_conflict_and_never_substitutes_mismatched_run() {
+    use super::work_diagnostics::{EvidenceStatus, WorkDiagnosticsCollector};
+
+    let mut collector = WorkDiagnosticsCollector::new();
+    let trace_conflict = "dddd4444dddd4444dddd4444dddd4444".to_owned();
+    let trace_fill = "eeee5555eeee5555eeee5555eeee5555".to_owned();
+    let trace_cold = "ffff6666ffff6666ffff6666ffff6666".to_owned();
+    let trace_hot_missing = "77778888777788887777888877778888".to_owned();
+
+    collector.register_repetition(0, 0, trace_conflict.clone());
+    collector.register_repetition(1, 0, trace_fill.clone());
+    collector.register_repetition(2, 0, trace_cold.clone());
+    collector.register_repetition(2, 1, trace_hot_missing);
+
+    let log_lines = [
+        // 1. Conflict: record A explicitly reports scans_built=0, record B reports scans_built=100.
+        format!(
+            "2026-12-10T22:55:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_conflict} evidence_status=complete prepared_tiles_consumed=2 generic_decode_spans=0 scans_built=0"
+        ),
+        format!(
+            "2026-12-10T22:55:00.002Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_conflict} profile=\"Oracle.scans_built=100\""
+        ),
+        // 2. Clean fill: record A omits scans_built, record B supplies scans_built=4 -> Complete.
+        format!(
+            "2026-12-10T22:55:00.003Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_fill} evidence_status=complete prepared_tiles_consumed=2 generic_decode_spans=0"
+        ),
+        format!(
+            "2026-12-10T22:55:00.004Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_fill} profile=\"Oracle.scans_built=4 Oracle.decode_ns=500000ns\""
+        ),
+        // 3. Q02 run 0 (cold) has complete diagnostics, while run 1 (hot, fastest) has none.
+        format!(
+            "2026-12-10T22:55:00.005Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_cold} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=9 files_opened=12 segments_scanned=30 bytes_read=8192 hashes_computed=400 dict_slices_materialized=2 scan_schedule_ns=100000 decode_ns=200000 ingest_ns=300000 merge_ns=400000"
+        ),
+    ];
+
+    collector.ingest_log_lines(log_lines.iter().map(String::as_str));
+    let report = collector.finalize();
+
+    // Explicit 0 vs 100 must mark Partial with conflict reason.
+    assert_eq!(report.repetitions[0].status, EvidenceStatus::Partial);
+    assert!(
+        report.repetitions[0]
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("conflicting")),
+        "expected conflict reason, got {:?}",
+        report.repetitions[0].reason
+    );
+
+    // Omitted field filled by secondary record stays Complete.
+    assert_eq!(report.repetitions[1].status, EvidenceStatus::Complete);
+    assert_eq!(report.repetitions[1].counts.scans_built, 4);
+    assert_eq!(report.repetitions[1].counts.decode_ns, 500_000);
+
+    // Console table for Q02 must NOT display cold run 0's counters beside hot run 1's 2.0ms.
+    let timings = vec![QueryTiming {
+        query_id: 2,
+        sql: "SELECT COUNT(*) FROM bifrost.datasets.hits".to_owned(),
+        run_secs: vec![Some(0.020), Some(0.002)],
+        rows: Some(1),
+        error: None,
+        run_rows: vec![None, None],
+        sample_col_names: None,
+    }];
+    let table = render_diagnostics_console_table(&timings, &report);
+    assert!(
+        table.contains("| Q02 | 2.0 | - | - | - | - | - | - | - | - | - | - |"),
+        "unavailable fastest run must render '-' rather than substituting cold run counters:\n{table}"
+    );
 }

@@ -51,13 +51,18 @@ use arrow::array::{
 use arrow::compute::{SortOptions, concat_batches, interleave_record_batch};
 use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileOpener, FileScanConfig, FileSource};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::expressions::Column;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, IsNullExpr, Literal,
+};
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr,
@@ -1977,8 +1982,17 @@ impl VortexTopKScanExec {
             ));
         }
 
-        let shared_worst_primary: Arc<std::sync::Mutex<Option<SortVal>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        let enable_cross_worker = target_partitions > 1 && spec.phase1_source.predicate().is_some();
+        let (phase1_scan, shared_bound) = build_phase1_scan_and_shared_bound(
+            &spec,
+            if enable_cross_worker {
+                target_partitions.saturating_add(1)
+            } else {
+                0
+            },
+            &worker_cancel,
+            pool,
+        );
         let shared_dicts = Arc::new(SharedProbeDictCache::new(
             pool,
             decoded_onpair_cache,
@@ -2049,6 +2063,8 @@ impl VortexTopKScanExec {
             let startup_stop = Arc::new(AtomicBool::new(false));
             let (startup_entries, startup_bytes, startup_res) = run_phase1_worker(
                 Arc::clone(&spec),
+                Arc::clone(&phase1_scan),
+                0,
                 startup_morsels,
                 startup_cursor,
                 startup_stop,
@@ -2056,7 +2072,7 @@ impl VortexTopKScanExec {
                 Arc::clone(&needed_cols),
                 Arc::clone(pool),
                 Arc::clone(&shared_dicts),
-                Arc::clone(&shared_worst_primary),
+                Arc::clone(&shared_bound),
                 granules_pruned_metric.clone(),
                 prepared_tiles_metric.clone(),
                 worker_cancel.clone(),
@@ -2068,16 +2084,15 @@ impl VortexTopKScanExec {
                 startup_bytes,
                 startup_res,
                 heap_limit,
-                spec.sort_options[0],
                 &mut global_heap,
                 &mut global_bytes,
                 &mut global_res,
-                &shared_worst_primary,
+                &shared_bound,
             )?;
 
             if let Some(first_pruned_idx) = tail_morsels.iter().position(|m| {
                 m.ordered_prunable
-                    && can_prune_morsel_by_bounds(m, &spec, &global_heap, &shared_worst_primary)
+                    && can_prune_morsel_by_bounds(m, &spec, &global_heap, &shared_bound)
             }) {
                 let pruned_tail: usize = tail_morsels[first_pruned_idx..]
                     .iter()
@@ -2138,8 +2153,9 @@ impl VortexTopKScanExec {
             // merge cleanup below cancels `worker_cancel`, aborts, and drains all
             // sibling Phase 1 workers.
             let mut join_set = tokio::task::JoinSet::new();
-            for _ in 0..worker_count {
+            for worker_slot in 1..=worker_count {
                 let spec_w = Arc::clone(&spec);
+                let scan_w = Arc::clone(&phase1_scan);
                 let morsels_w = Arc::clone(&morsels);
                 let cursor_w = Arc::clone(&cursor);
                 let stop_w = Arc::clone(&stop_claiming);
@@ -2147,13 +2163,15 @@ impl VortexTopKScanExec {
                 let needed_w = Arc::clone(&needed_cols);
                 let pool_w = Arc::clone(pool);
                 let shared_dicts_w = Arc::clone(&shared_dicts);
-                let worst_w = Arc::clone(&shared_worst_primary);
+                let bound_w = Arc::clone(&shared_bound);
                 let pruned_w = granules_pruned_metric.clone();
                 let prepared_w = prepared_tiles_metric.clone();
                 let cancel_w = worker_cancel.clone();
                 join_set.spawn(async move {
                     run_phase1_worker(
                         spec_w,
+                        scan_w,
+                        worker_slot,
                         morsels_w,
                         cursor_w,
                         stop_w,
@@ -2161,7 +2179,7 @@ impl VortexTopKScanExec {
                         needed_w,
                         pool_w,
                         shared_dicts_w,
-                        worst_w,
+                        bound_w,
                         pruned_w,
                         prepared_w,
                         cancel_w,
@@ -2184,11 +2202,10 @@ impl VortexTopKScanExec {
                         worker_heap_bytes,
                         worker_res,
                         heap_limit,
-                        spec.sort_options[0],
                         &mut global_heap,
                         &mut global_bytes,
                         &mut global_res,
-                        &shared_worst_primary,
+                        &shared_bound,
                     )?;
                 }
                 Ok(())
@@ -2704,22 +2721,365 @@ fn estimate_direct_emit_bytes(
     total
 }
 
-/// Tightens `shared_worst_primary` monotonically with `local_worst` under
-/// `primary_opts` once a worker's heap has reached `heap_limit`.
-fn tighten_shared_worst_primary(
-    shared: &std::sync::Mutex<Option<SortVal>>,
-    local_worst: &SortVal,
+/// Execution-scoped Phase 1 scan source + config carrying an optional pushed
+/// [`DynamicFilterPhysicalExpr`] for live leading-key bound pruning.
+struct Phase1ScanHandle {
+    /// Phase 1 [`VortexSource`] (with optional dynamic leading-key bound filter).
+    source: VortexSource,
+    /// Phase 1 [`FileScanConfig`] referencing [`Self::source`].
+    config: FileScanConfig,
+}
+
+/// Memory-governed per-worker partial-match staging state used while
+/// [`SharedTopKBound`] is still unarmed (`!armed`).
+struct CrossWorkerPartials {
+    /// Per-worker fixed-width partial snapshots (`slots.len() == worker_slots`,
+    /// each slot pre-sized to `heap_limit`).
+    slots: Vec<Vec<SortVal>>,
+    /// Pre-allocated selection scratch (`capacity >= worker_slots * heap_limit`)
+    /// so cross-worker arming never allocates outside the query memory pool.
+    combined: Vec<SortVal>,
+    /// Query-pool reservation owning [`Self::slots`] and [`Self::combined`],
+    /// released immediately once the bound is armed or dropped.
+    _reservation: FusedReservation,
+}
+
+/// Monotonically tightening query-scoped Top-K leading-key bound shared across
+/// all Phase 1 workers, optionally synchronized with a pushed
+/// [`DynamicFilterPhysicalExpr`] so Vortex drops losing granules and rows
+/// before decoding payload or filter columns.
+struct SharedTopKBound {
+    /// Leading sort column options (`descending`, `nulls_first`).
     primary_opts: SortOptions,
-) {
-    if let Ok(mut guard) = shared.lock() {
-        let should_replace = match guard.as_ref() {
-            None => true,
-            Some(prev) => local_worst.cmp_with(prev, primary_opts) == Ordering::Less,
-        };
-        if should_replace {
-            *guard = Some(local_worst.clone());
+    /// Leading sort column Arrow [`DataType`] for exact [`ScalarValue`] conversion.
+    primary_dt: DataType,
+    /// Whether the leading sort column in the file schema is nullable.
+    primary_nullable: bool,
+    /// Target `skip + fetch` heap limit.
+    heap_limit: usize,
+    /// Whether `primary_dt` is a fixed-width scalar type eligible for governed
+    /// cross-worker partial-match aggregation before any single worker hits `heap_limit`.
+    track_cross_worker: bool,
+    /// Lock-free flag set once [`Self::worst_primary`] has been armed with `K` matches.
+    armed: AtomicBool,
+    /// Optional leading sort column expression bound to the file schema +
+    /// pushed [`DynamicFilterPhysicalExpr`] updated whenever the K-th bound tightens.
+    dynamic_filter: Option<(Arc<dyn PhysicalExpr>, Arc<DynamicFilterPhysicalExpr>)>,
+    /// Current tightest K-th winning leading-key bound (`None` until K matches found).
+    worst_primary: Mutex<Option<SortVal>>,
+    /// Governed per-worker fixed-width partial snapshots used only while `!armed`
+    /// so `K` matches spread across concurrent workers immediately arm the global
+    /// bound without allocating outside the query `MemoryPool`.
+    worker_partials: Mutex<Option<CrossWorkerPartials>>,
+}
+
+impl SharedTopKBound {
+    /// Returns the current tightest armed leading-key bound, if any.
+    #[inline]
+    fn current_worst(&self) -> Option<SortVal> {
+        if !self.armed.load(AtomicOrdering::Acquire) {
+            return None;
+        }
+        self.worst_primary.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Tightens [`Self::worst_primary`] monotonically with `candidate` under
+    /// [`Self::primary_opts`] and updates any attached [`DynamicFilterPhysicalExpr`].
+    fn tighten(&self, candidate: &SortVal) {
+        if let Ok(mut guard) = self.worst_primary.lock() {
+            let should_replace = match guard.as_ref() {
+                None => true,
+                Some(prev) => candidate.cmp_with(prev, self.primary_opts) == Ordering::Less,
+            };
+            if should_replace {
+                *guard = Some(candidate.clone());
+                self.armed.store(true, AtomicOrdering::Release);
+                if let Some((col_expr, dyn_filter)) = &self.dynamic_filter
+                    && let Some(expr) = build_dynamic_bound_expr(
+                        col_expr,
+                        candidate,
+                        &self.primary_dt,
+                        self.primary_opts,
+                        self.primary_nullable,
+                    )
+                {
+                    let _ = dyn_filter.update(expr);
+                }
+            }
+        }
+        if let Ok(mut partials) = self.worker_partials.lock() {
+            *partials = None;
         }
     }
+
+    /// Records a worker's fixed-width partial matches while the global bound is
+    /// still unarmed (`!armed`), arming [`Self::worst_primary`] and the pushed
+    /// [`DynamicFilterPhysicalExpr`] as soon as the combined count across all
+    /// workers reaches [`Self::heap_limit`], then releasing the partial-tracking
+    /// memory reservation immediately.
+    fn report_worker_partial(&self, worker_slot: usize, heap: &BinaryHeap<HeapEntry>) {
+        if !self.track_cross_worker || self.armed.load(AtomicOrdering::Acquire) || heap.is_empty() {
+            return;
+        }
+        let kth_candidate = {
+            let Ok(mut guard) = self.worker_partials.lock() else {
+                return;
+            };
+            if self.armed.load(AtomicOrdering::Acquire) {
+                *guard = None;
+                return;
+            }
+            let Some(partials) = guard.as_mut() else {
+                return;
+            };
+            if worker_slot >= partials.slots.len() {
+                return;
+            }
+            let dst = &mut partials.slots[worker_slot];
+            dst.clear();
+            for entry in heap.iter().take(self.heap_limit) {
+                dst.push(entry.keys[0].clone());
+            }
+            let total: usize = partials.slots.iter().map(Vec::len).sum();
+            if total < self.heap_limit {
+                return;
+            }
+            partials.combined.clear();
+            for slot in &partials.slots {
+                partials.combined.extend(slot.iter().cloned());
+            }
+            let opts = self.primary_opts;
+            let kth_idx = self.heap_limit.saturating_sub(1);
+            let (_, kth, _) = partials
+                .combined
+                .select_nth_unstable_by(kth_idx, |a, b| a.cmp_with(b, opts));
+            let bound = kth.clone();
+            // Drop staging buffers and release their MemoryPool reservation immediately.
+            *guard = None;
+            bound
+        };
+        self.tighten(&kth_candidate);
+    }
+}
+
+/// Converts a non-null [`SortVal`] to an exact Arrow [`ScalarValue`] matching
+/// `dt`, returning `None` for floating-point types (to preserve exact IEEE
+/// `total_cmp` NaN ordering) or unsupported conversions.
+fn sort_val_to_scalar(val: &SortVal, dt: &DataType) -> Option<ScalarValue> {
+    match (val, dt) {
+        (SortVal::I64(v), DataType::Int8) => Some(ScalarValue::Int8(Some(i8::try_from(*v).ok()?))),
+        (SortVal::I64(v), DataType::Int16) => {
+            Some(ScalarValue::Int16(Some(i16::try_from(*v).ok()?)))
+        }
+        (SortVal::I64(v), DataType::Int32) => {
+            Some(ScalarValue::Int32(Some(i32::try_from(*v).ok()?)))
+        }
+        (SortVal::I64(v), DataType::Int64) => Some(ScalarValue::Int64(Some(*v))),
+        (SortVal::I64(v), DataType::Date32) => {
+            Some(ScalarValue::Date32(Some(i32::try_from(*v).ok()?)))
+        }
+        (SortVal::I64(v), DataType::Date64) => Some(ScalarValue::Date64(Some(*v))),
+        (SortVal::I64(v), DataType::Timestamp(TimeUnit::Second, tz)) => {
+            Some(ScalarValue::TimestampSecond(Some(*v), tz.clone()))
+        }
+        (SortVal::I64(v), DataType::Timestamp(TimeUnit::Millisecond, tz)) => {
+            Some(ScalarValue::TimestampMillisecond(Some(*v), tz.clone()))
+        }
+        (SortVal::I64(v), DataType::Timestamp(TimeUnit::Microsecond, tz)) => {
+            Some(ScalarValue::TimestampMicrosecond(Some(*v), tz.clone()))
+        }
+        (SortVal::I64(v), DataType::Timestamp(TimeUnit::Nanosecond, tz)) => {
+            Some(ScalarValue::TimestampNanosecond(Some(*v), tz.clone()))
+        }
+        (SortVal::U64(v), DataType::UInt8) => {
+            Some(ScalarValue::UInt8(Some(u8::try_from(*v).ok()?)))
+        }
+        (SortVal::U64(v), DataType::UInt16) => {
+            Some(ScalarValue::UInt16(Some(u16::try_from(*v).ok()?)))
+        }
+        (SortVal::U64(v), DataType::UInt32) => {
+            Some(ScalarValue::UInt32(Some(u32::try_from(*v).ok()?)))
+        }
+        (SortVal::U64(v), DataType::UInt64) => Some(ScalarValue::UInt64(Some(*v))),
+        (SortVal::Bool(b), DataType::Boolean) => Some(ScalarValue::Boolean(Some(*b))),
+        (SortVal::Bytes(b), DataType::Utf8) => {
+            Some(ScalarValue::Utf8(Some(String::from_utf8(b.clone()).ok()?)))
+        }
+        (SortVal::Bytes(b), DataType::LargeUtf8) => Some(ScalarValue::LargeUtf8(Some(
+            String::from_utf8(b.clone()).ok()?,
+        ))),
+        (SortVal::Bytes(b), DataType::Utf8View) => Some(ScalarValue::Utf8View(Some(
+            String::from_utf8(b.clone()).ok()?,
+        ))),
+        (SortVal::Bytes(b), DataType::Binary) => Some(ScalarValue::Binary(Some(b.clone()))),
+        (SortVal::Bytes(b), DataType::LargeBinary) => {
+            Some(ScalarValue::LargeBinary(Some(b.clone())))
+        }
+        (SortVal::Bytes(b), DataType::BinaryView) => Some(ScalarValue::BinaryView(Some(b.clone()))),
+        _ => None,
+    }
+}
+
+/// Builds a non-strict leading-key bound expression (`<=` for ASC, `>=` for
+/// DESC, plus `OR col IS NULL` when `NULLS FIRST` on a nullable column) so
+/// equal boundary keys (`Ordering::Equal`) and NULL ordering are always
+/// preserved exactly.
+fn build_dynamic_bound_expr(
+    col_expr: &Arc<dyn PhysicalExpr>,
+    worst: &SortVal,
+    dt: &DataType,
+    opts: SortOptions,
+    nullable: bool,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    if matches!(worst, SortVal::Null) {
+        return opts
+            .nulls_first
+            .then(|| Arc::new(IsNullExpr::new(Arc::clone(col_expr))) as Arc<dyn PhysicalExpr>);
+    }
+    let scalar = sort_val_to_scalar(worst, dt)?;
+    let op = if opts.descending {
+        Operator::GtEq
+    } else {
+        Operator::LtEq
+    };
+    let cmp: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(col_expr),
+        op,
+        Arc::new(Literal::new(scalar)),
+    ));
+    if opts.nulls_first && nullable {
+        Some(Arc::new(BinaryExpr::new(
+            cmp,
+            Operator::Or,
+            Arc::new(IsNullExpr::new(Arc::clone(col_expr))),
+        )))
+    } else {
+        Some(cmp)
+    }
+}
+
+/// Builds the execution-scoped [`Phase1ScanHandle`] and [`SharedTopKBound`],
+/// pushing a [`DynamicFilterPhysicalExpr`] on the leading sort column into a
+/// local clone of `spec.phase1_source` so subsequent waves and granules prune
+/// losing rows before decoding payload or filter columns while leaving
+/// `spec.phase1_source` immutable and cache-safe.
+fn build_phase1_scan_and_shared_bound(
+    spec: &TopKScanSpec,
+    worker_slots: usize,
+    worker_cancel: &CancellationToken,
+    pool: &Arc<dyn MemoryPool>,
+) -> (Arc<Phase1ScanHandle>, Arc<SharedTopKBound>) {
+    let primary_dt = spec.narrow_types[spec.sort_narrow_indices[0]].clone();
+    let primary_opts = spec.sort_options[0];
+    let file_schema = spec.phase1_config.file_schema();
+    let (file_col_idx, primary_nullable) = file_schema
+        .index_of(&spec.leading_col_name)
+        .ok()
+        .map_or((None, true), |idx| {
+            (Some(idx), file_schema.field(idx).is_nullable())
+        });
+
+    let mut phase1_source = spec.phase1_source.clone();
+    let mut phase1_config = spec.phase1_config.clone();
+    let mut dynamic_filter = None;
+
+    let supports_dynamic_bound = !matches!(primary_dt, DataType::Float32 | DataType::Float64);
+    if supports_dynamic_bound && let Some(col_idx) = file_col_idx {
+        let col_expr: Arc<dyn PhysicalExpr> =
+            Arc::new(Column::new(&spec.leading_col_name, col_idx));
+        let dyn_expr = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&col_expr)],
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+        ));
+        if let Ok(prop) = FileSource::try_pushdown_filters(
+            &phase1_source,
+            vec![Arc::clone(&dyn_expr) as Arc<dyn PhysicalExpr>],
+            &ConfigOptions::default(),
+        ) && let Some(updated_node) = prop.updated_node
+            && let Some(updated_vs) = updated_node.downcast_ref::<VortexSource>()
+        {
+            let bound_vs = Arc::new(updated_vs.clone());
+            crate::oracle::vortex_scan::bind_source_attempt_context(
+                &bound_vs,
+                Some(worker_cancel.clone()),
+                Some(Arc::clone(pool)),
+            );
+            phase1_source = (*bound_vs).clone();
+            phase1_config.file_source = bound_vs as Arc<dyn FileSource>;
+            dynamic_filter = Some((col_expr, dyn_expr));
+        }
+    }
+
+    let fixed_width_primary = !matches!(
+        primary_dt,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    );
+    let heap_limit = spec.heap_limit();
+    let (track_cross_worker, partials) =
+        if fixed_width_primary && worker_slots > 0 && heap_limit > 0 {
+            let total_entries = worker_slots.saturating_mul(heap_limit);
+            let est_bytes = worker_slots
+                .saturating_mul(size_of::<Vec<SortVal>>())
+                .saturating_add(
+                    total_entries
+                        .saturating_mul(size_of::<SortVal>())
+                        .saturating_mul(2),
+                );
+            let mut reservation =
+                FusedReservation::new("VortexTopKScanExec[shared_bound_partials]", pool);
+            if reservation.sync_exact(est_bytes).is_ok() {
+                let slots: Vec<Vec<SortVal>> = (0..worker_slots)
+                    .map(|_| Vec::with_capacity(heap_limit))
+                    .collect();
+                let combined = Vec::with_capacity(total_entries);
+                let actual_bytes = slots
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<SortVal>>())
+                    .saturating_add(
+                        slots
+                            .iter()
+                            .map(|s| s.capacity().saturating_mul(size_of::<SortVal>()))
+                            .sum::<usize>(),
+                    )
+                    .saturating_add(combined.capacity().saturating_mul(size_of::<SortVal>()));
+                let _ = reservation.sync_exact(actual_bytes);
+                (
+                    true,
+                    Some(CrossWorkerPartials {
+                        slots,
+                        combined,
+                        _reservation: reservation,
+                    }),
+                )
+            } else {
+                // Gracefully decline optional cross-worker arming under tight memory budgets.
+                (false, None)
+            }
+        } else {
+            (false, None)
+        };
+
+    let bound = Arc::new(SharedTopKBound {
+        primary_opts,
+        primary_dt,
+        primary_nullable,
+        heap_limit,
+        track_cross_worker,
+        armed: AtomicBool::new(false),
+        dynamic_filter,
+        worst_primary: Mutex::new(None),
+        worker_partials: Mutex::new(partials),
+    });
+    let scan = Arc::new(Phase1ScanHandle {
+        source: phase1_source,
+        config: phase1_config,
+    });
+    (scan, bound)
 }
 
 /// Checks whether a morsel carrying per-granule [`GranuleStats`] or per-part
@@ -2729,14 +3089,14 @@ fn can_prune_morsel_by_bounds(
     morsel: &TopKMorsel,
     spec: &TopKScanSpec,
     heap: &BinaryHeap<HeapEntry>,
-    shared_worst_primary: &std::sync::Mutex<Option<SortVal>>,
+    shared_bound: &SharedTopKBound,
 ) -> bool {
     let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
     let primary_opts = spec.sort_options[0];
     let local_worst = (heap.len() >= spec.heap_limit())
         .then(|| heap.peek().map(|w| w.keys[0].clone()))
         .flatten();
-    let shared_worst = shared_worst_primary.lock().ok().and_then(|g| g.clone());
+    let shared_worst = shared_bound.current_worst();
     let worst_primary = match (local_worst, shared_worst) {
         (Some(l), Some(s)) => {
             if l.cmp_with(&s, primary_opts) == Ordering::Less {
@@ -2796,7 +3156,8 @@ type Phase2WorkerOutput = (
 
 /// Transfers bounded Phase 1 candidate entries from one worker's reservation
 /// into `global_heap` without double-charging `MemoryPool`, tightening
-/// `shared_worst_primary` once `global_heap` reaches `heap_limit`.
+/// `shared_bound` (and any pushed dynamic bound filter) once `global_heap`
+/// reaches `heap_limit`.
 ///
 /// # Errors
 ///
@@ -2811,11 +3172,10 @@ fn merge_worker_entries_into_global_heap(
     mut worker_heap_bytes: usize,
     mut worker_res: FusedReservation,
     heap_limit: usize,
-    primary_opts: SortOptions,
     global_heap: &mut BinaryHeap<HeapEntry>,
     global_bytes: &mut usize,
     global_res: &mut FusedReservation,
-    shared_worst_primary: &std::sync::Mutex<Option<SortVal>>,
+    shared_bound: &SharedTopKBound,
 ) -> DataFusionResult<()> {
     let worker_vec_backing = worker_entries
         .capacity()
@@ -2861,7 +3221,7 @@ fn merge_worker_entries_into_global_heap(
     if global_heap.len() >= heap_limit
         && let Some(worst) = global_heap.peek()
     {
-        tighten_shared_worst_primary(shared_worst_primary, &worst.keys[0], primary_opts);
+        shared_bound.tighten(&worst.keys[0]);
     }
     Ok(())
 }
@@ -3819,7 +4179,12 @@ pub(crate) fn coalesce_full_file_ranges(
 
 /// Minimum average granules per file in the first rank-ordered wave for
 /// filtered (or non-pre-pruned) `Zoned` Top-K scans.
-const MIN_GRANULES_PER_FILE_WAVE: usize = 16;
+///
+/// Starting at `2` granules/file (~16K rows/file) lets filtered queries
+/// (`Q23`–`Q26`) arm the K-th winning bound and push the dynamic bound filter
+/// into subsequent waves immediately while geometric `4x` growth keeps total
+/// `VortexAccessPlan` opens bounded at `O(files * log4(granules))`.
+const MIN_GRANULES_PER_FILE_WAVE: usize = 2;
 
 /// Geometric growth multiplier between consecutive rank-ordered waves so total
 /// `VortexAccessPlan` opens stay bounded (`O(files * log(granules))`) even when
@@ -5004,6 +5369,8 @@ async fn run_phase2_gather_worker(
 )]
 async fn run_phase1_worker(
     spec: Arc<TopKScanSpec>,
+    phase1_scan: Arc<Phase1ScanHandle>,
+    worker_slot: usize,
     morsels: Arc<Vec<std::sync::Mutex<Option<TopKMorsel>>>>,
     cursor: Arc<AtomicUsize>,
     stop_claiming: Arc<AtomicBool>,
@@ -5011,13 +5378,13 @@ async fn run_phase1_worker(
     needed_cols: Arc<[usize]>,
     pool: Arc<dyn MemoryPool>,
     shared_dicts: Arc<SharedProbeDictCache>,
-    shared_worst_primary: Arc<std::sync::Mutex<Option<SortVal>>>,
+    shared_bound: Arc<SharedTopKBound>,
     granules_pruned_metric: Option<datafusion::physical_plan::metrics::Count>,
     prepared_tiles_metric: Option<datafusion::physical_plan::metrics::Count>,
     worker_cancel: CancellationToken,
 ) -> DataFusionResult<(Vec<HeapEntry>, usize, FusedReservation)> {
     let heap_limit = spec.heap_limit();
-    let mut ctx = spec.phase1_source.vortex_session().create_execution_ctx();
+    let mut ctx = phase1_scan.source.vortex_session().create_execution_ctx();
     let mut resolver =
         SpanProbeDictResolver::new(shared_dicts, &pool, "VortexTopKScanExec[prim_dict_probe]");
     let mut tracked = FusedReservation::new("VortexTopKScanExec[phase1_worker]", &pool);
@@ -5050,7 +5417,7 @@ async fn run_phase1_worker(
         else {
             continue;
         };
-        if can_prune_morsel_by_bounds(&morsel, &spec, &heap, &shared_worst_primary) {
+        if can_prune_morsel_by_bounds(&morsel, &spec, &heap, &shared_bound) {
             if let Some(counter) = &granules_pruned_metric {
                 counter.add(morsel.granule_count);
             }
@@ -5060,9 +5427,9 @@ async fn run_phase1_worker(
             }
             continue;
         }
-        let open_fut = spec.phase1_source.open_scan_batches(
+        let open_fut = phase1_scan.source.open_scan_batches(
             Arc::clone(&object_store),
-            &spec.phase1_config,
+            &phase1_scan.config,
             morsel.group_idx,
             morsel.file.clone(),
         )?;
@@ -5145,11 +5512,9 @@ async fn run_phase1_worker(
                 if heap.len() >= heap_limit
                     && let Some(worst) = heap.peek()
                 {
-                    tighten_shared_worst_primary(
-                        &shared_worst_primary,
-                        &worst.keys[0],
-                        spec.sort_options[0],
-                    );
+                    shared_bound.tighten(&worst.keys[0]);
+                } else {
+                    shared_bound.report_worker_partial(worker_slot, &heap);
                 }
             }
         }
@@ -13038,5 +13403,350 @@ mod tests {
             claimed <= 6,
             "filtered 80-granule scan must open <= 6 per-file waves instead of 80 granules, got claimed={claimed}"
         );
+    }
+
+    /// Verifies filtered Top-K closure (`Q23`–`Q26` contract) across:
+    /// - early waves with zero predicate matches followed by better winners in later files,
+    /// - equal boundary leading keys (`Ordering::Equal` ties NEVER pruned),
+    /// - `NULL` leading keys under both `NULLS FIRST` and `NULLS LAST`,
+    /// - `OFFSET` + `LIMIT`,
+    /// - multi-column `Q26`-shaped ordering (`ORDER BY event_time, search_phrase`),
+    /// - and monotonic dynamic bound expression construction + cross-worker partial arming.
+    #[tokio::test]
+    async fn filtered_top_k_dynamic_bound_closure_waves_ties_nulls_and_multi_col() {
+        use std::num::NonZeroUsize;
+
+        use arrow::array::{Int64Array, StringViewArray};
+        use arrow::datatypes::{Field, Schema};
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use url::Url;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex::layout::LayoutStrategy;
+        use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
+        use vortex::layout::layouts::struct_::writer::StructStrategy;
+        use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+        use vortex_datafusion::VortexFormat;
+
+        // 1. Direct verification of `build_dynamic_bound_expr`: ties (<=/>=),
+        //    NULLS FIRST (OR IS NULL / IS NULL), NULLS LAST, and Float NaN skip.
+        let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new("event_time", 0));
+        let asc_nl = build_dynamic_bound_expr(
+            &col_expr,
+            &SortVal::I64(42),
+            &DataType::Int64,
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+            true,
+        )
+        .expect("ASC NULLS LAST bound");
+        assert!(format!("{asc_nl}").contains("<="), "got {asc_nl}");
+        assert!(!format!("{asc_nl}").contains("IS NULL"), "got {asc_nl}");
+
+        let asc_nf = build_dynamic_bound_expr(
+            &col_expr,
+            &SortVal::I64(42),
+            &DataType::Int64,
+            SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+            true,
+        )
+        .expect("ASC NULLS FIRST nullable bound");
+        assert!(format!("{asc_nf}").contains("<="), "got {asc_nf}");
+        assert!(format!("{asc_nf}").contains("IS NULL"), "got {asc_nf}");
+
+        let null_nf = build_dynamic_bound_expr(
+            &col_expr,
+            &SortVal::Null,
+            &DataType::Int64,
+            SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+            true,
+        )
+        .expect("NULLS FIRST with Null bound must yield IS NULL");
+        assert!(format!("{null_nf}").contains("IS NULL"), "got {null_nf}");
+
+        assert!(
+            build_dynamic_bound_expr(
+                &col_expr,
+                &SortVal::Null,
+                &DataType::Int64,
+                SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+                true,
+            )
+            .is_none(),
+            "NULLS LAST with Null worst cannot prune"
+        );
+        assert!(
+            build_dynamic_bound_expr(
+                &col_expr,
+                &SortVal::F64(1.0),
+                &DataType::Float64,
+                SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+                true,
+            )
+            .is_none(),
+            "Float64 skips dynamic SQL bound to preserve total_cmp NaN semantics"
+        );
+
+        // 2. Direct verification of memory-governed cross-worker partial arming
+        //    on `SharedTopKBound` (verifying both arming and pool release).
+        let partials_pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let mut partials_res = FusedReservation::new("test_shared_bound_partials", &partials_pool);
+        partials_res
+            .sync_exact(16 * size_of::<SortVal>())
+            .expect("reserve partials");
+        let shared = SharedTopKBound {
+            primary_opts: SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+            primary_dt: DataType::Int64,
+            primary_nullable: true,
+            heap_limit: 4,
+            track_cross_worker: true,
+            armed: AtomicBool::new(false),
+            dynamic_filter: None,
+            worst_primary: Mutex::new(None),
+            worker_partials: Mutex::new(Some(CrossWorkerPartials {
+                slots: vec![Vec::with_capacity(4), Vec::with_capacity(4)],
+                combined: Vec::with_capacity(8),
+                _reservation: partials_res,
+            })),
+        };
+        let mut h0 = BinaryHeap::new();
+        let mut h1 = BinaryHeap::new();
+        let make_entry = |v: i64, r: u64| HeapEntry {
+            keys: vec![SortVal::I64(v)],
+            options: Arc::from([SortOptions {
+                descending: false,
+                nulls_first: false,
+            }]),
+            file_idx: 0,
+            row_idx: r,
+        };
+        h0.push(make_entry(100, 1));
+        h0.push(make_entry(300, 2));
+        shared.report_worker_partial(0, &h0);
+        assert!(
+            shared.current_worst().is_none(),
+            "2 < 4 matches must not arm bound yet"
+        );
+        h1.push(make_entry(200, 3));
+        h1.push(make_entry(400, 4));
+        shared.report_worker_partial(1, &h1);
+        assert_eq!(
+            shared.current_worst(),
+            Some(SortVal::I64(400)),
+            "combined 4 matches across 2 workers must immediately arm 4th bound"
+        );
+        assert_eq!(
+            partials_pool.reserved(),
+            0,
+            "partial-tracking reservation must be released immediately after arming"
+        );
+
+        // 3. End-to-end multi-file Zoned Vortex test:
+        //    - File 0: early granules have NO matches (`search_phrase = ""`), late
+        //      granules have matches with ties at `event_time = 200` and NULLs.
+        //    - File 1: overlaps File 0 and holds BETTER winners (`event_time = 50`,
+        //      ties at `event_time = 200` with lexicographically smaller `search_phrase`).
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, true),
+            Field::new("search_phrase", DataType::Utf8View, false),
+            Field::new("p1", DataType::Int64, false),
+            Field::new("p2", DataType::Int64, false),
+        ]));
+
+        let num_granules = 12usize;
+        let granule_rows = 64usize;
+        let total_rows = num_granules * granule_rows;
+        for file_idx in 0usize..2 {
+            let mut event_times: Vec<Option<i64>> = Vec::with_capacity(total_rows);
+            let mut phrases: Vec<String> = Vec::with_capacity(total_rows);
+            let mut p1s: Vec<i64> = Vec::with_capacity(total_rows);
+            let mut p2s: Vec<i64> = Vec::with_capacity(total_rows);
+            for g in 0..num_granules {
+                for r in 0..granule_rows {
+                    let gid = i64::try_from(g).expect("g");
+                    let rid = i64::try_from(r).expect("r");
+                    let (et, phrase) = if file_idx == 0 {
+                        if g < 4 {
+                            // Early wave: very small event_time, but predicate misses!
+                            (Some(10 + gid * 5 + (rid % 3)), String::new())
+                        } else if g == 4 && r < 2 {
+                            (None, format!("null_f0_{r}"))
+                        } else if g == 6 && r < 4 {
+                            // Equal boundary ties at event_time = 200 with larger search_phrase.
+                            (Some(200), format!("z_tie_{r}"))
+                        } else {
+                            (Some(500 + gid * 100 + rid), format!("late_f0_{g}_{r}"))
+                        }
+                    } else if g == 0 && r < 3 {
+                        // Better winners in file 1!
+                        (Some(50 + rid * 10), format!("early_f1_{r}"))
+                    } else if g == 5 && r < 4 {
+                        // Equal boundary ties at event_time = 200 with smaller search_phrase.
+                        (Some(200), format!("a_tie_{r}"))
+                    } else if g == 7 && r == 0 {
+                        (None, "null_f1_0".to_owned())
+                    } else {
+                        (Some(600 + gid * 100 + rid), String::new())
+                    };
+                    event_times.push(et);
+                    phrases.push(phrase);
+                    p1s.push(gid * 1000 + rid);
+                    p2s.push(i64::try_from(file_idx).expect("f") * 10_000 + rid);
+                }
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(event_times)),
+                    Arc::new(StringViewArray::from(
+                        phrases.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Int64Array::from(p1s)),
+                    Arc::new(Int64Array::from(p2s)),
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+            let chunked_flat: Arc<dyn LayoutStrategy> =
+                Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
+            let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
+                chunked_flat,
+                Arc::clone(&flat),
+                ZonedLayoutOptions {
+                    block_size: NonZeroUsize::new(granule_rows).expect("nonzero"),
+                    ..ZonedLayoutOptions::default()
+                },
+            ));
+            let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
+                zoned,
+                RepartitionWriterOptions {
+                    block_size_minimum: 0,
+                    block_len_multiple: granule_rows,
+                    block_size_target: None,
+                    canonicalize: false,
+                },
+            ));
+            let root_strategy: Arc<dyn LayoutStrategy> =
+                Arc::new(StructStrategy::new(Arc::clone(&flat), repartition));
+            let path = ObjPath::from(format!("e2_closure/part-{file_idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("open writer");
+            session
+                .write_options()
+                .with_strategy(root_strategy)
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown writer");
+        }
+
+        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
+        runtime.register_object_store(
+            &Url::parse("memory://topk-e2-closure/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url =
+            ListingTableUrl::parse("memory://topk-e2-closure/e2_closure/").expect("table url");
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        ctx.register_table("t", table).expect("register");
+
+        for (label, sql) in [
+            (
+                "q26_multi_col_ties_and_late_winners",
+                "SELECT event_time, search_phrase, p1, p2 FROM t WHERE search_phrase <> '' ORDER BY event_time ASC NULLS LAST, search_phrase ASC LIMIT 6",
+            ),
+            (
+                "q26_offset_across_tie_boundary",
+                "SELECT event_time, search_phrase, p1, p2 FROM t WHERE search_phrase <> '' ORDER BY event_time ASC NULLS LAST, search_phrase ASC LIMIT 4 OFFSET 3",
+            ),
+            (
+                "filtered_nulls_first",
+                "SELECT event_time, search_phrase, p1, p2 FROM t WHERE search_phrase <> '' ORDER BY event_time ASC NULLS FIRST, search_phrase ASC LIMIT 5",
+            ),
+            (
+                "filtered_desc_nulls_last",
+                "SELECT event_time, search_phrase, p1, p2 FROM t WHERE search_phrase <> '' ORDER BY event_time DESC NULLS LAST, search_phrase DESC LIMIT 5",
+            ),
+        ] {
+            let baseline = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let plan_for_fuse = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+            assert!(
+                find_top_k_exec(&fused).is_some(),
+                "{label}: expected VortexTopKScanExec"
+            );
+            let out_schema = fused.schema();
+            let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+            let fused_batches = collect(fused, ctx.task_ctx()).await.expect("fused");
+            let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
+            let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
+            assert_eq!(
+                fused_cat, base_cat,
+                "{label}: filtered Top-K parity mismatch"
+            );
+        }
     }
 }

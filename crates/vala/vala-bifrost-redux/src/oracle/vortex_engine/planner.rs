@@ -32,7 +32,9 @@ use datafusion::datasource::source::{DataSource as _, DataSourceExec};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
+use datafusion::physical_expr::expressions::{
+    BinaryExpr, CaseExpr, CastExpr, Column, Literal, NotExpr,
+};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -49,7 +51,9 @@ use vortex_datafusion::VortexSource;
 use super::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
 use super::dict_eval::ComputedColSpec;
 use super::having::extract_having_predicates;
-use super::key_layout::{KeyLayout, is_str_or_bin_type};
+use super::key_layout::{
+    CaseDictSelect, CaseIntPred, CompositeDictKeySchema, IntCmpOp, KeyLayout, is_str_or_bin_type,
+};
 use super::top_k::{TopKSortCol, TopKSpec};
 use super::{VortexAggregateExec, VortexAggregateSpec};
 
@@ -897,13 +901,39 @@ fn try_fuse_aggregate(
     }
     let has_trimmed_keys = kept_orig_indices.len() < orig_key_count;
 
-    // Extract kept GROUP BY columns (pure Column refs or non-volatile computed expressions).
+    // Extract kept GROUP BY columns (pure Column refs, native CASE dictionary
+    // selections, or non-volatile computed expressions).
+    // Pre-check whether all kept keys can form a CompositeDictKeySchema so we
+    // only intercept CASE expressions when composite handle selection applies.
+    let kept_fields_for_composite: Option<Vec<(usize, FieldRef)>> = kept_orig_indices
+        .iter()
+        .map(|&orig_idx| {
+            let (composed, _) = &composed_keys[orig_idx];
+            let f = composed.return_field(&leaf.raw_schema).ok()?;
+            Some((0usize, f))
+        })
+        .collect();
+    let composite_eligible = kept_fields_for_composite
+        .as_deref()
+        .is_some_and(|cols| CompositeDictKeySchema::try_new(cols, &[]).is_some());
+
     let mut builder = ColBuilder::new();
     let mut pending_keys: Vec<(ColRef, FieldRef)> = Vec::with_capacity(kept_orig_indices.len());
+    let mut case_selects: Vec<Option<CaseDictSelect>> = Vec::with_capacity(kept_orig_indices.len());
     for &orig_idx in &kept_orig_indices {
         let (expr, name) = &group_exprs[orig_idx];
+        let (composed, _) = &composed_keys[orig_idx];
+        if composite_eligible
+            && let Some((col_ref, field, case_sel)) =
+                try_match_case_dict_key(composed, &leaf.raw_schema, &mut builder, Some(name))
+        {
+            pending_keys.push((col_ref, field));
+            case_selects.push(Some(case_sel));
+            continue;
+        }
         let (col_ref, field) = builder.intern_expr(expr, &leaf, Some(name.as_str()))?;
         pending_keys.push((col_ref, field));
+        case_selects.push(None);
     }
 
     // Extract aggregate functions from bottom_agg (which sees leaf.input_schema).
@@ -966,7 +996,7 @@ fn try_fuse_aggregate(
         Some(pred) => extract_having_predicates(pred, orig_key_count, &aggs)?,
         None => Vec::new(),
     };
-    let mut layout = KeyLayout::choose(&key_cols);
+    let mut layout = KeyLayout::choose_with_case(&key_cols, &case_selects);
 
     // Remap `top_k` sort column indices from `outer.schema()` to the trimmed
     // aggregate output schema when redundant dependent keys were removed.
@@ -1442,6 +1472,222 @@ fn rewrite_dependent_offset_expr(
     (!saw_other_col).then_some(rewritten)
 }
 
+/// Returns `true` when casting from `src` to `dst` is a strictly non-narrowing
+/// same-family string or binary cast (`src == dst` for string/binary types,
+/// `Utf8 -> LargeUtf8 | Utf8View`, or `Binary -> LargeBinary | BinaryView`;
+/// never fallible `Binary* -> Utf8*` or offset-narrowing `Large*`/`*View -> Utf8/Binary`).
+#[inline]
+const fn is_lossless_same_family_str_cast(src: &DataType, dst: &DataType) -> bool {
+    matches!(
+        (src, dst),
+        (
+            DataType::Utf8,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) | (DataType::LargeUtf8, DataType::LargeUtf8)
+            | (DataType::Utf8View, DataType::Utf8View)
+            | (
+                DataType::Binary,
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+            )
+            | (DataType::LargeBinary, DataType::LargeBinary)
+            | (DataType::BinaryView, DataType::BinaryView)
+    )
+}
+
+/// Peels proven lossless UTF-8-to-UTF-8 or Binary-to-Binary [`CastExpr`]
+/// wrappers (never peeling fallible `Binary* -> Utf8*` casts).
+fn peel_same_family_str_cast<'a>(
+    mut expr: &'a Arc<dyn PhysicalExpr>,
+    raw_schema: &SchemaRef,
+) -> &'a Arc<dyn PhysicalExpr> {
+    while let Some(cast) = (expr.as_ref() as &dyn Any).downcast_ref::<CastExpr>() {
+        if let Ok(src_dt) = cast.expr().data_type(raw_schema)
+            && is_lossless_same_family_str_cast(&src_dt, cast.cast_type())
+        {
+            expr = cast.expr();
+        } else {
+            break;
+        }
+    }
+    expr
+}
+
+/// Parsed `ELSE` constant literal for [`try_match_case_dict_key`].
+enum CaseElseLiteral {
+    /// Non-null constant string/binary bytes.
+    Bytes(Vec<u8>),
+    /// Explicit `ELSE NULL`.
+    Null,
+}
+
+/// Extracts a constant string/binary literal or `NULL` literal from `expr`,
+/// returning `None` if `expr` is not a supported literal.
+fn extract_case_else_literal(
+    expr: &Arc<dyn PhysicalExpr>,
+    raw_schema: &SchemaRef,
+) -> Option<CaseElseLiteral> {
+    let inner = peel_same_family_str_cast(expr, raw_schema);
+    let lit = (inner.as_ref() as &dyn Any).downcast_ref::<Literal>()?;
+    match lit.value() {
+        ScalarValue::Utf8(opt) | ScalarValue::LargeUtf8(opt) | ScalarValue::Utf8View(opt) => {
+            Some(match opt {
+                Some(s) => CaseElseLiteral::Bytes(s.as_bytes().to_vec()),
+                None => CaseElseLiteral::Null,
+            })
+        }
+        ScalarValue::Binary(opt) | ScalarValue::LargeBinary(opt) | ScalarValue::BinaryView(opt) => {
+            Some(match opt {
+                Some(b) => CaseElseLiteral::Bytes(b.clone()),
+                None => CaseElseLiteral::Null,
+            })
+        }
+        ScalarValue::Null => Some(CaseElseLiteral::Null),
+        _ => None,
+    }
+}
+
+/// Parses a boolean integer-predicate expression into a [`CaseIntPred`] whose
+/// `proj_col` fields temporarily hold raw scan column indices.
+fn parse_case_int_pred(
+    expr: &Arc<dyn PhysicalExpr>,
+    raw_schema: &SchemaRef,
+) -> Option<CaseIntPred> {
+    if let Some(not) = (expr.as_ref() as &dyn Any).downcast_ref::<NotExpr>() {
+        let inner = parse_case_int_pred(not.arg(), raw_schema)?;
+        return Some(CaseIntPred::Not(Box::new(inner)));
+    }
+    let bin = (expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>()?;
+    match bin.op() {
+        Operator::And => {
+            let lhs = parse_case_int_pred(bin.left(), raw_schema)?;
+            let rhs = parse_case_int_pred(bin.right(), raw_schema)?;
+            Some(CaseIntPred::And(Box::new(lhs), Box::new(rhs)))
+        }
+        Operator::Or => {
+            let lhs = parse_case_int_pred(bin.left(), raw_schema)?;
+            let rhs = parse_case_int_pred(bin.right(), raw_schema)?;
+            Some(CaseIntPred::Or(Box::new(lhs), Box::new(rhs)))
+        }
+        Operator::Eq
+        | Operator::NotEq
+        | Operator::Lt
+        | Operator::LtEq
+        | Operator::Gt
+        | Operator::GtEq => {
+            let op = match bin.op() {
+                Operator::Eq => IntCmpOp::Eq,
+                Operator::NotEq => IntCmpOp::NotEq,
+                Operator::Lt => IntCmpOp::Lt,
+                Operator::LtEq => IntCmpOp::LtEq,
+                Operator::Gt => IntCmpOp::Gt,
+                Operator::GtEq => IntCmpOp::GtEq,
+                _ => unreachable!(),
+            };
+            parse_int_col_cmp(bin.left(), bin.right(), op, raw_schema)
+                .or_else(|| parse_int_col_cmp(bin.right(), bin.left(), op.flip(), raw_schema))
+        }
+        _ => None,
+    }
+}
+
+/// Parses `<int_col> <op> <int_literal>` into a signed or unsigned comparison.
+fn parse_int_col_cmp(
+    col_expr: &Arc<dyn PhysicalExpr>,
+    lit_expr: &Arc<dyn PhysicalExpr>,
+    op: IntCmpOp,
+    raw_schema: &SchemaRef,
+) -> Option<CaseIntPred> {
+    let scan_idx = extract_integer_col_ref(col_expr, raw_schema)?;
+    let lit = (lit_expr.as_ref() as &dyn Any).downcast_ref::<Literal>()?;
+    let col_dt = raw_schema.fields().get(scan_idx)?.data_type();
+    if matches!(col_dt, DataType::UInt64) {
+        let rhs = match lit.value() {
+            ScalarValue::UInt64(Some(v)) => *v,
+            ScalarValue::UInt32(Some(v)) => u64::from(*v),
+            ScalarValue::UInt16(Some(v)) => u64::from(*v),
+            ScalarValue::UInt8(Some(v)) => u64::from(*v),
+            ScalarValue::Int64(Some(v)) if *v >= 0 => v.cast_unsigned(),
+            ScalarValue::Int32(Some(v)) if *v >= 0 => u64::from(v.cast_unsigned()),
+            ScalarValue::Int16(Some(v)) if *v >= 0 => u64::from(v.cast_unsigned()),
+            ScalarValue::Int8(Some(v)) if *v >= 0 => u64::from(v.cast_unsigned()),
+            _ => return None,
+        };
+        return Some(CaseIntPred::ColCmpU64 {
+            proj_col: scan_idx,
+            op,
+            rhs,
+        });
+    }
+    let rhs = scalar_as_exact_i64(lit.value())?;
+    Some(CaseIntPred::ColCmpI64 {
+        proj_col: scan_idx,
+        op,
+        rhs,
+    })
+}
+
+/// Remaps raw scan column indices inside `pred` into `builder.needed_scan_cols`.
+fn intern_case_pred_cols(pred: &mut CaseIntPred, builder: &mut ColBuilder) {
+    match pred {
+        CaseIntPred::ColCmpI64 { proj_col, .. } | CaseIntPred::ColCmpU64 { proj_col, .. } => {
+            *proj_col = intern_col(&mut builder.needed_scan_cols, *proj_col);
+        }
+        CaseIntPred::And(a, b) | CaseIntPred::Or(a, b) => {
+            intern_case_pred_cols(a, builder);
+            intern_case_pred_cols(b, builder);
+        }
+        CaseIntPred::Not(inner) => intern_case_pred_cols(inner, builder),
+    }
+}
+
+/// Matches an eligible searched `CASE WHEN <int_pred> THEN <str_col> ELSE <const> END`
+/// key expression for native [`super::german_str::DictHandle`] selection without
+/// string payload materialization.
+fn try_match_case_dict_key(
+    composed: &Arc<dyn PhysicalExpr>,
+    raw_schema: &SchemaRef,
+    builder: &mut ColBuilder,
+    out_name: Option<&str>,
+) -> Option<(ColRef, FieldRef, CaseDictSelect)> {
+    let case_expr = (composed.as_ref() as &dyn Any).downcast_ref::<CaseExpr>()?;
+    if case_expr.expr().is_some() || case_expr.when_then_expr().len() != 1 {
+        return None;
+    }
+    let (when_expr, then_expr) = &case_expr.when_then_expr()[0];
+    let then_inner = peel_same_family_str_cast(then_expr, raw_schema);
+    let then_col = (then_inner.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+    let then_scan_idx = then_col.index();
+    let then_dt = raw_schema.fields().get(then_scan_idx)?.data_type();
+    if !is_str_or_bin_type(then_dt) {
+        return None;
+    }
+    let else_bytes = match case_expr.else_expr() {
+        None => None,
+        Some(e) => match extract_case_else_literal(e, raw_schema)? {
+            CaseElseLiteral::Bytes(b) => Some(b),
+            CaseElseLiteral::Null => None,
+        },
+    };
+    let mut pred = parse_case_int_pred(when_expr, raw_schema)?;
+    let mut out_field = composed.return_field(raw_schema).ok()?.as_ref().clone();
+    if !is_str_or_bin_type(out_field.data_type()) {
+        return None;
+    }
+    if let Some(n) = out_name
+        && !n.is_empty()
+    {
+        out_field = out_field.with_name(n);
+    }
+    // Commit scan column interning only after the full CASE shape is verified.
+    intern_case_pred_cols(&mut pred, builder);
+    let then_proj_col = intern_col(&mut builder.needed_scan_cols, then_scan_idx);
+    Some((
+        ColRef::Scan(then_proj_col),
+        Arc::new(out_field),
+        CaseDictSelect { pred, else_bytes },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1619,5 +1865,95 @@ mod tests {
                 "same-width overflow outcome diverged: baseline={base_r:?}, fused={fused_r:?}"
             ),
         }
+    }
+
+    /// Verifies that `peel_same_family_str_cast` and `try_match_case_dict_key`
+    /// never peel fallible `Binary* -> Utf8*` casts or offset-narrowing casts
+    /// (`LargeUtf8 -> Utf8`), while still peeling strictly non-narrowing
+    /// `Utf8 -> Utf8View` casts.
+    #[test]
+    fn case_dict_key_rejects_fallible_binary_to_utf8_cast() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Int32, true),
+            Field::new("bin_col", DataType::Binary, true),
+            Field::new("utf8_col", DataType::Utf8, true),
+            Field::new("large_utf8_col", DataType::LargeUtf8, true),
+        ]));
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("flag", 0)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+        ));
+        let else_empty: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Utf8View(Some(String::new()))));
+
+        // Fallible Binary -> Utf8View cast MUST NOT be peeled or matched.
+        let bin_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+            Arc::new(Column::new("bin_col", 1)),
+            DataType::Utf8View,
+            None,
+        ));
+        let peeled_bin = peel_same_family_str_cast(&bin_cast, &schema);
+        assert!(
+            Arc::ptr_eq(peeled_bin, &bin_cast),
+            "Binary -> Utf8View cast must not be peeled"
+        );
+        let case_bin: Arc<dyn PhysicalExpr> = Arc::new(
+            CaseExpr::try_new(
+                None,
+                vec![(Arc::clone(&pred), bin_cast)],
+                Some(Arc::clone(&else_empty)),
+            )
+            .expect("case expr"),
+        );
+        let mut builder = ColBuilder::new();
+        assert!(
+            try_match_case_dict_key(&case_bin, &schema, &mut builder, Some("s")).is_none(),
+            "CASE with Binary -> Utf8View cast must decline native DictHandle interception"
+        );
+
+        // Offset-narrowing LargeUtf8 -> Utf8 cast MUST NOT be peeled or matched.
+        let narrowing_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+            Arc::new(Column::new("large_utf8_col", 3)),
+            DataType::Utf8,
+            None,
+        ));
+        let peeled_narrow = peel_same_family_str_cast(&narrowing_cast, &schema);
+        assert!(
+            Arc::ptr_eq(peeled_narrow, &narrowing_cast),
+            "LargeUtf8 -> Utf8 narrowing cast must not be peeled"
+        );
+        let else_utf8: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new()))));
+        let case_narrow: Arc<dyn PhysicalExpr> = Arc::new(
+            CaseExpr::try_new(
+                None,
+                vec![(Arc::clone(&pred), narrowing_cast)],
+                Some(else_utf8),
+            )
+            .expect("case expr"),
+        );
+        assert!(
+            try_match_case_dict_key(&case_narrow, &schema, &mut builder, Some("s")).is_none(),
+            "CASE with LargeUtf8 -> Utf8 cast must decline native DictHandle interception"
+        );
+        assert!(
+            builder.needed_scan_cols.is_empty(),
+            "declined matches must not intern scan columns"
+        );
+
+        // Lossless non-narrowing Utf8 -> Utf8View cast MUST be peeled and matched.
+        let utf8_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+            Arc::new(Column::new("utf8_col", 2)),
+            DataType::Utf8View,
+            None,
+        ));
+        let case_utf8: Arc<dyn PhysicalExpr> = Arc::new(
+            CaseExpr::try_new(None, vec![(pred, utf8_cast)], Some(else_empty)).expect("case expr"),
+        );
+        assert!(
+            try_match_case_dict_key(&case_utf8, &schema, &mut builder, Some("s")).is_some(),
+            "CASE with lossless Utf8 -> Utf8View cast must match"
+        );
     }
 }

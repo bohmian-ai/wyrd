@@ -382,17 +382,24 @@ fn null_fixed_borrowed_sort_val(dt: &arrow::datatypes::DataType) -> BorrowedSort
 /// partitions owned by one output-partition worker.
 ///
 /// Eliminates per-partition `Vec<K>` slab allocations, kernel page-zeroing on
-/// partition reuse, and double-scatter traffic for narrow (`size_of::<K>() <= 16`)
-/// zero-column (`cols.is_empty()`) partitions up to `128` leaf buckets.
+/// partition reuse, key re-hashing between Pass 1 / Pass 2 / `MergeTable`, and
+/// double-scatter traffic for narrow (`size_of::<K>() <= 16`) zero-column
+/// (`cols.is_empty()`) partitions up to `128` leaf buckets.
 struct FlatSlabScratch<K: GroupKey> {
     /// Contiguous scattered keys across all leaf buckets (retained across partitions).
     keys: Vec<K>,
+    /// Contiguous canonical 64-bit hashes aligned with [`Self::keys`].
+    hashes: Vec<u64>,
+    /// Reusable Pass-1 source hash staging buffer avoiding key re-hashing in Pass 2.
+    src_hashes: Vec<u64>,
     /// Optional contiguous RLE run lengths aligned with [`Self::keys`].
     run_lens: Vec<u16>,
     /// Prefix-sum bucket boundaries (`len == num_buckets + 1`).
     offsets: Vec<usize>,
     /// Reusable per-bucket flushed pre-aggregated chunks (`len >= num_buckets`).
     flushed: Vec<FlushedPart<K>>,
+    /// Reusable per-bucket flushed canonical hashes aligned with [`Self::flushed`].
+    flushed_hashes: Vec<Vec<u64>>,
     /// Whether [`Self::run_lens`] holds active RLE run lengths for the current partition.
     has_rle: bool,
 }
@@ -402,9 +409,12 @@ impl<K: GroupKey> FlatSlabScratch<K> {
     fn new() -> Self {
         Self {
             keys: Vec::new(),
+            hashes: Vec::new(),
+            src_hashes: Vec::new(),
             run_lens: Vec::new(),
             offsets: Vec::new(),
             flushed: Vec::new(),
+            flushed_hashes: Vec::new(),
             has_rle: false,
         }
     }
@@ -416,20 +426,39 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             .flushed
             .capacity()
             .saturating_mul(size_of::<FlushedPart<K>>())
-            .saturating_add(self.flushed.iter().map(FlushedPart::allocated_bytes).sum());
+            .saturating_add(self.flushed.iter().map(FlushedPart::allocated_bytes).sum())
+            .saturating_add(
+                self.flushed_hashes
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<u64>>()),
+            )
+            .saturating_add(
+                self.flushed_hashes
+                    .iter()
+                    .map(|v| v.capacity().saturating_mul(size_of::<u64>()))
+                    .sum::<usize>(),
+            );
         self.keys
             .capacity()
             .saturating_mul(size_of::<K>())
+            .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(self.src_hashes.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.run_lens.capacity().saturating_mul(size_of::<u16>()))
             .saturating_add(self.offsets.capacity().saturating_mul(size_of::<usize>()))
             .saturating_add(flushed_bytes)
     }
 
-    /// Borrows leaf bucket `b` as a zero-copy [`ScatteredSlice`].
+    /// Borrows leaf bucket `b` as a zero-copy [`ScatteredSlice`] with carried
+    /// canonical hashes.
     #[inline]
     fn bucket(&self, b: usize) -> ScatteredSlice<'_, K> {
         let start = self.offsets[b];
         let end = self.offsets[b + 1];
+        let hashes = if self.hashes.is_empty() {
+            &[]
+        } else {
+            &self.hashes[start..end]
+        };
         let run_lens = if self.has_rle {
             &self.run_lens[start..end]
         } else {
@@ -437,6 +466,7 @@ impl<K: GroupKey> FlatSlabScratch<K> {
         };
         ScatteredSlice {
             keys: &self.keys[start..end],
+            hashes,
             run_lens,
             cols: &[],
         }
@@ -447,11 +477,16 @@ impl<K: GroupKey> FlatSlabScratch<K> {
         for fl in &mut self.flushed {
             fl.clear();
         }
+        for fh in &mut self.flushed_hashes {
+            fh.clear();
+        }
     }
 
     /// Scatters zero-column `inp_flushed` and `inp_scattered` chunks in a single
     /// radix pass (`spec.num_buckets <= FLAT_SLAB_MAX_BUCKETS`) into this reusable
-    /// contiguous slab using 2-pass exact count-then-scatter with stack-staged SWWC.
+    /// contiguous slab using 2-pass exact count-then-scatter with stack-staged SWWC,
+    /// computing each key's canonical hash ONCE and carrying it into
+    /// [`Self::hashes`] and [`Self::flushed_hashes`] for zero-rehash probing.
     ///
     /// Pre-reserves exact required bytes in `tracked` before any allocation so
     /// tight memory pools return `ResourcesExhausted` cleanly with zero leaked bytes.
@@ -492,7 +527,11 @@ impl<K: GroupKey> FlatSlabScratch<K> {
 
         self.clear_flushed();
         if self.flushed.len() < num_buckets {
-            let growth = vec_growth_bytes_for(&self.flushed, num_buckets - self.flushed.len());
+            let growth = vec_growth_bytes_for(&self.flushed, num_buckets - self.flushed.len())
+                .saturating_add(vec_growth_bytes_for(
+                    &self.flushed_hashes,
+                    num_buckets.saturating_sub(self.flushed_hashes.len()),
+                ));
             if growth > 0 {
                 accounting.try_grow_with(self.allocated_bytes().saturating_add(growth))?;
             }
@@ -500,10 +539,12 @@ impl<K: GroupKey> FlatSlabScratch<K> {
                 keys: Vec::new(),
                 accs: Vec::new(),
             });
+            self.flushed_hashes.resize_with(num_buckets, Vec::new);
             accounting.sync_with(self.allocated_bytes())?;
         }
 
-        // 1. Exact 2-pass count + pre-reserve + scatter for pre-aggregated flushed chunks.
+        // 1. Exact 2-pass count + pre-reserve + scatter for pre-aggregated flushed chunks
+        //    reusing `self.src_hashes` so each flushed key is hashed once.
         let total_flushed: usize = inp_flushed.iter().map(|f| f.keys.len()).sum();
         if total_flushed == 0 {
             for chunk in inp_flushed.drain(..) {
@@ -512,10 +553,25 @@ impl<K: GroupKey> FlatSlabScratch<K> {
                 accounting.release_drained(freed);
             }
         } else {
+            if self.src_hashes.capacity() < total_flushed {
+                let extra =
+                    (total_flushed - self.src_hashes.capacity()).saturating_mul(size_of::<u64>());
+                accounting.tracked.sync_exact(
+                    accounting
+                        .base_bytes
+                        .saturating_add(self.allocated_bytes())
+                        .saturating_add(extra),
+                )?;
+                self.src_hashes.clear();
+                self.src_hashes.reserve_exact(total_flushed);
+                accounting.sync_with(self.allocated_bytes())?;
+            }
+            self.src_hashes.clear();
             let mut fl_counts = [0usize; FLAT_SLAB_MAX_BUCKETS];
             for chunk in &inp_flushed {
                 for &k in &chunk.keys {
                     let h = k.mask_key(key_mask).hash_key(store, hasher);
+                    self.src_hashes.push(h);
                     fl_counts[spec.bucket_for_hash(h)] += 1;
                 }
             }
@@ -525,6 +581,11 @@ impl<K: GroupKey> FlatSlabScratch<K> {
                 if cnt > fl.keys.capacity() {
                     est_extra_flushed = est_extra_flushed
                         .saturating_add((cnt - fl.keys.capacity()).saturating_mul(size_of::<K>()));
+                }
+                let fh = &self.flushed_hashes[b];
+                if cnt > fh.capacity() {
+                    est_extra_flushed = est_extra_flushed
+                        .saturating_add((cnt - fh.capacity()).saturating_mul(size_of::<u64>()));
                 }
                 let acc_needed = cnt.saturating_mul(num_aggs);
                 if acc_needed > fl.accs.capacity() {
@@ -544,18 +605,25 @@ impl<K: GroupKey> FlatSlabScratch<K> {
                 if cnt > fl.keys.capacity() {
                     fl.keys.reserve_exact(cnt);
                 }
+                let fh = &mut self.flushed_hashes[b];
+                if cnt > fh.capacity() {
+                    fh.reserve_exact(cnt);
+                }
                 let acc_needed = cnt.saturating_mul(num_aggs);
                 if acc_needed > fl.accs.capacity() {
                     fl.accs.reserve_exact(acc_needed);
                 }
             }
             accounting.sync_with(self.allocated_bytes())?;
+            let mut fl_hash_cursor = 0usize;
             for chunk in inp_flushed.drain(..) {
                 let freed = chunk.allocated_bytes();
                 for (i, &k) in chunk.keys.iter().enumerate() {
-                    let h = k.mask_key(key_mask).hash_key(store, hasher);
+                    let h = self.src_hashes[fl_hash_cursor];
+                    fl_hash_cursor += 1;
                     let sb = spec.bucket_for_hash(h);
                     self.flushed[sb].keys.push(k);
+                    self.flushed_hashes[sb].push(h);
                     if num_aggs > 0 {
                         let base = i * num_aggs;
                         self.flushed[sb]
@@ -569,7 +637,8 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             }
         }
 
-        // 2. Exact 2-pass count + pre-reserve + SWWC scatter for raw scattered chunks.
+        // 2. Exact 2-pass count + pre-reserve + SWWC scatter for raw scattered chunks,
+        //    computing canonical hashes once in Pass 1 and reusing them in Pass 2 + MergeTable.
         let total_scattered: usize = inp_scattered.iter().map(|s| s.keys.len()).sum();
         let has_rle = inp_scattered.iter().any(|s| !s.run_lens.is_empty());
         self.has_rle = has_rle;
@@ -590,33 +659,115 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             return Ok(());
         }
 
+        // Size `src_hashes` with optional +1/16 headroom so subsequent partitions
+        // with small variance never reallocate; fall back to exact size on tight pools.
+        let headroom_target = total_scattered.saturating_add(total_scattered / 16);
+        if self.src_hashes.capacity() < total_scattered {
+            let mut src_cap = headroom_target;
+            let extra_headroom =
+                (src_cap - self.src_hashes.capacity()).saturating_mul(size_of::<u64>());
+            if accounting
+                .tracked
+                .sync_exact(
+                    accounting
+                        .base_bytes
+                        .saturating_add(self.allocated_bytes())
+                        .saturating_add(extra_headroom),
+                )
+                .is_err()
+            {
+                src_cap = total_scattered;
+                let extra_exact =
+                    (src_cap - self.src_hashes.capacity()).saturating_mul(size_of::<u64>());
+                accounting.tracked.sync_exact(
+                    accounting
+                        .base_bytes
+                        .saturating_add(self.allocated_bytes())
+                        .saturating_add(extra_exact),
+                )?;
+            }
+            self.src_hashes.clear();
+            self.src_hashes.reserve_exact(src_cap);
+            accounting.sync_with(self.allocated_bytes())?;
+        }
+        self.src_hashes.clear();
+
         let mut counts = [0usize; FLAT_SLAB_MAX_BUCKETS];
         for sp in &inp_scattered {
             for &k in &sp.keys {
                 let h = k.mask_key(key_mask).hash_key(store, hasher);
+                self.src_hashes.push(h);
                 counts[spec.bucket_for_hash(h)] += 1;
             }
         }
         let offsets_target_cap = self.offsets.capacity().max(num_buckets + 1);
-        let keys_target_cap = self.keys.capacity().max(total_scattered);
-        let rle_target_cap = if has_rle {
-            self.run_lens.capacity().max(total_scattered)
-        } else {
-            self.run_lens.capacity()
-        };
         let flushed_bytes: usize = self
             .flushed
             .capacity()
             .saturating_mul(size_of::<FlushedPart<K>>())
-            .saturating_add(self.flushed.iter().map(FlushedPart::allocated_bytes).sum());
-        let est_slab_bytes = keys_target_cap
-            .saturating_mul(size_of::<K>())
-            .saturating_add(rle_target_cap.saturating_mul(size_of::<u16>()))
-            .saturating_add(offsets_target_cap.saturating_mul(size_of::<usize>()))
-            .saturating_add(flushed_bytes);
-        accounting
+            .saturating_add(self.flushed.iter().map(FlushedPart::allocated_bytes).sum())
+            .saturating_add(
+                self.flushed_hashes
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<u64>>()),
+            )
+            .saturating_add(
+                self.flushed_hashes
+                    .iter()
+                    .map(|v| v.capacity().saturating_mul(size_of::<u64>()))
+                    .sum::<usize>(),
+            );
+        let src_hashes_bytes = self.src_hashes.capacity().saturating_mul(size_of::<u64>());
+        let calc_slab_bytes = |keys_cap: usize, hashes_cap: usize, rle_cap: usize| {
+            keys_cap
+                .saturating_mul(size_of::<K>())
+                .saturating_add(hashes_cap.saturating_mul(size_of::<u64>()))
+                .saturating_add(src_hashes_bytes)
+                .saturating_add(rle_cap.saturating_mul(size_of::<u16>()))
+                .saturating_add(offsets_target_cap.saturating_mul(size_of::<usize>()))
+                .saturating_add(flushed_bytes)
+        };
+
+        // Pre-admit slab buffers with +1/16 headroom when budget allows (avoiding
+        // reallocation on slightly larger partitions), falling back to exact
+        // `total_scattered` on tight pools.
+        let mut keys_target = if self.keys.capacity() >= total_scattered {
+            self.keys.capacity()
+        } else {
+            headroom_target
+        };
+        let mut hashes_target = if self.hashes.capacity() >= total_scattered {
+            self.hashes.capacity()
+        } else {
+            headroom_target
+        };
+        let mut rle_target = if has_rle {
+            if self.run_lens.capacity() >= total_scattered {
+                self.run_lens.capacity()
+            } else {
+                headroom_target
+            }
+        } else {
+            self.run_lens.capacity()
+        };
+        let est_headroom = calc_slab_bytes(keys_target, hashes_target, rle_target);
+        if accounting
             .tracked
-            .sync_exact(accounting.base_bytes.saturating_add(est_slab_bytes))?;
+            .sync_exact(accounting.base_bytes.saturating_add(est_headroom))
+            .is_err()
+        {
+            keys_target = self.keys.capacity().max(total_scattered);
+            hashes_target = self.hashes.capacity().max(total_scattered);
+            rle_target = if has_rle {
+                self.run_lens.capacity().max(total_scattered)
+            } else {
+                self.run_lens.capacity()
+            };
+            let est_exact = calc_slab_bytes(keys_target, hashes_target, rle_target);
+            accounting
+                .tracked
+                .sync_exact(accounting.base_bytes.saturating_add(est_exact))?;
+        }
 
         self.offsets.clear();
         if self.offsets.capacity() < num_buckets + 1 {
@@ -633,53 +784,110 @@ impl<K: GroupKey> FlatSlabScratch<K> {
         let mut cursors = [0usize; FLAT_SLAB_MAX_BUCKETS];
         cursors[..num_buckets].copy_from_slice(&self.offsets[..num_buckets]);
 
-        if self.keys.len() < total_scattered {
-            if self.keys.capacity() < total_scattered {
-                self.keys.reserve_exact(total_scattered - self.keys.len());
-            }
-            self.keys.resize(total_scattered, K::ZERO);
+        if self.keys.capacity() < total_scattered {
+            self.keys.clear();
+            self.keys.reserve_exact(keys_target);
         }
-        if has_rle && self.run_lens.len() < total_scattered {
+        if self.keys.len() < total_scattered {
+            self.keys
+                .resize(keys_target.min(self.keys.capacity()), K::ZERO);
+        }
+        if self.hashes.capacity() < total_scattered {
+            self.hashes.clear();
+            self.hashes.reserve_exact(hashes_target);
+        }
+        if self.hashes.len() < total_scattered {
+            self.hashes
+                .resize(hashes_target.min(self.hashes.capacity()), 0u64);
+        }
+        if has_rle {
             if self.run_lens.capacity() < total_scattered {
-                self.run_lens
-                    .reserve_exact(total_scattered - self.run_lens.len());
+                self.run_lens.clear();
+                self.run_lens.reserve_exact(rle_target);
             }
-            self.run_lens.resize(total_scattered, 0u16);
+            if self.run_lens.len() < total_scattered {
+                self.run_lens
+                    .resize(rle_target.min(self.run_lens.capacity()), 0u16);
+            }
         }
         accounting.sync_with(self.allocated_bytes())?;
 
         let keys_dst = &mut self.keys[..total_scattered];
+        let hashes_dst = &mut self.hashes[..total_scattered];
         let run_lens_dst = if has_rle {
             &mut self.run_lens[..total_scattered]
         } else {
             &mut []
         };
-        for sp in inp_scattered.drain(..) {
-            let freed = sp.allocated_bytes();
-            if !sp.keys.is_empty() {
-                if has_rle {
-                    scatter_flat_rle_swwc(
+        let src_hashes = &self.src_hashes[..total_scattered];
+        let mut hash_cursor = 0usize;
+        if has_rle {
+            let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+            let mut stage_h = [[0u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+            let mut stage_r = [[0u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+            let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+            for sp in inp_scattered.drain(..) {
+                let freed = sp.allocated_bytes();
+                let chunk_len = sp.keys.len();
+                if chunk_len > 0 {
+                    let chunk_hashes = &src_hashes[hash_cursor..hash_cursor + chunk_len];
+                    hash_cursor += chunk_len;
+                    scatter_flat_rle_swwc_chunk(
                         &sp.keys,
+                        chunk_hashes,
                         &sp.run_lens,
-                        (keys_dst, run_lens_dst),
+                        (keys_dst, hashes_dst, run_lens_dst),
+                        (&mut stage_k, &mut stage_h, &mut stage_r, &mut stage_len),
                         &mut cursors,
-                        key_mask,
                         spec,
-                        (store, hasher),
-                    );
-                } else {
-                    scatter_flat_keys_swwc(
-                        &sp.keys,
-                        keys_dst,
-                        &mut cursors,
-                        key_mask,
-                        spec,
-                        (store, hasher),
                     );
                 }
+                drop(sp);
+                accounting.release_drained(freed);
             }
-            drop(sp);
-            accounting.release_drained(freed);
+            for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+                let n = usize::from(cnt);
+                if n > 0 {
+                    let pos = cursors[sb];
+                    let end = pos + n;
+                    keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
+                    hashes_dst[pos..end].copy_from_slice(&stage_h[sb][..n]);
+                    run_lens_dst[pos..end].copy_from_slice(&stage_r[sb][..n]);
+                    cursors[sb] = end;
+                }
+            }
+        } else {
+            let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+            let mut stage_h = [[0u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+            let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+            for sp in inp_scattered.drain(..) {
+                let freed = sp.allocated_bytes();
+                let chunk_len = sp.keys.len();
+                if chunk_len > 0 {
+                    let chunk_hashes = &src_hashes[hash_cursor..hash_cursor + chunk_len];
+                    hash_cursor += chunk_len;
+                    scatter_flat_keys_swwc_chunk(
+                        &sp.keys,
+                        chunk_hashes,
+                        (keys_dst, hashes_dst),
+                        (&mut stage_k, &mut stage_h, &mut stage_len),
+                        &mut cursors,
+                        spec,
+                    );
+                }
+                drop(sp);
+                accounting.release_drained(freed);
+            }
+            for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+                let n = usize::from(cnt);
+                if n > 0 {
+                    let pos = cursors[sb];
+                    let end = pos + n;
+                    keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
+                    hashes_dst[pos..end].copy_from_slice(&stage_h[sb][..n]);
+                    cursors[sb] = end;
+                }
+            }
         }
         for (b, &cursor) in cursors.iter().enumerate().take(num_buckets) {
             debug_assert_eq!(cursor, self.offsets[b + 1]);
@@ -689,87 +897,111 @@ impl<K: GroupKey> FlatSlabScratch<K> {
     }
 }
 
-/// Stack-staged SWWC scatter of non-RLE keys into a pre-sized contiguous slab
-/// for up to [`FLAT_SLAB_MAX_BUCKETS`] (`128`) buckets in one pass.
-fn scatter_flat_keys_swwc<K: GroupKey>(
+/// Stack-staged SWWC scatter of one non-RLE `(keys, hashes)` chunk into
+/// pre-sized contiguous slabs for up to [`FLAT_SLAB_MAX_BUCKETS`] (`128`)
+/// buckets in one pass, reusing precomputed canonical hashes with zero re-hashing.
+///
+/// # Preconditions
+///
+/// - `keys.len() == hashes.len()`.
+/// - `spec.num_buckets` is a power of two `<= FLAT_SLAB_MAX_BUCKETS`.
+/// - `dst_slabs.0` (`keys_slab`) and `dst_slabs.1` (`hashes_slab`) are pre-sized
+///   to cover every bucket range `[cursors[sb]..offsets[sb + 1]]` written by
+///   this chunk plus any buffered entries already in `stage`.
+/// - `stage_len[sb] < FLAT_SLAB_SWWC_BURST` for every `sb < spec.num_buckets`.
+///
+/// # Panics
+///
+/// Panics if `cursors[sb] + FLAT_SLAB_SWWC_BURST` exceeds `keys_slab.len()` or
+/// `hashes_slab.len()`, or if `spec.bucket_for_hash(h) >= FLAT_SLAB_MAX_BUCKETS`.
+fn scatter_flat_keys_swwc_chunk<K: GroupKey>(
     keys: &[K],
-    keys_slab: &mut [K],
+    hashes: &[u64],
+    dst_slabs: (&mut [K], &mut [u64]),
+    stage: (
+        &mut [[K; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [u8; FLAT_SLAB_MAX_BUCKETS],
+    ),
     cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
-    key_mask: u128,
     spec: RadixSplitSpec,
-    hash_ctx: (&StrStore<'_>, &LocalByteHasher),
 ) {
-    let (store, hasher) = hash_ctx;
-    let mut stage = [[keys[0]; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-    let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
-    for &k in keys {
-        let h = k.mask_key(key_mask).hash_key(store, hasher);
+    let (keys_slab, hashes_slab) = dst_slabs;
+    let (stage_k, stage_h, stage_len) = stage;
+    for (&k, &h) in keys.iter().zip(hashes.iter()) {
         let sb = spec.bucket_for_hash(h);
         let cur = usize::from(stage_len[sb]);
-        stage[sb][cur] = k;
+        stage_k[sb][cur] = k;
+        stage_h[sb][cur] = h;
         if cur + 1 == FLAT_SLAB_SWWC_BURST {
             let pos = cursors[sb];
             let end = pos + FLAT_SLAB_SWWC_BURST;
-            keys_slab[pos..end].copy_from_slice(&stage[sb]);
+            keys_slab[pos..end].copy_from_slice(&stage_k[sb]);
+            hashes_slab[pos..end].copy_from_slice(&stage_h[sb]);
             cursors[sb] = end;
             stage_len[sb] = 0;
         } else {
             stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
         }
     }
-    for (sb, &cnt) in stage_len.iter().enumerate().take(spec.num_buckets) {
-        let n = usize::from(cnt);
-        if n > 0 {
-            let pos = cursors[sb];
-            let end = pos + n;
-            keys_slab[pos..end].copy_from_slice(&stage[sb][..n]);
-            cursors[sb] = end;
-        }
-    }
 }
 
-/// Stack-staged SWWC scatter of RLE `(keys, run_lens)` into pre-sized contiguous
-/// slabs for up to [`FLAT_SLAB_MAX_BUCKETS`] (`128`) buckets in one pass.
-fn scatter_flat_rle_swwc<K: GroupKey>(
+/// Stack-staged SWWC scatter of one RLE `(keys, hashes, run_lens)` chunk into
+/// pre-sized contiguous slabs for up to [`FLAT_SLAB_MAX_BUCKETS`] (`128`)
+/// buckets in one pass, reusing precomputed canonical hashes with zero re-hashing.
+///
+/// # Preconditions
+///
+/// - `keys.len() == hashes.len()`, and `run_lens` is either empty or has
+///   `run_lens.len() == keys.len()`.
+/// - `spec.num_buckets` is a power of two `<= FLAT_SLAB_MAX_BUCKETS`.
+/// - `dst_slabs` (`keys_slab`, `hashes_slab`, `run_lens_slab`) are pre-sized
+///   to cover every bucket range `[cursors[sb]..offsets[sb + 1]]` written by
+///   this chunk plus any buffered entries already in `stage`.
+/// - `stage_len[sb] < FLAT_SLAB_SWWC_BURST` for every `sb < spec.num_buckets`.
+///
+/// # Panics
+///
+/// Panics if `cursors[sb] + FLAT_SLAB_SWWC_BURST` exceeds any destination slab
+/// length, if `run_lens` is non-empty with length `< keys.len()`, or if
+/// `spec.bucket_for_hash(h) >= FLAT_SLAB_MAX_BUCKETS`.
+#[expect(
+    clippy::type_complexity,
+    reason = "internal RLE chunk SWWC helper bundling destination slabs and hoisted stage buffers"
+)]
+fn scatter_flat_rle_swwc_chunk<K: GroupKey>(
     keys: &[K],
+    hashes: &[u64],
     run_lens: &[u16],
-    dst_slabs: (&mut [K], &mut [u16]),
+    dst_slabs: (&mut [K], &mut [u64], &mut [u16]),
+    stage: (
+        &mut [[K; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [u8; FLAT_SLAB_MAX_BUCKETS],
+    ),
     cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
-    key_mask: u128,
     spec: RadixSplitSpec,
-    hash_ctx: (&StrStore<'_>, &LocalByteHasher),
 ) {
-    let (store, hasher) = hash_ctx;
-    let (keys_slab, run_lens_slab) = dst_slabs;
+    let (keys_slab, hashes_slab, run_lens_slab) = dst_slabs;
+    let (stage_k, stage_h, stage_r, stage_len) = stage;
     let has_run_lens = !run_lens.is_empty();
-    let mut stage_k = [[keys[0]; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-    let mut stage_r = [[0u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-    let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
-    for (i, &k) in keys.iter().enumerate() {
-        let h = k.mask_key(key_mask).hash_key(store, hasher);
+    for (i, (&k, &h)) in keys.iter().zip(hashes.iter()).enumerate() {
         let sb = spec.bucket_for_hash(h);
         let cur = usize::from(stage_len[sb]);
         stage_k[sb][cur] = k;
+        stage_h[sb][cur] = h;
         stage_r[sb][cur] = if has_run_lens { run_lens[i] } else { 1 };
         if cur + 1 == FLAT_SLAB_SWWC_BURST {
             let pos = cursors[sb];
             let end = pos + FLAT_SLAB_SWWC_BURST;
             keys_slab[pos..end].copy_from_slice(&stage_k[sb]);
+            hashes_slab[pos..end].copy_from_slice(&stage_h[sb]);
             run_lens_slab[pos..end].copy_from_slice(&stage_r[sb]);
             cursors[sb] = end;
             stage_len[sb] = 0;
         } else {
             stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
-        }
-    }
-    for (sb, &cnt) in stage_len.iter().enumerate().take(spec.num_buckets) {
-        let n = usize::from(cnt);
-        if n > 0 {
-            let pos = cursors[sb];
-            let end = pos + n;
-            keys_slab[pos..end].copy_from_slice(&stage_k[sb][..n]);
-            run_lens_slab[pos..end].copy_from_slice(&stage_r[sb][..n]);
-            cursors[sb] = end;
         }
     }
 }
@@ -880,7 +1112,7 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
     /// decoding, or batch construction fails.
     fn process_leaf(
         &mut self,
-        bucket: (&FlushedPart<K>, ScatteredSlice<'_, K>),
+        bucket: (&FlushedPart<K>, &[u64], ScatteredSlice<'_, K>),
         row_scratch: &mut Vec<AccSlot>,
         ctx: &MergeContext<'_>,
         tracked: &mut TrackedReservation,
@@ -890,7 +1122,7 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
             &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
         ),
     ) -> DataFusionResult<()> {
-        let (flushed, scattered) = bucket;
+        let (flushed, flushed_hashes, scattered) = bucket;
         let (key_sort_val, decode_keys) = callbacks;
         let MergeContext {
             aggs,
@@ -906,10 +1138,22 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
         self.table.clear();
         let topk_bytes = self.topk_bytes();
         let merge_base = retained_bytes.saturating_add(topk_bytes);
+        let leaf_rows = flushed.keys.len().saturating_add(scattered.keys.len());
+        if self.table.table.allocation_size() == 0 && leaf_rows > 0 {
+            let _ =
+                self.table
+                    .try_reserve_initial(leaf_rows.min(32_768), aggs, tracked, merge_base);
+        }
         let mut prev_alloc = self.table.allocated_bytes();
         if !flushed.keys.is_empty() {
-            self.table
-                .merge_flushed_chunk(flushed, ctx, tracked, merge_base, &mut prev_alloc)?;
+            self.table.merge_flushed_chunk_with_hashes(
+                flushed,
+                flushed_hashes,
+                ctx,
+                tracked,
+                merge_base,
+                &mut prev_alloc,
+            )?;
         }
         if !scattered.is_empty() {
             self.table.merge_scattered_slice(
@@ -1231,7 +1475,11 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 .allocated_bytes()
                 .saturating_add(scratch.allocated_bytes());
             executor.process_leaf(
-                (&flat_slab.flushed[b], flat_slab.bucket(b)),
+                (
+                    &flat_slab.flushed[b],
+                    &flat_slab.flushed_hashes[b],
+                    flat_slab.bucket(b),
+                ),
                 &mut scratch.row_scratch,
                 ctx,
                 tracked,
@@ -1239,6 +1487,7 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 (key_sort_val, decode_keys),
             )?;
             flat_slab.flushed[b].clear();
+            flat_slab.flushed_hashes[b].clear();
         }
     } else if use_flat_slab && use_two_level {
         // Extreme single-partition skew (> `thresholds.two_level`): 2-level `16 -> 16`
@@ -1251,7 +1500,9 @@ fn execute_merge_partition_inner<K: GroupKey>(
         let mut mid = scatter_into_flat_slab(
             RadixScatterInput {
                 flushed: inp.flushed,
+                flushed_hashes: Vec::new(),
                 scattered: inp.scattered,
+                scattered_hashes: Vec::new(),
                 spec: RadixSplitSpec {
                     num_buckets: MERGE_TWO_LEVEL_FANOUT,
                     shift: MERGE_RADIX_SHIFT,
@@ -1271,8 +1522,11 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     accs: Vec::new(),
                 },
             );
+            let mid_fh = std::mem::take(&mut mid.flushed_hashes[m]);
             let mid_sc = mid.slab.bucket(m);
-            let mid_fl_bytes = mid_fl.allocated_bytes();
+            let mid_fl_bytes = mid_fl
+                .allocated_bytes()
+                .saturating_add(mid_fh.capacity().saturating_mul(size_of::<u64>()));
             if mid_fl.keys.is_empty() && mid_sc.is_empty() {
                 mid_retained = mid_retained.saturating_sub(mid_fl_bytes);
                 continue;
@@ -1284,7 +1538,7 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 .saturating_add(flat_slab.allocated_bytes())
                 .saturating_add(topk_bytes);
             let mut leaf = scatter_slice_into_flat_slab(
-                Some(mid_fl),
+                Some((mid_fl, mid_fh)),
                 mid_sc,
                 RadixSplitSpec {
                     num_buckets: MERGE_TWO_LEVEL_FANOUT,
@@ -1310,7 +1564,11 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     .saturating_add(scratch.allocated_bytes())
                     .saturating_add(flat_slab.allocated_bytes());
                 executor.process_leaf(
-                    (&leaf.flushed[b], leaf.slab.bucket(b)),
+                    (
+                        &leaf.flushed[b],
+                        &leaf.flushed_hashes[b],
+                        leaf.slab.bucket(b),
+                    ),
                     &mut scratch.row_scratch,
                     ctx,
                     tracked,
@@ -1318,8 +1576,10 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     (key_sort_val, decode_keys),
                 )?;
                 leaf.flushed[b].clear();
+                leaf.flushed_hashes[b].clear();
             }
             drop(leaf.flushed);
+            drop(leaf.flushed_hashes);
             drop(leaf.slab);
         }
         drop(mid);
@@ -1330,7 +1590,9 @@ fn execute_merge_partition_inner<K: GroupKey>(
         let (mid_buckets, mut mid_bytes) = scatter_into_owned_buckets(
             RadixScatterInput {
                 flushed: inp.flushed,
+                flushed_hashes: Vec::new(),
                 scattered: inp.scattered,
+                scattered_hashes: Vec::new(),
                 spec: RadixSplitSpec {
                     num_buckets: MERGE_TWO_LEVEL_FANOUT,
                     shift: MERGE_RADIX_SHIFT,
@@ -1357,20 +1619,22 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 .saturating_add(executor.table.allocated_bytes())
                 .saturating_add(flat_slab.allocated_bytes())
                 .saturating_add(topk_bytes);
-            let mid_flushed = if mid.flushed.keys.is_empty() {
-                Vec::new()
+            let (mid_flushed, mid_flushed_hashes) = if mid.flushed.keys.is_empty() {
+                (Vec::new(), Vec::new())
             } else {
-                vec![mid.flushed]
+                (vec![mid.flushed], vec![mid.flushed_hashes])
             };
-            let mid_scattered = if mid.scattered.keys.is_empty() {
-                Vec::new()
+            let (mid_scattered, mid_scattered_hashes) = if mid.scattered.keys.is_empty() {
+                (Vec::new(), Vec::new())
             } else {
-                vec![mid.scattered]
+                (vec![mid.scattered], vec![mid.scattered_hashes])
             };
             let (leaf_buckets, leaf_bytes) = scatter_into_owned_buckets(
                 RadixScatterInput {
                     flushed: mid_flushed,
+                    flushed_hashes: mid_flushed_hashes,
                     scattered: mid_scattered,
+                    scattered_hashes: mid_scattered_hashes,
                     spec: RadixSplitSpec {
                         num_buckets: MERGE_TWO_LEVEL_FANOUT,
                         shift: MERGE_PASS2_SHIFT,
@@ -1397,7 +1661,14 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     .saturating_add(scratch.allocated_bytes())
                     .saturating_add(flat_slab.allocated_bytes());
                 executor.process_leaf(
-                    (&leaf.flushed, ScatteredSlice::from_scatter(&leaf.scattered)),
+                    (
+                        &leaf.flushed,
+                        &leaf.flushed_hashes,
+                        ScatteredSlice::from_scatter_with_hashes(
+                            &leaf.scattered,
+                            &leaf.scattered_hashes,
+                        ),
+                    ),
                     &mut scratch.row_scratch,
                     ctx,
                     tracked,
@@ -1405,7 +1676,9 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     (key_sort_val, decode_keys),
                 )?;
                 drop(leaf.flushed);
+                drop(leaf.flushed_hashes);
                 drop(leaf.scattered);
+                drop(leaf.scattered_hashes);
                 outer_bytes = outer_bytes.saturating_sub(leaf_bytes_this);
             }
         }
@@ -1426,7 +1699,9 @@ fn execute_merge_partition_inner<K: GroupKey>(
         let _sb_bytes = scatter_into_radix_buckets_in_place(
             RadixScatterInput {
                 flushed: inp.flushed,
+                flushed_hashes: Vec::new(),
                 scattered: inp.scattered,
+                scattered_hashes: Vec::new(),
                 spec: RadixSplitSpec {
                     num_buckets: num_sb,
                     shift: MERGE_RADIX_SHIFT,
@@ -1439,7 +1714,9 @@ fn execute_merge_partition_inner<K: GroupKey>(
             },
             RadixScatterDst {
                 flushed: &mut scratch.sb_flushed,
+                flushed_hashes: &mut scratch.sb_flushed_hashes,
                 scattered: &mut scratch.sb_scattered,
+                scattered_hashes: &mut scratch.sb_scattered_hashes,
                 indices: &mut scratch.sb_indices,
             },
             ctx,
@@ -1450,9 +1727,13 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 .allocated_bytes()
                 .saturating_add(flat_slab.allocated_bytes());
             let fl = &scratch.sb_flushed[sb];
-            let sp = ScatteredSlice::from_scatter(&scratch.sb_scattered[sb]);
+            let fh = &scratch.sb_flushed_hashes[sb];
+            let sp = ScatteredSlice::from_scatter_with_hashes(
+                &scratch.sb_scattered[sb],
+                &scratch.sb_scattered_hashes[sb],
+            );
             executor.process_leaf(
-                (fl, sp),
+                (fl, fh, sp),
                 &mut scratch.row_scratch,
                 ctx,
                 tracked,
@@ -1460,7 +1741,9 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 (key_sort_val, decode_keys),
             )?;
             scratch.sb_flushed[sb].clear();
+            scratch.sb_flushed_hashes[sb].clear();
             scratch.sb_scattered[sb].clear();
+            scratch.sb_scattered_hashes[sb].clear();
         }
     }
 
@@ -1763,5 +2046,227 @@ mod tests {
         );
         drop(tracked_oom);
         assert_eq!(tight_pool.reserved(), 0);
+    }
+
+    /// Verifies canonical hash reuse across 1-pass 64-leaf, 1-pass 128-leaf,
+    /// and 2-level `16 -> 16` flat-slab radix scatter plus `MergeTable` growth
+    /// for `Q30`–`Q32`-shaped `u128` inline-payload (`COUNT`, `SUM`, `AVG`)
+    /// riders (including mixed flushed + scattered chunks and multi-partition
+    /// `FlatSlabScratch` headroom growth), asserting exact parity and
+    /// `pool.reserved() == 0`.
+    #[test]
+    fn hash_reuse_radix_scatter_table_growth_u128_riders_parity_and_pool_release() {
+        let store = StrStore::new(&[], &[]);
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let ingest_res = IngestReservationPool::new(Vec::new());
+        let key_field = Arc::new(Field::new("k", DataType::Int64, false));
+        let key_cols = vec![(0usize, Arc::clone(&key_field))];
+        let mut layout = KeyLayout::FixedU64(
+            FixedKeySchema::try_new(&[(0, DataType::Int64, false)], 64, false)
+                .expect("FixedU64 schema"),
+        );
+        let aggs = vec![
+            AggKind::CountStar,
+            AggKind::Sum {
+                proj_col: 1,
+                input_type: DataType::Int32,
+                output_type: DataType::Int64,
+                input_nullable: false,
+            },
+            AggKind::Avg {
+                proj_col: 2,
+                input_type: DataType::Int32,
+                input_nullable: false,
+            },
+        ];
+        let scatter_spec = ScatterSpec::build_with_inline(
+            &aggs,
+            &[None, Some((-100, 100)), Some((0, 4096))],
+            &key_cols,
+            &mut layout,
+        );
+        let inline = scatter_spec
+            .inline_payload
+            .as_ref()
+            .expect("inline payload active");
+        let sum_shift = inline.cols[0].fixed_col.bit_offset;
+        let avg_shift = inline.cols[1].fixed_col.bit_offset;
+
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("cnt", DataType::Int64, false),
+            Field::new("s", DataType::Int64, true),
+            Field::new("a", DataType::Float64, true),
+        ]));
+        let KeyLayout::FixedU128(fixed_schema) = &layout else {
+            panic!("expected promoted FixedU128 layout");
+        };
+        let key_sort = |k_opt: Option<u128>, ci: usize| {
+            fixed_schema.borrowed_sort_val(k_opt.expect("non-null key"), ci)
+        };
+        let decode_keys = |ks: &[Option<u128>]| Ok(fixed_schema.decode_u128_keys_opt(ks));
+
+        let ctx = MergeContext {
+            aggs: &aggs,
+            scatter_spec: &scatter_spec,
+            mode: AggregateOutputMode::Final,
+            having: &[],
+            top_k: None,
+            num_key_cols: 1,
+            store: &store,
+            hasher: &hasher,
+            output_schema: &output_schema,
+            ingest_res: &ingest_res,
+        };
+
+        let make_mixed_input = |rows: usize, seed: usize| -> PartitionInput<u128> {
+            let mut sp1 = PartitionScatter::<u128>::new(&scatter_spec);
+            let mut sp2 = PartitionScatter::<u128>::new(&scatter_spec);
+            for i in 0..rows {
+                let key = i64::try_from((i * 13 + seed * 17) % 1021).expect("fits i64");
+                let s_val = i8::try_from((i + seed) % 19).expect("fits i8") - 9;
+                let a_val = u16::try_from((i * 23 + seed * 5) % 2048).expect("fits u16");
+                let packed = u128::from(key.cast_unsigned())
+                    | (u128::from(s_val.cast_unsigned()) << sum_shift)
+                    | (u128::from(a_val) << avg_shift);
+                if i % 2 == 0 {
+                    sp1.keys.push(packed);
+                } else {
+                    sp2.keys.push(packed);
+                }
+            }
+            let mut fl = FlushedPart {
+                keys: Vec::new(),
+                accs: Vec::new(),
+            };
+            for g in 0_i64..64 {
+                fl.keys.push(u128::from(g.cast_unsigned()));
+                fl.accs.push(AccSlot { lo: 3, hi: 0 });
+                fl.accs.push(AccSlot {
+                    lo: (g - 20).cast_unsigned(),
+                    hi: 1,
+                });
+                fl.accs.push(AccSlot {
+                    lo: ((g as f64) * 3.0).to_bits(),
+                    hi: 3,
+                });
+            }
+            PartitionInput {
+                flushed: vec![fl],
+                scattered: vec![sp1, sp2],
+                null_acc: None,
+            }
+        };
+
+        let collect_map = |batches: &[RecordBatch]| -> BTreeMap<i64, (i64, i64, u64)> {
+            let mut map = BTreeMap::new();
+            for b in batches {
+                let ks = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("k");
+                let cs = b
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("cnt");
+                let ss = b
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("sum");
+                let av = b
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("avg");
+                for r in 0..b.num_rows() {
+                    let prev = map.insert(
+                        ks.value(r),
+                        (cs.value(r), ss.value(r), av.value(r).to_bits()),
+                    );
+                    assert!(prev.is_none(), "duplicate group key in output");
+                }
+            }
+            map
+        };
+
+        let mut tracked_direct = TrackedReservation::new("e1_direct", &pool);
+        let direct = execute_merge_partition_with_all_thresholds(
+            make_mixed_input(3000, 1),
+            &ctx,
+            &mut tracked_direct,
+            (usize::MAX, usize::MAX, usize::MAX),
+            &key_sort,
+            &decode_keys,
+        )
+        .expect("direct");
+        drop(tracked_direct);
+        let expected = collect_map(&direct);
+
+        // 1-pass 64-leaf, 1-pass 128-leaf, and 2-level 16->16 must all match direct identically.
+        for (label, thresholds) in [
+            ("one_pass_64", (16, usize::MAX, usize::MAX)),
+            ("one_pass_128", (16, 64, usize::MAX)),
+            ("two_level_16x16", (16, 64, 128)),
+        ] {
+            let mut tracked = TrackedReservation::new(label, &pool);
+            let out = execute_merge_partition_with_all_thresholds(
+                make_mixed_input(3000, 1),
+                &ctx,
+                &mut tracked,
+                thresholds,
+                &key_sort,
+                &decode_keys,
+            )
+            .expect(label);
+            drop(tracked);
+            assert_eq!(collect_map(&out), expected, "{label} parity mismatch");
+        }
+
+        // Reuse one FlatSlabScratch + MergeTable across two partitions where the
+        // second partition grows past the first partition's headroom capacity.
+        let mut scratch = MergeScratch::<u128>::new(aggs.len());
+        let mut table = MergeTable::<u128>::new(&aggs);
+        let mut flat_slab = FlatSlabScratch::<u128>::new();
+        let mut tracked_reuse = TrackedReservation::new("e1_reuse_grow", &pool);
+        let thresholds = MergeThresholds {
+            direct: 16,
+            leaf_128: 64,
+            two_level: usize::MAX,
+        };
+        let p1 = execute_merge_partition_inner(
+            make_mixed_input(1000, 2),
+            &ctx,
+            thresholds,
+            &mut tracked_reuse,
+            &mut scratch,
+            &mut table,
+            &mut flat_slab,
+            &key_sort,
+            &decode_keys,
+        )
+        .expect("p1");
+        let p2 = execute_merge_partition_inner(
+            make_mixed_input(3000, 1),
+            &ctx,
+            thresholds,
+            &mut tracked_reuse,
+            &mut scratch,
+            &mut table,
+            &mut flat_slab,
+            &key_sort,
+            &decode_keys,
+        )
+        .expect("p2");
+        assert_eq!(collect_map(&p2), expected);
+        assert!(!p1.is_empty());
+        drop(flat_slab);
+        drop(table);
+        drop(scratch);
+        drop(tracked_reuse);
+        assert_eq!(pool.reserved(), 0);
     }
 }

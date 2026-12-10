@@ -8696,3 +8696,712 @@ fn pending_dict_pre_agg_fallback_compacted_to_direct_compacted_exact_parity() {
         "pool.reserved() must return to 0 after dropping pre-agg and registry"
     );
 }
+
+#[test]
+fn dict_handle_cross_slot_constant_uniqueness_and_forced_hash_collision() {
+    use super::german_str::{
+        BYTE_HASHER_SEED, DictHandle, GermanStr, HashedGermanStr, SharedBorrowedDictRegistry,
+        StrArena, StrStore,
+    };
+    use super::key_layout::GroupKey as _;
+    use crate::storage::CachedDecodedVarBinView;
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let reg = SharedBorrowedDictRegistry::new(&pool, false);
+
+    // Slot 0: dictionary with duplicate entries ("shared" at code 1 and code 3, "" at code 0).
+    let d0_src = VarBinViewArray::from_iter_str([
+        "",
+        "https://example.com/shared",
+        "https://example.com/alpha",
+        "https://example.com/shared",
+    ])
+    .into_array();
+    let d0_cached = Arc::new(CachedDecodedVarBinView::new_uncached(
+        VarBinViewArray::from_iter_str([
+            "",
+            "https://example.com/shared",
+            "https://example.com/alpha",
+            "https://example.com/shared",
+        ]),
+    ));
+    let (slot0, d0_reg) = reg.register(&d0_src, &d0_cached).expect("register d0");
+
+    // Slot 1: distinct dictionary containing the same semantic string at code 0 and a different string at code 1.
+    let d1_src =
+        VarBinViewArray::from_iter_str(["https://example.com/shared", "https://example.com/beta"])
+            .into_array();
+    let d1_cached = Arc::new(CachedDecodedVarBinView::new_uncached(
+        VarBinViewArray::from_iter_str(["https://example.com/shared", "https://example.com/beta"]),
+    ));
+    let (slot1, d1_reg) = reg.register(&d1_src, &d1_cached).expect("register d1");
+
+    // Constant entries for "" and "https://example.com/shared".
+    let (const_empty, const_empty_hash) = reg.register_constant(b"").expect("const empty");
+    let (const_shared, const_shared_hash) = reg
+        .register_constant(b"https://example.com/shared")
+        .expect("const shared");
+    // Re-registering identical constant deduplicates to the exact same handle.
+    let (const_shared_dup, _) = reg
+        .register_constant(b"https://example.com/shared")
+        .expect("const shared dup");
+    assert_eq!(const_shared, const_shared_dup);
+
+    let h0 = reg
+        .entry_hashes_for_decoded(slot0, &d0_reg)
+        .expect("hashes slot0");
+    let h1 = reg
+        .entry_hashes_for_decoded(slot1, &d1_reg)
+        .expect("hashes slot1");
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    assert_eq!(h0.as_slice()[0], const_empty_hash);
+    assert_eq!(h0.as_slice()[1], h0.as_slice()[3]);
+    assert_eq!(h0.as_slice()[1], h1.as_slice()[0]);
+    assert_eq!(h0.as_slice()[1], const_shared_hash);
+    assert_eq!(
+        const_shared_hash,
+        hasher.hash_bytes(b"https://example.com/shared")
+    );
+
+    let frozen = reg.freeze().expect("freeze");
+    let mut arena = StrArena::new();
+
+    // Build composite records (fixed_class=1 -> 8B fixed, 2 string cols -> 1B mask + 16B handles = 25B).
+    let make_rec = |fixed: u64,
+                    v0: bool,
+                    s0: DictHandle,
+                    v1: bool,
+                    s1: DictHandle,
+                    arena: &mut StrArena|
+     -> GermanStr {
+        let mut buf = [0u8; 25];
+        buf[0..8].copy_from_slice(&fixed.to_le_bytes());
+        let mask: u8 = u8::from(v0) | (u8::from(v1) << 1);
+        buf[8] = mask;
+        buf[9..17].copy_from_slice(&if v0 { s0 } else { DictHandle::ZERO }.to_le_bytes());
+        buf[17..25].copy_from_slice(&if v1 { s1 } else { DictHandle::ZERO }.to_le_bytes());
+        let p = (fixed ^ u64::from(mask)).to_le_bytes();
+        GermanStr::from_composite_bytes_in_arena(&buf, 1, 2, [p[0], p[1], p[2], p[3]], arena)
+    };
+
+    // Equal semantic strings across different slots, duplicate codes, and constants.
+    let k_slot0_c1 = make_rec(
+        42,
+        true,
+        DictHandle::new(slot0, 1),
+        true,
+        DictHandle::new(slot0, 0),
+        &mut arena,
+    );
+    let k_slot0_c3 = make_rec(
+        42,
+        true,
+        DictHandle::new(slot0, 3),
+        true,
+        const_empty,
+        &mut arena,
+    );
+    let k_slot1_const = make_rec(
+        42,
+        true,
+        DictHandle::new(slot1, 0),
+        true,
+        const_empty,
+        &mut arena,
+    );
+    let k_const_shared = make_rec(42, true, const_shared, true, const_empty, &mut arena);
+
+    // Distinct string ("beta" vs "alpha") for forced hash collision test.
+    let k_alpha = make_rec(
+        42,
+        true,
+        DictHandle::new(slot0, 2),
+        true,
+        const_empty,
+        &mut arena,
+    );
+    let k_beta = make_rec(
+        42,
+        true,
+        DictHandle::new(slot1, 1),
+        true,
+        const_empty,
+        &mut arena,
+    );
+
+    // NULL vs "" vs code 0 (all 4 combinations must be distinct).
+    let k_null_empty = make_rec(42, false, DictHandle::ZERO, true, const_empty, &mut arena);
+    let k_empty_null = make_rec(
+        42,
+        true,
+        DictHandle::new(slot0, 0),
+        false,
+        DictHandle::ZERO,
+        &mut arena,
+    );
+    let k_null_null = make_rec(
+        42,
+        false,
+        DictHandle::ZERO,
+        false,
+        DictHandle::ZERO,
+        &mut arena,
+    );
+    let k_empty_empty = make_rec(
+        42,
+        true,
+        DictHandle::new(slot0, 0),
+        true,
+        const_empty,
+        &mut arena,
+    );
+
+    let store = StrStore::single(frozen.as_slice(), arena.as_slice());
+
+    // Direct DictHandle equality checks.
+    assert!(store.eq_dict_handles(DictHandle::new(slot0, 1), DictHandle::new(slot0, 3)));
+    assert!(store.eq_dict_handles(DictHandle::new(slot0, 1), DictHandle::new(slot1, 0)));
+    assert!(store.eq_dict_handles(DictHandle::new(slot0, 1), const_shared));
+    assert!(store.eq_dict_handles(DictHandle::new(slot0, 0), const_empty));
+    assert!(!store.eq_dict_handles(DictHandle::new(slot0, 2), DictHandle::new(slot1, 1)));
+    // Same-slot uniqueness fast-path only when proven unique.
+    assert!(store.eq_dict_handles_unique(
+        DictHandle::new(slot0, 1),
+        DictHandle::new(slot0, 3),
+        false
+    ));
+    assert!(!store.eq_dict_handles_unique(
+        DictHandle::new(slot1, 0),
+        DictHandle::new(slot1, 1),
+        true
+    ));
+
+    // Composite equality across slots, duplicate codes, and constants.
+    assert!(store.eq(k_slot0_c1, k_slot0_c3));
+    assert!(store.eq(k_slot0_c1, k_slot1_const));
+    assert!(store.eq(k_slot0_c1, k_const_shared));
+
+    // Forced hash collision: identical 64-bit hash on HashedGermanStr must still reject unequal bytes.
+    let forced_hash = 0xDEAD_BEEF_CAFE_BABEu64;
+    let hk_alpha = HashedGermanStr::new(k_alpha, forced_hash);
+    let hk_beta = HashedGermanStr::new(k_beta, forced_hash);
+    assert!(!hk_alpha.eq_key(hk_beta, &store));
+    assert!(
+        HashedGermanStr::new(k_slot0_c1, forced_hash)
+            .eq_key(HashedGermanStr::new(k_slot1_const, forced_hash), &store)
+    );
+
+    // NULL vs "" separation.
+    let four = [k_null_empty, k_empty_null, k_null_null, k_empty_empty];
+    for i in 0..four.len() {
+        assert!(store.eq(four[i], four[i]));
+        for j in (i + 1)..four.len() {
+            assert!(!store.eq(four[i], four[j]), "pair ({i}, {j}) must differ");
+        }
+    }
+
+    drop(h0);
+    drop(h1);
+    drop(frozen);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn dict_handle_uncached_hash_ownership_oom_and_cancellation() {
+    use super::german_str::SharedBorrowedDictRegistry;
+    use crate::storage::CachedDecodedVarBinView;
+    use tokio_util::sync::CancellationToken;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+
+    // 1. Uncached dictionary charges both dict and hash buffer until SharedBorrowedDicts drops.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let reg = SharedBorrowedDictRegistry::new(&pool, false);
+    let rows: Vec<String> = (0..256)
+        .map(|i| format!("https://uncached.example.org/entry/{i:04}/payload"))
+        .collect();
+    let src = VarBinViewArray::from_iter_str(rows.iter().map(String::as_str)).into_array();
+    let cached = Arc::new(CachedDecodedVarBinView::new_uncached(
+        VarBinViewArray::from_iter_str(rows.iter().map(String::as_str)),
+    ));
+    let (slot, registered) = reg.register(&src, &cached).expect("register uncached");
+    let reserved_after_dict = pool.reserved();
+    assert!(reserved_after_dict > 0, "uncached dict must be charged");
+
+    let hashes = reg
+        .entry_hashes_for_decoded(slot, &registered)
+        .expect("compute uncached hashes");
+    let reserved_after_hashes = pool.reserved();
+    assert!(
+        reserved_after_hashes >= reserved_after_dict + 256 * size_of::<u64>(),
+        "uncached hash buffer must be charged on MemoryPool"
+    );
+
+    let frozen = reg.freeze().expect("freeze");
+    assert_eq!(
+        pool.reserved(),
+        reserved_after_hashes,
+        "hash buffer and dict must remain charged after freeze until last consumer drops"
+    );
+    drop(hashes);
+    assert_eq!(pool.reserved(), reserved_after_hashes);
+    drop(frozen);
+    assert_eq!(pool.reserved(), 0, "all reservations must release on drop");
+
+    // 2. Tight-pool OOM on register_constant releases all memory.
+    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16));
+    let tiny_reg = SharedBorrowedDictRegistry::new(&tiny_pool, false);
+    let err = tiny_reg
+        .register_constant(b"this constant exceeds 16 bytes easily")
+        .expect_err("tight pool must reject constant registration");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    drop(tiny_reg);
+    assert_eq!(tiny_pool.reserved(), 0);
+
+    // 3. Cancelled token aborts entry_hashes_for_decoded cleanly with zero leaked reservations.
+    let cancel = CancellationToken::new();
+    let cancel_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let cancel_reg =
+        SharedBorrowedDictRegistry::new(&cancel_pool, false).with_cancellation(cancel.clone());
+    let (c_slot, c_reg) = cancel_reg
+        .register(&src, &cached)
+        .expect("register before cancel");
+    cancel.cancel();
+    let cancel_err = cancel_reg.entry_hashes_for_decoded(c_slot, &c_reg);
+    assert!(
+        cancel_err.is_err(),
+        "cancelled token must abort hash computation"
+    );
+    drop(cancel_reg);
+    assert_eq!(cancel_pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn composite_dict_q39_case_null_predicates_offset_ties_and_mixed_encodings() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("trafic_source_id", DataType::Int16, true),
+        Field::new("search_engine_id", DataType::Int16, true),
+        Field::new("adv_engine_id", DataType::Int16, true),
+        Field::new("referer", DataType::Utf8, true),
+        Field::new("url", DataType::Utf8, true),
+    ]));
+
+    // File 1: low-cardinality dict-friendly strings with NULLs, empty strings, and NULL predicates.
+    let batch1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int16Array::from(vec![
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(2),
+                Some(2),
+                Some(3),
+                Some(3),
+                None,
+                None,
+                Some(1),
+            ])),
+            Arc::new(Int16Array::from(vec![
+                Some(0),
+                Some(0),
+                None, // NULL predicate -> must take ELSE ''
+                Some(5),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+            ])),
+            Arc::new(Int16Array::from(vec![
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                None, // NULL predicate -> must take ELSE ''
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("https://ref.example.com/a/very/long/path"),
+                Some(""),
+                Some("https://ignored-because-null-pred.example.com/x"),
+                Some("https://ignored-because-false-pred.example.com/y"),
+                None,
+                Some("https://ignored-because-null-adv.example.com/z"),
+                Some("https://ref.example.com/a/very/long/path"),
+                Some("https://ref.example.com/b/tie"),
+                Some("https://ref.example.com/c/tie"),
+                Some(""),
+                None,
+                Some("https://ref.example.com/a/very/long/path"),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("https://dst.example.com/page/one/long"),
+                Some("https://dst.example.com/page/one/long"),
+                Some("https://dst.example.com/page/one/long"),
+                Some("https://dst.example.com/page/one/long"),
+                Some(""),
+                Some(""),
+                None,
+                Some("https://dst.example.com/tie/1"),
+                Some("https://dst.example.com/tie/2"),
+                Some(""),
+                None,
+                Some("https://dst.example.com/page/one/long"),
+            ])),
+        ],
+    )
+    .expect("batch1");
+
+    // File 2: high-cardinality mixed-encoding file containing overlapping strings from File 1
+    // plus unique strings so Vortex selects different encodings/dictionaries across files.
+    let mut ts2 = Vec::new();
+    let mut se2 = Vec::new();
+    let mut ae2 = Vec::new();
+    let mut ref2: Vec<Option<String>> = Vec::new();
+    let mut url2: Vec<Option<String>> = Vec::new();
+    for i in 0..48i16 {
+        ts2.push(Some(if i % 4 == 0 { 1 } else { i % 7 }));
+        se2.push(Some(i16::from(i % 3 != 0)));
+        ae2.push(Some(0));
+        if i % 4 == 0 {
+            ref2.push(Some("https://ref.example.com/a/very/long/path".to_owned()));
+            url2.push(Some("https://dst.example.com/page/one/long".to_owned()));
+        } else {
+            ref2.push(Some(format!(
+                "https://unique-ref-{i:03}.example.net/segment/{i}"
+            )));
+            url2.push(Some(format!(
+                "https://unique-dst-{i:03}.example.net/target/{i}"
+            )));
+        }
+    }
+    let batch2 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int16Array::from(ts2)),
+            Arc::new(Int16Array::from(se2)),
+            Arc::new(Int16Array::from(ae2)),
+            Arc::new(StringArray::from(ref2)),
+            Arc::new(StringArray::from(url2)),
+        ],
+    )
+    .expect("batch2");
+
+    let ctx = setup_vortex_table(&[batch1, batch2], 2, None).await;
+
+    // 1. Q39-shaped query with CASE WHEN (... AND ...) THEN referer ELSE '' END,
+    //    multi-string + fixed composite keys, ORDER BY aggregate DESC + tie-breakers, LIMIT + OFFSET.
+    let q39_sql = "SELECT trafic_source_id, search_engine_id, adv_engine_id, \
+                   CASE WHEN (search_engine_id = 0 AND adv_engine_id = 0) THEN referer ELSE '' END AS src, \
+                   url AS dst, COUNT(*) AS page_views \
+                   FROM t \
+                   GROUP BY trafic_source_id, search_engine_id, adv_engine_id, src, dst \
+                   ORDER BY page_views DESC, trafic_source_id, src, dst \
+                   LIMIT 5 OFFSET 2";
+    let baseline = ctx
+        .sql(q39_sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let fused = fuse_vortex_plans(
+        ctx.sql(q39_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    let explain = displayable(fused.as_ref()).indent(true).to_string();
+    assert!(
+        explain.contains("layout=RowBytes(CompositeDict)"),
+        "expected CompositeDict layout in EXPLAIN:\n{explain}"
+    );
+    assert_eq!(
+        batches_to_sorted_lines(&collect(baseline, ctx.task_ctx()).await.unwrap()),
+        batches_to_sorted_lines(&collect(fused, ctx.task_ctx()).await.unwrap()),
+    );
+
+    // 2. Q39-shaped query sorting purely by aggregate DESC (triggers Top-K pushdown + delayed string decode).
+    let q39_topk_sql = "SELECT trafic_source_id, search_engine_id, adv_engine_id, \
+                        CASE WHEN (search_engine_id = 0 AND adv_engine_id = 0) THEN referer ELSE '' END AS src, \
+                        url AS dst, COUNT(*) AS page_views \
+                        FROM t \
+                        GROUP BY trafic_source_id, search_engine_id, adv_engine_id, src, dst \
+                        ORDER BY page_views DESC \
+                        LIMIT 3";
+    let baseline_tk = ctx
+        .sql(q39_topk_sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let fused_tk = fuse_vortex_plans(
+        ctx.sql(q39_topk_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    let explain_tk = displayable(fused_tk.as_ref()).indent(true).to_string();
+    assert!(
+        explain_tk.contains("layout=RowBytes(CompositeDict)") && explain_tk.contains("top_k="),
+        "expected CompositeDict + top_k pushdown:\n{explain_tk}"
+    );
+    let base_rows = collect(baseline_tk, ctx.task_ctx()).await.unwrap();
+    let fused_rows = collect(fused_tk, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        base_rows.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        fused_rows.iter().map(RecordBatch::num_rows).sum::<usize>()
+    );
+
+    // 3. Full unfiltered GROUP BY parity including CASE ... ELSE NULL and NULL vs "" separation.
+    assert_sql_parity(
+        &ctx,
+        "SELECT trafic_source_id, \
+         CASE WHEN (search_engine_id = 0 AND adv_engine_id = 0) THEN referer ELSE '' END AS src, \
+         url AS dst, COUNT(*) AS c \
+         FROM t \
+         GROUP BY trafic_source_id, src, dst",
+        "layout=RowBytes(CompositeDict)",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT trafic_source_id, \
+         CASE WHEN (search_engine_id = 0 AND adv_engine_id = 0) THEN referer ELSE NULL END AS src, \
+         url AS dst, COUNT(*) AS c \
+         FROM t \
+         GROUP BY trafic_source_id, src, dst",
+        "layout=RowBytes(CompositeDict)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn composite_dict_tight_pool_oom_releases_all_memory() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Int32, false),
+        Field::new("s1", DataType::Utf8, true),
+        Field::new("s2", DataType::Utf8, true),
+    ]));
+    let n = 2048i32;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..n)),
+            Arc::new(StringArray::from_iter_values((0..n).map(|i| {
+                format!("https://s1.example.com/item/{i:05}/extra-payload-bytes")
+            }))),
+            Arc::new(StringArray::from_iter_values((0..n).map(|i| {
+                format!("https://s2.example.com/dest/{i:05}/extra-payload-bytes")
+            }))),
+        ],
+    )
+    .expect("batch");
+
+    let ctx = setup_vortex_table(&[batch], 2, Some(8 * 1024)).await;
+    let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+    let sql = "SELECT k1, s1, s2, COUNT(*) FROM t GROUP BY k1, s1, s2";
+    let plan = fuse_vortex_plans(
+        ctx.sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    let res = collect(plan, ctx.task_ctx()).await;
+    assert!(
+        matches!(res, Err(DataFusionError::ResourcesExhausted(_))),
+        "tight 8 KiB pool must fail cleanly with ResourcesExhausted, got: {res:?}"
+    );
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "tight-pool OOM must release all memory reservations"
+    );
+}
+
+#[tokio::test]
+async fn shared_length_and_emptiness_eval_q27_parity_and_cache_reuse() {
+    use super::dict_eval::{
+        ComputedColSpec, DictEvalCache, DictEvalCtx, SharedDictEvalRegistry,
+        materialize_computed_cols,
+    };
+    use super::vector::{DecodedSegment, DictCodes, VortexColumn};
+    use arrow::array::{Array as _, BooleanArray};
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use datafusion::scalar::ScalarValue;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::mask::Mask;
+
+    // 1. Unit-level verification that octet_length(url) and url <> '' share one
+    //    CachedDictByteLengths entry over an OnPair dictionary with zero leaks.
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let dict_vals = VarBinViewArray::from_iter_nullable_str([
+        Some(""),
+        Some("https://alpha.example.com/long/path/001"),
+        None,
+        Some("https://beta.example.com/long/path/002"),
+    ])
+    .into_array();
+    let onpair_vals =
+        vortex_onpair::onpair_compress(&dict_vals, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair compress");
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let shared_eval = SharedDictEvalRegistry::new(&pool);
+    let mut cache = DictEvalCache::default();
+
+    let input_schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let df_ctx = SessionContext::new();
+    let octet_fn = df_ctx.state().scalar_functions()["octet_length"].clone();
+    let octet_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "octet_length",
+        octet_fn,
+        vec![Arc::new(Column::new("url", 0))],
+        Arc::new(Field::new("l", DataType::Int32, true)),
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    ));
+    let non_empty_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("url", 0)),
+        Operator::NotEq,
+        Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
+    ));
+    let specs = vec![
+        ComputedColSpec::new(
+            octet_expr,
+            vec![0],
+            Arc::clone(&input_schema),
+            Arc::new(Field::new("l", DataType::Int32, true)),
+        ),
+        ComputedColSpec::new(
+            non_empty_expr,
+            vec![0],
+            Arc::clone(&input_schema),
+            Arc::new(Field::new("ne", DataType::Boolean, true)),
+        ),
+    ];
+
+    let codes = PrimitiveArray::new(
+        Buffer::from(vec![0u32, 1, 2, 3, 0, 1]),
+        Validity::NonNullable,
+    );
+    let mut seg = DecodedSegment {
+        columns: vec![VortexColumn::Dict {
+            codes: DictCodes::Primitive(codes),
+            codes_validity: Mask::new_true(6),
+            values: onpair_vals,
+            compacted: None,
+            offset: 0,
+            len: 6,
+        }],
+        len: 6,
+    };
+    let mut eval_ctx = DictEvalCtx {
+        cache: &mut cache,
+        shared_eval: &shared_eval,
+        shared_dicts: None,
+        session: &session,
+        ctx: &mut vx_ctx,
+    };
+    materialize_computed_cols(&mut seg, &specs, &mut eval_ctx).expect("materialize");
+
+    assert_eq!(
+        shared_eval.byte_length_cache_count(),
+        1,
+        "octet_length and <> '' must share one native byte-length cache entry"
+    );
+    let VortexColumn::ArrowFallback { array, .. } = &seg.columns[2] else {
+        panic!("expected Boolean ArrowFallback for IsNonEmpty");
+    };
+    let bools = array
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .expect("BooleanArray");
+    assert_eq!(
+        (0..6)
+            .map(|i| (!bools.is_null(i)).then(|| bools.value(i)))
+            .collect::<Vec<_>>(),
+        vec![
+            Some(false),
+            Some(true),
+            None,
+            Some(true),
+            Some(false),
+            Some(true),
+        ]
+    );
+    drop(seg);
+    cache.clear();
+    drop(shared_eval);
+    assert_eq!(pool.reserved(), 0);
+
+    // 2. End-to-end Q27-shaped SQL parity (DenseU32 + AVG(octet_length(url)) + WHERE url <> '' + HAVING).
+    let q27_schema = Arc::new(Schema::new(vec![
+        Field::new("counter_id", DataType::Int32, false),
+        Field::new("url", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&q27_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![
+                10, 10, 10, 10, 20, 20, 20, 30, 30, 10, 20, 30,
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("https://a.example.com/1"),
+                Some(""),
+                Some("https://a.example.com/22"),
+                None,
+                Some("https://b.example.com/longer/path"),
+                Some("https://b.example.com/short"),
+                Some(""),
+                Some("https://c.example.com/x"),
+                Some(""),
+                Some("https://a.example.com/333"),
+                Some("https://b.example.com/mid/path"),
+                None,
+            ])),
+        ],
+    )
+    .expect("q27 batch");
+    let ctx = setup_vortex_table(&[batch], 2, None).await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT counter_id, AVG(octet_length(url)) AS l, COUNT(*) AS c \
+         FROM t \
+         WHERE url <> '' \
+         GROUP BY counter_id \
+         HAVING COUNT(*) >= 2 \
+         ORDER BY l DESC \
+         LIMIT 10",
+        "layout=FixedU32",
+    )
+    .await;
+}

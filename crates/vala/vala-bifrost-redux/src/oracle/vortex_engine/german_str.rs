@@ -43,6 +43,77 @@ const NULL_LEN: u32 = u32::MAX;
 /// dictionary reference (never inlined, always paired with [`DICT_PAYLOAD_TAG`]).
 const COMPRESSED_LEN_TAG: u32 = 1u32 << 31;
 
+/// Second-highest bit tag in [`GermanStr::len`] indicating an arena-backed
+/// composite key record containing packed fixed fields, a string null-validity
+/// mask, and packed [`DictHandle`] entries.
+///
+/// Layout of [`GermanStr::len`] when [`COMPOSITE_LEN_TAG`] is set:
+/// - Bit 31: `0` (distinct from [`COMPRESSED_LEN_TAG`] and [`NULL_LEN`]).
+/// - Bit 30: `1` (`COMPOSITE_LEN_TAG`).
+/// - Bits 16..24: number of string handle slots (`1..=64`).
+/// - Bits 14..16: fixed-width header class (`0` = 0 B, `1` = 8 B, `2` = 16 B).
+/// - Bits 0..14: total arena record byte length (`<= 536`).
+const COMPOSITE_LEN_TAG: u32 = 1u32 << 30;
+
+/// Bit mask for the arena record byte length inside a composite [`GermanStr::len`].
+const COMPOSITE_RECORD_LEN_MASK: u32 = 0x3FFF;
+
+/// Maximum string length encodable in non-composite [`GermanStr::len`] (30 bits).
+const MAX_STR_LEN: u32 = COMPOSITE_LEN_TAG - 1;
+
+/// Private packed dictionary representative `(dict_slot << 32) | code`.
+///
+/// Identifies retained storage inside [`SharedBorrowedDictRegistry`] /
+/// [`SharedBorrowedDicts`]. Never defines cross-dictionary equality: equal
+/// semantic strings in different slots or constants carry distinct handles and
+/// must compare via semantic hashes plus exact byte comparison. SQL `NULL`
+/// validity is always tracked separately from [`DictHandle`] (distinct from
+/// empty string `""` and code `0`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DictHandle(u64);
+
+impl DictHandle {
+    /// Zero placeholder handle used for `NULL` slots and stack initialization.
+    pub(crate) const ZERO: Self = Self(0);
+
+    /// Packs a query-stable `dict_slot` and 32-bit dictionary `code`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(dict_slot: u32, code: u32) -> Self {
+        Self(((dict_slot as u64) << 32) | (code as u64))
+    }
+
+    /// Returns the query-stable 32-bit dictionary slot index.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn slot(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    /// Returns the 32-bit entry code within [`Self::slot`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn code(self) -> u32 {
+        let bs = self.0.to_le_bytes();
+        u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]])
+    }
+
+    /// Serializes this handle to little-endian bytes for composite key records.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn to_le_bytes(self) -> [u8; 8] {
+        self.0.to_le_bytes()
+    }
+
+    /// Deserializes a handle from little-endian composite key record bytes.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_le_bytes(bytes: [u8; 8]) -> Self {
+        Self(u64::from_le_bytes(bytes))
+    }
+}
+
 /// High-bit tag in [`GermanStr::payload`] indicating a zero-copy reference into
 /// [`SharedBorrowedDicts`].
 const DICT_PAYLOAD_TAG: u64 = 1u64 << 63;
@@ -201,6 +272,73 @@ impl GermanStr {
         self.is_compressed_ref() && ((self.len & !COMPRESSED_LEN_TAG) as usize) <= INLINE_STR_MAX
     }
 
+    /// Returns `true` when this value is an arena-backed composite key record
+    /// holding packed fixed fields, a string null-validity mask, and packed
+    /// [`DictHandle`] entries.
+    #[inline]
+    pub(crate) const fn is_composite_key(self) -> bool {
+        self.len != NULL_LEN
+            && (self.len & COMPRESSED_LEN_TAG) == 0
+            && (self.len & COMPOSITE_LEN_TAG) != 0
+    }
+
+    /// Extracts `(fixed_bytes, num_strs, record_bytes)` from a composite key
+    /// [`GermanStr`].
+    #[inline]
+    pub(crate) const fn composite_meta(self) -> (usize, usize, usize) {
+        debug_assert!(self.is_composite_key());
+        let record_bytes = (self.len & COMPOSITE_RECORD_LEN_MASK) as usize;
+        let fixed_class = ((self.len >> 14) & 0x3) as usize;
+        let fixed_bytes = match fixed_class {
+            0 => 0,
+            1 => 8,
+            2 => 16,
+            _ => unreachable!(),
+        };
+        let num_strs = ((self.len >> 16) & 0xFF) as usize;
+        (fixed_bytes, num_strs, record_bytes)
+    }
+
+    /// Encodes a composite key record into `arena` under `arena_id = 0` with
+    /// semantic 4-byte `prefix4` fingerprint (never derived from dictionary
+    /// slot/code numbers).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `fixed_class > 2`, `num_strs == 0 || num_strs > 64`,
+    /// `record_bytes.len() > COMPOSITE_RECORD_LEN_MASK`, or `arena` offset
+    /// exceeds 48 bits.
+    #[inline]
+    pub(crate) fn from_composite_bytes_in_arena(
+        record_bytes: &[u8],
+        fixed_class: u8,
+        num_strs: u8,
+        prefix4: [u8; 4],
+        arena: &mut StrArena,
+    ) -> Self {
+        debug_assert!(fixed_class <= 2);
+        debug_assert!((1..=64).contains(&num_strs));
+        let rec_len = u32::try_from(record_bytes.len()).expect("composite record len fits in u32");
+        assert!(
+            rec_len <= COMPOSITE_RECORD_LEN_MASK,
+            "composite record length exceeds 14-bit GermanStr capacity"
+        );
+        let offset = arena.push_bytes(record_bytes);
+        assert!(
+            offset <= ARENA_OFFSET_MASK,
+            "StrArena offset exceeds 48-bit GermanStr capacity"
+        );
+        let len = COMPOSITE_LEN_TAG
+            | (u32::from(num_strs) << 16)
+            | (u32::from(fixed_class) << 14)
+            | rec_len;
+        Self {
+            len,
+            prefix4,
+            payload: offset,
+        }
+    }
+
     /// Encodes a string slice `bytes` inline when `bytes.len() <= 12`, or copies
     /// it into `arena` under `arena_id = 0` otherwise.
     ///
@@ -245,8 +383,8 @@ impl GermanStr {
             );
             let len_u32 = u32::try_from(len).expect("string length fits in u32");
             assert!(
-                (len_u32 & COMPRESSED_LEN_TAG) == 0 && len_u32 != NULL_LEN,
-                "string length exceeds 31-bit GermanStr capacity"
+                len_u32 <= MAX_STR_LEN,
+                "string length exceeds 30-bit GermanStr capacity"
             );
             let prefix4 = [bytes[0], bytes[1], bytes[2], bytes[3]];
             let payload = DICT_PAYLOAD_TAG | ((u64::from(dict_slot)) << 32) | u64::from(value_idx);
@@ -342,7 +480,10 @@ impl GermanStr {
     #[inline]
     fn from_arena_offset(len: usize, bytes: &[u8], arena_id: u16, offset: u64) -> Self {
         let len_u32 = u32::try_from(len).expect("string length fits in u32");
-        assert!(len_u32 != NULL_LEN, "string length collides with NULL_LEN");
+        assert!(
+            len_u32 <= MAX_STR_LEN,
+            "string length exceeds 30-bit GermanStr capacity"
+        );
         assert!(
             offset <= ARENA_OFFSET_MASK,
             "StrArena offset exceeds 48-bit GermanStr capacity"
@@ -1209,10 +1350,50 @@ pub(crate) struct SharedBorrowedDictRegistry {
     inner: Mutex<BorrowedDictRegistryState>,
 }
 
+/// Charged per-entry 64-bit hash buffer for an uncached dictionary slot.
+///
+/// Retains its own [`MemoryReservation`] on the query [`MemoryPool`] until the
+/// owning [`SharedBorrowedDictRegistry`] / [`SharedBorrowedDicts`] drops.
+struct ChargedSlotHashes {
+    /// Per-entry 64-bit semantic hashes computed with [`BYTE_HASHER_SEED`].
+    hashes: Arc<[u64]>,
+    /// Retained memory reservation covering `hashes.len() * size_of::<u64>()`.
+    _reservation: MemoryReservation,
+}
+
+/// Borrowed or owned per-entry 64-bit semantic hashes for a decoded dictionary.
+pub(crate) enum DictEntryHashes<'a> {
+    /// Zero-copy slice borrowed from a cached [`crate::storage::RetainedFlatDict`].
+    Borrowed(&'a [u64]),
+    /// Charged query-scoped hash buffer owned by [`SharedBorrowedDictRegistry`].
+    Owned(Arc<[u64]>),
+}
+
+impl DictEntryHashes<'_> {
+    /// Returns the per-entry 64-bit semantic hashes indexed by dictionary code.
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(a) => a,
+        }
+    }
+}
+
 /// Interior mutable state of [`SharedBorrowedDictRegistry`].
 struct BorrowedDictRegistryState {
-    /// Registered `(source_values, borrowed_dict)` entries indexed by `dict_slot`.
-    dicts: Vec<(VortexArrayRef, BorrowedDict)>,
+    /// Registered `(optional_source_values, borrowed_dict)` entries indexed by `dict_slot`.
+    ///
+    /// `None` is used for owned constant entries and ad-hoc decoded segment arrays
+    /// that are not deduplicated by [`VortexArrayRef::ptr_eq`].
+    dicts: Vec<(Option<VortexArrayRef>, BorrowedDict)>,
+    /// Deduplicated constant entries `(bytes, handle, semantic_hash)` registered
+    /// via [`SharedBorrowedDictRegistry::register_constant`].
+    constants: Vec<(Box<[u8]>, DictHandle, u64)>,
+    /// Lazily populated charged per-entry hash buffers aligned with [`Self::dicts`]
+    /// for uncached dictionaries whose `RetainedFlatDict::entry_hashes()` is `None`.
+    slot_hashes: Vec<Option<ChargedSlotHashes>>,
     /// Per-key single-flight gates for compressed `OnPair` unpacking so
     /// concurrent workers never redundantly unpack the same dictionary.
     in_flight_compressed: Vec<(VortexArrayRef, Arc<crate::storage::SingleFlightGate>)>,
@@ -1254,6 +1435,8 @@ impl SharedBorrowedDictRegistry {
             cancellation: None,
             inner: Mutex::new(BorrowedDictRegistryState {
                 dicts: Vec::new(),
+                constants: Vec::new(),
+                slot_hashes: Vec::new(),
                 in_flight_compressed: Vec::new(),
                 in_flight_decoded: Vec::new(),
                 mode: if allow_compressed_onpair {
@@ -1336,10 +1519,10 @@ impl SharedBorrowedDictRegistry {
         let guard = self.inner.lock().map_err(|_| {
             DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
         })?;
-        Ok(guard
-            .dicts
-            .iter()
-            .any(|(src, _)| VortexArrayRef::ptr_eq(src, source_values)))
+        Ok(guard.dicts.iter().any(|(src, _)| {
+            src.as_ref()
+                .is_some_and(|s| VortexArrayRef::ptr_eq(s, source_values))
+        }))
     }
 
     /// Looks up an already-registered decoded [`VarBinViewArray`] by
@@ -1362,7 +1545,10 @@ impl SharedBorrowedDictRegistry {
         })?;
         if let Some((pos, (_, BorrowedDict::Decoded(existing)))) =
             guard.dicts.iter().enumerate().find(|(_, (src, d))| {
-                matches!(d, BorrowedDict::Decoded(_)) && VortexArrayRef::ptr_eq(src, source_values)
+                matches!(d, BorrowedDict::Decoded(_))
+                    && src
+                        .as_ref()
+                        .is_some_and(|s| VortexArrayRef::ptr_eq(s, source_values))
             })
         {
             let slot = u32::try_from(pos).map_err(|_| {
@@ -1390,7 +1576,9 @@ impl SharedBorrowedDictRegistry {
         if let Some((pos, (_, BorrowedDict::Compressed(existing)))) =
             guard.dicts.iter().enumerate().find(|(_, (src, d))| {
                 matches!(d, BorrowedDict::Compressed(_))
-                    && VortexArrayRef::ptr_eq(src, source_values)
+                    && src
+                        .as_ref()
+                        .is_some_and(|s| VortexArrayRef::ptr_eq(s, source_values))
             })
         {
             let slot = u32::try_from(pos).map_err(|_| {
@@ -1425,7 +1613,9 @@ impl SharedBorrowedDictRegistry {
         if let Some((pos, (_, BorrowedDict::Compressed(existing)))) =
             guard.dicts.iter().enumerate().find(|(_, (src, d))| {
                 matches!(d, BorrowedDict::Compressed(_))
-                    && VortexArrayRef::ptr_eq(src, source_values)
+                    && src
+                        .as_ref()
+                        .is_some_and(|s| VortexArrayRef::ptr_eq(s, source_values))
             })
         {
             let slot = u32::try_from(pos).map_err(|_| {
@@ -1458,9 +1648,10 @@ impl SharedBorrowedDictRegistry {
         }
         guard.any_compressed = true;
         guard.dicts.push((
-            source_values.clone(),
+            Some(source_values.clone()),
             BorrowedDict::Compressed(Arc::clone(comp)),
         ));
+        guard.slot_hashes.push(None);
         guard
             .in_flight_compressed
             .retain(|(src, _)| !VortexArrayRef::ptr_eq(src, source_values));
@@ -1507,7 +1698,9 @@ impl SharedBorrowedDictRegistry {
                 if let Some((pos, (_, BorrowedDict::Compressed(existing)))) =
                     guard.dicts.iter().enumerate().find(|(_, (src, d))| {
                         matches!(d, BorrowedDict::Compressed(_))
-                            && VortexArrayRef::ptr_eq(src, source_values)
+                            && src
+                                .as_ref()
+                                .is_some_and(|s| VortexArrayRef::ptr_eq(s, source_values))
                     })
                 {
                     let slot = u32::try_from(pos).map_err(|_| {
@@ -1682,7 +1875,9 @@ impl SharedBorrowedDictRegistry {
                 if let Some((pos, (_, BorrowedDict::Decoded(existing)))) =
                     guard.dicts.iter().enumerate().find(|(_, (src, d))| {
                         matches!(d, BorrowedDict::Decoded(_))
-                            && VortexArrayRef::ptr_eq(src, source_values)
+                            && src
+                                .as_ref()
+                                .is_some_and(|s| VortexArrayRef::ptr_eq(s, source_values))
                     })
                 {
                     let slot = u32::try_from(pos).map_err(|_| {
@@ -1763,7 +1958,10 @@ impl SharedBorrowedDictRegistry {
         })?;
         if let Some((pos, (_, BorrowedDict::Decoded(existing)))) =
             guard.dicts.iter().enumerate().find(|(_, (src, d))| {
-                matches!(d, BorrowedDict::Decoded(_)) && VortexArrayRef::ptr_eq(src, source_values)
+                matches!(d, BorrowedDict::Decoded(_))
+                    && src
+                        .as_ref()
+                        .is_some_and(|s| VortexArrayRef::ptr_eq(s, source_values))
             })
         {
             let slot = u32::try_from(pos).map_err(|_| {
@@ -1790,13 +1988,19 @@ impl SharedBorrowedDictRegistry {
                 "shared dictionary count exceeds 31-bit GermanStr limit".to_owned(),
             ));
         }
+        if u32::try_from(values.len()).is_err() {
+            return Err(DataFusionError::Execution(
+                "shared dictionary entry count exceeds 32-bit DictHandle code limit".to_owned(),
+            ));
+        }
         if !values.is_cache_charged() {
             guard.reservation.try_grow(values.retained_bytes())?;
         }
         guard.dicts.push((
-            source_values.clone(),
+            Some(source_values.clone()),
             BorrowedDict::Decoded(Arc::clone(values)),
         ));
+        guard.slot_hashes.push(None);
         guard
             .in_flight_decoded
             .retain(|(src, _)| !VortexArrayRef::ptr_eq(src, source_values));
@@ -1804,6 +2008,200 @@ impl SharedBorrowedDictRegistry {
             u32::try_from(slot).expect("slot bounded by MAX_DICT_SLOT"),
             Arc::clone(values),
         ))
+    }
+
+    /// Registers an owned constant string/binary value (deduplicated by exact
+    /// bytes) as a valid single-entry dictionary slot (`code = 0`) and returns
+    /// `(DictHandle, semantic_hash)`.
+    ///
+    /// Constant bytes and backing dictionary storage are charged against this
+    /// registry's shared [`MemoryReservation`] until the last consumer releases
+    /// [`SharedBorrowedDicts`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving memory fails,
+    /// or [`DataFusionError::Execution`] if the registry mutex is poisoned or
+    /// the slot count exceeds [`MAX_DICT_SLOT`].
+    pub(crate) fn register_constant(&self, bytes: &[u8]) -> DataFusionResult<(DictHandle, u64)> {
+        let mut guard = self.inner.lock().map_err(|_| {
+            DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
+        })?;
+        if let Some((_, handle, hash)) = guard
+            .constants
+            .iter()
+            .find(|(existing, _, _)| existing.as_ref() == bytes)
+        {
+            return Ok((*handle, *hash));
+        }
+        let slot = guard.dicts.len();
+        if slot > MAX_DICT_SLOT {
+            return Err(DataFusionError::Execution(
+                "shared dictionary count exceeds 31-bit DictHandle slot limit".to_owned(),
+            ));
+        }
+        match guard.mode {
+            CompressedDictMode::Unset => {
+                guard.mode = CompressedDictMode::Disabled;
+                self.allow_compressed_fast
+                    .store(false, AtomicOrdering::Relaxed);
+            }
+            CompressedDictMode::SingleCompressed(_) => {
+                guard.mode = CompressedDictMode::Mixed;
+                self.allow_compressed_fast
+                    .store(false, AtomicOrdering::Relaxed);
+            }
+            CompressedDictMode::Disabled | CompressedDictMode::Mixed => {}
+        }
+        let vbv = VarBinViewArray::from_iter_bin([bytes]);
+        let cached = Arc::new(CachedDecodedVarBinView::new_uncached(vbv));
+        let charge = cached.retained_bytes().saturating_add(bytes.len());
+        guard.reservation.try_grow(charge)?;
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let hash = hasher.hash_bytes(bytes);
+        let slot_u32 = u32::try_from(slot).expect("slot bounded by MAX_DICT_SLOT");
+        let handle = DictHandle::new(slot_u32, 0);
+        guard.dicts.push((None, BorrowedDict::Decoded(cached)));
+        guard.slot_hashes.push(None);
+        guard
+            .constants
+            .push((bytes.to_vec().into_boxed_slice(), handle, hash));
+        Ok((handle, hash))
+    }
+
+    /// Registers an owned decoded [`CachedDecodedVarBinView`] (for example a
+    /// non-dictionary segment array in a composite key) without `ptr_eq`
+    /// deduplication, charging its retained bytes on this registry's shared
+    /// [`MemoryReservation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving memory fails,
+    /// or [`DataFusionError::Execution`] if the registry mutex is poisoned,
+    /// `values.len()` exceeds `u32::MAX`, or the slot count exceeds
+    /// [`MAX_DICT_SLOT`].
+    pub(crate) fn register_owned_decoded(
+        &self,
+        values: Arc<CachedDecodedVarBinView>,
+    ) -> DataFusionResult<u32> {
+        if u32::try_from(values.len()).is_err() {
+            return Err(DataFusionError::Execution(
+                "shared dictionary entry count exceeds 32-bit DictHandle code limit".to_owned(),
+            ));
+        }
+        let mut guard = self.inner.lock().map_err(|_| {
+            DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
+        })?;
+        let slot = guard.dicts.len();
+        if slot > MAX_DICT_SLOT {
+            return Err(DataFusionError::Execution(
+                "shared dictionary count exceeds 31-bit DictHandle slot limit".to_owned(),
+            ));
+        }
+        match guard.mode {
+            CompressedDictMode::Unset => {
+                guard.mode = CompressedDictMode::Disabled;
+                self.allow_compressed_fast
+                    .store(false, AtomicOrdering::Relaxed);
+            }
+            CompressedDictMode::SingleCompressed(_) => {
+                guard.mode = CompressedDictMode::Mixed;
+                self.allow_compressed_fast
+                    .store(false, AtomicOrdering::Relaxed);
+            }
+            CompressedDictMode::Disabled | CompressedDictMode::Mixed => {}
+        }
+        if !values.is_cache_charged() {
+            guard.reservation.try_grow(values.retained_bytes())?;
+        }
+        guard.dicts.push((None, BorrowedDict::Decoded(values)));
+        guard.slot_hashes.push(None);
+        Ok(u32::try_from(slot).expect("slot bounded by MAX_DICT_SLOT"))
+    }
+
+    /// Returns per-entry 64-bit semantic hashes (seeded with [`BYTE_HASHER_SEED`])
+    /// for decoded dictionary `slot`, borrowing cached [`crate::storage::RetainedFlatDict::entry_hashes`]
+    /// when available or computing and charging a query-scoped hash buffer on
+    /// [`Self::memory_pool`] for uncached dictionaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving the hash
+    /// buffer exceeds the query memory pool, or [`DataFusionError::Execution`]
+    /// if cancelled, lock-poisoned, or `slot` is out of bounds / non-decoded.
+    pub(crate) fn entry_hashes_for_decoded<'a>(
+        &self,
+        slot: u32,
+        values: &'a CachedDecodedVarBinView,
+    ) -> DataFusionResult<DictEntryHashes<'a>> {
+        if let Some(cached_hashes) = values
+            .retained_flat_dict()
+            .and_then(crate::storage::file_cache::RetainedFlatDict::entry_hashes)
+        {
+            return Ok(DictEntryHashes::Borrowed(cached_hashes));
+        }
+        let slot_idx = slot as usize;
+        {
+            let guard = self.inner.lock().map_err(|_| {
+                DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
+            })?;
+            if let Some(Some(existing)) = guard.slot_hashes.get(slot_idx) {
+                return Ok(DictEntryHashes::Owned(Arc::clone(&existing.hashes)));
+            }
+            if slot_idx >= guard.dicts.len() {
+                return Err(DataFusionError::Execution(format!(
+                    "shared dictionary slot {slot} out of bounds"
+                )));
+            }
+        }
+        if self
+            .cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(DataFusionError::Execution(
+                "dictionary hash computation cancelled".to_owned(),
+            ));
+        }
+        let len = values.len();
+        let hash_bytes = len.checked_mul(size_of::<u64>()).ok_or_else(|| {
+            DataFusionError::Execution("dictionary hash buffer size overflow".to_owned())
+        })?;
+        let hash_res =
+            MemoryConsumer::new("VortexAggregateExec[dict_entry_hashes]").register(&self.pool);
+        hash_res.try_grow(hash_bytes)?;
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let mut buf = Vec::with_capacity(len);
+        for idx in 0..len {
+            if idx.trailing_zeros() >= 12
+                && self
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution(
+                    "dictionary hash computation cancelled".to_owned(),
+                ));
+            }
+            buf.push(hasher.hash_bytes(values.bytes_at(idx)));
+        }
+        let hashes: Arc<[u64]> = Arc::from(buf.into_boxed_slice());
+        let mut guard = self.inner.lock().map_err(|_| {
+            DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
+        })?;
+        if let Some(Some(existing)) = guard.slot_hashes.get(slot_idx) {
+            return Ok(DictEntryHashes::Owned(Arc::clone(&existing.hashes)));
+        }
+        if slot_idx >= guard.slot_hashes.len() {
+            return Err(DataFusionError::Execution(format!(
+                "shared dictionary slot {slot} out of bounds"
+            )));
+        }
+        guard.slot_hashes[slot_idx] = Some(ChargedSlotHashes {
+            hashes: Arc::clone(&hashes),
+            _reservation: hash_res,
+        });
+        Ok(DictEntryHashes::Owned(hashes))
     }
 
     /// Returns a cloned snapshot of all currently registered dictionaries.
@@ -1836,6 +2234,7 @@ impl SharedBorrowedDictRegistry {
             mixed_compressed,
             #[cfg(test)]
             any_compressed: state.any_compressed,
+            _slot_hashes: state.slot_hashes,
             _reservation: state.reservation,
         }))
     }
@@ -1852,6 +2251,9 @@ pub(crate) struct SharedBorrowedDicts {
     /// `true` when at least one compressed `OnPair` dictionary was registered.
     #[cfg(test)]
     any_compressed: bool,
+    /// Retained charged hash buffers for uncached dictionaries, released when
+    /// the last consumer drops [`SharedBorrowedDicts`].
+    _slot_hashes: Vec<Option<ChargedSlotHashes>>,
     /// Retained memory reservation released when `SharedBorrowedDicts` drops.
     _reservation: MemoryReservation,
 }
@@ -2004,8 +2406,8 @@ impl<'a> StrStore<'a> {
         }
     }
 
-    /// Resolves an out-of-line [`GermanStr`] (`len > 12` or compressed token ref)
-    /// to its backing byte slice.
+    /// Resolves an out-of-line [`GermanStr`] (`len > 12`, compressed token ref,
+    /// or composite key record) to its backing byte slice.
     #[inline]
     pub(crate) fn resolve_out_of_line(&self, s: GermanStr) -> &'a [u8] {
         debug_assert!(!s.is_inline_or_null());
@@ -2014,12 +2416,115 @@ impl<'a> StrStore<'a> {
             self.dicts[slot].bytes_at(idx)
         } else {
             let (arena_id, offset) = s.arena_coords();
-            let len = s.len as usize;
+            let len = if s.is_composite_key() {
+                s.composite_meta().2
+            } else {
+                s.len as usize
+            };
             match self.arenas {
                 StrArenas::Single(buf) => &buf[offset..offset + len],
                 StrArenas::Multi(bufs) => &bufs[arena_id][offset..offset + len],
             }
         }
+    }
+
+    /// Resolves a non-null [`DictHandle`] to its underlying byte slice.
+    #[inline]
+    pub(crate) fn dict_handle_bytes(&self, h: DictHandle) -> &'a [u8] {
+        self.dicts[h.slot() as usize].bytes_at(h.code() as usize)
+    }
+
+    /// Compares two non-null [`DictHandle`] values by semantic string equality.
+    ///
+    /// Identical `(slot, code)` handles are always equal; distinct handles
+    /// always compare exact underlying bytes (never using cross-dictionary
+    /// handle inequality, and never assuming same-dictionary uniqueness unless
+    /// proven).
+    #[inline]
+    pub(crate) fn eq_dict_handles(&self, a: DictHandle, b: DictHandle) -> bool {
+        if a == b {
+            return true;
+        }
+        self.dict_handle_bytes(a) == self.dict_handle_bytes(b)
+    }
+
+    /// Compares two non-null [`DictHandle`] values, allowing O(1) same-slot
+    /// inequality ONLY when `unique_same_dict` proves the shared dictionary has
+    /// no duplicate entries.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn eq_dict_handles_unique(
+        &self,
+        a: DictHandle,
+        b: DictHandle,
+        unique_same_dict: bool,
+    ) -> bool {
+        if a == b {
+            return true;
+        }
+        if unique_same_dict && a.slot() == b.slot() {
+            return false;
+        }
+        self.dict_handle_bytes(a) == self.dict_handle_bytes(b)
+    }
+
+    /// Compares two arena-backed composite key [`GermanStr`] records by exact
+    /// fixed-field bits, string null-validity mask, and semantic byte equality
+    /// of each non-null [`DictHandle`].
+    #[inline]
+    fn eq_composite(&self, a: GermanStr, b: GermanStr) -> bool {
+        let (fixed_bytes, num_strs, _) = a.composite_meta();
+        let valid_bytes = if num_strs <= 8 { 1 } else { 8 };
+        let header_bytes = fixed_bytes + valid_bytes;
+        let ab = self.resolve_out_of_line(a);
+        let bb = self.resolve_out_of_line(b);
+        if ab[..header_bytes] != bb[..header_bytes] {
+            return false;
+        }
+        let valid_mask = if valid_bytes == 1 {
+            u64::from(ab[fixed_bytes])
+        } else {
+            u64::from_le_bytes([
+                ab[fixed_bytes],
+                ab[fixed_bytes + 1],
+                ab[fixed_bytes + 2],
+                ab[fixed_bytes + 3],
+                ab[fixed_bytes + 4],
+                ab[fixed_bytes + 5],
+                ab[fixed_bytes + 6],
+                ab[fixed_bytes + 7],
+            ])
+        };
+        for i in 0..num_strs {
+            if ((valid_mask >> i) & 1) == 0 {
+                continue;
+            }
+            let off = header_bytes + i * 8;
+            let ha = DictHandle::from_le_bytes([
+                ab[off],
+                ab[off + 1],
+                ab[off + 2],
+                ab[off + 3],
+                ab[off + 4],
+                ab[off + 5],
+                ab[off + 6],
+                ab[off + 7],
+            ]);
+            let hb = DictHandle::from_le_bytes([
+                bb[off],
+                bb[off + 1],
+                bb[off + 2],
+                bb[off + 3],
+                bb[off + 4],
+                bb[off + 5],
+                bb[off + 6],
+                bb[off + 7],
+            ]);
+            if !self.eq_dict_handles(ha, hb) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Invokes `f` with the resolved `Option<&[u8]>` of `s` without heap allocation.
@@ -2047,6 +2552,9 @@ impl<'a> StrStore<'a> {
         }
         if a.payload == b.payload {
             return true;
+        }
+        if a.is_composite_key() {
+            return self.eq_composite(a, b);
         }
         self.resolve_out_of_line(a) == self.resolve_out_of_line(b)
     }

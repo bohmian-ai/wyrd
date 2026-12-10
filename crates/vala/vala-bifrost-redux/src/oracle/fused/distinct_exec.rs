@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use arrow::array::{Array as _, ArrayRef, RecordBatch, StructArray, new_null_array};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Field, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
@@ -30,6 +31,7 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 use futures_util::StreamExt as _;
+use object_store::ObjectStore;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::chunked::ChunkedArrayExt as _;
 use vortex::array::arrays::dict::{DictArrayExt as _, DictArraySlotsExt as _};
@@ -39,10 +41,12 @@ use vortex::array::arrays::struct_::StructArrayExt as _;
 use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
 use vortex::array::arrays::{
     Chunked, Constant, Dict, Extension, Primitive, Slice, Struct as VortexStruct,
-    StructArray as VortexStructArray, VarBin, VarBinView,
+    StructArray as VortexStructArray, VarBin, VarBinView, VarBinViewArray,
 };
 use vortex::array::validity::Validity;
-use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, VortexSessionExecute as _};
+use vortex::array::{
+    ArrayRef as VortexArrayRef, ExecutionCtx, MaskFuture, VortexSessionExecute as _,
+};
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::{DType, PType};
 use vortex::encodings::fastlanes::{
@@ -51,8 +55,17 @@ use vortex::encodings::fastlanes::{
     FoRReferences, PreparedPrimitive, PrimitiveTileScratch, RLE, RLEArraySlotsExt as _,
 };
 use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt as _};
+use vortex::expr::root as vortex_root;
+use vortex::layout::layouts::chunked::Chunked as ChunkedLayout;
+use vortex::layout::layouts::dict::{
+    Dict as DictLayoutTag, FrontCodedDictSession, decode_front_coded_utf8_default,
+};
+use vortex::layout::layouts::struct_::Struct as StructLayoutTag;
+use vortex::layout::layouts::zoned::Zoned as ZonedLayoutTag;
+use vortex::layout::{LayoutReaderContext, LayoutRef};
 use vortex::mask::Mask;
-use vortex_datafusion::{VortexScanBatch, VortexSource};
+use vortex::session::{SessionExt as _, VortexSession};
+use vortex_datafusion::{VortexAccessPlan, VortexScanBatch, VortexSource};
 use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
 
 use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
@@ -111,6 +124,11 @@ struct ParallelScanProbe {
     /// Optional barrier synchronizing two workers to prove concurrent overlap
     /// without relying on OS scheduling jitter.
     overlap_barrier: Option<Arc<tokio::sync::Barrier>>,
+    /// Number of files answered directly via full-dictionary-domain admission
+    /// without reading per-row codes.
+    full_dict_files_admitted: AtomicUsize,
+    /// Number of files that fell back to normal `open_scan_batches` code scan.
+    scan_fallback_files: AtomicUsize,
 }
 
 #[cfg(test)]
@@ -119,11 +137,9 @@ impl ParallelScanProbe {
     /// `barrier_count > 1`.
     fn with_overlap_barrier(barrier_count: usize) -> Arc<Self> {
         Arc::new(Self {
-            workers_spawned: AtomicUsize::new(0),
-            in_flight: AtomicUsize::new(0),
-            peak_concurrent: AtomicUsize::new(0),
             overlap_barrier: (barrier_count > 1)
                 .then(|| Arc::new(tokio::sync::Barrier::new(barrier_count))),
+            ..Self::default()
         })
     }
 
@@ -1189,6 +1205,38 @@ async fn execute_distinct_riders_scan(
                             .is_some_and(CancellationToken::is_cancelled)
                         {
                             return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        if !spec_w.has_filter
+                            && let Some(d_col_idx) = aggregator.is_global_single_bytes_distinct()
+                        {
+                            let col_field = spec_w.raw_schema.field(d_col_idx);
+                            if try_ingest_file_full_dict_domain(
+                                &morsel.file,
+                                col_field,
+                                &sess_w,
+                                &store_w,
+                                &mut scratch_res,
+                                &mut aggregator,
+                                &mut ctx,
+                                cancel_w.as_ref(),
+                            )
+                            .await?
+                            {
+                                #[cfg(test)]
+                                if let Some(ref probe) = probe_w {
+                                    probe
+                                        .full_dict_files_admitted
+                                        .fetch_add(1, AtomicOrdering::SeqCst);
+                                }
+                                next_morsel = sched.next_for_worker(worker_idx);
+                                continue;
+                            }
+                        }
+                        #[cfg(test)]
+                        if let Some(ref probe) = probe_w {
+                            probe
+                                .scan_fallback_files
+                                .fetch_add(1, AtomicOrdering::SeqCst);
                         }
                         let actual_group_idx = partition_filter.unwrap_or(morsel.group_idx);
                         let open_fut = spec_w.vortex_source.open_scan_batches(
@@ -2259,6 +2307,336 @@ fn prepare_column_span(
 /// [`consume_distinct_scan_batch`], matching Vortex Pco page granularity so
 /// Pco-encoded columns decode once per chunk instead of 64x per 1,024-row tile.
 const FALLBACK_CHUNK_ROWS: usize = 65_536;
+
+/// One verified full-dictionary-domain slice discovered in a Vortex file's
+/// column layout tree.
+struct FullDictSlice {
+    /// Child layout storing the dictionary value table.
+    values_layout: LayoutRef,
+    /// Total rows covered by this dictionary slice (`codes.row_count()`).
+    row_count: usize,
+    /// Whether `values_layout` is stored front-coded (`DictLayout::is_front_coded`).
+    is_front_coded: bool,
+}
+
+/// Recursively verifies that every non-empty leaf in a column's layout subtree
+/// is a [`DictLayoutTag`] proving `has_all_values_referenced() == true` over a
+/// `Utf8` or `Binary` dictionary value table.
+///
+/// Returns `false` conservatively if any slice has `all_values_referenced ==
+/// false`/absent, is flat-encoded, or uses an unrecognized layout wrapper so
+/// the caller falls back to full code scanning without mutating aggregator
+/// state.
+fn collect_field_full_dict_slices(layout: &LayoutRef, out: &mut Vec<FullDictSlice>) -> bool {
+    let row_count_u64 = layout.row_count();
+    if row_count_u64 == 0 {
+        return true;
+    }
+    if let Some(dict) = layout.as_opt::<DictLayoutTag>() {
+        if !dict.has_all_values_referenced() {
+            return false;
+        }
+        let Ok(children) = layout.children() else {
+            return false;
+        };
+        let Some(values_layout) = children.first() else {
+            return false;
+        };
+        if children.len() < 2 || !matches!(values_layout.dtype(), DType::Utf8(_) | DType::Binary(_))
+        {
+            return false;
+        }
+        let Ok(row_count) = usize::try_from(row_count_u64) else {
+            return false;
+        };
+        out.push(FullDictSlice {
+            values_layout: values_layout.clone(),
+            row_count,
+            is_front_coded: dict.is_front_coded(),
+        });
+        return true;
+    }
+    if layout.is::<ChunkedLayout>() {
+        let Ok(children) = layout.children() else {
+            return false;
+        };
+        for child in children {
+            if child.row_count() > 0 && !collect_field_full_dict_slices(&child, out) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if layout.is::<ZonedLayoutTag>() {
+        let Ok(children) = layout.children() else {
+            return false;
+        };
+        let Some(data_child) = children.first() else {
+            return false;
+        };
+        return collect_field_full_dict_slices(data_child, out);
+    }
+    false
+}
+
+/// Walks a file's root layout to locate `col_name` and verify that no ancestor
+/// struct/wrapper is nullable and every row in the file's column is covered by
+/// eligible [`FullDictSlice`]s.
+///
+/// Returns `false` conservatively whenever ancestor nullability, missing field
+/// metadata, or non-dictionary slices prevent proving complete coverage.
+fn collect_column_full_dict_slices(
+    root: &LayoutRef,
+    col_name: &str,
+    out: &mut Vec<FullDictSlice>,
+) -> bool {
+    if root.row_count() == 0 {
+        return true;
+    }
+    if root.dtype().is_nullable() {
+        return false;
+    }
+    if root.is::<StructLayoutTag>() {
+        let Some(struct_fields) = root.dtype().as_struct_fields_opt() else {
+            return false;
+        };
+        let Some(field_idx) = struct_fields.find(col_name) else {
+            return false;
+        };
+        let Ok(children) = root.children() else {
+            return false;
+        };
+        let Some(field_layout) = children.get(field_idx) else {
+            return false;
+        };
+        return collect_field_full_dict_slices(field_layout, out);
+    }
+    if root.is::<ChunkedLayout>() {
+        let Ok(children) = root.children() else {
+            return false;
+        };
+        for child in children {
+            if child.row_count() > 0 && !collect_column_full_dict_slices(&child, col_name, out) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if root.is::<ZonedLayoutTag>() {
+        let Ok(children) = root.children() else {
+            return false;
+        };
+        let Some(data_child) = children.first() else {
+            return false;
+        };
+        return collect_column_full_dict_slices(data_child, col_name, out);
+    }
+    false
+}
+
+/// Attempts full-dictionary-domain admission for an unfiltered global single-
+/// column `COUNT(DISTINCT bytes)` file, independent of execution-batch
+/// boundaries (`8K–65K` rows vs `1M`-row dictionary slices).
+///
+/// Opens `file` through [`crate::oracle::vortex_scan::open_session_vortex_file`],
+/// verifies there is no partial byte range, no [`VortexAccessPlan`] row
+/// selection, no nullable ancestor struct, and that every column slice is a
+/// `Dict` layout with `has_all_values_referenced() == true`. When eligible,
+/// reads each slice's dictionary value set once (reusing `FrontCodedDictSession`
+/// / `DecodedOnPairCache` / `RetainedFlatDict::entry_hashes()`) and ingests it
+/// directly into `aggregator` without reading per-row codes.
+///
+/// Returns `Ok(false)` without mutating `aggregator` whenever eligibility
+/// cannot be proven so the caller falls back cleanly to normal code scanning.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, Vortex I/O or decoding
+/// failure, or query memory-pool exhaustion.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "file-level full-dict admission binds file, field, session, object store, scratch reservation, aggregator, execution ctx, and cancel token"
+)]
+async fn try_ingest_file_full_dict_domain(
+    file: &PartitionedFile,
+    col_field: &Field,
+    session: &VortexSession,
+    object_store: &Arc<dyn ObjectStore>,
+    scratch_res: &mut FusedReservation,
+    aggregator: &mut FusedDistinctAggregator,
+    ctx: &mut ExecutionCtx,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<bool> {
+    if file.range.is_some() || file.extensions.get::<VortexAccessPlan>().is_some() {
+        return Ok(false);
+    }
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
+
+    let open_fut =
+        crate::oracle::vortex_scan::open_session_vortex_file(session, object_store, file);
+    let opened = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            res = open_fut => res?,
+        },
+        None => open_fut.await?,
+    };
+
+    if opened.row_count() == 0 {
+        return Ok(true);
+    }
+
+    let mut slices = Vec::new();
+    if !collect_column_full_dict_slices(opened.footer().layout(), col_field.name(), &mut slices) {
+        return Ok(false);
+    }
+
+    let reader_ctx = LayoutReaderContext::default();
+    let onpair_cache = crate::oracle::vortex_scan::session_decoded_onpair_cache(session);
+
+    for slice in slices {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        let values_len_u64 = slice.values_layout.row_count();
+        if values_len_u64 == 0 {
+            aggregator.record_empty_global_rows(slice.row_count);
+            continue;
+        }
+        let values_len = usize::try_from(values_len_u64).map_err(|_| {
+            DataFusionError::Internal(format!(
+                "dictionary values length {values_len_u64} exceeds usize::MAX"
+            ))
+        })?;
+        let values_reader = slice
+            .values_layout
+            .new_reader(
+                Arc::from(format!("{}.values", col_field.name())),
+                opened.segment_source(),
+                session,
+                &reader_ctx,
+            )
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let root_expr = vortex_root()
+            .bind(values_reader.dtype())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let eval_fut = values_reader
+            .projection_evaluation(
+                &(0..values_len_u64),
+                &root_expr,
+                MaskFuture::ready(Mask::new_true(values_len)),
+            )
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let raw_values = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                res = eval_fut => res.map_err(|e| DataFusionError::External(Box::new(e)))?,
+            },
+            None => eval_fut
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        };
+
+        let values_arr = if slice.is_front_coded {
+            if let Some(dict_session) = session.get_opt::<FrontCodedDictSession>() {
+                let cache = Arc::clone(dict_session.cache());
+                drop(dict_session);
+                let decode_fut = cache.decode_front_coded_async(raw_values, session);
+                match cancel {
+                    Some(token) => tokio::select! {
+                        biased;
+                        () = token.cancelled() => {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        res = decode_fut => res.map_err(|e| DataFusionError::External(Box::new(e)))?,
+                    },
+                    None => decode_fut
+                        .await
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                }
+            } else {
+                let est = estimate_vortex_decoded_array_bytes(
+                    &raw_values,
+                    col_field.data_type(),
+                    values_len,
+                )
+                .max(MIN_SCRATCH_RESERVATION_BYTES);
+                reserve_high_water(scratch_res, est)?;
+                decode_front_coded_utf8_default(raw_values, ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            }
+        } else {
+            raw_values
+        };
+
+        let values_arr = unwrap_shared(values_arr);
+        if let Some(retained) = extract_retained_flat_dict(&values_arr) {
+            aggregator.ingest_global_full_dict(0, &retained, slice.row_count)?;
+        } else if let Some(ref cache) = onpair_cache {
+            let prior_scratch = scratch_res.reserved();
+            let est =
+                estimate_vortex_decoded_array_bytes(&values_arr, col_field.data_type(), values_len)
+                    .max(MIN_SCRATCH_RESERVATION_BYTES);
+            // Unconditionally pre-admit decoded payload bytes BEFORE decoding
+            // (avoiding any TOCTOU eviction race between a non-pinning peek
+            // and `get_or_decode_varbinview_with_context`), then release the
+            // temporary pre-admission immediately when the cache owns the
+            // charge, or retain the actual uncached charge through ingestion
+            // until `cached` is dropped.
+            reserve_high_water(scratch_res, est)?;
+            let cached =
+                cache.get_or_decode_varbinview_with_context(&values_arr, ctx, None, cancel)?;
+            if cached.is_cache_charged() {
+                scratch_res.sync_exact(prior_scratch)?;
+            } else {
+                let actual = cached
+                    .retained_flat_dict()
+                    .map_or_else(
+                        || usize::try_from(cached.array().nbytes()).unwrap_or(usize::MAX),
+                        |r| r.flat().retained_bytes(),
+                    )
+                    .max(est);
+                reserve_high_water(scratch_res, actual)?;
+            }
+            if let Some(retained) = cached.retained_flat_dict() {
+                aggregator.ingest_global_full_dict(0, retained, slice.row_count)?;
+            } else {
+                let validity = cached.validity_mask(ctx)?;
+                aggregator.ingest_global_full_varbinview(
+                    0,
+                    cached.array(),
+                    &validity,
+                    slice.row_count,
+                )?;
+            }
+            drop(cached);
+            scratch_res.sync_exact(prior_scratch)?;
+        } else {
+            let est =
+                estimate_vortex_decoded_array_bytes(&values_arr, col_field.data_type(), values_len)
+                    .max(MIN_SCRATCH_RESERVATION_BYTES);
+            reserve_high_water(scratch_res, est)?;
+            let vbv = values_arr
+                .execute::<VarBinViewArray>(ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let validity = vbv
+                .validity()
+                .and_then(|v| v.execute_mask(vbv.len(), ctx))
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            aggregator.ingest_global_full_varbinview(0, &vbv, &validity, slice.row_count)?;
+        }
+    }
+
+    Ok(true)
+}
 
 /// Attempts to extract a full, unmasked, non-null [`RetainedFlatDict`] whose
 /// Vortex [`Dict`] layout guarantees every dictionary entry is referenced by at
@@ -4826,5 +5204,621 @@ mod tests {
         // Exact distinct set: {"", "alpha", "beta", "gamma", "delta"} = 5.
         assert_eq!(cnt, 5);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Section B end-to-end full-dictionary-domain admission and denial matrix:
+    ///
+    /// 1. **Admitted (multi-file, >65,536-row dict slices)**: real sorted
+    ///    front-coded `DictLayout` files (`all_values_referenced == true`)
+    ///    spanning 80,000 rows each (exceeding execution-batch boundaries),
+    ///    with overlapping strings across files, empty string `""`, and NULL
+    ///    codes -> proves `full_dict_files_admitted == 2`, `scan_fallback_files == 0`,
+    ///    exact distinct count, and `pool.reserved() == 0`.
+    /// 2. **Denied (filtered)**: `WHERE phrase <> ''` on the same files ->
+    ///    proves `full_dict_files_admitted == 0`, `scan_fallback_files == 2`,
+    ///    and exact filtered distinct count.
+    /// 3. **Denied (partial `VortexAccessPlan` row range)**: selecting only
+    ///    rows `0..5` that reference a strict subset of dictionary entries ->
+    ///    proves `full_dict_files_admitted == 0`, `scan_fallback_files == 1`,
+    ///    and unreferenced dictionary entries are NEVER counted.
+    /// 4. **Denied (`file.range.is_some()` partial byte range)**: proves
+    ///    `try_ingest_file_full_dict_domain` returns `Ok(false)` without
+    ///    mutating aggregator state.
+    /// 5. **Denied (`all_values_referenced == false` / flat layout / nullable
+    ///    ancestor struct)**: proves conservative fallback on non-dict files
+    ///    and `collect_column_full_dict_slices == false` when ancestor struct
+    ///    nullability or absent `all_values_referenced` prevents proof.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn section_b_full_dict_domain_admission_and_denial_matrix() {
+        use std::collections::HashSet;
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        use datafusion::datasource::listing::{
+            FileRange, ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+            PartitionedFile,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use object_store::{ObjectStore, ObjectStoreExt as _};
+        use url::Url;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex_datafusion::{VortexAccessPlan, VortexFormat};
+
+        use crate::oracle::fused::planner::fuse_vortex_plans;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "phrase",
+            DataType::Utf8,
+            true,
+        )]));
+
+        let dict_strategy = vortex::file::WriteStrategyBuilder::from_session(&session)
+            .with_row_block_size(8_192)
+            .with_segment_row_multiple(8_192)
+            .with_flat_strategy(Arc::new(FlatLayoutStrategy::default()))
+            .with_dict_options(DictLayoutOptions {
+                constraints: DictLayoutConstraints {
+                    max_bytes: 64 << 20,
+                    max_len: 8_192,
+                },
+                probe_len: 8_192,
+                strings_only: true,
+                max_ndv_ratio: Some(0.65),
+                max_rows: Some(131_072),
+                sort_values: true,
+            })
+            .build();
+
+        let mut expected_all: HashSet<String> = HashSet::new();
+        let mut expected_non_empty: HashSet<String> = HashSet::new();
+
+        // Write 2 real Vortex files of 70,000 rows each (> 65,536-row execution
+        // batch boundary) with overlapping vocabularies, empty string "", and NULLs.
+        let vocab_file0 = ["", "alpha", "beta", "gamma", "shared_x", "shared_y"];
+        let vocab_file1 = ["", "shared_x", "shared_y", "delta", "epsilon", "zeta"];
+        for (file_idx, vocab) in [&vocab_file0[..], &vocab_file1[..]].into_iter().enumerate() {
+            let n = 70_000usize;
+            let mut vals: Vec<Option<&str>> = Vec::with_capacity(n);
+            for i in 0..n {
+                if i % 13 == 0 {
+                    vals.push(None);
+                } else {
+                    // First 5 rows only reference vocab[1] ("alpha") so partial
+                    // VortexAccessPlan 0..5 omits the remaining 5 dict entries!
+                    let s = if file_idx == 0 && i < 5 {
+                        vocab[1]
+                    } else {
+                        vocab[i % vocab.len()]
+                    };
+                    expected_all.insert(s.to_owned());
+                    if !s.is_empty() {
+                        expected_non_empty.insert(s.to_owned());
+                    }
+                    vals.push(Some(s));
+                }
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringArray::from(vals)) as ArrayRef],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from(format!("sec_b_dict/part-{file_idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("open writer");
+            session
+                .write_options()
+                .with_strategy(Arc::clone(&dict_strategy))
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown");
+        }
+
+        // Write 1 flat-encoded (non-dict) file to verify conservative fallback.
+        {
+            let flat_strategy = vortex::file::WriteStrategyBuilder::from_session(&session)
+                .with_flat_strategy(Arc::new(FlatLayoutStrategy::default()))
+                .with_dict_options(DictLayoutOptions {
+                    constraints: DictLayoutConstraints {
+                        max_bytes: 0,
+                        max_len: 0,
+                    },
+                    probe_len: 0,
+                    strings_only: true,
+                    max_ndv_ratio: Some(0.0),
+                    max_rows: Some(0),
+                    sort_values: false,
+                })
+                .build();
+            let flat_vals: Vec<Option<String>> = (0..128)
+                .map(|i| (i % 7 != 0).then(|| format!("flat_u_{}", i % 19)))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringArray::from(flat_vals)) as ArrayRef],
+            )
+            .expect("flat batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from("sec_b_flat/part-0.vortex");
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("open flat writer");
+            session
+                .write_options()
+                .with_strategy(flat_strategy)
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write flat vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown flat");
+        }
+
+        let make_ctx = |prefix: &str| {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build_arc()
+                .expect("runtime");
+            runtime.register_object_store(
+                &Url::parse("memory://sec-b/").expect("url"),
+                Arc::clone(&store),
+            );
+            let ctx = SessionContext::new_with_config_rt(
+                SessionConfig::new().with_target_partitions(2),
+                runtime,
+            );
+            let format = Arc::new(VortexFormat::new(session.clone()));
+            let opts = ListingOptions::new(format).with_file_extension(".vortex");
+            let table_url =
+                ListingTableUrl::parse(format!("memory://sec-b/{prefix}/")).expect("url");
+            let table = Arc::new(
+                ListingTable::try_new(
+                    ListingTableConfig::new(table_url)
+                        .with_listing_options(opts)
+                        .with_schema(Arc::clone(&schema)),
+                )
+                .expect("table"),
+            );
+            ctx.register_table("t", table).expect("register");
+            (ctx, pool)
+        };
+
+        // 1. Admitted: unfiltered global COUNT(DISTINCT phrase) over 2 DictLayout files.
+        let (ctx_unfiltered, pool_unfiltered) = make_ctx("sec_b_dict");
+        let plan_unfiltered = fuse_vortex_plans(
+            ctx_unfiltered
+                .sql("SELECT COUNT(DISTINCT phrase) FROM t")
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan"),
+        );
+        assert!(plan_contains_fused_distinct(&plan_unfiltered));
+        let probe_admitted = ParallelScanProbe::with_overlap_barrier(1);
+        let plan_unfiltered = attach_scan_probe(plan_unfiltered, &probe_admitted);
+        let batches = collect(plan_unfiltered, ctx_unfiltered.task_ctx())
+            .await
+            .expect("execute unfiltered");
+        let got_all = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64")
+            .value(0);
+        assert_eq!(got_all, i64::try_from(expected_all.len()).expect("fits"));
+        assert_eq!(
+            probe_admitted
+                .full_dict_files_admitted
+                .load(AtomicOrdering::SeqCst),
+            2,
+            "both DictLayout files with all_values_referenced=true must use full-dictionary-domain admission"
+        );
+        assert_eq!(
+            probe_admitted
+                .scan_fallback_files
+                .load(AtomicOrdering::SeqCst),
+            0,
+            "no file should fall back to code scan when full-dictionary-domain admission succeeds"
+        );
+        drop(batches);
+        assert_eq!(pool_unfiltered.reserved(), 0);
+
+        // 2. Denied: filtered global COUNT(DISTINCT phrase) WHERE phrase <> ''.
+        let (ctx_filtered, pool_filtered) = make_ctx("sec_b_dict");
+        let plan_filtered = fuse_vortex_plans(
+            ctx_filtered
+                .sql("SELECT COUNT(DISTINCT phrase) FROM t WHERE phrase <> ''")
+                .await
+                .expect("sql filtered")
+                .create_physical_plan()
+                .await
+                .expect("plan filtered"),
+        );
+        assert!(plan_contains_fused_distinct(&plan_filtered));
+        let probe_filtered = ParallelScanProbe::with_overlap_barrier(1);
+        let plan_filtered = attach_scan_probe(plan_filtered, &probe_filtered);
+        let batches_f = collect(plan_filtered, ctx_filtered.task_ctx())
+            .await
+            .expect("execute filtered");
+        let got_non_empty = batches_f[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64")
+            .value(0);
+        assert_eq!(
+            got_non_empty,
+            i64::try_from(expected_non_empty.len()).expect("fits")
+        );
+        assert_eq!(
+            probe_filtered
+                .full_dict_files_admitted
+                .load(AtomicOrdering::SeqCst),
+            0,
+            "filtered queries must deny full-dictionary-domain admission"
+        );
+        assert_eq!(
+            probe_filtered
+                .scan_fallback_files
+                .load(AtomicOrdering::SeqCst),
+            2
+        );
+        drop(batches_f);
+        assert_eq!(pool_filtered.reserved(), 0);
+
+        // 3. Denied: partial VortexAccessPlan row range (rows 0..5 of part-0.vortex,
+        //    which only contain NULL at row 0 and "alpha" at rows 1..5 -> exact count = 1,
+        //    proving omitted dictionary entries "", "beta", "gamma", "shared_x", "shared_y"
+        //    are NEVER counted).
+        let (ctx_range, pool_range) = make_ctx("sec_b_dict");
+        let raw_plan = fuse_vortex_plans(
+            ctx_range
+                .sql("SELECT COUNT(DISTINCT phrase) FROM t")
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan"),
+        );
+        let orig_exec =
+            find_fused_distinct(&raw_plan).expect("plan contains FusedDistinctRidersExec");
+        let mut narrowed_spec = (**orig_exec.spec()).clone();
+        let meta0 = store
+            .head(&ObjPath::from("sec_b_dict/part-0.vortex"))
+            .await
+            .expect("head part-0");
+        let mut pf_access = PartitionedFile::from(meta0.clone());
+        pf_access
+            .extensions
+            .insert(VortexAccessPlan::default().with_row_ranges(std::iter::once(0..5).collect()));
+        narrowed_spec.file_scan_config.file_groups = vec![
+            datafusion::datasource::physical_plan::FileGroup::new(vec![pf_access.clone()]),
+        ];
+        let probe_access = ParallelScanProbe::with_overlap_barrier(1);
+        let narrowed_exec: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
+            FusedDistinctRidersExec::from_spec(narrowed_spec)
+                .with_scan_probe(Arc::clone(&probe_access));
+        let batches_r = collect(narrowed_exec, ctx_range.task_ctx())
+            .await
+            .expect("execute narrowed");
+        let got_narrow = batches_r[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64")
+            .value(0);
+        assert_eq!(
+            got_narrow, 1,
+            "partial VortexAccessPlan 0..5 must count only \"alpha\" (1), never unreferenced dict entries"
+        );
+        assert_eq!(
+            probe_access
+                .full_dict_files_admitted
+                .load(AtomicOrdering::SeqCst),
+            0
+        );
+        assert_eq!(
+            probe_access
+                .scan_fallback_files
+                .load(AtomicOrdering::SeqCst),
+            1
+        );
+        drop(batches_r);
+        assert_eq!(pool_range.reserved(), 0);
+
+        // 4. Denied: partial byte range (`file.range.is_some()`).
+        let mut pf_byte_range = PartitionedFile::from(meta0);
+        pf_byte_range.range = Some(FileRange { start: 0, end: 128 });
+        let mut scratch_res = FusedReservation::new("test_byte_range", &pool_range);
+        let mut agg_range = FusedDistinctAggregator::new(
+            orig_exec.spec().distinct_spec.clone(),
+            Arc::clone(&pool_range),
+            None,
+        );
+        let mut exec_ctx = session.create_execution_ctx();
+        let admitted_byte_range = super::try_ingest_file_full_dict_domain(
+            &pf_byte_range,
+            schema.field(0),
+            &session,
+            &store,
+            &mut scratch_res,
+            &mut agg_range,
+            &mut exec_ctx,
+            None,
+        )
+        .await
+        .expect("byte range check");
+        assert!(
+            !admitted_byte_range,
+            "partial byte range must deny full-dictionary-domain admission"
+        );
+        drop((agg_range, scratch_res));
+        assert_eq!(pool_range.reserved(), 0);
+
+        // 5. Denied: flat-encoded (non-DictLayout) file conservatively falls back.
+        let (ctx_flat, pool_flat) = make_ctx("sec_b_flat");
+        let plan_flat = fuse_vortex_plans(
+            ctx_flat
+                .sql("SELECT COUNT(DISTINCT phrase) FROM t")
+                .await
+                .expect("sql flat")
+                .create_physical_plan()
+                .await
+                .expect("plan flat"),
+        );
+        let probe_flat = ParallelScanProbe::with_overlap_barrier(1);
+        let plan_flat = attach_scan_probe(plan_flat, &probe_flat);
+        let batches_flat = collect(plan_flat, ctx_flat.task_ctx())
+            .await
+            .expect("execute flat");
+        let got_flat = batches_flat[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64")
+            .value(0);
+        assert_eq!(got_flat, 19);
+        assert_eq!(
+            probe_flat
+                .full_dict_files_admitted
+                .load(AtomicOrdering::SeqCst),
+            0
+        );
+        assert_eq!(
+            probe_flat.scan_fallback_files.load(AtomicOrdering::SeqCst),
+            1
+        );
+        drop(batches_flat);
+        assert_eq!(pool_flat.reserved(), 0);
+
+        // 6. Denied: nullable ancestor StructLayout in a real Vortex file must
+        //    return false from `collect_column_full_dict_slices`.
+        let nullable_phrase =
+            vortex::array::arrays::VarBinViewArray::from_iter_str(["a", "b", "a", "b"])
+                .into_array();
+        let nullable_struct = VortexStructArray::try_new(
+            FieldNames::from(["phrase"]),
+            vec![nullable_phrase],
+            4,
+            Validity::from_iter([true, false, true, true]),
+        )
+        .expect("nullable struct")
+        .into_array();
+        let nullable_path = ObjPath::from("sec_b_nullable_struct/part-0.vortex");
+        let mut null_writer = ObjectStoreWrite::new(Arc::clone(&store), &nullable_path)
+            .await
+            .expect("open nullable struct writer");
+        session
+            .write_options()
+            .with_strategy(Arc::clone(&dict_strategy))
+            .write(&mut null_writer, nullable_struct.to_array_stream())
+            .await
+            .expect("write nullable struct vortex");
+        vortex::io::VortexWrite::shutdown(&mut null_writer)
+            .await
+            .expect("shutdown nullable struct");
+        let nullable_meta = store.head(&nullable_path).await.expect("head nullable");
+        let nullable_pf = PartitionedFile::from(nullable_meta);
+        let opened_nullable =
+            crate::oracle::vortex_scan::open_session_vortex_file(&session, &store, &nullable_pf)
+                .await
+                .expect("open nullable struct file");
+        let mut out_slices = Vec::new();
+        assert!(
+            !super::collect_column_full_dict_slices(
+                opened_nullable.footer().layout(),
+                "phrase",
+                &mut out_slices
+            ),
+            "nullable ancestor struct must deny full-dictionary-domain admission"
+        );
+        assert!(out_slices.is_empty());
+    }
+
+    /// Section B cache-refusal + tight-budget OOM test: attaches a 0-byte
+    /// (refusal) [`crate::storage::DecodedOnPairCache`] to the `VortexSession`,
+    /// runs `try_ingest_file_full_dict_domain` against a real `DictLayout`
+    /// file (`all_values_referenced == true`, unsorted so `values` goes through
+    /// the `DecodedOnPairCache` path rather than `FrontCodedDictSession`), and
+    /// proves that a tight query memory pool refuses with
+    /// `DataFusionError::ResourcesExhausted` BEFORE/DURING uncached decode and
+    /// settles `pool.reserved() == 0`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn section_b_full_dict_domain_cache_refusal_tight_budget_oom_settles_zero() {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::error::DataFusionError;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use object_store::{ObjectStore, ObjectStoreExt as _};
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        // Attach a 0-byte DecodedOnPairCache so every decode is refused by the
+        // cache and returns an uncached VarBinView payload.
+        let zero_cache = Arc::new(crate::storage::DecodedOnPairCache::new(0, None));
+        let session = crate::oracle::vortex_scan::with_session_decoded_onpair_cache(
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current()),
+            Arc::clone(&zero_cache),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "phrase",
+            DataType::Utf8,
+            true,
+        )]));
+
+        // Unsorted DictLayout (sort_values=false) with 2,000 distinct 64-byte
+        // strings (~128 KiB payload) across 16,384 rows -> exercises the
+        // `onpair_cache` branch of `try_ingest_file_full_dict_domain`.
+        let dict_strategy = vortex::file::WriteStrategyBuilder::from_session(&session)
+            .with_row_block_size(8_192)
+            .with_segment_row_multiple(8_192)
+            .with_flat_strategy(Arc::new(FlatLayoutStrategy::default()))
+            .with_dict_options(DictLayoutOptions {
+                constraints: DictLayoutConstraints {
+                    max_bytes: 64 << 20,
+                    max_len: 8_192,
+                },
+                probe_len: 8_192,
+                strings_only: true,
+                max_ndv_ratio: Some(0.65),
+                max_rows: Some(65_536),
+                sort_values: false,
+            })
+            .build();
+
+        let n = 16_384usize;
+        let vals: Vec<Option<String>> = (0..n)
+            .map(|i| Some(format!("payload_entry_{:04}_{:0>44}", i % 2_000, i % 2_000)))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(vals)) as ArrayRef],
+        )
+        .expect("batch");
+        let arr = session
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &batch.schema())
+            .expect("arrow to vortex");
+        let path = ObjPath::from("sec_b_oom/part-0.vortex");
+        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+            .await
+            .expect("open writer");
+        session
+            .write_options()
+            .with_strategy(dict_strategy)
+            .write(&mut writer, arr.to_array_stream())
+            .await
+            .expect("write vortex");
+        vortex::io::VortexWrite::shutdown(&mut writer)
+            .await
+            .expect("shutdown");
+
+        let meta = store.head(&path).await.expect("head");
+        let pf = PartitionedFile::from(meta);
+        let spec = FusedDistinctSpec {
+            group_col: None,
+            distincts: vec![DistinctColSpec {
+                col_idx: 0,
+                data_type: DataType::Utf8,
+                val_kind: DistinctValKind::Bytes,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+
+        // Tight pool (4 KiB): strictly below the ~128 KiB uncached decoded
+        // dictionary payload -> must refuse with ResourcesExhausted BEFORE
+        // entering `DecodedOnPairCache` decode and settle pool.reserved() == 0!
+        let stats_before_oom = zero_cache.stats();
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024));
+        let mut tight_scratch = FusedReservation::new("test_sec_b_oom", &tight_pool);
+        let mut tight_agg =
+            FusedDistinctAggregator::new(spec.clone(), Arc::clone(&tight_pool), None);
+        let mut exec_ctx = session.create_execution_ctx();
+        let err = super::try_ingest_file_full_dict_domain(
+            &pf,
+            schema.field(0),
+            &session,
+            &store,
+            &mut tight_scratch,
+            &mut tight_agg,
+            &mut exec_ctx,
+            None,
+        )
+        .await
+        .expect_err("cache refusal + tight query pool must fail with ResourcesExhausted");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        let stats_after_oom = zero_cache.stats();
+        assert_eq!(
+            stats_after_oom.decoded_misses, stats_before_oom.decoded_misses,
+            "pre-admission failure must refuse BEFORE entering DecodedOnPairCache decode (misses)"
+        );
+        assert_eq!(
+            stats_after_oom.decoded_hits, stats_before_oom.decoded_hits,
+            "pre-admission failure must refuse BEFORE entering DecodedOnPairCache decode (hits)"
+        );
+        drop((tight_agg, tight_scratch));
+        assert_eq!(tight_pool.reserved(), 0);
+
+        // Generous pool with the same 0-byte refusal cache: succeeds with exact
+        // count = 2,000 and settles pool.reserved() == 0.
+        let generous_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let mut gen_scratch = FusedReservation::new("test_sec_b_gen", &generous_pool);
+        let mut gen_agg = FusedDistinctAggregator::new(spec, Arc::clone(&generous_pool), None);
+        let admitted = super::try_ingest_file_full_dict_domain(
+            &pf,
+            schema.field(0),
+            &session,
+            &store,
+            &mut gen_scratch,
+            &mut gen_agg,
+            &mut exec_ctx,
+            None,
+        )
+        .await
+        .expect("generous pool succeeds even under cache refusal");
+        assert!(
+            admitted,
+            "unsorted DictLayout with all_values_referenced=true must be admitted"
+        );
+        drop(gen_scratch);
+        let out = gen_agg.finish_final().expect("finish");
+        assert_eq!(
+            out.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64")
+                .value(0),
+            2_000
+        );
+        drop(out);
+        assert_eq!(generous_pool.reserved(), 0);
     }
 }

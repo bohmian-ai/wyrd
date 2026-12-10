@@ -52,7 +52,7 @@ use wyrd_spec::vala::api::{
 mod work_diagnostics;
 
 use work_diagnostics::{
-    ORACLE_WORK_DIAGNOSTICS_ENV, WorkDiagnosticsCollector, WorkDiagnosticsReport,
+    EvidenceStatus, ORACLE_WORK_DIAGNOSTICS_ENV, WorkDiagnosticsCollector, WorkDiagnosticsReport,
     generate_trace_context, render_work_diagnostics_markdown, write_work_diagnostics_json,
 };
 
@@ -116,6 +116,27 @@ pub enum ClickBenchRunMode {
     LoadOnly,
 }
 
+/// Opt-in mode for standalone Oracle query work-diagnostics capture
+/// (`--diagnostics`) without attaching CPU or heap profilers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkDiagnosticsMode {
+    /// Leave `WYRD_ORACLE_WORK_DIAGNOSTICS` unset unless `--profile cpu|both`
+    /// requests it.
+    #[default]
+    Disabled,
+    /// Enable `WYRD_ORACLE_WORK_DIAGNOSTICS=1`, collect
+    /// `WorkDiagnosticsReport`, and print a concise per-query console table.
+    Enabled,
+}
+
+impl WorkDiagnosticsMode {
+    /// Returns `true` when standalone `--diagnostics` capture is enabled.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 /// Parsed CLI configuration for `capacity clickbench`.
 #[derive(Debug, Clone)]
 pub struct ClickBenchConfig {
@@ -146,6 +167,19 @@ pub struct ClickBenchConfig {
     pub allow_dirty: bool,
     /// Optional CPU/heap profiler attachment during the query phase.
     pub profile: Option<ProfileMode>,
+    /// Whether to opt into Oracle work-diagnostics capture
+    /// (`WYRD_ORACLE_WORK_DIAGNOSTICS=1`) and print a concise per-query
+    /// diagnostics summary without attaching CPU/heap profilers.
+    pub diagnostics: WorkDiagnosticsMode,
+}
+
+impl ClickBenchConfig {
+    /// Returns `true` when Oracle work-diagnostics capture should be enabled
+    /// for the server and query runner (`--diagnostics` or `--profile cpu|both`).
+    #[must_use]
+    pub fn work_diagnostics_enabled(&self) -> bool {
+        self.diagnostics.is_enabled() || self.profile.is_some_and(ProfileMode::cpu)
+    }
 }
 
 /// Metrics recorded during the ClickBench load & publish phase.
@@ -237,6 +271,20 @@ impl QueryTiming {
             .skip(1)
             .filter_map(|&v| v)
             .reduce(f64::min)
+    }
+
+    /// Returns the zero-based repetition index of the fastest hot run, falling
+    /// back to run `0` (cold) if only run `0` succeeded.
+    #[must_use]
+    pub fn best_run_idx(&self) -> Option<usize> {
+        self.run_secs
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(idx, &v)| v.map(|secs| (idx, secs)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(idx, _)| idx)
+            .or_else(|| self.cold_secs().map(|_| 0))
     }
 }
 
@@ -336,6 +384,7 @@ impl ClickBenchRunner {
         let mut tuned = false;
         let mut allow_dirty = false;
         let mut profile: Option<ProfileMode> = None;
+        let mut diagnostics = WorkDiagnosticsMode::Disabled;
 
         let mut i = 0;
         while i < arguments.len() {
@@ -448,9 +497,13 @@ impl ClickBenchRunner {
                         }
                     }
                 }
+                "--diagnostics" => {
+                    diagnostics = WorkDiagnosticsMode::Enabled;
+                    i += 1;
+                }
                 other => {
                     return Err(format!(
-                        "unknown clickbench flag '{other}'; expected --files, --queries, --runs, --data-dir, --keep-state, --reuse-state, --load-only, --verify, --tuned, --profile [cpu|heap|both], or --allow-dirty"
+                        "unknown clickbench flag '{other}'; expected --files, --queries, --runs, --data-dir, --keep-state, --reuse-state, --load-only, --verify, --tuned, --profile [cpu|heap|both], --diagnostics, or --allow-dirty"
                     ));
                 }
             }
@@ -479,6 +532,7 @@ impl ClickBenchRunner {
                 tuned,
                 allow_dirty,
                 profile,
+                diagnostics,
             },
             root: root.to_path_buf(),
         })
@@ -510,7 +564,7 @@ impl ClickBenchRunner {
 
         let (pod_vcpus, pod_mem_bytes) = effective_server_pod_budget(&host);
         eprintln!(
-            "[clickbench] host={} pod={}vCPU/{}GiB files={}/{} runs={} tuned={} verify={} profile={:?}",
+            "[clickbench] host={} pod={}vCPU/{}GiB files={}/{} runs={} tuned={} verify={} profile={:?} diagnostics={}",
             host.describe(),
             pod_vcpus,
             pod_mem_bytes >> 30,
@@ -520,12 +574,17 @@ impl ClickBenchRunner {
             self.config.tuned,
             self.config.verify,
             self.config.profile,
+            self.config.diagnostics.is_enabled(),
         );
 
         let binary = wyrd_capacity::capacity::release_binary()
             .map_err(|error| format!("locate release wyrd-server binary: {error}"))?;
 
-        let server_env = clickbench_server_env(self.config.tuned, self.config.profile);
+        let server_env = clickbench_server_env(
+            self.config.tuned,
+            self.config.profile,
+            self.config.diagnostics.is_enabled(),
+        );
 
         let (parquet_files, server, load) = if let Some(state_dir) = &self.config.reuse_state {
             let mut state = read_saved_state(state_dir)?;
@@ -734,6 +793,11 @@ impl ClickBenchRunner {
             .map_err(|error| format!("write {}: {error}", md_path.display()))?;
 
         print!("{summary_md}");
+        if self.config.diagnostics.is_enabled()
+            && let Some(report) = work_diagnostics.as_ref()
+        {
+            print!("{}", render_diagnostics_console_table(&timings, report));
+        }
         println!();
         println!("result:  {}", json_path.display());
         println!("summary: {}", md_path.display());
@@ -1104,8 +1168,7 @@ impl ClickBenchRunner {
         let mut timings = Vec::with_capacity(selected.len());
         let mut work_collector = self
             .config
-            .profile
-            .is_some_and(ProfileMode::cpu)
+            .work_diagnostics_enabled()
             .then(WorkDiagnosticsCollector::new);
         let limits = query_limits();
 
@@ -2249,6 +2312,7 @@ fn measure_published_storage(storage_dir: &Path) -> Result<PublishedStorageMetri
 fn clickbench_server_env(
     tuned: bool,
     profile: Option<ProfileMode>,
+    diagnostics: bool,
 ) -> Vec<(&'static str, &'static str)> {
     let mut env = Vec::new();
     if tuned {
@@ -2258,7 +2322,7 @@ fn clickbench_server_env(
     if tuned || profile.is_some_and(ProfileMode::heap) {
         env.push(("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"));
     }
-    if profile.is_some_and(ProfileMode::cpu) {
+    if diagnostics || profile.is_some_and(ProfileMode::cpu) {
         env.push((ORACLE_WORK_DIAGNOSTICS_ENV, "1"));
     }
     env
@@ -3553,8 +3617,68 @@ fn render_summary_markdown_with_diagnostics(
             let _ = writeln!(out, "- {note}");
         }
     }
-    if ctx.config.profile.is_some_and(ProfileMode::cpu) {
+    if ctx.config.work_diagnostics_enabled() {
         out.push_str(&render_work_diagnostics_markdown(work_diagnostics));
+    }
+    out
+}
+
+/// Renders a concise per-query console diagnostics table when `--diagnostics`
+/// is passed, pairing each query's best latency with its substrate counters
+/// and per-stage millisecond timings.
+#[must_use]
+fn render_diagnostics_console_table(
+    timings: &[QueryTiming],
+    report: &WorkDiagnosticsReport,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "\n### Query Substrate Diagnostics");
+    let _ = writeln!(
+        out,
+        "| Query | Best (ms) | Scans | Files | Segments | Bytes | Hashes | DictMat | Sched (ms) | Decode (ms) | Ingest (ms) | Merge (ms) |"
+    );
+    let _ = writeln!(
+        out,
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    );
+    for timing in timings {
+        let best_ms = timing
+            .best_hot_secs()
+            .or_else(|| timing.cold_secs())
+            .map_or_else(|| "-".to_owned(), |s| format!("{:.1}", s * 1_000.0));
+        let rep = timing
+            .best_run_idx()
+            .and_then(|run_idx| report.repetition_for_query(timing.query_id, run_idx));
+        if let Some(rep) = rep
+            && matches!(
+                rep.status,
+                EvidenceStatus::Complete | EvidenceStatus::Partial
+            )
+        {
+            let c = &rep.counts;
+            let _ = writeln!(
+                out,
+                "| Q{:02} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} |",
+                timing.query_id,
+                best_ms,
+                c.scans_built,
+                c.files_opened,
+                c.segments_scanned,
+                c.bytes_read,
+                c.hashes_computed,
+                c.dict_slices_materialized,
+                c.scan_schedule_ns as f64 / 1_000_000.0,
+                c.decode_ns as f64 / 1_000_000.0,
+                c.ingest_ns as f64 / 1_000_000.0,
+                c.merge_ns as f64 / 1_000_000.0,
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "| Q{:02} | {} | - | - | - | - | - | - | - | - | - | - |",
+                timing.query_id, best_ms
+            );
+        }
     }
     out
 }
@@ -4121,6 +4245,7 @@ mod tests {
             tuned: true,
             allow_dirty: false,
             profile: None,
+            diagnostics: WorkDiagnosticsMode::Disabled,
         };
         let host = Host {
             cpu_model: "Test CPU".to_owned(),
@@ -4168,23 +4293,34 @@ mod tests {
     /// production `wyrd-server` binary built without `--features bench`.
     #[test]
     fn clickbench_server_env_omits_benchmark_snapshot_on_normal_runs() {
-        assert!(clickbench_server_env(false, None).is_empty());
+        assert!(clickbench_server_env(false, None, false).is_empty());
         assert_eq!(
-            clickbench_server_env(false, Some(ProfileMode::Cpu)),
+            clickbench_server_env(false, None, true),
             vec![(ORACLE_WORK_DIAGNOSTICS_ENV, "1")]
         );
         assert_eq!(
-            clickbench_server_env(false, Some(ProfileMode::Heap)),
+            clickbench_server_env(false, Some(ProfileMode::Cpu), false),
+            vec![(ORACLE_WORK_DIAGNOSTICS_ENV, "1")]
+        );
+        assert_eq!(
+            clickbench_server_env(false, Some(ProfileMode::Heap), false),
             vec![("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")]
         );
         assert_eq!(
-            clickbench_server_env(false, Some(ProfileMode::Both)),
+            clickbench_server_env(false, Some(ProfileMode::Heap), true),
             vec![
                 ("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"),
                 (ORACLE_WORK_DIAGNOSTICS_ENV, "1"),
             ]
         );
-        let tuned_env = clickbench_server_env(true, None);
+        assert_eq!(
+            clickbench_server_env(false, Some(ProfileMode::Both), false),
+            vec![
+                ("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"),
+                (ORACLE_WORK_DIAGNOSTICS_ENV, "1"),
+            ]
+        );
+        let tuned_env = clickbench_server_env(true, None, false);
         assert!(tuned_env.contains(&("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")));
         assert!(tuned_env.contains(&("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw")));
         assert!(tuned_env.contains(&("WYRD_BIFROST_VORTEX_COMPRESSION", "balanced")));

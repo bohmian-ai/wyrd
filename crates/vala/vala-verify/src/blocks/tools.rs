@@ -603,7 +603,7 @@ impl ToolSession {
 
     /// Register the session's settlement with `calls`, whose owner awaits
     /// it after the attempt however it ended.
-    pub(crate) fn register_with(&self, calls: &ToolCalls) {
+    pub fn register_with(&self, calls: &ToolCalls) {
         let settled = self
             .settled
             .lock()
@@ -673,7 +673,7 @@ impl ToolSession {
     /// Returns [`BlockError::Terminal`] when the registry lacks a declared
     /// tool, so a tool is never silently omitted, or two tools share one
     /// catalog ID.
-    pub(crate) fn resolve(
+    pub fn resolve(
         &self,
         tools: &[BuiltinTool],
         calls: &ToolCalls,

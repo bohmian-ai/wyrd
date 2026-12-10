@@ -40,6 +40,8 @@ mod pg_grpc_ingest_smoke;
 mod pg_grpc_smoke;
 /// Registered Artifact evidence and code through the hosted runtime.
 mod pg_hosted_artifacts;
+/// Hosted Agent context compaction, recovery, and authority journeys.
+mod pg_hosted_compaction;
 /// Uploaded verification Files through the hosted evidence reader.
 mod pg_hosted_files;
 mod pg_merge_http_protected;

@@ -887,30 +887,25 @@ fn merge_partition_bounded(
 
     if let Some(tk) = state.per_part_top_k {
         if !state.dest_acc.is_empty() {
+            let mut compact_res =
+                FusedReservation::new("FusedDictGroupExec[merge_winners]", state.pool);
             let compact =
                 state
                     .dest_acc
-                    .compact_to_top_k(tk, Some(state.pool), &mut state.dest_res)?;
-            let compact_bytes = compact.allocated_bytes();
+                    .compact_to_top_k(tk, Some(state.pool), &mut compact_res)?;
             state.dest_acc.clear_retain_capacity();
-            // Keep `compact`'s exact bytes charged on `dest_res` until it is
-            // transferred to `worker_winners` or merged and dropped (zero
-            // uncharged window).
-            state.dest_res.sync_exact(
-                state
-                    .dest_acc
-                    .allocated_bytes()
-                    .saturating_add(compact_bytes),
-            )?;
+            state
+                .dest_res
+                .sync_exact(state.dest_acc.allocated_bytes())?;
 
             match state.worker_winners.as_mut() {
                 None => {
-                    let mut win_res =
-                        FusedReservation::new("FusedDictGroupExec[merge_winners]", state.pool);
-                    win_res.sync_exact(compact_bytes)?;
-                    state.worker_winners = Some((compact, win_res));
+                    // Hand off `compact` and its dedicated `compact_res`
+                    // directly: zero uncharged gap and zero 2x double-charge.
+                    state.worker_winners = Some((compact, compact_res));
                 }
                 Some((winners_acc, winners_res)) => {
+                    let compact_bytes = compact.allocated_bytes();
                     let reg_growth =
                         winners_acc.registry_growth_bytes(compact.registry().dicts().len());
                     let ext_hint = if winners_acc.has_extremum() {
@@ -928,18 +923,18 @@ fn merge_partition_bounded(
                         .saturating_add(ext_hint);
                     winners_res.sync_exact(merge_budget)?;
                     winners_acc.merge_from(compact)?;
+                    drop(compact_res);
                     winners_res.sync_exact(winners_acc.allocated_bytes())?;
                     if winners_acc.len() > tk.limit.saturating_mul(2) {
+                        let mut pruned_res =
+                            FusedReservation::new("FusedDictGroupExec[merge_winners]", state.pool);
                         let pruned =
-                            winners_acc.compact_to_top_k(tk, Some(state.pool), winners_res)?;
+                            winners_acc.compact_to_top_k(tk, Some(state.pool), &mut pruned_res)?;
                         *winners_acc = pruned;
-                        winners_res.sync_exact(winners_acc.allocated_bytes())?;
+                        *winners_res = pruned_res;
                     }
                 }
             }
-            state
-                .dest_res
-                .sync_exact(state.dest_acc.allocated_bytes())?;
         }
     } else {
         if !state.dest_acc.is_empty() {

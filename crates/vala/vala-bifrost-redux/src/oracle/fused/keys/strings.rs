@@ -282,12 +282,28 @@ impl StringArena {
         }
     }
 
+    /// Returns heap bytes currently allocated by the `chunks` slab-header
+    /// vector (excluding the byte slab payloads themselves).
+    #[inline]
+    #[must_use]
+    pub(crate) fn chunks_header_bytes(&self) -> usize {
+        self.chunks.capacity().saturating_mul(size_of::<Vec<u8>>())
+    }
+
+    /// Returns heap bytes currently allocated by retained byte slabs
+    /// (excluding the `chunks` header vector).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn slab_bytes(&self) -> usize {
+        self.slab_capacity_bytes
+    }
+
     /// Estimates heap bytes currently allocated by this arena in `O(1)`.
     #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.slab_capacity_bytes
-            .saturating_add(self.chunks.capacity().saturating_mul(size_of::<Vec<u8>>()))
+            .saturating_add(self.chunks_header_bytes())
     }
 }
 

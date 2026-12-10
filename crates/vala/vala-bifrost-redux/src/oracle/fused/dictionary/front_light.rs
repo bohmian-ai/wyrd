@@ -1,10 +1,11 @@
-//! Pass-1 front-light slice-local dictionary code counting over prepared
+//! Pass-1 front-light worker-retained dictionary code counting over prepared
 //! `<= 1,024`-code tiles.
 //!
-//! [`SliceCodeCounter`] sizes its dense per-code counter vector to the current
-//! slice's row scope (`u16` up to `65,535` rows, `u32` up to `u32::MAX`, else
-//! `u64`) and records each live code on its `0 -> 1` transition in a compact
-//! `touched` list so Pass 2 touches ONLY live dictionary entries.
+//! [`SliceCodeCounter`] retains `(cnt: Vec<u32>, touched: Vec<u32>)` per worker
+//! across consecutive spans sharing the same dictionary identity, recording
+//! each live code on its `0 -> 1` transition so Pass 2 touches ONLY live
+//! dictionary entries and resets ONLY touched slots (`cnt[c] = 0`) on flush
+//! without reallocating or zeroing a full dictionary-sized array per span.
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use tokio_util::sync::CancellationToken;
@@ -17,111 +18,108 @@ use vortex::encodings::fastlanes::{
     TileValidity,
 };
 
-/// Backing storage for [`SliceCodeCounter`], sized to the slice's row count
-/// and widened losslessly to `u64` when merging across slices.
-enum DenseCounts {
-    /// Used when `slice_rows <= u16::MAX` (2 bytes per dictionary entry).
-    U16(Vec<u16>),
-    /// Used when `u16::MAX < slice_rows <= u32::MAX` (4 bytes per entry).
-    U32(Vec<u32>),
-    /// Used when `slice_rows > u32::MAX` (8 bytes per entry).
-    U64(Vec<u64>),
-}
-
-impl DenseCounts {
-    /// Allocates zero-initialized dense counters for `dict_len` entries sized
-    /// to hold up to `max_rows` increments without overflow.
-    fn new(dict_len: usize, max_rows: usize) -> Self {
-        if u16::try_from(max_rows).is_ok() {
-            Self::U16(vec![0u16; dict_len])
-        } else if u32::try_from(max_rows).is_ok() {
-            Self::U32(vec![0u32; dict_len])
-        } else {
-            Self::U64(vec![0u64; dict_len])
-        }
-    }
-
-    /// Increments the counter at `code` and returns `true` if this was the
-    /// first occurrence (`0 -> 1` transition).
-    #[inline]
-    fn increment(&mut self, code: usize) -> DataFusionResult<bool> {
-        match self {
-            Self::U16(counts) => {
-                let len = counts.len();
-                let slot = counts.get_mut(code).ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "dictionary code {code} out of bounds for dict_len={len}"
-                    ))
-                })?;
-                let first = *slot == 0;
-                *slot = slot.checked_add(1).ok_or_else(|| {
-                    DataFusionError::Internal("u16 slice code counter overflow".to_owned())
-                })?;
-                Ok(first)
-            }
-            Self::U32(counts) => {
-                let len = counts.len();
-                let slot = counts.get_mut(code).ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "dictionary code {code} out of bounds for dict_len={len}"
-                    ))
-                })?;
-                let first = *slot == 0;
-                *slot = slot.checked_add(1).ok_or_else(|| {
-                    DataFusionError::Internal("u32 slice code counter overflow".to_owned())
-                })?;
-                Ok(first)
-            }
-            Self::U64(counts) => {
-                let len = counts.len();
-                let slot = counts.get_mut(code).ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "dictionary code {code} out of bounds for dict_len={len}"
-                    ))
-                })?;
-                let first = *slot == 0;
-                *slot = slot.saturating_add(1);
-                Ok(first)
-            }
-        }
-    }
-
-    /// Returns the widened `u64` count for `code`.
-    #[inline]
-    #[must_use]
-    fn get_u64(&self, code: usize) -> u64 {
-        match self {
-            Self::U16(counts) => u64::from(counts[code]),
-            Self::U32(counts) => u64::from(counts[code]),
-            Self::U64(counts) => counts[code],
-        }
-    }
-}
-
-/// Slice-local dense code frequency table with a duplicate-free touched-code
-/// list and `NULL` counter.
+/// Worker-retained dense code frequency table `(cnt, touched)` with a
+/// duplicate-free touched-code list and `NULL` counter.
+///
+/// Counts accumulate across consecutive spans sharing the same dictionary
+/// identity and are flushed into [`super::countwalk::DictGroupAccumulator`]
+/// only when the dictionary changes, a `u32` count could overflow, or the
+/// worker finishes. On flush, [`Self::clear_touched`] zeroes ONLY touched
+/// slots so `cnt` is reused across dictionaries without full-array zeroing.
+#[derive(Default)]
 pub(crate) struct SliceCodeCounter {
-    /// Dense per-code counts sized to this slice's row bound.
-    counts: DenseCounts,
-    /// Distinct local codes with `count > 0` in first-seen order.
+    /// Reusable dense per-code `u32` counts; every slot not in `touched` is
+    /// guaranteed to be `0`.
+    cnt: Vec<u32>,
+    /// Logical entry count of the currently bound dictionary (`<= cnt.len()`).
+    active_dict_len: usize,
+    /// Distinct local codes with `cnt[code] > 0` in first-seen order.
     touched: Vec<u32>,
     /// Count of selected rows whose code (or ancestor struct row) was `NULL`.
     null_count: u64,
-    /// Total selected rows processed in the dictionary code domain.
+    /// Total selected rows counted since the last [`Self::clear_touched`].
     selected_rows: u64,
+    /// Diagnostic count of `cnt` buffer growth allocations (for unit tests
+    /// verifying single allocation and reuse across consecutive spans).
+    #[cfg(test)]
+    alloc_count: usize,
 }
 
 impl SliceCodeCounter {
-    /// Creates a zero-initialized [`SliceCodeCounter`] for a dictionary of
-    /// `dict_len` entries over a slice of at most `max_rows` rows.
-    #[must_use]
-    pub(crate) fn new(dict_len: usize, max_rows: usize) -> Self {
-        Self {
-            counts: DenseCounts::new(dict_len, max_rows),
-            touched: Vec::new(),
-            null_count: 0,
-            selected_rows: 0,
+    /// Prepares the retained `cnt` buffer for a dictionary with `dict_len`
+    /// entries, growing `cnt` with zeroes only when `dict_len > cnt.len()`.
+    ///
+    /// Callers must call [`Self::clear_touched`] before switching to a new
+    /// dictionary so all existing slots in `cnt` are zero.
+    pub(crate) fn prepare_for_dict(&mut self, dict_len: usize) {
+        debug_assert!(
+            self.touched.is_empty(),
+            "clear_touched must be called before binding a new dictionary"
+        );
+        if dict_len > self.cnt.len() {
+            self.cnt.resize(dict_len, 0);
+            #[cfg(test)]
+            {
+                self.alloc_count = self.alloc_count.saturating_add(1);
+            }
         }
+        self.active_dict_len = dict_len;
+    }
+
+    /// Zeroes ONLY the slots recorded in `touched` and resets `touched`,
+    /// `null_count`, and `selected_rows`, retaining the `cnt` allocation.
+    pub(crate) fn clear_touched(&mut self) {
+        for &code in &self.touched {
+            self.cnt[code as usize] = 0;
+        }
+        self.touched.clear();
+        self.null_count = 0;
+        self.selected_rows = 0;
+    }
+
+    /// Returns `true` when adding `span_len` rows could exceed `u32::MAX` in a
+    /// single code counter slot, signaling the caller to flush first.
+    #[inline]
+    #[must_use]
+    pub(crate) fn would_overflow_span(&self, span_len: usize) -> bool {
+        let span_u64 = u64::try_from(span_len).unwrap_or(u64::MAX);
+        self.selected_rows.saturating_add(span_u64) > u64::from(u32::MAX)
+    }
+
+    /// Returns `true` when this counter holds unflushed touched codes or
+    /// `NULL` rows.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.touched.is_empty() || self.null_count > 0
+    }
+
+    /// Estimates heap bytes required by `cnt` and `touched` if grown to cover
+    /// `dict_len` entries and up to `extra_touched` newly touched codes.
+    #[inline]
+    #[must_use]
+    pub(crate) fn required_bytes_for_dict(&self, dict_len: usize, extra_touched: usize) -> usize {
+        let cnt_bytes = dict_len
+            .max(self.cnt.capacity())
+            .saturating_mul(size_of::<u32>());
+        let touched_bytes = self
+            .touched
+            .len()
+            .saturating_add(extra_touched)
+            .min(dict_len)
+            .max(self.touched.capacity())
+            .saturating_mul(size_of::<u32>());
+        cnt_bytes.saturating_add(touched_bytes)
+    }
+
+    /// Estimates heap bytes currently allocated by `cnt` and `touched`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.cnt
+            .capacity()
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(self.touched.capacity().saturating_mul(size_of::<u32>()))
     }
 
     /// Consumes one prepared unsigned code tile into this counter.
@@ -129,7 +127,7 @@ impl SliceCodeCounter {
     /// # Errors
     ///
     /// Returns [`DataFusionError::Internal`] if a decoded dictionary code is
-    /// out of bounds for the slice dictionary.
+    /// out of bounds for the active dictionary or overflows `u32`.
     pub(crate) fn consume_tile<T: Copy + Into<u32>>(
         &mut self,
         tile: PrimitiveTile<'_, T>,
@@ -140,6 +138,8 @@ impl SliceCodeCounter {
         }
         let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
         self.selected_rows = self.selected_rows.saturating_add(len_u64);
+        let active_len = self.active_dict_len;
+        let cnt = &mut self.cnt[..active_len];
         match tile.validity {
             TileValidity::AllNull => {
                 self.null_count = self.null_count.saturating_add(len_u64);
@@ -147,7 +147,16 @@ impl SliceCodeCounter {
             TileValidity::AllValid => {
                 for &raw_code in tile.values {
                     let code: u32 = raw_code.into();
-                    if self.counts.increment(code as usize)? {
+                    let slot = cnt.get_mut(code as usize).ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "dictionary code {code} out of bounds for dict_len={active_len}"
+                        ))
+                    })?;
+                    let prev = *slot;
+                    *slot = prev.checked_add(1).ok_or_else(|| {
+                        DataFusionError::Internal("u32 slice code counter overflow".to_owned())
+                    })?;
+                    if prev == 0 {
                         self.touched.push(code);
                     }
                 }
@@ -156,7 +165,16 @@ impl SliceCodeCounter {
                 for (&raw_code, &is_valid) in tile.values.iter().zip(mask.iter()) {
                     if is_valid {
                         let code: u32 = raw_code.into();
-                        if self.counts.increment(code as usize)? {
+                        let slot = cnt.get_mut(code as usize).ok_or_else(|| {
+                            DataFusionError::Internal(format!(
+                                "dictionary code {code} out of bounds for dict_len={active_len}"
+                            ))
+                        })?;
+                        let prev = *slot;
+                        *slot = prev.checked_add(1).ok_or_else(|| {
+                            DataFusionError::Internal("u32 slice code counter overflow".to_owned())
+                        })?;
+                        if prev == 0 {
                             self.touched.push(code);
                         }
                     } else {
@@ -168,8 +186,8 @@ impl SliceCodeCounter {
         Ok(())
     }
 
-    /// Returns the duplicate-free list of live codes (`count > 0`) in this
-    /// slice.
+    /// Returns the duplicate-free list of live codes (`count > 0`) accumulated
+    /// since the last flush.
     #[inline]
     #[must_use]
     pub(crate) fn touched(&self) -> &[u32] {
@@ -180,21 +198,37 @@ impl SliceCodeCounter {
     #[inline]
     #[must_use]
     pub(crate) fn count_of(&self, code: u32) -> u64 {
-        self.counts.get_u64(code as usize)
+        u64::from(self.cnt[code as usize])
     }
 
-    /// Returns the count of selected `NULL` rows in this slice.
+    /// Returns the count of selected `NULL` rows accumulated since the last flush.
     #[inline]
     #[must_use]
     pub(crate) const fn null_count(&self) -> u64 {
         self.null_count
     }
 
-    /// Returns the total selected rows counted in this slice.
+    /// Returns the total selected rows counted since the last flush.
     #[inline]
     #[must_use]
     pub(crate) const fn selected_rows(&self) -> u64 {
         self.selected_rows
+    }
+
+    /// Returns the current capacity of the retained `cnt` buffer (for testing
+    /// buffer reuse across dictionary switches).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn cnt_capacity(&self) -> usize {
+        self.cnt.capacity()
+    }
+
+    /// Returns the number of times `cnt` was allocated/resized (for testing
+    /// cross-span and cross-dictionary buffer reuse).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn alloc_count(&self) -> usize {
+        self.alloc_count
     }
 }
 

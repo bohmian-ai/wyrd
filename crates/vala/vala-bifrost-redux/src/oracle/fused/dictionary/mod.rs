@@ -49,6 +49,142 @@ pub(crate) struct DictWorkDiagnosticCounts {
     pub(crate) full_string_fallback_rows: Count,
 }
 
+/// Currently bound dictionary values array and decoded [`DictValuesSlice`]
+/// whose counts are accumulating inside [`RetainedDictState`].
+struct BoundDict {
+    /// Original unwrapped `dict.values()` handle for `O(1)` `ptr_eq` hits on
+    /// consecutive spans sharing the exact same Vortex values array.
+    values_ref: VortexArrayRef,
+    /// Decoded zero-copy dictionary slice (also pins the underlying `FlatDict`
+    /// or `VarBinViewArray` so pointer identity cannot suffer ABA reuse).
+    dict_slice: DictValuesSlice,
+}
+
+/// Worker-owned dictionary counting state retained across consecutive spans
+/// and morsels sharing the same dictionary identity.
+///
+/// Accumulates `(cnt: Vec<u32>, touched: Vec<u32>)` inside [`SliceCodeCounter`]
+/// and flushes live touched codes into [`DictGroupAccumulator`] ONLY when:
+/// - a span arrives with a different dictionary identity,
+/// - adding the next span could overflow a `u32` counter slot, or
+/// - the worker finishes and calls [`Self::flush`].
+///
+/// On every flush, only touched slots in `cnt` are cleared (`cnt[c] = 0`); the
+/// `cnt` allocation is never shrunk or full-zeroed per span.
+#[derive(Default)]
+pub(crate) struct RetainedDictState {
+    /// Reusable `(cnt, touched)` code frequency table.
+    counter: SliceCodeCounter,
+    /// Currently bound dictionary, if any.
+    bound: Option<BoundDict>,
+    /// Diagnostic count of dictionary flushes into [`DictGroupAccumulator`].
+    #[cfg(test)]
+    flush_count: usize,
+}
+
+impl RetainedDictState {
+    /// Creates an empty worker-owned [`RetainedDictState`].
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Estimates heap bytes currently allocated by the retained `(cnt, touched)`
+    /// buffers.
+    #[inline]
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.counter.allocated_bytes()
+    }
+
+    /// Returns the number of times live codes were flushed into
+    /// [`DictGroupAccumulator`] (for unit tests verifying cross-span retention).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn flush_count(&self) -> usize {
+        self.flush_count
+    }
+
+    /// Returns the current capacity of the retained `cnt` buffer (for unit
+    /// tests verifying zero per-span reallocation).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn cnt_capacity(&self) -> usize {
+        self.counter.cnt_capacity()
+    }
+
+    /// Returns the number of times the retained `cnt` buffer was allocated or
+    /// grown (for unit tests verifying `dict_counter_allocs == 1` across
+    /// consecutive spans sharing a dictionary).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn counter_allocs(&self) -> usize {
+        self.counter.alloc_count()
+    }
+
+    /// Flushes any accumulated live codes and `NULL` counts for the currently
+    /// bound dictionary into `acc`, clearing ONLY touched slots afterward.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any memory-pool reservation error or live-code expression
+    /// evaluation error from [`DictGroupAccumulator::consume_live_codes`].
+    pub(crate) fn flush(
+        &mut self,
+        acc: &mut DictGroupAccumulator,
+        scratch: &CodeTileScratch,
+        source_field: &FieldRef,
+        key_expr: Option<&Arc<dyn PhysicalExpr>>,
+        work_diag: Option<&DictWorkDiagnosticCounts>,
+        reservation: &mut crate::oracle::fused::memory::FusedReservation,
+    ) -> DataFusionResult<()> {
+        if !self.counter.has_pending() {
+            return Ok(());
+        }
+        let Some(bound) = self.bound.as_ref() else {
+            self.counter.clear_touched();
+            return Ok(());
+        };
+        let touched_len = self.counter.touched().len();
+        let growth_headroom = bound.dict_slice.payload_bytes().saturating_add(
+            touched_len.saturating_mul(std::mem::size_of::<u64>().saturating_add(64)),
+        );
+        let target = scratch
+            .reserved_bytes()
+            .saturating_add(acc.allocated_bytes())
+            .saturating_add(self.counter.allocated_bytes())
+            .saturating_add(growth_headroom);
+        reservation.sync(target)?;
+
+        acc.consume_live_codes(
+            bound.dict_slice.clone(),
+            &self.counter,
+            source_field,
+            key_expr,
+            work_diag,
+        )?;
+        self.counter.clear_touched();
+        #[cfg(test)]
+        {
+            self.flush_count = self.flush_count.saturating_add(1);
+        }
+        reservation.sync(
+            scratch
+                .reserved_bytes()
+                .saturating_add(acc.allocated_bytes())
+                .saturating_add(self.counter.allocated_bytes()),
+        )?;
+        Ok(())
+    }
+
+    /// Releases the bound dictionary handle after flushing so pinned dictionary
+    /// buffers do not outlive the scan worker.
+    pub(crate) fn unbind(&mut self) {
+        self.counter.clear_touched();
+        self.bound = None;
+    }
+}
+
 /// Borrowed execution context for [`consume_dict_scan_batch`].
 pub(crate) struct DictScanBatchCtx<'a> {
     /// Column index into the raw `DataSourceExec` output schema.
@@ -61,6 +197,8 @@ pub(crate) struct DictScanBatchCtx<'a> {
     pub(crate) acc: &'a mut DictGroupAccumulator,
     /// Reusable `<= 1,024`-code tile scratch buffer.
     pub(crate) scratch: &'a mut CodeTileScratch,
+    /// Worker-retained `(cnt, touched)` dictionary counter state across spans.
+    pub(crate) dict_state: &'a mut RetainedDictState,
     /// Vortex execution context.
     pub(crate) ctx: &'a mut ExecutionCtx,
     /// Optional cancellation token checked across spans and tiles.
@@ -73,8 +211,9 @@ pub(crate) struct DictScanBatchCtx<'a> {
 }
 
 impl DictScanBatchCtx<'_> {
-    /// Syncs the query-owned reservation to the current live scratch and
-    /// accumulator bytes plus `extra_bytes` of pre-admitted headroom.
+    /// Syncs the query-owned reservation to the current live scratch,
+    /// retained counter, and accumulator bytes plus `extra_bytes` of
+    /// pre-admitted headroom.
     ///
     /// # Errors
     ///
@@ -84,9 +223,10 @@ impl DictScanBatchCtx<'_> {
         let target = self
             .scratch
             .reserved_bytes()
+            .saturating_add(self.dict_state.allocated_bytes())
             .saturating_add(self.acc.allocated_bytes())
             .saturating_add(extra_bytes);
-        self.reservation.sync_exact(target)
+        self.reservation.sync(target)
     }
 }
 
@@ -162,6 +302,50 @@ fn slice_validity(validity: &Validity, start: usize, len: usize) -> DataFusionRe
         Validity::Array(_) => validity
             .slice(start..start + len)
             .map_err(|e| DataFusionError::External(Box::new(e))),
+    }
+}
+
+/// Resolves an unwrapped Vortex dictionary `values` array into a zero-copy
+/// [`DictValuesSlice`], returning `Ok(None)` for non-string/binary value types.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if Vortex fails to execute the
+/// dictionary values into a [`VarBinViewArray`] or materialize its validity mask.
+fn resolve_dict_values_slice(
+    values: &VortexArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<DictValuesSlice>> {
+    if let Some(retained) = extract_retained_flat_dict(values) {
+        Ok(Some(DictValuesSlice::Flat(retained)))
+    } else if let Some(vbv) = values.as_opt::<VarBinView>() {
+        let vbv_owned = vbv.into_owned();
+        let validity = vbv_owned
+            .validity()
+            .and_then(|v| v.execute_mask(vbv_owned.len(), ctx))
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok(Some(DictValuesSlice::VarBinView {
+            values: vbv_owned,
+            validity,
+        }))
+    } else if matches!(
+        values.dtype(),
+        vortex::dtype::DType::Utf8(_) | vortex::dtype::DType::Binary(_)
+    ) {
+        let vbv_owned = values
+            .clone()
+            .execute::<VarBinViewArray>(ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let validity = vbv_owned
+            .validity()
+            .and_then(|v| v.execute_mask(vbv_owned.len(), ctx))
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok(Some(DictValuesSlice::VarBinView {
+            values: vbv_owned,
+            validity,
+        }))
+    } else {
+        Ok(None)
     }
 }
 
@@ -254,38 +438,93 @@ pub(crate) fn consume_dict_scan_batch(
 
                     if let Some(dict) = unwrapped_leaf.as_opt::<Dict>() {
                         let values = unwrap_shared(dict.values().clone());
-                        let dict_slice = if let Some(retained) = extract_retained_flat_dict(&values)
-                        {
-                            Some(DictValuesSlice::Flat(retained))
-                        } else if let Some(vbv) = values.as_opt::<VarBinView>() {
-                            let vbv_owned = vbv.into_owned();
-                            let validity = vbv_owned
-                                .validity()
-                                .and_then(|v| v.execute_mask(vbv_owned.len(), scan_ctx.ctx))
-                                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                            Some(DictValuesSlice::VarBinView {
-                                values: vbv_owned,
-                                validity,
-                            })
-                        } else if matches!(
-                            values.dtype(),
-                            vortex::dtype::DType::Utf8(_) | vortex::dtype::DType::Binary(_)
-                        ) {
-                            let vbv_owned = values
-                                .execute::<VarBinViewArray>(scan_ctx.ctx)
-                                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                            let validity = vbv_owned
-                                .validity()
-                                .and_then(|v| v.execute_mask(vbv_owned.len(), scan_ctx.ctx))
-                                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                            Some(DictValuesSlice::VarBinView {
-                                values: vbv_owned,
-                                validity,
-                            })
+                        let fast_same_dict = scan_ctx
+                            .dict_state
+                            .bound
+                            .as_ref()
+                            .is_some_and(|b| VortexArrayRef::ptr_eq(&b.values_ref, &values));
+
+                        let bound_ready = if fast_same_dict {
+                            if scan_ctx.dict_state.counter.would_overflow_span(span_len) {
+                                scan_ctx.dict_state.flush(
+                                    scan_ctx.acc,
+                                    scan_ctx.scratch,
+                                    scan_ctx.source_field,
+                                    scan_ctx.key_expr,
+                                    scan_ctx.work_diag,
+                                    scan_ctx.reservation,
+                                )?;
+                            }
+                            true
                         } else {
-                            None
+                            let dict_slice = resolve_dict_values_slice(&values, scan_ctx.ctx)?;
+                            if let Some(dict_slice) = dict_slice {
+                                let same_identity =
+                                    scan_ctx.dict_state.bound.as_ref().is_some_and(|b| {
+                                        b.dict_slice.identity_key() == dict_slice.identity_key()
+                                    });
+                                if same_identity {
+                                    if let Some(b) = scan_ctx.dict_state.bound.as_mut() {
+                                        b.values_ref = values;
+                                    }
+                                    if scan_ctx.dict_state.counter.would_overflow_span(span_len) {
+                                        scan_ctx.dict_state.flush(
+                                            scan_ctx.acc,
+                                            scan_ctx.scratch,
+                                            scan_ctx.source_field,
+                                            scan_ctx.key_expr,
+                                            scan_ctx.work_diag,
+                                            scan_ctx.reservation,
+                                        )?;
+                                    }
+                                } else {
+                                    // Flush the previous dictionary's touched codes
+                                    // and clear ONLY touched slots before binding
+                                    // the new dictionary.
+                                    scan_ctx.dict_state.flush(
+                                        scan_ctx.acc,
+                                        scan_ctx.scratch,
+                                        scan_ctx.source_field,
+                                        scan_ctx.key_expr,
+                                        scan_ctx.work_diag,
+                                        scan_ctx.reservation,
+                                    )?;
+                                    let dict_len = dict_slice.len();
+                                    let req_counter_bytes = scan_ctx
+                                        .dict_state
+                                        .counter
+                                        .required_bytes_for_dict(dict_len, span_len);
+                                    let extra = req_counter_bytes
+                                        .saturating_sub(scan_ctx.dict_state.allocated_bytes());
+                                    scan_ctx.sync_reservation(extra)?;
+                                    scan_ctx.dict_state.counter.prepare_for_dict(dict_len);
+                                    scan_ctx.dict_state.bound = Some(BoundDict {
+                                        values_ref: values,
+                                        dict_slice,
+                                    });
+                                }
+                                true
+                            } else {
+                                false
+                            }
                         };
-                        if let Some(dict_slice) = dict_slice {
+
+                        if bound_ready {
+                            let dict_len = scan_ctx
+                                .dict_state
+                                .bound
+                                .as_ref()
+                                .map_or(0, |b| b.dict_slice.len());
+                            let req_counter_bytes = scan_ctx
+                                .dict_state
+                                .counter
+                                .required_bytes_for_dict(dict_len, span_len);
+                            let extra = req_counter_bytes
+                                .saturating_sub(scan_ctx.dict_state.allocated_bytes());
+                            if extra > 0 {
+                                scan_ctx.sync_reservation(extra)?;
+                            }
+
                             let codes_raw = unwrap_shared(dict.codes().clone());
                             let codes_span = if span_off == 0 && span_len == codes_raw.len() {
                                 codes_raw
@@ -294,51 +533,27 @@ pub(crate) fn consume_dict_scan_batch(
                                     .slice(span_off..span_off + span_len)
                                     .map_err(|e| DataFusionError::External(Box::new(e)))?
                             };
-                            // Pre-admit temporary SliceCodeCounter buffers and
-                            // key/arena growth headroom BEFORE allocating them.
-                            let counter_bytes = dict_slice
-                                .len()
-                                .saturating_mul(std::mem::size_of::<u64>())
-                                .saturating_add(
-                                    dict_slice
-                                        .len()
-                                        .min(span_len)
-                                        .saturating_mul(std::mem::size_of::<u32>()),
-                                );
-                            let growth_headroom = dict_slice.payload_bytes().saturating_add(
-                                dict_slice
-                                    .len()
-                                    .min(span_len)
-                                    .saturating_mul(std::mem::size_of::<u64>().saturating_add(64)),
-                            );
-                            scan_ctx
-                                .sync_reservation(counter_bytes.saturating_add(growth_headroom))?;
-                            let mut counter = SliceCodeCounter::new(dict_slice.len(), span_len);
+                            let rows_before = scan_ctx.dict_state.counter.selected_rows();
                             let used_prepared = count_prepared_dict_codes(
                                 &codes_span,
                                 &span_ancestor,
-                                &mut counter,
+                                &mut scan_ctx.dict_state.counter,
                                 scan_ctx.scratch,
                                 scan_ctx.ctx,
                                 scan_ctx.cancel,
                             )?;
                             if used_prepared {
                                 if let Some(diag) = scan_ctx.work_diag {
-                                    let rows = usize::try_from(counter.selected_rows())
-                                        .unwrap_or(usize::MAX);
+                                    let rows = usize::try_from(
+                                        scan_ctx
+                                            .dict_state
+                                            .counter
+                                            .selected_rows()
+                                            .saturating_sub(rows_before),
+                                    )
+                                    .unwrap_or(usize::MAX);
                                     diag.code_domain_rows.add(rows);
                                 }
-                                scan_ctx.acc.consume_live_codes(
-                                    dict_slice,
-                                    &counter,
-                                    scan_ctx.source_field,
-                                    scan_ctx.key_expr,
-                                    scan_ctx.work_diag,
-                                )?;
-                            }
-                            drop(counter);
-                            scan_ctx.sync_reservation(0)?;
-                            if used_prepared {
                                 continue;
                             }
                         }
@@ -388,6 +603,209 @@ pub(crate) fn consume_dict_scan_batch(
                 }
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use arrow::array::{Array as _, Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    use vortex::buffer::Buffer;
+    use vortex::dtype::FieldNames;
+    use vortex_datafusion::VortexScanBatch;
+
+    use super::{DictScanBatchCtx, RetainedDictState, consume_dict_scan_batch};
+    use crate::oracle::fused::dictionary::countwalk::{DictGroupAccumulator, DictGroupAggKind};
+    use crate::oracle::fused::dictionary::front_light::CodeTileScratch;
+    use crate::oracle::fused::memory::FusedReservation;
+    use crate::oracle::fused::spec::AggregateOutputMode;
+
+    /// Class C proof: consecutive spans sharing the same dictionary identity
+    /// retain `(cnt, touched)` with `dict_counter_allocs == 1` and zero
+    /// intermediate flushes, flushing once at worker end and clearing only
+    /// touched slots without reallocating when switching to a <= sized dict.
+    #[test]
+    fn retained_dict_counter_reuses_buffer_across_consecutive_spans_and_clears_only_touched() {
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+
+        // Build a 1,024-entry nullable dictionary where code 2 is SQL NULL.
+        let mut dict_entries: Vec<Option<String>> = Vec::with_capacity(1024);
+        for i in 0..1024 {
+            if i == 2 {
+                dict_entries.push(None);
+            } else {
+                dict_entries.push(Some(format!("https://example.com/path/{i:04}")));
+            }
+        }
+        let shared_values = VarBinViewArray::from_iter_nullable_str(dict_entries).into_array();
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let mut reservation = FusedReservation::new("test-retained-dict", &pool);
+        let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+        let mut scratch = CodeTileScratch::new_u32();
+        let mut dict_state = RetainedDictState::new();
+        let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
+
+        // Feed 5 consecutive spans sharing the EXACT same dictionary values array.
+        for span_idx in 0..5_u32 {
+            let codes = PrimitiveArray::new(
+                Buffer::from(vec![0u32, 1, 2, 1, 3 + span_idx]),
+                Validity::NonNullable,
+            )
+            .into_array();
+            let dict_arr = DictArray::try_new(codes, shared_values.clone())
+                .expect("dict array")
+                .into_array();
+            let struct_arr = StructArray::try_new(
+                FieldNames::from(["url"]),
+                vec![dict_arr],
+                5,
+                Validity::NonNullable,
+            )
+            .expect("struct array")
+            .into_array();
+
+            let mut scan_ctx = DictScanBatchCtx {
+                source_scan_col: 0,
+                source_field: &source_field,
+                key_expr: None,
+                acc: &mut acc,
+                scratch: &mut scratch,
+                dict_state: &mut dict_state,
+                ctx: &mut ctx,
+                cancel: None,
+                work_diag: None,
+                reservation: &mut reservation,
+            };
+            consume_dict_scan_batch(VortexScanBatch::Vortex(struct_arr), &mut scan_ctx)
+                .expect("consume same-dict span");
+        }
+
+        assert_eq!(
+            dict_state.counter_allocs(),
+            1,
+            "cnt buffer must be allocated exactly once across consecutive same-dict spans"
+        );
+        assert_eq!(
+            dict_state.flush_count(),
+            0,
+            "consecutive same-dict spans must not flush until dictionary changes or worker ends"
+        );
+        let cap_after_first_dict = dict_state.cnt_capacity();
+
+        // Now feed a 6th span with a DIFFERENT, smaller dictionary (512 entries):
+        // triggers exactly 1 flush of the first dict, clears ONLY touched slots,
+        // and reuses `cnt` with ZERO reallocation!
+        let second_values = VarBinViewArray::from_iter_str(
+            (0..512).map(|i| format!("https://example.com/path/{i:04}")),
+        )
+        .into_array();
+        let second_codes =
+            PrimitiveArray::new(Buffer::from(vec![0u32, 1]), Validity::NonNullable).into_array();
+        let second_dict = DictArray::try_new(second_codes, second_values)
+            .expect("second dict")
+            .into_array();
+        let second_struct = StructArray::try_new(
+            FieldNames::from(["url"]),
+            vec![second_dict],
+            2,
+            Validity::NonNullable,
+        )
+        .expect("second struct")
+        .into_array();
+
+        {
+            let mut scan_ctx = DictScanBatchCtx {
+                source_scan_col: 0,
+                source_field: &source_field,
+                key_expr: None,
+                acc: &mut acc,
+                scratch: &mut scratch,
+                dict_state: &mut dict_state,
+                ctx: &mut ctx,
+                cancel: None,
+                work_diag: None,
+                reservation: &mut reservation,
+            };
+            consume_dict_scan_batch(VortexScanBatch::Vortex(second_struct), &mut scan_ctx)
+                .expect("consume second dict span");
+        }
+
+        assert_eq!(
+            dict_state.flush_count(),
+            1,
+            "switching dictionaries must flush previous dict exactly once"
+        );
+        assert_eq!(
+            dict_state.counter_allocs(),
+            1,
+            "switching to a <= sized dictionary must reuse cnt with zero reallocation"
+        );
+        assert_eq!(dict_state.cnt_capacity(), cap_after_first_dict);
+
+        // Final worker flush.
+        dict_state
+            .flush(
+                &mut acc,
+                &scratch,
+                &source_field,
+                None,
+                None,
+                &mut reservation,
+            )
+            .expect("final flush");
+        assert_eq!(dict_state.flush_count(), 2);
+
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8, true),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let batch = acc
+            .emit_batch(
+                &out_schema,
+                &DataType::Utf8,
+                AggregateOutputMode::Single,
+                None,
+                None,
+            )
+            .expect("emit batch");
+        let keys = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("keys");
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("counts");
+
+        let mut got: BTreeMap<Option<String>, i64> = BTreeMap::new();
+        for r in 0..batch.num_rows() {
+            let k = (!keys.is_null(r)).then(|| keys.value(r).to_owned());
+            got.insert(k, counts.value(r));
+        }
+        assert_eq!(
+            got.get(&Some("https://example.com/path/0000".to_owned())),
+            Some(&6)
+        );
+        assert_eq!(
+            got.get(&Some("https://example.com/path/0001".to_owned())),
+            Some(&11)
+        );
+        assert_eq!(got.get(&None), Some(&5));
+        for span_idx in 0..5_u32 {
+            let k = format!("https://example.com/path/{:04}", 3 + span_idx);
+            assert_eq!(got.get(&Some(k)), Some(&1));
         }
     }
 }

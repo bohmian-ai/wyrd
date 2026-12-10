@@ -1333,3 +1333,133 @@ async fn session_continuation_resumes_from_compacted_checkpoint_without_replayin
     assert!(serialized.contains("run 1 complete"));
     assert!(serialized.contains("Step 2 follow-up"));
 }
+
+/// `Agent::run_prompt_with_session` persists compaction checkpoints to the
+/// attached session store, journals `session_id` in `AgentStart`, and recovers
+/// from the persisted checkpoint on a subsequent invocation without replaying
+/// completed side-effecting tool calls.
+#[tokio::test]
+async fn run_prompt_with_session_persists_and_recovers_compaction_checkpoint() {
+    let session = Arc::new(InMemorySession::new());
+    let session_id = SessionId::new("sess-run-prompt-resume");
+    let side_effect_calls = Arc::new(AtomicUsize::new(0));
+    let tool = Arc::new(
+        FixedTool::new("record_finding", json!({"recorded": true}))
+            .with_counter(Arc::clone(&side_effect_calls)),
+    );
+    let explicit_prompt = responses_prompt(Some(100));
+
+    // Invocation 1: runs explicit prompt with session, calls side-effecting tool,
+    // compacts natively (persisting SessionCompaction), and completes.
+    let provider1 = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
+    provider1.push_count(InputTokenCount {
+        input_tokens: 300,
+        accounting_method: AccountingMethod::Exact,
+    });
+    provider1.push_response(responses_tool_call_response(
+        "hosted_side_1",
+        "record_finding",
+        r#"{"target":"run-B"}"#,
+    ));
+    provider1.push_count(InputTokenCount {
+        input_tokens: 850,
+        accounting_method: AccountingMethod::Exact,
+    });
+    let opaque_item = OpenAiResponseItem::Compaction {
+        id: Some("cmp_hosted_1".to_owned()),
+        encrypted_content: "hosted_opaque_state_v1".to_owned(),
+    };
+    provider1.push_compact(Some(NativeCompactionResult {
+        continuation: vec![MessageNum::OpenAiResponses(vec![opaque_item.clone()])],
+        usage: None,
+    }));
+    provider1.push_count(InputTokenCount {
+        input_tokens: 200,
+        accounting_method: AccountingMethod::Exact,
+    });
+    provider1.push_response(responses_text_response("hosted pass 1 complete"));
+
+    let journal1 = Arc::new(RecordingJournal::new());
+    let agent1 = Agent::from_resolved("hosted-prompt-agent", responses_prompt(Some(100)))
+        .with_tool(tool.clone())
+        .with_session(session.clone())
+        .with_journal(journal1.clone())
+        .with_run_config(RunConfig {
+            max_context_tokens: 1_000,
+            context_overflow: ContextOverflow::Compact,
+            compact_at_percent: 80,
+            ..Default::default()
+        });
+
+    let run1 = agent1
+        .run_prompt_with_session(
+            &registry(provider1),
+            &explicit_prompt,
+            &[],
+            Some(session_id.clone()),
+        )
+        .await
+        .expect("first run_prompt_with_session succeeds");
+    assert_eq!(run1.output, "hosted pass 1 complete");
+    assert_eq!(side_effect_calls.load(Ordering::SeqCst), 1);
+    assert!(journal1.events().iter().any(|event| matches!(
+        event,
+        JournalEvent::AgentStart {
+            session_id: Some(sid),
+            ..
+        } if sid == "sess-run-prompt-resume"
+    )));
+    assert!(
+        session.turns().iter().any(|turn| turn.compaction.is_some()),
+        "run_prompt_with_session must persist compaction checkpoint in session store"
+    );
+
+    // Invocation 2: resumes same session via run_prompt_with_session; replays the
+    // persisted compaction checkpoint without replaying hosted_side_1.
+    let provider2 = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
+    provider2.push_count(InputTokenCount {
+        input_tokens: 240,
+        accounting_method: AccountingMethod::Exact,
+    });
+    provider2.push_response(responses_text_response("hosted pass 2 recovered"));
+
+    let agent2 = Agent::from_resolved("hosted-prompt-agent", responses_prompt(Some(100)))
+        .with_tool(tool)
+        .with_session(session.clone())
+        .with_run_config(RunConfig {
+            max_context_tokens: 1_000,
+            context_overflow: ContextOverflow::Compact,
+            compact_at_percent: 80,
+            ..Default::default()
+        });
+
+    let run2 = agent2
+        .run_prompt_with_session(
+            &registry(provider2.clone()),
+            &explicit_prompt,
+            &[],
+            Some(session_id),
+        )
+        .await
+        .expect("second run_prompt_with_session recovers cleanly");
+    assert_eq!(run2.output, "hosted pass 2 recovered");
+    assert_eq!(
+        side_effect_calls.load(Ordering::SeqCst),
+        1,
+        "completed side-effecting tool must not be replayed on recovered run_prompt_with_session"
+    );
+
+    let ProviderRequest::OpenAiResponses(resumed_req) = &provider2.sent_requests()[0] else {
+        panic!("expected OpenAiResponses request on resumed run_prompt_with_session");
+    };
+    assert!(
+        resumed_req.input.items().contains(&opaque_item),
+        "resumed run_prompt_with_session must replay persisted opaque compaction item"
+    );
+    let serialized = serde_json::to_string(&resumed_req.input).expect("serialize");
+    assert!(
+        !serialized.contains("hosted_side_1"),
+        "superseded pre-compaction tool call must not be replayed after checkpoint"
+    );
+    assert!(serialized.contains("hosted pass 1 complete"));
+}

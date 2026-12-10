@@ -126,8 +126,12 @@ impl Agent {
                 validate_prompt_loop_request(&self.id, &self.prompt.native().request)?;
                 let mut conversation = Conversation::new();
                 if let Some(session_id) = session_id.as_ref() {
-                    self.seed_session_recent(session_id, &mut conversation)
-                        .await?;
+                    self.seed_session_recent(
+                        session_id,
+                        &self.prompt.native().request,
+                        &mut conversation,
+                    )
+                    .await?;
                 }
                 conversation.append_user(input);
                 self.append_session_turn(
@@ -211,14 +215,38 @@ impl Agent {
     /// Run the bounded tool loop driven by explicit `prompt` rendered with
     /// variable substitutions `vars`, with no session.
     ///
-    /// The run journals `AgentStart`, renders `prompt`, refuses a provider
-    /// that differs from the Agent's own Prompt, and drives
-    /// the bounded loop inside one `invoke_agent` span whose model is the
-    /// explicit Prompt's model. A `wyrd_gateway` execution route sends every
-    /// model call to `<deployment>/<prompt model>` through the Agent's gateway
-    /// caller; otherwise the Agent's provider override, when set, replaces
-    /// `providers`. A fixed decision Prompt (Jev `systemone` or Gemini
-    /// Decisions) has no loop: it is dispatched once by [`Self::call_once`].
+    /// Delegates to [`Self::run_prompt_with_session`] with `session_id = None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::run_prompt_with_session`].
+    pub async fn run_prompt(
+        &self,
+        providers: &ProviderRegistry,
+        prompt: &Prompt,
+        vars: &[(&str, &str)],
+    ) -> AgentResult<AgentRun> {
+        self.run_prompt_with_session(providers, prompt, vars, None)
+            .await
+    }
+
+    /// Run the bounded tool loop driven by explicit `prompt` rendered with
+    /// variable substitutions `vars`, optionally continuing session `session_id`.
+    ///
+    /// The run journals `AgentStart` (including `session_id` when set), renders
+    /// `prompt`, refuses a provider that differs from the Agent's own Prompt,
+    /// seeds recent turns or the latest persisted [`SessionCompaction`]
+    /// checkpoint from the Agent's session store when `session_id` is `Some`,
+    /// and drives the bounded loop inside one `invoke_agent` span whose model
+    /// is the explicit Prompt's model. New turns and compaction checkpoints are
+    /// persisted to the session store so a later invocation can recover from
+    /// the compacted continuation without replaying completed tool calls.
+    ///
+    /// A `wyrd_gateway` execution route sends every model call to
+    /// `<deployment>/<prompt model>` through the Agent's gateway caller;
+    /// otherwise the Agent's provider override, when set, replaces `providers`.
+    /// A fixed decision Prompt (Jev `systemone` or Gemini Decisions) has no
+    /// loop: it is dispatched once by [`Self::call_once`].
     ///
     /// Timeout, cancellation, and terminal-journal behavior match
     /// [`Self::run_with`]: the optional run timeout bounds the loop, the
@@ -230,16 +258,18 @@ impl Agent {
     /// Returns [`AgentError::InvalidArgument`] before any IO when a
     /// `wyrd_gateway` route has no gateway caller or a non-gateway model,
     /// [`AgentError::JournalAppendFailed`] when a non-terminal journal
-    /// append fails, [`AgentError::Prompt`] when rendering fails or a fixed
-    /// decision Agent has tools,
-    /// [`AgentError::ProviderMismatch`] when `prompt` targets another provider,
-    /// loop-shape, provider, tool, and structured-output failures, an
-    /// exhausted iteration budget, or [`AgentError::Timeout`].
-    pub async fn run_prompt(
+    /// append fails, [`AgentError::SessionRecentFailed`] or
+    /// [`AgentError::SessionAppendFailed`] on session backend failures,
+    /// [`AgentError::Prompt`] when rendering fails or a fixed decision Agent
+    /// has tools, [`AgentError::ProviderMismatch`] when `prompt` targets
+    /// another provider, loop-shape, provider, tool, and structured-output
+    /// failures, an exhausted iteration budget, or [`AgentError::Timeout`].
+    pub async fn run_prompt_with_session(
         &self,
         providers: &ProviderRegistry,
         prompt: &Prompt,
         vars: &[(&str, &str)],
+        session_id: Option<SessionId>,
     ) -> AgentResult<AgentRun> {
         let gateway = self.route_registry(prompt)?;
         let providers = gateway
@@ -252,7 +282,7 @@ impl Agent {
                     .append(JournalEvent::AgentStart {
                         agent_id: self.id.clone(),
                         input: String::new(),
-                        session_id: None,
+                        session_id: session_id.as_ref().map(|id| id.as_str().to_owned()),
                     })
                     .await
                     .map_err(|source| AgentError::JournalAppendFailed { source })?;
@@ -278,13 +308,18 @@ impl Agent {
                         .await;
                 }
                 let seed_messages = extract_messages(&self.id, &rendered)?;
+                let mut conversation = Conversation::new();
+                if let Some(session_id) = session_id.as_ref() {
+                    self.seed_session_recent(session_id, &rendered, &mut conversation)
+                        .await?;
+                }
                 self.run_loop(
                     providers,
                     RunLoopInputs {
                         template: rendered,
                         seed_messages,
-                        conversation: Conversation::new(),
-                        session_id: None,
+                        conversation,
+                        session_id: session_id.as_ref(),
                         model: &prompt.native().model,
                     },
                 )
@@ -1245,8 +1280,9 @@ impl Agent {
 
     /// Seed `conversation` with the most recent turns of `session_id`.
     ///
-    /// Reads at most `session_recent_limit` turns (default 50) and converts
-    /// each into the Agent Prompt's provider dialect.
+    /// Reads at most `session_recent_limit` turns (default 50), restores the
+    /// latest [`SessionCompaction`] checkpoint when present, and converts any
+    /// subsequent turns into the dialect of `request`.
     ///
     /// # Errors
     ///
@@ -1255,6 +1291,7 @@ impl Agent {
     async fn seed_session_recent(
         &self,
         session_id: &SessionId,
+        request: &ProviderRequest,
         conversation: &mut Conversation,
     ) -> AgentResult<()> {
         let limit = self.run_config.session_recent_limit.unwrap_or(50);
@@ -1266,7 +1303,6 @@ impl Agent {
                 session_id: session_id.as_str().to_owned(),
                 source,
             })?;
-        let request = &self.prompt.native().request;
         let start = if let Some(idx) = recent.iter().rposition(|turn| turn.compaction.is_some()) {
             if let Some(compaction) = recent[idx].compaction.take() {
                 for turn in compaction.turns {

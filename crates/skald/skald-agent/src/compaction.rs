@@ -202,9 +202,9 @@ fn continuation_has_user_message(messages: &[MessageNum]) -> bool {
         MessageNum::OpenAi(m) => m.role == "user",
         MessageNum::Anthropic(m) => m.role == "user",
         MessageNum::Gemini(c) => c.role == "user",
-        MessageNum::OpenAiResponses(items) => items.iter().any(|item| {
-            matches!(item, OpenAiResponseItem::Message { role, .. } if role == "user")
-        }),
+        MessageNum::OpenAiResponses(items) => items
+            .iter()
+            .any(|item| matches!(item, OpenAiResponseItem::Message { role, .. } if role == "user")),
         _ => false,
     })
 }
@@ -229,7 +229,10 @@ fn format_turn_for_summary(out: &mut String, turn: &ConversationTurn) {
             media,
         } => {
             let status = if *ok { "ok" } else { "error" };
-            let _ = writeln!(out, "[tool_result call_id={call_id} status={status}] {content}");
+            let _ = writeln!(
+                out,
+                "[tool_result call_id={call_id} status={status}] {content}"
+            );
             if !media.is_empty() {
                 let _ = writeln!(
                     out,
@@ -306,7 +309,9 @@ fn format_message_num(out: &mut String, message: &MessageNum) {
             for block in &msg.content {
                 match block {
                     AnthropicContentBlock::Text { text, .. } => out.push_str(text),
-                    AnthropicContentBlock::ToolUse { id, name, input, .. } => {
+                    AnthropicContentBlock::ToolUse {
+                        id, name, input, ..
+                    } => {
                         let _ = write!(out, " [tool_use id={id} name={name} input={input}]");
                     }
                     AnthropicContentBlock::ToolResult { tool_use_id, .. } => {
@@ -356,9 +361,9 @@ fn format_message_num(out: &mut String, message: &MessageNum) {
 
 #[cfg(test)]
 mod tests {
+    use skald_spec::MessageNum;
     use skald_spec::wire::openai_chat::{OpenAiChatMessage, OpenAiMessageContent};
     use skald_spec::wire::openai_responses::{OpenAiResponseContentPart, OpenAiResponseItem};
-    use skald_spec::MessageNum;
 
     use super::{
         SUMMARY_CONTINUATION_HEADER, apply_summary_candidate, build_native_candidate,

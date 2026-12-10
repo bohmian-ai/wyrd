@@ -596,14 +596,15 @@ impl Agent {
                                 compaction_usage: accounting.compaction_usage(),
                             });
                         }
-                        CompactionOutcome::Committed {
-                            candidate_conversation,
-                            candidate_template,
-                            candidate_replaced,
-                        } => {
-                            conversation = candidate_conversation;
-                            template = candidate_template;
-                            if let Some(replacement) = candidate_replaced {
+                        CompactionOutcome::Committed(committed) => {
+                            let CommittedCompaction {
+                                conversation: next_conversation,
+                                template: next_template,
+                                replaced: next_replaced,
+                            } = *committed;
+                            conversation = next_conversation;
+                            template = next_template;
+                            if let Some(replacement) = next_replaced {
                                 structured =
                                     self.structured_output(&replacement, structured.take())?;
                                 replaced = Some(replacement);
@@ -1013,61 +1014,63 @@ impl Agent {
             })
             .await?;
 
-        let (method, candidate_conversation, call_usage) = if let Some(native) = native_result {
-            if let Some(usage) = &native.usage {
-                accounting.record_compaction_usage(usage);
-            }
-            let candidate = build_native_candidate(conversation, native.continuation).map_err(
-                |detail| AgentError::ContextCompactionFailed {
+        let (method, candidate_conversation, call_usage) =
+            if let Some(native) = native_result {
+                if let Some(usage) = &native.usage {
+                    accounting.record_compaction_usage(usage);
+                }
+                let candidate = build_native_candidate(conversation, native.continuation).map_err(
+                    |detail| AgentError::ContextCompactionFailed {
+                        agent: self.id.clone(),
+                        detail,
+                    },
+                )?;
+                (CompactionMethod::Native, candidate, native.usage)
+            } else {
+                let split = split_for_summary(conversation).ok_or_else(|| {
+                    AgentError::ContextCompactionFailed {
                     agent: self.id.clone(),
-                    detail,
-                },
-            )?;
-            (CompactionMethod::Native, candidate, native.usage)
-        } else {
-            let split =
-                split_for_summary(conversation).ok_or_else(|| AgentError::ContextCompactionFailed {
-                    agent: self.id.clone(),
-                    detail: "no complete exchanges available to compact; input exceeds context budget"
-                        .to_owned(),
+                    detail:
+                        "no complete exchanges available to compact; input exceeds context budget"
+                            .to_owned(),
+                }
                 })?;
-            let summary_conv =
-                build_summary_conversation(&split.older_turns, split.initial_task.as_ref());
-            let mut summary_request = template.clone();
-            let summary_max_out =
-                u32::try_from((accounting.policy().max_context_tokens() / 4).clamp(128, 2048))
-                    .unwrap_or(2048);
-            prepare_summary_request(&mut summary_request, summary_max_out);
-            request_from_conversation(&self.id, &mut summary_request, &[], &summary_conv).map_err(
-                |err| AgentError::ContextCompactionFailed {
-                    agent: self.id.clone(),
-                    detail: format!("failed to build summary request: {err}"),
-                },
-            )?;
+                let summary_conv =
+                    build_summary_conversation(&split.older_turns, split.initial_task.as_ref());
+                let mut summary_request = template.clone();
+                let summary_max_out =
+                    u32::try_from((accounting.policy().max_context_tokens() / 4).clamp(128, 2048))
+                        .unwrap_or(2048);
+                prepare_summary_request(&mut summary_request, summary_max_out);
+                request_from_conversation(&self.id, &mut summary_request, &[], &summary_conv)
+                    .map_err(|err| AgentError::ContextCompactionFailed {
+                        agent: self.id.clone(),
+                        detail: format!("failed to build summary request: {err}"),
+                    })?;
 
-            let summary_response = self
-                .retry_compaction_call("summary", || {
-                    dispatch(providers, provider.clone(), &summary_request, Some(model))
-                })
-                .await?;
-            let summary_usage = summary_response.adapter().usage().map(|view| view.usage);
-            if let Some(usage) = &summary_usage {
-                accounting.record_compaction_usage(usage);
-            }
-            let summary_text = summary_response
-                .adapter()
-                .text()
-                .map(|text| text.trim().to_owned())
-                .unwrap_or_default();
-            if summary_text.is_empty() {
-                return Err(AgentError::ContextCompactionFailed {
-                    agent: self.id.clone(),
-                    detail: "summary compaction returned empty summary text".to_owned(),
-                });
-            }
-            let candidate = apply_summary_candidate(split, summary_text);
-            (CompactionMethod::Summary, candidate, summary_usage)
-        };
+                let summary_response = self
+                    .retry_compaction_call("summary", || {
+                        dispatch(providers, provider.clone(), &summary_request, Some(model))
+                    })
+                    .await?;
+                let summary_usage = summary_response.adapter().usage().map(|view| view.usage);
+                if let Some(usage) = &summary_usage {
+                    accounting.record_compaction_usage(usage);
+                }
+                let summary_text = summary_response
+                    .adapter()
+                    .text()
+                    .map(|text| text.trim().to_owned())
+                    .unwrap_or_default();
+                if summary_text.is_empty() {
+                    return Err(AgentError::ContextCompactionFailed {
+                        agent: self.id.clone(),
+                        detail: "summary compaction returned empty summary text".to_owned(),
+                    });
+                }
+                let candidate = apply_summary_candidate(split, summary_text);
+                (CompactionMethod::Summary, candidate, summary_usage)
+            };
 
         let mut candidate_template = template.clone();
         request_from_conversation(
@@ -1144,11 +1147,13 @@ impl Agent {
             .await
             .map_err(|source| AgentError::JournalAppendFailed { source })?;
 
-        Ok(CompactionOutcome::Committed {
-            candidate_conversation,
-            candidate_template,
-            candidate_replaced,
-        })
+        Ok(CompactionOutcome::Committed(Box::new(
+            CommittedCompaction {
+                conversation: candidate_conversation,
+                template: candidate_template,
+                replaced: candidate_replaced,
+            },
+        )))
     }
 
     /// Execute one compaction provider call (`native` or `summary`) with
@@ -1489,16 +1494,19 @@ struct CompactionInputs<'a> {
     accounting: &'a mut ContextAccounting,
 }
 
+/// Committed state produced by a validated compaction.
+struct CommittedCompaction {
+    conversation: Conversation,
+    template: ProviderRequest,
+    replaced: Option<ProviderRequest>,
+}
+
 /// Outcome of [`Agent::compact_for_pending_call`].
 enum CompactionOutcome {
     /// A `before_model` hook aborted the rebuilt post-compaction request.
     Aborted(wyrd_spec::error::WyrdError),
     /// Compaction succeeded, recounted within budget, and was journaled/checkpointed.
-    Committed {
-        candidate_conversation: Conversation,
-        candidate_template: ProviderRequest,
-        candidate_replaced: Option<ProviderRequest>,
-    },
+    Committed(Box<CommittedCompaction>),
 }
 
 /// Returns whether a runtime dispatch error is transiently retryable during

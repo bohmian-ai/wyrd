@@ -309,7 +309,9 @@ impl ContextAccounting {
     /// Accumulates actual provider-reported token usage from a compaction call
     /// (native or summary), even if the compaction ultimately fails or is rejected.
     pub fn record_compaction_usage(&mut self, usage: &TokenUsage) {
-        let totals = self.compaction_usage.get_or_insert_with(TokenUsage::default);
+        let totals = self
+            .compaction_usage
+            .get_or_insert_with(TokenUsage::default);
         totals.input_tokens = totals.input_tokens.saturating_add(usage.input_tokens);
         totals.output_tokens = totals.output_tokens.saturating_add(usage.output_tokens);
         totals.cache_creation_input_tokens = totals
@@ -368,7 +370,9 @@ impl ContextAccounting {
                 agent: agent.to_owned(),
                 detail: format!(
                     "recounted request after compaction ({total} tokens: {} input + {} reserved output) still exceeds max_context_tokens ({})",
-                    after.input_tokens, after.reserved_output_tokens, self.policy.max_context_tokens
+                    after.input_tokens,
+                    after.reserved_output_tokens,
+                    self.policy.max_context_tokens
                 ),
             });
         }

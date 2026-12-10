@@ -1653,27 +1653,48 @@ impl<'a, K: MergeGroupKey> BoundedTopKHeap<'a, K> {
     }
 
     /// Consumes this heap and returns all retained `<= limit + offset` groups
-    /// in exact SQL output order.
-    #[must_use]
-    pub(crate) fn into_sorted_groups(self) -> Vec<MergedGroup<K>> {
-        self.heap
-            .into_sorted_vec()
-            .into_iter()
-            .map(|e| e.group)
-            .collect()
+    /// in exact SQL output order, polling `cancel` every 4,096 extractions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation.
+    pub(crate) fn try_into_sorted_groups(
+        mut self,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<Vec<MergedGroup<K>>> {
+        let mut out = Vec::with_capacity(self.heap.len());
+        let mut i = 0usize;
+        while let Some(entry) = self.heap.pop() {
+            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            out.push(entry.group);
+            i += 1;
+        }
+        // `BinaryHeap` pops worst-to-best; reverse into exact SQL output order.
+        out.reverse();
+        Ok(out)
     }
 
-    /// Consumes this heap, sorts retained winners into exact SQL output order,
-    /// skips `spec.offset`, and returns at most `spec.limit` winning groups.
-    #[must_use]
-    pub(crate) fn into_final_groups(self) -> Vec<MergedGroup<K>> {
+    /// Consumes this heap, sorts retained winners into exact SQL output order
+    /// while polling `cancel` every 4,096 extractions, skips `spec.offset`, and
+    /// returns at most `spec.limit` winning groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation.
+    pub(crate) fn try_into_final_groups(
+        self,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<Vec<MergedGroup<K>>> {
         let offset = self.spec.offset;
         let limit = self.spec.limit;
-        self.into_sorted_groups()
+        Ok(self
+            .try_into_sorted_groups(cancel)?
             .into_iter()
             .skip(offset)
             .take(limit)
-            .collect()
+            .collect())
     }
 }
 
@@ -1810,7 +1831,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             )?;
             let mut heap = BoundedTopKHeap::new(tk, ctx.arena);
             heap.try_offer_all(out, &mut tracked, out_bytes, ctx.cancel)?;
-            heap.into_sorted_groups()
+            heap.try_into_sorted_groups(ctx.cancel)?
         } else {
             out
         };
@@ -1971,10 +1992,12 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                         )?;
                                         if let Some(ref mut heap) = local_heap {
                                             let drained_bytes = merged_groups_bytes(&drained);
+                                            let base = drained_bytes
+                                                .saturating_add(table.allocated_bytes());
                                             heap.try_offer_all(
                                                 drained,
                                                 &mut w_tracked,
-                                                drained_bytes,
+                                                base,
                                                 sub_ctx.cancel,
                                             )?;
                                             local_groups_bytes = heap.allocated_bytes();
@@ -1998,7 +2021,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                 }
                                 drop(table);
                                 if let Some(heap) = local_heap {
-                                    local_groups = heap.into_sorted_groups();
+                                    local_groups = heap.try_into_sorted_groups(sub_ctx.cancel)?;
                                 }
                                 w_tracked.sync_exact(merged_groups_bytes(&local_groups))?;
                                 Ok((local_groups, w_tracked))
@@ -2038,7 +2061,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                     worker_reservations.push(w_res);
                 }
             }
-            let out_groups = merged_heap.into_sorted_groups();
+            let out_groups = merged_heap.try_into_sorted_groups(ctx.cancel)?;
             tracked.sync_exact(merged_groups_bytes(&out_groups))?;
             drop(worker_reservations);
             return Ok(MergedPartition {
@@ -2133,12 +2156,10 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         let drained = table.try_drain_groups(&mut tracked, base_bytes, scattered_ctx.cancel)?;
         if let Some(ref mut heap) = serial_heap {
             let drained_bytes = merged_groups_bytes(&drained);
-            heap.try_offer_all(
-                drained,
-                &mut tracked,
-                remaining_bucket_bytes.saturating_add(drained_bytes),
-                scattered_ctx.cancel,
-            )?;
+            let base = remaining_bucket_bytes
+                .saturating_add(drained_bytes)
+                .saturating_add(table.allocated_bytes());
+            heap.try_offer_all(drained, &mut tracked, base, scattered_ctx.cancel)?;
             all_groups_bytes = heap.allocated_bytes();
         } else {
             all_groups_bytes = all_groups_bytes.saturating_add(merged_groups_bytes(&drained));
@@ -2153,7 +2174,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
     }
     drop(table);
     if let Some(heap) = serial_heap {
-        all_groups = heap.into_sorted_groups();
+        all_groups = heap.try_into_sorted_groups(scattered_ctx.cancel)?;
     }
     tracked.sync_exact(merged_groups_bytes(&all_groups))?;
     Ok(MergedPartition {

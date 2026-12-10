@@ -4828,7 +4828,14 @@ impl FusedDistinctAggregator {
             other => other,
         };
         let output = self.run_merge(mode, top_k)?;
-        let batch = emit_merged_batch(&spec, mode, &output.arena, &output.groups, &memory_pool)?;
+        let batch = emit_merged_batch(
+            &spec,
+            mode,
+            &output.arena,
+            &output.groups,
+            &memory_pool,
+            None,
+        )?;
         drop(output);
         Ok(batch)
     }
@@ -4852,6 +4859,7 @@ impl FusedDistinctAggregator {
             &output.arena,
             &output.groups,
             &memory_pool,
+            None,
         )?;
         drop(output);
         Ok(batch)
@@ -5180,7 +5188,7 @@ fn run_single_grouped_merge<K: MergeGroupKey>(
             topk_res.sync_exact(topk_heap.allocated_bytes())?;
             drop(reservations);
         }
-        let final_groups = topk_heap.into_final_groups();
+        let final_groups = topk_heap.try_into_final_groups(None)?;
         topk_res.sync_exact(merged_groups_bytes(&final_groups))?;
         return Ok((final_groups, vec![topk_res]));
     }
@@ -5750,10 +5758,7 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
                 }
             }
             if let (Some(heap), Some(mut res)) = (topk_heap, topk_res) {
-                if cancel_c.is_cancelled() {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                let kept = heap.into_sorted_groups();
+                let kept = heap.try_into_sorted_groups(Some(&cancel_c))?;
                 res.sync_exact(merged_groups_bytes(&kept))?;
                 return Ok((kept, vec![res]));
             }
@@ -5771,10 +5776,7 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
             final_heap.try_offer_all(lg, &mut final_res, 0, cancel)?;
             worker_reservations.extend(lr);
         }
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        let winning = final_heap.into_final_groups();
+        let winning = final_heap.try_into_final_groups(cancel)?;
         final_res.sync_exact(merged_groups_bytes(&winning))?;
         drop(worker_reservations);
         return Ok((winning, vec![final_res]));
@@ -5846,7 +5848,7 @@ pub(crate) async fn merge_workers_parallel(
     if total_consumed_rows == 0 || effective_top_k.is_some_and(|tk| tk.limit == 0) {
         drop(worker_sets);
         ingest_pool.shrink_to(arena.allocated_bytes());
-        let batch = emit_merged_batch(&spec, mode, &arena, &[], &memory_pool)?;
+        let batch = emit_merged_batch(&spec, mode, &arena, &[], &memory_pool, cancel)?;
         drop(ingest_pool);
         return Ok(batch);
     }
@@ -5855,7 +5857,7 @@ pub(crate) async fn merge_workers_parallel(
         if effective_top_k.is_some_and(|tk| tk.offset >= 1) {
             drop(worker_sets);
             ingest_pool.shrink_to(arena.allocated_bytes());
-            let batch = emit_merged_batch(&spec, mode, &arena, &[], &memory_pool)?;
+            let batch = emit_merged_batch(&spec, mode, &arena, &[], &memory_pool, cancel)?;
             drop(ingest_pool);
             return Ok(batch);
         }
@@ -6013,7 +6015,7 @@ pub(crate) async fn merge_workers_parallel(
         global_res.sync_exact(remaining_group_bytes)?;
         // Retain arena + partial-value reservations continuously through batch emission.
         ingest_pool.shrink_to(arena.allocated_bytes());
-        let batch = emit_merged_batch(&spec, mode, &arena, &groups, &memory_pool)?;
+        let batch = emit_merged_batch(&spec, mode, &arena, &groups, &memory_pool, cancel)?;
         drop(global_res);
         drop(global_val_reservations);
         drop(ingest_pool);
@@ -6131,7 +6133,7 @@ pub(crate) async fn merge_workers_parallel(
 
     // Retain arena reservation on `ingest_pool` continuously through emission.
     ingest_pool.shrink_to(arena.allocated_bytes());
-    let batch = emit_merged_batch(&spec, mode, &arena, &all_groups, &memory_pool)?;
+    let batch = emit_merged_batch(&spec, mode, &arena, &all_groups, &memory_pool, cancel)?;
     drop(group_reservations);
     drop(ingest_pool);
     Ok(batch)
@@ -7229,7 +7231,11 @@ fn emit_merged_batch(
     arena: &ByteArena,
     groups: &[MergedGroup<FusedGroupKey>],
     memory_pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<RecordBatch> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
     let mut output_res = TrackedReservation::new("FusedDistinct::emit_output", memory_pool);
     let est_bytes = estimate_merged_batch_bytes(spec, mode, arena, groups);
     output_res.try_grow_to(est_bytes)?;
@@ -7243,10 +7249,13 @@ fn emit_merged_batch(
             other => other.clone(),
         };
         fields.push(Field::new("group_key", logical_dt.clone(), true));
-        columns.push(emit_group_key_column(&logical_dt, arena, groups)?);
+        columns.push(emit_group_key_column(&logical_dt, arena, groups, cancel)?);
     }
 
     for (d_idx, d_spec) in spec.distincts.iter().enumerate() {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
         if mode.is_partial() {
             let item_dt = match &d_spec.data_type {
                 DataType::Dictionary(_, val_dt) => val_dt.as_ref().clone(),
@@ -7265,15 +7274,21 @@ fn emit_merged_batch(
                 DataType::Int64,
                 false,
             ));
-            let counts: Vec<i64> = groups
-                .iter()
-                .map(|g| i64::try_from(g.distinct_counts[d_idx]).unwrap_or(i64::MAX))
-                .collect();
+            let mut counts = Vec::with_capacity(groups.len());
+            for (i, g) in groups.iter().enumerate() {
+                if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                counts.push(i64::try_from(g.distinct_counts[d_idx]).unwrap_or(i64::MAX));
+            }
             columns.push(Arc::new(Int64Array::from(counts)));
         }
     }
 
     for (r_idx, rider_spec) in spec.riders.iter().enumerate() {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
         emit_rider_column(
             &rider_spec.kind,
             r_idx,
@@ -7281,6 +7296,7 @@ fn emit_merged_batch(
             groups,
             &mut fields,
             &mut columns,
+            cancel,
         )?;
     }
 
@@ -7290,11 +7306,12 @@ fn emit_merged_batch(
 }
 
 /// Emits the group key column for `groups` using pre-sized Arrow builders
-/// matching [`estimate_merged_batch_bytes`].
+/// matching [`estimate_merged_batch_bytes`], polling `cancel` every 4,096 groups.
 fn emit_group_key_column(
     dt: &DataType,
     arena: &ByteArena,
     groups: &[MergedGroup<FusedGroupKey>],
+    cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<ArrayRef> {
     let n = groups.len();
     let str_payload_bytes = || -> usize {
@@ -7309,7 +7326,10 @@ fn emit_group_key_column(
     match dt {
         DataType::Utf8 => {
             let mut builder = StringBuilder::with_capacity(n, str_payload_bytes());
-            for g in groups {
+            for (i, g) in groups.iter().enumerate() {
+                if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
                 match g.key {
                     FusedGroupKey::Str(Some(s)) => {
                         let text = std::str::from_utf8(arena.as_bytes(s)).map_err(|e| {
@@ -7329,7 +7349,10 @@ fn emit_group_key_column(
         }
         DataType::LargeUtf8 => {
             let mut builder = LargeStringBuilder::with_capacity(n, str_payload_bytes());
-            for g in groups {
+            for (i, g) in groups.iter().enumerate() {
+                if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
                 match g.key {
                     FusedGroupKey::Str(Some(s)) => {
                         let text = std::str::from_utf8(arena.as_bytes(s)).map_err(|e| {
@@ -7349,7 +7372,10 @@ fn emit_group_key_column(
         }
         DataType::Utf8View => {
             let mut builder = StringViewBuilder::with_capacity(n);
-            for g in groups {
+            for (i, g) in groups.iter().enumerate() {
+                if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
                 match g.key {
                     FusedGroupKey::Str(Some(s)) => {
                         let text = std::str::from_utf8(arena.as_bytes(s)).map_err(|e| {
@@ -7371,7 +7397,12 @@ fn emit_group_key_column(
             macro_rules! build_binary_keys {
                 ($builder:expr) => {{
                     let mut builder = $builder;
-                    for g in groups {
+                    for (i, g) in groups.iter().enumerate() {
+                        if i.is_multiple_of(4_096)
+                            && cancel.is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
                         match g.key {
                             FusedGroupKey::Str(Some(s)) => builder.append_value(arena.as_bytes(s)),
                             FusedGroupKey::Str(None) => builder.append_null(),
@@ -7398,7 +7429,10 @@ fn emit_group_key_column(
         }
         DataType::Int64 => {
             let mut builder = arrow::array::Int64Builder::with_capacity(n);
-            for g in groups {
+            for (i, g) in groups.iter().enumerate() {
+                if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
                 match g.key {
                     FusedGroupKey::Int64(v) => builder.append_option(v),
                     other => {
@@ -7412,7 +7446,10 @@ fn emit_group_key_column(
         }
         DataType::Int32 => {
             let mut builder = arrow::array::Int32Builder::with_capacity(n);
-            for g in groups {
+            for (i, g) in groups.iter().enumerate() {
+                if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
                 match g.key {
                     FusedGroupKey::Int64(v) => {
                         builder.append_option(v.map(|i| i32::try_from(i).unwrap_or(0)));
@@ -7428,7 +7465,10 @@ fn emit_group_key_column(
         }
         DataType::UInt64 => {
             let mut builder = arrow::array::UInt64Builder::with_capacity(n);
-            for g in groups {
+            for (i, g) in groups.iter().enumerate() {
+                if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
                 match g.key {
                     FusedGroupKey::UInt64(v) => builder.append_option(v),
                     other => {
@@ -7613,7 +7653,7 @@ fn emit_partial_distinct_list(
 }
 
 /// Emits one ordinary rider column (or `[count, sum]` pair for `AVG` in
-/// `Partial` mode).
+/// `Partial` mode), polling `cancel` every 4,096 groups.
 fn emit_rider_column(
     kind: &RiderKind,
     rider_idx: usize,
@@ -7621,7 +7661,14 @@ fn emit_rider_column(
     groups: &[MergedGroup<FusedGroupKey>],
     fields: &mut Vec<Field>,
     columns: &mut Vec<ArrayRef>,
+    cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
+    let poll_cancel = |i: usize| -> DataFusionResult<()> {
+        if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        Ok(())
+    };
     match kind {
         RiderKind::CountStar | RiderKind::Count { .. } => {
             fields.push(Field::new(
@@ -7631,11 +7678,15 @@ fn emit_rider_column(
             ));
             let vals: Vec<i64> = groups
                 .iter()
-                .map(|g| match g.riders[rider_idx] {
-                    RiderState::Count(c) => Ok(c),
-                    ref other => Err(DataFusionError::Internal(format!(
-                        "mismatched count rider state: {other:?}"
-                    ))),
+                .enumerate()
+                .map(|(i, g)| {
+                    poll_cancel(i)?;
+                    match g.riders[rider_idx] {
+                        RiderState::Count(c) => Ok(c),
+                        ref other => Err(DataFusionError::Internal(format!(
+                            "mismatched count rider state: {other:?}"
+                        ))),
+                    }
                 })
                 .collect::<DataFusionResult<_>>()?;
             columns.push(Arc::new(Int64Array::from(vals)));
@@ -7650,11 +7701,17 @@ fn emit_rider_column(
                 DataType::UInt64 => {
                     let vals: Vec<Option<u64>> = groups
                         .iter()
-                        .map(|g| match g.riders[rider_idx] {
-                            RiderState::SumU64 { sum, has_value } => Ok(has_value.then_some(sum)),
-                            ref other => Err(DataFusionError::Internal(format!(
-                                "mismatched SumU64 state: {other:?}"
-                            ))),
+                        .enumerate()
+                        .map(|(i, g)| {
+                            poll_cancel(i)?;
+                            match g.riders[rider_idx] {
+                                RiderState::SumU64 { sum, has_value } => {
+                                    Ok(has_value.then_some(sum))
+                                }
+                                ref other => Err(DataFusionError::Internal(format!(
+                                    "mismatched SumU64 state: {other:?}"
+                                ))),
+                            }
                         })
                         .collect::<DataFusionResult<_>>()?;
                     columns.push(Arc::new(UInt64Array::from(vals)));
@@ -7662,11 +7719,17 @@ fn emit_rider_column(
                 DataType::Float64 => {
                     let vals: Vec<Option<f64>> = groups
                         .iter()
-                        .map(|g| match g.riders[rider_idx] {
-                            RiderState::SumF64 { sum, has_value } => Ok(has_value.then_some(sum)),
-                            ref other => Err(DataFusionError::Internal(format!(
-                                "mismatched SumF64 state: {other:?}"
-                            ))),
+                        .enumerate()
+                        .map(|(i, g)| {
+                            poll_cancel(i)?;
+                            match g.riders[rider_idx] {
+                                RiderState::SumF64 { sum, has_value } => {
+                                    Ok(has_value.then_some(sum))
+                                }
+                                ref other => Err(DataFusionError::Internal(format!(
+                                    "mismatched SumF64 state: {other:?}"
+                                ))),
+                            }
                         })
                         .collect::<DataFusionResult<_>>()?;
                     columns.push(Arc::new(Float64Array::from(vals)));
@@ -7674,11 +7737,17 @@ fn emit_rider_column(
                 _ => {
                     let vals: Vec<Option<i64>> = groups
                         .iter()
-                        .map(|g| match g.riders[rider_idx] {
-                            RiderState::SumI64 { sum, has_value } => Ok(has_value.then_some(sum)),
-                            ref other => Err(DataFusionError::Internal(format!(
-                                "mismatched SumI64 state: {other:?}"
-                            ))),
+                        .enumerate()
+                        .map(|(i, g)| {
+                            poll_cancel(i)?;
+                            match g.riders[rider_idx] {
+                                RiderState::SumI64 { sum, has_value } => {
+                                    Ok(has_value.then_some(sum))
+                                }
+                                ref other => Err(DataFusionError::Internal(format!(
+                                    "mismatched SumI64 state: {other:?}"
+                                ))),
+                            }
                         })
                         .collect::<DataFusionResult<_>>()?;
                     columns.push(Arc::new(Int64Array::from(vals)));
@@ -7699,7 +7768,8 @@ fn emit_rider_column(
                 ));
                 let mut counts = Vec::with_capacity(groups.len());
                 let mut sums = Vec::with_capacity(groups.len());
-                for g in groups {
+                for (i, g) in groups.iter().enumerate() {
+                    poll_cancel(i)?;
                     match g.riders[rider_idx] {
                         RiderState::Avg { sum, count } if count > 0 => {
                             counts.push(Some(count));
@@ -7726,13 +7796,17 @@ fn emit_rider_column(
                 ));
                 let vals: Vec<Option<f64>> = groups
                     .iter()
-                    .map(|g| match g.riders[rider_idx] {
-                        RiderState::Avg { sum, count } => {
-                            Ok((count > 0).then(|| sum / (count as f64)))
+                    .enumerate()
+                    .map(|(i, g)| {
+                        poll_cancel(i)?;
+                        match g.riders[rider_idx] {
+                            RiderState::Avg { sum, count } => {
+                                Ok((count > 0).then(|| sum / (count as f64)))
+                            }
+                            ref other => Err(DataFusionError::Internal(format!(
+                                "mismatched Avg state: {other:?}"
+                            ))),
                         }
-                        ref other => Err(DataFusionError::Internal(format!(
-                            "mismatched Avg state: {other:?}"
-                        ))),
                     })
                     .collect::<DataFusionResult<_>>()?;
                 columns.push(Arc::new(Float64Array::from(vals)));
@@ -7744,42 +7818,64 @@ fn emit_rider_column(
                 data_type.clone(),
                 true,
             ));
-            columns.push(emit_numeric_minmax_column(data_type, rider_idx, groups)?);
+            columns.push(emit_numeric_minmax_column(
+                data_type, rider_idx, groups, cancel,
+            )?);
         }
     }
     Ok(())
 }
 
 /// Emits an exact Arrow array for a numeric or temporal `MIN`/`MAX` rider
-/// column matching the admitted input [`DataType`].
+/// column matching the admitted input [`DataType`], polling `cancel` every
+/// 4,096 groups.
 fn emit_numeric_minmax_column(
     dt: &DataType,
     rider_idx: usize,
     groups: &[MergedGroup<FusedGroupKey>],
+    cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<ArrayRef> {
-    let extract_i64_opt = |g: &MergedGroup<FusedGroupKey>| match g.riders[rider_idx] {
-        RiderState::MinI64 { value, has_value } | RiderState::MaxI64 { value, has_value } => {
-            Ok(has_value.then_some(value))
+    let idx = std::cell::Cell::new(0usize);
+    let poll_cancel = || -> DataFusionResult<()> {
+        let i = idx.get();
+        idx.set(i.wrapping_add(1));
+        if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        ref other => Err(DataFusionError::Internal(format!(
-            "mismatched i64 minmax state for {dt:?}: {other:?}"
-        ))),
+        Ok(())
     };
-    let extract_u64_opt = |g: &MergedGroup<FusedGroupKey>| match g.riders[rider_idx] {
-        RiderState::MinU64 { value, has_value } | RiderState::MaxU64 { value, has_value } => {
-            Ok(has_value.then_some(value))
+    let extract_i64_opt = |g: &MergedGroup<FusedGroupKey>| {
+        poll_cancel()?;
+        match g.riders[rider_idx] {
+            RiderState::MinI64 { value, has_value } | RiderState::MaxI64 { value, has_value } => {
+                Ok(has_value.then_some(value))
+            }
+            ref other => Err(DataFusionError::Internal(format!(
+                "mismatched i64 minmax state for {dt:?}: {other:?}"
+            ))),
         }
-        ref other => Err(DataFusionError::Internal(format!(
-            "mismatched u64 minmax state for {dt:?}: {other:?}"
-        ))),
     };
-    let extract_f64_opt = |g: &MergedGroup<FusedGroupKey>| match g.riders[rider_idx] {
-        RiderState::MinF64 { value, has_value } | RiderState::MaxF64 { value, has_value } => {
-            Ok(has_value.then_some(value))
+    let extract_u64_opt = |g: &MergedGroup<FusedGroupKey>| {
+        poll_cancel()?;
+        match g.riders[rider_idx] {
+            RiderState::MinU64 { value, has_value } | RiderState::MaxU64 { value, has_value } => {
+                Ok(has_value.then_some(value))
+            }
+            ref other => Err(DataFusionError::Internal(format!(
+                "mismatched u64 minmax state for {dt:?}: {other:?}"
+            ))),
         }
-        ref other => Err(DataFusionError::Internal(format!(
-            "mismatched f64 minmax state for {dt:?}: {other:?}"
-        ))),
+    };
+    let extract_f64_opt = |g: &MergedGroup<FusedGroupKey>| {
+        poll_cancel()?;
+        match g.riders[rider_idx] {
+            RiderState::MinF64 { value, has_value } | RiderState::MaxF64 { value, has_value } => {
+                Ok(has_value.then_some(value))
+            }
+            ref other => Err(DataFusionError::Internal(format!(
+                "mismatched f64 minmax state for {dt:?}: {other:?}"
+            ))),
+        }
     };
 
     match dt {

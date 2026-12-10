@@ -80,9 +80,6 @@ pub struct HostedBlocks {
     /// Agent response and Verdict schema preparation every execution reuses;
     /// it holds schemas only, never a caller's evidence or authority.
     schemas: Arc<PreparedSchemas>,
-    /// File-backed session store persisting Agent turns and compaction
-    /// checkpoints for recoverable executions.
-    sessions: Arc<HostedSessionStore>,
 }
 
 /// The per-execution inputs an engine is bound to.
@@ -134,7 +131,6 @@ impl HostedBlocks {
         process: &ProcessResources,
         scratch: PathBuf,
     ) -> Result<Self, PoolError> {
-        let sessions = Arc::new(HostedSessionStore::new(scratch.join("agent-sessions")));
         Ok(Self {
             sandbox: Arc::new(Sandbox::start(worker, limits, process).await?),
             workspaces: Arc::new(Workspaces::new(limits, process, scratch)),
@@ -143,7 +139,6 @@ impl HostedBlocks {
             resources: process.clone(),
             limits,
             schemas: Arc::default(),
-            sessions,
         })
     }
 
@@ -201,12 +196,6 @@ impl HostedBlocks {
         &self.limits
     }
 
-    /// The process session store backing recoverable hosted Agent runs.
-    #[must_use]
-    pub const fn sessions(&self) -> &Arc<HostedSessionStore> {
-        &self.sessions
-    }
-
     /// Build the engine of one execution over `state`, with the model-call
     /// permits of `execution.mode`.
     ///
@@ -250,7 +239,6 @@ impl HostedBlocks {
             model_calls: Arc::clone(&self.model_calls),
             limits: self.limits,
             schemas: Arc::clone(&self.schemas),
-            sessions: Arc::clone(&self.sessions),
             tools: OnceLock::new(),
             traces: OnceLock::new(),
             pull_request: execution.pull_request,
@@ -316,8 +304,6 @@ struct ExecutionBinding {
     limits: HostedLimits,
     /// The process's shared schema preparation.
     schemas: Arc<PreparedSchemas>,
-    /// The process's file-backed Agent session store.
-    sessions: Arc<HostedSessionStore>,
     /// The execution's built-in tools, built when an Agent first opens a
     /// tool session; they keep each action's Python budget across attempts.
     tools: OnceLock<HostedTools>,
@@ -452,7 +438,8 @@ impl ExecutionBinding {
         )));
         if let Some(run) = &binding.execution {
             executor.with_session(
-                Arc::clone(&binding.sessions) as Arc<dyn skald_agent::SessionMemory>,
+                Arc::new(HostedSessionStore::for_run_state(Arc::clone(run)))
+                    as Arc<dyn skald_agent::SessionMemory>,
                 format!("{}:{}", binding.caller.data_tenant_id, run.execution_id()),
             )
         } else {

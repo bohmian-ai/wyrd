@@ -1,61 +1,65 @@
 //! Hosted Agent session persistence and structured run journaling.
 //!
 //! [`HostedSessionStore`] persists Skald [`SessionTurn`] records and
-//! [`skald_agent::SessionCompaction`] checkpoints under the hosted blocks'
-//! scratch directory as append-only JSON-lines files keyed by a SHA-256 digest
-//! of the [`SessionId`], so recovered attempts of a logical step or check
-//! resume from the latest persisted compaction checkpoint across restarts
-//! without adding any PostgreSQL accounting table.
+//! [`skald_agent::SessionCompaction`] checkpoints through the authoritative
+//! lease-fenced [`RunState`] (`bifrost.verification.execution_events`) for
+//! queued executions, or an execution-scoped in-memory map for direct
+//! (non-queued) executions, with zero local scratch files and zero blocking
+//! filesystem I/O.
 //!
 //! [`HostedJournal`] emits structured `tracing` events for every
 //! [`JournalEvent`], including context accounting and compaction events,
 //! without recording credentials or secret material.
 
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use sha2::{Digest as _, Sha256};
 use skald_agent::{
     Journal, JournalError, JournalEvent, SessionError, SessionId, SessionMemory, SessionTurn,
 };
 use wyrd_spec::DataTenantId;
 use wyrd_spec::ids::ExecutionId;
 
-/// File-backed [`SessionMemory`] persisting hosted Agent turns and compaction
-/// checkpoints under a dedicated directory.
+use crate::verification::state::RunState;
+
+/// Storage backend backing one [`HostedSessionStore`].
+enum SessionBackend {
+    /// Lease-fenced execution state backed by `bifrost.verification.execution_events`.
+    RunState(Arc<RunState>),
+    /// Execution-scoped in-memory history for direct (non-queued) executions.
+    InMemory(Mutex<HashMap<String, Vec<SessionTurn>>>),
+}
+
+/// Authoritative [`SessionMemory`] persisting hosted Agent turns and
+/// compaction checkpoints without local scratch files.
 ///
-/// Each session maps to its own append-only `<sha256>.jsonl` file so unrelated
-/// tenants and executions never contend on a shared lock. Filesystem I/O runs
-/// on Tokio's blocking pool via [`tokio::task::spawn_blocking`] with no lock
-/// held across any await point.
+/// Queued executions delegate reads and writes directly to their lease-fenced
+/// [`RunState`], so recovered attempts on any replica resume strictly from the
+/// accepted `bifrost.verification.execution_events` revision. Direct
+/// executions use an execution-scoped in-memory map with no filesystem I/O.
 pub struct HostedSessionStore {
-    /// Root directory storing one `<sha256>.jsonl` file per session ID.
-    root: PathBuf,
+    /// Backing store for this execution's Agent session turns.
+    backend: SessionBackend,
 }
 
 impl HostedSessionStore {
-    /// Create a hosted session store rooted at `root`.
+    /// Create a hosted session store backed by `run_state` for a queued
+    /// execution.
     #[must_use]
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
-    }
-
-    /// Return the root directory holding persisted session files.
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// Derive the safe, portable file path for `session_id` under [`Self::root`].
-    fn path_for(&self, session_id: &SessionId) -> PathBuf {
-        let digest = Sha256::digest(session_id.as_str().as_bytes());
-        let mut hex = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{byte:02x}");
+    pub const fn for_run_state(run_state: Arc<RunState>) -> Self {
+        Self {
+            backend: SessionBackend::RunState(run_state),
         }
-        self.root.join(format!("{hex}.jsonl"))
+    }
+
+    /// Create an execution-scoped in-memory hosted session store for direct
+    /// (non-queued) executions.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self {
+            backend: SessionBackend::InMemory(Mutex::new(HashMap::new())),
+        }
     }
 }
 
@@ -63,12 +67,12 @@ impl HostedSessionStore {
 impl SessionMemory for HostedSessionStore {
     /// Load up to `limit` most recent [`SessionTurn`]s persisted for `session_id`.
     ///
-    /// Returns an empty vector when `limit == 0` or no session file exists yet.
-    /// Only the trailing `limit` non-empty lines are deserialized.
+    /// Returns an empty vector when `limit == 0` or no turns have been
+    /// recorded yet.
     ///
     /// # Errors
-    /// Returns [`SessionError::RecentFailed`] when reading or decoding the
-    /// session file fails.
+    /// Returns [`SessionError::RecentFailed`] when decoding a stored turn from
+    /// [`RunState`] fails.
     async fn recent(
         &self,
         session_id: &SessionId,
@@ -77,67 +81,57 @@ impl SessionMemory for HostedSessionStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let path = self.path_for(session_id);
-        tokio::task::spawn_blocking(move || {
-            let content = match std::fs::read_to_string(&path) {
-                Ok(content) => content,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Vec::new());
+        match &self.backend {
+            SessionBackend::RunState(run_state) => {
+                let raw = run_state.agent_session_turns(session_id.as_str());
+                let start = raw.len().saturating_sub(limit);
+                let mut turns = Vec::with_capacity(raw.len() - start);
+                for value in raw.into_iter().skip(start) {
+                    let turn: SessionTurn = serde_json::from_value(value)
+                        .map_err(|error| SessionError::RecentFailed(error.to_string()))?;
+                    turns.push(turn);
                 }
-                Err(error) => return Err(SessionError::RecentFailed(error.to_string())),
-            };
-            let lines: Vec<&str> = content
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect();
-            let start = lines.len().saturating_sub(limit);
-            let mut turns = Vec::with_capacity(lines.len() - start);
-            for line in &lines[start..] {
-                let turn: SessionTurn = serde_json::from_str(line)
-                    .map_err(|error| SessionError::RecentFailed(error.to_string()))?;
-                turns.push(turn);
+                Ok(turns)
             }
-            Ok(turns)
-        })
-        .await
-        .map_err(|error| SessionError::RecentFailed(error.to_string()))?
+            SessionBackend::InMemory(map) => {
+                let guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(turns) = guard.get(session_id.as_str()) else {
+                    return Ok(Vec::new());
+                };
+                let start = turns.len().saturating_sub(limit);
+                Ok(turns[start..].to_vec())
+            }
+        }
     }
 
-    /// Append one [`SessionTurn`] (including any compaction checkpoint) to
-    /// `session_id`'s JSON-lines file.
+    /// Append one [`SessionTurn`] (including any compaction checkpoint) for
+    /// `session_id`.
+    ///
+    /// When `turn` carries a compaction checkpoint, superseded prior turns for
+    /// `session_id` are pruned so retained state stays bounded.
     ///
     /// # Errors
-    /// Returns [`SessionError::AppendFailed`] when serializing `turn` or
-    /// writing it to disk fails.
+    /// Returns [`SessionError::AppendFailed`] when serializing `turn` fails or
+    /// the backing [`RunState`] writer has lost its lease.
     async fn append(&self, session_id: &SessionId, turn: SessionTurn) -> Result<(), SessionError> {
-        let mut line = serde_json::to_string(&turn)
-            .map_err(|error| SessionError::AppendFailed(error.to_string()))?;
-        line.push('\n');
-
-        let root = self.root.clone();
-        let path = self.path_for(session_id);
-        tokio::task::spawn_blocking(move || {
-            let open = |target: &Path| {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(target)
-            };
-            let mut file = match open(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir_all(&root)
-                        .map_err(|err| SessionError::AppendFailed(err.to_string()))?;
-                    open(&path).map_err(|err| SessionError::AppendFailed(err.to_string()))?
+        match &self.backend {
+            SessionBackend::RunState(run_state) => {
+                let value = serde_json::to_value(&turn)
+                    .map_err(|error| SessionError::AppendFailed(error.to_string()))?;
+                run_state
+                    .record_agent_session_turn(session_id.as_str(), value)
+                    .map_err(|error| SessionError::AppendFailed(error.to_string()))
+            }
+            SessionBackend::InMemory(map) => {
+                let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+                let turns = guard.entry(session_id.as_str().to_owned()).or_default();
+                if turn.compaction.is_some() {
+                    turns.clear();
                 }
-                Err(error) => return Err(SessionError::AppendFailed(error.to_string())),
-            };
-            file.write_all(line.as_bytes())
-                .map_err(|error| SessionError::AppendFailed(error.to_string()))
-        })
-        .await
-        .map_err(|error| SessionError::AppendFailed(error.to_string()))?
+                turns.push(turn);
+                Ok(())
+            }
+        }
     }
 }
 

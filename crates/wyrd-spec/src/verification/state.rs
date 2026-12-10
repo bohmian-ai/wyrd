@@ -6,9 +6,10 @@
 //! exact execution identity, and the selected terminal outcome or the
 //! failure the execution ended with. Each accepted revision is one
 //! `bifrost.verification.execution_events` row whose value is this state
-//! serialized whole, so recovery reads exactly one row. Runtime handles,
-//! credentials, and model conversations are never part of it, and file bytes
-//! stay in verification File storage.
+//! serialized whole, so recovery reads exactly one row. Runtime handles and
+//! credentials are never part of it, file bytes stay in verification File
+//! storage, and hosted Agent session continuations retain only from the
+//! latest compaction checkpoint onward.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,8 +39,10 @@ use crate::storage::StoredObjectRef;
 /// state is a format 4 state holding neither, so it still decodes. Format 5
 /// added the approval occurrences an execution reached; a format 3 or 4
 /// state holds none. Format 6 added the tasks waiting for deferred inputs;
-/// an earlier state holds none, and resuming it reports them again.
-pub const EXECUTION_STATE_FORMAT: u32 = 6;
+/// an earlier state holds none, and resuming it reports them again. Format 7
+/// added bounded hosted Agent session continuations; an earlier state holds
+/// none.
+pub const EXECUTION_STATE_FORMAT: u32 = 7;
 
 /// The oldest stored format that decodes as [`EXECUTION_STATE_FORMAT`].
 const OLDEST_READABLE_FORMAT: u32 = 3;
@@ -91,6 +94,11 @@ pub struct ExecutionState {
     /// yet consumed, in task order; empty once decided.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_waits: Vec<InputWait>,
+    /// Persisted hosted Agent session turns keyed by session identifier,
+    /// retaining from the latest compaction checkpoint onward so recovery
+    /// resumes across replicas without unbounded state growth.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_sessions: BTreeMap<String, Vec<Value>>,
 }
 
 /// One logical approval occurrence: an approval step, with its fanout item
@@ -314,6 +322,23 @@ impl ExecutionState {
         state.format = EXECUTION_STATE_FORMAT;
         Ok(state)
     }
+
+    /// Record one serialized hosted Agent session turn for `session_id`.
+    ///
+    /// When `turn` carries a non-null `"compaction"` checkpoint, superseded
+    /// earlier turns for `session_id` are pruned before appending so retained
+    /// state stays bounded from the latest checkpoint onward.
+    pub fn record_agent_session_turn(&mut self, session_id: &str, turn: Value) {
+        let is_checkpoint = turn.get("compaction").is_some_and(|value| !value.is_null());
+        let turns = self
+            .agent_sessions
+            .entry(session_id.to_owned())
+            .or_default();
+        if is_checkpoint {
+            turns.clear();
+        }
+        turns.push(turn);
+    }
 }
 
 #[cfg(test)]
@@ -345,10 +370,11 @@ mod tests {
         assert_eq!(state.speculation(&reader), Speculation::None);
     }
 
-    /// Only [`EXECUTION_STATE_FORMAT`] and formats 3 to 5 decode, the earlier
-    /// ones as the current format with no input waits, and format 6 round
-    /// trips its input waits: a newer, missing, or earlier format is incompatible and a state that does not decode is
-    /// malformed, never fresh.
+    /// Only [`EXECUTION_STATE_FORMAT`] and formats 3 to 6 decode, the earlier
+    /// ones as the current format with no input waits or agent sessions, and
+    /// the current format round trips its input waits and agent sessions: a
+    /// newer, missing, or earlier format is incompatible and a state that does
+    /// not decode is malformed, never fresh.
     ///
     /// # Panics
     /// Panics when another format decodes, or a refusal is misclassified.
@@ -373,21 +399,29 @@ mod tests {
             assert_eq!(
                 ExecutionState::decode(stored),
                 Ok(ExecutionState::fresh()),
-                "format {previous} decodes with no input waits"
+                "format {previous} decodes with no input waits or agent sessions"
             );
         }
-        let waiting = ExecutionState {
+        let mut waiting = ExecutionState {
             input_waits: vec![InputWait {
                 task_id: TaskId::new("ci-review").expect("valid step id"),
                 slots: [crate::ids::SlotName::new("ci").expect("valid slot")].into(),
             }],
             ..ExecutionState::fresh()
         };
+        waiting.record_agent_session_turn(
+            "exec:step:inspect:-:-",
+            serde_json::json!({ "role": "assistant", "content": "turn 1" }),
+        );
         let stored = serde_json::to_value(&waiting).expect("state serializes");
-        assert_eq!(stored["format"], 6);
+        assert_eq!(stored["format"], EXECUTION_STATE_FORMAT);
         assert_eq!(
             stored["input_waits"],
             serde_json::json!([{ "task_id": "ci-review", "slots": ["ci"] }])
+        );
+        assert_eq!(
+            stored["agent_sessions"]["exec:step:inspect:-:-"],
+            serde_json::json!([{ "role": "assistant", "content": "turn 1" }])
         );
         assert_eq!(ExecutionState::decode(stored), Ok(waiting));
         for earlier in 1..super::OLDEST_READABLE_FORMAT {
@@ -405,5 +439,50 @@ mod tests {
             ),
             Err(ExecutionStateError::Malformed(_))
         ));
+    }
+
+    /// Recording a compaction checkpoint turn prunes superseded earlier turns
+    /// for that session while keeping subsequent turns and leaving unrelated
+    /// sessions untouched.
+    ///
+    /// # Panics
+    /// Panics when superseded turns are not pruned or another session changes.
+    #[test]
+    fn agent_session_turns_prune_prior_turns_on_compaction_checkpoint() {
+        let mut state = ExecutionState::fresh();
+        let session = "exec:step:inspect:-:-";
+        let other = "exec:step:other:-:-";
+        state.record_agent_session_turn(
+            session,
+            serde_json::json!({ "role": "user", "content": "initial" }),
+        );
+        state.record_agent_session_turn(
+            session,
+            serde_json::json!({ "role": "assistant", "content": "tool exchange" }),
+        );
+        state.record_agent_session_turn(
+            other,
+            serde_json::json!({ "role": "user", "content": "untouched" }),
+        );
+        state.record_agent_session_turn(
+            session,
+            serde_json::json!({
+                "role": "assistant",
+                "content": "checkpoint",
+                "compaction": { "method": "summary" }
+            }),
+        );
+        state.record_agent_session_turn(
+            session,
+            serde_json::json!({ "role": "assistant", "content": "post-checkpoint" }),
+        );
+
+        assert_eq!(state.agent_sessions[session].len(), 2);
+        assert_eq!(state.agent_sessions[session][0]["content"], "checkpoint");
+        assert_eq!(
+            state.agent_sessions[session][1]["content"],
+            "post-checkpoint"
+        );
+        assert_eq!(state.agent_sessions[other].len(), 1);
     }
 }

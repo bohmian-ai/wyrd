@@ -1261,7 +1261,7 @@ mod agent_spec_tests {
     ///
     /// # Panics
     /// Panics when defaults, round-trips, or validation rejections disagree
-    /// with REQ-018.
+    /// with the context-budget contract.
     #[test]
     fn context_budget_run_config_contract_and_validation() {
         use serde_json::json;

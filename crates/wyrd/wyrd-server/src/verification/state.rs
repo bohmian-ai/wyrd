@@ -666,6 +666,42 @@ impl RunState {
         self.writer.lock().state.approvals.clone()
     }
 
+    /// Persisted hosted Agent session turns recorded for `session_id` in the
+    /// live state, in append order.
+    #[must_use]
+    pub fn agent_session_turns(&self, session_id: &str) -> Vec<serde_json::Value> {
+        self.writer
+            .lock()
+            .state
+            .agent_sessions
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Record one serialized hosted Agent session turn for `session_id` in the
+    /// live state and wake the background lease-fenced flusher.
+    ///
+    /// When `turn` carries a compaction checkpoint, superseded prior turns for
+    /// `session_id` are pruned before appending so retained state stays
+    /// bounded.
+    ///
+    /// # Errors
+    /// Returns [`StateError::Stale`] once the writer broke or lost its lease.
+    pub fn record_agent_session_turn(
+        &self,
+        session_id: &str,
+        turn: serde_json::Value,
+    ) -> Result<(), StateError> {
+        let mut held = self.writer.lock();
+        if !self.writer.current(&held) {
+            return Err(StateError::Stale);
+        }
+        held.state.record_agent_session_turn(session_id, turn);
+        self.writer.changed(&mut held);
+        Ok(())
+    }
+
     /// `engine` restoring this execution from the live state, recording
     /// into `store`.
     pub fn restore(
@@ -1883,5 +1919,68 @@ mod tests {
             "a later read is the same decision"
         );
         assert_eq!(memory.used(), 0, "a decision is not charged");
+    }
+
+    /// Recording hosted Agent session turns updates the live state, prunes
+    /// superseded turns on compaction checkpoints, persists through the
+    /// background flusher, and refuses writes once the writer's lease is lost.
+    ///
+    /// # Panics
+    /// Panics when turns are not recorded, pruned, persisted, or fenced after
+    /// lease loss.
+    #[tokio::test]
+    async fn agent_session_turns_persist_prune_and_fence_on_lease_loss() {
+        let lost = CancellationToken::new();
+        let (state, scribe) = held_at(ExecutionState::fresh(), 0, lost.clone());
+        let session_id = "tenant:exec:step:inspect:-:-";
+
+        state
+            .record_agent_session_turn(
+                session_id,
+                serde_json::json!({ "role": "user", "content": "turn 1" }),
+            )
+            .expect("turn 1 records");
+        state
+            .record_agent_session_turn(
+                session_id,
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": "compacted",
+                    "compaction": { "method": "summary" }
+                }),
+            )
+            .expect("checkpoint records");
+        state
+            .record_agent_session_turn(
+                session_id,
+                serde_json::json!({ "role": "assistant", "content": "after" }),
+            )
+            .expect("post-checkpoint turn records");
+
+        let turns = state.agent_session_turns(session_id);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["content"], "compacted");
+        assert_eq!(turns[1]["content"], "after");
+
+        scribe
+            .release
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        settled(&state)
+            .await
+            .expect("compacted session revision persists");
+
+        lost.cancel();
+        let err = state
+            .record_agent_session_turn(
+                session_id,
+                serde_json::json!({ "role": "assistant", "content": "stale-write" }),
+            )
+            .expect_err("lease-lost writer must refuse session turn writes");
+        assert!(matches!(err, StateError::Stale));
+        assert_eq!(
+            state.agent_session_turns(session_id).len(),
+            2,
+            "refused stale write must not mutate live state"
+        );
     }
 }

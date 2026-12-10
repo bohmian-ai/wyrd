@@ -4055,7 +4055,10 @@ impl CompositeGroupTable {
     }
 
     /// Pre-admits projected growth (including coexisting old + new buffers
-    /// during table/vector/arena reallocation) before inserting a new group.
+    /// during table/vector/arena reallocation) before inserting a new group,
+    /// passing each individual out-of-line field length in `extra_arena_lengths`
+    /// to [`StringArena::estimate_growth_for_lengths`] so multi-field composite
+    /// keys account for per-slab fragmentation accurately.
     /// Returns `true` when any underlying buffer is expected to grow so the
     /// caller reconciles exact live bytes after old buffers drop.
     ///
@@ -4065,7 +4068,7 @@ impl CompositeGroupTable {
     /// refuses projected table/column/arena growth.
     fn reserve_for_insert(
         &mut self,
-        extra_arena_bytes: usize,
+        extra_arena_lengths: impl IntoIterator<Item = usize>,
         extra_dict_slots: usize,
         extra_dict_payload_bytes: usize,
     ) -> DataFusionResult<bool> {
@@ -4095,7 +4098,7 @@ impl CompositeGroupTable {
         };
         let cur_arena = self.arena.allocated_bytes();
         let arena_projected =
-            cur_arena.saturating_add(self.arena.estimate_growth_for_lengths([extra_arena_bytes]));
+            cur_arena.saturating_add(self.arena.estimate_growth_for_lengths(extra_arena_lengths));
         let arena_growing = arena_projected > cur_arena;
         let dict_est = self
             .dicts
@@ -4170,8 +4173,20 @@ impl CompositeGroupTable {
                 _ => {}
             }
         }
-        let grew =
-            self.reserve_for_insert(extra_arena, extra_dict_slots, extra_dict_payload_bytes)?;
+        let extra_arena_lengths = vals.iter().filter_map(|&val| match val {
+            BorrowedKeyVal::Bytes(b) if b.len() > INLINE_STR_MAX => Some(b.len()),
+            BorrowedKeyVal::DictBytes { bytes, .. }
+                if worker_dicts.is_none() && bytes.len() > INLINE_STR_MAX =>
+            {
+                Some(bytes.len())
+            }
+            _ => None,
+        });
+        let grew = self.reserve_for_insert(
+            extra_arena_lengths,
+            extra_dict_slots,
+            extra_dict_payload_bytes,
+        )?;
 
         let slot = u32::try_from(self.counts.len()).expect("composite groups fit in u32");
         for (col, &val) in self.cols.iter_mut().zip(vals) {
@@ -4319,7 +4334,11 @@ impl CompositeGroupTable {
                 .iter()
                 .map(|c| c.extra_arena_bytes_at(src_slot, &other.arena))
                 .sum();
-            let grew = self.reserve_for_insert(extra_arena, 0, 0)?;
+            let extra_arena_lengths = other
+                .cols
+                .iter()
+                .map(|c| c.extra_arena_bytes_at(src_slot, &other.arena));
+            let grew = self.reserve_for_insert(extra_arena_lengths, 0, 0)?;
 
             let slot = u32::try_from(self.counts.len()).expect("composite groups fit in u32");
             for (dst_col, src_col) in self.cols.iter_mut().zip(&other.cols) {
@@ -11208,5 +11227,212 @@ mod tests {
             0,
             "dropping FlatBytesAdmitSet must settle pool to 0"
         );
+    }
+
+    /// Verifies that [`CompositeGroupTable`] insertion (`add_group_with_hash`)
+    /// and merge (`merge_filtered_bounded`) preserve individual string field
+    /// lengths during pre-admission so two `600 KiB` string fields estimate two
+    /// `1 MiB` slabs (`>= 2 MiB`) rather than a single `1.2 MiB` allocation,
+    /// refusing under a `1.5 MiB` pool BEFORE allocating arena slabs or table
+    /// storage and settling the pool to `0`.
+    #[test]
+    fn composite_two_600kib_fields_refuse_before_allocation_under_1_5_mib_pool() {
+        /// Fixed-limit memory pool whose `try_grow` refusal returns an empty
+        /// `ResourcesExhausted` error with zero heap allocations, isolating
+        /// caller allocations under `count_thread_allocations`.
+        #[derive(Debug)]
+        struct ZeroAllocLimitPool {
+            limit: usize,
+            reserved: AtomicUsize,
+        }
+
+        impl ZeroAllocLimitPool {
+            fn new(limit: usize) -> Self {
+                Self {
+                    limit,
+                    reserved: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl std::fmt::Display for ZeroAllocLimitPool {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "ZeroAllocLimitPool(limit={})", self.limit)
+            }
+        }
+
+        impl MemoryPool for ZeroAllocLimitPool {
+            fn name(&self) -> &'static str {
+                "ZeroAllocLimitPool"
+            }
+
+            fn grow(
+                &self,
+                _reservation: &datafusion::execution::memory_pool::MemoryReservation,
+                additional: usize,
+            ) {
+                self.reserved.fetch_add(additional, AtomicOrdering::SeqCst);
+            }
+
+            fn shrink(
+                &self,
+                _reservation: &datafusion::execution::memory_pool::MemoryReservation,
+                shrink: usize,
+            ) {
+                self.reserved.fetch_sub(shrink, AtomicOrdering::SeqCst);
+            }
+
+            fn try_grow(
+                &self,
+                _reservation: &datafusion::execution::memory_pool::MemoryReservation,
+                additional: usize,
+            ) -> DataFusionResult<()> {
+                let mut cur = self.reserved.load(AtomicOrdering::SeqCst);
+                loop {
+                    let Some(next) = cur.checked_add(additional) else {
+                        return Err(DataFusionError::ResourcesExhausted(String::new()));
+                    };
+                    if next > self.limit {
+                        return Err(DataFusionError::ResourcesExhausted(String::new()));
+                    }
+                    match self.reserved.compare_exchange_weak(
+                        cur,
+                        next,
+                        AtomicOrdering::SeqCst,
+                        AtomicOrdering::SeqCst,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+
+            fn reserved(&self) -> usize {
+                self.reserved.load(AtomicOrdering::SeqCst)
+            }
+        }
+
+        let field_a = vec![b'a'; 600 * 1024];
+        let field_b = vec![b'b'; 600 * 1024];
+        let vals = [
+            BorrowedKeyVal::Bytes(&field_a),
+            BorrowedKeyVal::Bytes(&field_b),
+        ];
+        let cols = [(0_usize, DataType::Utf8), (1_usize, DataType::Utf8)];
+        let tight_limit = 1_536 * 1024; // 1.5 MiB: above 1.2 MiB sum, below 2 MiB slabs.
+
+        // Measure pure reservation refusal baseline under the same 1.5 MiB pool.
+        let baseline_pool: Arc<dyn MemoryPool> = Arc::new(ZeroAllocLimitPool::new(tight_limit));
+        let mut baseline_res = FusedReservation::new("FusedTwoPassTopK::pass2", &baseline_pool);
+        let (baseline_out, baseline_refusal_allocs) =
+            crate::oracle::fused::test_support::count_thread_allocations(|| {
+                baseline_res.sync(2 * STRING_ARENA_SLAB_BYTES)
+            });
+        assert!(matches!(
+            baseline_out,
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(baseline_refusal_allocs, 0);
+        drop(baseline_res);
+        assert_eq!(baseline_pool.reserved(), 0);
+
+        // 1. Direct composite insertion under 1.5 MiB pool must refuse BEFORE
+        // allocating any arena slab or hash table storage.
+        {
+            let tight_pool: Arc<dyn MemoryPool> = Arc::new(ZeroAllocLimitPool::new(tight_limit));
+            let mut table = CompositeGroupTable::try_new(&cols, &tight_pool).expect("new table");
+            let hash = hash_composite_probe(&vals, &table.hasher);
+            let (insert_out, refused_allocs) =
+                crate::oracle::fused::test_support::count_thread_allocations(|| {
+                    table.add_group_with_hash(&vals, None, hash, 1)
+                });
+            assert!(
+                matches!(insert_out, Err(DataFusionError::ResourcesExhausted(_))),
+                "1.5 MiB pool must refuse composite insert of two 600 KiB fields, got {insert_out:?}"
+            );
+            assert_eq!(
+                refused_allocs, baseline_refusal_allocs,
+                "refused composite insert must perform zero arena/table allocations beyond \
+                 refusal baseline (got {refused_allocs}, baseline {baseline_refusal_allocs})"
+            );
+            assert_eq!(table.len(), 0);
+            assert_eq!(table.allocated_bytes(), 0);
+            drop(table);
+            assert_eq!(tight_pool.reserved(), 0);
+        }
+
+        // 2. Generous pool succeeds on composite insert, allocates both 1 MiB
+        // slabs (> refusal baseline), and serves as the source shard for merge.
+        let src_pool: Arc<dyn MemoryPool> = Arc::new(ZeroAllocLimitPool::new(8 * 1024 * 1024));
+        let mut src_table = CompositeGroupTable::try_new(&cols, &src_pool).expect("src table");
+        let hash = hash_composite_probe(&vals, &src_table.hasher);
+        let (ok_insert, ok_insert_allocs) =
+            crate::oracle::fused::test_support::count_thread_allocations(|| {
+                src_table.add_group_with_hash(&vals, None, hash, 7)
+            });
+        ok_insert.expect("generous pool must admit composite insert");
+        assert!(
+            ok_insert_allocs > baseline_refusal_allocs,
+            "generous composite insert must perform real arena/table allocations \
+             (got {ok_insert_allocs}, baseline {baseline_refusal_allocs})"
+        );
+        assert_eq!(src_table.len(), 1);
+        assert!(
+            src_pool.reserved() >= 2 * STRING_ARENA_SLAB_BYTES,
+            "source composite table reservation ({}) must cover two 1 MiB slabs",
+            src_pool.reserved()
+        );
+
+        // 3. Composite merge into a 1.5 MiB destination pool must refuse BEFORE
+        // allocating any destination arena slab or hash table storage.
+        {
+            let tight_dst_pool: Arc<dyn MemoryPool> =
+                Arc::new(ZeroAllocLimitPool::new(tight_limit));
+            let mut dst_table =
+                CompositeGroupTable::try_new(&cols, &tight_dst_pool).expect("dst table");
+            let (merge_out, refused_merge_allocs) =
+                crate::oracle::fused::test_support::count_thread_allocations(|| {
+                    dst_table.merge_filtered_bounded(&src_table, 0, 0, usize::MAX, None)
+                });
+            assert!(
+                matches!(merge_out, Err(DataFusionError::ResourcesExhausted(_))),
+                "1.5 MiB pool must refuse composite merge of two 600 KiB fields, got {merge_out:?}"
+            );
+            assert_eq!(
+                refused_merge_allocs, baseline_refusal_allocs,
+                "refused composite merge must perform zero arena/table allocations beyond \
+                 refusal baseline (got {refused_merge_allocs}, baseline {baseline_refusal_allocs})"
+            );
+            assert_eq!(dst_table.len(), 0);
+            assert_eq!(dst_table.allocated_bytes(), 0);
+            drop(dst_table);
+            assert_eq!(tight_dst_pool.reserved(), 0);
+        }
+
+        // 4. Generous destination pool succeeds on composite merge and accounts
+        // for both 1 MiB slabs, settling to 0 on drop.
+        {
+            let ok_dst_pool: Arc<dyn MemoryPool> =
+                Arc::new(ZeroAllocLimitPool::new(8 * 1024 * 1024));
+            let mut dst_table =
+                CompositeGroupTable::try_new(&cols, &ok_dst_pool).expect("ok dst table");
+            let (ok_merge, ok_merge_allocs) =
+                crate::oracle::fused::test_support::count_thread_allocations(|| {
+                    dst_table.merge_filtered_bounded(&src_table, 0, 0, usize::MAX, None)
+                });
+            assert!(ok_merge.expect("generous composite merge must succeed"));
+            assert!(
+                ok_merge_allocs > baseline_refusal_allocs,
+                "generous composite merge must perform real arena/table allocations \
+                 (got {ok_merge_allocs}, baseline {baseline_refusal_allocs})"
+            );
+            assert_eq!(dst_table.len(), 1);
+            assert!(ok_dst_pool.reserved() >= 2 * STRING_ARENA_SLAB_BYTES);
+            drop(dst_table);
+            assert_eq!(ok_dst_pool.reserved(), 0);
+        }
+
+        drop(src_table);
+        assert_eq!(src_pool.reserved(), 0);
     }
 }

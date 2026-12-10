@@ -103,6 +103,9 @@ pub(crate) enum GroupKey {
     Float64(u64),
 }
 
+// Guard that `GroupKey::DictStr` fits within the existing 24-byte enum layout.
+const _: () = assert!(size_of::<GroupKey>() == 24);
+
 impl GroupKey {
     /// Canonicalizes `v` so `-0.0 == +0.0` and all `NaN`s map to one group
     /// (matching DataFusion SQL `GROUP BY` semantics).
@@ -462,6 +465,28 @@ impl GroupKeyTable {
         self.arena.clear_retain_first_slab();
     }
 
+    /// Returns the heap bytes currently allocated by the underlying
+    /// [`FlatTagTable`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn table_allocated_bytes(&self) -> usize {
+        self.table.allocation_size()
+    }
+
+    /// Returns the current capacity of [`Self::keys`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn keys_capacity(&self) -> usize {
+        self.keys.capacity()
+    }
+
+    /// Returns the current capacity of [`Self::hashes`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn hashes_capacity(&self) -> usize {
+        self.hashes.capacity()
+    }
+
     /// Ensures this currently empty table has capacity for `expected_groups`
     /// distinct entries and `arena_bytes` of out-of-line payload without
     /// rehashing mid-merge.
@@ -478,12 +503,10 @@ impl GroupKeyTable {
             self.table = FlatTagTable::with_capacity(expected_groups);
         }
         if expected_groups > self.keys.capacity() {
-            self.keys
-                .reserve_exact(expected_groups - self.keys.capacity());
+            self.keys.reserve_exact(expected_groups);
         }
         if expected_groups > self.hashes.capacity() {
-            self.hashes
-                .reserve_exact(expected_groups - self.hashes.capacity());
+            self.hashes.reserve_exact(expected_groups);
         }
         if arena_bytes > 0 {
             self.arena.reserve_empty(arena_bytes);

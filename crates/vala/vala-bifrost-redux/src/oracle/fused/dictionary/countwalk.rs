@@ -17,7 +17,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use arrow::array::{
@@ -265,16 +265,44 @@ impl DictValuesSlice {
 }
 
 /// Execution-local registry pinning [`DictValuesSlice`] entries referenced by
-/// deferred `(dict_slot, code)` extremum locators.
+/// zero-copy [`crate::oracle::fused::keys::strings::DictStringKey`] group keys
+/// and deferred `(dict_slot, code)` extremum locators.
 #[derive(Default)]
 pub(crate) struct DictRegistry {
     /// Pinned dictionary slices indexed by `dict_slot`.
     dicts: Vec<DictValuesSlice>,
+    /// O(1) `(tag, ptr, len) -> dict_slot` index preventing quadratic scans
+    /// when registering many file dictionaries.
+    index: HashMap<(u8, usize, usize), u32>,
 }
 
 impl DictRegistry {
-    /// Registers `dict` and returns its stable `dict_slot`, reusing an existing
-    /// slot if the identical dictionary buffer pointer is already pinned.
+    /// Conservative per-bucket byte cost for [`Self::index`] (`HashMap` entry
+    /// plus 1-byte SIMD control tag).
+    const INDEX_ENTRY_BYTES: usize = size_of::<((u8, usize, usize), u32)>() + 1;
+
+    /// Estimates total heap bytes (`dicts` + `index`) for a [`DictRegistry`]
+    /// holding up to `num_dicts` distinct pinned slices.
+    #[inline]
+    #[must_use]
+    pub(crate) fn estimate_bytes(num_dicts: usize) -> usize {
+        if num_dicts == 0 {
+            return 0;
+        }
+        let vec_cap = num_dicts.max(4).next_power_of_two();
+        let map_buckets = num_dicts
+            .saturating_mul(8)
+            .div_ceil(7)
+            .max(4)
+            .next_power_of_two();
+        vec_cap
+            .saturating_mul(size_of::<DictValuesSlice>())
+            .saturating_add(map_buckets.saturating_mul(Self::INDEX_ENTRY_BYTES))
+    }
+
+    /// Registers `dict` and returns its stable `dict_slot` in `O(1)` amortized
+    /// time, reusing an existing slot if the identical dictionary buffer
+    /// identity is already pinned.
     ///
     /// # Panics
     ///
@@ -282,11 +310,12 @@ impl DictRegistry {
     /// one query execution.
     pub(crate) fn register(&mut self, dict: DictValuesSlice) -> u32 {
         let id = dict.identity_key();
-        if let Some(existing) = self.dicts.iter().position(|d| d.identity_key() == id) {
-            return u32::try_from(existing).expect("dict slot fits in u32");
+        if let Some(&existing) = self.index.get(&id) {
+            return existing;
         }
         let slot = u32::try_from(self.dicts.len()).expect("dict slot fits in u32");
         self.dicts.push(dict);
+        self.index.insert(id, slot);
         slot
     }
 
@@ -317,30 +346,47 @@ impl DictRegistry {
     }
 
     /// Clears all pinned dictionary handles while retaining the `dicts` vector
-    /// allocation for cache-resident reuse across bounded merge partitions.
+    /// and `index` hash-map allocations for cache-resident reuse across bounded
+    /// merge partitions.
     #[inline]
     pub(crate) fn clear_retain_capacity(&mut self) {
         self.dicts.clear();
+        self.index.clear();
     }
 
     /// Computes a conservative upper bound on additional heap bytes required by
-    /// this registry when registering up to `additional_dicts` new slices.
+    /// this registry (`dicts` + `index`) when registering up to
+    /// `additional_dicts` new slices.
     #[must_use]
     pub(crate) fn worst_case_growth_bytes(&self, additional_dicts: usize) -> usize {
         if additional_dicts == 0 {
             return 0;
         }
         let new_len = self.dicts.len().saturating_add(additional_dicts);
-        if new_len <= self.dicts.capacity() {
-            return 0;
-        }
-        let next_cap = new_len
-            .next_power_of_two()
-            .max(self.dicts.capacity().saturating_mul(2))
-            .max(4);
-        next_cap
-            .saturating_sub(self.dicts.capacity())
-            .saturating_mul(size_of::<DictValuesSlice>())
+        let vec_growth = if new_len > self.dicts.capacity() {
+            let next_cap = new_len
+                .next_power_of_two()
+                .max(self.dicts.capacity().saturating_mul(2))
+                .max(4);
+            next_cap
+                .saturating_sub(self.dicts.capacity())
+                .saturating_mul(size_of::<DictValuesSlice>())
+        } else {
+            0
+        };
+        let map_growth = if new_len > self.index.capacity() {
+            let next_buckets = new_len
+                .saturating_mul(8)
+                .div_ceil(7)
+                .max(self.index.capacity().saturating_mul(2))
+                .max(4)
+                .next_power_of_two();
+            // During HashMap rehash both old and new tables briefly coexist.
+            next_buckets.saturating_mul(Self::INDEX_ENTRY_BYTES)
+        } else {
+            0
+        };
+        vec_growth.saturating_add(map_growth)
     }
 
     /// Returns the slice of pinned dictionaries.
@@ -350,12 +396,17 @@ impl DictRegistry {
         &self.dicts
     }
 
-    /// Estimates heap bytes of the registry's own vector.
+    /// Estimates heap bytes of the registry's `dicts` vector and `index` map.
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.dicts
             .capacity()
             .saturating_mul(size_of::<DictValuesSlice>())
+            .saturating_add(
+                self.index
+                    .capacity()
+                    .saturating_mul(Self::INDEX_ENTRY_BYTES),
+            )
     }
 }
 
@@ -768,12 +819,12 @@ impl DictGroupAccumulator {
             .reserve_for_empty_merge(expected_groups, arena_bytes);
         for lane in &mut self.count_lanes {
             if expected_groups > lane.capacity() {
-                lane.reserve_exact(expected_groups - lane.capacity());
+                lane.reserve_exact(expected_groups);
             }
         }
         for lane in &mut self.extremum_lanes {
             if expected_groups > lane.capacity() {
-                lane.reserve_exact(expected_groups - lane.capacity());
+                lane.reserve_exact(expected_groups);
             }
         }
         self.allocated_bytes() > before
@@ -861,6 +912,7 @@ impl DictGroupAccumulator {
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    #[cfg(test)]
     pub(crate) fn estimate_radix_dest_bytes_cancellable(
         sources: &[Self],
         selected: &[(u32, u32)],
@@ -935,9 +987,7 @@ impl DictGroupAccumulator {
             .saturating_add(owned_ext_bytes);
         let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
         let registry_bytes = if total_dicts > 0 {
-            let registry_cap = total_dicts.max(4).next_power_of_two();
-            registry_cap
-                .saturating_mul(size_of::<DictValuesSlice>())
+            DictRegistry::estimate_bytes(total_dicts)
                 .saturating_add(total_dicts.saturating_mul(size_of::<Option<u32>>()))
                 .saturating_add(
                     sources
@@ -950,6 +1000,132 @@ impl DictGroupAccumulator {
         let total = table_meta
             .saturating_add(arena_bytes)
             .saturating_add(lane_bytes)
+            .saturating_add(registry_bytes);
+        Ok((total, exact_payload_bytes))
+    }
+
+    /// Computes an exact component-wise upper bound on total heap bytes
+    /// required when reusing this currently empty accumulator for `selected`,
+    /// taking `max(retained_component_bytes, needed_component_bytes)` per
+    /// component (`table`, `keys`, `hashes`, `count_lanes`, `extremum_lanes`,
+    /// `arena`, `registry`) plus temporary remap scratch.
+    ///
+    /// Prevents under-admission when a prior leaf retained large key/lane
+    /// capacities and the next leaf requires fresh arena or registry growth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    pub(crate) fn estimate_reused_dest_bytes_cancellable(
+        &self,
+        sources: &[Self],
+        selected: &[(u32, u32)],
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<(usize, usize)> {
+        debug_assert!(self.is_empty());
+        let n = selected.len();
+        if n == 0 {
+            return Ok((self.allocated_bytes(), 0));
+        }
+
+        let has_extremum = !self.extremum_lanes.is_empty();
+        let mut regular_payload_bytes = 0_usize;
+        let mut regular_count = 0_usize;
+        let mut max_regular_len = 0_usize;
+        let mut oversized_bytes = 0_usize;
+        let mut oversized_count = 0_usize;
+        let mut owned_ext_bytes = 0_usize;
+        for (idx, &(src_u32, grp_u32)) in selected.iter().enumerate() {
+            if (idx & RADIX_CANCEL_POLL_MASK) == 0
+                && cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let src = &sources[src_u32 as usize];
+            let g = grp_u32 as usize;
+            let key_bytes = src.keys.keys()[g].out_of_line_bytes();
+            if key_bytes > 0 {
+                if key_bytes > STRING_ARENA_SLAB_BYTES {
+                    oversized_bytes = oversized_bytes.saturating_add(key_bytes);
+                    oversized_count = oversized_count.saturating_add(1);
+                } else {
+                    regular_payload_bytes = regular_payload_bytes.saturating_add(key_bytes);
+                    regular_count = regular_count.saturating_add(1);
+                    max_regular_len = max_regular_len.max(key_bytes);
+                }
+            }
+            if has_extremum {
+                for lane in &src.extremum_lanes {
+                    owned_ext_bytes = owned_ext_bytes.saturating_add(lane[g].allocated_bytes());
+                }
+            }
+        }
+
+        let exact_payload_bytes = regular_payload_bytes.saturating_add(oversized_bytes);
+        let fresh_arena_bytes = StringArena::estimate_fresh_slab_bytes(
+            regular_payload_bytes,
+            regular_count,
+            max_regular_len,
+            oversized_bytes,
+            oversized_count,
+        );
+        let arena_bytes = self.keys.arena().allocated_bytes().max(fresh_arena_bytes);
+
+        let table_bytes = self
+            .keys
+            .table_allocated_bytes()
+            .max(GroupKeyTable::estimate_table_bytes(n));
+        let keys_bytes = self
+            .keys
+            .keys_capacity()
+            .max(n)
+            .saturating_mul(size_of::<GroupKey>());
+        let hashes_bytes = self
+            .keys
+            .hashes_capacity()
+            .max(n)
+            .saturating_mul(size_of::<u64>());
+        let count_bytes: usize = self
+            .count_lanes
+            .iter()
+            .map(|lane| lane.capacity().max(n).saturating_mul(size_of::<u64>()))
+            .sum();
+        let ext_bytes: usize = self
+            .extremum_lanes
+            .iter()
+            .map(|lane| {
+                lane.capacity()
+                    .max(n)
+                    .saturating_mul(size_of::<DeferredStringExtremum>())
+            })
+            .sum::<usize>()
+            .saturating_add(owned_ext_bytes);
+
+        let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
+        let needed_registry = DictRegistry::estimate_bytes(total_dicts);
+        let remap_scratch = if total_dicts > 0 || has_extremum {
+            total_dicts
+                .saturating_mul(size_of::<Option<u32>>())
+                .saturating_add(
+                    sources
+                        .len()
+                        .saturating_mul(size_of::<Option<Vec<Option<u32>>>>()),
+                )
+        } else {
+            0
+        };
+        let registry_bytes = self
+            .registry
+            .allocated_bytes()
+            .max(needed_registry)
+            .saturating_add(remap_scratch);
+
+        let total = table_bytes
+            .saturating_add(keys_bytes)
+            .saturating_add(hashes_bytes)
+            .saturating_add(count_bytes)
+            .saturating_add(ext_bytes)
+            .saturating_add(arena_bytes)
             .saturating_add(registry_bytes);
         Ok((total, exact_payload_bytes))
     }
@@ -986,6 +1162,7 @@ impl DictGroupAccumulator {
         source_field: &FieldRef,
         key_expr: Option<&Arc<dyn PhysicalExpr>>,
         work_diag: Option<&DictWorkDiagnosticCounts>,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
         let mut total_null_count = counter.null_count();
         let live_count = counter.live_code_count();
@@ -1004,6 +1181,11 @@ impl DictGroupAccumulator {
                 let mut valid_touched: Vec<u32> = Vec::with_capacity(live_count);
                 if dense {
                     for (idx, &cnt) in counter.counts().iter().enumerate() {
+                        if (idx & RADIX_CANCEL_POLL_MASK) == 0
+                            && cancel.is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
                         if cnt == 0 {
                             continue;
                         }
@@ -1015,7 +1197,12 @@ impl DictGroupAccumulator {
                         }
                     }
                 } else {
-                    for &code in counter.touched() {
+                    for (idx, &code) in counter.touched().iter().enumerate() {
+                        if (idx & RADIX_CANCEL_POLL_MASK) == 0
+                            && cancel.is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
                         if dict_slice.is_valid(code)? {
                             valid_touched.push(code);
                         } else {
@@ -1026,6 +1213,9 @@ impl DictGroupAccumulator {
                 }
 
                 if !valid_touched.is_empty() {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
                     let compact_batch =
                         build_live_codes_batch(&dict_slice, &valid_touched, source_field)?;
                     let evaluated = expr
@@ -1046,12 +1236,24 @@ impl DictGroupAccumulator {
                     // count fold.
                     let mut run_start = 0_usize;
                     while run_start < n {
+                        if (run_start & RADIX_CANCEL_POLL_MASK) == 0
+                            && cancel.is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
                         let first_code = valid_touched[run_start];
                         let mut run_count = counter.count_of(first_code);
                         let mut run_min_code = first_code;
                         let mut run_max_code = first_code;
                         let mut next_idx = run_start + 1;
                         while next_idx < n && arrow_values_equal(eval_ref, run_start, next_idx) {
+                            if (next_idx & RADIX_CANCEL_POLL_MASK) == 0
+                                && cancel.is_some_and(CancellationToken::is_cancelled)
+                            {
+                                return Err(DataFusionError::Execution(
+                                    "query cancelled".to_owned(),
+                                ));
+                            }
                             if next_idx + PREFETCH_AHEAD < n {
                                 prefetch_slice_element(&valid_touched, next_idx + PREFETCH_AHEAD);
                             }
@@ -1116,6 +1318,11 @@ impl DictGroupAccumulator {
                     let counts = counter.counts();
                     let active_len = counts.len();
                     for (idx, &cnt) in counts.iter().enumerate() {
+                        if (idx & RADIX_CANCEL_POLL_MASK) == 0
+                            && cancel.is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
                         if idx + PREFETCH_AHEAD < active_len {
                             prefetch_slice_element(counts, idx + PREFETCH_AHEAD);
                             if counts[idx + PREFETCH_AHEAD] > 0 {
@@ -1165,6 +1372,11 @@ impl DictGroupAccumulator {
                     let touched = counter.touched();
                     let tlen = touched.len();
                     for (i, &code) in touched.iter().enumerate() {
+                        if (i & RADIX_CANCEL_POLL_MASK) == 0
+                            && cancel.is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
                         if i + PREFETCH_AHEAD < tlen {
                             prefetch_slice_element(touched, i + PREFETCH_AHEAD);
                             dict_slice.prefetch_code(touched[i + PREFETCH_AHEAD]);
@@ -1711,13 +1923,7 @@ impl DictGroupAccumulator {
         let registry_bytes = if has_dicts {
             let total_dicts = self.registry.dicts().len();
             let max_referenced = total_dicts.min(w.saturating_mul(1 + self.extremum_lanes.len()));
-            let registry_cap = if max_referenced == 0 {
-                0
-            } else {
-                max_referenced.max(4).next_power_of_two()
-            };
-            registry_cap
-                .saturating_mul(size_of::<DictValuesSlice>())
+            DictRegistry::estimate_bytes(max_referenced)
                 .saturating_add(total_dicts.saturating_mul(size_of::<Option<u32>>()))
         } else {
             0
@@ -2675,7 +2881,7 @@ mod tests {
             DictGroupAggKind::CountStar,
             DictGroupAggKind::CountSameCol,
         ]);
-        acc.consume_live_codes(dict_slice, &counter, &source_field, None, None)
+        acc.consume_live_codes(dict_slice, &counter, &source_field, None, None, None)
             .expect("consume live codes");
 
         let schema = Arc::new(Schema::new(vec![
@@ -2747,7 +2953,14 @@ mod tests {
             DictGroupAggKind::CountSameCol,
         ]);
         expr_acc
-            .consume_live_codes(dict_slice2, &counter, &source_field, Some(&expr), None)
+            .consume_live_codes(
+                dict_slice2,
+                &counter,
+                &source_field,
+                Some(&expr),
+                None,
+                None,
+            )
             .expect("consume live codes with key_expr");
         let expr_batch = expr_acc
             .emit_batch(
@@ -2866,6 +3079,7 @@ mod tests {
                     },
                     &counter,
                     &source_field,
+                    None,
                     None,
                     None,
                 )
@@ -3147,7 +3361,7 @@ mod tests {
         })
         .expect("consume c0");
         let mut w0 = DictGroupAccumulator::new(&aggs);
-        w0.consume_live_codes(slice0.clone(), &c0, &source_field, None, None)
+        w0.consume_live_codes(slice0.clone(), &c0, &source_field, None, None, None)
             .expect("w0 consume");
         assert_eq!(
             w0.keys().arena().allocated_bytes(),
@@ -3170,7 +3384,7 @@ mod tests {
         })
         .expect("consume c1");
         let mut w1 = DictGroupAccumulator::new(&aggs);
-        w1.consume_live_codes(slice1.clone(), &c1, &source_field, None, None)
+        w1.consume_live_codes(slice1.clone(), &c1, &source_field, None, None, None)
             .expect("w1 consume");
         assert_eq!(
             w1.keys().arena().allocated_bytes(),
@@ -3281,6 +3495,31 @@ mod tests {
             .expect("StringArray");
         assert_eq!(emitted_str.value(0).as_bytes(), bytes_a);
         assert_eq!(emitted_str.value(1).as_bytes(), bytes_b);
+
+        // Mixed DictStr vs Str forced hash collisions:
+        // 1. Probing an existing DictStr with identical bytes as raw Str
+        //    coalesces without allocating StringArena bytes.
+        let (ga_raw, new_a_raw) = col_table.intern_bytes_with_hash(bytes_a, forced_hash, &col_reg);
+        assert!(!new_a_raw && ga_raw == ga);
+        assert_eq!(col_table.arena().allocated_bytes(), 0);
+        // 2. Probing an existing DictStr with DIFFERENT bytes sharing the same
+        //    forced hash inserts a distinct Str without coalescing.
+        let bytes_c = b"https://zero-copy.example.com/raw-fallback/colliding-distinct-string";
+        assert_eq!(&bytes_c[..4], &bytes_a[..4]);
+        let (gc, new_c) = col_table.intern_bytes_with_hash(bytes_c, forced_hash, &col_reg);
+        assert!(new_c && gc != ga && gc != gb);
+        // 3. Probing an existing Str with identical bytes as DictStr coalesces.
+        let dict_c_slice = DictValuesSlice::VarBinView {
+            values: VarBinViewArray::from_iter_nullable_str([Some(
+                std::str::from_utf8(bytes_c).expect("utf8"),
+            )]),
+            validity: Mask::new_true(1),
+        };
+        let slot_c = col_reg.register(dict_c_slice);
+        let (gc_dict, new_c_dict) =
+            col_table.intern_dict_str_with_hash_lazy(bytes_c, forced_hash, 0, &col_reg, || slot_c);
+        assert!(!new_c_dict && gc_dict == gc);
+        assert_eq!(col_table.len(), 3);
     }
 
     /// Non-cheatable proof (c): adaptive `front_light` chooses sparse vs dense
@@ -3397,7 +3636,14 @@ mod tests {
 
         let mut direct_acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
         direct_acc
-            .consume_live_codes(dict_slice.clone(), &counter, &source_field, None, None)
+            .consume_live_codes(
+                dict_slice.clone(),
+                &counter,
+                &source_field,
+                None,
+                None,
+                None,
+            )
             .expect("sparse flush");
         assert_eq!(direct_acc.walk_mode_counts(), (0, 1));
         counter.clear_touched();
@@ -3430,7 +3676,7 @@ mod tests {
         let expr: Arc<dyn PhysicalExpr> = Arc::new(Prefix22Expr);
         let mut derived_acc = DictGroupAccumulator::new(&aggs);
         derived_acc
-            .consume_live_codes(dict_slice, &counter, &source_field, Some(&expr), None)
+            .consume_live_codes(dict_slice, &counter, &source_field, Some(&expr), None, None)
             .expect("dense derived flush");
         assert_eq!(derived_acc.walk_mode_counts(), (1, 0));
         assert_eq!(

@@ -268,14 +268,13 @@ impl StringArena {
         let target_first = bytes.min(STRING_ARENA_SLAB_BYTES);
         if let Some(first) = self.chunks.first_mut() {
             if first.capacity() < target_first {
-                first.reserve_exact(target_first - first.capacity());
+                first.reserve_exact(target_first);
                 self.slab_capacity_bytes = first.capacity();
             }
         } else {
             let expected_chunks = bytes.div_ceil(STRING_ARENA_SLAB_BYTES).max(1);
             if self.chunks.capacity() < expected_chunks {
-                self.chunks
-                    .reserve_exact(expected_chunks - self.chunks.capacity());
+                self.chunks.reserve_exact(expected_chunks);
             }
             let first = Vec::with_capacity(target_first);
             self.slab_capacity_bytes = first.capacity();

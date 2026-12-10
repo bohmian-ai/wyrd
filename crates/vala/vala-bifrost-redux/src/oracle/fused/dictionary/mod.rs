@@ -60,6 +60,18 @@ struct BoundDict {
     dict_slice: DictValuesSlice,
 }
 
+/// Borrowed metadata and cancellation context for [`RetainedDictState::flush`].
+pub(crate) struct DictFlushCtx<'a> {
+    /// Arrow field metadata for the grouped source string/binary column.
+    pub(crate) source_field: &'a FieldRef,
+    /// Optional single-column `GROUP BY` transform rewritten to `Column(0)`.
+    pub(crate) key_expr: Option<&'a Arc<dyn PhysicalExpr>>,
+    /// Optional REQ-011 work-diagnostic counters.
+    pub(crate) work_diag: Option<&'a DictWorkDiagnosticCounts>,
+    /// Optional cooperative cancellation token polled during Pass-2 flush.
+    pub(crate) cancel: Option<&'a CancellationToken>,
+}
+
 /// Worker-owned dictionary counting state retained across consecutive spans
 /// and morsels sharing the same dictionary identity.
 ///
@@ -133,9 +145,7 @@ impl RetainedDictState {
         &mut self,
         acc: &mut DictGroupAccumulator,
         scratch: &CodeTileScratch,
-        source_field: &FieldRef,
-        key_expr: Option<&Arc<dyn PhysicalExpr>>,
-        work_diag: Option<&DictWorkDiagnosticCounts>,
+        ctx: &DictFlushCtx<'_>,
         reservation: &mut crate::oracle::fused::memory::FusedReservation,
     ) -> DataFusionResult<()> {
         if !self.counter.has_pending() {
@@ -147,7 +157,7 @@ impl RetainedDictState {
         };
         let live_len = self.counter.live_code_count();
         let reg_growth = acc.registry_growth_bytes(1);
-        let growth_headroom = if key_expr.is_some() {
+        let growth_headroom = if ctx.key_expr.is_some() {
             let payload_bytes = bound.dict_slice.payload_bytes();
             let expr_scratch = payload_bytes
                 .saturating_mul(2)
@@ -202,9 +212,10 @@ impl RetainedDictState {
         acc.consume_live_codes(
             bound.dict_slice.clone(),
             &self.counter,
-            source_field,
-            key_expr,
-            work_diag,
+            ctx.source_field,
+            ctx.key_expr,
+            ctx.work_diag,
+            ctx.cancel,
         )?;
         self.counter.clear_touched();
         #[cfg(test)]
@@ -557,9 +568,12 @@ pub(crate) fn consume_dict_scan_batch(
                                 scan_ctx.dict_state.flush(
                                     scan_ctx.acc,
                                     scan_ctx.scratch,
-                                    scan_ctx.source_field,
-                                    scan_ctx.key_expr,
-                                    scan_ctx.work_diag,
+                                    &DictFlushCtx {
+                                        source_field: scan_ctx.source_field,
+                                        key_expr: scan_ctx.key_expr,
+                                        work_diag: scan_ctx.work_diag,
+                                        cancel: scan_ctx.cancel,
+                                    },
                                     scan_ctx.reservation,
                                 )?;
                             }
@@ -579,9 +593,12 @@ pub(crate) fn consume_dict_scan_batch(
                                         scan_ctx.dict_state.flush(
                                             scan_ctx.acc,
                                             scan_ctx.scratch,
-                                            scan_ctx.source_field,
-                                            scan_ctx.key_expr,
-                                            scan_ctx.work_diag,
+                                            &DictFlushCtx {
+                                                source_field: scan_ctx.source_field,
+                                                key_expr: scan_ctx.key_expr,
+                                                work_diag: scan_ctx.work_diag,
+                                                cancel: scan_ctx.cancel,
+                                            },
                                             scan_ctx.reservation,
                                         )?;
                                     }
@@ -592,9 +609,12 @@ pub(crate) fn consume_dict_scan_batch(
                                     scan_ctx.dict_state.flush(
                                         scan_ctx.acc,
                                         scan_ctx.scratch,
-                                        scan_ctx.source_field,
-                                        scan_ctx.key_expr,
-                                        scan_ctx.work_diag,
+                                        &DictFlushCtx {
+                                            source_field: scan_ctx.source_field,
+                                            key_expr: scan_ctx.key_expr,
+                                            work_diag: scan_ctx.work_diag,
+                                            cancel: scan_ctx.cancel,
+                                        },
                                         scan_ctx.reservation,
                                     )?;
                                     let dict_len = dict_slice.len();
@@ -882,9 +902,12 @@ mod tests {
             .flush(
                 &mut acc,
                 &scratch,
-                &source_field,
-                None,
-                None,
+                &super::DictFlushCtx {
+                    source_field: &source_field,
+                    key_expr: None,
+                    work_diag: None,
+                    cancel: None,
+                },
                 &mut reservation,
             )
             .expect("final flush");

@@ -28,6 +28,15 @@ pub(crate) struct StringArena {
 }
 
 impl StringArena {
+    /// Pre-allocates an arena with capacity for `bytes` payload bytes.
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_capacity(bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(bytes),
+        }
+    }
+
     /// Appends `bytes` to the arena and returns its starting byte offset.
     ///
     /// # Panics
@@ -197,15 +206,11 @@ impl HashedStringKey {
         hasher.hash_bytes(bytes)
     }
 
-    /// Interns `bytes` into `arena` and caches its 64-bit hash.
+    /// Interns `bytes` into `arena` using a precomputed 64-bit `hash`.
     #[inline]
-    pub(crate) fn from_bytes(
-        bytes: &[u8],
-        arena: &mut StringArena,
-        hasher: &LocalByteHasher,
-    ) -> Self {
+    pub(crate) fn from_bytes_with_hash(bytes: &[u8], hash: u64, arena: &mut StringArena) -> Self {
         Self {
-            hash: Self::hash_bytes(bytes, hasher),
+            hash,
             key: CompactStringKey::from_bytes(bytes, arena),
         }
     }
@@ -223,6 +228,13 @@ impl HashedStringKey {
     #[must_use]
     pub(crate) const fn hash(self) -> u64 {
         self.hash
+    }
+
+    /// Returns the exact byte length of this string key.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn len(self) -> usize {
+        self.key.len()
     }
 
     /// Returns the exact bytes of this key.

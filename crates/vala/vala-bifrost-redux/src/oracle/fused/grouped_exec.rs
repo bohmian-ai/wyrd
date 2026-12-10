@@ -1,19 +1,26 @@
 //! [`FusedDictGroupExec`]: single-column string / dictionary-derived grouped
 //! aggregate operator over prepared Vortex code tiles.
 //!
-//! Each execution owns fresh [`DictGroupAccumulator`] state, reusable
-//! `<= 1,024`-code [`CodeTileScratch`], and a query-owned [`FusedReservation`].
+//! Executes across bounded parallel `MorselScheduler` + `tokio::task::JoinSet`
+//! workers (`W = target_partitions.max(1)`), where each worker owns its own
+//! [`DictGroupAccumulator`], [`RetainedDictState`] (`(cnt, touched)` retained
+//! across consecutive spans sharing the same dictionary identity), reusable
+//! `<= 1,024`-code [`CodeTileScratch`], and query-owned [`FusedReservation`].
+//! Large cross-worker merges run in parallel via radix partitioning on cached
+//! 64-bit hashes without re-hashing strings, and an optional `top_k_bound`
+//! selects winning groups before materializing output Arrow strings.
+//!
 //! When [`super::work_diagnostics_enabled`] is `false`, zero work-diagnostic
 //! counter state is allocated or registered on the operator's `MetricsSet`.
 
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
@@ -29,14 +36,17 @@ use datafusion::physical_plan::{
 use futures_util::StreamExt as _;
 use futures_util::stream;
 use object_store::ObjectStore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex::array::VortexSessionExecute as _;
 use vortex::encodings::fastlanes::PrimitiveTileScratch;
 use vortex_datafusion::VortexSource;
 
-use super::dictionary::countwalk::{DictGroupAccumulator, DictGroupAggKind};
+use super::dictionary::countwalk::{DictGroupAccumulator, DictGroupAggKind, DictTopKSpec};
 use super::dictionary::front_light::CodeTileScratch;
-use super::dictionary::{DictScanBatchCtx, DictWorkDiagnosticCounts, consume_dict_scan_batch};
+use super::dictionary::{
+    DictScanBatchCtx, DictWorkDiagnosticCounts, RetainedDictState, consume_dict_scan_batch,
+};
 use super::memory::FusedReservation;
 use super::scan::MIN_SCRATCH_RESERVATION_BYTES;
 use super::spec::AggregateOutputMode;
@@ -44,6 +54,28 @@ use super::{
     CODE_DOMAIN_ROWS_METRIC, DEFERRED_MATERIALIZATIONS_METRIC, FULL_STRING_FALLBACK_ROWS_METRIC,
     work_diagnostics_enabled,
 };
+use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
+
+/// Minimum total cross-worker group count required to trigger parallel
+/// radix-partitioned merging by cached 64-bit hash.
+const PARALLEL_MERGE_THRESHOLD: usize = 16_384;
+
+/// Execution-local test instrumentation attached to [`FusedDictGroupExec`] to
+/// prove deterministic worker overlap, exact bounded worker spawning, and
+/// in-flight cancellation settlement without global mutable state.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct DictExecTestHooks {
+    /// Optional barrier awaited by spawned workers after reserving scratch so
+    /// tests can deterministically prove true concurrent overlap or trigger
+    /// in-flight cancellation while sibling workers hold admitted memory.
+    pub(crate) worker_barrier: Option<Arc<tokio::sync::Barrier>>,
+    /// Exact number of workers spawned for this execution.
+    pub(crate) spawned_workers: Arc<AtomicUsize>,
+    /// Optional cancellation token injected directly into the execution for
+    /// in-flight cancellation settlement tests.
+    pub(crate) cancel_override: Option<CancellationToken>,
+}
 
 /// Immutable physical specification of one [`FusedDictGroupExec`].
 #[derive(Clone)]
@@ -76,13 +108,19 @@ pub(crate) struct FusedDictGroupSpec {
 /// Fused dictionary-domain grouped aggregate physical operator over
 /// [`VortexSource`].
 ///
-/// Drives Pass-1 prepared `<= 1,024`-code front-light counting, Pass-2
-/// live-code countwalk transforms (`LOWER`, `UPPER`, `CAST`, etc.), deferred
-/// `MIN`/`MAX` over sorted [`crate::storage::file_cache::FlatDict`]s, and
-/// cross-file value-identity merging (`64-bit hash + exact byte equality`).
+/// Drives bounded parallel `MorselScheduler` + `JoinSet` workers with
+/// worker-retained Pass-1 prepared `<= 1,024`-code front-light counting,
+/// Pass-2 live-code countwalk transforms (`LOWER`, `UPPER`, `CAST`, etc.),
+/// deferred `MIN`/`MAX` over sorted [`crate::storage::file_cache::FlatDict`]s,
+/// cached-hash cross-worker merging (radix-parallelized when large), and
+/// optional pre-materialization count Top-K selection.
 pub(crate) struct FusedDictGroupExec {
     /// Immutable physical specification for this grouped aggregate.
     spec: Arc<FusedDictGroupSpec>,
+    /// Optional typed count-descending Top-K contract pushed from an enclosing
+    /// `SortExec(ORDER BY count DESC, fetch = limit + offset)`. Applied ONLY
+    /// when `output_mode != Partial`.
+    top_k: Option<DictTopKSpec>,
     /// DataFusion physical plan properties.
     properties: Arc<PlanProperties>,
     /// Per-execution metrics registry.
@@ -91,6 +129,9 @@ pub(crate) struct FusedDictGroupExec {
     /// distributed Oracle worker so `datafusion-distributed` pre-order stage
     /// metric folding matches the serialized stage plan node count.
     metric_topology_child: Option<Arc<dyn ExecutionPlan>>,
+    /// Optional execution-local test hooks for concurrency and cancellation proofs.
+    #[cfg(test)]
+    test_hooks: Option<DictExecTestHooks>,
 }
 
 impl FusedDictGroupExec {
@@ -109,10 +150,40 @@ impl FusedDictGroupExec {
         ));
         Self {
             spec: Arc::new(spec),
+            top_k: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: None,
+            #[cfg(test)]
+            test_hooks: None,
         }
+    }
+
+    /// Configures an optional typed count-descending Top-K contract so [`Self`]
+    /// selects the winning `<= limit` groups in exact `(count DESC, key_tie_break)`
+    /// order before materializing output Arrow strings.
+    ///
+    /// Ignored when `output_mode == AggregateOutputMode::Partial`.
+    #[must_use]
+    pub(crate) fn with_top_k(mut self, top_k: Option<DictTopKSpec>) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    /// Returns the configured optional count-descending Top-K contract.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn top_k(&self) -> Option<DictTopKSpec> {
+        self.top_k
+    }
+
+    /// Attaches execution-local test hooks for deterministic worker-overlap and
+    /// cancellation-settlement proofs.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_test_hooks(mut self, hooks: DictExecTestHooks) -> Self {
+        self.test_hooks = Some(hooks);
+        self
     }
 
     /// Retains the original unexecuted child subtree solely to preserve the
@@ -147,12 +218,16 @@ impl FusedDictGroupExec {
         spec.file_scan_config.file_source =
             Arc::clone(&bound) as Arc<dyn datafusion::datasource::physical_plan::FileSource>;
         spec.vortex_source = bound;
-        Arc::new(Self {
+        let exec = Self {
             spec: Arc::new(spec),
+            top_k: None,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
-        })
+            #[cfg(test)]
+            test_hooks: self.test_hooks.clone(),
+        };
+        Arc::new(exec.with_top_k(self.top_k()))
     }
 }
 
@@ -164,6 +239,7 @@ impl Debug for FusedDictGroupExec {
             .field("has_key_expr", &self.spec.key_expr.is_some())
             .field("aggs", &self.spec.aggs.len())
             .field("has_filter", &self.spec.has_filter)
+            .field("top_k", &self.top_k)
             .finish_non_exhaustive()
     }
 }
@@ -178,7 +254,11 @@ impl DisplayAs for FusedDictGroupExec {
             self.spec.key_expr.is_some(),
             self.spec.aggs.len(),
             self.spec.has_filter,
-        )
+        )?;
+        if let Some(top_k) = self.top_k {
+            write!(f, ", top_k_limit={}", top_k.limit)?;
+        }
+        Ok(())
     }
 }
 
@@ -221,18 +301,24 @@ impl ExecutionPlan for FusedDictGroupExec {
         };
         Ok(Arc::new(Self {
             spec: Arc::clone(&self.spec),
+            top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child,
+            #[cfg(test)]
+            test_hooks: self.test_hooks.clone(),
         }))
     }
 
     fn reset_state(self: Arc<Self>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self {
             spec: Arc::clone(&self.spec),
+            top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
+            #[cfg(test)]
+            test_hooks: self.test_hooks.clone(),
         }))
     }
 
@@ -253,6 +339,9 @@ impl ExecutionPlan for FusedDictGroupExec {
         }
 
         let spec = Arc::clone(&self.spec);
+        let top_k = self.top_k;
+        #[cfg(test)]
+        let test_hooks = self.test_hooks.clone();
         let schema = Arc::clone(&spec.output_schema);
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let partition_filter =
@@ -271,115 +360,492 @@ impl ExecutionPlan for FusedDictGroupExec {
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
-            let batch = execute_dict_group_scan(spec, context, partition_filter, work_diag).await?;
-            baseline.record_output(batch.num_rows());
-            Ok(batch)
+            let batches = execute_dict_group_scan(
+                spec,
+                context,
+                partition_filter,
+                top_k,
+                work_diag,
+                #[cfg(test)]
+                test_hooks,
+            )
+            .await?;
+            let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            baseline.record_output(total_rows);
+            Ok(batches)
         };
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            stream::once(fut),
-        )))
+        let out_stream = stream::once(fut).flat_map(|res| match res {
+            Ok(batches) => stream::iter(batches.into_iter().map(Ok)).left_stream(),
+            Err(err) => stream::once(async move { Err(err) }).right_stream(),
+        });
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out_stream)))
     }
 }
 
-/// Scans one `(group_idx, file)` pair into a fresh [`DictGroupAccumulator`],
-/// holding a query-owned [`FusedReservation`] across the entire async read,
-/// decode, and accumulator handoff lifecycle.
-async fn scan_one_file(
+/// Aborts all remaining spawned tasks in `join_set` and awaits their
+/// completion so sibling futures and their [`FusedReservation`]s are destroyed
+/// before returning a terminal cancellation or execution error.
+async fn abort_and_drain_join_set<T: 'static>(join_set: &mut JoinSet<T>) {
+    join_set.abort_all();
+    while join_set.join_next().await.is_some() {}
+}
+
+/// Shared immutable context passed to each spawned [`run_morsel_worker`] task.
+struct MorselWorkerShared {
+    /// Work-stealing contiguous morsel scheduler.
+    scheduler: Arc<MorselScheduler>,
+    /// Immutable grouped-scan specification.
     spec: Arc<FusedDictGroupSpec>,
+    /// Object store backing the Vortex files.
     object_store: Arc<dyn ObjectStore>,
-    group_idx: usize,
-    file: PartitionedFile,
+    /// Optional cooperative cancellation token.
     cancel: Option<CancellationToken>,
+    /// Optional REQ-011 work-diagnostic counters.
     work_diag: Option<DictWorkDiagnosticCounts>,
+    /// Query memory pool for worker-local [`FusedReservation`].
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    /// Optional execution-local barrier for overlap and cancellation tests.
+    #[cfg(test)]
+    worker_barrier: Option<Arc<tokio::sync::Barrier>>,
+}
+
+/// Runs one pinned work-stealing morsel worker starting with its pre-claimed
+/// `seed_morsel`, draining contiguous morsels from `shared.scheduler` into a
+/// worker-local [`DictGroupAccumulator`] with [`RetainedDictState`] retained
+/// across consecutive spans and morsels sharing the same dictionary identity.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool rejects
+/// scratch, counter, or accumulator growth; [`DataFusionError::Execution`] if
+/// `shared.cancel` fires; or propagates any Vortex scan, decode, or expression
+/// error.
+async fn run_morsel_worker(
+    worker_idx: usize,
+    seed_morsel: Morsel,
+    shared: Arc<MorselWorkerShared>,
 ) -> DataFusionResult<(DictGroupAccumulator, FusedReservation)> {
-    let mut acc = DictGroupAccumulator::new(&spec.aggs);
+    let mut acc = DictGroupAccumulator::new(&shared.spec.aggs);
     let mut reservation =
-        FusedReservation::new(format!("FusedDictGroupExec[file:{group_idx}]"), &pool);
+        FusedReservation::new(format!("FusedDictGroupExec[w:{worker_idx}]"), &shared.pool);
     let required_scratch =
         size_of::<PrimitiveTileScratch<u32>>().max(MIN_SCRATCH_RESERVATION_BYTES);
     reservation.sync_exact(required_scratch.saturating_add(acc.allocated_bytes()))?;
     let mut scratch = CodeTileScratch::new_u32();
+    let mut dict_state = RetainedDictState::new();
 
-    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
-        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-    }
-
-    let open_fut = spec.vortex_source.open_scan_batches(
-        object_store,
-        &spec.file_scan_config,
-        group_idx,
-        file,
-    )?;
-
-    let mut batch_stream = match &cancel {
-        Some(token) => tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            res = open_fut => res?,
-        },
-        None => open_fut.await?,
-    };
-
-    let vx_session = spec.vortex_source.vortex_session().clone();
-    let mut ctx = vx_session.create_execution_ctx();
-
-    loop {
-        let next_item = match &cancel {
+    #[cfg(test)]
+    if let Some(barrier) = &shared.worker_barrier {
+        match &shared.cancel {
             Some(token) => tokio::select! {
                 biased;
                 () = token.cancelled() => {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
-                item = batch_stream.next() => item,
+                _ = barrier.wait() => {}
             },
-            None => batch_stream.next().await,
-        };
-        let Some(item) = next_item else {
-            break;
-        };
-        let batch = item?;
-        let mut scan_ctx = DictScanBatchCtx {
-            source_scan_col: spec.source_scan_col,
-            source_field: &spec.source_field,
-            key_expr: spec.key_expr.as_ref(),
-            acc: &mut acc,
-            scratch: &mut scratch,
-            ctx: &mut ctx,
-            cancel: cancel.as_ref(),
-            work_diag: work_diag.as_ref(),
-            reservation: &mut reservation,
-        };
-        consume_dict_scan_batch(batch, &mut scan_ctx)?;
-        reservation.sync_exact(
-            scratch
-                .reserved_bytes()
-                .saturating_add(acc.allocated_bytes()),
-        )?;
+            None => {
+                let _ = barrier.wait().await;
+            }
+        }
     }
 
+    let vx_session = shared.spec.vortex_source.vortex_session().clone();
+    let mut ctx = vx_session.create_execution_ctx();
+
+    let mut next_morsel: Option<Morsel> = Some(seed_morsel);
+    while let Some(morsel) = next_morsel {
+        if shared
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+
+        let open_fut = shared.spec.vortex_source.open_scan_batches(
+            Arc::clone(&shared.object_store),
+            &shared.spec.file_scan_config,
+            morsel.group_idx,
+            morsel.file,
+        )?;
+
+        let mut batch_stream = match &shared.cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                res = open_fut => res?,
+            },
+            None => open_fut.await?,
+        };
+
+        loop {
+            let next_item = match &shared.cancel {
+                Some(token) => tokio::select! {
+                    biased;
+                    () = token.cancelled() => {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    item = batch_stream.next() => item,
+                },
+                None => batch_stream.next().await,
+            };
+            let Some(item) = next_item else {
+                break;
+            };
+            let batch = item?;
+            let mut scan_ctx = DictScanBatchCtx {
+                source_scan_col: shared.spec.source_scan_col,
+                source_field: &shared.spec.source_field,
+                key_expr: shared.spec.key_expr.as_ref(),
+                acc: &mut acc,
+                scratch: &mut scratch,
+                dict_state: &mut dict_state,
+                ctx: &mut ctx,
+                cancel: shared.cancel.as_ref(),
+                work_diag: shared.work_diag.as_ref(),
+                reservation: &mut reservation,
+            };
+            consume_dict_scan_batch(batch, &mut scan_ctx)?;
+        }
+
+        next_morsel = shared.scheduler.next_for_worker(worker_idx);
+    }
+
+    // Flush the final retained dictionary counts into this worker's accumulator
+    // before releasing scratch and returning.
+    dict_state.flush(
+        &mut acc,
+        &scratch,
+        &shared.spec.source_field,
+        shared.spec.key_expr.as_ref(),
+        shared.work_diag.as_ref(),
+        &mut reservation,
+    )?;
+    dict_state.unbind();
+    drop(dict_state);
     drop(scratch);
     reservation.sync_exact(acc.allocated_bytes())?;
     Ok((acc, reservation))
 }
 
-/// Runs the dictionary-domain grouped scan across all files (or only
-/// `partition_filter`'s file group in `Partial` mode) and emits the result
-/// [`RecordBatch`].
+/// Builds a [`FileScanConfig`] restricted to `partition_filter`'s file group
+/// (preserving original `group_idx` positions via empty placeholder groups so
+/// `VortexSource::open_scan_batches` metrics stay aligned).
+fn filter_scan_config_for_partition(
+    base: &FileScanConfig,
+    partition_filter: Option<usize>,
+) -> FileScanConfig {
+    let Some(target_group) = partition_filter else {
+        return base.clone();
+    };
+    let mut cfg = base.clone();
+    cfg.file_groups = base
+        .file_groups
+        .iter()
+        .enumerate()
+        .map(|(idx, fg)| {
+            if idx == target_group {
+                fg.clone()
+            } else {
+                FileGroup::default()
+            }
+        })
+        .collect();
+    cfg
+}
+
+/// Execution context for [`merge_partials_parallel_radix`].
+struct RadixMergeCtx<'a> {
+    /// Immutable grouped-scan specification.
+    spec: &'a Arc<FusedDictGroupSpec>,
+    /// Configured parallel worker budget (`target_partitions`).
+    target_partitions: usize,
+    /// Optional count-descending Top-K contract.
+    top_k: Option<DictTopKSpec>,
+    /// Optional REQ-011 work-diagnostic counters.
+    work_diag: Option<&'a DictWorkDiagnosticCounts>,
+    /// Optional cooperative cancellation token.
+    cancel: Option<&'a CancellationToken>,
+    /// Query memory pool governing scatter and merge reservations.
+    pool: &'a Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    /// Optional barrier awaited by merge workers after admitting destination
+    /// memory so tests can trigger in-flight radix merge cancellation.
+    #[cfg(test)]
+    merge_barrier: Option<Arc<tokio::sync::Barrier>>,
+}
+
+/// Merges `partials` in parallel across radix partitions derived from the
+/// configured `ctx.target_partitions` worker budget, keyed by the top bits of
+/// each group's cached 64-bit hash without re-hashing strings.
+///
+/// Pre-admits both scatter bucket vectors and conservative per-partition
+/// destination memory budgets (buckets, keys, hashes, string payloads, group
+/// states, and dictionary remaps) against `ctx.pool` BEFORE allocating, and
+/// aborts plus drains all sibling merge tasks before returning on error or
+/// cancellation.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `ctx.pool` rejects
+/// scatter or destination radix merge pre-admission,
+/// [`DataFusionError::Execution`] on cancellation or worker join failure, or
+/// propagates any extremum/emission error.
+///
+/// # Panics
+///
+/// Panics if worker count or per-worker group count exceeds `u32::MAX`
+/// (unreachable in memory).
+async fn merge_partials_parallel_radix(
+    partials: Vec<(DictGroupAccumulator, FusedReservation)>,
+    ctx: RadixMergeCtx<'_>,
+) -> DataFusionResult<Vec<RecordBatch>> {
+    let spec = ctx.spec;
+    let target_partitions = ctx.target_partitions;
+    let top_k = ctx.top_k;
+    let work_diag = ctx.work_diag;
+    let cancel = ctx.cancel;
+    let pool = ctx.pool;
+    #[cfg(test)]
+    let merge_barrier = ctx.merge_barrier;
+    let num_parts = target_partitions.max(1).next_power_of_two();
+    let part_shift = if num_parts <= 1 {
+        0_u32
+    } else {
+        64 - num_parts.trailing_zeros()
+    };
+
+    // Count entries per radix partition first so scatter vectors are pre-admitted
+    // and allocated with exact capacity (zero uncharged growth).
+    let mut part_counts = vec![0_usize; num_parts];
+    let mut total_entries = 0_usize;
+    for (acc, _) in &partials {
+        total_entries = total_entries.saturating_add(acc.len());
+        for &hash in acc.keys().hashes() {
+            let p = if num_parts <= 1 {
+                0
+            } else {
+                usize::try_from(hash >> part_shift).unwrap_or(0)
+            };
+            part_counts[p] = part_counts[p].saturating_add(1);
+        }
+    }
+
+    let mut scatter_res = FusedReservation::new("FusedDictGroupExec[radix_scatter]", pool);
+    let scatter_bytes = total_entries
+        .saturating_mul(size_of::<(u32, u32)>())
+        .saturating_add(num_parts.saturating_mul(size_of::<Vec<(u32, u32)>>()));
+    scatter_res.sync_exact(scatter_bytes)?;
+
+    let mut source_accs: Vec<DictGroupAccumulator> = Vec::with_capacity(partials.len());
+    let mut source_reservations: Vec<FusedReservation> = Vec::with_capacity(partials.len());
+    let mut buckets: Vec<Vec<(u32, u32)>> =
+        part_counts.into_iter().map(Vec::with_capacity).collect();
+
+    for (src_idx, (acc, res)) in partials.into_iter().enumerate() {
+        let src_u32 = u32::try_from(src_idx).expect("worker index fits in u32");
+        for (grp_idx, &hash) in acc.keys().hashes().iter().enumerate() {
+            let p = if num_parts <= 1 {
+                0
+            } else {
+                usize::try_from(hash >> part_shift).unwrap_or(0)
+            };
+            let grp_u32 = u32::try_from(grp_idx).expect("group index fits in u32");
+            buckets[p].push((src_u32, grp_u32));
+        }
+        source_accs.push(acc);
+        source_reservations.push(res);
+    }
+
+    let sources = Arc::new(source_accs);
+    let non_empty_buckets: Vec<(usize, Vec<(u32, u32)>)> = buckets
+        .into_iter()
+        .enumerate()
+        .filter(|(_, b)| !b.is_empty())
+        .collect();
+    let total_tasks = non_empty_buckets.len();
+    if total_tasks == 0 {
+        return Ok(vec![RecordBatch::new_empty(Arc::clone(
+            &spec.output_schema,
+        ))]);
+    }
+
+    let merge_workers = target_partitions.max(1).min(total_tasks);
+    let shared_buckets = Arc::new(non_empty_buckets);
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let mut join_set: JoinSet<DataFusionResult<Vec<(DictGroupAccumulator, FusedReservation)>>> =
+        JoinSet::new();
+
+    for worker_idx in 0..merge_workers {
+        let sources_w = Arc::clone(&sources);
+        let buckets_w = Arc::clone(&shared_buckets);
+        let cursor_w = Arc::clone(&cursor);
+        let aggs_w = spec.aggs.clone();
+        let pool_w = Arc::clone(pool);
+        let cancel_w = cancel.cloned();
+        #[cfg(test)]
+        let merge_barrier_w = merge_barrier.clone();
+
+        join_set.spawn(async move {
+            let mut local_merged = Vec::new();
+            loop {
+                if cancel_w
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                let task_idx = cursor_w.fetch_add(1, Ordering::Relaxed);
+                if task_idx >= buckets_w.len() {
+                    break;
+                }
+                let (part_id, ref selected) = buckets_w[task_idx];
+                let mut part_res = FusedReservation::new(
+                    format!("FusedDictGroupExec[merge:{worker_idx}:{part_id}]"),
+                    &pool_w,
+                );
+                let required_dest =
+                    DictGroupAccumulator::estimate_radix_dest_bytes(&sources_w, selected, &aggs_w);
+                part_res.sync_exact(required_dest)?;
+                #[cfg(test)]
+                if let Some(ref barrier) = merge_barrier_w {
+                    match &cancel_w {
+                        Some(token) => tokio::select! {
+                            biased;
+                            () = token.cancelled() => {
+                                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                            }
+                            _ = barrier.wait() => {}
+                        },
+                        None => {
+                            let _ = barrier.wait().await;
+                        }
+                    }
+                }
+                let mut part_acc = DictGroupAccumulator::with_capacity(&aggs_w, selected.len());
+                part_acc.merge_selected_from(&sources_w, selected)?;
+                part_res.sync_exact(part_acc.allocated_bytes())?;
+                local_merged.push((part_acc, part_res));
+            }
+            Ok(local_merged)
+        });
+    }
+
+    let mut merged_parts: Vec<DictGroupAccumulator> = Vec::with_capacity(total_tasks);
+    let mut merged_reservations: Vec<FusedReservation> = Vec::with_capacity(total_tasks);
+    while let Some(joined) = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                abort_and_drain_join_set(&mut join_set).await;
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            res = join_set.join_next() => res,
+        },
+        None => join_set.join_next().await,
+    } {
+        let chunk = match joined {
+            Ok(Ok(chunk)) => chunk,
+            Ok(Err(err)) => {
+                abort_and_drain_join_set(&mut join_set).await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                abort_and_drain_join_set(&mut join_set).await;
+                return Err(DataFusionError::Execution(format!(
+                    "merge worker join error: {join_err}"
+                )));
+            }
+        };
+        for (acc, res) in chunk {
+            merged_parts.push(acc);
+            merged_reservations.push(res);
+        }
+    }
+
+    // Release scatter buckets, worker-local source accumulators, and their
+    // reservations now that all radix partitions are merged.
+    drop(shared_buckets);
+    drop(scatter_res);
+    drop(sources);
+    drop(source_reservations);
+
+    if spec.output_mode != AggregateOutputMode::Partial
+        && let Some(top_k_spec) = top_k
+        && merged_parts
+            .iter()
+            .find(|p| !p.is_empty())
+            .is_some_and(|p| p.supports_top_k(top_k_spec))
+    {
+        let batch = DictGroupAccumulator::emit_top_k_from_partitions(
+            &merged_parts,
+            &spec.output_schema,
+            &spec.key_output_type,
+            top_k_spec,
+            work_diag,
+        )?;
+        drop(merged_reservations);
+        return Ok(vec![batch]);
+    }
+
+    let mut out_batches = Vec::with_capacity(merged_parts.len());
+    for part in &merged_parts {
+        if !part.is_empty() {
+            out_batches.push(part.emit_batch(
+                &spec.output_schema,
+                &spec.key_output_type,
+                spec.output_mode,
+                None,
+                work_diag,
+            )?);
+        }
+    }
+    drop(merged_reservations);
+    if out_batches.is_empty() {
+        out_batches.push(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+    }
+    Ok(out_batches)
+}
+
+/// Runs the dictionary-domain grouped scan across bounded parallel
+/// `MorselScheduler` + `JoinSet` workers (`W = min(target_partitions, actual_morsels)`,
+/// restricted to `partition_filter`'s file group in `Partial` mode) and emits
+/// the result [`RecordBatch`]es.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on memory-pool refusal,
+/// [`DataFusionError::Execution`] on cancellation or worker join failure, or
+/// propagates any object-store, Vortex decoding, or emission error. All sibling
+/// workers are aborted and drained before returning any error.
+///
+/// # Panics
+///
+/// Panics if the single-partial branch invariant (`partials.len() == 1`) is
+/// violated (unreachable).
 async fn execute_dict_group_scan(
     spec: Arc<FusedDictGroupSpec>,
     context: Arc<TaskContext>,
     partition_filter: Option<usize>,
+    top_k: Option<DictTopKSpec>,
     work_diag: Option<DictWorkDiagnosticCounts>,
-) -> DataFusionResult<RecordBatch> {
+    #[cfg(test)] test_hooks: Option<DictExecTestHooks>,
+) -> DataFusionResult<Vec<RecordBatch>> {
     let pool = Arc::clone(context.memory_pool());
-    let attempt_cancel = crate::oracle::bindings::bindings_for_task(&context)
-        .ok()
-        .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()));
+    #[cfg(test)]
+    let cancel_override = test_hooks.as_ref().and_then(|h| h.cancel_override.clone());
+    #[cfg(not(test))]
+    let cancel_override: Option<CancellationToken> = None;
+
+    let attempt_cancel = cancel_override.or_else(|| {
+        crate::oracle::bindings::bindings_for_task(&context)
+            .ok()
+            .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()))
+    });
 
     crate::oracle::vortex_scan::bind_source_attempt_context(
         &spec.vortex_source,
@@ -387,76 +853,147 @@ async fn execute_dict_group_scan(
         Some(Arc::clone(&pool)),
     );
 
-    let files: Vec<(usize, PartitionedFile)> = spec
-        .file_scan_config
+    let filtered_config =
+        filter_scan_config_for_partition(&spec.file_scan_config, partition_filter);
+    let total_files: usize = filtered_config
         .file_groups
         .iter()
-        .enumerate()
-        .filter(|(group_idx, _)| partition_filter.is_none_or(|p| p == *group_idx))
-        .flat_map(|(group_idx, group)| {
-            group
-                .files()
-                .iter()
-                .cloned()
-                .map(move |file| (group_idx, file))
-        })
-        .collect();
-
-    if files.is_empty() {
-        return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+        .map(|fg| fg.files().len())
+        .sum();
+    if total_files == 0 {
+        return Ok(vec![RecordBatch::new_empty(Arc::clone(
+            &spec.output_schema,
+        ))]);
     }
 
     let object_store = context
         .runtime_env()
         .object_store(&spec.file_scan_config.object_store_url)?;
 
-    if files.len() == 1 {
-        let (group_idx, file) = files
+    let target_partitions = context.session_config().target_partitions().max(1);
+    let scheduler = Arc::new(MorselScheduler::new(&filtered_config, target_partitions));
+
+    // Pre-claim up to `target_partitions` seed morsels BEFORE spawning so we
+    // spawn exactly `W = min(target_partitions.max(1), actual_morsels)` workers
+    // with zero idle tasks and zero startup race between workers.
+    let mut seeds: Vec<(usize, Morsel)> = Vec::with_capacity(target_partitions);
+    for worker_idx in 0..target_partitions {
+        if let Some(morsel) = scheduler.next_for_worker(worker_idx) {
+            seeds.push((worker_idx, morsel));
+        }
+    }
+    if seeds.is_empty() {
+        return Ok(vec![RecordBatch::new_empty(Arc::clone(
+            &spec.output_schema,
+        ))]);
+    }
+
+    #[cfg(test)]
+    if let Some(ref hooks) = test_hooks {
+        hooks.spawned_workers.store(seeds.len(), Ordering::Relaxed);
+    }
+
+    let worker_count = seeds.len();
+    let shared_worker = Arc::new(MorselWorkerShared {
+        scheduler: Arc::clone(&scheduler),
+        spec: Arc::clone(&spec),
+        object_store: Arc::clone(&object_store),
+        cancel: attempt_cancel.clone(),
+        work_diag: work_diag.clone(),
+        pool: Arc::clone(&pool),
+        #[cfg(test)]
+        worker_barrier: test_hooks.as_ref().and_then(|h| h.worker_barrier.clone()),
+    });
+    let mut join_set: JoinSet<DataFusionResult<(DictGroupAccumulator, FusedReservation)>> =
+        JoinSet::new();
+    for (worker_idx, seed_morsel) in seeds {
+        join_set.spawn(run_morsel_worker(
+            worker_idx,
+            seed_morsel,
+            Arc::clone(&shared_worker),
+        ));
+    }
+
+    let mut partials: Vec<(DictGroupAccumulator, FusedReservation)> =
+        Vec::with_capacity(worker_count);
+    while let Some(joined) = match &attempt_cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                abort_and_drain_join_set(&mut join_set).await;
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            res = join_set.join_next() => res,
+        },
+        None => join_set.join_next().await,
+    } {
+        let (acc, res) = match joined {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                abort_and_drain_join_set(&mut join_set).await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                abort_and_drain_join_set(&mut join_set).await;
+                return Err(DataFusionError::Execution(format!(
+                    "morsel worker join error: {join_err}"
+                )));
+            }
+        };
+        if !acc.is_empty() {
+            partials.push((acc, res));
+        }
+    }
+
+    if partials.is_empty() {
+        return Ok(vec![RecordBatch::new_empty(Arc::clone(
+            &spec.output_schema,
+        ))]);
+    }
+
+    if partials.len() == 1 {
+        let (acc, _res) = partials
             .into_iter()
             .next()
-            .expect("single-file branch has one element");
-        let (acc, _acc_reservation) = scan_one_file(
-            Arc::clone(&spec),
-            object_store,
-            group_idx,
-            file,
-            attempt_cancel,
-            work_diag.clone(),
-            pool,
-        )
-        .await?;
-        return acc.emit_batch(
+            .expect("single partial branch has one element");
+        let batch = acc.emit_batch(
             &spec.output_schema,
             &spec.key_output_type,
             spec.output_mode,
+            top_k,
             work_diag.as_ref(),
-        );
+        )?;
+        return Ok(vec![batch]);
     }
 
-    let concurrency = context
-        .session_config()
-        .target_partitions()
-        .max(1)
-        .min(files.len());
-    let mut final_acc = DictGroupAccumulator::new(&spec.aggs);
-    let mut final_reservation = FusedReservation::new("FusedDictGroupExec[final]", &pool);
-    final_reservation.sync_exact(final_acc.allocated_bytes())?;
-
-    let mut tasks = stream::iter(files.into_iter().map(|(group_idx, file)| {
-        scan_one_file(
-            Arc::clone(&spec),
-            Arc::clone(&object_store),
-            group_idx,
-            file,
-            attempt_cancel.clone(),
-            work_diag.clone(),
-            Arc::clone(&pool),
+    let total_groups: usize = partials.iter().map(|(a, _)| a.len()).sum();
+    if total_groups >= PARALLEL_MERGE_THRESHOLD && target_partitions > 1 {
+        return merge_partials_parallel_radix(
+            partials,
+            RadixMergeCtx {
+                spec: &spec,
+                target_partitions,
+                top_k,
+                work_diag: work_diag.as_ref(),
+                cancel: attempt_cancel.as_ref(),
+                pool: &pool,
+                #[cfg(test)]
+                merge_barrier: None,
+            },
         )
-    }))
-    .buffer_unordered(concurrency);
+        .await;
+    }
 
-    while let Some(res) = tasks.next().await {
-        let (partial, partial_reservation) = res?;
+    // Sequential cached-hash merge into the largest partial accumulator to
+    // minimize string arena copies.
+    let largest_idx = partials
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (a, _))| a.len())
+        .map_or(0, |(idx, _)| idx);
+    let (mut final_acc, mut final_reservation) = partials.swap_remove(largest_idx);
+
+    for (partial, partial_reservation) in partials {
         let merge_budget = final_acc
             .allocated_bytes()
             .saturating_add(partial.allocated_bytes());
@@ -466,10 +1003,603 @@ async fn execute_dict_group_scan(
         final_reservation.sync_exact(final_acc.allocated_bytes())?;
     }
 
-    final_acc.emit_batch(
+    let batch = final_acc.emit_batch(
         &spec.output_schema,
         &spec.key_output_type,
         spec.output_mode,
+        top_k,
         work_diag.as_ref(),
-    )
+    )?;
+    Ok(vec![batch])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use arrow::array::{Array as _, Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use arrow::record_batch::RecordBatch;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::object_store::ObjectStoreUrl;
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{ObjectStore, ObjectStoreExt as _};
+    use tokio::sync::Barrier;
+    use tokio_util::sync::CancellationToken;
+    use vortex::arrow::ArrowSessionExt as _;
+    use vortex::file::WriteOptionsSessionExt as _;
+    use vortex::session::VortexSession;
+    use vortex_datafusion::VortexSource;
+
+    use super::{
+        DictExecTestHooks, FusedDictGroupExec, FusedDictGroupSpec, RadixMergeCtx,
+        merge_partials_parallel_radix,
+    };
+    use crate::oracle::fused::dictionary::countwalk::{
+        DictGroupAccumulator, DictGroupAggKind, DictTopKSpec,
+    };
+    use crate::oracle::fused::memory::FusedReservation;
+    use crate::oracle::fused::spec::AggregateOutputMode;
+
+    /// Writes `num_files` dictionary-friendly Vortex files into an in-memory
+    /// object store and returns `(store, file_groups, table_schema, session)`.
+    async fn build_multi_file_vortex_fixture(
+        num_files: usize,
+        rows_per_file: usize,
+        distinct_urls: usize,
+    ) -> (
+        Arc<dyn ObjectStore>,
+        Vec<FileGroup>,
+        SchemaRef,
+        VortexSession,
+    ) {
+        let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let mut file_groups = Vec::with_capacity(num_files);
+
+        for file_idx in 0..num_files {
+            let mut vals: Vec<Option<String>> = Vec::with_capacity(rows_per_file);
+            for r in 0..rows_per_file {
+                if distinct_urls <= 100 && r % 50 == 0 {
+                    vals.push(None);
+                } else {
+                    let key_id = if distinct_urls <= 100 && r % 5 == 0 {
+                        r % 4
+                    } else if distinct_urls <= 100 {
+                        (file_idx * 7 + r) % distinct_urls
+                    } else {
+                        (file_idx * rows_per_file + r) % distinct_urls
+                    };
+                    vals.push(Some(format!(
+                        "https://example.com/vortex/dict/group/long-payload-segment/{key_id:06}"
+                    )));
+                }
+            }
+            let arr = Arc::new(StringArray::from(vals));
+            let rb = RecordBatch::try_new(Arc::clone(&schema), vec![arr]).expect("record batch");
+            let vx_arr = session
+                .arrow()
+                .from_arrow_record_batch(rb, &schema)
+                .expect("from arrow");
+            let mut buf = Vec::new();
+            session
+                .write_options()
+                .write(&mut buf, vx_arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            let path = format!("part-{file_idx}.vortex");
+            let size = u64::try_from(buf.len()).expect("size fits u64");
+            store
+                .put(
+                    &ObjectPath::from(path.as_str()),
+                    bytes::Bytes::from(buf).into(),
+                )
+                .await
+                .expect("put file");
+            file_groups.push(FileGroup::new(vec![PartitionedFile::new(path, size)]));
+        }
+
+        (store, file_groups, schema, session)
+    }
+
+    /// Builds a [`FusedDictGroupSpec`] over `file_groups` for unit tests.
+    fn make_spec(
+        table_schema: &SchemaRef,
+        file_groups: Vec<FileGroup>,
+        session: &VortexSession,
+        output_mode: AggregateOutputMode,
+    ) -> FusedDictGroupSpec {
+        let url = ObjectStoreUrl::parse("memory://test").expect("url");
+        let source = Arc::new(VortexSource::new(
+            datafusion_datasource::TableSchema::from(Arc::clone(table_schema)),
+            session.clone(),
+        ));
+        let fsc = FileScanConfigBuilder::new(url, Arc::clone(&source) as Arc<_>)
+            .with_file_groups(file_groups)
+            .build();
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8, true),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        FusedDictGroupSpec {
+            file_scan_config: fsc,
+            vortex_source: source,
+            source_scan_col: 0,
+            source_field: Arc::clone(&table_schema.fields()[0]),
+            key_expr: None,
+            key_output_type: DataType::Utf8,
+            aggs: vec![DictGroupAggKind::CountStar],
+            output_mode,
+            output_schema: out_schema,
+            has_filter: false,
+        }
+    }
+
+    /// Builds a [`FusedDictGroupExec`] with optional `top_k` for unit tests.
+    fn make_exec(
+        table_schema: &SchemaRef,
+        file_groups: Vec<FileGroup>,
+        session: &VortexSession,
+        output_mode: AggregateOutputMode,
+        top_k: Option<DictTopKSpec>,
+    ) -> FusedDictGroupExec {
+        FusedDictGroupExec::from_spec(make_spec(table_schema, file_groups, session, output_mode))
+            .with_top_k(top_k)
+    }
+
+    /// Collects emitted `(key, count)` batches into an order-independent map.
+    fn batches_to_map(batches: &[RecordBatch]) -> BTreeMap<Option<String>, i64> {
+        let mut out = BTreeMap::new();
+        for batch in batches {
+            let keys = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("keys");
+            let counts = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("counts");
+            for r in 0..batch.num_rows() {
+                let k = (!keys.is_null(r)).then(|| keys.value(r).to_owned());
+                *out.entry(k).or_insert(0) += counts.value(r);
+            }
+        }
+        out
+    }
+
+    /// Class B proof: live multi-worker execution across widths W = 1, 2, 4
+    /// produces identical results, proves deterministic concurrent overlap via
+    /// an execution-local barrier (`Barrier::new(2)`), and proves exact
+    /// morsel-based worker bounding (`W = 1` on a single-morsel file even when
+    /// `target_partitions = 4`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_morsel_workers_width_invariance_and_concurrency() {
+        let (store, file_groups, schema, session) =
+            build_multi_file_vortex_fixture(4, 2_000, 40).await;
+        let url = ObjectStoreUrl::parse("memory://test").expect("url");
+
+        let mut baseline_map: Option<BTreeMap<Option<String>, i64>> = None;
+
+        for width in [1_usize, 2, 4] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let rt = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build_arc()
+                .expect("runtime");
+            rt.register_object_store(url.as_ref(), Arc::clone(&store));
+            let ctx = SessionContext::new_with_config_rt(
+                SessionConfig::new().with_target_partitions(width),
+                rt,
+            );
+            let hooks = DictExecTestHooks {
+                worker_barrier: (width == 2).then(|| Arc::new(Barrier::new(2))),
+                ..DictExecTestHooks::default()
+            };
+            let exec = Arc::new(
+                make_exec(
+                    &schema,
+                    file_groups.clone(),
+                    &session,
+                    AggregateOutputMode::Single,
+                    None,
+                )
+                .with_test_hooks(hooks.clone()),
+            );
+            let batches =
+                tokio::time::timeout(Duration::from_secs(5), collect(exec, ctx.task_ctx()))
+                    .await
+                    .expect("workers must overlap concurrently without deadlock")
+                    .expect("collect");
+            assert_eq!(hooks.spawned_workers.load(Ordering::Relaxed), width);
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "all governed memory must be released after completion"
+            );
+
+            let map = batches_to_map(&batches);
+            assert_eq!(map.values().sum::<i64>(), 8_000);
+            if let Some(ref expected) = baseline_map {
+                assert_eq!(&map, expected, "output must be invariant across W={width}");
+            } else {
+                baseline_map = Some(map);
+            }
+        }
+
+        // Single small file (1 morsel) with target_partitions = 4 MUST spawn
+        // exactly W = 1 worker (zero idle workers).
+        let (store1, fg1, schema1, session1) = build_multi_file_vortex_fixture(1, 200, 10).await;
+        let rt1 = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)))
+            .build_arc()
+            .expect("runtime");
+        rt1.register_object_store(url.as_ref(), store1);
+        let ctx1 =
+            SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(4), rt1);
+        let hooks1 = DictExecTestHooks::default();
+        let exec1 = Arc::new(
+            make_exec(&schema1, fg1, &session1, AggregateOutputMode::Single, None)
+                .with_test_hooks(hooks1.clone()),
+        );
+        let _ = collect(exec1, ctx1.task_ctx())
+            .await
+            .expect("collect 1-morsel");
+        assert_eq!(
+            hooks1.spawned_workers.load(Ordering::Relaxed),
+            1,
+            "1-morsel scan must spawn exactly W = 1 worker, not target_partitions"
+        );
+    }
+
+    /// Class A + C proof: typed `DictTopKSpec` emits and materializes ONLY
+    /// `<= limit + offset` string rows in `Single` mode, and NEVER prunes
+    /// groups in `Partial` mode.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn top_k_bound_limits_emitted_rows_in_single_and_preserves_all_in_partial() {
+        let (store, file_groups, schema, session) =
+            build_multi_file_vortex_fixture(4, 1_000, 40).await;
+        let url = ObjectStoreUrl::parse("memory://test").expect("url");
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)))
+            .build_arc()
+            .expect("runtime");
+        rt.register_object_store(url.as_ref(), Arc::clone(&store));
+        let ctx =
+            SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(4), rt);
+
+        let full_exec = Arc::new(make_exec(
+            &schema,
+            file_groups.clone(),
+            &session,
+            AggregateOutputMode::Single,
+            None,
+        ));
+        let full_map = batches_to_map(&collect(full_exec, ctx.task_ctx()).await.expect("full"));
+        assert_eq!(full_map.len(), 41); // 40 URLs + NULL
+
+        let top_k = DictTopKSpec {
+            limit: 12,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        };
+        let top_exec = Arc::new(make_exec(
+            &schema,
+            file_groups.clone(),
+            &session,
+            AggregateOutputMode::Single,
+            Some(top_k),
+        ));
+        assert_eq!(top_exec.top_k(), Some(top_k));
+        let top_batches = collect(top_exec, ctx.task_ctx()).await.expect("top-k");
+        let emitted_rows: usize = top_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(emitted_rows, 12);
+        let key_col = top_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("keys");
+        let expected_bytes: usize = (0..key_col.len()).map(|i| key_col.value(i).len()).sum();
+        assert_eq!(key_col.value_data().len(), expected_bytes);
+
+        // Verify Partial mode preserves all groups across its partitions.
+        let partial_exec = Arc::new(make_exec(
+            &schema,
+            file_groups,
+            &session,
+            AggregateOutputMode::Partial,
+            Some(top_k),
+        ));
+        let partial_batches = collect(partial_exec, ctx.task_ctx())
+            .await
+            .expect("partial");
+        let partial_map = batches_to_map(&partial_batches);
+        assert_eq!(partial_map, full_map);
+    }
+
+    /// Class C + D proof: exercises the production `>= 16_384`-group parallel
+    /// radix merge path end-to-end (full emission + Top-K pre-materialization),
+    /// radix merge OOM pre-admission refusal, and in-flight worker cancellation
+    /// settling all sibling reservations to `0`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn high_cardinality_radix_merge_success_oom_and_cancellation() {
+        // 1. High-cardinality (>= 16_384 groups) parallel radix merge success + Top-K.
+        let (store, file_groups, schema, session) =
+            build_multi_file_vortex_fixture(2, 10_000, 20_000).await;
+        let url = ObjectStoreUrl::parse("memory://test").expect("url");
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("runtime");
+        rt.register_object_store(url.as_ref(), Arc::clone(&store));
+        let ctx =
+            SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), rt);
+
+        let full_exec = Arc::new(make_exec(
+            &schema,
+            file_groups.clone(),
+            &session,
+            AggregateOutputMode::Single,
+            None,
+        ));
+        let full_batches = collect(full_exec, ctx.task_ctx())
+            .await
+            .expect("radix full");
+        let full_map = batches_to_map(&full_batches);
+        assert_eq!(full_map.len(), 20_000);
+        assert_eq!(pool.reserved(), 0);
+
+        let top_k = DictTopKSpec {
+            limit: 15,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        };
+        let top_exec = Arc::new(make_exec(
+            &schema,
+            file_groups.clone(),
+            &session,
+            AggregateOutputMode::Single,
+            Some(top_k),
+        ));
+        let top_batches = collect(top_exec, ctx.task_ctx())
+            .await
+            .expect("radix top-k");
+        let top_rows: usize = top_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(top_rows, 15);
+        let top_key_col = top_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("keys");
+        let expected_bytes: usize = (0..top_key_col.len())
+            .map(|i| top_key_col.value(i).len())
+            .sum();
+        assert_eq!(top_key_col.value_data().len(), expected_bytes);
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. Radix merge OOM pre-admission refusal settles all reservations to 0.
+        let spec = Arc::new(make_spec(
+            &schema,
+            file_groups.clone(),
+            &session,
+            AggregateOutputMode::Single,
+        ));
+        let source_field = Arc::clone(&schema.fields()[0]);
+        let build_partial = |offset: usize, mem_pool: &Arc<dyn MemoryPool>| {
+            let vals: Vec<String> = (offset..offset + 10_000)
+                .map(|i| format!("https://example.com/radix/oom/very-long-url-payload/{i:06}"))
+                .collect();
+            let arr: arrow::array::ArrayRef = Arc::new(StringArray::from(vals));
+            let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+            acc.consume_fallback_arrow(&arr, None, &source_field, None, None)
+                .expect("consume");
+            let mut res = FusedReservation::new("test-radix-src", mem_pool);
+            res.sync_exact(acc.allocated_bytes()).expect("admit src");
+            (acc, res)
+        };
+        let tight_radix_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+        let p0 = build_partial(0, &tight_radix_pool);
+        let p1 = build_partial(10_000, &tight_radix_pool);
+        let src_bytes = tight_radix_pool.reserved();
+        assert!(src_bytes > 0);
+        // Size `oom_pool` so BOTH sources AND the ~160 KiB scatter buffer are
+        // admitted, forcing refusal inside a destination merge worker's
+        // `part_res.sync_exact(required_dest)` pre-admission check.
+        let scatter_bytes = 20_000_usize
+            .saturating_mul(size_of::<(u32, u32)>())
+            .saturating_add(2_usize.saturating_mul(size_of::<Vec<(u32, u32)>>()));
+        let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(
+            src_bytes
+                .saturating_add(scatter_bytes)
+                .saturating_add(64 * 1024),
+        ));
+        let oom_p0 = build_partial(0, &oom_pool);
+        let oom_p1 = build_partial(10_000, &oom_pool);
+        drop((p0, p1));
+        assert_eq!(tight_radix_pool.reserved(), 0);
+
+        let radix_err = merge_partials_parallel_radix(
+            vec![oom_p0, oom_p1],
+            RadixMergeCtx {
+                spec: &spec,
+                target_partitions: 2,
+                top_k: None,
+                work_diag: None,
+                cancel: None,
+                pool: &oom_pool,
+                merge_barrier: None,
+            },
+        )
+        .await
+        .expect_err("radix merge destination pre-admission must reject under tight memory pool");
+        assert!(
+            matches!(radix_err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted from radix merge worker, got {radix_err:?}"
+        );
+        assert_eq!(
+            oom_pool.reserved(),
+            0,
+            "radix merge OOM must settle all reservations to 0"
+        );
+
+        // 2b. In-flight radix merge cancellation while merge workers hold
+        // admitted destination reservations aborts and drains all merge workers
+        // so `reserved() == 0` immediately upon return.
+        let radix_cancel_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+        let rc_p0 = build_partial(0, &radix_cancel_pool);
+        let rc_p1 = build_partial(10_000, &radix_cancel_pool);
+        let pre_merge_bytes = radix_cancel_pool.reserved().saturating_add(scatter_bytes);
+        let radix_cancel_token = CancellationToken::new();
+        let radix_merge_barrier = Arc::new(Barrier::new(3));
+        let spec_rc = Arc::clone(&spec);
+        let pool_rc = Arc::clone(&radix_cancel_pool);
+        let token_rc = radix_cancel_token.clone();
+        let barrier_rc = Arc::clone(&radix_merge_barrier);
+        let radix_handle = tokio::spawn(async move {
+            merge_partials_parallel_radix(
+                vec![rc_p0, rc_p1],
+                RadixMergeCtx {
+                    spec: &spec_rc,
+                    target_partitions: 2,
+                    top_k: None,
+                    work_diag: None,
+                    cancel: Some(&token_rc),
+                    pool: &pool_rc,
+                    merge_barrier: Some(barrier_rc),
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while radix_cancel_pool.reserved() <= pre_merge_bytes {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("merge workers should admit destination reservations");
+        radix_cancel_token.cancel();
+        let rc_err = radix_handle
+            .await
+            .expect("join")
+            .expect_err("cancelled radix merge must return error");
+        assert!(
+            matches!(rc_err, DataFusionError::Execution(ref msg) if msg.contains("cancelled")),
+            "expected radix merge cancellation error, got {rc_err:?}"
+        );
+        assert_eq!(
+            radix_cancel_pool.reserved(),
+            0,
+            "cancelled radix merge must drain all merge workers and settle to 0"
+        );
+
+        // 3. In-flight cancellation while sibling workers hold admitted memory
+        // aborts and drains all siblings so reserved() == 0 on return.
+        let cancel_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let cancel_rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&cancel_pool))
+            .build_arc()
+            .expect("runtime");
+        cancel_rt.register_object_store(url.as_ref(), store);
+        let cancel_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            cancel_rt,
+        );
+        let cancel_token = CancellationToken::new();
+        let cancel_barrier = Arc::new(Barrier::new(3));
+        let hooks = DictExecTestHooks {
+            worker_barrier: Some(Arc::clone(&cancel_barrier)),
+            cancel_override: Some(cancel_token.clone()),
+            ..DictExecTestHooks::default()
+        };
+        let cancel_exec = Arc::new(
+            make_exec(
+                &schema,
+                file_groups,
+                &session,
+                AggregateOutputMode::Single,
+                None,
+            )
+            .with_test_hooks(hooks),
+        );
+        let task_ctx = cancel_ctx.task_ctx();
+        let handle = tokio::spawn(async move { collect(cancel_exec, task_ctx).await });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cancel_pool.reserved() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("workers should admit memory");
+        assert!(cancel_pool.reserved() > 0);
+
+        cancel_token.cancel();
+        let cancel_err = handle
+            .await
+            .expect("join")
+            .expect_err("cancelled execution must return error");
+        assert!(
+            matches!(cancel_err, DataFusionError::Execution(ref msg) if msg.contains("cancelled")),
+            "expected cancellation error, got {cancel_err:?}"
+        );
+        assert_eq!(
+            cancel_pool.reserved(),
+            0,
+            "all sibling worker reservations must settle to 0 before cancellation returns"
+        );
+    }
+
+    /// Class D proof: tight `MemoryPool` rejects execution with
+    /// `ResourcesExhausted` BEFORE allocating scratch/accumulators and settles
+    /// reserved bytes back to `0`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tight_memory_pool_rejects_before_allocation_and_releases_to_zero() {
+        let (store, file_groups, schema, session) =
+            build_multi_file_vortex_fixture(2, 500, 40).await;
+        let url = ObjectStoreUrl::parse("memory://test").expect("url");
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256));
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&tight_pool))
+            .build_arc()
+            .expect("runtime");
+        rt.register_object_store(url.as_ref(), store);
+        let ctx =
+            SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), rt);
+        let exec = Arc::new(make_exec(
+            &schema,
+            file_groups,
+            &session,
+            AggregateOutputMode::Single,
+            None,
+        ));
+
+        let err = collect(exec, ctx.task_ctx())
+            .await
+            .expect_err("tight memory pool must reject before allocation");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "tight pool reservation must settle to 0 after failure"
+        );
+    }
 }

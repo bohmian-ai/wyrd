@@ -9,6 +9,7 @@
 
 pub(crate) mod strings;
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -164,6 +165,69 @@ impl GroupKey {
             _ => false,
         }
     }
+
+    /// Returns the out-of-line [`StringArena`] payload bytes required if this
+    /// key is copied into another [`GroupKeyTable`] (`0` for inline strings
+    /// `<= 12` bytes and all scalar/null keys).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn out_of_line_bytes(self) -> usize {
+        match self {
+            Self::Str(s) if s.len() > INLINE_STR_MAX => s.len(),
+            _ => 0,
+        }
+    }
+
+    /// Compares `self` (backed by `arena_a`) against `other` (backed by
+    /// `arena_b`) honoring exact `(descending, nulls_first)` SQL sort order
+    /// without heap allocation.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cmp_cross_arena_with_order(
+        self,
+        arena_a: &StringArena,
+        other: Self,
+        arena_b: &StringArena,
+        descending: bool,
+        nulls_first: bool,
+    ) -> Ordering {
+        let ord = match (self, other) {
+            (Self::Null, Self::Null) => return Ordering::Equal,
+            (Self::Null, _) => {
+                return if nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+            (_, Self::Null) => {
+                return if nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+            (Self::Str(a), Self::Str(b)) => {
+                let mut buf_a = [0u8; INLINE_STR_MAX];
+                let mut buf_b = [0u8; INLINE_STR_MAX];
+                a.as_bytes(arena_a, &mut buf_a)
+                    .cmp(b.as_bytes(arena_b, &mut buf_b))
+            }
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(&b),
+            (Self::Int8(a), Self::Int8(b)) => a.cmp(&b),
+            (Self::Int16(a), Self::Int16(b)) => a.cmp(&b),
+            (Self::Int32(a), Self::Int32(b)) => a.cmp(&b),
+            (Self::Int64(a), Self::Int64(b)) => a.cmp(&b),
+            (Self::UInt8(a), Self::UInt8(b)) => a.cmp(&b),
+            (Self::UInt16(a), Self::UInt16(b)) => a.cmp(&b),
+            (Self::UInt32(a), Self::UInt32(b)) => a.cmp(&b),
+            (Self::UInt64(a), Self::UInt64(b)) => a.cmp(&b),
+            (Self::Float32(a), Self::Float32(b)) => f32::from_bits(a).total_cmp(&f32::from_bits(b)),
+            (Self::Float64(a), Self::Float64(b)) => f64::from_bits(a).total_cmp(&f64::from_bits(b)),
+            _ => Ordering::Equal,
+        };
+        if descending { ord.reverse() } else { ord }
+    }
 }
 
 /// Sentinel bucket value indicating an unoccupied open-addressing slot.
@@ -183,6 +247,10 @@ pub(crate) struct GroupKeyTable {
     arena: StringArena,
     /// Deterministic 64-bit byte hasher.
     hasher: LocalByteHasher,
+    /// Diagnostic count of fresh hash computations (never incremented on
+    /// cached-hash merges).
+    #[cfg(test)]
+    hash_computations: usize,
 }
 
 impl Default for GroupKeyTable {
@@ -201,7 +269,53 @@ impl GroupKeyTable {
             hashes: Vec::new(),
             arena: StringArena::default(),
             hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+            #[cfg(test)]
+            hash_computations: 0,
         }
+    }
+
+    /// Returns the power-of-two open-addressing bucket capacity required to
+    /// insert `expected_groups` distinct keys without triggering a rehash under
+    /// [`Self::ensure_bucket_capacity`]'s `(len + 1) * 10 > cap * 7` load check.
+    #[inline]
+    #[must_use]
+    pub(crate) fn bucket_capacity_for_groups(expected_groups: usize) -> usize {
+        if expected_groups == 0 {
+            return 0;
+        }
+        expected_groups
+            .saturating_add(1)
+            .saturating_mul(10)
+            .div_ceil(7)
+            .max(16)
+            .next_power_of_two()
+    }
+
+    /// Creates an empty [`GroupKeyTable`] pre-sized for `expected_groups`
+    /// distinct keys so merges avoid repeated rehash/reallocation cycles.
+    #[must_use]
+    pub(crate) fn with_capacity(expected_groups: usize) -> Self {
+        if expected_groups == 0 {
+            return Self::new();
+        }
+        let min_buckets = Self::bucket_capacity_for_groups(expected_groups);
+        Self {
+            buckets: vec![EMPTY_BUCKET; min_buckets],
+            keys: Vec::with_capacity(expected_groups),
+            hashes: Vec::with_capacity(expected_groups),
+            arena: StringArena::with_capacity(expected_groups.saturating_mul(16)),
+            hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+            #[cfg(test)]
+            hash_computations: 0,
+        }
+    }
+
+    /// Returns the number of fresh hash computations performed on this table
+    /// (used in unit tests to assert zero re-hashing during cross-worker merge).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn hash_computations(&self) -> usize {
+        self.hash_computations
     }
 
     /// Ensures the open-addressing bucket table has capacity for one more
@@ -249,6 +363,13 @@ impl GroupKeyTable {
         &self.keys
     }
 
+    /// Returns the dense slice of cached 64-bit hashes parallel to [`Self::keys`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn hashes(&self) -> &[u64] {
+        &self.hashes
+    }
+
     /// Borrows the underlying [`StringArena`].
     #[inline]
     #[must_use]
@@ -261,7 +382,17 @@ impl GroupKeyTable {
     /// Probes by 64-bit hash and verifies exact byte equality so hash
     /// collisions never coalesce distinct strings.
     pub(crate) fn intern_bytes(&mut self, bytes: &[u8]) -> (usize, bool) {
+        #[cfg(test)]
+        {
+            self.hash_computations = self.hash_computations.saturating_add(1);
+        }
         let hash = HashedStringKey::hash_bytes(bytes, &self.hasher);
+        self.intern_bytes_with_hash(bytes, hash)
+    }
+
+    /// Probes or inserts a raw byte string key using a precomputed 64-bit
+    /// `hash`, returning `(group_id, is_new)` without re-hashing `bytes`.
+    pub(crate) fn intern_bytes_with_hash(&mut self, bytes: &[u8], hash: u64) -> (usize, bool) {
         if !self.buckets.is_empty() {
             let mask = self.buckets.len() - 1;
             let mut idx = usize::try_from(hash).unwrap_or(0) & mask;
@@ -275,10 +406,10 @@ impl GroupKeyTable {
                 idx = (idx + 1) & mask;
             }
         }
-        let key = GroupKey::Str(HashedStringKey::from_bytes(
+        let key = GroupKey::Str(HashedStringKey::from_bytes_with_hash(
             bytes,
+            hash,
             &mut self.arena,
-            &self.hasher,
         ));
         let slot = self.keys.len();
         self.keys.push(key);
@@ -289,13 +420,23 @@ impl GroupKeyTable {
 
     /// Probes or inserts SQL `NULL`, returning `(group_id, is_new)`.
     pub(crate) fn intern_null(&mut self) -> (usize, bool) {
-        self.intern_scalar(GroupKey::Null)
+        self.intern_scalar_with_hash(GroupKey::Null, NULL_KEY_HASH)
     }
 
     /// Probes or inserts a non-string scalar [`GroupKey`] (or `GroupKey::Null`),
     /// returning `(group_id, is_new)`.
     pub(crate) fn intern_scalar(&mut self, key: GroupKey) -> (usize, bool) {
+        #[cfg(test)]
+        {
+            self.hash_computations = self.hash_computations.saturating_add(1);
+        }
         let hash = key.hash(&self.hasher);
+        self.intern_scalar_with_hash(key, hash)
+    }
+
+    /// Probes or inserts a non-string scalar [`GroupKey`] using a precomputed
+    /// 64-bit `hash`, returning `(group_id, is_new)` without re-hashing.
+    pub(crate) fn intern_scalar_with_hash(&mut self, key: GroupKey, hash: u64) -> (usize, bool) {
         if !self.buckets.is_empty() {
             let mask = self.buckets.len() - 1;
             let mut idx = usize::try_from(hash).unwrap_or(0) & mask;
@@ -314,20 +455,22 @@ impl GroupKeyTable {
         (slot, true)
     }
 
-    /// Interns a key from another [`GroupKeyTable`] (copying out-of-line string
-    /// bytes into `self.arena` only on first insertion).
+    /// Interns a key from another [`GroupKeyTable`] reusing its cached 64-bit
+    /// `hash` (copying out-of-line string bytes into `self.arena` only on first
+    /// insertion, never re-hashing the string or scalar bytes).
     pub(crate) fn intern_from_other(
         &mut self,
         key: GroupKey,
+        hash: u64,
         other_arena: &StringArena,
     ) -> (usize, bool) {
         match key {
             GroupKey::Str(s) => {
                 let mut inline_buf = [0u8; INLINE_STR_MAX];
                 let bytes = s.as_bytes(other_arena, &mut inline_buf);
-                self.intern_bytes(bytes)
+                self.intern_bytes_with_hash(bytes, hash)
             }
-            scalar => self.intern_scalar(scalar),
+            scalar => self.intern_scalar_with_hash(scalar, hash),
         }
     }
 
@@ -540,23 +683,53 @@ impl GroupKeyTable {
         }
     }
 
-    /// Emits all stored group keys as one Arrow [`ArrayRef`] matching `data_type`.
+    /// Emits only the group keys at `selected_indices` (in the order given) as
+    /// one Arrow [`ArrayRef`] matching `data_type`, avoiding materialization of
+    /// non-winning groups (e.g. under a pushed count Top-K bound).
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Internal`] if a stored UTF-8 key is invalid
     /// UTF-8, or [`DataFusionError::NotImplemented`] for an unsupported type.
-    pub(crate) fn emit_arrow_column(&self, data_type: &DataType) -> DataFusionResult<ArrayRef> {
-        let len = self.keys.len();
+    #[cfg(test)]
+    pub(crate) fn emit_arrow_column_selected(
+        &self,
+        data_type: &DataType,
+        selected_indices: &[usize],
+    ) -> DataFusionResult<ArrayRef> {
+        Self::emit_arrow_column_from_pairs(
+            data_type,
+            selected_indices
+                .iter()
+                .map(|&idx| (&self.keys[idx], &self.arena)),
+        )
+    }
+
+    /// Emits an iterator of `(GroupKey, StringArena)` pairs as one Arrow
+    /// [`ArrayRef`] matching `data_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if a stored UTF-8 key is invalid
+    /// UTF-8 or does not match `data_type`, or
+    /// [`DataFusionError::NotImplemented`] for an unsupported type.
+    pub(crate) fn emit_arrow_column_from_pairs<'a, I>(
+        data_type: &DataType,
+        items: I,
+    ) -> DataFusionResult<ArrayRef>
+    where
+        I: ExactSizeIterator<Item = (&'a GroupKey, &'a StringArena)>,
+    {
+        let len = items.len();
         let mut inline_buf = [0u8; INLINE_STR_MAX];
         match data_type {
             DataType::Utf8 => {
                 let mut builder = StringBuilder::with_capacity(len, len.saturating_mul(8));
-                for key in &self.keys {
+                for (key, arena) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Str(s) => {
-                            let bytes = s.as_bytes(&self.arena, &mut inline_buf);
+                            let bytes = s.as_bytes(arena, &mut inline_buf);
                             let text = std::str::from_utf8(bytes).map_err(|e| {
                                 DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
                             })?;
@@ -573,11 +746,11 @@ impl GroupKeyTable {
             }
             DataType::Utf8View => {
                 let mut builder = StringViewBuilder::with_capacity(len);
-                for key in &self.keys {
+                for (key, arena) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Str(s) => {
-                            let bytes = s.as_bytes(&self.arena, &mut inline_buf);
+                            let bytes = s.as_bytes(arena, &mut inline_buf);
                             let text = std::str::from_utf8(bytes).map_err(|e| {
                                 DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
                             })?;
@@ -594,11 +767,11 @@ impl GroupKeyTable {
             }
             DataType::LargeUtf8 => {
                 let mut builder = LargeStringBuilder::with_capacity(len, len.saturating_mul(8));
-                for key in &self.keys {
+                for (key, arena) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Str(s) => {
-                            let bytes = s.as_bytes(&self.arena, &mut inline_buf);
+                            let bytes = s.as_bytes(arena, &mut inline_buf);
                             let text = std::str::from_utf8(bytes).map_err(|e| {
                                 DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
                             })?;
@@ -615,11 +788,11 @@ impl GroupKeyTable {
             }
             DataType::Binary => {
                 let mut builder = BinaryBuilder::with_capacity(len, len.saturating_mul(8));
-                for key in &self.keys {
+                for (key, arena) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Str(s) => {
-                            builder.append_value(s.as_bytes(&self.arena, &mut inline_buf));
+                            builder.append_value(s.as_bytes(arena, &mut inline_buf));
                         }
                         _ => {
                             return Err(DataFusionError::Internal(
@@ -632,11 +805,11 @@ impl GroupKeyTable {
             }
             DataType::BinaryView => {
                 let mut builder = BinaryViewBuilder::with_capacity(len);
-                for key in &self.keys {
+                for (key, arena) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Str(s) => {
-                            builder.append_value(s.as_bytes(&self.arena, &mut inline_buf));
+                            builder.append_value(s.as_bytes(arena, &mut inline_buf));
                         }
                         _ => {
                             return Err(DataFusionError::Internal(
@@ -649,11 +822,11 @@ impl GroupKeyTable {
             }
             DataType::LargeBinary => {
                 let mut builder = LargeBinaryBuilder::with_capacity(len, len.saturating_mul(8));
-                for key in &self.keys {
+                for (key, arena) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Str(s) => {
-                            builder.append_value(s.as_bytes(&self.arena, &mut inline_buf));
+                            builder.append_value(s.as_bytes(arena, &mut inline_buf));
                         }
                         _ => {
                             return Err(DataFusionError::Internal(
@@ -666,7 +839,7 @@ impl GroupKeyTable {
             }
             DataType::Boolean => {
                 let mut builder = BooleanBuilder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Bool(v) => builder.append_value(*v),
@@ -681,7 +854,7 @@ impl GroupKeyTable {
             }
             DataType::Int8 => {
                 let mut builder = Int8Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Int8(v) => builder.append_value(*v),
@@ -696,7 +869,7 @@ impl GroupKeyTable {
             }
             DataType::Int16 => {
                 let mut builder = Int16Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Int16(v) => builder.append_value(*v),
@@ -711,7 +884,7 @@ impl GroupKeyTable {
             }
             DataType::Int32 => {
                 let mut builder = Int32Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Int32(v) => builder.append_value(*v),
@@ -726,7 +899,7 @@ impl GroupKeyTable {
             }
             DataType::Int64 => {
                 let mut builder = Int64Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Int64(v) => builder.append_value(*v),
@@ -741,7 +914,7 @@ impl GroupKeyTable {
             }
             DataType::UInt8 => {
                 let mut builder = UInt8Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::UInt8(v) => builder.append_value(*v),
@@ -756,7 +929,7 @@ impl GroupKeyTable {
             }
             DataType::UInt16 => {
                 let mut builder = UInt16Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::UInt16(v) => builder.append_value(*v),
@@ -771,7 +944,7 @@ impl GroupKeyTable {
             }
             DataType::UInt32 => {
                 let mut builder = UInt32Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::UInt32(v) => builder.append_value(*v),
@@ -786,7 +959,7 @@ impl GroupKeyTable {
             }
             DataType::UInt64 => {
                 let mut builder = UInt64Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::UInt64(v) => builder.append_value(*v),
@@ -801,7 +974,7 @@ impl GroupKeyTable {
             }
             DataType::Float32 => {
                 let mut builder = Float32Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Float32(bits) => builder.append_value(f32::from_bits(*bits)),
@@ -816,7 +989,7 @@ impl GroupKeyTable {
             }
             DataType::Float64 => {
                 let mut builder = Float64Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Float64(bits) => builder.append_value(f64::from_bits(*bits)),
@@ -831,7 +1004,7 @@ impl GroupKeyTable {
             }
             DataType::Date32 => {
                 let mut builder = Date32Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Int32(v) => builder.append_value(*v),
@@ -846,7 +1019,7 @@ impl GroupKeyTable {
             }
             DataType::Date64 => {
                 let mut builder = Date64Builder::with_capacity(len);
-                for key in &self.keys {
+                for (key, _) in items {
                     match key {
                         GroupKey::Null => builder.append_null(),
                         GroupKey::Int64(v) => builder.append_value(*v),
@@ -862,7 +1035,7 @@ impl GroupKeyTable {
             DataType::Timestamp(unit, tz) => match unit {
                 TimeUnit::Second => {
                     let mut builder = TimestampSecondBuilder::with_capacity(len);
-                    for key in &self.keys {
+                    for (key, _) in items {
                         match key {
                             GroupKey::Null => builder.append_null(),
                             GroupKey::Int64(v) => builder.append_value(*v),
@@ -877,7 +1050,7 @@ impl GroupKeyTable {
                 }
                 TimeUnit::Millisecond => {
                     let mut builder = TimestampMillisecondBuilder::with_capacity(len);
-                    for key in &self.keys {
+                    for (key, _) in items {
                         match key {
                             GroupKey::Null => builder.append_null(),
                             GroupKey::Int64(v) => builder.append_value(*v),
@@ -893,7 +1066,7 @@ impl GroupKeyTable {
                 }
                 TimeUnit::Microsecond => {
                     let mut builder = TimestampMicrosecondBuilder::with_capacity(len);
-                    for key in &self.keys {
+                    for (key, _) in items {
                         match key {
                             GroupKey::Null => builder.append_null(),
                             GroupKey::Int64(v) => builder.append_value(*v),
@@ -909,7 +1082,7 @@ impl GroupKeyTable {
                 }
                 TimeUnit::Nanosecond => {
                     let mut builder = TimestampNanosecondBuilder::with_capacity(len);
-                    for key in &self.keys {
+                    for (key, _) in items {
                         match key {
                             GroupKey::Null => builder.append_null(),
                             GroupKey::Int64(v) => builder.append_value(*v),
@@ -939,5 +1112,67 @@ impl GroupKeyTable {
             .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.buckets.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(self.arena.allocated_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{Array as _, StringArray};
+    use arrow::datatypes::DataType;
+
+    use super::{GroupKey, GroupKeyTable};
+
+    #[test]
+    fn cached_hash_merge_performs_zero_rehashes_and_emits_selected_indices() {
+        let mut src = GroupKeyTable::new();
+        let long_a = b"https://example.com/very/long/url/path/alpha";
+        let long_b = b"https://example.com/very/long/url/path/beta";
+        let _ = src.intern_bytes(b"short");
+        let _ = src.intern_bytes(long_a);
+        let _ = src.intern_bytes(long_b);
+        let _ = src.intern_null();
+        assert_eq!(src.len(), 4);
+
+        let mut dst = GroupKeyTable::with_capacity(4);
+        let hashes_before = dst.hash_computations();
+        for (&key, &hash) in src.keys().iter().zip(src.hashes().iter()) {
+            let (_slot, is_new) = dst.intern_from_other(key, hash, src.arena());
+            assert!(is_new);
+        }
+        // Re-merging identical keys also performs zero hash computations.
+        for (&key, &hash) in src.keys().iter().zip(src.hashes().iter()) {
+            let (_slot, is_new) = dst.intern_from_other(key, hash, src.arena());
+            assert!(!is_new);
+        }
+        assert_eq!(
+            dst.hash_computations(),
+            hashes_before,
+            "intern_from_other must reuse cached hashes with zero re-hashing"
+        );
+        assert_eq!(dst.len(), 4);
+        assert_eq!(dst.hashes(), src.hashes());
+
+        // Selected emission materializes ONLY requested indices in exact order.
+        let selected = dst
+            .emit_arrow_column_selected(&DataType::Utf8, &[2, 0])
+            .expect("emit selected");
+        let arr = selected
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr.value(0), "https://example.com/very/long/url/path/beta");
+        assert_eq!(arr.value(1), "short");
+
+        // Verify scalar cached-hash merge too.
+        let mut scalar_src = GroupKeyTable::new();
+        let _ = scalar_src.intern_scalar(GroupKey::Int64(42));
+        let _ = scalar_src.intern_scalar(GroupKey::Int64(99));
+        let mut scalar_dst = GroupKeyTable::new();
+        for (&key, &hash) in scalar_src.keys().iter().zip(scalar_src.hashes().iter()) {
+            let _ = scalar_dst.intern_from_other(key, hash, scalar_src.arena());
+        }
+        assert_eq!(scalar_dst.hash_computations(), 0);
+        assert_eq!(scalar_dst.len(), 2);
     }
 }

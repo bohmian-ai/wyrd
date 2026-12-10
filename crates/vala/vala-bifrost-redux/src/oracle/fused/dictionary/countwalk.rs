@@ -502,6 +502,20 @@ pub(crate) struct DictGroupAccumulator {
 }
 
 impl DictGroupAccumulator {
+    /// Conservative per-group heap byte budget for pre-admitting one newly
+    /// inserted group (hash-table slot + key metadata + per-group aggregate
+    /// state slots).
+    #[must_use]
+    pub(crate) fn per_group_growth_bytes(&self) -> usize {
+        std::mem::size_of::<u64>()
+            .saturating_add(64)
+            .saturating_add(
+                self.aggs
+                    .len()
+                    .saturating_mul(std::mem::size_of::<DictGroupAggState>()),
+            )
+    }
+
     /// Creates an empty accumulator for `aggs`.
     #[must_use]
     pub(crate) fn new(aggs: &[DictGroupAggKind]) -> Self {
@@ -1049,11 +1063,14 @@ impl DictGroupAccumulator {
     /// fast-reject threshold so non-winning groups never touch `StringArena`.
     fn select_top_k_from_partitions(parts: &[Self], spec: DictTopKSpec) -> Vec<(usize, usize)> {
         let limit = spec.limit;
-        if limit == 0 || parts.is_empty() {
+        let total_groups: usize = parts.iter().map(|p| p.keys.len()).sum();
+        if limit == 0 || total_groups == 0 {
             return Vec::new();
         }
+        let effective_limit = limit.min(total_groups);
         let (key_descending, key_nulls_first) = spec.key_tie_break.unwrap_or((false, false));
-        let mut heap: BinaryHeap<TopKHeapEntry<'_>> = BinaryHeap::with_capacity(limit + 1);
+        let mut heap: BinaryHeap<TopKHeapEntry<'_>> =
+            BinaryHeap::with_capacity(effective_limit.saturating_add(1));
         let mut threshold_count: u64 = 0;
 
         for (part_idx, part) in parts.iter().enumerate() {

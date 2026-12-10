@@ -78,6 +78,8 @@ pub(crate) struct ControlledObjectStore {
     park_release: Option<watch::Receiver<bool>>,
     /// Optional 1-based read ordinal that returns an injected I/O error.
     fail_on_read_ordinal: Option<usize>,
+    /// Optional object path whose read returns an injected I/O error.
+    fail_on_path: Option<String>,
     /// Total read calls observed.
     read_calls: AtomicUsize,
 }
@@ -99,19 +101,21 @@ impl fmt::Display for ControlledObjectStore {
 
 impl ControlledObjectStore {
     /// Creates a store wrapper that requires `overlap_width` workers to enter
-    /// reads concurrently before releasing the one-shot barrier.
+    /// reads concurrently before releasing the one-shot barrier (disabled when
+    /// `overlap_width < 2`).
     #[must_use]
     pub(crate) fn with_overlap_barrier(inner: Arc<dyn ObjectStore>, overlap_width: usize) -> Self {
         Self {
             inner,
             active: Arc::new(AtomicUsize::new(0)),
             peak: Arc::new(AtomicUsize::new(0)),
-            barrier: Some(Arc::new(Barrier::new(overlap_width))),
-            barrier_armed: AtomicBool::new(true),
+            barrier: (overlap_width >= 2).then(|| Arc::new(Barrier::new(overlap_width))),
+            barrier_armed: AtomicBool::new(overlap_width >= 2),
             park_ready: None,
             park_threshold: 0,
             park_release: None,
             fail_on_read_ordinal: None,
+            fail_on_path: None,
             read_calls: AtomicUsize::new(0),
         }
     }
@@ -140,6 +144,14 @@ impl ControlledObjectStore {
         self
     }
 
+    /// Configures the store to inject an [`object_store::Error::Generic`] when
+    /// reading `path`.
+    #[must_use]
+    pub(crate) fn with_fail_on_path(mut self, path: impl Into<String>) -> Self {
+        self.fail_on_path = Some(path.into());
+        self
+    }
+
     /// Returns the observed peak simultaneous active-worker read count.
     #[must_use]
     pub(crate) fn peak_active(&self) -> usize {
@@ -160,7 +172,7 @@ impl ControlledObjectStore {
     ///
     /// Returns [`object_store::Error::Generic`] if the overlap barrier times
     /// out or if `fail_on_read_ordinal` triggers on this call.
-    async fn enter_read(&self) -> object_store::Result<ActiveWorkerGuard> {
+    async fn enter_read(&self, location: &ObjectPath) -> object_store::Result<ActiveWorkerGuard> {
         let guard = ActiveWorkerGuard::enter(Arc::clone(&self.active), &self.peak);
         let ordinal = self.read_calls.fetch_add(1, Ordering::SeqCst) + 1;
 
@@ -185,6 +197,15 @@ impl ControlledObjectStore {
             return Err(object_store::Error::Generic {
                 store: "ControlledObjectStore",
                 source: format!("injected read failure at ordinal {ordinal}").into(),
+            });
+        }
+
+        if let Some(ref fail_path) = self.fail_on_path
+            && location.as_ref() == fail_path
+        {
+            return Err(object_store::Error::Generic {
+                store: "ControlledObjectStore",
+                source: format!("injected worker read failure at {fail_path}").into(),
             });
         }
 
@@ -224,7 +245,7 @@ impl ObjectStore for ControlledObjectStore {
         location: &ObjectPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        let _guard = self.enter_read().await?;
+        let _guard = self.enter_read(location).await?;
         self.inner.get_opts(location, options).await
     }
 
@@ -233,7 +254,7 @@ impl ObjectStore for ControlledObjectStore {
         location: &ObjectPath,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        let _guard = self.enter_read().await?;
+        let _guard = self.enter_read(location).await?;
         self.inner.get_ranges(location, ranges).await
     }
 

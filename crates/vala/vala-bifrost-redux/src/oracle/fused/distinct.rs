@@ -1028,7 +1028,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
         base_bytes: usize,
         initial_extra: usize,
         cancel: Option<&CancellationToken>,
-        mut on_new_pair: impl FnMut(K, V) -> DataFusionResult<usize>,
+        mut on_new_pair: impl FnMut(K, V, &mut TrackedReservation, usize) -> DataFusionResult<usize>,
     ) -> DataFusionResult<()> {
         self.reset();
         let mut live_extra = initial_extra;
@@ -1076,10 +1076,9 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
                 )?;
             }
             if self.insert_pair(k, v, h, arena, hasher) {
-                live_extra = on_new_pair(k, v)?;
-                let cur_alloc = base_bytes
-                    .saturating_add(live_extra)
-                    .saturating_add(self.allocated_bytes());
+                let base_plus_dedup = base_bytes.saturating_add(self.allocated_bytes());
+                live_extra = on_new_pair(k, v, tracked, base_plus_dedup)?;
+                let cur_alloc = base_plus_dedup.saturating_add(live_extra);
                 if cur_alloc > prev_alloc {
                     prev_alloc = cur_alloc;
                     tracked.try_grow_to(cur_alloc)?;
@@ -1117,7 +1116,7 @@ where
     V: DistinctValue,
     Acc: Send,
     InitAcc: Fn() -> Acc + Sync,
-    OnPair: Fn(&mut Acc, K, V) -> DataFusionResult<usize> + Sync,
+    OnPair: Fn(&mut Acc, K, V, &mut TrackedReservation, usize) -> DataFusionResult<usize> + Sync,
     AccBytes: Fn(&Acc) -> usize + Sync,
 {
     let arena = ctx.arena;
@@ -1185,7 +1184,9 @@ where
                                     0,
                                     acc_bytes(&local_acc),
                                     cancel,
-                                    |k, v| on_pair(&mut local_acc, k, v),
+                                    |k, v, tr, base_plus_dedup| {
+                                        on_pair(&mut local_acc, k, v, tr, base_plus_dedup)
+                                    },
                                 )?;
                             }
                             drop(bucket);
@@ -1310,7 +1311,7 @@ fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
             num_workers,
             ctx,
             LocalGroupCounts::<K>::new,
-            |acc, k, _v| {
+            |acc, k, _v, _tracked, _base_plus_dedup| {
                 acc.add_one(k, arena, hasher);
                 Ok(acc.allocated_bytes())
             },
@@ -1343,7 +1344,7 @@ fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
             remaining_sb_bytes,
             local_counts.allocated_bytes(),
             cancel,
-            |k, _v| {
+            |k, _v, _tracked, _base_plus_dedup| {
                 local_counts.add_one(k, arena, hasher);
                 Ok(local_counts.allocated_bytes())
             },
@@ -1352,6 +1353,44 @@ fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
     }
     local_counts.emit_into(on_unique_count)?;
     tracked.sync_exact(0)?;
+    Ok(())
+}
+
+/// Pre-admits any `Vec<T>` doubling growth plus `extra_bytes` against `res`
+/// BEFORE pushing `item`, then updates `tracked_bytes` with the exact observed
+/// capacity growth plus `extra_bytes`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit the
+/// upcoming push before `vec` grows.
+#[inline]
+fn push_admitted_vec<T>(
+    vec: &mut Vec<T>,
+    item: T,
+    extra_bytes: usize,
+    tracked_bytes: &mut usize,
+    base_bytes: usize,
+    res: &mut TrackedReservation,
+) -> DataFusionResult<()> {
+    let next_cap_growth = if vec.len() == vec.capacity() {
+        vec.capacity()
+            .saturating_mul(2)
+            .max(4)
+            .saturating_sub(vec.capacity())
+    } else {
+        0
+    };
+    let est_bytes = (*tracked_bytes)
+        .saturating_add(next_cap_growth.saturating_mul(size_of::<T>()))
+        .saturating_add(extra_bytes);
+    res.try_grow_to(base_bytes.saturating_add(est_bytes))?;
+    let cap_before = vec.capacity();
+    vec.push(item);
+    let cap_growth = vec.capacity().saturating_sub(cap_before);
+    *tracked_bytes = (*tracked_bytes)
+        .saturating_add(cap_growth.saturating_mul(size_of::<T>()))
+        .saturating_add(extra_bytes);
     Ok(())
 }
 
@@ -1436,16 +1475,17 @@ fn dedup_partition_values<K: MergeGroupKey, V: DistinctValue>(
             num_workers,
             ctx,
             || (Vec::<(K, DistinctScalar)>::new(), 0usize),
-            |acc, k, v| {
+            |acc, k, v, tracked, base_plus_dedup| {
                 let scalar = v.to_scalar(arena);
                 let payload = scalar.extra_heap_bytes();
-                let cap_before = acc.0.capacity();
-                acc.0.push((k, scalar));
-                let cap_growth = acc.0.capacity().saturating_sub(cap_before);
-                acc.1 = acc
-                    .1
-                    .saturating_add(cap_growth.saturating_mul(size_of::<(K, DistinctScalar)>()))
-                    .saturating_add(payload);
+                push_admitted_vec(
+                    &mut acc.0,
+                    (k, scalar),
+                    payload,
+                    &mut acc.1,
+                    base_plus_dedup,
+                    tracked,
+                )?;
                 Ok(acc.1)
             },
             |acc| acc.1,
@@ -1478,7 +1518,7 @@ fn dedup_partition_values<K: MergeGroupKey, V: DistinctValue>(
             remaining_sb_bytes,
             0,
             cancel,
-            |k, v| {
+            |k, v, _tracked, _base_plus_dedup| {
                 on_unique_value(k, v.to_scalar(arena))?;
                 Ok(0)
             },
@@ -3832,16 +3872,14 @@ pub(crate) async fn merge_workers_parallel(
                     if mode.is_partial() {
                         chunks.dedup_values(&dedup_ctx, |(), scalar| {
                             let extra = scalar.extra_heap_bytes();
-                            let vals = &mut local_values[d_idx];
-                            let cap_before = vals.capacity();
-                            vals.push(scalar);
-                            let cap_growth = vals.capacity().saturating_sub(cap_before);
-                            local_val_bytes = local_val_bytes
-                                .saturating_add(
-                                    cap_growth.saturating_mul(size_of::<DistinctScalar>()),
-                                )
-                                .saturating_add(extra);
-                            local_val_res.try_grow_to(local_val_bytes)?;
+                            push_admitted_vec(
+                                &mut local_values[d_idx],
+                                scalar,
+                                extra,
+                                &mut local_val_bytes,
+                                0,
+                                &mut local_val_res,
+                            )?;
                             local_counts[d_idx] = local_counts[d_idx].saturating_add(1);
                             Ok(())
                         })?;

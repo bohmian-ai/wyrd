@@ -1743,6 +1743,10 @@ async fn run_pass1_worker(
 ) -> DataFusionResult<Pass1WorkerState> {
     let _overlap_guard = cfg.diag.as_ref().map(TwoPassDiagCounters::enter_worker);
     let mut state = Pass1WorkerState::new(cfg.family, &cfg.pool);
+    // Pre-admit the maximum 1,024-element prepared tile scratch buffer (8 KiB)
+    // before entering the scan loop so Pass-1 scratch stays charged until exit.
+    let mut scratch_res = FusedReservation::new("FusedTwoPassTopKExec::pass1_scratch", &cfg.pool);
+    scratch_res.sync_exact(size_of::<[i64; 1024]>())?;
     let mut scratch = ScalarTileScratch::default();
     let vx_session = cfg.source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
@@ -5433,9 +5437,10 @@ mod tests {
         );
         assert_eq!(p1_pool.reserved(), 0);
 
-        // 2. Tight Pass-2 pool (4 KiB): Pass 1 completes (`admitted_keys > 0`),
-        //    Pass 2 OOMs after live allocations and settles to 0.
-        let p2_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        // 2. Tight Pass-2 pool (12 KiB): Pass 1 (8 KiB tile scratch + key table)
+        //    completes (`admitted_keys > 0`), Pass 2 OOMs after live allocations
+        //    and settles to 0.
+        let p2_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(12 * 1024));
         let p2_grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
         bind_plan_attempt_context(
             fused_p2.as_ref(),
@@ -5454,7 +5459,7 @@ mod tests {
         ));
         assert!(
             plan_metric_sum(fused_p2.as_ref(), TWO_PASS_ADMITTED_KEYS_METRIC) > 0,
-            "4 KiB pool must complete Pass 1 (`admitted_keys > 0`) and fail inside Pass 2"
+            "12 KiB pool must complete Pass 1 (`admitted_keys > 0`) and fail inside Pass 2"
         );
         assert_eq!(p2_pool.reserved(), 0);
     }

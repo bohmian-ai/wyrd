@@ -1888,7 +1888,7 @@ mod tests {
                     .downcast_ref::<Float64Array>()
                     .expect("avg");
                 for row in 0..batch.num_rows() {
-                    let avg_bits = (avg_col.value(row) * 1_000.0).round().to_bits();
+                    let avg_bits = avg_col.value(row).to_bits();
                     results.insert(
                         grp_col.value(row),
                         (
@@ -1968,7 +1968,7 @@ mod tests {
                 .downcast_ref::<Float64Array>()
                 .expect("avg");
             for row in 0..batch.num_rows() {
-                let avg_bits = (avg_col.value(row) * 1_000.0).round().to_bits();
+                let avg_bits = avg_col.value(row).to_bits();
                 pf_results.insert(
                     grp_col.value(row),
                     (

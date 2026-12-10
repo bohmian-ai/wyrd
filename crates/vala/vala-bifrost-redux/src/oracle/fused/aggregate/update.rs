@@ -737,8 +737,7 @@ fn update_signed_arrow<T: Copy>(
         ScalarAggState::SumF64 { sum, has_value } => {
             update_f64_sum_arrow(
                 sum,
-                has_value,
-                None,
+                F64AccumTarget::Sum { has_value },
                 values,
                 all_valid,
                 array,
@@ -747,11 +746,9 @@ fn update_signed_arrow<T: Copy>(
             );
         }
         ScalarAggState::Avg { sum, count } => {
-            let mut unused = false;
             update_f64_sum_arrow(
                 sum,
-                &mut unused,
-                Some(count),
+                F64AccumTarget::Avg { count },
                 values,
                 all_valid,
                 array,
@@ -847,8 +844,7 @@ fn update_unsigned_arrow<T: Copy>(
         ScalarAggState::SumF64 { sum, has_value } => {
             update_f64_sum_arrow(
                 sum,
-                has_value,
-                None,
+                F64AccumTarget::Sum { has_value },
                 values,
                 all_valid,
                 array,
@@ -857,11 +853,9 @@ fn update_unsigned_arrow<T: Copy>(
             );
         }
         ScalarAggState::Avg { sum, count } => {
-            let mut unused = false;
             update_f64_sum_arrow(
                 sum,
-                &mut unused,
-                Some(count),
+                F64AccumTarget::Avg { count },
                 values,
                 all_valid,
                 array,
@@ -914,15 +908,19 @@ fn update_float_arrow<T: Copy>(
     match state {
         ScalarAggState::SumF64 { sum, has_value } => {
             update_f64_sum_arrow(
-                sum, has_value, None, values, all_valid, array, ancestor, to_f64,
+                sum,
+                F64AccumTarget::Sum { has_value },
+                values,
+                all_valid,
+                array,
+                ancestor,
+                to_f64,
             );
         }
         ScalarAggState::Avg { sum, count } => {
-            let mut unused = false;
             update_f64_sum_arrow(
                 sum,
-                &mut unused,
-                Some(count),
+                F64AccumTarget::Avg { count },
                 values,
                 all_valid,
                 array,
@@ -992,17 +990,21 @@ fn replace_owned_bytes(
     Ok(())
 }
 
+/// Target state updated alongside an `f64` sum reduction so `SumF64` and `Avg`
+/// cannot supply invalid `has_value` / `count` combinations.
+enum F64AccumTarget<'a> {
+    /// `SUM(f64)` tracks whether at least one non-null value was seen.
+    Sum { has_value: &'a mut bool },
+    /// `AVG` tracks the exact count of non-null values accumulated.
+    Avg { count: &'a mut u64 },
+}
+
 /// Accumulates `SumF64` or `Avg` from an Arrow primitive slice using Arrow's
 /// 4-lane tree reduction for both all-valid and nullable slices.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared inline helper eliminating 6 duplicate SumF64/Avg Arrow branches"
-)]
 #[inline]
 fn update_f64_sum_arrow<T: Copy>(
     sum: &mut f64,
-    has_value: &mut bool,
-    count: Option<&mut u64>,
+    target: F64AccumTarget<'_>,
     values: &[T],
     all_valid: bool,
     array: &dyn Array,
@@ -1011,18 +1013,18 @@ fn update_f64_sum_arrow<T: Copy>(
 ) {
     if all_valid {
         *sum += sum_f64_unrolled(values, to_f64);
-        *has_value = true;
-        if let Some(c) = count {
-            *c = c.saturating_add(values.len() as u64);
+        match target {
+            F64AccumTarget::Sum { has_value } => *has_value = true,
+            F64AccumTarget::Avg { count } => *count = count.saturating_add(values.len() as u64),
         }
     } else {
         let (tile_sum, valid) =
             sum_f64_unrolled_masked(values, |i| row_is_valid(array, ancestor, i), to_f64);
         if valid > 0 {
             *sum += tile_sum;
-            *has_value = true;
-            if let Some(c) = count {
-                *c = c.saturating_add(valid);
+            match target {
+                F64AccumTarget::Sum { has_value } => *has_value = true,
+                F64AccumTarget::Avg { count } => *count = count.saturating_add(valid),
             }
         }
     }

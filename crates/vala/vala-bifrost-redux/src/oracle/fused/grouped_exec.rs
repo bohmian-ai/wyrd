@@ -13,6 +13,7 @@
 //! When [`super::work_diagnostics_enabled`] is `false`, zero work-diagnostic
 //! counter state is allocated or registered on the operator's `MetricsSet`.
 
+use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,13 +44,15 @@ use vortex::array::VortexSessionExecute as _;
 use vortex::encodings::fastlanes::PrimitiveTileScratch;
 use vortex_datafusion::VortexSource;
 
-use super::dictionary::countwalk::{DictGroupAccumulator, DictGroupAggKind, DictTopKSpec};
+use super::dictionary::countwalk::{
+    DictGroupAccumulator, DictGroupAggKind, DictTopKSpec, EmitBatchOpts,
+};
 use super::dictionary::front_light::CodeTileScratch;
 use super::dictionary::{
     DictFlushCtx, DictScanBatchCtx, DictWorkDiagnosticCounts, RetainedDictState,
     consume_dict_scan_batch,
 };
-use super::memory::FusedReservation;
+use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
 use super::scan::MIN_SCRATCH_RESERVATION_BYTES;
 use super::spec::AggregateOutputMode;
 use super::{
@@ -384,7 +387,7 @@ impl ExecutionPlan for FusedDictGroupExec {
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
-            let batches = execute_dict_group_scan(
+            let retained = execute_dict_group_scan(
                 spec,
                 context,
                 partition_filter,
@@ -394,13 +397,17 @@ impl ExecutionPlan for FusedDictGroupExec {
                 test_hooks,
             )
             .await?;
-            let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            let total_rows: usize = retained.batches.iter().map(RecordBatch::num_rows).sum();
             baseline.record_output(total_rows);
-            Ok(batches)
+            Ok(retained)
         };
 
         let out_stream = stream::once(fut).flat_map(|res| match res {
-            Ok(batches) => stream::iter(batches.into_iter().map(Ok)).left_stream(),
+            Ok(retained) => stream::unfold(retained, |mut retained| async move {
+                let batch = retained.pop_next()?;
+                Some((Ok(batch), retained))
+            })
+            .left_stream(),
             Err(err) => stream::once(async move { Err(err) }).right_stream(),
         });
 
@@ -408,12 +415,97 @@ impl ExecutionPlan for FusedDictGroupExec {
     }
 }
 
-/// Aborts all remaining spawned tasks in `join_set` and awaits their
-/// completion so sibling futures and their [`FusedReservation`]s are destroyed
-/// before returning a terminal cancellation or execution error.
-async fn abort_and_drain_join_set<T: 'static>(join_set: &mut JoinSet<T>) {
-    join_set.abort_all();
-    while join_set.join_next().await.is_some() {}
+/// Emitted output [`RecordBatch`]es paired with the query-owned
+/// [`FusedReservation`]s keeping their bytes charged until each batch is
+/// yielded from the output stream or the stream is dropped.
+struct RetainedBatches {
+    /// Unemitted output batches queued for stream emission.
+    batches: VecDeque<RecordBatch>,
+    /// Query-owned memory reservations backing [`Self::batches`].
+    reservations: VecDeque<FusedReservation>,
+}
+
+impl Debug for RetainedBatches {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let reserved: usize = self
+            .reservations
+            .iter()
+            .map(FusedReservation::reserved)
+            .sum();
+        f.debug_struct("RetainedBatches")
+            .field("batches", &self.batches.len())
+            .field("reserved_bytes", &reserved)
+            .finish()
+    }
+}
+
+impl RetainedBatches {
+    /// Constructs a single empty [`RecordBatch`] queue with zero reserved bytes.
+    fn empty(schema: SchemaRef) -> Self {
+        let mut batches = VecDeque::with_capacity(1);
+        batches.push_back(RecordBatch::new_empty(schema));
+        Self {
+            batches,
+            reservations: VecDeque::new(),
+        }
+    }
+
+    /// Wraps a single pre-admitted [`RecordBatch`] and its reservation.
+    fn single(batch: RecordBatch, reservation: FusedReservation) -> Self {
+        let mut batches = VecDeque::with_capacity(1);
+        batches.push_back(batch);
+        let mut reservations = VecDeque::with_capacity(1);
+        if reservation.reserved() > 0 {
+            reservations.push_back(reservation);
+        }
+        Self {
+            batches,
+            reservations,
+        }
+    }
+
+    /// Wraps multiple pre-admitted [`RecordBatch`]es and their backing
+    /// reservations.
+    fn from_parts(batches: Vec<RecordBatch>, reservations: Vec<FusedReservation>) -> Self {
+        Self {
+            batches: VecDeque::from(batches),
+            reservations: reservations
+                .into_iter()
+                .filter(|r| r.reserved() > 0)
+                .collect(),
+        }
+    }
+
+    /// Pops the next batch for stream emission and releases its memory charge
+    /// from [`Self::reservations`].
+    fn pop_next(&mut self) -> Option<RecordBatch> {
+        let batch = self.batches.pop_front()?;
+        let mut to_release = batch.get_array_memory_size();
+        while to_release > 0 {
+            let Some(front) = self.reservations.front_mut() else {
+                break;
+            };
+            let cur = front.reserved();
+            if to_release >= cur {
+                to_release -= cur;
+                let _ = self.reservations.pop_front();
+            } else {
+                let _ = front.sync_exact(cur - to_release);
+                to_release = 0;
+            }
+        }
+        if self.batches.is_empty() {
+            self.reservations.clear();
+        }
+        Some(batch)
+    }
+
+    /// Consumes this container and returns the raw [`RecordBatch`]es, dropping
+    /// all retained reservations (test helper).
+    #[cfg(test)]
+    fn into_batches(self) -> Vec<RecordBatch> {
+        self.batches.into_iter().collect()
+    }
 }
 
 /// Shared immutable context passed to each spawned [`run_morsel_worker`] task.
@@ -653,6 +745,47 @@ const MIN_SUBDIV_ENTRIES: usize = 64;
 /// Maximum radix partition fanout (bounding scatter bucket headers to `<= 96 KiB`).
 const MAX_RADIX_PARTITIONS: usize = 4_096;
 
+/// Starting bit position (`24`) for radix partitioning and recursive
+/// subdivision on cached 64-bit hashes.
+///
+/// Strictly disjoint from `FlatTagTable`'s 7-bit SIMD H2 tag (`hash >> 57`,
+/// bits `57..=63`) and from low bucket-index bits (`0..24`, up to 16M buckets),
+/// preserving full 7-bit H2 SIMD filtering at every partition fanout
+/// (`1..=4,096`).
+const RADIX_HASH_BIT_OFFSET: u32 = 24;
+
+/// Exclusive upper bit bound (`57`) for radix partitioning and recursive
+/// subdivision, guaranteeing bits `57..=63` (`hash >> 57`) are never
+/// constrained by partition index or subdivision depth.
+const RADIX_HASH_BIT_END: u32 = 57;
+
+/// Maximum number of disjoint hash bits available for initial radix
+/// partitioning plus recursive subdivision (`57 - 24 = 33` bits).
+const RADIX_HASH_MAX_BITS: u32 = RADIX_HASH_BIT_END - RADIX_HASH_BIT_OFFSET;
+
+/// Maps a 64-bit cached key `hash` to its radix partition bucket in
+/// `0..num_parts` (`num_parts` power-of-two `<= MAX_RADIX_PARTITIONS`) using
+/// disjoint middle bits starting at [`RADIX_HASH_BIT_OFFSET`], never
+/// constraining `FlatTagTable`'s H2 tag (`hash >> 57`).
+#[inline]
+#[must_use]
+fn radix_partition_index(hash: u64, num_parts: usize) -> usize {
+    if num_parts <= 1 {
+        return 0;
+    }
+    let mask = u64::try_from(num_parts - 1).unwrap_or(0);
+    usize::try_from((hash >> RADIX_HASH_BIT_OFFSET) & mask).unwrap_or(0)
+}
+
+/// Returns the 64-bit hash bit position for recursive subdivision step
+/// `used_bits` (`0..RADIX_HASH_MAX_BITS`), strictly within
+/// `RADIX_HASH_BIT_OFFSET..RADIX_HASH_BIT_END`.
+#[inline]
+#[must_use]
+const fn radix_subdiv_bit_pos(used_bits: u32) -> u32 {
+    RADIX_HASH_BIT_OFFSET + used_bits
+}
+
 /// Cooperative cancellation poll stride inside scatter loops (`4096 - 1`).
 const SCATTER_CANCEL_POLL_MASK: usize = 4_095;
 
@@ -691,23 +824,13 @@ fn partition_selected_in_place(
     Ok(lo)
 }
 
-/// RAII guard cancelling an execution-local child [`CancellationToken`] on drop
-/// so sibling CPU workers terminate promptly on early stream drop or sibling
-/// error and settle all memory reservations to `0`.
-struct CancelOnDropGuard(CancellationToken);
-
-impl Drop for CancelOnDropGuard {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 /// Output produced by one bounded radix merge worker.
 enum MergeWorkerOutput {
     /// Compacted `<= limit` Top-K winner accumulator + its reservation.
     TopK(Option<Box<(DictGroupAccumulator, FusedReservation)>>),
-    /// Immediately emitted key-disjoint [`RecordBatch`]es for full-output mode.
-    Batches(Vec<RecordBatch>),
+    /// Immediately emitted key-disjoint [`RecordBatch`]es for full-output mode
+    /// paired with their query-owned [`FusedReservation`].
+    Batches(Vec<RecordBatch>, FusedReservation),
 }
 
 /// Owned radix scatter bucket slot claimed exclusively by one merge worker.
@@ -741,9 +864,66 @@ struct MergeWorkerState<'a> {
     /// Immediately emitted key-disjoint output batches (used only when
     /// `per_part_top_k.is_none()`).
     local_batches: Vec<RecordBatch>,
+    /// Query-owned reservation retaining [`Self::local_batches`] bytes until
+    /// handed to the output stream and yielded/dropped.
+    local_batches_res: FusedReservation,
+    /// Total Arrow memory bytes currently charged on [`Self::local_batches_res`].
+    local_batches_bytes: usize,
     /// Optional test statistics collector.
     #[cfg(test)]
     stats: Option<&'a RadixMergeStats>,
+}
+
+/// Attempts to split `selected` in-place on the first disjoint hash bit in
+/// `used_bits..RADIX_HASH_MAX_BITS` that produces two non-empty halves, then
+/// recursively merges both halves via [`merge_partition_bounded`].
+///
+/// Returns `Ok(true)` if a split occurred and both halves completed, or
+/// `Ok(false)` if no remaining hash bit could partition `selected`.
+///
+/// # Errors
+///
+/// Propagates cancellation, memory exhaustion, or merge/emission errors from
+/// either recursive half.
+fn try_subdivide_and_merge(
+    selected: &mut [(u32, u32)],
+    used_bits: u32,
+    #[cfg(test)] depth: usize,
+    state: &mut MergeWorkerState<'_>,
+) -> DataFusionResult<bool> {
+    if selected.len() <= MIN_SUBDIV_ENTRIES || used_bits >= RADIX_HASH_MAX_BITS {
+        return Ok(false);
+    }
+    let mut cur_bits = used_bits;
+    while cur_bits < RADIX_HASH_MAX_BITS {
+        let bit_pos = radix_subdiv_bit_pos(cur_bits);
+        cur_bits += 1;
+        let mid = partition_selected_in_place(state.sources, selected, bit_pos, state.cancel)?;
+        if mid > 0 && mid < selected.len() {
+            #[cfg(test)]
+            if let Some(stats) = state.stats {
+                stats.subdivisions.fetch_add(1, Ordering::Relaxed);
+                stats.max_depth.fetch_max(depth + 1, Ordering::Relaxed);
+            }
+            let (left, right) = selected.split_at_mut(mid);
+            merge_partition_bounded(
+                left,
+                cur_bits,
+                #[cfg(test)]
+                (depth + 1),
+                state,
+            )?;
+            merge_partition_bounded(
+                right,
+                cur_bits,
+                #[cfg(test)]
+                (depth + 1),
+                state,
+            )?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Merges `selected` into `state.dest_acc`, recursively subdividing `selected`
@@ -782,36 +962,16 @@ fn merge_partition_bounded(
     // Recursively subdivide in-place (zero heap allocations) whenever this
     // partition's component-wise estimated working set exceeds this worker's
     // bounded slice.
-    if est_bytes > state.worker_budget && selected.len() > MIN_SUBDIV_ENTRIES && used_bits < 64 {
-        let mut cur_bits = used_bits;
-        while cur_bits < 64 {
-            let bit_pos = 63 - cur_bits;
-            cur_bits += 1;
-            let mid = partition_selected_in_place(state.sources, selected, bit_pos, state.cancel)?;
-            if mid > 0 && mid < selected.len() {
-                #[cfg(test)]
-                if let Some(stats) = state.stats {
-                    stats.subdivisions.fetch_add(1, Ordering::Relaxed);
-                    stats.max_depth.fetch_max(depth + 1, Ordering::Relaxed);
-                }
-                let (left, right) = selected.split_at_mut(mid);
-                merge_partition_bounded(
-                    left,
-                    cur_bits,
-                    #[cfg(test)]
-                    (depth + 1),
-                    state,
-                )?;
-                merge_partition_bounded(
-                    right,
-                    cur_bits,
-                    #[cfg(test)]
-                    (depth + 1),
-                    state,
-                )?;
-                return Ok(());
-            }
-        }
+    if est_bytes > state.worker_budget
+        && try_subdivide_and_merge(
+            selected,
+            used_bits,
+            #[cfg(test)]
+            depth,
+            state,
+        )?
+    {
+        return Ok(());
     }
 
     // Leaf merge into this worker's single reused bounded destination table.
@@ -822,45 +982,21 @@ fn merge_partition_bounded(
         // (or sibling workers transiently hold memory), react to
         // `ResourcesExhausted` by releasing any oversized retained table and
         // recursively subdividing `selected` in-place on the next hash bit.
-        if matches!(err, DataFusionError::ResourcesExhausted(_))
-            && selected.len() > MIN_SUBDIV_ENTRIES
-            && used_bits < 64
-        {
+        if matches!(err, DataFusionError::ResourcesExhausted(_)) {
             let next_budget = (est_bytes / 2).max(1);
             if state.dest_acc.allocated_bytes() > next_budget {
                 state.dest_acc = DictGroupAccumulator::new(&state.spec.aggs);
                 state.dest_res.sync_exact(0)?;
             }
             state.worker_budget = state.worker_budget.min(next_budget);
-            let mut cur_bits = used_bits;
-            while cur_bits < 64 {
-                let bit_pos = 63 - cur_bits;
-                cur_bits += 1;
-                let mid =
-                    partition_selected_in_place(state.sources, selected, bit_pos, state.cancel)?;
-                if mid > 0 && mid < selected.len() {
-                    #[cfg(test)]
-                    if let Some(stats) = state.stats {
-                        stats.subdivisions.fetch_add(1, Ordering::Relaxed);
-                        stats.max_depth.fetch_max(depth + 1, Ordering::Relaxed);
-                    }
-                    let (left, right) = selected.split_at_mut(mid);
-                    merge_partition_bounded(
-                        left,
-                        cur_bits,
-                        #[cfg(test)]
-                        (depth + 1),
-                        state,
-                    )?;
-                    merge_partition_bounded(
-                        right,
-                        cur_bits,
-                        #[cfg(test)]
-                        (depth + 1),
-                        state,
-                    )?;
-                    return Ok(());
-                }
+            if try_subdivide_and_merge(
+                selected,
+                used_bits,
+                #[cfg(test)]
+                depth,
+                state,
+            )? {
+                return Ok(());
             }
         }
         return Err(err);
@@ -906,8 +1042,9 @@ fn merge_partition_bounded(
                 }
                 Some((winners_acc, winners_res)) => {
                     let compact_bytes = compact.allocated_bytes();
-                    let reg_growth =
-                        winners_acc.registry_growth_bytes(compact.registry().dicts().len());
+                    let reg_growth = winners_acc
+                        .registry_growth_bytes(compact.registry().dicts().len())
+                        .saturating_add(compact.registry().varbinview_bytes());
                     let ext_hint = if winners_acc.has_extremum() {
                         compact_bytes
                     } else {
@@ -938,14 +1075,44 @@ fn merge_partition_bounded(
         }
     } else {
         if !state.dest_acc.is_empty() {
-            let batch = state.dest_acc.emit_batch(
-                &state.spec.output_schema,
-                &state.spec.key_output_type,
-                state.spec.output_mode,
-                None,
-                state.work_diag,
-            )?;
-            state.local_batches.push(batch);
+            match state.dest_acc.emit_batch_with_reservation(
+                &EmitBatchOpts {
+                    output_schema: &state.spec.output_schema,
+                    key_output_type: &state.spec.key_output_type,
+                    output_mode: state.spec.output_mode,
+                    top_k: None,
+                    work_diag: state.work_diag,
+                },
+                Some(state.pool),
+                Some((&mut state.local_batches_res, state.local_batches_bytes)),
+            ) {
+                Ok(batch) => {
+                    state.local_batches_bytes = state
+                        .local_batches_bytes
+                        .saturating_add(batch.get_array_memory_size());
+                    state.local_batches.push(batch);
+                }
+                Err(err) if matches!(err, DataFusionError::ResourcesExhausted(_)) => {
+                    // Release this oversized destination table and subdivide
+                    // `selected` so a smaller working table leaves room for
+                    // emitted output batches under tight/opaque pools.
+                    let next_budget = (est_bytes / 2).max(1);
+                    state.dest_acc = DictGroupAccumulator::new(&state.spec.aggs);
+                    state.dest_res.sync_exact(0)?;
+                    state.worker_budget = state.worker_budget.min(next_budget);
+                    if try_subdivide_and_merge(
+                        selected,
+                        used_bits,
+                        #[cfg(test)]
+                        depth,
+                        state,
+                    )? {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
         }
         state.dest_acc.clear_retain_capacity();
         state
@@ -956,21 +1123,23 @@ fn merge_partition_bounded(
     Ok(())
 }
 
-/// Merges `partials` in parallel across radix partitions keyed by the top bits
-/// of each group's cached 64-bit hash without re-hashing strings.
+/// Merges `partials` in parallel across radix partitions keyed by disjoint
+/// middle bits (`24..57`) of each group's cached 64-bit hash without
+/// re-hashing strings or constraining `FlatTagTable`'s H2 tag (`hash >> 57`).
 ///
 /// Each merge worker reuses **one** bounded destination table across all radix
 /// partitions it claims (compacting Top-K winners or emitting finished
 /// key-disjoint [`RecordBatch`]es and resetting via
 /// [`DictGroupAccumulator::clear_retain_capacity`]). Whenever a partition
 /// exceeds a worker's bounded working-memory slice, [`merge_partition_bounded`]
-/// recursively subdivides it in-place on subsequent hash bits with zero heap
-/// allocations, decoupling merge working-set cost from high thread counts.
+/// recursively subdivides it in-place on subsequent disjoint hash bits with
+/// zero heap allocations, decoupling merge working-set cost from high thread
+/// counts.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] if `ctx.pool` rejects
-/// scatter or destination radix merge pre-admission,
+/// scatter, destination radix merge, or output batch pre-admission,
 /// [`DataFusionError::Execution`] on cancellation or worker join failure, or
 /// propagates any extremum/emission error.
 ///
@@ -981,7 +1150,7 @@ fn merge_partition_bounded(
 async fn merge_partials_parallel_radix(
     partials: Vec<(DictGroupAccumulator, FusedReservation)>,
     ctx: RadixMergeCtx<'_>,
-) -> DataFusionResult<Vec<RecordBatch>> {
+) -> DataFusionResult<RetainedBatches> {
     let spec = ctx.spec;
     let target_partitions = ctx.target_partitions;
     let top_k = ctx.top_k;
@@ -1006,9 +1175,7 @@ async fn merge_partials_parallel_radix(
         })
     };
     if per_part_top_k.is_some_and(|tk| tk.limit == 0) {
-        return Ok(vec![RecordBatch::new_empty(Arc::clone(
-            &spec.output_schema,
-        ))]);
+        return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
 
     let base_parts = target_partitions.max(1).next_power_of_two();
@@ -1028,11 +1195,6 @@ async fn merge_partials_parallel_radix(
         .next_power_of_two();
     let num_parts = base_parts.max(byte_parts).min(MAX_RADIX_PARTITIONS);
     let initial_used_bits = num_parts.trailing_zeros();
-    let part_shift = if num_parts <= 1 {
-        0_u32
-    } else {
-        64 - initial_used_bits
-    };
 
     // Count entries per radix partition first so scatter vectors are pre-admitted
     // and allocated with exact capacity (zero uncharged growth).
@@ -1046,11 +1208,7 @@ async fn merge_partials_parallel_radix(
             {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            let p = if num_parts <= 1 {
-                0
-            } else {
-                usize::try_from(hash >> part_shift).unwrap_or(0)
-            };
+            let p = radix_partition_index(hash, num_parts);
             part_counts[p] = part_counts[p].saturating_add(1);
         }
     }
@@ -1074,11 +1232,7 @@ async fn merge_partials_parallel_radix(
             {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            let p = if num_parts <= 1 {
-                0
-            } else {
-                usize::try_from(hash >> part_shift).unwrap_or(0)
-            };
+            let p = radix_partition_index(hash, num_parts);
             let grp_u32 = u32::try_from(grp_idx).expect("group index fits in u32");
             buckets[p].push((src_u32, grp_u32));
         }
@@ -1094,9 +1248,7 @@ async fn merge_partials_parallel_radix(
         .collect();
     let total_tasks = non_empty_buckets.len();
     if total_tasks == 0 {
-        return Ok(vec![RecordBatch::new_empty(Arc::clone(
-            &spec.output_schema,
-        ))]);
+        return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
 
     // Decouple merge concurrency and per-worker destination slice from raw
@@ -1114,13 +1266,9 @@ async fn merge_partials_parallel_radix(
                 .max(1)
                 .min(total_tasks)
                 .min(max_workers_by_mem);
-            // Leave headroom for concurrent Top-K heap / winner compaction
-            // when `per_part_top_k` is active.
-            let divisor = if per_part_top_k.is_some() {
-                workers.saturating_mul(2).max(1)
-            } else {
-                workers.max(1)
-            };
+            // Leave headroom for concurrent output batch retention (full-output
+            // mode) or Top-K heap / winner compaction (`per_part_top_k` mode).
+            let divisor = workers.saturating_mul(2).max(1);
             let budget = (avail / divisor).min(cap_dest_bytes);
             (workers, budget)
         }
@@ -1172,6 +1320,11 @@ async fn merge_partials_parallel_radix(
                 ),
                 worker_winners: None,
                 local_batches: Vec::new(),
+                local_batches_res: FusedReservation::new(
+                    format!("FusedDictGroupExec[merge_out:{worker_idx}]"),
+                    &pool_w,
+                ),
+                local_batches_bytes: 0,
                 #[cfg(test)]
                 stats: merge_stats_w.as_deref(),
             };
@@ -1242,9 +1395,13 @@ async fn merge_partials_parallel_radix(
             drop(state.dest_acc);
             drop(state.dest_res);
             if per_part_top_k.is_some() {
+                drop(state.local_batches_res);
                 Ok(MergeWorkerOutput::TopK(state.worker_winners.map(Box::new)))
             } else {
-                Ok(MergeWorkerOutput::Batches(state.local_batches))
+                Ok(MergeWorkerOutput::Batches(
+                    state.local_batches,
+                    state.local_batches_res,
+                ))
             }
         });
     }
@@ -1252,6 +1409,7 @@ async fn merge_partials_parallel_radix(
     let mut merged_winners: Vec<DictGroupAccumulator> = Vec::new();
     let mut merged_reservations: Vec<FusedReservation> = Vec::new();
     let mut out_batches: Vec<RecordBatch> = Vec::new();
+    let mut out_reservations: Vec<FusedReservation> = Vec::new();
 
     while let Some(joined) = tokio::select! {
         biased;
@@ -1285,8 +1443,11 @@ async fn merge_partials_parallel_radix(
                 }
             }
             MergeWorkerOutput::TopK(None) => {}
-            MergeWorkerOutput::Batches(mut batches) => {
+            MergeWorkerOutput::Batches(mut batches, res) => {
                 out_batches.append(&mut batches);
+                if res.reserved() > 0 {
+                    out_reservations.push(res);
+                }
             }
         }
     }
@@ -1299,6 +1460,7 @@ async fn merge_partials_parallel_radix(
     drop(source_reservations);
 
     if let Some(top_k_spec) = per_part_top_k {
+        let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", pool);
         let batch = DictGroupAccumulator::emit_top_k_from_partitions(
             &merged_winners,
             &spec.output_schema,
@@ -1306,16 +1468,18 @@ async fn merge_partials_parallel_radix(
             top_k_spec,
             work_diag,
             Some(pool),
+            Some((&mut output_res, 0)),
         )?;
+        drop(merged_winners);
         drop(merged_reservations);
-        return Ok(vec![batch]);
+        return Ok(RetainedBatches::single(batch, output_res));
     }
 
     drop(merged_reservations);
     if out_batches.is_empty() {
-        out_batches.push(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+        return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
-    Ok(out_batches)
+    Ok(RetainedBatches::from_parts(out_batches, out_reservations))
 }
 
 /// Runs the dictionary-domain grouped scan across bounded parallel
@@ -1341,7 +1505,7 @@ async fn execute_dict_group_scan(
     top_k: Option<DictTopKSpec>,
     work_diag: Option<DictWorkDiagnosticCounts>,
     #[cfg(test)] test_hooks: Option<DictExecTestHooks>,
-) -> DataFusionResult<Vec<RecordBatch>> {
+) -> DataFusionResult<RetainedBatches> {
     let pool = Arc::clone(context.memory_pool());
     #[cfg(test)]
     let cancel_override = test_hooks.as_ref().and_then(|h| h.cancel_override.clone());
@@ -1375,9 +1539,7 @@ async fn execute_dict_group_scan(
         .map(|fg| fg.files().len())
         .sum();
     if total_files == 0 {
-        return Ok(vec![RecordBatch::new_empty(Arc::clone(
-            &spec.output_schema,
-        ))]);
+        return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
 
     let object_store = context
@@ -1397,9 +1559,7 @@ async fn execute_dict_group_scan(
         }
     }
     if seeds.is_empty() {
-        return Ok(vec![RecordBatch::new_empty(Arc::clone(
-            &spec.output_schema,
-        ))]);
+        return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
 
     #[cfg(test)]
@@ -1459,25 +1619,29 @@ async fn execute_dict_group_scan(
     }
 
     if partials.is_empty() {
-        return Ok(vec![RecordBatch::new_empty(Arc::clone(
-            &spec.output_schema,
-        ))]);
+        return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
 
     if partials.len() == 1 {
-        let (acc, _res) = partials
+        let (acc, acc_res) = partials
             .into_iter()
             .next()
             .expect("single partial branch has one element");
-        let batch = acc.emit_batch_with_pool(
-            &spec.output_schema,
-            &spec.key_output_type,
-            spec.output_mode,
-            top_k,
-            work_diag.as_ref(),
+        let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", &pool);
+        let batch = acc.emit_batch_with_reservation(
+            &EmitBatchOpts {
+                output_schema: &spec.output_schema,
+                key_output_type: &spec.key_output_type,
+                output_mode: spec.output_mode,
+                top_k,
+                work_diag: work_diag.as_ref(),
+            },
             Some(&pool),
+            Some((&mut output_res, 0)),
         )?;
-        return Ok(vec![batch]);
+        drop(acc);
+        drop(acc_res);
+        return Ok(RetainedBatches::single(batch, output_res));
     }
 
     let total_groups: usize = partials.iter().map(|(a, _)| a.len()).sum();
@@ -1510,7 +1674,9 @@ async fn execute_dict_group_scan(
     let (mut final_acc, mut final_reservation) = partials.swap_remove(largest_idx);
 
     for (partial, partial_reservation) in partials {
-        let reg_growth = final_acc.registry_growth_bytes(partial.registry().dicts().len());
+        let reg_growth = final_acc
+            .registry_growth_bytes(partial.registry().dicts().len())
+            .saturating_add(partial.registry().varbinview_bytes());
         let ext_hint = if final_acc.has_extremum() {
             partial.allocated_bytes()
         } else {
@@ -1530,15 +1696,21 @@ async fn execute_dict_group_scan(
         final_reservation.sync_exact(final_acc.allocated_bytes())?;
     }
 
-    let batch = final_acc.emit_batch_with_pool(
-        &spec.output_schema,
-        &spec.key_output_type,
-        spec.output_mode,
-        top_k,
-        work_diag.as_ref(),
+    let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", &pool);
+    let batch = final_acc.emit_batch_with_reservation(
+        &EmitBatchOpts {
+            output_schema: &spec.output_schema,
+            key_output_type: &spec.key_output_type,
+            output_mode: spec.output_mode,
+            top_k,
+            work_diag: work_diag.as_ref(),
+        },
         Some(&pool),
+        Some((&mut output_res, 0)),
     )?;
-    Ok(vec![batch])
+    drop(final_acc);
+    drop(final_reservation);
+    Ok(RetainedBatches::single(batch, output_res))
 }
 
 #[cfg(test)]
@@ -1997,7 +2169,7 @@ mod tests {
         let full_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&full_peak_pool) as Arc<dyn MemoryPool>;
         let fp0 = build_skewed_partial(0, &full_pool_dyn);
         let fp1 = build_skewed_partial(1, &full_pool_dyn);
-        let _full_merged = merge_partials_parallel_radix(
+        let full_merged = merge_partials_parallel_radix(
             vec![fp0, fp1],
             RadixMergeCtx {
                 spec: &spec_topk,
@@ -2012,6 +2184,11 @@ mod tests {
         )
         .await
         .expect("full skewed merge");
+        assert!(
+            full_pool_dyn.reserved() > 0,
+            "full merge output batches must remain reserved until dropped or yielded"
+        );
+        drop(full_merged);
         let full_peak = full_peak_pool.peak_reserved();
         assert_eq!(full_pool_dyn.reserved(), 0);
 
@@ -2039,7 +2216,8 @@ mod tests {
             },
         )
         .await
-        .expect("top-k skewed merge");
+        .expect("top-k skewed merge")
+        .into_batches();
         let topk_peak = topk_peak_pool.peak_reserved();
         assert_eq!(topk_pool_dyn.reserved(), 0);
         assert!(
@@ -2291,14 +2469,14 @@ mod tests {
     /// exact SQL counts and zero `StringArena` bytes for dictionary-origin keys.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn bounded_merge_reuses_table_and_recursively_subdivides_under_tight_peak_pool() {
-        use vortex::array::arrays::VarBinViewArray;
+        use vortex::buffer::Buffer;
         use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
-        use vortex::mask::Mask;
 
         use super::RadixMergeStats;
         use crate::oracle::fused::dictionary::countwalk::DictValuesSlice;
         use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
         use crate::oracle::fused::test_support::PeakTrackingPool;
+        use crate::storage::file_cache::{FlatDict, RetainedFlatDict, UncachedFlatDictReservation};
 
         let (_, file_groups, schema, session) = build_multi_file_vortex_fixture(1, 10, 5).await;
         let spec = Arc::new(make_spec(
@@ -2310,23 +2488,34 @@ mod tests {
         let source_field = Arc::clone(&schema.fields()[0]);
         let aggs = vec![DictGroupAggKind::CountStar];
 
-        // Build two dictionary-origin worker partials (20,000 long URLs each,
-        // 10,000 overlapping => 30,000 distinct groups, ZERO StringArena bytes).
+        // Build two dictionary-origin worker partials backed by file-cache
+        // style `RetainedFlatDict` (20,000 long URLs each, 10,000 overlapping
+        // => 30,000 distinct groups, ZERO StringArena bytes).
         let build_dict_partial = |start_id: usize,
                                   pool: &Arc<dyn MemoryPool>|
          -> (DictGroupAccumulator, FusedReservation) {
             let n = 20_000_usize;
-            let vals: Vec<Option<String>> = (start_id..start_id + n)
-                .map(|i| {
-                    Some(format!(
-                        "https://bounded-merge.example.com/radix/subdiv/path/{i:08}"
-                    ))
-                })
-                .collect();
-            let slice = DictValuesSlice::VarBinView {
-                values: VarBinViewArray::from_iter_nullable_str(vals),
-                validity: Mask::new_true(n),
+            let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
+            let mut bytes: Vec<u8> = Vec::with_capacity(n * 64);
+            offsets.push(0);
+            for i in start_id..start_id + n {
+                let s = format!("https://bounded-merge.example.com/radix/subdiv/path/{i:08}");
+                bytes.extend_from_slice(s.as_bytes());
+                offsets.push(u32::try_from(bytes.len()).expect("offset fits u32"));
+            }
+            let flat = FlatDict {
+                offsets: Buffer::from(offsets),
+                bytes,
+                is_sorted: true,
+                empty_code: None,
+                is_binary: false,
             };
+            let slice = DictValuesSlice::Flat(RetainedFlatDict::Uncached(Arc::new(
+                UncachedFlatDictReservation {
+                    flat,
+                    reservation: None,
+                },
+            )));
             let mut counter = SliceCodeCounter::default();
             counter.prepare_for_dict(n);
             let codes: Vec<u32> = (0..n)
@@ -2353,8 +2542,8 @@ mod tests {
         };
 
         // Measure partial + scatter baseline to set a tight finite pool limit
-        // that forces recursive subdivision (`est_bytes > worker_budget`) while
-        // still admitting bounded subdivided leaves.
+        // that admits retained output batches (~2.2 MiB for 30,000 emitted
+        // URLs) while forcing recursive subdivision and bounded table reuse.
         let probe_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
         let (p0_probe, r0_probe) = build_dict_partial(0, &probe_pool);
         let (p1_probe, r1_probe) = build_dict_partial(10_000, &probe_pool);
@@ -2363,15 +2552,16 @@ mod tests {
             .saturating_add(p1_probe.allocated_bytes());
         drop((p0_probe, r0_probe, p1_probe, r1_probe));
 
-        // 40,000 scatter entries × 8 bytes = ~320 KiB; with 2 radix partitions
-        // (~20,000 entries / ~940 KiB each) and 380 KiB headroom over
-        // partials+scatter, neither worker can fit an un-subdivided bucket
-        // (940 KiB) or depth-1 half (471 KiB), deterministically forcing
-        // recursive in-place subdivision (>= depth 2) and destination reuse.
+        // 40,000 scatter entries × 8 bytes = ~320 KiB, plus ~2.5 MiB for the
+        // 30,000 emitted output rows retained on `local_batches_res`, plus
+        // 256 KiB working-set headroom forcing multi-level recursive
+        // subdivision and bounded destination table reuse across leaves.
         let scatter_est = 40_000_usize * size_of::<(u32, u32)>() + 16 * 1024;
+        let output_batches_est = 30_000_usize * 84;
         let tight_limit = base_bytes
             .saturating_add(scatter_est)
-            .saturating_add(380 * 1024);
+            .saturating_add(output_batches_est)
+            .saturating_add(256 * 1024);
 
         let peak_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
             tight_limit,
@@ -2395,7 +2585,8 @@ mod tests {
             },
         )
         .await
-        .expect("bounded radix merge with recursive subdivision must succeed");
+        .expect("bounded radix merge with recursive subdivision must succeed")
+        .into_batches();
 
         assert_eq!(peak_pool.reserved(), 0, "pool must settle to 0");
         assert!(
@@ -2555,6 +2746,183 @@ mod tests {
             controlled_park.current_active(),
             0,
             "cancelled execution must drain all parked object-store reads to 0"
+        );
+    }
+
+    /// Verifies that radix partition bucket selection and recursive subdivision
+    /// bits are strictly disjoint from `FlatTagTable`'s 7-bit H2 tag
+    /// (`hash >> 57`), so every partition bucket preserves full 7-bit H2 SIMD
+    /// entropy across `2..=4,096` partitions.
+    #[test]
+    fn radix_partition_and_subdivision_bits_are_disjoint_from_h2_tag() {
+        use super::{
+            RADIX_HASH_BIT_END, RADIX_HASH_BIT_OFFSET, RADIX_HASH_MAX_BITS, radix_partition_index,
+            radix_subdiv_bit_pos,
+        };
+
+        // 1. Changing any bit in `hash >> 57` (all 128 H2 tags) must NEVER
+        //    alter `radix_partition_index(hash, num_parts)`.
+        for num_parts in [2_usize, 16, 64, 128, 4_096] {
+            for target_part in [0_usize, 1, num_parts / 2, num_parts - 1] {
+                let base_hash = (u64::try_from(target_part).expect("part fits u64")
+                    << RADIX_HASH_BIT_OFFSET)
+                    | 0x0000_0000_00AB_CDEF_u64;
+                let mut seen_h2_tags = [false; 128];
+                for h2 in 0_u64..128 {
+                    let hash = (h2 << 57) | base_hash;
+                    assert_eq!(
+                        radix_partition_index(hash, num_parts),
+                        target_part,
+                        "H2 tag {h2} must not correlate with partition bucket for num_parts={num_parts}"
+                    );
+                    let extracted_h2 = usize::try_from(hash >> 57).expect("h2 fits usize");
+                    seen_h2_tags[extracted_h2] = true;
+                }
+                assert!(
+                    seen_h2_tags.iter().all(|&seen| seen),
+                    "all 128 H2 tags must remain reachable within bucket {target_part} at num_parts={num_parts}"
+                );
+            }
+        }
+
+        // 2. Every recursive subdivision bit position must stay strictly inside
+        //    `24..57`, never touching H2 tag bits `57..=63` or low table bits `0..24`.
+        for step in 0..RADIX_HASH_MAX_BITS {
+            let bit_pos = radix_subdiv_bit_pos(step);
+            assert!(
+                (RADIX_HASH_BIT_OFFSET..RADIX_HASH_BIT_END).contains(&bit_pos),
+                "subdivision step {step} chose out-of-range bit {bit_pos}"
+            );
+            assert!(
+                bit_pos < 57,
+                "subdivision bit {bit_pos} must never overlap FlatTagTable H2 tag bits 57..=63"
+            );
+        }
+    }
+
+    /// Live concurrent radix merge overlap proof: spawns `>= 2` merge workers
+    /// synchronized through `Barrier::new(2)` inside `merge_partials_parallel_radix`,
+    /// proving real simultaneous merge execution (would deadlock if sequential
+    /// or `< 2` workers) and exact output + memory settlement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_concurrent_radix_merge_overlap_with_barrier() {
+        use super::RadixMergeStats;
+
+        let (_, file_groups, schema, session) = build_multi_file_vortex_fixture(1, 10, 5).await;
+        let spec = Arc::new(make_spec(
+            &schema,
+            file_groups,
+            &session,
+            AggregateOutputMode::Single,
+        ));
+        let source_field = Arc::clone(&schema.fields()[0]);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+
+        let build_partial = |offset: usize| {
+            let vals: Vec<String> = (offset..offset + 10_000)
+                .map(|i| format!("https://overlap.example.com/radix/key/{i:06}"))
+                .collect();
+            let arr: arrow::array::ArrayRef = Arc::new(StringArray::from(vals));
+            let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+            acc.consume_fallback_arrow(&arr, None, &source_field, None, None)
+                .expect("consume");
+            let mut res = FusedReservation::new("test-overlap-src", &pool);
+            res.sync_exact(acc.allocated_bytes()).expect("admit src");
+            (acc, res)
+        };
+
+        let p0 = build_partial(0);
+        let p1 = build_partial(5_000);
+        let stats = Arc::new(RadixMergeStats::default());
+        let barrier = Arc::new(Barrier::new(2));
+
+        let retained = tokio::time::timeout(
+            Duration::from_secs(5),
+            merge_partials_parallel_radix(
+                vec![p0, p1],
+                RadixMergeCtx {
+                    spec: &spec,
+                    target_partitions: 2,
+                    top_k: None,
+                    work_diag: None,
+                    cancel: None,
+                    pool: &pool,
+                    merge_barrier: Some(barrier),
+                    merge_stats: Some(Arc::clone(&stats)),
+                },
+            ),
+        )
+        .await
+        .expect("2 merge workers must overlap concurrently at Barrier::new(2) without deadlock")
+        .expect("concurrent radix merge must succeed");
+
+        assert!(
+            stats.merge_workers_spawned.load(Ordering::Relaxed) >= 2,
+            "expected merge_workers_spawned >= 2, got {}",
+            stats.merge_workers_spawned.load(Ordering::Relaxed)
+        );
+        assert!(
+            pool.reserved() > 0,
+            "output batches must retain memory reservation until yielded or dropped"
+        );
+        let batches = retained.into_batches();
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "dropping RetainedBatches must settle pool to 0"
+        );
+        let merged = batches_to_map(&batches);
+        assert_eq!(merged.len(), 15_000);
+        assert_eq!(merged.values().sum::<i64>(), 20_000);
+    }
+
+    /// Live output-reservation retention proof: executes `FusedDictGroupExec`
+    /// over a multi-batch radix merge, polls the first batch from the live
+    /// stream while unemitted batches remain buffered inside the stream,
+    /// verifies `pool.reserved() > 0` while unemitted batches sit in the
+    /// stream, and verifies `pool.reserved() == 0` immediately on stream drop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_output_reservation_retained_while_unemitted_batch_sits_in_stream_and_settles_on_drop()
+     {
+        use datafusion::physical_plan::ExecutionPlan as _;
+        use futures_util::StreamExt as _;
+
+        let (store, file_groups, schema, session) =
+            build_multi_file_vortex_fixture(2, 10_000, 20_000).await;
+        let url = ObjectStoreUrl::parse("memory://test").expect("url");
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("runtime");
+        rt.register_object_store(url.as_ref(), store);
+        let ctx =
+            SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), rt);
+        let exec = Arc::new(make_exec(
+            &schema,
+            file_groups,
+            &session,
+            AggregateOutputMode::Single,
+            None,
+        ));
+
+        let mut stream = exec.execute(0, ctx.task_ctx()).expect("execute stream");
+        let first_batch = stream
+            .next()
+            .await
+            .expect("stream must yield at least one batch")
+            .expect("first batch must succeed");
+        assert!(first_batch.num_rows() > 0);
+        assert!(
+            pool.reserved() > 0,
+            "unemitted batches sitting in stream must keep pool.reserved() > 0"
+        );
+
+        drop(stream);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "dropping stream with unemitted batches must immediately settle pool.reserved() to 0"
         );
     }
 }

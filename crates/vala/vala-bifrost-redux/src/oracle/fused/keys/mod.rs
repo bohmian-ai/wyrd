@@ -165,6 +165,18 @@ impl GroupKey {
         }
     }
 
+    /// Returns the exact byte length of a string key ([`Self::Str`] or
+    /// [`Self::DictStr`]), or `0` for non-string and `NULL` keys.
+    #[inline]
+    #[must_use]
+    pub(crate) fn str_bytes_len(self, registry: &DictRegistry) -> usize {
+        match self {
+            Self::Str(s) => s.len(),
+            Self::DictStr(d) => registry.bytes_of(d.dict_slot(), d.code()).len(),
+            _ => 0,
+        }
+    }
+
     /// Borrows the exact byte representation of a string key ([`Self::Str`] or
     /// [`Self::DictStr`]), returning `None` for non-string keys.
     #[inline]
@@ -1504,5 +1516,22 @@ mod tests {
         }
         // `table_meta_bytes()` must strictly exclude the 1 MiB arena slab.
         assert!(table.allocated_bytes() > table.table_meta_bytes());
+    }
+
+    /// Verifies that [`GroupKeyTable::estimate_table_bytes`] matches
+    /// [`FlatTagTable::allocation_size`] byte-for-byte across empty, boundary,
+    /// and large capacities.
+    #[test]
+    fn estimate_table_bytes_matches_flat_tag_table_allocation_size_exactly() {
+        use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+
+        for n in [0_usize, 1, 12, 13, 16, 1_000, 100_000] {
+            let estimated = GroupKeyTable::estimate_table_bytes(n);
+            let actual = FlatTagTable::<u32>::with_capacity(n).allocation_size();
+            assert_eq!(
+                estimated, actual,
+                "estimate_table_bytes({n}) must equal FlatTagTable::<u32>::with_capacity({n}).allocation_size()"
+            );
+        }
     }
 }

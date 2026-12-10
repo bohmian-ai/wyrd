@@ -41,6 +41,7 @@ use super::DictWorkDiagnosticCounts;
 use super::front_light::SliceCodeCounter;
 use crate::oracle::fused::keys::strings::{STRING_ARENA_SLAB_BYTES, StringArena};
 use crate::oracle::fused::keys::{GroupKey, GroupKeyTable};
+use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::fused::spec::AggregateOutputMode;
 use crate::storage::file_cache::RetainedFlatDict;
 
@@ -61,6 +62,20 @@ pub(crate) enum DictGroupAggKind {
         /// Exact Arrow output type (`Utf8`, `Utf8View`, `LargeUtf8`, `Binary`, etc.).
         data_type: DataType,
     },
+}
+
+/// Emission parameters for [`DictGroupAccumulator::emit_batch_with_reservation`].
+pub(crate) struct EmitBatchOpts<'a> {
+    /// Exact Arrow output schema.
+    pub(crate) output_schema: &'a SchemaRef,
+    /// Exact Arrow output [`DataType`] of the group key column.
+    pub(crate) key_output_type: &'a DataType,
+    /// Aggregate output mode (`Single`, `Partial`, or `Final`).
+    pub(crate) output_mode: AggregateOutputMode,
+    /// Optional count-descending Top-K contract.
+    pub(crate) top_k: Option<DictTopKSpec>,
+    /// Optional REQ-011 work-diagnostic counters.
+    pub(crate) work_diag: Option<&'a DictWorkDiagnosticCounts>,
 }
 
 /// Typed count-descending Top-K contract pushed from an enclosing
@@ -137,6 +152,32 @@ impl DictValuesSlice {
                 .map(vortex::array::buffer::BufferHandle::len)
                 .sum::<usize>()
                 .saturating_add(values.len().saturating_mul(12)),
+        }
+    }
+
+    /// Returns the heap bytes owned by a decoded non-`FlatDict`
+    /// [`Self::VarBinView`] dictionary (`0` for shared file-cache
+    /// [`Self::Flat`] dictionaries).
+    #[inline]
+    #[must_use]
+    pub(crate) fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Flat(_) => 0,
+            Self::VarBinView { values, validity } => {
+                let data_bytes: usize = values
+                    .data_buffers()
+                    .iter()
+                    .map(vortex::array::buffer::BufferHandle::len)
+                    .sum();
+                let views_bytes = values.len().saturating_mul(16);
+                let validity_bytes = match validity {
+                    Mask::AllTrue(_) | Mask::AllFalse(_) => 0,
+                    Mask::Values(_) => values.len().div_ceil(8),
+                };
+                data_bytes
+                    .saturating_add(views_bytes)
+                    .saturating_add(validity_bytes)
+            }
         }
     }
 
@@ -274,6 +315,10 @@ pub(crate) struct DictRegistry {
     /// O(1) `(tag, ptr, len) -> dict_slot` index preventing quadratic scans
     /// when registering many file dictionaries.
     index: HashMap<(u8, usize, usize), u32>,
+    /// Incremental heap byte total for decoded non-`FlatDict`
+    /// [`DictValuesSlice::VarBinView`] payloads pinned in [`Self::dicts`],
+    /// keeping [`Self::allocated_bytes`] `O(1)`.
+    varbinview_bytes: usize,
 }
 
 impl DictRegistry {
@@ -328,6 +373,9 @@ impl DictRegistry {
             return existing;
         }
         let slot = u32::try_from(self.dicts.len()).expect("dict slot fits in u32");
+        self.varbinview_bytes = self
+            .varbinview_bytes
+            .saturating_add(dict.owned_heap_bytes());
         self.dicts.push(dict);
         self.index.insert(id, slot);
         slot
@@ -366,6 +414,7 @@ impl DictRegistry {
     pub(crate) fn clear_retain_capacity(&mut self) {
         self.dicts.clear();
         self.index.clear();
+        self.varbinview_bytes = 0;
     }
 
     /// Computes a conservative upper bound on additional heap bytes required by
@@ -404,13 +453,24 @@ impl DictRegistry {
         &self.dicts
     }
 
-    /// Estimates heap bytes of the registry's `dicts` vector and `index` map.
+    /// Returns total heap bytes owned by decoded non-`FlatDict`
+    /// [`DictValuesSlice::VarBinView`] slices pinned in this registry.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn varbinview_bytes(&self) -> usize {
+        self.varbinview_bytes
+    }
+
+    /// Estimates heap bytes of the registry's `dicts` vector, `index` map, and
+    /// any pinned decoded non-`FlatDict` [`DictValuesSlice::VarBinView`]
+    /// payloads.
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.dicts
             .capacity()
             .saturating_mul(size_of::<DictValuesSlice>())
             .saturating_add(Self::estimate_index_bytes(self.index.capacity()))
+            .saturating_add(self.varbinview_bytes)
     }
 }
 
@@ -990,8 +1050,11 @@ impl DictGroupAccumulator {
             )
             .saturating_add(owned_ext_bytes);
         let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
+        let total_varbinview_bytes: usize =
+            sources.iter().map(|s| s.registry.varbinview_bytes()).sum();
         let registry_bytes = if total_dicts > 0 {
             DictRegistry::estimate_bytes(total_dicts)
+                .saturating_add(total_varbinview_bytes)
                 .saturating_add(total_dicts.saturating_mul(size_of::<Option<u32>>()))
                 .saturating_add(
                     sources
@@ -1110,7 +1173,10 @@ impl DictGroupAccumulator {
             .saturating_add(owned_ext_bytes);
 
         let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
-        let needed_registry = DictRegistry::estimate_bytes(total_dicts);
+        let total_varbinview_bytes: usize =
+            sources.iter().map(|s| s.registry.varbinview_bytes()).sum();
+        let needed_registry =
+            DictRegistry::estimate_bytes(total_dicts).saturating_add(total_varbinview_bytes);
         let remap_scratch = if total_dicts > 0 || has_extremum {
             total_dicts
                 .saturating_mul(size_of::<Option<u32>>())
@@ -1149,6 +1215,47 @@ impl DictGroupAccumulator {
         }
     }
 
+    /// Computes exact worst-case accumulator growth for an Arrow string/binary
+    /// (or scalar) column by walking its per-row byte lengths with zero heap
+    /// allocations.
+    #[must_use]
+    pub(crate) fn estimate_arrow_growth(&self, col: &ArrayRef) -> usize {
+        fn estimate_accessor<A>(acc: &DictGroupAccumulator, arr: A) -> usize
+        where
+            A: arrow::array::ArrayAccessor,
+            A::Item: AsRef<[u8]>,
+        {
+            let len = arr.len();
+            acc.worst_case_growth_bytes_for_lengths(
+                len,
+                (0..len).map(|i| {
+                    if arr.is_null(i) {
+                        0
+                    } else {
+                        arr.value(i).as_ref().len()
+                    }
+                }),
+            )
+        }
+
+        let any = col.as_any();
+        if let Some(arr) = any.downcast_ref::<StringArray>() {
+            estimate_accessor(self, arr)
+        } else if let Some(arr) = any.downcast_ref::<StringViewArray>() {
+            estimate_accessor(self, arr)
+        } else if let Some(arr) = any.downcast_ref::<LargeStringArray>() {
+            estimate_accessor(self, arr)
+        } else if let Some(arr) = any.downcast_ref::<BinaryArray>() {
+            estimate_accessor(self, arr)
+        } else if let Some(arr) = any.downcast_ref::<BinaryViewArray>() {
+            estimate_accessor(self, arr)
+        } else if let Some(arr) = any.downcast_ref::<LargeBinaryArray>() {
+            estimate_accessor(self, arr)
+        } else {
+            self.worst_case_growth_bytes_for_lengths(col.len(), std::iter::empty())
+        }
+    }
+
     /// Pass 2 live-code countwalk: walks live codes adaptively in dense
     /// dictionary order (when `counter.is_dense()`) or sparse `touched` order,
     /// collapsing adjacent equal derived-expression keys when `key_expr` is
@@ -1163,6 +1270,7 @@ impl DictGroupAccumulator {
     ///
     /// Propagates any expression evaluation error on live codes (preserving
     /// exact DataFusion fallible-expression semantics) or UTF-8/bounds errors.
+    #[cfg(test)]
     pub(crate) fn consume_live_codes(
         &mut self,
         dict_slice: DictValuesSlice,
@@ -1172,6 +1280,36 @@ impl DictGroupAccumulator {
         work_diag: Option<&DictWorkDiagnosticCounts>,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
+        let ctx = super::DictFlushCtx {
+            source_field,
+            key_expr,
+            work_diag,
+            cancel,
+        };
+        self.consume_live_codes_with_reservation(dict_slice, counter, &ctx, None)
+    }
+
+    /// Variant of [`Self::consume_live_codes`] that pre-admits evaluated
+    /// derived-expression output string growth (e.g., `concat` producing longer
+    /// strings than input dictionary entries) against `pre_admit` BEFORE
+    /// interning into [`GroupKeyTable`] / [`StringArena`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pre_admit` rejects
+    /// the post-evaluation growth budget, [`DataFusionError::Execution`] on
+    /// cancellation, or propagates any expression evaluation / bounds error.
+    pub(crate) fn consume_live_codes_with_reservation(
+        &mut self,
+        dict_slice: DictValuesSlice,
+        counter: &SliceCodeCounter,
+        ctx: &super::DictFlushCtx<'_>,
+        mut pre_admit: Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<()> {
+        let source_field = ctx.source_field;
+        let key_expr = ctx.key_expr;
+        let work_diag = ctx.work_diag;
+        let cancel = ctx.cancel;
         let mut total_null_count = counter.null_count();
         let live_count = counter.live_code_count();
         if live_count > 0 {
@@ -1229,10 +1367,28 @@ impl DictGroupAccumulator {
                     let evaluated = expr
                         .evaluate(&compact_batch)?
                         .into_array(valid_touched.len())?;
+                    let needs_registry = self.has_extremum();
+                    if let Some((ref mut reservation, external_bytes)) = pre_admit {
+                        let compact_bytes = compact_batch.get_array_memory_size();
+                        let eval_bytes = evaluated.get_array_memory_size();
+                        let acc_growth = self.estimate_arrow_growth(&evaluated);
+                        let reg_growth = if needs_registry {
+                            self.registry_growth_bytes(1)
+                                .saturating_add(dict_slice.owned_heap_bytes())
+                        } else {
+                            0
+                        };
+                        let target = external_bytes
+                            .saturating_add(self.allocated_bytes())
+                            .saturating_add(compact_bytes)
+                            .saturating_add(eval_bytes)
+                            .saturating_add(acc_growth)
+                            .saturating_add(reg_growth);
+                        reservation.sync(target)?;
+                    }
                     if let Some(diag) = work_diag {
                         diag.deferred_materializations.add(valid_touched.len());
                     }
-                    let needs_registry = self.has_extremum();
                     let is_sorted = dict_slice.is_sorted();
                     let dict_slot = needs_registry.then(|| self.registry.register(dict_slice));
                     let eval_ref = evaluated.as_ref();
@@ -1456,7 +1612,7 @@ impl DictGroupAccumulator {
         }
 
         if total_null_count > 0 {
-            self.consume_null_rows(total_null_count, source_field, key_expr)?;
+            self.consume_null_rows(total_null_count, source_field, key_expr, pre_admit)?;
         }
         Ok(())
     }
@@ -1522,12 +1678,20 @@ impl DictGroupAccumulator {
         null_count: u64,
         source_field: &FieldRef,
         key_expr: Option<&Arc<dyn PhysicalExpr>>,
+        pre_admit: Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<()> {
         let (group_id, is_new) = if let Some(expr) = key_expr {
             let schema = Arc::new(Schema::new(vec![Arc::clone(source_field)]));
             let null_arr = new_null_array(source_field.data_type(), 1);
             let batch = RecordBatch::try_new(schema, vec![null_arr])?;
             let evaluated = expr.evaluate(&batch)?.into_array(1)?;
+            if let Some((reservation, external_bytes)) = pre_admit {
+                let target = external_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(evaluated.get_array_memory_size())
+                    .saturating_add(self.estimate_arrow_growth(&evaluated));
+                reservation.sync(target)?;
+            }
             self.keys
                 .intern_arrow_value(evaluated.as_ref(), 0, &self.registry)?
         } else {
@@ -1556,6 +1720,7 @@ impl DictGroupAccumulator {
     /// # Errors
     ///
     /// Propagates any expression evaluation or type mismatch error.
+    #[cfg(test)]
     pub(crate) fn consume_fallback_arrow(
         &mut self,
         source_array: &ArrayRef,
@@ -1564,6 +1729,34 @@ impl DictGroupAccumulator {
         key_expr: Option<&Arc<dyn PhysicalExpr>>,
         work_diag: Option<&DictWorkDiagnosticCounts>,
     ) -> DataFusionResult<()> {
+        let ctx = super::DictFlushCtx {
+            source_field,
+            key_expr,
+            work_diag,
+            cancel: None,
+        };
+        self.consume_fallback_arrow_with_reservation(source_array, ancestor_mask, &ctx, None)
+    }
+
+    /// Variant of [`Self::consume_fallback_arrow`] that pre-admits evaluated
+    /// derived-expression output string growth against `pre_admit` BEFORE
+    /// interning into [`GroupKeyTable`] / [`StringArena`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pre_admit` rejects
+    /// the post-evaluation growth budget, or propagates any expression
+    /// evaluation or type mismatch error.
+    pub(crate) fn consume_fallback_arrow_with_reservation(
+        &mut self,
+        source_array: &ArrayRef,
+        ancestor_mask: Option<&Mask>,
+        ctx: &super::DictFlushCtx<'_>,
+        pre_admit: Option<(&mut FusedReservation, usize)>,
+    ) -> DataFusionResult<()> {
+        let source_field = ctx.source_field;
+        let key_expr = ctx.key_expr;
+        let work_diag = ctx.work_diag;
         let len = source_array.len();
         if len == 0 {
             return Ok(());
@@ -1575,7 +1768,22 @@ impl DictGroupAccumulator {
         let key_array = if let Some(expr) = key_expr {
             let schema = Arc::new(Schema::new(vec![Arc::clone(source_field)]));
             let batch = RecordBatch::try_new(schema, vec![Arc::clone(&masked_source)])?;
-            expr.evaluate(&batch)?.into_array(len)?
+            let evaluated = expr.evaluate(&batch)?.into_array(len)?;
+            if let Some((reservation, external_bytes)) = pre_admit {
+                let ext_scratch = if self.has_extremum() {
+                    masked_source.get_array_memory_size()
+                } else {
+                    0
+                };
+                let target = external_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(masked_source.get_array_memory_size())
+                    .saturating_add(evaluated.get_array_memory_size())
+                    .saturating_add(self.estimate_arrow_growth(&evaluated))
+                    .saturating_add(ext_scratch);
+                reservation.sync(target)?;
+            }
+            evaluated
         } else {
             Arc::clone(&masked_source)
         };
@@ -1939,6 +2147,7 @@ impl DictGroupAccumulator {
             let total_dicts = self.registry.dicts().len();
             let max_referenced = total_dicts.min(w.saturating_mul(1 + self.extremum_lanes.len()));
             DictRegistry::estimate_bytes(max_referenced)
+                .saturating_add(self.registry.varbinview_bytes())
                 .saturating_add(total_dicts.saturating_mul(size_of::<Option<u32>>()))
         } else {
             0
@@ -2116,21 +2325,104 @@ impl DictGroupAccumulator {
         Ok(out)
     }
 
+    /// Estimates Arrow heap bytes required to materialize `rows` from `parts`
+    /// into one output [`RecordBatch`] so callers can pre-admit output memory
+    /// before allocating Arrow builders.
+    fn estimate_emit_rows_bytes<I>(parts: &[Self], rows: I, key_output_type: &DataType) -> usize
+    where
+        I: ExactSizeIterator<Item = (usize, usize)> + Clone,
+    {
+        let num_rows = rows.len();
+        if num_rows == 0 || parts.is_empty() {
+            return 0;
+        }
+        let is_var_bytes_key = matches!(
+            key_output_type,
+            DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+        );
+        let key_bytes = if is_var_bytes_key {
+            let mut payload = 0_usize;
+            for (p_idx, g_idx) in rows.clone() {
+                let part = &parts[p_idx];
+                payload =
+                    payload.saturating_add(part.keys.keys()[g_idx].str_bytes_len(&part.registry));
+            }
+            payload
+                .saturating_add(num_rows.saturating_mul(16))
+                .saturating_add(num_rows.div_ceil(8))
+                .saturating_add(256)
+        } else {
+            num_rows
+                .saturating_mul(8)
+                .saturating_add(num_rows.div_ceil(8))
+                .saturating_add(128)
+        };
+
+        let mut agg_bytes = 0_usize;
+        let aggs = &parts[0].aggs;
+        for (agg_idx, kind) in aggs.iter().enumerate() {
+            match (parts[0].agg_slots[agg_idx], kind) {
+                (
+                    AggLaneSlot::Count(_),
+                    DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol,
+                ) => {
+                    agg_bytes = agg_bytes
+                        .saturating_add(num_rows.saturating_mul(8))
+                        .saturating_add(64);
+                }
+                (
+                    AggLaneSlot::Extremum(lane_idx),
+                    DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. },
+                ) => {
+                    let mut payload = 0_usize;
+                    for (p_idx, g_idx) in rows.clone() {
+                        let part = &parts[p_idx];
+                        let len = match &part.extremum_lanes[lane_idx][g_idx] {
+                            DeferredStringExtremum::Empty => 0,
+                            DeferredStringExtremum::DictRef { dict_slot, code } => {
+                                part.registry.bytes_of(*dict_slot, *code).len()
+                            }
+                            DeferredStringExtremum::Owned(v) => v.len(),
+                        };
+                        payload = payload.saturating_add(len);
+                    }
+                    agg_bytes = agg_bytes
+                        .saturating_add(payload)
+                        .saturating_add(num_rows.saturating_mul(16))
+                        .saturating_add(num_rows.div_ceil(8))
+                        .saturating_add(256);
+                }
+                _ => {}
+            }
+        }
+        key_bytes.saturating_add(agg_bytes)
+    }
+
     /// Emits `rows` (an ordered sequence of `(part_idx, group_idx)` pairs into
     /// `parts`) as one Arrow [`RecordBatch`] matching `output_schema`,
     /// materializing deferred `MIN`/`MAX` dictionary locators once per emitted
     /// group.
     ///
+    /// When `output_res` is `Some((res, base_bytes))`, pre-admits the estimated
+    /// batch size BEFORE allocating Arrow columns and reconciles `res` to
+    /// `base_bytes + batch.get_array_memory_size()` afterward.
+    ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if UTF-8 validation, state type matching, or
-    /// `RecordBatch::try_new` fails.
+    /// Returns [`DataFusionError`] if memory pre-admission fails, UTF-8
+    /// validation fails, state types mismatch, or `RecordBatch::try_new` fails.
     fn emit_rows_from_partitions<I>(
         parts: &[Self],
         rows: I,
         output_schema: &SchemaRef,
         key_output_type: &DataType,
         work_diag: Option<&DictWorkDiagnosticCounts>,
+        output_res: Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<RecordBatch>
     where
         I: ExactSizeIterator<Item = (usize, usize)> + Clone,
@@ -2138,6 +2430,11 @@ impl DictGroupAccumulator {
         let num_rows = rows.len();
         if num_rows == 0 {
             return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
+        }
+        let mut output_res = output_res;
+        if let Some((ref mut res, base_bytes)) = output_res {
+            let est_bytes = Self::estimate_emit_rows_bytes(parts, rows.clone(), key_output_type);
+            res.sync_exact(base_bytes.saturating_add(est_bytes))?;
         }
         let aggs = &parts[0].aggs;
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(1 + aggs.len());
@@ -2192,8 +2489,12 @@ impl DictGroupAccumulator {
             diag.deferred_materializations.add(deferred_mat_count);
         }
 
-        RecordBatch::try_new(Arc::clone(output_schema), columns)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+        let batch = RecordBatch::try_new(Arc::clone(output_schema), columns)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        if let Some((ref mut res, base_bytes)) = output_res {
+            res.sync_exact(base_bytes.saturating_add(batch.get_array_memory_size()))?;
+        }
+        Ok(batch)
     }
 
     /// Emits accumulated groups as one Arrow [`RecordBatch`] matching
@@ -2206,6 +2507,7 @@ impl DictGroupAccumulator {
     ///
     /// Returns [`DataFusionError`] if UTF-8 validation or `RecordBatch::try_new`
     /// fails.
+    #[cfg(test)]
     pub(crate) fn emit_batch(
         &self,
         output_schema: &SchemaRef,
@@ -2214,53 +2516,55 @@ impl DictGroupAccumulator {
         top_k: Option<DictTopKSpec>,
         work_diag: Option<&DictWorkDiagnosticCounts>,
     ) -> DataFusionResult<RecordBatch> {
-        self.emit_batch_with_pool(
-            output_schema,
-            key_output_type,
-            output_mode,
-            top_k,
-            work_diag,
+        self.emit_batch_with_reservation(
+            &EmitBatchOpts {
+                output_schema,
+                key_output_type,
+                output_mode,
+                top_k,
+                work_diag,
+            },
+            None,
             None,
         )
     }
 
     /// Variant of [`Self::emit_batch`] that pre-admits any Top-K selection
-    /// heap against `pool` before allocating.
+    /// heap against `pool` and pre-admits/retains the emitted [`RecordBatch`]
+    /// bytes on `output_res`.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError`] on memory exhaustion, UTF-8 validation
     /// failure, or `RecordBatch::try_new` failure.
-    pub(crate) fn emit_batch_with_pool(
+    pub(crate) fn emit_batch_with_reservation(
         &self,
-        output_schema: &SchemaRef,
-        key_output_type: &DataType,
-        output_mode: AggregateOutputMode,
-        top_k: Option<DictTopKSpec>,
-        work_diag: Option<&DictWorkDiagnosticCounts>,
+        opts: &EmitBatchOpts<'_>,
         pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+        output_res: Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<RecordBatch> {
         let num_groups = self.keys.len();
         if num_groups == 0 {
-            return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
+            return Ok(RecordBatch::new_empty(Arc::clone(opts.output_schema)));
         }
 
         let single = std::slice::from_ref(self);
-        if output_mode != AggregateOutputMode::Partial
-            && let Some(spec) = top_k
+        if opts.output_mode != AggregateOutputMode::Partial
+            && let Some(spec) = opts.top_k
             && self.supports_top_k(spec)
         {
             if spec.limit == 0 {
-                return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
+                return Ok(RecordBatch::new_empty(Arc::clone(opts.output_schema)));
             }
             if num_groups > spec.limit {
                 let winners = Self::select_top_k_from_partitions(single, spec, pool)?;
                 return Self::emit_rows_from_partitions(
                     single,
                     winners.iter().copied(),
-                    output_schema,
-                    key_output_type,
-                    work_diag,
+                    opts.output_schema,
+                    opts.key_output_type,
+                    opts.work_diag,
+                    output_res,
                 );
             }
         }
@@ -2268,21 +2572,24 @@ impl DictGroupAccumulator {
         Self::emit_rows_from_partitions(
             single,
             (0..num_groups).map(|g| (0, g)),
-            output_schema,
-            key_output_type,
-            work_diag,
+            opts.output_schema,
+            opts.key_output_type,
+            opts.work_diag,
+            output_res,
         )
     }
 
     /// Selects the global Top-`spec.limit` groups across key-disjoint
     /// radix-merged `parts` in exact `(count DESC, key_tie_break)` order and
     /// materializes ONLY the winning `<= spec.limit` output strings into one
-    /// [`RecordBatch`].
+    /// [`RecordBatch`], pre-admitting and retaining the emitted batch bytes on
+    /// `output_res` when provided.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError`] if `spec.count_agg_idx` does not reference a
-    /// `COUNT` aggregate, or if UTF-8 validation or `RecordBatch::try_new` fails.
+    /// `COUNT` aggregate, memory pre-admission fails, or UTF-8 validation /
+    /// `RecordBatch::try_new` fails.
     pub(crate) fn emit_top_k_from_partitions(
         parts: &[Self],
         output_schema: &SchemaRef,
@@ -2290,6 +2597,7 @@ impl DictGroupAccumulator {
         spec: DictTopKSpec,
         work_diag: Option<&DictWorkDiagnosticCounts>,
         pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+        output_res: Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<RecordBatch> {
         if spec.limit == 0 || parts.is_empty() {
             return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
@@ -2310,6 +2618,7 @@ impl DictGroupAccumulator {
             output_schema,
             key_output_type,
             work_diag,
+            output_res,
         )
     }
 
@@ -3288,6 +3597,7 @@ mod tests {
             &schema,
             &DataType::Utf8,
             asc_spec,
+            None,
             None,
             None,
         )

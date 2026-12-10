@@ -843,6 +843,7 @@ where
         let Some(resolved) = (self.resolve)(&call.agent) else {
             return Ok(());
         };
+        resolved.agent.validate()?;
         self.validate_placeholders(call, resolved.prompt, path)?;
         let builtins = resolved
             .agent

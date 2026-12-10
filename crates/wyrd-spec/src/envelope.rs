@@ -826,7 +826,11 @@ fn spec_from_kind_value(kind: &CardKind, mut value: serde_json::Value) -> Result
         CardKind::Model => decode(value).map(Spec::Model),
         CardKind::Experiment => decode(value).map(Spec::Experiment),
         CardKind::Prompt => decode(value).map(Spec::Prompt),
-        CardKind::Agent => decode(value).map(Spec::Agent),
+        CardKind::Agent => decode::<crate::card::agent::AgentSpec>(value).and_then(|spec| {
+            spec.validate()
+                .map(|()| Spec::Agent(spec))
+                .map_err(|error| error.to_string())
+        }),
         CardKind::Verifier => decode(value).map(Spec::Verifier),
         CardKind::Service => decode(value).map(Spec::Service),
         CardKind::Policy => decode(value).map(Spec::Policy),

@@ -47,7 +47,10 @@ pub mod usage;
 pub mod vala;
 pub mod verification;
 
-pub use card::agent::{AgentCard, AgentRunConfigSpec, AgentSpec, ExecutionRoute, ToolSource};
+pub use card::agent::{
+    AgentCard, AgentRunConfigSpec, AgentSpec, ContextOverflow, DEFAULT_COMPACT_AT_PERCENT,
+    DEFAULT_CONTEXT_OVERFLOW, DEFAULT_MAX_CONTEXT_TOKENS, ExecutionRoute, ToolSource,
+};
 pub use card::data::{
     ArrowFormat, ArrowMeta, ColValue, ColorMode, CustomDataMeta, DataInterface, DataSchema,
     DataSpec, DataSplit, DataStats, HuggingfaceMeta, ImageFormat, ImageMeta, Inequality,

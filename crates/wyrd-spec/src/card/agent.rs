@@ -12,6 +12,30 @@ use crate::metadata::{Annotations, Labels};
 use crate::reference::{CardRef, InlineableRef};
 use wyrd_semver::VersionBlock;
 
+/// Policy applied when an Agent's active context approaches or exceeds its
+/// configured token budget.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ContextOverflow {
+    /// Compact the active context and continue within the configured budget.
+    #[default]
+    Compact,
+    /// Stop and fail explicitly without summarizing or truncating history.
+    Stop,
+}
+
+/// Default maximum active context budget in tokens for an Agent run.
+pub const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 300_000;
+
+/// Default policy when an Agent's active context approaches its token budget.
+pub const DEFAULT_CONTEXT_OVERFLOW: ContextOverflow = ContextOverflow::Compact;
+
+/// Default percentage of `max_context_tokens` at which compaction triggers.
+pub const DEFAULT_COMPACT_AT_PERCENT: u8 = 90;
+
 /// Pure-serde mirror of the Skald agent run configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -28,6 +52,47 @@ pub struct AgentRunConfigSpec {
     /// Overall agent run timeout in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Maximum active context budget in tokens before overflow policy applies.
+    ///
+    /// Defaults to [`DEFAULT_MAX_CONTEXT_TOKENS`] (`300_000`) when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<u64>,
+    /// Policy when active context approaches or exceeds `max_context_tokens`.
+    ///
+    /// Defaults to [`DEFAULT_CONTEXT_OVERFLOW`] (`compact`) when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_overflow: Option<ContextOverflow>,
+    /// Percentage of `max_context_tokens` (`1..=100`) at which compaction triggers.
+    ///
+    /// Defaults to [`DEFAULT_COMPACT_AT_PERCENT`] (`90`) when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_at_percent: Option<u8>,
+}
+
+impl AgentRunConfigSpec {
+    /// Validate the authored context-budget settings.
+    ///
+    /// Rejects `max_context_tokens == Some(0)` and `compact_at_percent` outside
+    /// `1..=100`.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::AgentValidation`] when any configured field is
+    /// invalid.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        if self.max_context_tokens == Some(0) {
+            return Err(validation_error(
+                "run_config.max_context_tokens must be greater than 0",
+            ));
+        }
+        if let Some(percent) = self.compact_at_percent
+            && !(1..=100).contains(&percent)
+        {
+            return Err(validation_error(format!(
+                "run_config.compact_at_percent must be between 1 and 100, got {percent}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Where an Agent's model calls go.
@@ -306,6 +371,15 @@ pub struct AgentSpec<F: PromptForm = Compiled> {
 }
 
 impl<F: PromptForm> AgentSpec<F> {
+    /// Validate this Agent spec's durable configuration.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::AgentValidation`] when `run_config` contains
+    /// invalid context-budget settings.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        self.run_config.validate()
+    }
+
     /// Whether this Agent declares the built-in `publish` tool, whose
     /// publications only queued execution keeps. Pure: no IO.
     #[must_use]
@@ -626,6 +700,7 @@ impl AgentCard {
     /// # Errors
     /// Returns validation errors for invalid identity fields.
     pub fn to_envelope(&self) -> Result<Card, WyrdError> {
+        self.spec.validate()?;
         Ok(Card {
             api_version: ApiVersion::v1(),
             kind: CardKind::Agent,
@@ -667,6 +742,7 @@ impl AgentCard {
         let Spec::Agent(spec) = card.spec else {
             return Err(validation_error("Agent Card spec must be an Agent spec"));
         };
+        spec.validate()?;
 
         let cascade_children = derive_cascade_children(&spec);
         Ok(Self {
@@ -809,6 +885,9 @@ mod agent_spec_tests {
                 tool_concurrency_cap: Some(2),
                 session_recent_limit: Some(5),
                 timeout_ms: Some(1_500),
+                max_context_tokens: Some(128_000),
+                context_overflow: Some(crate::card::agent::ContextOverflow::Stop),
+                compact_at_percent: Some(80),
             },
             verified_by: Vec::new(),
         };
@@ -1173,5 +1252,113 @@ mod agent_spec_tests {
         mixed["format"] = json!("chat_completion");
         mixed["body"] = json!({"messages": []});
         refused(agent(&mixed, gateway), "a mixed portable/native Prompt");
+    }
+
+    /// Context budget settings default to omitted in the durable spec,
+    /// round-trip through JSON/YAML with snake_case `context_overflow`, and
+    /// reject zero budgets or out-of-range trigger percentages at both
+    /// `validate()` and Card envelope decoding.
+    ///
+    /// # Panics
+    /// Panics when defaults, round-trips, or validation rejections disagree
+    /// with REQ-018.
+    #[test]
+    fn context_budget_run_config_contract_and_validation() {
+        use serde_json::json;
+
+        use crate::card::agent::{
+            ContextOverflow, DEFAULT_COMPACT_AT_PERCENT, DEFAULT_CONTEXT_OVERFLOW,
+            DEFAULT_MAX_CONTEXT_TOKENS,
+        };
+        use crate::envelope::Spec;
+
+        assert_eq!(DEFAULT_MAX_CONTEXT_TOKENS, 300_000);
+        assert_eq!(DEFAULT_CONTEXT_OVERFLOW, ContextOverflow::Compact);
+        assert_eq!(DEFAULT_COMPACT_AT_PERCENT, 90);
+        assert_eq!(ContextOverflow::default(), ContextOverflow::Compact);
+
+        let default_spec: AgentSpec = AgentSpec {
+            prompt: InlineableRef::from(prompt()),
+            execution_route: crate::card::agent::ExecutionRoute::Native {},
+            tool_names: Vec::new(),
+            tool_sources: Vec::new(),
+            run_config: AgentRunConfigSpec::default(),
+            verified_by: Vec::new(),
+        };
+        default_spec.validate().expect("default spec is valid");
+        let default_yaml = serde_yaml::to_string(&default_spec).expect("serialize");
+        assert!(
+            !default_yaml.contains("run_config"),
+            "default run_config stays omitted: {default_yaml}"
+        );
+
+        let configured = AgentRunConfigSpec {
+            max_context_tokens: Some(64_000),
+            context_overflow: Some(ContextOverflow::Stop),
+            compact_at_percent: Some(75),
+            ..Default::default()
+        };
+        configured.validate().expect("valid overrides pass");
+        let yaml = serde_yaml::to_string(&configured).expect("serialize");
+        assert!(yaml.contains("max_context_tokens: 64000"));
+        assert!(yaml.contains("context_overflow: stop"));
+        assert!(yaml.contains("compact_at_percent: 75"));
+        let decoded: AgentRunConfigSpec = serde_yaml::from_str(&yaml).expect("deserialize");
+        assert_eq!(decoded, configured);
+
+        for boundary in [1_u8, 100_u8] {
+            AgentRunConfigSpec {
+                max_context_tokens: Some(1),
+                compact_at_percent: Some(boundary),
+                ..Default::default()
+            }
+            .validate()
+            .expect("boundary values are valid");
+        }
+
+        for (invalid, label) in [
+            (
+                AgentRunConfigSpec {
+                    max_context_tokens: Some(0),
+                    ..Default::default()
+                },
+                "zero max_context_tokens",
+            ),
+            (
+                AgentRunConfigSpec {
+                    compact_at_percent: Some(0),
+                    ..Default::default()
+                },
+                "zero compact_at_percent",
+            ),
+            (
+                AgentRunConfigSpec {
+                    compact_at_percent: Some(101),
+                    ..Default::default()
+                },
+                "compact_at_percent above 100",
+            ),
+        ] {
+            let err = invalid.validate().expect_err(label);
+            assert_eq!(err.code(), "WYRD_AGENT_422_VALIDATION", "{label}");
+
+            let card_spec = json!({
+                "prompt": {"kind": "Prompt", "name": "review", "version": "1.0.0"},
+                "execution_route": {"kind": "native"},
+                "run_config": invalid,
+            });
+            assert!(
+                Spec::from_kind_and_value(&CardKind::Agent, card_spec).is_err(),
+                "Spec::from_kind_and_value rejects {label}"
+            );
+        }
+
+        assert!(
+            serde_json::from_value::<AgentRunConfigSpec>(json!({
+                "context_overflow": "truncate"
+            }))
+            .is_err(),
+            "unknown context_overflow variant is rejected"
+        );
     }
 }

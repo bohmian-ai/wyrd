@@ -15,7 +15,7 @@
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -66,8 +66,10 @@ pub(crate) struct ControlledObjectStore {
     peak: Arc<AtomicUsize>,
     /// Optional one-shot barrier requiring `N` concurrent reads to overlap.
     barrier: Option<Arc<Barrier>>,
-    /// Ensures the one-shot barrier fires at most once per run.
-    barrier_armed: AtomicBool,
+    /// Exact number of initial reads (`1..=barrier_width`) admitted to
+    /// [`Self::barrier`], preventing any later read from entering a second
+    /// barrier generation while the leader is still returning.
+    barrier_width: usize,
     /// Optional notify signalled once `park_threshold` reads are simultaneously
     /// parked (uses `notify_one()` so the permit is stored even if the waiter
     /// has not yet entered `.notified().await`).
@@ -110,7 +112,7 @@ impl ControlledObjectStore {
             active: Arc::new(AtomicUsize::new(0)),
             peak: Arc::new(AtomicUsize::new(0)),
             barrier: (overlap_width >= 2).then(|| Arc::new(Barrier::new(overlap_width))),
-            barrier_armed: AtomicBool::new(overlap_width >= 2),
+            barrier_width: if overlap_width >= 2 { overlap_width } else { 0 },
             park_ready: None,
             park_threshold: 0,
             park_release: None,
@@ -177,18 +179,15 @@ impl ControlledObjectStore {
         let ordinal = self.read_calls.fetch_add(1, Ordering::SeqCst) + 1;
 
         if let Some(ref barrier) = self.barrier
-            && self.barrier_armed.load(Ordering::SeqCst)
+            && ordinal <= self.barrier_width
         {
-            let wait_res = tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+            let _wait_res = tokio::time::timeout(Duration::from_secs(5), barrier.wait())
                 .await
                 .map_err(|_| object_store::Error::Generic {
                     store: "ControlledObjectStore",
                     source: "overlap barrier timed out: workers did not execute concurrently"
                         .into(),
                 })?;
-            if wait_res.is_leader() {
-                self.barrier_armed.store(false, Ordering::SeqCst);
-            }
         }
 
         if let Some(fail_ord) = self.fail_on_read_ordinal

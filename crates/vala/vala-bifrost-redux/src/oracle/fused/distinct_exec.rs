@@ -204,10 +204,6 @@ impl FusedDistinctRidersExec {
     /// Clones this operator with a new [`DistinctTopKSpec`] while reusing the
     /// underlying [`Arc<FusedDistinctRidersSpec>`] and plan properties.
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by planner Top-K pushdown on integration")
-    )]
     pub(crate) fn with_top_k_cloned(&self, top_k: Option<DistinctTopKSpec>) -> Self {
         Self {
             spec: Arc::clone(&self.spec),
@@ -234,10 +230,6 @@ impl FusedDistinctRidersExec {
     /// Returns a reference to the immutable specification of this operator.
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by planner Top-K pushdown on integration")
-    )]
     pub(crate) const fn spec(&self) -> &Arc<FusedDistinctRidersSpec> {
         &self.spec
     }

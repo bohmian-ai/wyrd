@@ -1251,10 +1251,6 @@ impl<K: MergeGroupKey> MergedPartition<K> {
 
 /// Target aggregate column driving primary ordering in [`DistinctTopKSpec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired by planner Top-K pushdown on integration")
-)]
 pub(crate) enum DistinctTopKOrderBy {
     /// Order by `distinct_counts[idx]` (`COUNT(DISTINCT col)`).
     DistinctCount(usize),

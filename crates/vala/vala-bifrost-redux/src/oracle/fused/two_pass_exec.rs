@@ -92,7 +92,7 @@ use vortex_datafusion::{VortexScanBatch, VortexSource};
 use super::admission::{
     CompactAdmitSet, FlatBoolAdmitSet, FlatBytesAdmitSet, FlatU64AdmitSet, SecondaryScalarOrder,
     TWO_PASS_ADMITTED_KEYS_METRIC, TWO_PASS_DECLINED_METRIC, TWO_PASS_ELIMINATED_ROWS_METRIC,
-    TwoPassAdmissionSpec, estimate_flat_tag_table_bytes, estimate_string_arena_growth, mix_u64,
+    TwoPassAdmissionSpec, estimate_flat_tag_table_bytes, mix_u64,
 };
 use super::aggregate::update::{SignedTileInt, UnsignedTileInt};
 use super::keys::strings::{
@@ -1397,7 +1397,7 @@ impl Pass1BytesBare {
         };
         let cur_arena = self.arena.allocated_bytes();
         let arena_projected =
-            estimate_string_arena_growth(cur_arena, self.arena_used_bytes, extra_arena_bytes);
+            cur_arena.saturating_add(self.arena.estimate_growth_for_lengths([extra_arena_bytes]));
         let arena_growing = arena_projected > cur_arena;
         let projected = table_est
             .saturating_add(keys_est)
@@ -3538,7 +3538,7 @@ impl CompositeGroupTable {
         };
         let cur_arena = self.arena.allocated_bytes();
         let arena_projected =
-            estimate_string_arena_growth(cur_arena, self.arena_used_bytes, extra_arena_bytes);
+            cur_arena.saturating_add(self.arena.estimate_growth_for_lengths([extra_arena_bytes]));
         let arena_growing = arena_projected > cur_arena;
         let projected = table_est
             .saturating_add(vecs_est)

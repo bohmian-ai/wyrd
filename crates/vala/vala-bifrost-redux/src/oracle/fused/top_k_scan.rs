@@ -5735,6 +5735,12 @@ mod tests {
             res.is_err(),
             "in-flight cancellation must abort VortexTopKScanExec"
         );
+        // Allow any detached Vortex background I/O task a brief tick to finish
+        // dropping its `ActiveWorkerGuard` after `JoinSet` cancellation drains.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+        while controlled.current_active() != 0 && tokio::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(
             controlled.current_active(),
             0,

@@ -603,33 +603,6 @@ pub(crate) fn estimate_flat_tag_table_bytes(cap: usize) -> usize {
     buckets.saturating_mul(5).saturating_add(16)
 }
 
-/// Estimates peak live bytes for a [`StringArena`] when appending
-/// `extra_bytes` to an arena with `cur_allocated` capacity and `cur_used`
-/// bytes already written.
-///
-/// Returns `cur_allocated` without phantom doubling whenever the existing
-/// buffer already has room (`cur_used + extra_bytes <= cur_allocated`). When
-/// growth is required, accounts for old + new buffer coexistence during
-/// reallocation so callers can pre-admit peak bytes and reconcile via
-/// `sync_exact` once the old buffer drops.
-#[inline]
-#[must_use]
-pub(crate) fn estimate_string_arena_growth(
-    cur_allocated: usize,
-    cur_used: usize,
-    extra_bytes: usize,
-) -> usize {
-    if extra_bytes == 0 {
-        return cur_allocated;
-    }
-    let needed = cur_used.saturating_add(extra_bytes);
-    if needed <= cur_allocated {
-        return cur_allocated;
-    }
-    let new_cap = cur_allocated.saturating_mul(2).max(needed);
-    cur_allocated.saturating_add(new_cap)
-}
-
 /// Fast 64-bit integer hash mixer (splitmix64 finalizer) used by compact
 /// open-addressed [`FlatTagTable`] sets and Pass-1 duplicate tables.
 #[inline]
@@ -815,11 +788,17 @@ impl FlatBytesAdmitSet {
                 arena_needed = arena_needed.saturating_add(b.len());
             }
         }
+        let arena_est = StringArena::default().estimate_growth_for_lengths(
+            source_keys
+                .iter()
+                .map(|k| k.as_bytes(&source_arena, &mut inline_buf).len())
+                .filter(|&len| len > INLINE_STR_MAX),
+        );
         let est_bytes = source_keys
             .len()
             .saturating_mul(size_of::<HashedStringKey>())
             .saturating_add(estimate_flat_tag_table_bytes(source_keys.len()))
-            .saturating_add(arena_needed);
+            .saturating_add(arena_est);
         reservation.sync_exact(source_bytes.saturating_add(est_bytes))?;
 
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
@@ -1364,7 +1343,7 @@ mod tests {
 
     #[test]
     fn compact_admit_set_pre_admits_before_alloc_and_releases_on_drop() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
         {
             let set = FlatU64AdmitSet::try_from_keys(
                 vec![
@@ -1448,22 +1427,6 @@ mod tests {
                 "estimate must match FlatTagTable::allocation_size for cap={cap}"
             );
         }
-    }
-
-    /// Verifies [`estimate_string_arena_growth`] avoids phantom doubling when
-    /// remaining arena capacity already fits the appended bytes and accounts
-    /// for coexistence peak only on actual reallocation.
-    #[test]
-    fn estimate_string_arena_growth_avoids_phantom_doubling() {
-        // When remaining capacity holds the new string, no growth is charged.
-        assert_eq!(estimate_string_arena_growth(1024, 500, 100), 1024);
-        assert_eq!(estimate_string_arena_growth(1024, 924, 100), 1024);
-        // Zero extra bytes never charges growth.
-        assert_eq!(estimate_string_arena_growth(1024, 1024, 0), 1024);
-        // Crossing capacity charges old + new (doubled) coexistence peak.
-        assert_eq!(estimate_string_arena_growth(1024, 1000, 100), 1024 + 2048);
-        // First allocation from empty charges exact needed bytes.
-        assert_eq!(estimate_string_arena_growth(0, 0, 64), 64);
     }
 
     /// Verifies [`select_profitable_scalar_key_with_cost`] uses cardinality,

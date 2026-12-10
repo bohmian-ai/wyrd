@@ -26,7 +26,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::error::Result as DataFusionResult;
 use vortex_datafusion::VortexAccessPlan;
+
+use crate::oracle::fused::memory::FusedReservation;
 
 /// Minimum byte span for splitting a `PartitionedFile` into multiple byte-range units.
 const MIN_BYTE_MORSEL_SIZE: i64 = 4 * 1024 * 1024;
@@ -317,6 +320,47 @@ pub(crate) struct MorselScheduler {
 }
 
 impl MorselScheduler {
+    /// Estimates the exact scheduling-structure heap footprint (in bytes) for
+    /// [`MorselScheduler`] (`segments`, `slots`, and scheduler struct) without
+    /// allocating any vectors or cloning [`PartitionedFile`]s.
+    #[must_use]
+    pub(crate) fn estimated_bytes(file_scan_config: &FileScanConfig, worker_count: usize) -> usize {
+        let workers = worker_count.max(1);
+        let segment_count = count_segments(file_scan_config);
+        size_of::<Self>()
+            .saturating_add(segment_count.saturating_mul(size_of::<ClaimSegment>()))
+            .saturating_add(workers.saturating_mul(size_of::<ActiveClaimSlot>()))
+    }
+
+    /// Pre-admits the exact byte footprint of [`MorselScheduler`]'s scheduling
+    /// vectors (`segments` and `slots`) plus caller-owned `extra_seed_bytes`
+    /// against `reservation` BEFORE allocating or populating them, then builds
+    /// the scheduler with exact pre-sized capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
+    /// `reservation`'s memory pool cannot admit the scheduling vectors and seed
+    /// storage before allocation.
+    pub(crate) fn try_new_reserved(
+        file_scan_config: &FileScanConfig,
+        worker_count: usize,
+        extra_seed_bytes: usize,
+        reservation: &mut FusedReservation,
+    ) -> DataFusionResult<Self> {
+        let workers = worker_count.max(1);
+        let needed_bytes =
+            Self::estimated_bytes(file_scan_config, workers).saturating_add(extra_seed_bytes);
+        let target_bytes = reservation.reserved().saturating_add(needed_bytes);
+        reservation.sync_exact(target_bytes)?;
+        let segment_count = count_segments(file_scan_config);
+        Ok(Self::build_with_capacity(
+            file_scan_config,
+            workers,
+            segment_count,
+        ))
+    }
+
     /// Builds a [`MorselScheduler`] for `worker_count` workers from
     /// `file_scan_config`.
     ///
@@ -325,7 +369,17 @@ impl MorselScheduler {
     #[must_use]
     pub(crate) fn new(file_scan_config: &FileScanConfig, worker_count: usize) -> Self {
         let workers = worker_count.max(1);
-        let mut segments = Vec::new();
+        let segment_count = count_segments(file_scan_config);
+        Self::build_with_capacity(file_scan_config, workers, segment_count)
+    }
+
+    /// Populates `segments` and `slots` with exact pre-computed capacities.
+    fn build_with_capacity(
+        file_scan_config: &FileScanConfig,
+        workers: usize,
+        segment_count: usize,
+    ) -> Self {
+        let mut segments = Vec::with_capacity(segment_count);
         let mut total_units = 0_u32;
 
         for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
@@ -337,7 +391,8 @@ impl MorselScheduler {
         let startup =
             startup_claim_units(u64::from(total_units), workers, 1, MAX_STARTUP_CLAIM_UNITS);
         let startup_units = u32::try_from(startup).unwrap_or(1).max(1);
-        let slots = (0..workers).map(|_| ActiveClaimSlot::new()).collect();
+        let mut slots = Vec::with_capacity(workers);
+        slots.resize_with(workers, ActiveClaimSlot::new);
 
         Self {
             segments,
@@ -462,6 +517,76 @@ impl MorselScheduler {
             claim_hi: hi,
         })
     }
+}
+
+/// Counts the exact number of [`ClaimSegment`] entries that
+/// [`push_file_segments`] will emit for `file_scan_config` without allocating.
+fn count_segments(file_scan_config: &FileScanConfig) -> usize {
+    let mut total_units = 0_u32;
+    let mut segment_count = 0_usize;
+    for fg in &file_scan_config.file_groups {
+        for file in fg.files() {
+            segment_count =
+                segment_count.saturating_add(count_file_segments(file, &mut total_units));
+        }
+    }
+    segment_count
+}
+
+/// Counts the exact number of [`ClaimSegment`] entries for one `file`,
+/// advancing `total_units` identically to [`push_file_segments`] without
+/// allocating.
+fn count_file_segments(file: &PartitionedFile, total_units: &mut u32) -> usize {
+    if let Some(plan) = file.extensions.get::<VortexAccessPlan>() {
+        if let Some(row_ranges) = plan.row_ranges() {
+            let mut count = 0_usize;
+            for range in row_ranges {
+                let total_rows = range.end.saturating_sub(range.start);
+                if total_rows == 0 {
+                    continue;
+                }
+                let avail = u32::MAX.saturating_sub(*total_units);
+                if avail == 0 {
+                    return count;
+                }
+                let raw_units = (total_rows / MIN_ROW_MORSEL_SIZE).max(1);
+                let unit_count = u32::try_from(raw_units).unwrap_or(avail).clamp(1, avail);
+                *total_units = total_units.saturating_add(unit_count);
+                count = count.saturating_add(1);
+            }
+            return count;
+        }
+        if plan.selection().is_some() {
+            let Some(unit_end) = total_units.checked_add(1) else {
+                return 0;
+            };
+            *total_units = unit_end;
+            return 1;
+        }
+    }
+
+    let file_size = i64::try_from(file.object_meta.size).unwrap_or(0);
+    let (start, end) = match &file.range {
+        Some(r) => (r.start.max(0), r.end.min(file_size)),
+        None => (0, file_size),
+    };
+    let span = end.saturating_sub(start);
+    if span < MIN_BYTE_MORSEL_SIZE * 2 {
+        let Some(unit_end) = total_units.checked_add(1) else {
+            return 0;
+        };
+        *total_units = unit_end;
+        return 1;
+    }
+
+    let avail = u32::MAX.saturating_sub(*total_units);
+    if avail == 0 {
+        return 0;
+    }
+    let raw_units = (span / MIN_BYTE_MORSEL_SIZE).max(1);
+    let unit_count = u32::try_from(raw_units).unwrap_or(avail).clamp(1, avail);
+    *total_units = total_units.saturating_add(unit_count);
+    1
 }
 
 /// Appends one or more [`ClaimSegment`] entries for `file`, preserving any
@@ -813,5 +938,77 @@ mod tests {
             ranges.last().expect("non-empty").1,
             i64::try_from(file_size).expect("fits i64")
         );
+    }
+
+    /// Verifies that [`MorselScheduler::try_new_reserved`] pre-admits the exact
+    /// scheduling-vector footprint (`segments`, `slots`, plus caller `seeds`)
+    /// against [`FusedReservation`] before allocating, rejects tight-pool OOM
+    /// cleanly with zero residual reservation, and settles to zero on drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if tight-pool refusal fails, admitted bytes mismatch, or memory
+    /// does not settle to zero.
+    #[test]
+    fn try_new_reserved_pre_admits_scheduling_vectors_and_rejects_tight_pool() {
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        use crate::oracle::fused::test_support::PeakTrackingPool;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let source = Arc::new(VortexSource::new(
+            Arc::clone(&schema).into(),
+            oracle_vortex_session(),
+        ));
+        let files: Vec<PartitionedFile> = (0..128_usize)
+            .map(|i| PartitionedFile::new(format!("part_{i:03}.vortex"), 16 * 1024 * 1024))
+            .collect();
+        let cfg = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://morsel-oom").expect("parse url"),
+            source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        )
+        .with_file_groups(vec![FileGroup::new(files)])
+        .build();
+
+        let workers = 16_usize;
+        let seed_bytes = workers * size_of::<(usize, RunningClaim)>();
+        let sched_bytes = MorselScheduler::estimated_bytes(&cfg, workers);
+        let total_needed = sched_bytes + seed_bytes;
+        assert!(
+            total_needed > 4_096,
+            "128-file scheduler must require > 4 KiB, got {total_needed} B"
+        );
+
+        // Tight pool one byte below required scheduling bytes must refuse BEFORE allocating.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(total_needed - 1));
+        let mut tight_res = FusedReservation::new("morsel-tight", &tight_pool);
+        let Err(err) = MorselScheduler::try_new_reserved(&cfg, workers, seed_bytes, &mut tight_res)
+        else {
+            panic!("pool 1 byte below scheduling footprint must refuse");
+        };
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        assert_eq!(tight_res.reserved(), 0);
+        drop(tight_res);
+        assert_eq!(tight_pool.reserved(), 0);
+
+        // Exact-fit pool must admit scheduling vectors + seeds and settle cleanly on drop.
+        let exact_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(total_needed));
+        let exact_pool = Arc::new(PeakTrackingPool::new(exact_inner));
+        let exact_dyn: Arc<dyn MemoryPool> = exact_pool.clone();
+        let mut exact_res = FusedReservation::new("morsel-exact", &exact_dyn);
+        let scheduler =
+            MorselScheduler::try_new_reserved(&cfg, workers, seed_bytes, &mut exact_res)
+                .expect("exact-fit pool must admit scheduling vectors");
+        assert_eq!(exact_res.reserved(), total_needed);
+        assert_eq!(exact_pool.peak_reserved(), total_needed);
+        assert_eq!(scheduler.segments.capacity(), 128);
+        assert_eq!(scheduler.slots.capacity(), workers);
+        drop(scheduler);
+        drop(exact_res);
+        assert_eq!(exact_pool.reserved(), 0);
     }
 }

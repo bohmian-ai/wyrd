@@ -140,6 +140,17 @@ impl TypedTileScratch {
         self.raw_allocated_bytes()
             .max(MIN_SCRATCH_RESERVATION_BYTES)
     }
+
+    /// Returns the raw heap address of the `i64` [`PrimitiveTileScratch`] slot
+    /// when lazily materialized so tests can verify single-allocation reuse
+    /// across multi-tile compressed scans.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn i64_scratch_ptr(&self) -> Option<usize> {
+        self.i64
+            .as_deref()
+            .map(|buf| std::ptr::from_ref(buf) as usize)
+    }
 }
 
 /// Reserves capacity for a lazily-needed scratch slot of type `T` before

@@ -58,7 +58,9 @@ use vortex::array::arrays::dict::DictArraySlotsExt as _;
 use vortex::array::arrays::extension::ExtensionArrayExt as _;
 use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{Chunked, Constant, Dict, Extension, Slice, Struct, StructArray};
+use vortex::array::arrays::{
+    Chunked, Constant, Dict, Extension, Slice, Struct, StructArray, VarBinView,
+};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, VortexSessionExecute as _};
 use vortex::encodings::fastlanes::{
@@ -2230,9 +2232,52 @@ fn composite_key_owned_bytes(key: &[CompositeKeyVal], cap: usize) -> usize {
         .saturating_add(key.iter().map(CompositeKeyVal::heap_bytes).sum())
 }
 
-/// Consumes one Arrow [`RecordBatch`] into a parallel-escape worker's local
-/// group-count map while pre-admitting every new key and map growth against
-/// `worker_res` and polling `cancel`.
+/// Computes a sound `O(dict_len)` upper bound on the maximum single-element
+/// decoded byte length across `dict_vals` without allocating decoded buffers.
+fn max_dict_value_bytes(dict_vals: &VortexArrayRef) -> usize {
+    if dict_vals.is_empty() {
+        return 0;
+    }
+    let unwrapped = unwrap_shared(dict_vals.clone());
+    if let Some(vbv) = unwrapped.as_opt::<VarBinView>() {
+        return vbv
+            .views()
+            .iter()
+            .map(|v| usize::try_from(v.len()).unwrap_or(usize::MAX))
+            .max()
+            .unwrap_or(0);
+    }
+    if let Some(constant) = unwrapped.as_opt::<Constant>() {
+        let scalar = constant.scalar();
+        return scalar
+            .as_utf8_opt()
+            .and_then(|u| u.value().map(|b| b.len()))
+            .or_else(|| {
+                scalar
+                    .as_binary_opt()
+                    .and_then(|b| b.value().map(vortex::buffer::Buffer::len))
+            })
+            .unwrap_or(0);
+    }
+    if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
+        return chunked
+            .chunks()
+            .iter()
+            .map(max_dict_value_bytes)
+            .max()
+            .unwrap_or(0);
+    }
+    if let Some(sliced) = unwrapped.as_opt::<Slice>() {
+        return max_dict_value_bytes(sliced.child());
+    }
+    // For compressed or opaque dictionary value encodings (e.g. FSST, VarBin),
+    // no single decoded element can exceed the total uncompressed dictionary
+    // payload, conservatively bounded by 8x `nbytes()`.
+    usize::try_from(unwrapped.nbytes())
+        .unwrap_or(usize::MAX)
+        .saturating_mul(8)
+}
+
 /// Estimates a decoded Arrow buffer byte upper bound for one Vortex column
 /// array `arr` targeting `field`, BEFORE `execute_arrow` allocates buffers.
 ///
@@ -2303,15 +2348,18 @@ fn estimate_vortex_col_decoded_bytes(
     if let Some(dict) = unwrapped.as_opt::<Dict>() {
         let dict_vals = dict.values();
         let vals_nbytes = usize::try_from(dict_vals.nbytes()).unwrap_or(usize::MAX);
+        let max_val_bytes = max_dict_value_bytes(dict_vals);
+        let worst_payload = row_count
+            .saturating_mul(max_val_bytes)
+            .max(vals_nbytes.saturating_mul(8));
         let expanded_varlen = match field.data_type() {
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => {
-                let unique_count = dict_vals.len().max(1);
-                let avg_val = vals_nbytes.div_ceil(unique_count).max(1);
-                row_count
-                    .saturating_mul(avg_val)
-                    .max(vals_nbytes.saturating_mul(8))
+            DataType::Utf8 | DataType::Binary => worst_payload
+                .saturating_add(row_count.saturating_add(1).saturating_mul(size_of::<i32>())),
+            DataType::LargeUtf8 | DataType::LargeBinary => worst_payload
+                .saturating_add(row_count.saturating_add(1).saturating_mul(size_of::<i64>())),
+            DataType::Utf8View | DataType::BinaryView => {
+                worst_payload.saturating_add(row_count.saturating_mul(16))
             }
-            DataType::Utf8View | DataType::BinaryView => vals_nbytes.saturating_mul(8),
             _ => 0,
         };
         return estimate_field_decoded_bytes(field, row_count, encoded_bytes)
@@ -2433,6 +2481,26 @@ fn estimate_scan_batch_decoded_bytes(batch: &VortexScanBatch, raw_schema: &Schem
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Thread-local counter incremented right before `admit_and_decode_scan_batch`
+    /// invokes `scan_batch_to_record_batch` (`execute_arrow`) on a non-empty
+    /// `VortexScanBatch::Vortex` batch.
+    static EXECUTE_ARROW_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Resets the test-only `execute_arrow` entry counter on the current thread.
+#[cfg(test)]
+fn reset_execute_arrow_entries() {
+    EXECUTE_ARROW_ENTRIES.with(|c| c.set(0));
+}
+
+/// Returns the test-only `execute_arrow` entry count on the current thread.
+#[cfg(test)]
+fn execute_arrow_entries() -> usize {
+    EXECUTE_ARROW_ENTRIES.with(std::cell::Cell::get)
+}
+
 /// Pre-admits a decoded-size upper bound for `batch` against `reservation`
 /// BEFORE `execute_arrow` allocates Arrow buffers, decodes `batch` into a
 /// [`RecordBatch`], and reconciles `reservation` to `base_bytes + exact_batch_bytes`
@@ -2453,6 +2521,10 @@ fn admit_and_decode_scan_batch(
     let est_batch_bytes = estimate_scan_batch_decoded_bytes(&batch, raw_schema);
     if est_batch_bytes > 0 {
         reservation.sync(base_bytes.saturating_add(est_batch_bytes))?;
+    }
+    #[cfg(test)]
+    if matches!(&batch, VortexScanBatch::Vortex(arr) if !arr.is_empty()) {
+        EXECUTE_ARROW_ENTRIES.with(|c| c.set(c.get().saturating_add(1)));
     }
     let Some(rb) = scan_batch_to_record_batch(batch, raw_schema, ctx)? else {
         reservation.sync(base_bytes)?;
@@ -4580,6 +4652,7 @@ mod tests {
         let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_pool) as Arc<dyn MemoryPool>;
         {
             let mut res = FusedReservation::new("test_ulim_expansion", &pool_dyn);
+            reset_execute_arrow_entries();
             let err = admit_and_decode_scan_batch(
                 VortexScanBatch::Vortex(struct_arr.clone()),
                 &schema,
@@ -4591,6 +4664,11 @@ mod tests {
             assert!(
                 matches!(err, DataFusionError::ResourcesExhausted(_)),
                 "expected ResourcesExhausted, got {err:?}"
+            );
+            assert_eq!(
+                execute_arrow_entries(),
+                0,
+                "ResourcesExhausted must fire strictly BEFORE execute_arrow allocates"
             );
             assert!(
                 tight_pool.peak_reserved() <= tight_limit,
@@ -4604,8 +4682,8 @@ mod tests {
             "pool must settle to 0 after refusal"
         );
 
-        // Under a generous pool, admission succeeds and reconciles to exact
-        // `RecordBatch::get_array_memory_size()`.
+        // Under a generous pool, admission succeeds, enters `execute_arrow`,
+        // and reconciles to exact `RecordBatch::get_array_memory_size()`.
         let gen_pool = Arc::new(PeakTrackingPool::new(Arc::new(
             datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
         )));
@@ -4614,6 +4692,7 @@ mod tests {
             let mut res = FusedReservation::new("test_ulim_reconcile", &gen_dyn);
             let base = 4096_usize;
             res.sync_exact(base).expect("base reserve");
+            reset_execute_arrow_entries();
             let (rb, actual_bytes) = admit_and_decode_scan_batch(
                 VortexScanBatch::Vortex(struct_arr),
                 &schema,
@@ -4623,6 +4702,10 @@ mod tests {
             )
             .expect("generous pool admission")
             .expect("non-empty batch");
+            assert!(
+                execute_arrow_entries() > 0,
+                "generous pool admission must enter execute_arrow"
+            );
             assert_eq!(actual_bytes, rb.get_array_memory_size());
             assert_eq!(
                 res.reserved(),
@@ -4733,5 +4816,180 @@ mod tests {
             0,
             "e2e MemoryPool must settle to 0 after refusal"
         );
+    }
+
+    /// Proves that `estimate_scan_batch_decoded_bytes` uses a true worst-case
+    /// `max_value_bytes * num_rows` upper bound (not average dictionary value
+    /// width) for skewed `DictArray` inputs: 65,536 rows selecting mostly one
+    /// 4 KiB string among 256 dictionary entries (where average width would
+    /// underestimate at ~1.1 MiB) is refused with `ResourcesExhausted` strictly
+    /// BEFORE `execute_arrow` (`execute_arrow_entries() == 0`), while a
+    /// generous-pool control enters `execute_arrow` (`> 0`) and reconciles to
+    /// exact `RecordBatch::get_array_memory_size()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the decoded upper bound underestimates the skewed dictionary,
+    /// if refusal enters `execute_arrow`, if `peak_reserved` exceeds the pool
+    /// ceiling, or if the generous-pool control fails to enter `execute_arrow`.
+    #[test]
+    fn unordered_limit_skewed_dictionary_pre_admission_refuses_before_execute_arrow() {
+        use arrow::datatypes::Field;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::{ConstantArray, DictArray, PrimitiveArray, VarBinViewArray};
+        use vortex::buffer::Buffer;
+        use vortex::scalar::Scalar;
+
+        use crate::oracle::fused::test_support::PeakTrackingPool;
+        use crate::oracle::vortex_scan::oracle_vortex_session;
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, false),
+        ]));
+
+        // 256 dictionary entries: entry 0 is 4 KiB, entries 1..256 are 1 byte.
+        // Average width is ~17 B, but 65,536 rows mostly referencing entry 0
+        // decode to ~256 MiB in Arrow `Utf8`.
+        let mut dict_entries: Vec<String> = Vec::with_capacity(256);
+        dict_entries.push("W".repeat(4096));
+        for _ in 1..256 {
+            dict_entries.push("x".to_owned());
+        }
+        let dict_values = VarBinViewArray::from_iter_str(dict_entries).into_array();
+
+        let rows = 65_536_usize;
+        let codes: Vec<u16> = (0..rows)
+            .map(|i| {
+                if i % 256 == 0 {
+                    u16::try_from(i / 256).expect("code fits in u16")
+                } else {
+                    0_u16
+                }
+            })
+            .collect();
+        let codes_arr =
+            PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array();
+        let dict_col = DictArray::try_new(codes_arr, dict_values.clone())
+            .expect("skewed dict array")
+            .into_array();
+        let id_col = ConstantArray::new(Scalar::from(1_i64), rows).into_array();
+        let struct_arr = StructArray::try_new(
+            ["user_id", "search_phrase"].into(),
+            vec![id_col, dict_col],
+            rows,
+            Validity::NonNullable,
+        )
+        .expect("skewed struct array")
+        .into_array();
+
+        let est = estimate_scan_batch_decoded_bytes(
+            &VortexScanBatch::Vortex(struct_arr.clone()),
+            &schema,
+        );
+        assert!(
+            est >= rows * 4096,
+            "skewed dictionary upper bound must reflect max_value_bytes * num_rows (>= {} B), got {est} B",
+            rows * 4096
+        );
+
+        // An 8 MiB pool would have PASSED an average-width estimate (~1.1 MiB)
+        // and exploded to ~256 MiB inside `execute_arrow`. The true upper bound
+        // refuses strictly BEFORE `execute_arrow`.
+        let session = oracle_vortex_session();
+        let mut ctx = session.create_execution_ctx();
+        let tight_limit = 8 * 1024 * 1024_usize;
+        let tight_pool = Arc::new(PeakTrackingPool::new(Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(tight_limit),
+        )));
+        let tight_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_pool) as Arc<dyn MemoryPool>;
+        {
+            let mut res = FusedReservation::new("test_ulim_skewed_dict", &tight_dyn);
+            reset_execute_arrow_entries();
+            let err = admit_and_decode_scan_batch(
+                VortexScanBatch::Vortex(struct_arr),
+                &schema,
+                &mut ctx,
+                &mut res,
+                0,
+            )
+            .expect_err("skewed dictionary must be refused BEFORE execute_arrow");
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got {err:?}"
+            );
+            assert_eq!(
+                execute_arrow_entries(),
+                0,
+                "skewed-dictionary refusal must fire strictly BEFORE execute_arrow allocates"
+            );
+            assert!(
+                tight_pool.peak_reserved() <= tight_limit,
+                "peak_reserved ({}) must not exceed tight limit ({tight_limit})",
+                tight_pool.peak_reserved()
+            );
+        }
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "tight pool must settle to 0 after skewed-dictionary refusal"
+        );
+
+        // Generous-pool control over the same skewed dictionary (512 rows ->
+        // ~2 MiB upper bound under a 16 MiB pool): enters `execute_arrow` once
+        // and reconciles to exact `RecordBatch::get_array_memory_size()`.
+        let ctrl_rows = 512_usize;
+        let ctrl_codes: Vec<u16> = (0..ctrl_rows)
+            .map(|i| {
+                if i % 64 == 0 {
+                    u16::try_from(i / 64).expect("code fits in u16")
+                } else {
+                    0_u16
+                }
+            })
+            .collect();
+        let ctrl_dict = DictArray::try_new(
+            PrimitiveArray::new(Buffer::from(ctrl_codes), Validity::NonNullable).into_array(),
+            dict_values,
+        )
+        .expect("ctrl dict")
+        .into_array();
+        let ctrl_struct = StructArray::try_new(
+            ["user_id", "search_phrase"].into(),
+            vec![
+                ConstantArray::new(Scalar::from(1_i64), ctrl_rows).into_array(),
+                ctrl_dict,
+            ],
+            ctrl_rows,
+            Validity::NonNullable,
+        )
+        .expect("ctrl struct")
+        .into_array();
+
+        let gen_pool = Arc::new(PeakTrackingPool::new(Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
+        )));
+        let gen_dyn: Arc<dyn MemoryPool> = Arc::clone(&gen_pool) as Arc<dyn MemoryPool>;
+        {
+            let mut res = FusedReservation::new("test_ulim_skewed_dict_ctrl", &gen_dyn);
+            reset_execute_arrow_entries();
+            let (rb, actual_bytes) = admit_and_decode_scan_batch(
+                VortexScanBatch::Vortex(ctrl_struct),
+                &schema,
+                &mut ctx,
+                &mut res,
+                0,
+            )
+            .expect("generous pool control")
+            .expect("non-empty control batch");
+            assert_eq!(
+                execute_arrow_entries(),
+                1,
+                "generous pool control must enter execute_arrow once"
+            );
+            assert_eq!(actual_bytes, rb.get_array_memory_size());
+            assert_eq!(res.reserved(), actual_bytes);
+        }
+        assert_eq!(gen_pool.reserved(), 0, "control pool must settle to 0");
     }
 }

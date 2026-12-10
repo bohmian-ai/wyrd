@@ -46,7 +46,8 @@ use vortex_datafusion::VortexSource;
 use super::dictionary::countwalk::{DictGroupAccumulator, DictGroupAggKind, DictTopKSpec};
 use super::dictionary::front_light::CodeTileScratch;
 use super::dictionary::{
-    DictScanBatchCtx, DictWorkDiagnosticCounts, RetainedDictState, consume_dict_scan_batch,
+    DictFlushCtx, DictScanBatchCtx, DictWorkDiagnosticCounts, RetainedDictState,
+    consume_dict_scan_batch,
 };
 use super::memory::FusedReservation;
 use super::scan::MIN_SCRATCH_RESERVATION_BYTES;
@@ -544,9 +545,12 @@ async fn run_morsel_worker(
     dict_state.flush(
         &mut acc,
         &scratch,
-        &shared.spec.source_field,
-        shared.spec.key_expr.as_ref(),
-        shared.work_diag.as_ref(),
+        &DictFlushCtx {
+            source_field: &shared.spec.source_field,
+            key_expr: shared.spec.key_expr.as_ref(),
+            work_diag: shared.work_diag.as_ref(),
+            cancel: shared.cancel.as_ref(),
+        },
         &mut reservation,
     )?;
     dict_state.unbind();
@@ -654,15 +658,27 @@ const SCATTER_CANCEL_POLL_MASK: usize = 4_095;
 
 /// Partitions `selected` in-place into `[0..mid]` (`bit == 0`) and `[mid..]`
 /// (`bit == 1`) on bit `bit_pos` of each entry's cached 64-bit hash with zero
-/// heap allocations.
+/// heap allocations, polling `cancel` cooperatively every 4,096 steps.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
 fn partition_selected_in_place(
     sources: &[DictGroupAccumulator],
     selected: &mut [(u32, u32)],
     bit_pos: u32,
-) -> usize {
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<usize> {
     let mut lo = 0_usize;
     let mut hi = selected.len();
+    let mut steps = 0_usize;
     while lo < hi {
+        if (steps & SCATTER_CANCEL_POLL_MASK) == 0
+            && cancel.is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        steps = steps.saturating_add(1);
         let (src_u32, grp_u32) = selected[lo];
         let hash = sources[src_u32 as usize].keys().hashes()[grp_u32 as usize];
         if ((hash >> bit_pos) & 1) == 0 {
@@ -672,7 +688,18 @@ fn partition_selected_in_place(
             selected.swap(lo, hi);
         }
     }
-    lo
+    Ok(lo)
+}
+
+/// RAII guard cancelling an execution-local child [`CancellationToken`] on drop
+/// so sibling CPU workers terminate promptly on early stream drop or sibling
+/// error and settle all memory reservations to `0`.
+struct CancelOnDropGuard(CancellationToken);
+
+impl Drop for CancelOnDropGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 /// Output produced by one bounded radix merge worker.
@@ -746,21 +773,21 @@ fn merge_partition_bounded(
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
 
-    let (est_bytes, arena_hint) = DictGroupAccumulator::estimate_radix_dest_bytes_cancellable(
+    let (est_bytes, arena_hint) = state.dest_acc.estimate_reused_dest_bytes_cancellable(
         state.sources,
         selected,
-        &state.spec.aggs,
         state.cancel,
     )?;
 
     // Recursively subdivide in-place (zero heap allocations) whenever this
-    // partition's estimated working set exceeds this worker's bounded slice.
+    // partition's component-wise estimated working set exceeds this worker's
+    // bounded slice.
     if est_bytes > state.worker_budget && selected.len() > MIN_SUBDIV_ENTRIES && used_bits < 64 {
         let mut cur_bits = used_bits;
         while cur_bits < 64 {
             let bit_pos = 63 - cur_bits;
             cur_bits += 1;
-            let mid = partition_selected_in_place(state.sources, selected, bit_pos);
+            let mid = partition_selected_in_place(state.sources, selected, bit_pos, state.cancel)?;
             if mid > 0 && mid < selected.len() {
                 #[cfg(test)]
                 if let Some(stats) = state.stats {
@@ -788,8 +815,9 @@ fn merge_partition_bounded(
     }
 
     // Leaf merge into this worker's single reused bounded destination table.
-    let target_bytes = state.dest_acc.allocated_bytes().max(est_bytes);
-    if let Err(err) = state.dest_res.sync_exact(target_bytes) {
+    // `est_bytes` is already the exact component-wise peak against retained
+    // capacities of `state.dest_acc`.
+    if let Err(err) = state.dest_res.sync_exact(est_bytes) {
         // When an outer `MemoryPool` wrapper reports `MemoryLimit::Unknown`
         // (or sibling workers transiently hold memory), react to
         // `ResourcesExhausted` by releasing any oversized retained table and
@@ -808,7 +836,8 @@ fn merge_partition_bounded(
             while cur_bits < 64 {
                 let bit_pos = 63 - cur_bits;
                 cur_bits += 1;
-                let mid = partition_selected_in_place(state.sources, selected, bit_pos);
+                let mid =
+                    partition_selected_in_place(state.sources, selected, bit_pos, state.cancel)?;
                 if mid > 0 && mid < selected.len() {
                     #[cfg(test)]
                     if let Some(stats) = state.stats {
@@ -862,23 +891,30 @@ fn merge_partition_bounded(
                 state
                     .dest_acc
                     .compact_to_top_k(tk, Some(state.pool), &mut state.dest_res)?;
+            let compact_bytes = compact.allocated_bytes();
             state.dest_acc.clear_retain_capacity();
-            state
-                .dest_res
-                .sync_exact(state.dest_acc.allocated_bytes())?;
+            // Keep `compact`'s exact bytes charged on `dest_res` until it is
+            // transferred to `worker_winners` or merged and dropped (zero
+            // uncharged window).
+            state.dest_res.sync_exact(
+                state
+                    .dest_acc
+                    .allocated_bytes()
+                    .saturating_add(compact_bytes),
+            )?;
 
             match state.worker_winners.as_mut() {
                 None => {
                     let mut win_res =
                         FusedReservation::new("FusedDictGroupExec[merge_winners]", state.pool);
-                    win_res.sync_exact(compact.allocated_bytes())?;
+                    win_res.sync_exact(compact_bytes)?;
                     state.worker_winners = Some((compact, win_res));
                 }
                 Some((winners_acc, winners_res)) => {
                     let reg_growth =
                         winners_acc.registry_growth_bytes(compact.registry().dicts().len());
                     let ext_hint = if winners_acc.has_extremum() {
-                        compact.allocated_bytes()
+                        compact_bytes
                     } else {
                         0
                     };
@@ -901,6 +937,9 @@ fn merge_partition_bounded(
                     }
                 }
             }
+            state
+                .dest_res
+                .sync_exact(state.dest_acc.allocated_bytes())?;
         }
     } else {
         if !state.dest_acc.is_empty() {
@@ -1099,6 +1138,12 @@ async fn merge_partials_parallel_radix(
             .store(merge_workers, Ordering::Relaxed);
     }
 
+    let merge_cancel = match cancel {
+        Some(parent) => parent.child_token(),
+        None => CancellationToken::new(),
+    };
+    let _merge_cancel_guard = CancelOnDropGuard(merge_cancel.clone());
+
     let shared_buckets = Arc::new(non_empty_buckets);
     let cursor = Arc::new(AtomicUsize::new(0));
     let mut join_set: JoinSet<DataFusionResult<MergeWorkerOutput>> = JoinSet::new();
@@ -1110,7 +1155,7 @@ async fn merge_partials_parallel_radix(
         let spec_w = Arc::clone(spec);
         let work_diag_w = work_diag.cloned();
         let pool_w = Arc::clone(pool);
-        let cancel_w = cancel.cloned();
+        let cancel_w = Some(merge_cancel.clone());
         #[cfg(test)]
         let merge_barrier_w = merge_barrier.clone();
         #[cfg(test)]
@@ -1213,24 +1258,23 @@ async fn merge_partials_parallel_radix(
     let mut merged_reservations: Vec<FusedReservation> = Vec::new();
     let mut out_batches: Vec<RecordBatch> = Vec::new();
 
-    while let Some(joined) = match cancel {
-        Some(token) => tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                abort_and_drain_join_set(&mut join_set).await;
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            res = join_set.join_next() => res,
-        },
-        None => join_set.join_next().await,
+    while let Some(joined) = tokio::select! {
+        biased;
+        () = merge_cancel.cancelled() => {
+            abort_and_drain_join_set(&mut join_set).await;
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        res = join_set.join_next() => res,
     } {
         let output = match joined {
             Ok(Ok(output)) => output,
             Ok(Err(err)) => {
+                merge_cancel.cancel();
                 abort_and_drain_join_set(&mut join_set).await;
                 return Err(err);
             }
             Err(join_err) => {
+                merge_cancel.cancel();
                 abort_and_drain_join_set(&mut join_set).await;
                 return Err(DataFusionError::Execution(format!(
                     "merge worker join error: {join_err}"
@@ -1314,10 +1358,17 @@ async fn execute_dict_group_scan(
             .ok()
             .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()))
     });
+    // Execution-local child cancellation token cancelled on sibling error or
+    // early stream drop so CPU workers stop promptly and settle reservations.
+    let exec_cancel = match &attempt_cancel {
+        Some(parent) => parent.child_token(),
+        None => CancellationToken::new(),
+    };
+    let _exec_cancel_guard = CancelOnDropGuard(exec_cancel.clone());
 
     crate::oracle::vortex_scan::bind_source_attempt_context(
         &spec.vortex_source,
-        attempt_cancel.clone(),
+        Some(exec_cancel.clone()),
         Some(Arc::clone(&pool)),
     );
 
@@ -1366,7 +1417,7 @@ async fn execute_dict_group_scan(
         scheduler: Arc::clone(&scheduler),
         spec: Arc::clone(&spec),
         object_store: Arc::clone(&object_store),
-        cancel: attempt_cancel.clone(),
+        cancel: Some(exec_cancel.clone()),
         work_diag: work_diag.clone(),
         pool: Arc::clone(&pool),
         #[cfg(test)]
@@ -1384,24 +1435,23 @@ async fn execute_dict_group_scan(
 
     let mut partials: Vec<(DictGroupAccumulator, FusedReservation)> =
         Vec::with_capacity(worker_count);
-    while let Some(joined) = match &attempt_cancel {
-        Some(token) => tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                abort_and_drain_join_set(&mut join_set).await;
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            res = join_set.join_next() => res,
-        },
-        None => join_set.join_next().await,
+    while let Some(joined) = tokio::select! {
+        biased;
+        () = exec_cancel.cancelled() => {
+            abort_and_drain_join_set(&mut join_set).await;
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        res = join_set.join_next() => res,
     } {
         let (acc, res) = match joined {
             Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
+                exec_cancel.cancel();
                 abort_and_drain_join_set(&mut join_set).await;
                 return Err(err);
             }
             Err(join_err) => {
+                exec_cancel.cancel();
                 abort_and_drain_join_set(&mut join_set).await;
                 return Err(DataFusionError::Execution(format!(
                     "morsel worker join error: {join_err}"
@@ -1444,7 +1494,7 @@ async fn execute_dict_group_scan(
                 target_partitions,
                 top_k,
                 work_diag: work_diag.as_ref(),
-                cancel: attempt_cancel.as_ref(),
+                cancel: Some(&exec_cancel),
                 pool: &pool,
                 #[cfg(test)]
                 merge_barrier: None,
@@ -2053,15 +2103,15 @@ mod tests {
         let src_bytes = tight_radix_pool.reserved();
         assert!(src_bytes > 0);
         // Size `oom_pool` so BOTH sources AND the ~160 KiB scatter buffer are
-        // admitted, forcing refusal inside a destination merge worker's
-        // `part_res.sync_exact(required_dest)` pre-admission check.
+        // admitted, leaving only 2 KiB (< 1 subdivided leaf) so refusal fires
+        // inside a destination merge worker's pre-admission check.
         let scatter_bytes = 20_000_usize
             .saturating_mul(size_of::<(u32, u32)>())
             .saturating_add(2_usize.saturating_mul(size_of::<Vec<(u32, u32)>>()));
         let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(
             src_bytes
                 .saturating_add(scatter_bytes)
-                .saturating_add(64 * 1024),
+                .saturating_add(2 * 1024),
         ));
         let oom_p0 = build_partial(0, &oom_pool);
         let oom_p1 = build_partial(10_000, &oom_pool);
@@ -2294,7 +2344,7 @@ mod tests {
                 })
                 .expect("consume tile");
             let mut acc = DictGroupAccumulator::new(&aggs);
-            acc.consume_live_codes(slice, &counter, &source_field, None, None)
+            acc.consume_live_codes(slice, &counter, &source_field, None, None, None)
                 .expect("consume live codes");
             assert_eq!(
                 acc.keys().arena().allocated_bytes(),

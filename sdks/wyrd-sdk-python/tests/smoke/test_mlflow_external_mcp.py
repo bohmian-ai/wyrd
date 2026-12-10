@@ -46,6 +46,8 @@ from ._mlflow_lifecycle import (
     OPENAI_MODEL_OVERRIDE_ENV,
     OPENAI_MODEL_PIN,
     TRIAL_EXPECTED_METRICS,
+    ExternalMlflowTarget,
+    LocalMlflowProvisioning,
     MlflowServiceLifecycle,
     MlflowSmokeConfig,
     MlflowSmokeSetupError,
@@ -256,9 +258,7 @@ def test_mlflow_live_setup_fails_without_openai_api_key_and_redacts_secrets(
     cfg = MlflowSmokeConfig(
         openai_api_key=secret_value,
         openai_model=OPENAI_MODEL_PIN,
-        tracking_uri=None,
-        mcp_url=None,
-        provision_local=True,
+        target=LocalMlflowProvisioning(),
     )
     assert secret_value not in repr(cfg)
 
@@ -376,9 +376,7 @@ def test_managed_lifecycle_tears_down_processes_and_storage_on_error(tmp_path: P
     cfg = MlflowSmokeConfig(
         openai_api_key="sk-dummy",
         openai_model=OPENAI_MODEL_PIN,
-        tracking_uri=None,
-        mcp_url=None,
-        provision_local=True,
+        target=LocalMlflowProvisioning(),
     )
     storage_dir: Path | None = None
     with pytest.raises(RuntimeError, match="simulated failure"):
@@ -412,9 +410,10 @@ def test_external_lifecycle_preserves_user_supplied_services(tmp_path: Path) -> 
     cfg = MlflowSmokeConfig(
         openai_api_key="sk-dummy",
         openai_model=OPENAI_MODEL_PIN,
-        tracking_uri="http://127.0.0.1:5000",
-        mcp_url="http://127.0.0.1:8080/mcp",
-        provision_local=False,
+        target=ExternalMlflowTarget(
+            tracking_uri="http://127.0.0.1:5000",
+            mcp_url="http://127.0.0.1:8080/mcp",
+        ),
     )
     with pytest.raises(RuntimeError, match="preserve external"):
         with MlflowServiceLifecycle(cfg, spawner=fail_if_spawned, temp_root=tmp_path) as endpoints:
@@ -454,9 +453,7 @@ def test_managed_lifecycle_cleans_up_on_partial_startup_failure(tmp_path: Path) 
     cfg = MlflowSmokeConfig(
         openai_api_key="sk-dummy",
         openai_model=OPENAI_MODEL_PIN,
-        tracking_uri=None,
-        mcp_url=None,
-        provision_local=True,
+        target=LocalMlflowProvisioning(),
     )
     with pytest.raises(MlflowSmokeSetupError, match="proxy failed readiness"):
         with MlflowServiceLifecycle(

@@ -118,14 +118,28 @@ class MlflowSmokeSetupError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class ExternalMlflowTarget:
+    """User-supplied MLflow tracking URI and Streamable HTTP MCP endpoint."""
+
+    tracking_uri: str
+    mcp_url: str
+
+
+@dataclass(frozen=True)
+class LocalMlflowProvisioning:
+    """Marker selecting managed local provisioning of pinned MLflow + MCP proxy."""
+
+
+MlflowServiceTarget = ExternalMlflowTarget | LocalMlflowProvisioning
+
+
+@dataclass(frozen=True)
 class MlflowSmokeConfig:
     """Validated live configuration for the MLflow external-MCP smoke."""
 
     openai_api_key: str
     openai_model: str
-    tracking_uri: str | None
-    mcp_url: str | None
-    provision_local: bool
+    target: MlflowServiceTarget
 
     def __repr__(self) -> str:
         """Redact the OpenAI API key so it never appears in diagnostics or tracebacks."""
@@ -133,9 +147,7 @@ class MlflowSmokeConfig:
             "MlflowSmokeConfig("
             f"openai_api_key='<redacted>', "
             f"openai_model={self.openai_model!r}, "
-            f"tracking_uri={self.tracking_uri!r}, "
-            f"mcp_url={self.mcp_url!r}, "
-            f"provision_local={self.provision_local!r})"
+            f"target={self.target!r})"
         )
 
 
@@ -269,9 +281,7 @@ def load_mlflow_smoke_config(env: Mapping[str, str] | None = None) -> MlflowSmok
         return MlflowSmokeConfig(
             openai_api_key=api_key,
             openai_model=model,
-            tracking_uri=tracking_uri,
-            mcp_url=mcp_url,
-            provision_local=False,
+            target=ExternalMlflowTarget(tracking_uri=tracking_uri, mcp_url=mcp_url),
         )
 
     if tracking_uri or mcp_url_raw:
@@ -286,9 +296,7 @@ def load_mlflow_smoke_config(env: Mapping[str, str] | None = None) -> MlflowSmok
         return MlflowSmokeConfig(
             openai_api_key=api_key,
             openai_model=model,
-            tracking_uri=None,
-            mcp_url=None,
-            provision_local=True,
+            target=LocalMlflowProvisioning(),
         )
 
     raise MlflowSmokeSetupError(
@@ -583,12 +591,10 @@ class MlflowServiceLifecycle:
         self._storage_dir: Path | None = None
 
     def __enter__(self) -> MlflowEndpoints:
-        if not self._config.provision_local:
-            assert self._config.tracking_uri is not None
-            assert self._config.mcp_url is not None
+        if isinstance(self._config.target, ExternalMlflowTarget):
             return MlflowEndpoints(
-                tracking_uri=self._config.tracking_uri,
-                mcp_url=self._config.mcp_url,
+                tracking_uri=self._config.target.tracking_uri,
+                mcp_url=self._config.target.mcp_url,
                 managed=False,
                 storage_dir=None,
             )

@@ -1172,6 +1172,9 @@ fn consume_column_span(
         base_bytes.saturating_add(est_fallback_bytes),
     )?;
 
+    #[cfg(test)]
+    SCALAR_EXECUTE_ARROW_ENTRIES.with(|c| c.set(c.get().saturating_add(1)));
+
     let arrow_arr = sliced
         .execute_arrow(None, scan_ctx.ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -1308,6 +1311,48 @@ mod tile_alloc_observer {
 #[cfg(test)]
 pub(crate) use tile_alloc_observer::observe as observe_tile_loop_allocations;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only thread-local counter incremented immediately before
+    /// [`PreparedPrimitive::try_new`] is entered in [`try_consume_signed`] or
+    /// [`try_consume_unsigned`], after pre-admission memory reservation succeeds.
+    static SCALAR_PREPARED_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// Test-only thread-local counter incremented immediately before
+    /// `execute_arrow` is entered in [`consume_column_span`]'s generic Arrow
+    /// fallback path, after pre-admission memory reservation succeeds.
+    static SCALAR_EXECUTE_ARROW_ENTRIES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Resets the test-only [`SCALAR_PREPARED_ENTRIES`] counter on the current
+/// thread to zero.
+#[cfg(test)]
+pub(crate) fn reset_scalar_prepared_entries() {
+    SCALAR_PREPARED_ENTRIES.with(|c| c.set(0));
+}
+
+/// Returns the current value of the test-only [`SCALAR_PREPARED_ENTRIES`]
+/// counter on the current thread.
+#[cfg(test)]
+pub(crate) fn scalar_prepared_entries() -> usize {
+    SCALAR_PREPARED_ENTRIES.with(std::cell::Cell::get)
+}
+
+/// Resets the test-only [`SCALAR_EXECUTE_ARROW_ENTRIES`] counter on the current
+/// thread to zero.
+#[cfg(test)]
+pub(crate) fn reset_scalar_execute_arrow_entries() {
+    SCALAR_EXECUTE_ARROW_ENTRIES.with(|c| c.set(0));
+}
+
+/// Returns the current value of the test-only [`SCALAR_EXECUTE_ARROW_ENTRIES`]
+/// counter on the current thread.
+#[cfg(test)]
+pub(crate) fn scalar_execute_arrow_entries() -> usize {
+    SCALAR_EXECUTE_ARROW_ENTRIES.with(std::cell::Cell::get)
+}
+
 /// Attempts prepared-tile consumption of a signed integer column span,
 /// returning `Ok(true)` if consumed via [`PreparedPrimitive`] or `Ok(false)`
 /// when the encoding is unsupported and requires generic fallback.
@@ -1329,6 +1374,9 @@ fn try_consume_signed<T: FastLanesChunkUnpack + SignedTileInt>(
         tile_ctx.reservation,
         tile_ctx.base_bytes.saturating_add(aux_bytes),
     )?;
+
+    #[cfg(test)]
+    SCALAR_PREPARED_ENTRIES.with(|c| c.set(c.get().saturating_add(1)));
 
     let ancestors = std::slice::from_ref(ancestor);
     let Some(prepared) = PreparedPrimitive::<T>::try_new(array.clone(), ancestors, tile_ctx.ctx)
@@ -1383,6 +1431,9 @@ fn try_consume_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
         tile_ctx.base_bytes.saturating_add(aux_bytes),
     )?;
 
+    #[cfg(test)]
+    SCALAR_PREPARED_ENTRIES.with(|c| c.set(c.get().saturating_add(1)));
+
     let ancestors = std::slice::from_ref(ancestor);
     let Some(prepared) = PreparedPrimitive::<T>::try_new(array.clone(), ancestors, tile_ctx.ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?
@@ -1423,16 +1474,29 @@ mod tests {
     use super::*;
     use crate::oracle::vortex_scan::oracle_vortex_session;
 
-    /// Verifies that `estimate_arrow_fallback_bytes` pre-admits the decoded
-    /// Arrow buffer bound (e.g. `N * 8` for `Float64`) BEFORE `execute_arrow`,
-    /// even when the encoded Vortex input is a tiny `ConstantArray`.
+    /// Verifies that `estimate_arrow_fallback_bytes` and [`consume_column_span`]
+    /// pre-admit the decoded Arrow buffer bound (e.g. `N * 8` for `Float64`)
+    /// BEFORE `execute_arrow`, even when the encoded Vortex input is a tiny
+    /// `ConstantArray`, refusing tight pools with zero `execute_arrow` entries
+    /// while succeeding with `> 0` entries on an ample pool.
     ///
     /// # Panics
     ///
     /// Panics if the pre-admission estimate is smaller than the decoded
-    /// fixed-width buffer size.
+    /// fixed-width buffer size, if an under-budgeted pool enters
+    /// `execute_arrow` or fails to return `ResourcesExhausted`, or if an ample
+    /// pool fails to execute the fallback path.
     #[test]
     fn arrow_fallback_estimate_pre_admits_decoded_bound_for_constant_float() {
+        use std::sync::Arc;
+
+        use arrow::datatypes::DataType;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        use crate::oracle::fused::aggregate::ScalarAggState;
+        use crate::oracle::fused::spec::ScalarAggKind;
+        use crate::oracle::fused::test_support::PeakTrackingPool;
+
         let len = 100_000_usize;
         let const_arr = ConstantArray::new(Scalar::from(42.5_f64), len).into_array();
         assert!(
@@ -1446,6 +1510,109 @@ mod tests {
             len * size_of::<f64>(),
             est
         );
+
+        let vx_session = oracle_vortex_session();
+        let mut ctx = vx_session.create_execution_ctx();
+        let aggs = vec![
+            ScalarAggKind::Count {
+                col_idx: 0,
+                input_type: DataType::Float64,
+            },
+            ScalarAggKind::Sum {
+                col_idx: 0,
+                input_type: DataType::Float64,
+                output_type: DataType::Float64,
+                input_nullable: false,
+            },
+        ];
+
+        // Tight pool (64 KiB): far above encoded size (< 128 B) and scratch floor
+        // (4 KiB), but below decoded Float64 bound (800 KiB). Must refuse BEFORE
+        // entering `execute_arrow`.
+        let tight_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+        let tight_pool = Arc::new(PeakTrackingPool::new(tight_inner));
+        let tight_dyn: Arc<dyn MemoryPool> = tight_pool.clone();
+        let mut tight_res = FusedReservation::new("arrow-fallback-oom", &tight_dyn);
+        let mut tight_acc = ScalarAggAccumulator::new(&aggs);
+        let mut tight_scratch = TypedTileScratch::default();
+        let mut tight_ctx = ScalarScanBatchCtx {
+            acc: &mut tight_acc,
+            scratch: &mut tight_scratch,
+            reservation: &mut tight_res,
+            ctx: &mut ctx,
+            cancel: None,
+            work_diag: None,
+        };
+        reset_scalar_execute_arrow_entries();
+        let err = consume_column_span(
+            const_arr.clone(),
+            0,
+            len,
+            Validity::NonNullable,
+            &[0, 1],
+            &mut tight_ctx,
+        )
+        .expect_err(
+            "64 KiB pool must refuse 800 KiB decoded Float64 fallback before execute_arrow",
+        );
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        assert_eq!(
+            scalar_execute_arrow_entries(),
+            0,
+            "tight pool must refuse before entering execute_arrow"
+        );
+        drop(tight_res);
+        assert_eq!(tight_pool.reserved(), 0);
+
+        // Sufficient pool control (4 MiB): must enter `execute_arrow` and produce
+        // exact COUNT and SUM results.
+        let ample_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let ample_pool = Arc::new(PeakTrackingPool::new(ample_inner));
+        let ample_dyn: Arc<dyn MemoryPool> = ample_pool.clone();
+        let mut ample_res = FusedReservation::new("arrow-fallback-ok", &ample_dyn);
+        let mut ample_acc = ScalarAggAccumulator::new(&aggs);
+        let mut ample_scratch = TypedTileScratch::default();
+        let diag = WorkDiagnosticCounts {
+            prepared_tiles_consumed: Count::new(),
+            generic_decode_spans: Count::new(),
+        };
+        let mut ample_ctx = ScalarScanBatchCtx {
+            acc: &mut ample_acc,
+            scratch: &mut ample_scratch,
+            reservation: &mut ample_res,
+            ctx: &mut ctx,
+            cancel: None,
+            work_diag: Some(&diag),
+        };
+        reset_scalar_execute_arrow_entries();
+        consume_column_span(
+            const_arr,
+            0,
+            len,
+            Validity::NonNullable,
+            &[0, 1],
+            &mut ample_ctx,
+        )
+        .expect("ample pool control must succeed on ConstantArray Float64 fallback");
+        assert!(
+            scalar_execute_arrow_entries() > 0,
+            "ample pool control must enter execute_arrow"
+        );
+        assert_eq!(diag.generic_decode_spans.value(), 1);
+        assert!(matches!(
+            ample_acc.states()[0],
+            ScalarAggState::Count(100_000)
+        ));
+        assert!(matches!(
+            ample_acc.states()[1],
+            ScalarAggState::SumF64 { sum, has_value: true }
+                if (sum - 42.5_f64 * 100_000.0_f64).abs() <= 1e-6
+        ));
+        drop(ample_res);
+        assert_eq!(ample_pool.reserved(), 0);
     }
 
     /// Verifies that `prepared_aux_bytes` does NOT over-reserve `N * (sizeof(T) + 2)`

@@ -1112,6 +1112,7 @@ async fn prepared_scalar_memory_reservation_pressure_refusal_and_zero_settlement
 
     // 1a. Sufficient pool: observes live scratch + preparation aux charge and settles to 0.
     let ample_pool = Arc::new(PeakTrackingMemoryPool::new(64 * 1024 * 1024));
+    super::fused::scan::reset_scalar_prepared_entries();
     let (_plan, batches) = execute_fused_scalar_with_pool(
         Arc::clone(&fixture.warehouse),
         tenant,
@@ -1123,6 +1124,10 @@ async fn prepared_scalar_memory_reservation_pressure_refusal_and_zero_settlement
     )
     .await
     .expect("ample pool must succeed");
+    assert!(
+        super::fused::scan::scalar_prepared_entries() > 0,
+        "ample pool control must enter PreparedPrimitive::try_new"
+    );
     assert_eq!(
         batches[0]
             .column(0)
@@ -1154,6 +1159,7 @@ async fn prepared_scalar_memory_reservation_pressure_refusal_and_zero_settlement
 
     // 1b. Tight pool below scratch floor (1024 B): must refuse before scratch allocation.
     let tiny_pool = Arc::new(PeakTrackingMemoryPool::new(1024));
+    super::fused::scan::reset_scalar_prepared_entries();
     let tiny_err = execute_fused_scalar_with_pool(
         Arc::clone(&fixture.warehouse),
         tenant,
@@ -1170,14 +1176,20 @@ async fn prepared_scalar_memory_reservation_pressure_refusal_and_zero_settlement
         "expected ResourcesExhausted, got {tiny_err:?}"
     );
     assert_eq!(
+        super::fused::scan::scalar_prepared_entries(),
+        0,
+        "1024 B pool must refuse before entering PreparedPrimitive::try_new"
+    );
+    assert_eq!(
         tiny_pool.reserved(),
         0,
         "tiny pool must settle to 0 bytes after refusal"
     );
 
     // 1c. Tight pool above 4096 B scratch floor but below scratch + prepared aux (~7,900+ B):
-    // must refuse during PreparedPrimitive preparation and settle to 0.
+    // must refuse before entering PreparedPrimitive::try_new and settle to 0.
     let prep_tight_pool = Arc::new(PeakTrackingMemoryPool::new(5000));
+    super::fused::scan::reset_scalar_prepared_entries();
     let prep_err = execute_fused_scalar_with_pool(
         Arc::clone(&fixture.warehouse),
         tenant,
@@ -1192,6 +1204,11 @@ async fn prepared_scalar_memory_reservation_pressure_refusal_and_zero_settlement
     assert!(
         matches!(prep_err, DataFusionError::ResourcesExhausted(_)),
         "expected ResourcesExhausted during preparation, got {prep_err:?}"
+    );
+    assert_eq!(
+        super::fused::scan::scalar_prepared_entries(),
+        0,
+        "5000 B pool must refuse before entering PreparedPrimitive::try_new"
     );
     assert_eq!(
         prep_tight_pool.reserved(),

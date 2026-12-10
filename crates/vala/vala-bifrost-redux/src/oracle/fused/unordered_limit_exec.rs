@@ -54,10 +54,11 @@ use futures_util::stream::BoxStream;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::chunked::ChunkedArrayExt as _;
+use vortex::array::arrays::dict::DictArraySlotsExt as _;
 use vortex::array::arrays::extension::ExtensionArrayExt as _;
 use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{Chunked, Extension, Slice, StructArray};
+use vortex::array::arrays::{Chunked, Constant, Dict, Extension, Slice, Struct, StructArray};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, VortexSessionExecute as _};
 use vortex::encodings::fastlanes::{
@@ -1515,113 +1516,159 @@ fn try_consume_primary_tile<T: FastLanesChunkUnpack + PrimaryFilterInt>(
 
     let len = prepared.len();
     let has_null = filter.has_null();
+    let has_secondary = !matcher.secondary_positions.is_empty();
     let mut row = 0_usize;
+    let mut matched_local_rows = [0_u16; FL_CHUNK_SIZE];
     while row < len {
         check_cancelled(cancel)?;
         let end = (row + FL_CHUNK_SIZE).min(len);
-        let tile = prepared
-            .decode_tile(row..end, tile_scratch)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        #[cfg(test)]
-        matcher
-            .stats
-            .prepared_tiles
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        let run_tile = || -> DataFusionResult<usize> {
+            let tile = prepared
+                .decode_tile(row..end, tile_scratch)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            #[cfg(test)]
+            matcher
+                .stats
+                .prepared_tiles
+                .fetch_add(1, AtomicOrdering::Relaxed);
 
-        match tile.validity {
-            TileValidity::AllNull => {
-                if has_null {
-                    let cands = filter.null_groups();
-                    for local_r in 0..tile.values.len() {
-                        lazy_sec.verify_and_count(
-                            local_start + row + local_r,
-                            cands,
-                            matcher,
-                            local_counts,
-                            resolver,
-                            ctx,
-                        )?;
-                    }
-                } else {
-                    #[cfg(test)]
-                    matcher
-                        .stats
-                        .rows_rejected_on_fixed_key
-                        .fetch_add(tile.values.len(), AtomicOrdering::Relaxed);
-                }
-            }
-            TileValidity::AllValid => {
-                #[cfg(test)]
-                let mut rejected = 0usize;
-                for (local_r, &raw_v) in tile.values.iter().enumerate() {
-                    if raw_v.matches_filter(filter) {
-                        let cands = raw_v.filter_groups(filter);
-                        lazy_sec.verify_and_count(
-                            local_start + row + local_r,
-                            cands,
-                            matcher,
-                            local_counts,
-                            resolver,
-                            ctx,
-                        )?;
+            let mut matched_len = 0_usize;
+            match tile.validity {
+                TileValidity::AllNull => {
+                    if has_null {
+                        let cands = filter.null_groups();
+                        if !has_secondary {
+                            if let Some(&slot) = cands.first() {
+                                local_counts[slot] = local_counts[slot].saturating_add(
+                                    i64::try_from(tile.values.len()).unwrap_or(i64::MAX),
+                                );
+                            }
+                        } else if !cands.is_empty() {
+                            for local_r in 0..tile.values.len() {
+                                matched_local_rows[matched_len] =
+                                    u16::try_from(local_r).unwrap_or(u16::MAX);
+                                matched_len += 1;
+                            }
+                        }
                     } else {
                         #[cfg(test)]
-                        {
-                            rejected += 1;
-                        }
+                        matcher
+                            .stats
+                            .rows_rejected_on_fixed_key
+                            .fetch_add(tile.values.len(), AtomicOrdering::Relaxed);
                     }
                 }
-                #[cfg(test)]
-                matcher
-                    .stats
-                    .rows_rejected_on_fixed_key
-                    .fetch_add(rejected, AtomicOrdering::Relaxed);
-            }
-            TileValidity::Mask(mask) => {
-                #[cfg(test)]
-                let mut rejected = 0usize;
-                for (local_r, (&raw_v, &is_valid)) in
-                    tile.values.iter().zip(mask.iter()).enumerate()
-                {
-                    if is_valid {
+                TileValidity::AllValid => {
+                    #[cfg(test)]
+                    let mut rejected = 0usize;
+                    for (local_r, &raw_v) in tile.values.iter().enumerate() {
                         if raw_v.matches_filter(filter) {
                             let cands = raw_v.filter_groups(filter);
-                            lazy_sec.verify_and_count(
-                                local_start + row + local_r,
-                                cands,
-                                matcher,
-                                local_counts,
-                                resolver,
-                                ctx,
-                            )?;
+                            if !has_secondary {
+                                if let Some(&slot) = cands.first() {
+                                    local_counts[slot] = local_counts[slot].saturating_add(1);
+                                }
+                            } else if !cands.is_empty() {
+                                matched_local_rows[matched_len] =
+                                    u16::try_from(local_r).unwrap_or(u16::MAX);
+                                matched_len += 1;
+                            }
                         } else {
                             #[cfg(test)]
                             {
                                 rejected += 1;
                             }
                         }
-                    } else if has_null {
-                        let cands = filter.null_groups();
-                        lazy_sec.verify_and_count(
-                            local_start + row + local_r,
-                            cands,
-                            matcher,
-                            local_counts,
-                            resolver,
-                            ctx,
-                        )?;
-                    } else {
-                        #[cfg(test)]
-                        {
-                            rejected += 1;
+                    }
+                    #[cfg(test)]
+                    matcher
+                        .stats
+                        .rows_rejected_on_fixed_key
+                        .fetch_add(rejected, AtomicOrdering::Relaxed);
+                }
+                TileValidity::Mask(mask) => {
+                    #[cfg(test)]
+                    let mut rejected = 0usize;
+                    for (local_r, (&raw_v, &is_valid)) in
+                        tile.values.iter().zip(mask.iter()).enumerate()
+                    {
+                        if is_valid {
+                            if raw_v.matches_filter(filter) {
+                                let cands = raw_v.filter_groups(filter);
+                                if !has_secondary {
+                                    if let Some(&slot) = cands.first() {
+                                        local_counts[slot] = local_counts[slot].saturating_add(1);
+                                    }
+                                } else if !cands.is_empty() {
+                                    matched_local_rows[matched_len] =
+                                        u16::try_from(local_r).unwrap_or(u16::MAX);
+                                    matched_len += 1;
+                                }
+                            } else {
+                                #[cfg(test)]
+                                {
+                                    rejected += 1;
+                                }
+                            }
+                        } else if has_null {
+                            let cands = filter.null_groups();
+                            if !has_secondary {
+                                if let Some(&slot) = cands.first() {
+                                    local_counts[slot] = local_counts[slot].saturating_add(1);
+                                }
+                            } else if !cands.is_empty() {
+                                matched_local_rows[matched_len] =
+                                    u16::try_from(local_r).unwrap_or(u16::MAX);
+                                matched_len += 1;
+                            }
+                        } else {
+                            #[cfg(test)]
+                            {
+                                rejected += 1;
+                            }
                         }
                     }
+                    #[cfg(test)]
+                    matcher
+                        .stats
+                        .rows_rejected_on_fixed_key
+                        .fetch_add(rejected, AtomicOrdering::Relaxed);
                 }
-                #[cfg(test)]
-                matcher
-                    .stats
-                    .rows_rejected_on_fixed_key
-                    .fetch_add(rejected, AtomicOrdering::Relaxed);
+            }
+            Ok(matched_len)
+        };
+        #[cfg(test)]
+        let matched_len = super::test_support::run_in_worker_hot_loop_scope(run_tile)?;
+        #[cfg(not(test))]
+        let matched_len = {
+            let mut run_tile = run_tile;
+            run_tile()?
+        };
+
+        if matched_len > 0 {
+            let tile = prepared
+                .decode_tile(row..end, tile_scratch)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            for &local_r_u16 in &matched_local_rows[..matched_len] {
+                let local_r = usize::from(local_r_u16);
+                let is_valid = match tile.validity {
+                    TileValidity::AllNull => false,
+                    TileValidity::AllValid => true,
+                    TileValidity::Mask(mask) => mask[local_r],
+                };
+                let cands = if is_valid {
+                    tile.values[local_r].filter_groups(filter)
+                } else {
+                    filter.null_groups()
+                };
+                lazy_sec.verify_and_count(
+                    local_start + row + local_r,
+                    cands,
+                    matcher,
+                    local_counts,
+                    resolver,
+                    ctx,
+                )?;
             }
         }
         row = end;
@@ -1850,10 +1897,12 @@ fn consume_phase_b_batch(
                                 )
                                 .map_err(|e| DataFusionError::External(Box::new(e)))?
                             };
-                            if let Some(rb) = scan_batch_to_record_batch(
+                            if let Some((rb, _batch_bytes)) = admit_and_decode_scan_batch(
                                 VortexScanBatch::Vortex(sub_leaf),
                                 raw_schema,
                                 ctx,
+                                worker_res,
+                                base_bytes,
                             )? {
                                 consume_arrow_batch_fixed_first(
                                     &rb,
@@ -1862,6 +1911,8 @@ fn consume_phase_b_batch(
                                     local_counts,
                                     cancel,
                                 )?;
+                                drop(rb);
+                                worker_res.sync_exact(base_bytes)?;
                             }
                         }
                     }
@@ -1873,7 +1924,12 @@ fn consume_phase_b_batch(
             Ok(())
         }
         (Some(filter), VortexScanBatch::Arrow(rb)) => {
-            consume_arrow_batch_fixed_first(&rb, filter, matcher, local_counts, cancel)
+            let batch_bytes = rb.get_array_memory_size();
+            worker_res.sync_exact(base_bytes.saturating_add(batch_bytes))?;
+            consume_arrow_batch_fixed_first(&rb, filter, matcher, local_counts, cancel)?;
+            drop(rb);
+            worker_res.sync_exact(base_bytes)?;
+            Ok(())
         }
         (None, scan_batch) => {
             let needed_cols: Vec<usize> = matcher
@@ -2177,6 +2233,239 @@ fn composite_key_owned_bytes(key: &[CompositeKeyVal], cap: usize) -> usize {
 /// Consumes one Arrow [`RecordBatch`] into a parallel-escape worker's local
 /// group-count map while pre-admitting every new key and map growth against
 /// `worker_res` and polling `cancel`.
+/// Estimates a decoded Arrow buffer byte upper bound for one Vortex column
+/// array `arr` targeting `field`, BEFORE `execute_arrow` allocates buffers.
+///
+/// Accounts for fixed-width decoded buffers, validity bitmaps, variable-width
+/// offsets/views, `Constant` scalar replication, `Dict` expansion into non-dict
+/// Arrow columns, `Chunked` recursion, and up to 8x FSST string expansion,
+/// floored by `arr.nbytes()`.
+fn estimate_vortex_col_decoded_bytes(
+    arr: &VortexArrayRef,
+    field: &arrow::datatypes::Field,
+) -> usize {
+    let row_count = arr.len();
+    if row_count == 0 {
+        return 0;
+    }
+    let unwrapped = unwrap_shared(arr.clone());
+    if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
+        return chunked.chunks().iter().fold(0_usize, |acc, chunk| {
+            acc.saturating_add(estimate_vortex_col_decoded_bytes(chunk, field))
+        });
+    }
+    if let Some(sliced) = unwrapped.as_opt::<Slice>() {
+        // Re-evaluate against the slice's row count while keeping encoded floor.
+        let encoded_bytes = usize::try_from(unwrapped.nbytes()).unwrap_or(usize::MAX);
+        return estimate_field_decoded_bytes(field, row_count, encoded_bytes).max(
+            estimate_vortex_col_decoded_bytes(sliced.child(), field).min(
+                estimate_field_decoded_bytes(
+                    field,
+                    row_count,
+                    usize::try_from(sliced.child().nbytes()).unwrap_or(usize::MAX),
+                ),
+            ),
+        );
+    }
+
+    let validity_bytes = if field.is_nullable() {
+        row_count.div_ceil(8)
+    } else {
+        0
+    };
+    if let Some(constant) = unwrapped.as_opt::<Constant>() {
+        let scalar = constant.scalar();
+        let elem_len = scalar
+            .as_utf8_opt()
+            .and_then(|u| u.value().map(|b| b.len()))
+            .or_else(|| {
+                scalar
+                    .as_binary_opt()
+                    .and_then(|b| b.value().map(vortex::buffer::Buffer::len))
+            })
+            .unwrap_or(0);
+        let payload_bytes = match field.data_type() {
+            DataType::Utf8 | DataType::Binary => row_count
+                .saturating_mul(elem_len)
+                .saturating_add(row_count.saturating_add(1).saturating_mul(size_of::<i32>())),
+            DataType::LargeUtf8 | DataType::LargeBinary => row_count
+                .saturating_mul(elem_len)
+                .saturating_add(row_count.saturating_add(1).saturating_mul(size_of::<i64>())),
+            DataType::Utf8View | DataType::BinaryView => {
+                row_count.saturating_mul(16).saturating_add(elem_len)
+            }
+            _ => estimate_field_decoded_bytes(field, row_count, 0),
+        };
+        return payload_bytes.saturating_add(validity_bytes);
+    }
+
+    let encoded_bytes = usize::try_from(unwrapped.nbytes()).unwrap_or(usize::MAX);
+    if let Some(dict) = unwrapped.as_opt::<Dict>() {
+        let dict_vals = dict.values();
+        let vals_nbytes = usize::try_from(dict_vals.nbytes()).unwrap_or(usize::MAX);
+        let expanded_varlen = match field.data_type() {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => {
+                let unique_count = dict_vals.len().max(1);
+                let avg_val = vals_nbytes.div_ceil(unique_count).max(1);
+                row_count
+                    .saturating_mul(avg_val)
+                    .max(vals_nbytes.saturating_mul(8))
+            }
+            DataType::Utf8View | DataType::BinaryView => vals_nbytes.saturating_mul(8),
+            _ => 0,
+        };
+        return estimate_field_decoded_bytes(field, row_count, encoded_bytes)
+            .max(expanded_varlen.saturating_add(validity_bytes));
+    }
+
+    estimate_field_decoded_bytes(field, row_count, encoded_bytes)
+}
+
+/// Estimates decoded Arrow buffer bytes for a single column `field` over
+/// `row_count` rows given its encoded byte footprint `encoded_bytes`.
+fn estimate_field_decoded_bytes(
+    field: &arrow::datatypes::Field,
+    row_count: usize,
+    encoded_bytes: usize,
+) -> usize {
+    let validity_bytes = if field.is_nullable() {
+        row_count.div_ceil(8)
+    } else {
+        0
+    };
+    let payload_and_overhead = match field.data_type() {
+        DataType::Utf8 | DataType::Binary => row_count
+            .saturating_add(1)
+            .saturating_mul(size_of::<i32>())
+            .saturating_add(encoded_bytes.saturating_mul(8)),
+        DataType::LargeUtf8 | DataType::LargeBinary => row_count
+            .saturating_add(1)
+            .saturating_mul(size_of::<i64>())
+            .saturating_add(encoded_bytes.saturating_mul(8)),
+        DataType::Utf8View | DataType::BinaryView => row_count
+            .saturating_mul(16)
+            .saturating_add(encoded_bytes.saturating_mul(8)),
+        DataType::Boolean => row_count.div_ceil(8),
+        DataType::FixedSizeBinary(w) => row_count.saturating_mul(usize::try_from(*w).unwrap_or(0)),
+        other => {
+            if let Some(width) = other.primitive_width() {
+                row_count.saturating_mul(width)
+            } else {
+                row_count
+                    .saturating_mul(size_of::<i64>())
+                    .saturating_add(encoded_bytes.saturating_mul(8))
+            }
+        }
+    };
+    payload_and_overhead
+        .saturating_add(validity_bytes)
+        .max(encoded_bytes)
+}
+
+/// Estimates a decoded Arrow [`RecordBatch`] byte upper bound for `batch`
+/// matching `raw_schema` BEFORE `execute_arrow` allocates Arrow buffers.
+fn estimate_scan_batch_decoded_bytes(batch: &VortexScanBatch, raw_schema: &SchemaRef) -> usize {
+    match batch {
+        VortexScanBatch::Arrow(rb) => rb.get_array_memory_size(),
+        VortexScanBatch::Vortex(arr) => {
+            if arr.is_empty() {
+                return 0;
+            }
+            let unwrapped = unwrap_shared(arr.clone());
+            if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
+                return chunked.chunks().iter().fold(0_usize, |acc, chunk| {
+                    acc.saturating_add(estimate_scan_batch_decoded_bytes(
+                        &VortexScanBatch::Vortex(chunk.clone()),
+                        raw_schema,
+                    ))
+                });
+            }
+            if let Some(struct_arr) = unwrapped.as_opt::<Struct>() {
+                let mut total = 0_usize;
+                let nfields = struct_arr.struct_fields().nfields();
+                for (col_idx, field) in raw_schema.fields().iter().enumerate() {
+                    if col_idx < nfields {
+                        total = total.saturating_add(estimate_vortex_col_decoded_bytes(
+                            struct_arr.unmasked_field(col_idx),
+                            field,
+                        ));
+                    } else {
+                        total = total.saturating_add(estimate_field_decoded_bytes(
+                            field,
+                            unwrapped.len(),
+                            0,
+                        ));
+                    }
+                }
+                return total.max(usize::try_from(unwrapped.nbytes()).unwrap_or(usize::MAX));
+            }
+            let row_count = unwrapped.len();
+            let encoded_bytes = usize::try_from(unwrapped.nbytes()).unwrap_or(usize::MAX);
+            let mut fixed_and_overhead = 0_usize;
+            let mut has_varlen = false;
+            for field in raw_schema.fields() {
+                if matches!(
+                    field.data_type(),
+                    DataType::Utf8
+                        | DataType::LargeUtf8
+                        | DataType::Utf8View
+                        | DataType::Binary
+                        | DataType::LargeBinary
+                        | DataType::BinaryView
+                ) {
+                    has_varlen = true;
+                    fixed_and_overhead = fixed_and_overhead
+                        .saturating_add(estimate_field_decoded_bytes(field, row_count, 0));
+                } else {
+                    fixed_and_overhead = fixed_and_overhead
+                        .saturating_add(estimate_field_decoded_bytes(field, row_count, 0));
+                }
+            }
+            let varlen_bound = if has_varlen {
+                encoded_bytes.saturating_mul(8)
+            } else {
+                0
+            };
+            fixed_and_overhead
+                .saturating_add(varlen_bound)
+                .max(encoded_bytes)
+        }
+    }
+}
+
+/// Pre-admits a decoded-size upper bound for `batch` against `reservation`
+/// BEFORE `execute_arrow` allocates Arrow buffers, decodes `batch` into a
+/// [`RecordBatch`], and reconciles `reservation` to `base_bytes + exact_batch_bytes`
+/// so the live Arrow batch stays continuously governed while in use.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] BEFORE calling
+/// `execute_arrow` if `base_bytes + decoded_bound` exceeds the memory pool, or
+/// a [`DataFusionError`] if Vortex Arrow execution fails.
+fn admit_and_decode_scan_batch(
+    batch: VortexScanBatch,
+    raw_schema: &SchemaRef,
+    ctx: &mut ExecutionCtx,
+    reservation: &mut FusedReservation,
+    base_bytes: usize,
+) -> DataFusionResult<Option<(RecordBatch, usize)>> {
+    let est_batch_bytes = estimate_scan_batch_decoded_bytes(&batch, raw_schema);
+    if est_batch_bytes > 0 {
+        reservation.sync(base_bytes.saturating_add(est_batch_bytes))?;
+    }
+    let Some(rb) = scan_batch_to_record_batch(batch, raw_schema, ctx)? else {
+        reservation.sync(base_bytes)?;
+        return Ok(None);
+    };
+    let actual_batch_bytes = rb.get_array_memory_size();
+    reservation.sync_exact(base_bytes.saturating_add(actual_batch_bytes))?;
+    Ok(Some((rb, actual_batch_bytes)))
+}
+
+/// Consumes one decoded Arrow [`RecordBatch`] into a parallel-escape worker's
+/// local group-count map while keeping `batch_bytes` continuously charged
+/// against `worker_res` for the lifetime of `rb`.
 ///
 /// # Errors
 ///
@@ -2184,6 +2473,7 @@ fn composite_key_owned_bytes(key: &[CompositeKeyVal], cap: usize) -> usize {
 /// memory-pool exhaustion.
 fn consume_escape_batch(
     rb: &RecordBatch,
+    batch_bytes: usize,
     group_scan_cols: &[(usize, DataType)],
     local_map: &mut HashMap<Vec<CompositeKeyVal>, i64>,
     map_key_heap_bytes: &mut usize,
@@ -2206,6 +2496,7 @@ fn consume_escape_batch(
                 .saturating_add(*map_key_heap_bytes);
         worker_res.sync(
             live_map_bytes
+                .saturating_add(batch_bytes)
                 .saturating_add(row_fixed_key_bytes)
                 .saturating_add(row_varlen_bytes),
         )?;
@@ -2228,7 +2519,8 @@ fn consume_escape_batch(
             };
             let projected_bytes =
                 hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(projected_cap)
-                    .saturating_add(next_key_bytes);
+                    .saturating_add(next_key_bytes)
+                    .saturating_add(batch_bytes);
             worker_res.sync(projected_bytes)?;
             *map_key_heap_bytes = next_key_bytes;
             local_map.insert(key, 1);
@@ -2292,15 +2584,30 @@ async fn run_parallel_escape_worker(
             let scan_batch = item?;
             #[cfg(test)]
             let _active_guard = ActiveWorkerGuard::enter(&stats);
-            if let Some(rb) = scan_batch_to_record_batch(scan_batch, &spec.raw_schema, &mut ctx)? {
+            let live_map_bytes =
+                hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(local_map.capacity())
+                    .saturating_add(map_key_heap_bytes);
+            if let Some((rb, batch_bytes)) = admit_and_decode_scan_batch(
+                scan_batch,
+                &spec.raw_schema,
+                &mut ctx,
+                &mut worker_res,
+                live_map_bytes,
+            )? {
                 consume_escape_batch(
                     &rb,
+                    batch_bytes,
                     &spec.group_scan_cols,
                     &mut local_map,
                     &mut map_key_heap_bytes,
                     &mut worker_res,
                     attempt_cancel.as_ref(),
                 )?;
+                drop(rb);
+                let retained =
+                    hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(local_map.capacity())
+                        .saturating_add(map_key_heap_bytes);
+                worker_res.sync(retained)?;
             }
         }
     }
@@ -2343,15 +2650,30 @@ async fn run_parallel_escape_worker(
             let scan_batch = item?;
             #[cfg(test)]
             let _active_guard = ActiveWorkerGuard::enter(&stats);
-            if let Some(rb) = scan_batch_to_record_batch(scan_batch, &spec.raw_schema, &mut ctx)? {
+            let live_map_bytes =
+                hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(local_map.capacity())
+                    .saturating_add(map_key_heap_bytes);
+            if let Some((rb, batch_bytes)) = admit_and_decode_scan_batch(
+                scan_batch,
+                &spec.raw_schema,
+                &mut ctx,
+                &mut worker_res,
+                live_map_bytes,
+            )? {
                 consume_escape_batch(
                     &rb,
+                    batch_bytes,
                     &spec.group_scan_cols,
                     &mut local_map,
                     &mut map_key_heap_bytes,
                     &mut worker_res,
                     attempt_cancel.as_ref(),
                 )?;
+                drop(rb);
+                let retained =
+                    hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(local_map.capacity())
+                        .saturating_add(map_key_heap_bytes);
+                worker_res.sync(retained)?;
             }
         }
     }
@@ -2536,7 +2858,22 @@ async fn execute_unordered_limit_inner(
                 break;
             };
             let scan_batch = item?;
-            let Some(rb) = scan_batch_to_record_batch(scan_batch, &spec.raw_schema, &mut ctx)?
+            let live_pilot_bytes = locked_keys
+                .capacity()
+                .saturating_mul(size_of::<Vec<CompositeKeyVal>>())
+                .saturating_add(pilot_counts.capacity().saturating_mul(size_of::<i64>()))
+                .saturating_add(hash_map_backing_bytes::<Vec<CompositeKeyVal>, usize>(
+                    pilot_map.capacity(),
+                ))
+                .saturating_add(locked_key_heap_bytes)
+                .saturating_add(pilot_map_key_heap_bytes);
+            let Some((rb, batch_bytes)) = admit_and_decode_scan_batch(
+                scan_batch,
+                &spec.raw_schema,
+                &mut ctx,
+                &mut reservation,
+                live_pilot_bytes,
+            )?
             else {
                 continue;
             };
@@ -2575,9 +2912,11 @@ async fn execute_unordered_limit_inner(
                     ))
                     .saturating_add(locked_key_heap_bytes)
                     .saturating_add(pilot_map_key_heap_bytes);
-                // Pre-admit both fixed slots and owned string/binary payload bytes BEFORE copying.
+                // Pre-admit both fixed slots and owned string/binary payload bytes BEFORE copying,
+                // keeping `batch_bytes` continuously charged while `rb` is live.
                 reservation.sync(
                     live_pilot_bytes
+                        .saturating_add(batch_bytes)
                         .saturating_add(row_fixed_key_bytes)
                         .saturating_add(row_varlen_bytes),
                 )?;
@@ -2604,14 +2943,16 @@ async fn execute_unordered_limit_inner(
                     } else {
                         pilot_map.capacity()
                     };
-                    // Admit BOTH `locked_keys` and the temporary `pilot_map` copy BEFORE cloning/inserting.
+                    // Admit BOTH `locked_keys` and the temporary `pilot_map` copy BEFORE cloning/inserting,
+                    // keeping `batch_bytes` continuously charged while `rb` is live.
                     let projected_pilot_bytes = projected_vec_cap
                         .saturating_mul(locked_vec_stride)
                         .saturating_add(hash_map_backing_bytes::<Vec<CompositeKeyVal>, usize>(
                             projected_map_cap,
                         ))
                         .saturating_add(next_locked_heap)
-                        .saturating_add(next_map_heap);
+                        .saturating_add(next_map_heap)
+                        .saturating_add(batch_bytes);
                     reservation.sync(projected_pilot_bytes)?;
                     locked_key_heap_bytes = next_locked_heap;
                     pilot_map_key_heap_bytes = next_map_heap;
@@ -2622,6 +2963,17 @@ async fn execute_unordered_limit_inner(
                 }
             }
             pilot_rows_scanned = pilot_rows_scanned.saturating_add(rb.num_rows());
+            drop(rb);
+            let live_pilot_after = locked_keys
+                .capacity()
+                .saturating_mul(size_of::<Vec<CompositeKeyVal>>())
+                .saturating_add(pilot_counts.capacity().saturating_mul(size_of::<i64>()))
+                .saturating_add(hash_map_backing_bytes::<Vec<CompositeKeyVal>, usize>(
+                    pilot_map.capacity(),
+                ))
+                .saturating_add(locked_key_heap_bytes)
+                .saturating_add(pilot_map_key_heap_bytes);
+            reservation.sync(live_pilot_after)?;
 
             if locked_keys.len() >= spec.limit || pilot_rows_scanned >= PILOT_MAX_ROWS {
                 // Remaining batches in this stream have not been read yet; hand
@@ -4149,6 +4501,237 @@ mod tests {
             tight_pool.reserved(),
             0,
             "MemoryPool must settle to 0 after scheduling pre-admission OOM"
+        );
+    }
+
+    /// Proves that `admit_and_decode_scan_batch` and `FusedUnorderedLimitExec`
+    /// pre-admit a decoded-size upper bound BEFORE calling `execute_arrow`,
+    /// refusing expansion-heavy Vortex inputs (tiny encoded `ConstantArray`
+    /// expanding to multi-MiB Arrow `Utf8` buffers) with `ResourcesExhausted`
+    /// before Arrow decoding allocates, and reconciling to exact
+    /// `RecordBatch::get_array_memory_size()` when admitted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if pre-admission fails to reject before `execute_arrow` allocates,
+    /// if `peak_reserved` exceeds the pool budget, or if `pool.reserved()` does
+    /// not settle to zero.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unordered_limit_execute_arrow_expansion_pre_admission_refuses_before_decode() {
+        use arrow::datatypes::Field;
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::ObjectStoreExt as _;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use url::Url;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::ConstantArray;
+        use vortex::scalar::Scalar;
+        use vortex_datafusion::VortexFormat;
+
+        use crate::oracle::fused::test_support::PeakTrackingPool;
+        use crate::oracle::vortex_scan::oracle_vortex_session;
+
+        // Part 1: Direct expansion-sensitive pre-admission proof on a tiny
+        // ConstantArray (16 KiB string repeated 256 times -> ~16 KiB encoded,
+        // > 4 MiB decoded Arrow Utf8).
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, false),
+        ]));
+        let rows = 256_usize;
+        let wide_str = "A".repeat(16 * 1024);
+        let id_col = ConstantArray::new(Scalar::from(7_i64), rows).into_array();
+        let str_col = ConstantArray::new(Scalar::from(wide_str.as_str()), rows).into_array();
+        let struct_arr = StructArray::try_new(
+            ["user_id", "search_phrase"].into(),
+            vec![id_col, str_col],
+            rows,
+            Validity::NonNullable,
+        )
+        .expect("struct array")
+        .into_array();
+        assert!(
+            struct_arr.nbytes() < 32 * 1024,
+            "encoded ConstantArray struct must be tiny (< 32 KiB), got {} B",
+            struct_arr.nbytes()
+        );
+
+        let est = estimate_scan_batch_decoded_bytes(
+            &VortexScanBatch::Vortex(struct_arr.clone()),
+            &schema,
+        );
+        assert!(
+            est >= rows * 16 * 1024,
+            "decoded upper bound must reflect full ConstantArray expansion (>= {} B), got {est} B",
+            rows * 16 * 1024
+        );
+
+        let session = oracle_vortex_session();
+        let mut ctx = session.create_execution_ctx();
+        let tight_limit = 128 * 1024_usize;
+        let tight_pool = Arc::new(PeakTrackingPool::new(Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(tight_limit),
+        )));
+        let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_pool) as Arc<dyn MemoryPool>;
+        {
+            let mut res = FusedReservation::new("test_ulim_expansion", &pool_dyn);
+            let err = admit_and_decode_scan_batch(
+                VortexScanBatch::Vortex(struct_arr.clone()),
+                &schema,
+                &mut ctx,
+                &mut res,
+                0,
+            )
+            .expect_err("expansion-heavy Vortex batch must be refused BEFORE execute_arrow");
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got {err:?}"
+            );
+            assert!(
+                tight_pool.peak_reserved() <= tight_limit,
+                "peak_reserved ({}) must not exceed tight limit ({tight_limit})",
+                tight_pool.peak_reserved()
+            );
+        }
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "pool must settle to 0 after refusal"
+        );
+
+        // Under a generous pool, admission succeeds and reconciles to exact
+        // `RecordBatch::get_array_memory_size()`.
+        let gen_pool = Arc::new(PeakTrackingPool::new(Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
+        )));
+        let gen_dyn: Arc<dyn MemoryPool> = Arc::clone(&gen_pool) as Arc<dyn MemoryPool>;
+        {
+            let mut res = FusedReservation::new("test_ulim_reconcile", &gen_dyn);
+            let base = 4096_usize;
+            res.sync_exact(base).expect("base reserve");
+            let (rb, actual_bytes) = admit_and_decode_scan_batch(
+                VortexScanBatch::Vortex(struct_arr),
+                &schema,
+                &mut ctx,
+                &mut res,
+                base,
+            )
+            .expect("generous pool admission")
+            .expect("non-empty batch");
+            assert_eq!(actual_bytes, rb.get_array_memory_size());
+            assert_eq!(
+                res.reserved(),
+                base + actual_bytes,
+                "reservation must reconcile to exact base + batch.get_array_memory_size()"
+            );
+        }
+        assert_eq!(gen_pool.reserved(), 0, "generous pool must settle to 0");
+
+        // Part 2: End-to-end FusedUnorderedLimitExec over a highly compressible
+        // Vortex file (64 rows of 32 KiB repeated 'A' -> tiny on-disk file,
+        // ~2 MiB decoded Arrow batch) fails with ResourcesExhausted under a
+        // 128 KiB pool and settles to 0.
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let ids: Vec<i64> = (0..64_i64).collect();
+        let phrases: Vec<String> = (0..64).map(|_| "A".repeat(32 * 1024)).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(arrow::array::StringArray::from(phrases)),
+            ],
+        )
+        .expect("batch");
+        let arr = session
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &batch.schema())
+            .expect("arrow to vortex");
+        let path = ObjectPath::from("ulim_exp_oom/part-0.vortex");
+        let mut writer = vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(&inner), &path)
+            .await
+            .expect("open writer");
+        session
+            .write_options()
+            .write(&mut writer, arr.to_array_stream())
+            .await
+            .expect("write vortex");
+        vortex::io::VortexWrite::shutdown(&mut writer)
+            .await
+            .expect("shutdown");
+
+        let meta = inner.head(&path).await.expect("head");
+        assert!(
+            meta.size < 64 * 1024,
+            "compressed Vortex file should be far smaller than the 128 KiB pool (< 64 KiB vs 2 MiB decoded), got {} B",
+            meta.size
+        );
+
+        let plan_runtime = RuntimeEnvBuilder::new().build_arc().expect("plan runtime");
+        plan_runtime.register_object_store(
+            &Url::parse("memory://ulim-exp-oom/").expect("url"),
+            Arc::clone(&inner),
+        );
+        let plan_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(1),
+            plan_runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url = ListingTableUrl::parse("memory://ulim-exp-oom/ulim_exp_oom/").expect("url");
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        plan_ctx.register_table("t", table).expect("register");
+        let plan = plan_ctx
+            .sql("SELECT user_id, search_phrase, COUNT(*) FROM t GROUP BY user_id, search_phrase LIMIT 2")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = super::super::planner::fuse_vortex_plans(plan);
+
+        let e2e_limit = 128 * 1024_usize;
+        let e2e_pool = Arc::new(PeakTrackingPool::new(Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(e2e_limit),
+        )));
+        let exec_runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&e2e_pool) as Arc<dyn MemoryPool>)
+            .build_arc()
+            .expect("exec runtime");
+        exec_runtime.register_object_store(
+            &Url::parse("memory://ulim-exp-oom/").expect("url"),
+            Arc::clone(&inner),
+        );
+        let exec_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(1),
+            exec_runtime,
+        );
+
+        let res = datafusion::physical_plan::collect(Arc::clone(&fused), exec_ctx.task_ctx()).await;
+        assert!(
+            matches!(res, Err(DataFusionError::ResourcesExhausted(_))),
+            "expected ResourcesExhausted for expansion-heavy pilot decode, got {res:?}"
+        );
+        assert!(
+            e2e_pool.peak_reserved() <= e2e_limit,
+            "e2e peak_reserved ({}) must not exceed budget ({e2e_limit})",
+            e2e_pool.peak_reserved()
+        );
+        assert_eq!(
+            e2e_pool.reserved(),
+            0,
+            "e2e MemoryPool must settle to 0 after refusal"
         );
     }
 }

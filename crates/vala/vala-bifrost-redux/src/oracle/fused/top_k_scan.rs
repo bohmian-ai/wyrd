@@ -83,9 +83,11 @@ use vortex::encodings::fastlanes::{
     BitPackedArrayExt as _, FL_CHUNK_SIZE, FastLanesChunkUnpack, FoRArraySlotsExt as _,
     PreparedPrimitive, PrimitiveTileScratch, TileValidity,
 };
+use vortex::file::OpenOptionsSessionExt as _;
 use vortex::mask::Mask;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
+use vortex::session::VortexSession;
 use vortex_datafusion::{VortexAccessPlan, VortexSource};
 
 use super::memory::{
@@ -1264,6 +1266,10 @@ struct TopKScanSpec {
     /// Optional column index remapping from `phase2_source` columns to `output_schema`
     /// when a `ProjectionExec` was folded in (handles aliases, reordering, or duplicates).
     phase2_col_remap: Option<Vec<usize>>,
+    /// Source file column names of variable-length or nested columns projected
+    /// in Phase 2, used to query exact `UncompressedSizeInBytes` footer bounds
+    /// before materializing Phase-2 payload batches.
+    phase2_varlen_col_names: Arc<[String]>,
     /// Exact projected output schema matching the replaced operator root.
     output_schema: SchemaRef,
     /// Original sort expressions over `scan_schema` (for display/debugging).
@@ -1507,46 +1513,81 @@ impl VortexTopKScanExec {
 
         // Build predicate-free Phase 2 source projected strictly to the output columns.
         let base_phase2_source = vortex_source.without_predicates();
-        let (phase2_source, phase2_config, phase2_col_remap) = if has_folded_projection
-            && direct_emit_map.is_none()
-        {
-            let mut unique_out_scan_cols: Vec<usize> = Vec::with_capacity(output_col_indices.len());
-            let mut remap: Vec<usize> = Vec::with_capacity(output_col_indices.len());
-            for &scan_idx in &output_col_indices {
-                let pos = if let Some(existing) =
-                    unique_out_scan_cols.iter().position(|&c| c == scan_idx)
-                {
-                    existing
-                } else {
-                    let p = unique_out_scan_cols.len();
-                    unique_out_scan_cols.push(scan_idx);
-                    p
-                };
-                remap.push(pos);
-            }
-            let p2_exprs: Vec<ProjectionExpr> = unique_out_scan_cols
-                .iter()
-                .map(|&scan_idx| {
-                    let field = scan_schema.field(scan_idx);
-                    ProjectionExpr::new(
-                        Arc::new(Column::new(field.name(), scan_idx)),
-                        field.name().clone(),
-                    )
-                })
-                .collect();
-            let p2_proj = ProjectionExprs::from(p2_exprs);
-            let p2_file_source = base_phase2_source
-                .try_pushdown_projection(&p2_proj)
-                .ok()??;
-            let p2_source = p2_file_source.downcast_ref::<VortexSource>()?.clone();
-            let mut p2_config = file_scan_config.clone();
-            p2_config.file_source = Arc::new(p2_source.clone());
-            (p2_source, p2_config, Some(remap))
-        } else {
-            let mut p2_config = file_scan_config.clone();
-            p2_config.file_source = Arc::new(base_phase2_source.clone());
-            (base_phase2_source, p2_config, None)
+        let is_varlen_or_nested = |dt: &DataType| {
+            matches!(
+                dt,
+                DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View
+                    | DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView
+            ) || (!matches!(dt, DataType::Boolean | DataType::FixedSizeBinary(_))
+                && dt.primitive_width().is_none())
         };
+        let (phase2_source, phase2_config, phase2_col_remap, phase2_varlen_col_names) =
+            if has_folded_projection && direct_emit_map.is_none() {
+                let mut unique_out_scan_cols: Vec<usize> =
+                    Vec::with_capacity(output_col_indices.len());
+                let mut remap: Vec<usize> = Vec::with_capacity(output_col_indices.len());
+                for &scan_idx in &output_col_indices {
+                    let pos = if let Some(existing) =
+                        unique_out_scan_cols.iter().position(|&c| c == scan_idx)
+                    {
+                        existing
+                    } else {
+                        let p = unique_out_scan_cols.len();
+                        unique_out_scan_cols.push(scan_idx);
+                        p
+                    };
+                    remap.push(pos);
+                }
+                let varlen_names: Vec<String> = unique_out_scan_cols
+                    .iter()
+                    .filter_map(|&scan_idx| {
+                        let field = scan_schema.field(scan_idx);
+                        is_varlen_or_nested(field.data_type()).then(|| field.name().clone())
+                    })
+                    .collect();
+                let p2_exprs: Vec<ProjectionExpr> = unique_out_scan_cols
+                    .iter()
+                    .map(|&scan_idx| {
+                        let field = scan_schema.field(scan_idx);
+                        ProjectionExpr::new(
+                            Arc::new(Column::new(field.name(), scan_idx)),
+                            field.name().clone(),
+                        )
+                    })
+                    .collect();
+                let p2_proj = ProjectionExprs::from(p2_exprs);
+                let p2_file_source = base_phase2_source
+                    .try_pushdown_projection(&p2_proj)
+                    .ok()??;
+                let p2_source = p2_file_source.downcast_ref::<VortexSource>()?.clone();
+                let mut p2_config = file_scan_config.clone();
+                p2_config.file_source = Arc::new(p2_source.clone());
+                (
+                    p2_source,
+                    p2_config,
+                    Some(remap),
+                    Arc::<[String]>::from(varlen_names),
+                )
+            } else {
+                let varlen_names: Vec<String> = output_schema
+                    .fields()
+                    .iter()
+                    .filter(|field| is_varlen_or_nested(field.data_type()))
+                    .map(|field| field.name().clone())
+                    .collect();
+                let mut p2_config = file_scan_config.clone();
+                p2_config.file_source = Arc::new(base_phase2_source.clone());
+                (
+                    base_phase2_source,
+                    p2_config,
+                    None,
+                    Arc::<[String]>::from(varlen_names),
+                )
+            };
 
         // Preserve only the leading prefix of `sort_exprs` still present in `output_schema`.
         let output_ordering = if has_folded_projection {
@@ -1587,6 +1628,7 @@ impl VortexTopKScanExec {
             phase2_source,
             phase2_config,
             phase2_col_remap,
+            phase2_varlen_col_names,
             output_schema,
             sort_exprs,
             output_ordering,
@@ -2248,6 +2290,7 @@ impl VortexTopKScanExec {
             &spec.phase2_config,
             0,
         )?;
+        let phase2_vortex_session = spec.phase2_source.vortex_session().clone();
 
         let mut fetched_batches: Vec<RecordBatch> = Vec::with_capacity(num_files);
         let mut interleave_idx: Vec<(usize, usize)> = vec![(0, 0); winners_len];
@@ -2263,10 +2306,13 @@ impl VortexTopKScanExec {
                     .saturating_mul(size_of::<(u64, usize)>());
                 let (combined, row_ranks) = fetch_phase2_file(
                     &opener,
+                    &object_store,
+                    &phase2_vortex_session,
                     &unique_files[task.file_idx as usize],
                     task.row_ranks,
                     &spec.output_schema,
                     spec.phase2_col_remap.as_deref(),
+                    &spec.phase2_varlen_col_names,
                     phase2_selected_rows_metric.as_ref(),
                     &mut phase2_res,
                     retained_bytes,
@@ -2319,22 +2365,28 @@ impl VortexTopKScanExec {
             let mut p2_join_set = tokio::task::JoinSet::new();
             for _ in 0..gather_concurrency {
                 let opener_w = Arc::clone(&opener);
+                let store_w = Arc::clone(&object_store);
+                let vx_session_w = phase2_vortex_session.clone();
                 let files_w = Arc::clone(&unique_files);
                 let tasks_w = Arc::clone(&shared_tasks);
                 let cursor_w = Arc::clone(&p2_cursor);
                 let schema_w = Arc::clone(&spec.output_schema);
                 let remap_w = spec.phase2_col_remap.clone();
+                let varlen_cols_w = Arc::clone(&spec.phase2_varlen_col_names);
                 let selected_metric_w = phase2_selected_rows_metric.clone();
                 let pool_w = Arc::clone(pool);
                 let cancel_w = phase2_cancel.clone();
                 p2_join_set.spawn(async move {
                     run_phase2_gather_worker(
                         opener_w,
+                        store_w,
+                        vx_session_w,
                         files_w,
                         tasks_w,
                         cursor_w,
                         schema_w,
                         remap_w,
+                        varlen_cols_w,
                         selected_metric_w,
                         pool_w,
                         cancel_w,
@@ -2718,18 +2770,87 @@ fn estimate_raw_schedule_bytes(file_scan_config: &FileScanConfig) -> (usize, usi
 /// projected columns from one physical file before `FileOpener::open` or
 /// `stream.next()` reads or materializes payload batches.
 ///
+/// Extracts a proven decoded-byte upper bound for `varlen_col_names` from a
+/// Vortex [`Footer`]'s `UncompressedSizeInBytes` leaf statistics (accepting
+/// exact and inexact statistics as well as `wyrd.variant.v1` layout totals).
+///
+/// Returns `Some(0)` when `varlen_col_names` is empty, `Some(bytes)` when the
+/// footer carries uncompressed-size metadata for those columns, or `None` when
+/// uncompressed-size statistics are absent so callers can apply a conservative
+/// fallback multiplier.
+fn footer_varlen_uncompressed_bytes(
+    footer: &vortex::file::Footer,
+    varlen_col_names: &[String],
+) -> Option<usize> {
+    if varlen_col_names.is_empty() {
+        return Some(0);
+    }
+    let exact = crate::vortex::evidence::column_bytes(footer, |name| {
+        varlen_col_names.iter().any(|c| c == name)
+    });
+    if exact > 0 {
+        return Some(usize::try_from(exact).unwrap_or(usize::MAX));
+    }
+    let statistics = footer.statistics()?;
+    let requested = vortex::array::stats::Stat::UncompressedSizeInBytes.aggregate_fn()?;
+    let paths = statistics.paths();
+    let mut total = 0_u64;
+    let mut found_any = false;
+    for (idx, path) in paths.iter().enumerate() {
+        let is_leaf = !paths.iter().any(|other| {
+            other.parts().len() > path.parts().len() && other.parts().starts_with(path.parts())
+        });
+        if !is_leaf {
+            continue;
+        }
+        let Some(top_name) = path.parts().first().and_then(|p| p.as_name()) else {
+            continue;
+        };
+        if !varlen_col_names.iter().any(|c| c.as_str() == top_name) {
+            continue;
+        }
+        let (aggregates, _) = statistics.get(idx);
+        let size = match aggregates.get(&requested) {
+            vortex::array::stats::Precision::Exact(s)
+            | vortex::array::stats::Precision::Inexact(s) => {
+                s.as_primitive_opt().and_then(|p| p.typed_value::<u64>())
+            }
+            vortex::array::stats::Precision::Absent => None,
+        };
+        if let Some(bytes) = size {
+            found_any = true;
+            total = total.saturating_add(bytes);
+        }
+    }
+    found_any.then(|| usize::try_from(total).unwrap_or(usize::MAX))
+}
+
+/// Footer-derived uncompressed-size state for Phase 2 payload pre-admission.
+enum Phase2FooterBound {
+    /// Pre-open stage before touching object storage (uses physical file size
+    /// floored by `64 B/value`).
+    PreOpen,
+    /// Proven uncompressed byte total for projected variable-length/nested
+    /// columns from the Vortex footer's `UncompressedSizeInBytes` metadata.
+    UncompressedBytes(usize),
+    /// Footer was opened but carried no `UncompressedSizeInBytes` statistics
+    /// for the projected columns (applies a conservative `8x` expansion bound).
+    MissingStats,
+}
+
+/// Estimates a decoded byte upper bound for one Phase 2 file gather over
+/// `row_count` selected rows BEFORE materializing the batch.
+///
 /// Fixed-width columns are bounded by their exact per-row Arrow buffer widths
 /// plus null validity bitmaps. Variable-length and nested columns reserve their
-/// exact per-row structural buffers (offsets, views, validity) plus a
-/// file-size-derived upper bound (`file_size_bytes`, floored by a minimum
-/// per-row allowance for compressed repeated values) so wide variable-length
-/// payloads cannot materialize past the memory pool ceiling before returning
-/// `ResourcesExhausted`.
+/// exact per-row structural buffers (offsets, views, validity) plus a payload
+/// bound governed by `footer_bound`.
 fn estimate_phase2_payload_bytes(
     output_schema: &SchemaRef,
     phase2_col_remap: Option<&[usize]>,
     row_count: usize,
     file_size_bytes: usize,
+    footer_bound: Phase2FooterBound,
 ) -> usize {
     if row_count == 0 {
         return 0;
@@ -2793,7 +2914,15 @@ fn estimate_phase2_payload_bytes(
         let compressed_floor = varlen_or_nested_cols
             .saturating_mul(row_count)
             .saturating_mul(64);
-        file_size_bytes.max(compressed_floor)
+        match footer_bound {
+            Phase2FooterBound::UncompressedBytes(uncompressed_bytes) => {
+                uncompressed_bytes.max(file_size_bytes)
+            }
+            Phase2FooterBound::MissingStats => {
+                file_size_bytes.saturating_mul(8).max(compressed_floor)
+            }
+            Phase2FooterBound::PreOpen => file_size_bytes.max(compressed_floor),
+        }
     } else {
         0
     };
@@ -2802,10 +2931,10 @@ fn estimate_phase2_payload_bytes(
 
 /// Fetches the strictly ascending `row_ranks` rows from one touched physical
 /// Vortex file via `Selection::IncludeByIndex`, pre-admitting transient
-/// selection buffers, estimated projected payload bytes BEFORE opening or
-/// materializing batches, and combined batch memory against `res`, while
-/// polling `cancel` and recording the actual `Selection::IncludeByIndex`
-/// selected-row count at the Vortex `FileOpener::open` boundary.
+/// selection buffers, a pre-open floor BEFORE any Phase-2 I/O, and a proven
+/// decoded payload upper bound from the Vortex footer's
+/// `UncompressedSizeInBytes` metadata BEFORE `opener.open(file)` /
+/// `stream.next()` materializes the projected batch.
 ///
 /// # Errors
 ///
@@ -2814,14 +2943,17 @@ fn estimate_phase2_payload_bytes(
 /// returned row count does not match `row_ranks.len()`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Phase 2 file gather receives schema, remap, diagnostic counter, reservation, and cancellation handles"
+    reason = "Phase 2 file gather receives store, session, schema, remap, varlen columns, diagnostic counter, reservation, and cancellation handles"
 )]
 async fn fetch_phase2_file(
     opener: &Arc<dyn FileOpener>,
+    object_store: &Arc<dyn datafusion::object_store::ObjectStore>,
+    vortex_session: &VortexSession,
     base_file: &PartitionedFile,
     row_ranks: Vec<(u64, usize)>,
     output_schema: &SchemaRef,
     phase2_col_remap: Option<&[usize]>,
+    phase2_varlen_col_names: &[String],
     phase2_selected_rows_metric: Option<&Count>,
     res: &mut FusedReservation,
     base_retained_bytes: usize,
@@ -2830,16 +2962,53 @@ async fn fetch_phase2_file(
     check_cancelled(Some(cancel))?;
     let sel_bytes = row_ranks.len().saturating_mul(size_of::<u64>());
     let file_size_bytes = usize::try_from(base_file.object_meta.size).unwrap_or(usize::MAX);
-    let est_payload_bytes = estimate_phase2_payload_bytes(
+    let pre_open_est = estimate_phase2_payload_bytes(
         output_schema,
         phase2_col_remap,
         row_ranks.len(),
         file_size_bytes,
+        Phase2FooterBound::PreOpen,
     );
     let with_sel_base = base_retained_bytes.saturating_add(sel_bytes);
-    // Pre-admit both selection buffer AND estimated projected payload bytes
-    // BEFORE `opener.open(file)` / `stream.next()` materializes the batch.
-    res.sync_exact(with_sel_base.saturating_add(est_payload_bytes))?;
+    // Stage 1 pre-admission: refuse incompressible wide files and large row
+    // counts BEFORE any Phase-2 object-store read.
+    res.sync_exact(with_sel_base.saturating_add(pre_open_est))?;
+
+    // Stage 2 pre-admission: when variable-length or nested columns are
+    // projected, inspect the Vortex file footer's `UncompressedSizeInBytes`
+    // metadata BEFORE calling `opener.open(file)` / `stream.next()` so highly
+    // compressible wide payloads (tiny on-disk file, huge decoded strings) are
+    // refused before payload materialization.
+    let est_payload_bytes = if !phase2_varlen_col_names.is_empty() && !row_ranks.is_empty() {
+        let open_footer_fut = vortex_session
+            .open_options()
+            .with_file_size(base_file.object_meta.size)
+            .open_object_store(object_store, base_file.object_meta.location.clone());
+        let vortex_file = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            opened = open_footer_fut => opened.map_err(|e| DataFusionError::External(Box::new(e)))?,
+        };
+        let footer_bound =
+            match footer_varlen_uncompressed_bytes(vortex_file.footer(), phase2_varlen_col_names) {
+                Some(bytes) => Phase2FooterBound::UncompressedBytes(bytes),
+                None => Phase2FooterBound::MissingStats,
+            };
+        let decoded_est = estimate_phase2_payload_bytes(
+            output_schema,
+            phase2_col_remap,
+            row_ranks.len(),
+            file_size_bytes,
+            footer_bound,
+        )
+        .max(pre_open_est);
+        res.sync_exact(with_sel_base.saturating_add(decoded_est))?;
+        decoded_est
+    } else {
+        pre_open_est
+    };
     let mut sorted_indices: Vec<u64> = Vec::with_capacity(row_ranks.len());
     for &(r, _) in &row_ranks {
         sorted_indices.push(r);
@@ -2938,11 +3107,14 @@ async fn fetch_phase2_file(
 )]
 async fn run_phase2_gather_worker(
     opener: Arc<dyn FileOpener>,
+    object_store: Arc<dyn datafusion::object_store::ObjectStore>,
+    vortex_session: VortexSession,
     unique_files: Arc<Vec<PartitionedFile>>,
     tasks: Arc<Vec<std::sync::Mutex<Option<Phase2FileTask>>>>,
     cursor: Arc<AtomicUsize>,
     output_schema: SchemaRef,
     phase2_col_remap: Option<Vec<usize>>,
+    phase2_varlen_col_names: Arc<[String]>,
     phase2_selected_rows_metric: Option<Count>,
     pool: Arc<dyn MemoryPool>,
     cancel: CancellationToken,
@@ -2978,10 +3150,13 @@ async fn run_phase2_gather_worker(
 
         let (combined, row_ranks) = fetch_phase2_file(
             &opener,
+            &object_store,
+            &vortex_session,
             &unique_files[task.file_idx as usize],
             task.row_ranks,
             &output_schema,
             phase2_col_remap.as_deref(),
+            &phase2_varlen_col_names,
             phase2_selected_rows_metric.as_ref(),
             &mut worker_res,
             in_flight_base,
@@ -3552,45 +3727,95 @@ fn try_ingest_prepared_primary<T: FastLanesChunkUnpack + PrimarySortInt>(
 
     let check_outer_mask = !matches!(validity, Mask::AllTrue(_));
     let all_outer_null = matches!(validity, Mask::AllFalse(_));
+    let heap_limit = spec.heap_limit();
+    let primary_opts = spec.sort_options[0];
 
     let mut tile_start = 0_usize;
+    let mut candidates = [0_u16; FL_CHUNK_SIZE];
     while tile_start < seg_len {
         check_cancelled(cancel)?;
         let tile_end = (tile_start + FL_CHUNK_SIZE).min(seg_len);
-        let tile = prepared
-            .decode_tile(tile_start..tile_end, tile_scratch)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        if let Some(counter) = prepared_tiles_metric {
-            counter.add(1);
-        }
+        let worst_primary = (heap.len() >= heap_limit)
+            .then(|| heap.peek().map(|w| &w.keys[0]))
+            .flatten();
+        let run_tile = || -> DataFusionResult<usize> {
+            let tile = prepared
+                .decode_tile(tile_start..tile_end, tile_scratch)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if let Some(counter) = prepared_tiles_metric {
+                counter.add(1);
+            }
 
-        for (local_r, &raw_v) in tile.values.iter().enumerate() {
-            let r = tile_start + local_r;
-            let row_idx = row_indices[r];
-            let is_valid = if all_outer_null {
-                false
-            } else {
-                let tile_ok = match tile.validity {
-                    TileValidity::AllNull => false,
-                    TileValidity::AllValid => true,
-                    TileValidity::Mask(m) => m[local_r],
+            let mut cand_len = 0_usize;
+            for (local_r, &raw_v) in tile.values.iter().enumerate() {
+                let r = tile_start + local_r;
+                let is_valid = if all_outer_null {
+                    false
+                } else {
+                    let tile_ok = match tile.validity {
+                        TileValidity::AllNull => false,
+                        TileValidity::AllValid => true,
+                        TileValidity::Mask(m) => m[local_r],
+                    };
+                    tile_ok && (!check_outer_mask || validity.value(offset + r))
                 };
-                tile_ok && (!check_outer_mask || validity.value(offset + r))
-            };
-            consider_primary_row(
-                is_valid.then_some(raw_v),
-                r,
-                file_idx,
-                row_idx,
-                seg,
-                spec,
-                heap,
-                heap_bytes,
-                extra_scratch_bytes,
-                tracked,
-                resolver,
-                ctx,
-            )?;
+                if let Some(worst_key) = worst_primary {
+                    let ord = cmp_opt_against_sort_val(
+                        is_valid.then_some(raw_v),
+                        worst_key,
+                        primary_opts,
+                        PrimarySortInt::cmp_sort_val,
+                    );
+                    if ord == Ordering::Greater {
+                        continue;
+                    }
+                }
+                candidates[cand_len] = u16::try_from(local_r).unwrap_or(u16::MAX);
+                cand_len += 1;
+            }
+            Ok(cand_len)
+        };
+        #[cfg(test)]
+        let cand_len = super::test_support::run_in_worker_hot_loop_scope(run_tile)?;
+        #[cfg(not(test))]
+        let cand_len = {
+            let mut run_tile = run_tile;
+            run_tile()?
+        };
+
+        if cand_len > 0 {
+            let tile = prepared
+                .decode_tile(tile_start..tile_end, tile_scratch)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            for &local_r_u16 in &candidates[..cand_len] {
+                let local_r = usize::from(local_r_u16);
+                let r = tile_start + local_r;
+                let row_idx = row_indices[r];
+                let is_valid = if all_outer_null {
+                    false
+                } else {
+                    let tile_ok = match tile.validity {
+                        TileValidity::AllNull => false,
+                        TileValidity::AllValid => true,
+                        TileValidity::Mask(m) => m[local_r],
+                    };
+                    tile_ok && (!check_outer_mask || validity.value(offset + r))
+                };
+                consider_primary_row(
+                    is_valid.then_some(tile.values[local_r]),
+                    r,
+                    file_idx,
+                    row_idx,
+                    seg,
+                    spec,
+                    heap,
+                    heap_bytes,
+                    extra_scratch_bytes,
+                    tracked,
+                    resolver,
+                    ctx,
+                )?;
+            }
         }
         tile_start = tile_end;
     }
@@ -3627,27 +3852,68 @@ fn ingest_primary_slice<T: PrimarySortInt>(
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
     let slice = &values[offset..offset + row_indices.len()];
-    for (r, (&raw_v, &row_idx)) in slice.iter().zip(row_indices.iter()).enumerate() {
-        if (r & CANCEL_POLL_ROW_MASK) == 0 {
-            check_cancelled(cancel)?;
+    let heap_limit = spec.heap_limit();
+    let primary_opts = spec.sort_options[0];
+    let mut tile_start = 0_usize;
+    let mut candidates = [0_u16; FL_CHUNK_SIZE];
+    while tile_start < slice.len() {
+        check_cancelled(cancel)?;
+        let tile_end = (tile_start + FL_CHUNK_SIZE).min(slice.len());
+        let worst_primary = (heap.len() >= heap_limit)
+            .then(|| heap.peek().map(|w| &w.keys[0]))
+            .flatten();
+        let run_tile = || -> usize {
+            let mut cand_len = 0_usize;
+            for (local_r, &raw_v) in slice[tile_start..tile_end].iter().enumerate() {
+                let r = tile_start + local_r;
+                let row_val = nulls
+                    .is_none_or(|nb| nb.is_valid(offset + r))
+                    .then_some(raw_v);
+                if let Some(worst_key) = worst_primary {
+                    let ord = cmp_opt_against_sort_val(
+                        row_val,
+                        worst_key,
+                        primary_opts,
+                        PrimarySortInt::cmp_sort_val,
+                    );
+                    if ord == Ordering::Greater {
+                        continue;
+                    }
+                }
+                candidates[cand_len] = u16::try_from(local_r).unwrap_or(u16::MAX);
+                cand_len += 1;
+            }
+            cand_len
+        };
+        #[cfg(test)]
+        let cand_len = super::test_support::run_in_worker_hot_loop_scope(run_tile);
+        #[cfg(not(test))]
+        let cand_len = {
+            let mut run_tile = run_tile;
+            run_tile()
+        };
+
+        for &local_r_u16 in &candidates[..cand_len] {
+            let r = tile_start + usize::from(local_r_u16);
+            let row_val = nulls
+                .is_none_or(|nb| nb.is_valid(offset + r))
+                .then_some(slice[r]);
+            consider_primary_row(
+                row_val,
+                r,
+                file_idx,
+                row_indices[r],
+                seg,
+                spec,
+                heap,
+                heap_bytes,
+                extra_scratch_bytes,
+                tracked,
+                resolver,
+                ctx,
+            )?;
         }
-        let row_val = nulls
-            .is_none_or(|nb| nb.is_valid(offset + r))
-            .then_some(raw_v);
-        consider_primary_row(
-            row_val,
-            r,
-            file_idx,
-            row_idx,
-            seg,
-            spec,
-            heap,
-            heap_bytes,
-            extra_scratch_bytes,
-            tracked,
-            resolver,
-            ctx,
-        )?;
+        tile_start = tile_end;
     }
     Ok(())
 }
@@ -8570,6 +8836,174 @@ mod tests {
             pool.reserved(),
             0,
             "MemoryPool must settle to 0 after wide-payload Phase-2 OOM"
+        );
+    }
+
+    /// Proves that `VortexTopKScanExec` Phase 2 pre-admits a proven **decoded**
+    /// payload upper bound from the Vortex file footer's `UncompressedSizeInBytes`
+    /// metadata BEFORE `opener.open(file)` / `stream.next()` materializes the
+    /// batch — even when the physical compressed file on disk is tiny (64 rows
+    /// of 64 KiB repeated `'A'` strings compressing to a few KiB on disk while
+    /// expanding to 4 MiB decoded).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the compressed file is not tiny, if Phase 2 fails to refuse
+    /// with `ResourcesExhausted` before `Selection::IncludeByIndex` payload
+    /// materialization, if `peak_reserved` exceeds the pool ceiling, or if
+    /// `pool.reserved()` does not settle to zero.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn topk_phase2_highly_compressible_wide_payload_oom_refuses_before_materialization() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use object_store::ObjectStoreExt as _;
+        use vortex::arrow::ArrowSessionExt as _;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("wide_a", DataType::Utf8, false),
+            Field::new("pad_b", DataType::Int64, false),
+            Field::new("pad_c", DataType::Int64, false),
+            Field::new("pad_d", DataType::Int64, false),
+        ]));
+        let inner_store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+
+        // 64 rows of 64 KiB repeated 'A' strings: compresses to a few KiB on
+        // disk (far smaller than the 128 KiB pool), while decoded payload is
+        // 4 MiB total (1 MiB for LIMIT 16).
+        let wide_vals: Vec<String> = (0..64).map(|_| "A".repeat(64 * 1024)).collect();
+        let times: Vec<i64> = (0..64_i64).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(times.clone())),
+                Arc::new(StringArray::from(wide_vals)),
+                Arc::new(Int64Array::from(times.clone())),
+                Arc::new(Int64Array::from(times.clone())),
+                Arc::new(Int64Array::from(times)),
+            ],
+        )
+        .expect("batch");
+        let arr = session
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &batch.schema())
+            .expect("arrow to vortex");
+        let path = object_store::path::Path::from("topk_p2_compressible_oom/part-0.vortex");
+        let mut writer =
+            vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(&inner_store), &path)
+                .await
+                .expect("open writer");
+        session
+            .write_options()
+            .write(&mut writer, arr.to_array_stream())
+            .await
+            .expect("write vortex");
+        vortex::io::VortexWrite::shutdown(&mut writer)
+            .await
+            .expect("shutdown");
+
+        let meta = inner_store.head(&path).await.expect("head");
+        let pool_limit = 128 * 1024_usize;
+        assert!(
+            meta.size < 96 * 1024,
+            "highly compressible Vortex file must be far smaller than the 128 KiB pool (< 96 KiB vs 4 MiB decoded), got {} B",
+            meta.size
+        );
+
+        let plan_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .build_arc()
+            .expect("plan runtime");
+        plan_runtime.register_object_store(
+            &url::Url::parse("memory://topk-p2-comp-oom/").expect("url"),
+            Arc::clone(&inner_store),
+        );
+        let plan_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(1),
+            plan_runtime,
+        );
+        let format = Arc::new(vortex_datafusion::VortexFormat::new(session));
+        let opts = datafusion::datasource::listing::ListingOptions::new(format)
+            .with_file_extension(".vortex");
+        let table_url = datafusion::datasource::listing::ListingTableUrl::parse(
+            "memory://topk-p2-comp-oom/topk_p2_compressible_oom/",
+        )
+        .expect("url");
+        let table = Arc::new(
+            datafusion::datasource::listing::ListingTable::try_new(
+                datafusion::datasource::listing::ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        plan_ctx.register_table("t", table).expect("register");
+
+        let plan = plan_ctx
+            .sql("SELECT event_time, wide_a, pad_b, pad_c, pad_d FROM t ORDER BY event_time ASC LIMIT 16")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = super::super::planner::fuse_vortex_plans(plan);
+        let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+        let phase2_signal = topk_exec.phase2_started_signal();
+
+        let peak_pool = Arc::new(crate::oracle::fused::test_support::PeakTrackingPool::new(
+            Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(
+                pool_limit,
+            )),
+        ));
+        let exec_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&peak_pool) as Arc<dyn MemoryPool>)
+            .build_arc()
+            .expect("exec runtime");
+        exec_runtime.register_object_store(
+            &url::Url::parse("memory://topk-p2-comp-oom/").expect("url"),
+            Arc::clone(&inner_store),
+        );
+        let exec_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(1),
+            exec_runtime,
+        );
+
+        let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let res = collect(Arc::clone(&fused), exec_ctx.task_ctx()).await;
+        assert!(
+            matches!(
+                res,
+                Err(DataFusionError::ResourcesExhausted(ref msg))
+                    if msg.contains("VortexTopKScanExec[phase2_fetch]")
+            ),
+            "expected ResourcesExhausted from VortexTopKScanExec[phase2_fetch], got {res:?}"
+        );
+        assert!(
+            phase2_signal.load(AtomicOrdering::Acquire),
+            "Phase 1 must complete and enter Phase 2 before compressible wide-payload OOM refusal"
+        );
+        let topk = find_top_k_exec(&fused).expect("top-k exec");
+        assert_eq!(
+            metric_count(topk, TOPK_PHASE2_SELECTED_ROWS_METRIC),
+            Some(0),
+            "no Phase-2 Selection::IncludeByIndex payload open may occur after decoded-bound OOM"
+        );
+        assert_eq!(
+            metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC),
+            Some(0),
+            "zero Phase-2 payload rows may be materialized after decoded-bound OOM"
+        );
+        assert!(
+            peak_pool.peak_reserved() <= pool_limit,
+            "peak_reserved ({}) must not exceed budget ({pool_limit})",
+            peak_pool.peak_reserved()
+        );
+        assert_eq!(
+            peak_pool.reserved(),
+            0,
+            "MemoryPool must settle to 0 after compressible wide-payload Phase-2 OOM"
         );
     }
 }

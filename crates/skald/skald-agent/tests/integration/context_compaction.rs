@@ -723,6 +723,11 @@ async fn scenario_4_summary_fallback_disables_tools_and_preserves_recent_exchang
     });
     // Native compaction unsupported -> None.
     provider.push_compact(None);
+    // Preflight accounting for the fallback summary request itself: fits (400 + 100 <= 1200).
+    provider.push_count(InputTokenCount {
+        input_tokens: 400,
+        accounting_method: AccountingMethod::Conservative,
+    });
     // Fallback summary call response (same model, tools stripped).
     provider.push_response(chat_text_response(
         "Findings: inspected run-A artifact art-001 (digest sha256:abc). Next: finalize verdict.",
@@ -1069,6 +1074,11 @@ async fn scenario_5_empty_summary_fails_without_admitting_over_budget_request() 
         accounting_method: AccountingMethod::Conservative,
     });
     provider.push_compact(None);
+    // Preflight accounting for the summary request itself: fits (300 + 100 <= 1000).
+    provider.push_count(InputTokenCount {
+        input_tokens: 300,
+        accounting_method: AccountingMethod::Conservative,
+    });
     // Summary call returns empty whitespace text.
     provider.push_response(chat_text_response("   ", Some((300, 1))));
 
@@ -1088,6 +1098,62 @@ async fn scenario_5_empty_summary_fails_without_admitting_over_budget_request() 
     assert_eq!(err.code(), "SKALD_AGENT_422_CONTEXT_COMPACTION_FAILED");
     // Only iteration 0 normal request + 1 summary call; over-budget iter 1 normal call never sent.
     assert_eq!(provider.sent_requests().len(), 2);
+}
+
+/// An oversized summary fallback request is rejected by preflight context
+/// accounting before any summary model call is dispatched, leaving the active
+/// conversation and session store untouched.
+#[tokio::test]
+async fn oversized_summary_fallback_request_is_rejected_before_dispatch() {
+    let provider = Arc::new(ScriptedProvider::new(ProviderName::OpenAi));
+    provider.push_count(InputTokenCount {
+        input_tokens: 200,
+        accounting_method: AccountingMethod::Conservative,
+    });
+    provider.push_response(chat_tool_call_response(
+        "c1",
+        "inspect",
+        r#"{"target":"run-A"}"#,
+    ));
+    // Iteration 1 triggers compaction (950 + 100 = 1050 >= 800).
+    provider.push_count(InputTokenCount {
+        input_tokens: 950,
+        accounting_method: AccountingMethod::Conservative,
+    });
+    provider.push_compact(None);
+    // Preflight accounting for the summary request itself exceeds max_context_tokens
+    // (950 + 100 = 1050 > 1000).
+    provider.push_count(InputTokenCount {
+        input_tokens: 950,
+        accounting_method: AccountingMethod::Conservative,
+    });
+
+    let session = Arc::new(InMemorySession::new());
+    let agent = Agent::from_resolved("oversized-summary-agent", chat_prompt(Some(100)))
+        .with_tool(Arc::new(FixedTool::new("inspect", json!({"ok": true}))))
+        .with_session(session.clone())
+        .with_run_config(RunConfig {
+            max_context_tokens: 1_000,
+            context_overflow: ContextOverflow::Compact,
+            compact_at_percent: 80,
+            ..Default::default()
+        });
+
+    let err = agent
+        .run_with(
+            &registry(provider.clone()),
+            Some(SessionId::new("sess-oversized-summary")),
+            "Audit run-A",
+        )
+        .await
+        .expect_err("oversized summary request must fail before dispatch");
+    assert_eq!(err.code(), "SKALD_AGENT_422_CONTEXT_COMPACTION_FAILED");
+    // Only iteration 0 normal request was sent; 0 summary calls and 0 iter-1 calls dispatched.
+    assert_eq!(provider.sent_requests().len(), 1);
+    assert!(
+        session.turns().iter().all(|turn| turn.compaction.is_none()),
+        "rejected oversized summary must not mutate session with a compaction checkpoint"
+    );
 }
 
 // ---------------------------------------------------------------------------

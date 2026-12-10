@@ -342,6 +342,38 @@ impl ContextAccounting {
         Ok(decision)
     }
 
+    /// Validate preflight [`ContextUsage`] for a fallback summary compaction
+    /// request before dispatching it to the provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::ContextCompactionFailed`] when the summary
+    /// request's `input_tokens + reserved_output_tokens` exceeds
+    /// `max_context_tokens` or its reserved output leaves no room for input.
+    pub fn admit_summary_request(&self, agent: &str, usage: ContextUsage) -> AgentResult<()> {
+        let max_context_tokens = self.policy.max_context_tokens;
+        if usage.reserved_output_tokens >= max_context_tokens {
+            return Err(AgentError::ContextCompactionFailed {
+                agent: agent.to_owned(),
+                detail: format!(
+                    "summary compaction reserved_output_tokens ({}) must be less than max_context_tokens ({max_context_tokens})",
+                    usage.reserved_output_tokens
+                ),
+            });
+        }
+        let total = usage.total_tokens();
+        if total > max_context_tokens {
+            return Err(AgentError::ContextCompactionFailed {
+                agent: agent.to_owned(),
+                detail: format!(
+                    "summary compaction request ({total} tokens: {} input + {} reserved output) exceeds max_context_tokens ({max_context_tokens})",
+                    usage.input_tokens, usage.reserved_output_tokens
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Validate a recounted post-compaction [`ContextUsage`] before committing
     /// the replacement conversation.
     ///

@@ -1048,6 +1048,15 @@ impl Agent {
                         detail: format!("failed to build summary request: {err}"),
                     })?;
 
+                let summary_preflight = self
+                    .account_request(providers, provider, &summary_request)
+                    .await
+                    .map_err(|err| AgentError::ContextCompactionFailed {
+                        agent: self.id.clone(),
+                        detail: format!("summary compaction request accounting failed: {err}"),
+                    })?;
+                accounting.admit_summary_request(&self.id, summary_preflight)?;
+
                 let summary_response = self
                     .retry_compaction_call("summary", || {
                         dispatch(providers, provider.clone(), &summary_request, Some(model))

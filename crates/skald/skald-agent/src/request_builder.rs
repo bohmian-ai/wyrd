@@ -329,14 +329,17 @@ pub(crate) fn prepare_summary_request(
         ProviderRequest::GeminiGenerateContent(req) => {
             req.tools = None;
             req.tool_config = None;
-            if let Some(cfg) = req.settings.generation_config.as_mut() {
-                cfg.response_schema = None;
-                cfg.response_mime_type = None;
-                let bound = cfg
-                    .max_output_tokens
-                    .map_or(cap, |existing| existing.min(cap));
-                cfg.max_output_tokens = Some(bound);
-            }
+            let cfg = req
+                .settings
+                .generation_config
+                .get_or_insert_with(Default::default);
+            cfg.response_schema = None;
+            cfg.response_json_schema = None;
+            cfg.response_mime_type = None;
+            let bound = cfg
+                .max_output_tokens
+                .map_or(cap, |existing| existing.min(cap));
+            cfg.max_output_tokens = Some(bound);
         }
         _ => {}
     }
@@ -701,6 +704,28 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(roles, vec!["user", "model"]);
+    }
+
+    /// Preparing a Gemini summary request initializes `generation_config`
+    /// when `None`, enforces an explicit `max_output_tokens` cap, and strips
+    /// tools, tool config, and structured response schemas.
+    #[test]
+    fn prepare_summary_request_bounds_gemini_when_generation_config_is_none() {
+        let mut request = gemini_request(vec![google_message("user", "summarize")]);
+        super::prepare_summary_request(&mut request, 512);
+        let ProviderRequest::GeminiGenerateContent(req) = request else {
+            panic!("expected Gemini request");
+        };
+        assert!(req.tools.is_none());
+        assert!(req.tool_config.is_none());
+        let cfg = req
+            .settings
+            .generation_config
+            .expect("generation_config must be initialized for Gemini summary");
+        assert_eq!(cfg.max_output_tokens, Some(512));
+        assert!(cfg.response_schema.is_none());
+        assert!(cfg.response_json_schema.is_none());
+        assert!(cfg.response_mime_type.is_none());
     }
 
     /// A tool result's image reaches every dialect as that provider's own

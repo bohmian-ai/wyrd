@@ -102,11 +102,15 @@ impl RetainedDictState {
     }
 
     /// Estimates heap bytes currently allocated by the retained `(cnt, touched)`
-    /// buffers.
+    /// buffers plus any bound decoded non-`FlatDict` `VarBinView` dictionary.
     #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        self.counter.allocated_bytes()
+        self.counter.allocated_bytes().saturating_add(
+            self.bound
+                .as_ref()
+                .map_or(0, |b| b.dict_slice.owned_heap_bytes()),
+        )
     }
 
     /// Returns the number of times live codes were flushed into
@@ -156,7 +160,13 @@ impl RetainedDictState {
             return Ok(());
         };
         let live_len = self.counter.live_code_count();
-        let reg_growth = acc.registry_growth_bytes(1);
+        let needs_reg_pin = ctx.key_expr.is_none() || acc.has_extremum();
+        let reg_growth = if needs_reg_pin {
+            acc.registry_growth_bytes(1)
+                .saturating_add(bound.dict_slice.owned_heap_bytes())
+        } else {
+            0
+        };
         let growth_headroom = if ctx.key_expr.is_some() {
             let payload_bytes = bound.dict_slice.payload_bytes();
             let expr_scratch = payload_bytes
@@ -202,20 +212,19 @@ impl RetainedDictState {
             acc.worst_case_growth_bytes_for_lengths(live_len, std::iter::empty())
                 .saturating_add(reg_growth)
         };
-        let target = scratch
+        let external_bytes = scratch
             .reserved_bytes()
+            .saturating_add(self.allocated_bytes());
+        let target = external_bytes
             .saturating_add(acc.allocated_bytes())
-            .saturating_add(self.counter.allocated_bytes())
             .saturating_add(growth_headroom);
         reservation.sync(target)?;
 
-        acc.consume_live_codes(
+        acc.consume_live_codes_with_reservation(
             bound.dict_slice.clone(),
             &self.counter,
-            ctx.source_field,
-            ctx.key_expr,
-            ctx.work_diag,
-            ctx.cancel,
+            ctx,
+            Some((reservation, external_bytes)),
         )?;
         self.counter.clear_touched();
         #[cfg(test)]
@@ -226,7 +235,7 @@ impl RetainedDictState {
             scratch
                 .reserved_bytes()
                 .saturating_add(acc.allocated_bytes())
-                .saturating_add(self.counter.allocated_bytes()),
+                .saturating_add(self.allocated_bytes()),
         )?;
         Ok(())
     }
@@ -281,60 +290,6 @@ impl DictScanBatchCtx<'_> {
             .saturating_add(self.acc.allocated_bytes())
             .saturating_add(extra_bytes);
         self.reservation.sync(target)
-    }
-}
-
-/// Estimates exact worst-case accumulator growth for any Arrow byte/string
-/// accessor column by walking its per-row byte lengths with zero heap
-/// allocations.
-fn estimate_accessor_growth<A>(acc: &DictGroupAccumulator, arr: A) -> usize
-where
-    A: arrow::array::ArrayAccessor,
-    A::Item: AsRef<[u8]>,
-{
-    let len = arr.len();
-    acc.worst_case_growth_bytes_for_lengths(
-        len,
-        (0..len).map(|i| {
-            if arr.is_null(i) {
-                0
-            } else {
-                arr.value(i).as_ref().len()
-            }
-        }),
-    )
-}
-
-/// Computes exact worst-case accumulator growth for an Arrow string/binary
-/// fallback column by walking its per-row byte lengths with zero heap
-/// allocations.
-fn estimate_arrow_fallback_growth(
-    acc: &DictGroupAccumulator,
-    col: &arrow::array::ArrayRef,
-) -> usize {
-    use arrow::array::{
-        BinaryArray, BinaryViewArray, LargeBinaryArray, LargeStringArray, StringArray,
-        StringViewArray,
-    };
-
-    let any = col.as_any();
-    if let Some(arr) = any.downcast_ref::<StringArray>() {
-        estimate_accessor_growth(acc, arr)
-    } else if let Some(arr) = any.downcast_ref::<StringViewArray>() {
-        estimate_accessor_growth(acc, arr)
-    } else if let Some(arr) = any.downcast_ref::<LargeStringArray>() {
-        estimate_accessor_growth(acc, arr)
-    } else if let Some(arr) = any.downcast_ref::<BinaryArray>() {
-        estimate_accessor_growth(acc, arr)
-    } else if let Some(arr) = any.downcast_ref::<BinaryViewArray>() {
-        estimate_accessor_growth(acc, arr)
-    } else if let Some(arr) = any.downcast_ref::<LargeBinaryArray>() {
-        estimate_accessor_growth(acc, arr)
-    } else {
-        acc.worst_case_growth_bytes_for_lengths(
-            col.len(),
-            std::iter::once(col.get_array_memory_size()),
-        )
     }
 }
 
@@ -491,16 +446,27 @@ pub(crate) fn consume_dict_scan_batch(
             } else {
                 0
             };
-            let fallback_headroom = estimate_arrow_fallback_growth(scan_ctx.acc, col)
+            let fallback_headroom = scan_ctx
+                .acc
+                .estimate_arrow_growth(col)
                 .saturating_add(expr_scratch)
                 .saturating_add(ext_scratch);
             scan_ctx.sync_reservation(fallback_headroom)?;
-            let res = scan_ctx.acc.consume_fallback_arrow(
+            let external_bytes = scan_ctx
+                .scratch
+                .reserved_bytes()
+                .saturating_add(scan_ctx.dict_state.allocated_bytes());
+            let flush_ctx = DictFlushCtx {
+                source_field: scan_ctx.source_field,
+                key_expr: scan_ctx.key_expr,
+                work_diag: scan_ctx.work_diag,
+                cancel: scan_ctx.cancel,
+            };
+            let res = scan_ctx.acc.consume_fallback_arrow_with_reservation(
                 col,
                 None,
-                scan_ctx.source_field,
-                scan_ctx.key_expr,
-                scan_ctx.work_diag,
+                &flush_ctx,
+                Some((scan_ctx.reservation, external_bytes)),
             );
             scan_ctx.sync_reservation(0)?;
             res
@@ -621,7 +587,8 @@ pub(crate) fn consume_dict_scan_batch(
                                     let req_counter_bytes = scan_ctx
                                         .dict_state
                                         .counter
-                                        .required_bytes_for_dict(dict_len, span_len);
+                                        .required_bytes_for_dict(dict_len, span_len)
+                                        .saturating_add(dict_slice.owned_heap_bytes());
                                     let extra = req_counter_bytes
                                         .saturating_sub(scan_ctx.dict_state.allocated_bytes());
                                     scan_ctx.sync_reservation(extra)?;
@@ -638,15 +605,15 @@ pub(crate) fn consume_dict_scan_batch(
                         };
 
                         if bound_ready {
-                            let dict_len = scan_ctx
-                                .dict_state
-                                .bound
-                                .as_ref()
-                                .map_or(0, |b| b.dict_slice.len());
+                            let (dict_len, bound_owned_bytes) =
+                                scan_ctx.dict_state.bound.as_ref().map_or((0, 0), |b| {
+                                    (b.dict_slice.len(), b.dict_slice.owned_heap_bytes())
+                                });
                             let req_counter_bytes = scan_ctx
                                 .dict_state
                                 .counter
-                                .required_bytes_for_dict(dict_len, span_len);
+                                .required_bytes_for_dict(dict_len, span_len)
+                                .saturating_add(bound_owned_bytes);
                             let extra = req_counter_bytes
                                 .saturating_sub(scan_ctx.dict_state.allocated_bytes());
                             if extra > 0 {
@@ -731,17 +698,27 @@ pub(crate) fn consume_dict_scan_batch(
                         0
                     };
                     let fallback_headroom = arr_bytes
-                        .saturating_add(estimate_arrow_fallback_growth(scan_ctx.acc, &arrow_arr))
+                        .saturating_add(scan_ctx.acc.estimate_arrow_growth(&arrow_arr))
                         .saturating_add(expr_scratch)
                         .saturating_add(ext_scratch)
                         .saturating_add(mask_scratch);
                     scan_ctx.sync_reservation(fallback_headroom)?;
-                    scan_ctx.acc.consume_fallback_arrow(
+                    let external_bytes = scan_ctx
+                        .scratch
+                        .reserved_bytes()
+                        .saturating_add(scan_ctx.dict_state.allocated_bytes())
+                        .saturating_add(arr_bytes);
+                    let flush_ctx = DictFlushCtx {
+                        source_field: scan_ctx.source_field,
+                        key_expr: scan_ctx.key_expr,
+                        work_diag: scan_ctx.work_diag,
+                        cancel: scan_ctx.cancel,
+                    };
+                    scan_ctx.acc.consume_fallback_arrow_with_reservation(
                         &arrow_arr,
                         ancestor_mask.as_ref(),
-                        scan_ctx.source_field,
-                        scan_ctx.key_expr,
-                        scan_ctx.work_diag,
+                        &flush_ctx,
+                        Some((scan_ctx.reservation, external_bytes)),
                     )?;
                     drop(arrow_arr);
                     scan_ctx.sync_reservation(0)?;
@@ -955,5 +932,271 @@ mod tests {
             let k = format!("https://example.com/path/{:04}", 3 + span_idx);
             assert_eq!(got.get(&Some(k)), Some(&1));
         }
+    }
+
+    /// Tight-pool boundary OOM proof for `front_light` counter (`cnt` and
+    /// `touched`) growth: verifies `required_bytes_for_dict` pre-admits exact
+    /// `cnt` capacity and `touched` doubling capacity, rejects with
+    /// `ResourcesExhausted` before resizing/growing, and settles to `0`.
+    #[test]
+    fn tight_pool_rejects_front_light_counter_growth_and_settles_to_zero() {
+        use datafusion::error::DataFusionError;
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
+
+        // 1. Growing `cnt` from a small dictionary (64 entries) to a larger
+        //    dictionary (4,096 entries => 16 KiB `cnt` alone) under a tight
+        //    pool that admits the small dictionary but rejects the 4,096-entry
+        //    counter growth before resizing.
+        let small_vals =
+            VarBinViewArray::from_iter_str((0..64).map(|i| format!("k{i:02}"))).into_array();
+        let small_codes =
+            PrimitiveArray::new(Buffer::from(vec![0u32, 1, 2, 3]), Validity::NonNullable)
+                .into_array();
+        let small_struct = StructArray::try_new(
+            FieldNames::from(["url"]),
+            vec![
+                DictArray::try_new(small_codes, small_vals)
+                    .expect("small dict")
+                    .into_array(),
+            ],
+            4,
+            Validity::NonNullable,
+        )
+        .expect("small struct")
+        .into_array();
+
+        let large_vals =
+            VarBinViewArray::from_iter_str((0..4_096).map(|i| format!("k{i:04}"))).into_array();
+        let large_codes =
+            PrimitiveArray::new(Buffer::from(vec![0u32, 1, 2, 3]), Validity::NonNullable)
+                .into_array();
+        let large_struct = StructArray::try_new(
+            FieldNames::from(["url"]),
+            vec![
+                DictArray::try_new(large_codes, large_vals)
+                    .expect("large dict")
+                    .into_array(),
+            ],
+            4,
+            Validity::NonNullable,
+        )
+        .expect("large struct")
+        .into_array();
+
+        let scratch = CodeTileScratch::new_u32();
+        // Pool admits scratch + small dict (~2 KiB) + flush, but strictly
+        // rejects the 4,096-entry dict + 16 KiB `cnt` growth.
+        let tight_limit = scratch.reserved_bytes().saturating_add(16 * 1024);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+        {
+            let mut reservation = FusedReservation::new("test-front-light-oom", &pool);
+            let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+            let mut scratch = CodeTileScratch::new_u32();
+            let mut dict_state = RetainedDictState::new();
+
+            let mut scan_ctx = DictScanBatchCtx {
+                source_scan_col: 0,
+                source_field: &source_field,
+                key_expr: None,
+                acc: &mut acc,
+                scratch: &mut scratch,
+                dict_state: &mut dict_state,
+                ctx: &mut ctx,
+                cancel: None,
+                work_diag: None,
+                reservation: &mut reservation,
+            };
+            consume_dict_scan_batch(VortexScanBatch::Vortex(small_struct), &mut scan_ctx)
+                .expect("small dict must fit tight pool");
+            let cap_before_oom = dict_state.cnt_capacity();
+            assert_eq!(cap_before_oom, 64, "reserve_exact must size cnt to 64");
+
+            let mut scan_ctx = DictScanBatchCtx {
+                source_scan_col: 0,
+                source_field: &source_field,
+                key_expr: None,
+                acc: &mut acc,
+                scratch: &mut scratch,
+                dict_state: &mut dict_state,
+                ctx: &mut ctx,
+                cancel: None,
+                work_diag: None,
+                reservation: &mut reservation,
+            };
+            let err = consume_dict_scan_batch(VortexScanBatch::Vortex(large_struct), &mut scan_ctx)
+                .expect_err("growing cnt to 4,096 must be rejected under tight pool");
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got {err:?}"
+            );
+            assert_eq!(
+                dict_state.cnt_capacity(),
+                cap_before_oom,
+                "cnt must NOT have grown after pre-admission rejection"
+            );
+        }
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "tight pool must settle to 0 after front-light OOM"
+        );
+    }
+
+    /// Tight-pool boundary OOM proof for expanding derived `concat` expression:
+    /// short 2-byte dictionary strings expanded by `concat(url, <2048-byte
+    /// constant>)` must pre-admit the post-evaluation `StringArena` slab growth
+    /// BEFORE interning, fail with `ResourcesExhausted`, allocate zero arena
+    /// bytes, and settle the memory pool to `0`.
+    #[test]
+    fn tight_pool_rejects_expanding_derived_concat_expr_before_interning() {
+        use datafusion::error::DataFusionError;
+        use datafusion::logical_expr::ScalarUDF;
+        use datafusion::physical_expr::expressions::{Column, Literal};
+        use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+        use datafusion::scalar::ScalarValue;
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
+
+        // 16 short 2-byte dictionary entries ("00".."15"): input payload is tiny
+        // (~32 bytes), so pre-eval input estimate needs 0 arena slabs (all <= 12 bytes).
+        let dict_vals =
+            VarBinViewArray::from_iter_str((0..16).map(|i| format!("{i:02}"))).into_array();
+        let codes = PrimitiveArray::new(
+            Buffer::from((0u32..16).collect::<Vec<_>>()),
+            Validity::NonNullable,
+        )
+        .into_array();
+        let dict_arr = DictArray::try_new(codes, dict_vals)
+            .expect("dict")
+            .into_array();
+        let struct_arr = StructArray::try_new(
+            FieldNames::from(["url"]),
+            vec![dict_arr],
+            16,
+            Validity::NonNullable,
+        )
+        .expect("struct")
+        .into_array();
+
+        // Derived expression: `concat(col(0), <2048-byte string>)` expands each
+        // 2-byte inline input into a 2,050-byte out-of-line string, requiring a
+        // 1 MiB StringArena slab when interned.
+        let suffix = "x".repeat(2_048);
+        let concat_udf: Arc<ScalarUDF> = datafusion::functions::string::concat();
+        let concat_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "concat",
+            concat_udf,
+            vec![
+                Arc::new(Column::new("url", 0)),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(suffix)))),
+            ],
+            Arc::new(Field::new("concat_url", DataType::Utf8, true)),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+
+        // Pool admits scratch + counter + input dict + evaluated ~33 KiB batch,
+        // but strictly rejects the 1 MiB StringArena slab needed to intern the
+        // expanded `concat` outputs.
+        let scratch_bytes = CodeTileScratch::new_u32().reserved_bytes();
+        let tight_limit = scratch_bytes.saturating_add(256 * 1024);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+        {
+            let mut reservation = FusedReservation::new("test-concat-oom", &pool);
+            let mut acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+            let mut scratch = CodeTileScratch::new_u32();
+            let mut dict_state = RetainedDictState::new();
+
+            let mut scan_ctx = DictScanBatchCtx {
+                source_scan_col: 0,
+                source_field: &source_field,
+                key_expr: Some(&concat_expr),
+                acc: &mut acc,
+                scratch: &mut scratch,
+                dict_state: &mut dict_state,
+                ctx: &mut ctx,
+                cancel: None,
+                work_diag: None,
+                reservation: &mut reservation,
+            };
+            consume_dict_scan_batch(VortexScanBatch::Vortex(struct_arr), &mut scan_ctx)
+                .expect("pass-1 code counting of 16 tiny entries must fit");
+
+            let err = dict_state
+                .flush(
+                    &mut acc,
+                    &scratch,
+                    &super::DictFlushCtx {
+                        source_field: &source_field,
+                        key_expr: Some(&concat_expr),
+                        work_diag: None,
+                        cancel: None,
+                    },
+                    &mut reservation,
+                )
+                .expect_err(
+                    "expanding concat output must be rejected before StringArena interning",
+                );
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got {err:?}"
+            );
+            assert_eq!(
+                acc.keys().arena().allocated_bytes(),
+                0,
+                "StringArena must allocate 0 bytes when post-eval pre-admission rejects"
+            );
+        }
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "tight pool must settle to 0 after expanding concat OOM"
+        );
+    }
+
+    /// Verifies that [`DictRegistry::allocated_bytes`] charges decoded
+    /// non-`FlatDict` [`VarBinViewArray`] payload bytes when registered and
+    /// releases them on [`DictRegistry::clear_retain_capacity`].
+    #[test]
+    fn dict_registry_charges_decoded_varbinview_payload_bytes() {
+        use vortex::mask::Mask;
+
+        use crate::oracle::fused::dictionary::countwalk::{DictRegistry, DictValuesSlice};
+
+        let mut reg = DictRegistry::default();
+        assert_eq!(reg.allocated_bytes(), 0);
+
+        let n = 512_usize;
+        let payload_len = 128_usize;
+        let vals: Vec<Option<String>> = (0..n)
+            .map(|i| Some(format!("{i:08}-{}", "z".repeat(payload_len - 9))))
+            .collect();
+        let slice = DictValuesSlice::VarBinView {
+            values: VarBinViewArray::from_iter_nullable_str(vals),
+            validity: Mask::new_true(n),
+        };
+        let expected_owned = slice.owned_heap_bytes();
+        assert!(
+            expected_owned >= n * payload_len,
+            "owned_heap_bytes ({expected_owned}) must cover raw string payload ({})",
+            n * payload_len
+        );
+
+        let slot = reg.register(slice);
+        assert_eq!(slot, 0);
+        assert!(
+            reg.allocated_bytes() >= expected_owned,
+            "DictRegistry::allocated_bytes() ({}) must charge VarBinView payload ({expected_owned})",
+            reg.allocated_bytes()
+        );
+        assert_eq!(reg.varbinview_bytes(), expected_owned);
+
+        reg.clear_retain_capacity();
+        assert_eq!(reg.varbinview_bytes(), 0);
+        assert!(reg.allocated_bytes() < expected_owned);
     }
 }

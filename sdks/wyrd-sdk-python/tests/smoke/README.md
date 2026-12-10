@@ -9,9 +9,18 @@ verification smoke tests for `wyrd-sdk-python`.
   PostgreSQL, Bifrost, storage, and native provider mocks. Exporting provider
   credentials alone never activates live mode.
 - **Explicit live opt-in.**
-  - Generic provider / native review live mode requires `WYRD_SMOKE_LIVE=1`.
-  - The independent MLflow external-MCP live smoke requires its own explicit
-    opt-in `WYRD_SMOKE_MLFLOW_LIVE=1` in addition to `OPENAI_API_KEY`. Setting
+  - Existing five-provider / gateway live smoke (`mise run test:gateway:smoke:live`)
+    uses `WYRD_SMOKE_LIVE=1` and targets only `test_gateway_live_providers.py`,
+    `test_prompt_live_providers.py`, and `test_verification_providers.py`.
+  - Native Experiment review live smoke (`mise run test:verification:experiment:smoke:live`)
+    requires `WYRD_SMOKE_EXPERIMENT_LIVE=1` + `OPENAI_API_KEY` (pins `gpt-6-luna` only).
+  - 13-format × 4-dialect Artifact matrix live smoke (`mise run test:verification:artifacts:smoke:live`)
+    requires `WYRD_SMOKE_ARTIFACT_LIVE=1` + `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+    and `GOOGLE_API_KEY`/`GEMINI_API_KEY` (Vertex excluded; supports partial
+    selection via `WYRD_SMOKE_ARTIFACT_FORMATS` / `WYRD_SMOKE_ARTIFACT_READ_KINDS`
+    or `pytest -k`).
+  - The independent MLflow external-MCP live smoke (`mise run test:verification:mlflow:smoke:live`)
+    requires `WYRD_SMOKE_MLFLOW_LIVE=1` + `OPENAI_API_KEY`. Setting
     `WYRD_SMOKE_LIVE=1` or `OPENAI_API_KEY` without `WYRD_SMOKE_MLFLOW_LIVE=1`
     leaves the MLflow live test skipped and never imports `mlflow` or starts
     external services.
@@ -30,11 +39,13 @@ verification smoke tests for `wyrd-sdk-python`.
 
 ## Smoke Lanes
 
-| Module | Scope | Live opt-in |
-|---|---|---|
-| `test_verification_providers.py` | Existing five-provider `observe.verify` baseline | `WYRD_SMOKE_LIVE=1` |
-| `test_gateway_live_providers.py`, `test_prompt_live_providers.py` | Direct gateway & prompt live provider checks | Provider keys |
-| `test_mlflow_external_mcp.py` | Isolated MLflow tracking + external Streamable HTTP MCP live journey + offline isolation/probe/teardown unit tests | `WYRD_SMOKE_MLFLOW_LIVE=1` + `OPENAI_API_KEY` |
+| Module | Scope | Offline command | Live command / opt-in |
+|---|---|---|---|
+| `test_verification_providers.py` | Existing five-provider `observe.verify` baseline | `mise run test:verification:smoke` | `mise run test:gateway:smoke:live` (`WYRD_SMOKE_LIVE=1`) |
+| `test_gateway_live_providers.py`, `test_prompt_live_providers.py` | Direct gateway & prompt live provider checks | — | `mise run test:gateway:smoke:live` (provider keys) |
+| `test_experiment_review.py` | Queued `observe.submit` Experiment review (latest vs decoy Run, compact discovery, plot + CSV Artifact) | `mise run test:verification:experiment:smoke` | `mise run test:verification:experiment:smoke:live` (`WYRD_SMOKE_EXPERIMENT_LIVE=1` + `OPENAI_API_KEY`) |
+| `test_artifact_formats.py` | 13 formats (16 format × read-kind cases) × 4 dialects + Bifrost payload/binary capture proof | `mise run test:verification:artifacts:smoke` | `mise run test:verification:artifacts:smoke:live` (`WYRD_SMOKE_ARTIFACT_LIVE=1` + 3 provider keys) |
+| `test_mlflow_external_mcp.py` | Isolated MLflow tracking + external Streamable HTTP MCP live journey + offline isolation/probe/teardown unit tests | `mise exec -C sdks/wyrd-sdk-python -- uv run python -m pytest -q -rs tests/smoke/test_mlflow_external_mcp.py` | `mise run test:verification:mlflow:smoke:live` (`WYRD_SMOKE_MLFLOW_LIVE=1` + `OPENAI_API_KEY`) |
 
 ## Isolated MLflow External-MCP Live Smoke
 
@@ -82,9 +93,7 @@ export OPENAI_API_KEY="..."
 export WYRD_SMOKE_MLFLOW_LIVE=1
 export WYRD_SMOKE_MLFLOW_PROVISION=1
 
-# Planned owning mise task: mise run test:verification:mlflow:smoke:live
-mise exec -C sdks/wyrd-sdk-python -- \
-  uv run python -m pytest -q -rs -m smoke tests/smoke/test_mlflow_external_mcp.py::test_mlflow_external_mcp_review_live
+mise run test:verification:mlflow:smoke:live
 ```
 
 ### Pre-Flight Capability Check & Teardown

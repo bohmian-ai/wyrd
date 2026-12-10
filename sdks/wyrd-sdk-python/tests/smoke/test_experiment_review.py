@@ -1,13 +1,13 @@
 """Experiment review smoke tests (offline mock, mode selection, and opt-in live lane).
 
-Covers TASK-008 Scenarios 1, 2, and 3:
-- Scenario 1: Offline registered review consumes the latest recorded Experiment trial
+Covers:
+- Offline registered review consuming the latest recorded Experiment trial
   through public ``observe.submit`` + wait, compact hosted tool discovery, ``/work``
   download + open, real PNG/CSV inspection, and Bifrost artifact/object agreement.
-- Scenario 2: Mode selection is explicit, narrow, and secret-free: default mode uses
-  mocks even when provider keys or ``WYRD_SMOKE_LIVE=1`` are set; explicit live mode
-  requires only ``OPENAI_API_KEY`` and pins OpenAI ``gpt-6-luna``.
-- Scenario 3: Explicit opt-in live lane (``WYRD_SMOKE_EXPERIMENT_LIVE=1``) runs the
+- Explicit, narrow, secret-free mode selection: default mode uses mocks even when
+  provider keys or ``WYRD_SMOKE_LIVE=1`` are set; explicit live mode requires only
+  ``OPENAI_API_KEY`` and pins OpenAI ``gpt-6-luna``.
+- Explicit opt-in live lane (``WYRD_SMOKE_EXPERIMENT_LIVE=1``) running the
   identical public journey against OpenAI ``gpt-6-luna`` with bounded calls/output,
   low reasoning effort, usage reporting, and no automatic paid retry.
 """
@@ -15,8 +15,10 @@ Covers TASK-008 Scenarios 1, 2, and 3:
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
+import tomllib
 
 from ._experiment_fixtures import (
     COMPACT_DISCOVERY_CONTROLS,
@@ -158,3 +160,35 @@ def test_experiment_review_live_openai_gpt_6_luna() -> None:
         f"reasoning_tokens={outcome.usage.reasoning_tokens} "
         f"elapsed_seconds={outcome.usage.elapsed_seconds:.2f}"
     )
+
+
+def test_mise_smoke_tasks_isolate_paid_lanes_from_default_and_broad_suites() -> None:
+    """Repository mise tasks keep paid Experiment, Artifact, and MLflow lanes strictly isolated."""
+    repo_root = Path(__file__).resolve().parents[4]
+    tasks = tomllib.loads((repo_root / "mise.toml").read_text(encoding="utf-8"))["tasks"]
+
+    broad_live_run = str(tasks["test:gateway:smoke:live:inner"]["run"])
+    assert "test_experiment_review.py" not in broad_live_run
+    assert "test_artifact_formats.py" not in broad_live_run
+    assert "test_mlflow_external_mcp.py" not in broad_live_run
+    assert not broad_live_run.rstrip().endswith("tests/smoke")
+
+    paid_tasks = {
+        "test:verification:experiment:smoke:live": ("WYRD_SMOKE_EXPERIMENT_LIVE", "1"),
+        "test:verification:artifacts:smoke:live": ("WYRD_SMOKE_ARTIFACT_LIVE", "1"),
+        "test:verification:mlflow:smoke:live": ("WYRD_SMOKE_MLFLOW_LIVE", "1"),
+    }
+    for task_name, (env_var, env_val) in paid_tasks.items():
+        assert task_name in tasks, f"missing owning mise task {task_name}"
+        inner = tasks[f"{task_name}:inner"]
+        assert inner.get("env", {}).get(env_var) == env_val
+        assert "WYRD_SMOKE_LIVE" not in inner.get("env", {})
+
+    for aggregate in ("gate", "test:verification:smoke", "py:test:unit", "test:gateway:smoke:live"):
+        if aggregate not in tasks:
+            continue
+        deps = set(tasks[aggregate].get("depends", []))
+        run_cmd = str(tasks[aggregate].get("run", ""))
+        for paid in paid_tasks:
+            assert paid not in deps, f"{aggregate} must not depend on {paid}"
+            assert paid not in run_cmd, f"{aggregate} must not invoke {paid}"

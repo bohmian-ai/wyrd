@@ -313,7 +313,7 @@ hide = true
 description = "Run the live provider gateway smoke tests with their lifecycle already provisioned"
 dir = "sdks/wyrd-sdk-python"
 env = { WYRD_SMOKE_LIVE = "1" }
-run = "uv run python -m pytest -q -rs -m smoke tests/smoke"
+run = "uv run python -m pytest -q -rs -m smoke tests/smoke/test_gateway_live_providers.py tests/smoke/test_prompt_live_providers.py tests/smoke/test_verification_providers.py"
 
 [tasks."test:verification:smoke"]
 description = """Credential-free run of the five-provider Verifier example: one Python-declared Verifier judges through OpenAI,
@@ -327,6 +327,71 @@ hide = true
 description = "Run the five-provider Verifier example against the native provider mock with its lifecycle already provisioned"
 dir = "sdks/wyrd-sdk-python"
 run = "uv run python -m pytest -q -rs -m smoke tests/smoke/test_verification_providers.py"
+
+[tasks."test:verification:experiment:smoke"]
+description = """Credential-free run of the queued Experiment review smoke journey (offline native provider mock + mode/model-pin
+configuration checks) under repository Postgres."""
+depends = ["py:setup"]
+run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:verification:experiment:smoke:inner'"
+
+[tasks."test:verification:experiment:smoke:inner"]
+hide = true
+description = "Run the offline Experiment review smoke journey with its lifecycle already provisioned"
+dir = "sdks/wyrd-sdk-python"
+run = "uv run python -m pytest -q -rs tests/smoke/test_experiment_review.py"
+
+[tasks."test:verification:experiment:smoke:live"]
+description = """Opt-in live run of the queued Experiment review smoke journey against OpenAI gpt-6-luna only. Requires
+OPENAI_API_KEY; never sweeps other providers or honors more expensive model overrides."""
+depends = ["py:setup"]
+run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:verification:experiment:smoke:live:inner'"
+
+[tasks."test:verification:experiment:smoke:live:inner"]
+hide = true
+description = "Run the live OpenAI gpt-6-luna Experiment review smoke journey with its lifecycle already provisioned"
+dir = "sdks/wyrd-sdk-python"
+env = { WYRD_SMOKE_EXPERIMENT_LIVE = "1" }
+run = "uv run python -m pytest -q -rs -m smoke tests/smoke/test_experiment_review.py::test_experiment_review_live_openai_gpt_6_luna"
+
+[tasks."test:verification:artifacts:smoke"]
+description = """Credential-free run of the 13-format x 4-dialect Artifact inspection smoke matrix with Bifrost gateway
+payload capture and binary reference verification under repository Postgres."""
+depends = ["py:setup"]
+run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:verification:artifacts:smoke:inner'"
+
+[tasks."test:verification:artifacts:smoke:inner"]
+hide = true
+description = "Run the offline 13-format Artifact inspection smoke matrix with its lifecycle already provisioned"
+dir = "sdks/wyrd-sdk-python"
+run = "uv run python -m pytest -q -rs tests/smoke/test_artifact_formats.py"
+
+[tasks."test:verification:artifacts:smoke:live"]
+description = """Opt-in live run of the 13-format x 4-dialect Artifact inspection smoke matrix against OpenAI Chat/Responses,
+Anthropic Messages, and Gemini GenerateContent with Bifrost payload capture. Requires OPENAI_API_KEY, ANTHROPIC_API_KEY,
+and GOOGLE_API_KEY/GEMINI_API_KEY. Optional WYRD_SMOKE_ARTIFACT_FORMATS / WYRD_SMOKE_ARTIFACT_READ_KINDS filter cases."""
+depends = ["py:setup"]
+run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:verification:artifacts:smoke:live:inner'"
+
+[tasks."test:verification:artifacts:smoke:live:inner"]
+hide = true
+description = "Run the live 13-format Artifact inspection smoke matrix with its lifecycle already provisioned"
+dir = "sdks/wyrd-sdk-python"
+env = { WYRD_SMOKE_ARTIFACT_LIVE = "1" }
+run = "uv run python -m pytest -q -rs -m smoke tests/smoke/test_artifact_formats.py"
+
+[tasks."test:verification:mlflow:smoke:live"]
+description = """Isolated opt-in live smoke reviewing a real MLflow experiment through an external Streamable HTTP MCP Card
+against OpenAI gpt-6-luna only. Requires OPENAI_API_KEY and either WYRD_SMOKE_MLFLOW_TRACKING_URI + WYRD_SMOKE_MLFLOW_MCP_URL
+or WYRD_SMOKE_MLFLOW_PROVISION=1 (with uvx and mlflow[mcp]==3.5.1). Excluded from CI, gate, default smoke, and generic live sweeps."""
+depends = ["py:setup"]
+run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:verification:mlflow:smoke:live:inner'"
+
+[tasks."test:verification:mlflow:smoke:live:inner"]
+hide = true
+description = "Run the live MLflow external-MCP smoke journey with its lifecycle already provisioned"
+dir = "sdks/wyrd-sdk-python"
+env = { WYRD_SMOKE_MLFLOW_LIVE = "1" }
+run = "uv run python -m pytest -q -rs -m smoke tests/smoke/test_mlflow_external_mcp.py::test_mlflow_external_mcp_review_live"
 
 [tasks."ts:test:rum:journey"]
 description = "Run the real-server TypeScript browser RUM ingest and source-map journeys"

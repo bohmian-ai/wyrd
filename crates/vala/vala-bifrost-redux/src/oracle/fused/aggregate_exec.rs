@@ -1732,12 +1732,14 @@ mod tests {
     }
 
     /// Proves through the real [`FusedScalarAggregateExec`] production path
-    /// that uncompressed host-resident `Primitive` `Int64` Vortex files never
-    /// allocate `PrimitiveTileScratch<i64>` (`19,456` B): worker peak memory on
-    /// [`crate::oracle::fused::test_support::PeakTrackingPool`] stays strictly
-    /// below `size_of::<PrimitiveTileScratch<i64>>()`, settles to `0`, reports
-    /// `prepared_tiles_consumed > 0` with `generic_decode_spans == 0`, and
-    /// produces exact `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` results.
+    /// that uncompressed host-resident nullable `Primitive` `Int64` Vortex
+    /// files never allocate `PrimitiveTileScratch<i64>` (`19,456` B): worker
+    /// peak memory on [`crate::oracle::fused::test_support::PeakTrackingPool`]
+    /// stays strictly below `size_of::<PrimitiveTileScratch<i64>>()`, settles
+    /// to `0`, reports `prepared_tiles_consumed >= 2` with
+    /// `generic_decode_spans == 0`, and produces exact `COUNT`/`SUM`/`MIN`/
+    /// `MAX` plus bit-exact `AVG` (`to_bits()`) on a rounding- and
+    /// cancellation-sensitive (`+/-2^54`) mixed-validity fixture.
     ///
     /// # Panics
     ///
@@ -1747,27 +1749,61 @@ mod tests {
     async fn production_scalar_exec_uncompressed_primitive_avoids_tile_scratch_allocation() {
         use arrow::array::Float64Array as ArrowFloat64Array;
         use vortex::array::IntoArray as _;
-        use vortex::encodings::fastlanes::PrimitiveTileScratch;
+        use vortex::encodings::fastlanes::{FL_CHUNK_SIZE, PrimitiveTileScratch};
         use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
 
         use crate::oracle::fused::test_support::PeakTrackingPool;
 
         let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
-        let schema = Arc::new(Schema::new(vec![Field::new("val", DataType::Int64, false)]));
+        let schema = Arc::new(Schema::new(vec![Field::new("val", DataType::Int64, true)]));
 
-        // Build a 1,500-row uncompressed Flat-layout Vortex file containing a
-        // host-resident `Primitive` Int64 column (crossing 2 1,024-row tiles).
-        let values: Vec<i64> = (0..1_500_i64).map(|i| i * 17 - 9_000).collect();
-        let expected_sum: i64 = values.iter().sum();
-        let expected_min = *values.iter().min().expect("non-empty");
-        let expected_max = *values.iter().max().expect("non-empty");
-        let expected_avg = (expected_sum as f64) / (values.len() as f64);
+        // Build a 1,500-row uncompressed Vortex file containing a nullable
+        // host-resident `Primitive` Int64 column (crossing 2 1,024-row tiles)
+        // with alternating +/-2^54 cancellation pairs and mixed nulls so both
+        // the zero-copy borrowed-slice path and 64-bit word popcount/CTZ
+        // kernels are exercised end-to-end with bit-exact AVG parity.
+        let big = 1_i64 << 54;
+        let opts: Vec<Option<i64>> = (0..1_500_usize)
+            .map(|i| {
+                let valid = !(i / 4).is_multiple_of(5);
+                valid.then(|| {
+                    let sign = if (i / 4).is_multiple_of(2) { 1 } else { -1 };
+                    match i % 4 {
+                        0 => sign * big,
+                        1 => i64::try_from(i * 3 + 1).expect("fits"),
+                        2 => -sign * big,
+                        _ => -i64::try_from(i % 7).expect("fits") + 2,
+                    }
+                })
+            })
+            .collect();
+        let expected_cnt = i64::try_from(opts.iter().flatten().count()).expect("fits");
+        let expected_sum: i64 = opts
+            .iter()
+            .flatten()
+            .copied()
+            .fold(0_i64, i64::wrapping_add);
+        let expected_min = opts.iter().flatten().copied().min().expect("non-empty");
+        let expected_max = opts.iter().flatten().copied().max().expect("non-empty");
+        let expected_fp_sum: f64 = opts
+            .chunks(FL_CHUNK_SIZE)
+            .map(|chunk| {
+                arrow::compute::sum(&ArrowFloat64Array::from(
+                    chunk
+                        .iter()
+                        .map(|opt| opt.map(|v| v as f64))
+                        .collect::<Vec<_>>(),
+                ))
+                .unwrap_or(0.0)
+            })
+            .sum();
+        let expected_avg = expected_fp_sum / (expected_cnt as f64);
 
-        let prim = vortex::array::arrays::PrimitiveArray::from_iter(values.iter().copied());
+        let prim = vortex::array::arrays::PrimitiveArray::from_option_iter(opts.iter().copied());
         let struct_arr = vortex::array::arrays::StructArray::try_new(
             vortex::dtype::FieldNames::from(["val"]),
-            vec![vortex::array::IntoArray::into_array(prim)],
-            values.len(),
+            vec![prim.into_array()],
+            opts.len(),
             vortex::array::validity::Validity::NonNullable,
         )
         .expect("struct array");
@@ -1820,22 +1856,22 @@ mod tests {
                 col_idx: 0,
                 input_type: DataType::Int64,
                 output_type: DataType::Int64,
-                input_nullable: false,
+                input_nullable: true,
             },
             ScalarAggKind::Avg {
                 col_idx: 0,
                 input_type: DataType::Int64,
-                input_nullable: false,
+                input_nullable: true,
             },
             ScalarAggKind::Min {
                 col_idx: 0,
                 data_type: DataType::Int64,
-                input_nullable: false,
+                input_nullable: true,
             },
             ScalarAggKind::Max {
                 col_idx: 0,
                 data_type: DataType::Int64,
-                input_nullable: false,
+                input_nullable: true,
             },
         ];
         let output_schema = Arc::new(Schema::new(vec![
@@ -1881,7 +1917,7 @@ mod tests {
                 .downcast_ref::<Int64Array>()
                 .expect("cnt")
                 .value(0),
-            1_500
+            expected_cnt
         );
         assert_eq!(
             rb.column(1)
@@ -1897,7 +1933,11 @@ mod tests {
             .downcast_ref::<ArrowFloat64Array>()
             .expect("avg")
             .value(0);
-        assert!((got_avg - expected_avg).abs() < 1e-9);
+        assert_eq!(
+            got_avg.to_bits(),
+            expected_avg.to_bits(),
+            "production AVG must match bit-exact 4-lane reference: got={got_avg} expected={expected_avg}"
+        );
         assert_eq!(
             rb.column(3)
                 .as_any()

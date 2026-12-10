@@ -14,8 +14,22 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use tokio_util::sync::CancellationToken;
 use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
 use vortex::mask::Mask;
+
+/// Row interval between cooperative cancellation checks inside generic Arrow
+/// fallback update loops.
+const ARROW_FALLBACK_CANCEL_CHUNK: usize = 4_096;
+
+/// Returns [`DataFusionError::Execution`] when `cancel` has been triggered.
+#[inline]
+fn check_cancelled(cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
+    Ok(())
+}
 
 use super::ScalarAggState;
 use crate::oracle::fused::spec::ScalarAggKind;
@@ -109,11 +123,26 @@ impl UnsignedTileInt for u64 {
 /// with remainder elements folded into `acc[0..remainder.len()]`) to break the
 /// serial floating-point dependency chain while preserving bit-exact parity
 /// with pinned `arrow::compute::sum` / DataFusion `AVG` and `SUM(Float64)`.
+///
+/// Polls `cancel` every [`ARROW_FALLBACK_CANCEL_CHUNK`] rows when `Some`
+/// without altering 4-lane reduction order.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` fires mid-span.
 #[inline]
-fn sum_f64_unrolled<T: Copy>(values: &[T], to_f64: impl Fn(T) -> f64) -> f64 {
+fn sum_f64_unrolled_checked<T: Copy>(
+    values: &[T],
+    cancel: Option<&CancellationToken>,
+    to_f64: impl Fn(T) -> f64,
+) -> DataFusionResult<f64> {
+    const CHUNK_MASK: usize = (ARROW_FALLBACK_CANCEL_CHUNK / 4) - 1;
     let mut acc = [0.0_f64; 4];
     let (chunks, remainder) = values.as_chunks::<4>();
-    for &[a, b, c, d] in chunks {
+    for (chunk_idx, &[a, b, c, d]) in chunks.iter().enumerate() {
+        if cancel.is_some() && (chunk_idx & CHUNK_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
         acc[0] += to_f64(a);
         acc[1] += to_f64(b);
         acc[2] += to_f64(c);
@@ -122,7 +151,14 @@ fn sum_f64_unrolled<T: Copy>(values: &[T], to_f64: impl Fn(T) -> f64) -> f64 {
     for (lane, &v) in acc.iter_mut().zip(remainder.iter()) {
         *lane += to_f64(v);
     }
-    (acc[0] + acc[2]) + (acc[1] + acc[3])
+    Ok((acc[0] + acc[2]) + (acc[1] + acc[3]))
+}
+
+/// Infallible wrapper around [`sum_f64_unrolled_checked`] for bounded
+/// `<= 1,024`-row prepared tiles (cancellation is checked at tile boundaries).
+#[inline]
+fn sum_f64_unrolled<T: Copy>(values: &[T], to_f64: impl Fn(T) -> f64) -> f64 {
+    sum_f64_unrolled_checked(values, None, to_f64).expect("None cancellation token cannot fail")
 }
 
 /// Accumulates valid elements of `values` converted to `f64` across 4
@@ -130,16 +166,28 @@ fn sum_f64_unrolled<T: Copy>(values: &[T], to_f64: impl Fn(T) -> f64) -> f64 {
 /// (`(acc[0] + acc[2]) + (acc[1] + acc[3])`), skipping null lanes without
 /// touching null payloads (preventing null `NaN` poisoning), and returns
 /// `(sum, valid_count)`.
+///
+/// Polls `cancel` every [`ARROW_FALLBACK_CANCEL_CHUNK`] rows when `Some`
+/// without altering 4-lane reduction order.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` fires mid-span.
 #[inline]
-fn sum_f64_unrolled_masked<T: Copy>(
+fn sum_f64_unrolled_masked_checked<T: Copy>(
     values: &[T],
+    cancel: Option<&CancellationToken>,
     is_valid: impl Fn(usize) -> bool,
     to_f64: impl Fn(T) -> f64,
-) -> (f64, u64) {
+) -> DataFusionResult<(f64, u64)> {
+    const CHUNK_MASK: usize = (ARROW_FALLBACK_CANCEL_CHUNK / 4) - 1;
     let mut acc = [0.0_f64; 4];
     let mut valid_count = 0_u64;
     let (chunks, remainder) = values.as_chunks::<4>();
     for (chunk_idx, &[a, b, c, d]) in chunks.iter().enumerate() {
+        if cancel.is_some() && (chunk_idx & CHUNK_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
         let base = chunk_idx * 4;
         if is_valid(base) {
             acc[0] += to_f64(a);
@@ -165,7 +213,19 @@ fn sum_f64_unrolled_masked<T: Copy>(
             valid_count += 1;
         }
     }
-    ((acc[0] + acc[2]) + (acc[1] + acc[3]), valid_count)
+    Ok(((acc[0] + acc[2]) + (acc[1] + acc[3]), valid_count))
+}
+
+/// Infallible wrapper around [`sum_f64_unrolled_masked_checked`] for bounded
+/// `<= 1,024`-row prepared tiles (cancellation is checked at tile boundaries).
+#[inline]
+fn sum_f64_unrolled_masked<T: Copy>(
+    values: &[T],
+    is_valid: impl Fn(usize) -> bool,
+    to_f64: impl Fn(T) -> f64,
+) -> (f64, u64) {
+    sum_f64_unrolled_masked_checked(values, None, is_valid, to_f64)
+        .expect("None cancellation token cannot fail")
 }
 
 /// Updates every aggregate in `agg_indices` from one prepared signed integer
@@ -494,17 +554,41 @@ fn row_is_valid(array: &dyn Array, ancestor: Option<&Mask>, row: usize) -> bool 
     }
 }
 
+/// Shared Arrow array, optional ancestor validity mask, and optional
+/// cancellation token passed through generic Arrow fallback update helpers.
+#[derive(Clone, Copy)]
+struct ArrowFallbackCtx<'a> {
+    /// Decoded Arrow array being aggregated.
+    array: &'a dyn Array,
+    /// Optional conjoined ancestor validity mask.
+    ancestor: Option<&'a Mask>,
+    /// Optional cooperative cancellation token polled every
+    /// [`ARROW_FALLBACK_CANCEL_CHUNK`] rows.
+    cancel: Option<&'a CancellationToken>,
+}
+
+impl ArrowFallbackCtx<'_> {
+    /// Returns `true` when neither `array` nor `ancestor` has any nulls.
+    #[inline]
+    fn all_valid(self) -> bool {
+        self.array.null_count() == 0 && matches!(self.ancestor, None | Some(Mask::AllTrue(_)))
+    }
+}
+
 /// Generic fallback update for any decoded Arrow [`ArrayRef`], conjoining an
 /// optional `ancestor` validity [`Mask`] so ancestor struct nulls are never
 /// dropped.
 ///
-/// Invokes `admit_growth` with the exact byte capacity delta BEFORE allocating
-/// or growing owned byte buffers in `MIN`/`MAX` string or binary accumulators.
+/// Polls `cancel` at [`ARROW_FALLBACK_CANCEL_CHUNK`]-row boundaries inside
+/// every fallback loop so sibling failures or query cancellations interrupt
+/// large fallback spans promptly. Invokes `admit_growth` with the exact byte
+/// capacity delta BEFORE allocating or growing owned byte buffers in
+/// `MIN`/`MAX` string or binary accumulators.
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError::Execution`] if `array`'s Arrow type does not
-/// match the expected aggregate state family, or propagates any
+/// Returns [`DataFusionError::Execution`] if `cancel` fires or `array`'s Arrow
+/// type does not match the expected aggregate state family, or propagates any
 /// [`DataFusionError::ResourcesExhausted`] returned by `admit_growth` without
 /// mutating accumulator capacity.
 pub(crate) fn update_from_arrow_array(
@@ -512,92 +596,99 @@ pub(crate) fn update_from_arrow_array(
     agg_indices: &[usize],
     array: &ArrayRef,
     ancestor: Option<&Mask>,
+    cancel: Option<&CancellationToken>,
     mut admit_growth: impl FnMut(usize) -> DataFusionResult<()>,
 ) -> DataFusionResult<()> {
     let len = array.len();
     if len == 0 || matches!(ancestor, Some(Mask::AllFalse(_))) {
         return Ok(());
     }
+    check_cancelled(cancel)?;
+    let ctx = ArrowFallbackCtx {
+        array: array.as_ref(),
+        ancestor,
+        cancel,
+    };
 
     for &agg_idx in agg_indices {
+        check_cancelled(cancel)?;
         let state = &mut states[agg_idx];
         if let ScalarAggState::Count(cnt) = state {
-            let valid = count_valid_rows(array.as_ref(), ancestor);
+            let valid = count_valid_rows(ctx)?;
             *cnt = cnt.wrapping_add(i64::try_from(valid).unwrap_or(i64::MAX));
             continue;
         }
         match array.data_type() {
             DataType::Int8 => {
                 let arr = downcast_arrow::<Int8Array>(array)?;
-                update_signed_arrow(state, arr.values(), array.as_ref(), ancestor, i64::from);
+                update_signed_arrow(state, arr.values(), ctx, i64::from)?;
             }
             DataType::Int16 => {
                 let arr = downcast_arrow::<Int16Array>(array)?;
-                update_signed_arrow(state, arr.values(), array.as_ref(), ancestor, i64::from);
+                update_signed_arrow(state, arr.values(), ctx, i64::from)?;
             }
             DataType::Int32 => {
                 let arr = downcast_arrow::<Int32Array>(array)?;
-                update_signed_arrow(state, arr.values(), array.as_ref(), ancestor, i64::from);
+                update_signed_arrow(state, arr.values(), ctx, i64::from)?;
             }
             DataType::Int64 => {
                 let arr = downcast_arrow::<Int64Array>(array)?;
-                update_signed_arrow(state, arr.values(), array.as_ref(), ancestor, |v| v);
+                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
             }
             DataType::Date32 => {
                 let arr = downcast_arrow::<Date32Array>(array)?;
-                update_signed_arrow(state, arr.values(), array.as_ref(), ancestor, i64::from);
+                update_signed_arrow(state, arr.values(), ctx, i64::from)?;
             }
             DataType::Date64 => {
                 let arr = downcast_arrow::<Date64Array>(array)?;
-                update_signed_arrow(state, arr.values(), array.as_ref(), ancestor, |v| v);
+                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
             }
             DataType::Timestamp(TimeUnit::Second, _) => {
                 let arr = downcast_arrow::<TimestampSecondArray>(array)?;
-                update_signed_arrow(state, arr.values(), array.as_ref(), ancestor, |v| v);
+                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
             }
             DataType::Timestamp(TimeUnit::Millisecond, _) => {
                 let arr = downcast_arrow::<TimestampMillisecondArray>(array)?;
-                update_signed_arrow(state, arr.values(), array.as_ref(), ancestor, |v| v);
+                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
             }
             DataType::Timestamp(TimeUnit::Microsecond, _) => {
                 let arr = downcast_arrow::<TimestampMicrosecondArray>(array)?;
-                update_signed_arrow(state, arr.values(), array.as_ref(), ancestor, |v| v);
+                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
             }
             DataType::Timestamp(TimeUnit::Nanosecond, _) => {
                 let arr = downcast_arrow::<TimestampNanosecondArray>(array)?;
-                update_signed_arrow(state, arr.values(), array.as_ref(), ancestor, |v| v);
+                update_signed_arrow(state, arr.values(), ctx, |v| v)?;
             }
             DataType::UInt8 => {
                 let arr = downcast_arrow::<UInt8Array>(array)?;
-                update_unsigned_arrow(state, arr.values(), array.as_ref(), ancestor, u64::from);
+                update_unsigned_arrow(state, arr.values(), ctx, u64::from)?;
             }
             DataType::UInt16 => {
                 let arr = downcast_arrow::<UInt16Array>(array)?;
-                update_unsigned_arrow(state, arr.values(), array.as_ref(), ancestor, u64::from);
+                update_unsigned_arrow(state, arr.values(), ctx, u64::from)?;
             }
             DataType::UInt32 => {
                 let arr = downcast_arrow::<UInt32Array>(array)?;
-                update_unsigned_arrow(state, arr.values(), array.as_ref(), ancestor, u64::from);
+                update_unsigned_arrow(state, arr.values(), ctx, u64::from)?;
             }
             DataType::UInt64 => {
                 let arr = downcast_arrow::<UInt64Array>(array)?;
-                update_unsigned_arrow(state, arr.values(), array.as_ref(), ancestor, |v| v);
+                update_unsigned_arrow(state, arr.values(), ctx, |v| v)?;
             }
             DataType::Float32 => {
                 let arr = downcast_arrow::<Float32Array>(array)?;
-                update_float_arrow(state, arr.values(), array.as_ref(), ancestor, f64::from);
+                update_float_arrow(state, arr.values(), ctx, f64::from)?;
             }
             DataType::Float64 => {
                 let arr = downcast_arrow::<Float64Array>(array)?;
-                update_float_arrow(state, arr.values(), array.as_ref(), ancestor, |v| v);
+                update_float_arrow(state, arr.values(), ctx, |v| v)?;
             }
             DataType::Utf8 => {
                 let arr = downcast_arrow::<StringArray>(array)?;
                 update_bytes_arrow(
                     state,
                     len,
-                    array.as_ref(),
-                    ancestor,
+                    ctx,
                     |i| arr.value(i).as_bytes(),
                     &mut admit_growth,
                 )?;
@@ -607,8 +698,7 @@ pub(crate) fn update_from_arrow_array(
                 update_bytes_arrow(
                     state,
                     len,
-                    array.as_ref(),
-                    ancestor,
+                    ctx,
                     |i| arr.value(i).as_bytes(),
                     &mut admit_growth,
                 )?;
@@ -618,44 +708,22 @@ pub(crate) fn update_from_arrow_array(
                 update_bytes_arrow(
                     state,
                     len,
-                    array.as_ref(),
-                    ancestor,
+                    ctx,
                     |i| arr.value(i).as_bytes(),
                     &mut admit_growth,
                 )?;
             }
             DataType::Binary => {
                 let arr = downcast_arrow::<BinaryArray>(array)?;
-                update_bytes_arrow(
-                    state,
-                    len,
-                    array.as_ref(),
-                    ancestor,
-                    |i| arr.value(i),
-                    &mut admit_growth,
-                )?;
+                update_bytes_arrow(state, len, ctx, |i| arr.value(i), &mut admit_growth)?;
             }
             DataType::BinaryView => {
                 let arr = downcast_arrow::<BinaryViewArray>(array)?;
-                update_bytes_arrow(
-                    state,
-                    len,
-                    array.as_ref(),
-                    ancestor,
-                    |i| arr.value(i),
-                    &mut admit_growth,
-                )?;
+                update_bytes_arrow(state, len, ctx, |i| arr.value(i), &mut admit_growth)?;
             }
             DataType::LargeBinary => {
                 let arr = downcast_arrow::<LargeBinaryArray>(array)?;
-                update_bytes_arrow(
-                    state,
-                    len,
-                    array.as_ref(),
-                    ancestor,
-                    |i| arr.value(i),
-                    &mut admit_growth,
-                )?;
+                update_bytes_arrow(state, len, ctx, |i| arr.value(i), &mut admit_growth)?;
             }
             other => {
                 return Err(DataFusionError::Execution(format!(
@@ -667,22 +735,31 @@ pub(crate) fn update_from_arrow_array(
     Ok(())
 }
 
-/// Counts valid rows in `array` after conjoining optional `ancestor` validity.
-fn count_valid_rows(array: &dyn Array, ancestor: Option<&Mask>) -> usize {
-    match ancestor {
-        None | Some(Mask::AllTrue(_)) => array.len().saturating_sub(array.null_count()),
-        Some(Mask::AllFalse(_)) => 0,
+/// Counts valid rows in `ctx.array` after conjoining optional `ctx.ancestor`
+/// validity, polling `ctx.cancel` every [`ARROW_FALLBACK_CANCEL_CHUNK`] rows.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `ctx.cancel` fires mid-scan.
+fn count_valid_rows(ctx: ArrowFallbackCtx<'_>) -> DataFusionResult<usize> {
+    match ctx.ancestor {
+        None | Some(Mask::AllTrue(_)) => Ok(ctx.array.len().saturating_sub(ctx.array.null_count())),
+        Some(Mask::AllFalse(_)) => Ok(0),
         Some(Mask::Values(vals)) => {
-            if array.null_count() == 0 {
-                vals.true_count()
+            if ctx.array.null_count() == 0 {
+                Ok(vals.true_count())
             } else {
                 let mut valid = 0_usize;
-                for i in 0..array.len() {
-                    if !array.is_null(i) && vals.value(i) {
-                        valid += 1;
+                for start in (0..ctx.array.len()).step_by(ARROW_FALLBACK_CANCEL_CHUNK) {
+                    check_cancelled(ctx.cancel)?;
+                    let end = (start + ARROW_FALLBACK_CANCEL_CHUNK).min(ctx.array.len());
+                    for i in start..end {
+                        if !ctx.array.is_null(i) && vals.value(i) {
+                            valid += 1;
+                        }
                     }
                 }
-                valid
+                Ok(valid)
             }
         }
     }
@@ -700,34 +777,45 @@ fn downcast_arrow<A: 'static>(array: &ArrayRef) -> DataFusionResult<&A> {
 
 /// Updates one signed numeric accumulator from an Arrow primitive slice.
 ///
-/// Dispatches on `state` once per batch/column rather than per element.
+/// Dispatches on `state` once per batch/column rather than per element and
+/// polls `ctx.cancel` every [`ARROW_FALLBACK_CANCEL_CHUNK`] rows.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `ctx.cancel` fires mid-span.
 fn update_signed_arrow<T: Copy>(
     state: &mut ScalarAggState,
     values: &[T],
-    array: &dyn Array,
-    ancestor: Option<&Mask>,
+    ctx: ArrowFallbackCtx<'_>,
     to_i64: impl Fn(T) -> i64,
-) {
+) -> DataFusionResult<()> {
     if values.is_empty() {
-        return;
+        return Ok(());
     }
-    let all_valid = array.null_count() == 0 && matches!(ancestor, None | Some(Mask::AllTrue(_)));
+    let all_valid = ctx.all_valid();
     match state {
         ScalarAggState::SumI64 { sum, has_value } => {
             if all_valid {
                 let mut acc = *sum;
-                for &v in values {
-                    acc = acc.wrapping_add(to_i64(v));
+                for chunk in values.chunks(ARROW_FALLBACK_CANCEL_CHUNK) {
+                    check_cancelled(ctx.cancel)?;
+                    for &v in chunk {
+                        acc = acc.wrapping_add(to_i64(v));
+                    }
                 }
                 *sum = acc;
                 *has_value = true;
             } else {
                 let mut acc = *sum;
                 let mut any = *has_value;
-                for (i, &v) in values.iter().enumerate() {
-                    if row_is_valid(array, ancestor, i) {
-                        acc = acc.wrapping_add(to_i64(v));
-                        any = true;
+                for (chunk_idx, chunk) in values.chunks(ARROW_FALLBACK_CANCEL_CHUNK).enumerate() {
+                    check_cancelled(ctx.cancel)?;
+                    let base = chunk_idx * ARROW_FALLBACK_CANCEL_CHUNK;
+                    for (offset, &v) in chunk.iter().enumerate() {
+                        if row_is_valid(ctx.array, ctx.ancestor, base + offset) {
+                            acc = acc.wrapping_add(to_i64(v));
+                            any = true;
+                        }
                     }
                 }
                 *sum = acc;
@@ -740,10 +828,9 @@ fn update_signed_arrow<T: Copy>(
                 F64AccumTarget::Sum { has_value },
                 values,
                 all_valid,
-                array,
-                ancestor,
+                ctx,
                 |v| to_i64(v) as f64,
-            );
+            )?;
         }
         ScalarAggState::Avg { sum, count } => {
             update_f64_sum_arrow(
@@ -751,69 +838,66 @@ fn update_signed_arrow<T: Copy>(
                 F64AccumTarget::Avg { count },
                 values,
                 all_valid,
-                array,
-                ancestor,
+                ctx,
                 |v| to_i64(v) as f64,
-            );
+            )?;
         }
         ScalarAggState::MinI64 { value, has_value } => {
-            update_extremum_arrow(
-                value,
-                has_value,
-                values,
-                all_valid,
-                array,
-                ancestor,
-                to_i64,
-                |a, b| a < b,
-            );
+            update_extremum_arrow(value, has_value, values, all_valid, ctx, to_i64, |a, b| {
+                a < b
+            })?;
         }
         ScalarAggState::MaxI64 { value, has_value } => {
-            update_extremum_arrow(
-                value,
-                has_value,
-                values,
-                all_valid,
-                array,
-                ancestor,
-                to_i64,
-                |a, b| a > b,
-            );
+            update_extremum_arrow(value, has_value, values, all_valid, ctx, to_i64, |a, b| {
+                a > b
+            })?;
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Updates one unsigned numeric accumulator from an Arrow primitive slice.
 ///
-/// Dispatches on `state` once per batch/column rather than per element.
+/// Dispatches on `state` once per batch/column rather than per element and
+/// polls `ctx.cancel` every [`ARROW_FALLBACK_CANCEL_CHUNK`] rows.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `ctx.cancel` fires mid-span.
 fn update_unsigned_arrow<T: Copy>(
     state: &mut ScalarAggState,
     values: &[T],
-    array: &dyn Array,
-    ancestor: Option<&Mask>,
+    ctx: ArrowFallbackCtx<'_>,
     to_u64: impl Fn(T) -> u64,
-) {
+) -> DataFusionResult<()> {
     if values.is_empty() {
-        return;
+        return Ok(());
     }
-    let all_valid = array.null_count() == 0 && matches!(ancestor, None | Some(Mask::AllTrue(_)));
+    let all_valid = ctx.all_valid();
     match state {
         ScalarAggState::SumU64 { sum, has_value } => {
             if all_valid {
                 let mut acc = *sum;
-                for &v in values {
-                    acc = acc.wrapping_add(to_u64(v));
+                for chunk in values.chunks(ARROW_FALLBACK_CANCEL_CHUNK) {
+                    check_cancelled(ctx.cancel)?;
+                    for &v in chunk {
+                        acc = acc.wrapping_add(to_u64(v));
+                    }
                 }
                 *sum = acc;
                 *has_value = true;
             } else {
                 let mut acc = *sum;
                 let mut any = *has_value;
-                for (i, &v) in values.iter().enumerate() {
-                    if row_is_valid(array, ancestor, i) {
-                        acc = acc.wrapping_add(to_u64(v));
-                        any = true;
+                for (chunk_idx, chunk) in values.chunks(ARROW_FALLBACK_CANCEL_CHUNK).enumerate() {
+                    check_cancelled(ctx.cancel)?;
+                    let base = chunk_idx * ARROW_FALLBACK_CANCEL_CHUNK;
+                    for (offset, &v) in chunk.iter().enumerate() {
+                        if row_is_valid(ctx.array, ctx.ancestor, base + offset) {
+                            acc = acc.wrapping_add(to_u64(v));
+                            any = true;
+                        }
                     }
                 }
                 *sum = acc;
@@ -823,18 +907,25 @@ fn update_unsigned_arrow<T: Copy>(
         ScalarAggState::SumI64 { sum, has_value } => {
             if all_valid {
                 let mut acc = *sum;
-                for &v in values {
-                    acc = acc.wrapping_add(to_u64(v).cast_signed());
+                for chunk in values.chunks(ARROW_FALLBACK_CANCEL_CHUNK) {
+                    check_cancelled(ctx.cancel)?;
+                    for &v in chunk {
+                        acc = acc.wrapping_add(to_u64(v).cast_signed());
+                    }
                 }
                 *sum = acc;
                 *has_value = true;
             } else {
                 let mut acc = *sum;
                 let mut any = *has_value;
-                for (i, &v) in values.iter().enumerate() {
-                    if row_is_valid(array, ancestor, i) {
-                        acc = acc.wrapping_add(to_u64(v).cast_signed());
-                        any = true;
+                for (chunk_idx, chunk) in values.chunks(ARROW_FALLBACK_CANCEL_CHUNK).enumerate() {
+                    check_cancelled(ctx.cancel)?;
+                    let base = chunk_idx * ARROW_FALLBACK_CANCEL_CHUNK;
+                    for (offset, &v) in chunk.iter().enumerate() {
+                        if row_is_valid(ctx.array, ctx.ancestor, base + offset) {
+                            acc = acc.wrapping_add(to_u64(v).cast_signed());
+                            any = true;
+                        }
                     }
                 }
                 *sum = acc;
@@ -847,10 +938,9 @@ fn update_unsigned_arrow<T: Copy>(
                 F64AccumTarget::Sum { has_value },
                 values,
                 all_valid,
-                array,
-                ancestor,
+                ctx,
                 |v| to_u64(v) as f64,
-            );
+            )?;
         }
         ScalarAggState::Avg { sum, count } => {
             update_f64_sum_arrow(
@@ -858,53 +948,43 @@ fn update_unsigned_arrow<T: Copy>(
                 F64AccumTarget::Avg { count },
                 values,
                 all_valid,
-                array,
-                ancestor,
+                ctx,
                 |v| to_u64(v) as f64,
-            );
+            )?;
         }
         ScalarAggState::MinU64 { value, has_value } => {
-            update_extremum_arrow(
-                value,
-                has_value,
-                values,
-                all_valid,
-                array,
-                ancestor,
-                to_u64,
-                |a, b| a < b,
-            );
+            update_extremum_arrow(value, has_value, values, all_valid, ctx, to_u64, |a, b| {
+                a < b
+            })?;
         }
         ScalarAggState::MaxU64 { value, has_value } => {
-            update_extremum_arrow(
-                value,
-                has_value,
-                values,
-                all_valid,
-                array,
-                ancestor,
-                to_u64,
-                |a, b| a > b,
-            );
+            update_extremum_arrow(value, has_value, values, all_valid, ctx, to_u64, |a, b| {
+                a > b
+            })?;
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Updates one floating-point accumulator from an Arrow float slice.
 ///
-/// Dispatches on `state` once per batch/column rather than per element.
+/// Dispatches on `state` once per batch/column rather than per element and
+/// polls `ctx.cancel` every [`ARROW_FALLBACK_CANCEL_CHUNK`] rows.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `ctx.cancel` fires mid-span.
 fn update_float_arrow<T: Copy>(
     state: &mut ScalarAggState,
     values: &[T],
-    array: &dyn Array,
-    ancestor: Option<&Mask>,
+    ctx: ArrowFallbackCtx<'_>,
     to_f64: impl Fn(T) -> f64,
-) {
+) -> DataFusionResult<()> {
     if values.is_empty() {
-        return;
+        return Ok(());
     }
-    let all_valid = array.null_count() == 0 && matches!(ancestor, None | Some(Mask::AllTrue(_)));
+    let all_valid = ctx.all_valid();
     match state {
         ScalarAggState::SumF64 { sum, has_value } => {
             update_f64_sum_arrow(
@@ -912,10 +992,9 @@ fn update_float_arrow<T: Copy>(
                 F64AccumTarget::Sum { has_value },
                 values,
                 all_valid,
-                array,
-                ancestor,
+                ctx,
                 to_f64,
-            );
+            )?;
         }
         ScalarAggState::Avg { sum, count } => {
             update_f64_sum_arrow(
@@ -923,37 +1002,23 @@ fn update_float_arrow<T: Copy>(
                 F64AccumTarget::Avg { count },
                 values,
                 all_valid,
-                array,
-                ancestor,
+                ctx,
                 to_f64,
-            );
+            )?;
         }
         ScalarAggState::MinF64 { value, has_value } => {
-            update_extremum_arrow(
-                value,
-                has_value,
-                values,
-                all_valid,
-                array,
-                ancestor,
-                to_f64,
-                |a, b| a.total_cmp(&b).is_lt(),
-            );
+            update_extremum_arrow(value, has_value, values, all_valid, ctx, to_f64, |a, b| {
+                a.total_cmp(&b).is_lt()
+            })?;
         }
         ScalarAggState::MaxF64 { value, has_value } => {
-            update_extremum_arrow(
-                value,
-                has_value,
-                values,
-                all_valid,
-                array,
-                ancestor,
-                to_f64,
-                |a, b| a.total_cmp(&b).is_gt(),
-            );
+            update_extremum_arrow(value, has_value, values, all_valid, ctx, to_f64, |a, b| {
+                a.total_cmp(&b).is_gt()
+            })?;
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Replaces `cur` with `bytes`, pre-admitting any required capacity growth via
@@ -1000,26 +1065,34 @@ enum F64AccumTarget<'a> {
 }
 
 /// Accumulates `SumF64` or `Avg` from an Arrow primitive slice using Arrow's
-/// 4-lane tree reduction for both all-valid and nullable slices.
+/// 4-lane tree reduction for both all-valid and nullable slices while polling
+/// `ctx.cancel` every [`ARROW_FALLBACK_CANCEL_CHUNK`] rows.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `ctx.cancel` fires mid-span.
 #[inline]
 fn update_f64_sum_arrow<T: Copy>(
     sum: &mut f64,
     target: F64AccumTarget<'_>,
     values: &[T],
     all_valid: bool,
-    array: &dyn Array,
-    ancestor: Option<&Mask>,
+    ctx: ArrowFallbackCtx<'_>,
     to_f64: impl Fn(T) -> f64,
-) {
+) -> DataFusionResult<()> {
     if all_valid {
-        *sum += sum_f64_unrolled(values, to_f64);
+        *sum += sum_f64_unrolled_checked(values, ctx.cancel, to_f64)?;
         match target {
             F64AccumTarget::Sum { has_value } => *has_value = true,
             F64AccumTarget::Avg { count } => *count = count.saturating_add(values.len() as u64),
         }
     } else {
-        let (tile_sum, valid) =
-            sum_f64_unrolled_masked(values, |i| row_is_valid(array, ancestor, i), to_f64);
+        let (tile_sum, valid) = sum_f64_unrolled_masked_checked(
+            values,
+            ctx.cancel,
+            |i| row_is_valid(ctx.array, ctx.ancestor, i),
+            to_f64,
+        )?;
         if valid > 0 {
             *sum += tile_sum;
             match target {
@@ -1028,35 +1101,39 @@ fn update_f64_sum_arrow<T: Copy>(
             }
         }
     }
+    Ok(())
 }
 
 /// Accumulates a `MIN` or `MAX` scalar extremum from an Arrow primitive slice,
-/// parameterized by `is_better(candidate, current)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared inline helper eliminating 6 duplicate Min/Max Arrow branches"
-)]
+/// parameterized by `is_better(candidate, current)`, while polling `ctx.cancel`
+/// every [`ARROW_FALLBACK_CANCEL_CHUNK`] rows.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `ctx.cancel` fires mid-span.
 #[inline]
 fn update_extremum_arrow<T: Copy, V: Copy>(
     value: &mut V,
     has_value: &mut bool,
     values: &[T],
     all_valid: bool,
-    array: &dyn Array,
-    ancestor: Option<&Mask>,
+    ctx: ArrowFallbackCtx<'_>,
     convert: impl Fn(T) -> V,
     is_better: impl Fn(V, V) -> bool,
-) {
+) -> DataFusionResult<()> {
     if all_valid {
         let mut cur = if *has_value {
             *value
         } else {
             convert(values[0])
         };
-        for &v in values {
-            let x = convert(v);
-            if is_better(x, cur) {
-                cur = x;
+        for chunk in values.chunks(ARROW_FALLBACK_CANCEL_CHUNK) {
+            check_cancelled(ctx.cancel)?;
+            for &v in chunk {
+                let x = convert(v);
+                if is_better(x, cur) {
+                    cur = x;
+                }
             }
         }
         *value = cur;
@@ -1064,42 +1141,47 @@ fn update_extremum_arrow<T: Copy, V: Copy>(
     } else {
         let mut cur = *value;
         let mut any = *has_value;
-        for (i, &v) in values.iter().enumerate() {
-            if row_is_valid(array, ancestor, i) {
-                let x = convert(v);
-                if !any || is_better(x, cur) {
-                    cur = x;
-                    any = true;
+        for (chunk_idx, chunk) in values.chunks(ARROW_FALLBACK_CANCEL_CHUNK).enumerate() {
+            check_cancelled(ctx.cancel)?;
+            let base = chunk_idx * ARROW_FALLBACK_CANCEL_CHUNK;
+            for (offset, &v) in chunk.iter().enumerate() {
+                if row_is_valid(ctx.array, ctx.ancestor, base + offset) {
+                    let x = convert(v);
+                    if !any || is_better(x, cur) {
+                        cur = x;
+                        any = true;
+                    }
                 }
             }
         }
         *value = cur;
         *has_value = any;
     }
+    Ok(())
 }
 
 /// Updates one `MIN`/`MAX` byte-slice accumulator from an Arrow string/binary array.
 ///
-/// Dispatches on `state` once per batch/column rather than per element, and
-/// pre-admits any owned byte-buffer growth via `admit_growth` before
-/// reallocating.
+/// Dispatches on `state` once per batch/column rather than per element, polls
+/// `ctx.cancel` every [`ARROW_FALLBACK_CANCEL_CHUNK`] rows, and pre-admits any
+/// owned byte-buffer growth via `admit_growth` before reallocating.
 ///
 /// # Errors
 ///
-/// Propagates any [`DataFusionError::ResourcesExhausted`] returned by
+/// Returns [`DataFusionError::Execution`] if `ctx.cancel` fires mid-span, or
+/// propagates any [`DataFusionError::ResourcesExhausted`] returned by
 /// `admit_growth` without modifying accumulator capacity.
 fn update_bytes_arrow<'a>(
     state: &mut ScalarAggState,
     len: usize,
-    array: &dyn Array,
-    ancestor: Option<&Mask>,
+    ctx: ArrowFallbackCtx<'_>,
     get_bytes: impl Fn(usize) -> &'a [u8],
     admit_growth: &mut impl FnMut(usize) -> DataFusionResult<()>,
 ) -> DataFusionResult<()> {
     if len == 0 {
         return Ok(());
     }
-    let all_valid = array.null_count() == 0 && matches!(ancestor, None | Some(Mask::AllTrue(_)));
+    let all_valid = ctx.all_valid();
     let (cur, is_max) = match state {
         ScalarAggState::MinBytes(cur) => (cur, false),
         ScalarAggState::MaxBytes(cur) => (cur, true),
@@ -1113,13 +1195,17 @@ fn update_bytes_arrow<'a>(
         }
     };
     let mut best: Option<&[u8]> = None;
-    for i in 0..len {
-        if !all_valid && !row_is_valid(array, ancestor, i) {
-            continue;
-        }
-        let bytes = get_bytes(i);
-        if best.is_none_or(|b| is_better(bytes, b)) {
-            best = Some(bytes);
+    for start in (0..len).step_by(ARROW_FALLBACK_CANCEL_CHUNK) {
+        check_cancelled(ctx.cancel)?;
+        let end = (start + ARROW_FALLBACK_CANCEL_CHUNK).min(len);
+        for i in start..end {
+            if !all_valid && !row_is_valid(ctx.array, ctx.ancestor, i) {
+                continue;
+            }
+            let bytes = get_bytes(i);
+            if best.is_none_or(|b| is_better(bytes, b)) {
+                best = Some(bytes);
+            }
         }
     }
     if let Some(winner) = best
@@ -1289,7 +1375,7 @@ mod tests {
             let expected = arrow::compute::sum(&farr).expect("arrow special sum");
             let arr_ref: ArrayRef = Arc::new(farr);
             let mut st = [ScalarAggState::Avg { sum: 0.0, count: 0 }];
-            update_from_arrow_array(&mut st, &[0], &arr_ref, None, |_| Ok(()))
+            update_from_arrow_array(&mut st, &[0], &arr_ref, None, None, |_| Ok(()))
                 .expect("float special update");
             let ScalarAggState::Avg { sum, count } = st[0] else {
                 panic!("expected Avg state");
@@ -1352,6 +1438,7 @@ mod tests {
             &[0, 1],
             &nullable_f64_ref,
             None,
+            None,
             |_| Ok(()),
         )
         .expect("nullable float fallback");
@@ -1379,6 +1466,7 @@ mod tests {
             &[0, 1],
             &nan_in_null,
             Some(&mask_out_nan),
+            None,
             |_| Ok(()),
         )
         .expect("masked NaN fallback");
@@ -1430,6 +1518,7 @@ mod tests {
             &[0, 1, 2, 3],
             &arr,
             Some(&ancestor),
+            None,
             |_| Ok(()),
         )
         .expect("signed arrow update");
@@ -1476,7 +1565,7 @@ mod tests {
                 has_value: false,
             },
         ];
-        update_from_arrow_array(&mut ustates, &[0, 1, 2, 3], &uarr, None, |_| Ok(()))
+        update_from_arrow_array(&mut ustates, &[0, 1, 2, 3], &uarr, None, None, |_| Ok(()))
             .expect("unsigned arrow update");
         assert!(matches!(
             ustates[0],
@@ -1517,7 +1606,7 @@ mod tests {
                 has_value: false,
             },
         ];
-        update_from_arrow_array(&mut fstates, &[0, 1, 2], &farr, None, |_| Ok(()))
+        update_from_arrow_array(&mut fstates, &[0, 1, 2], &farr, None, None, |_| Ok(()))
             .expect("float arrow update");
         assert!(matches!(
             fstates[0],
@@ -1543,7 +1632,7 @@ mod tests {
             ScalarAggState::MinBytes(None),
             ScalarAggState::MaxBytes(None),
         ];
-        update_from_arrow_array(&mut bstates, &[0, 1], &sarr, None, |_| Ok(()))
+        update_from_arrow_array(&mut bstates, &[0, 1], &sarr, None, None, |_| Ok(()))
             .expect("bytes arrow update");
         assert!(matches!(&bstates[0], ScalarAggState::MinBytes(Some(b)) if b == b"alpha"));
         assert!(matches!(&bstates[1], ScalarAggState::MaxBytes(Some(b)) if b == b"omega"));
@@ -1572,13 +1661,14 @@ mod tests {
         let huge_min = format!("a_{}", "x".repeat(4096));
         let min_arr: ArrayRef = Arc::new(StringArray::from(vec![Some(huge_min.as_str())]));
         let mut live_min = min_res.reserved();
-        let min_err = update_from_arrow_array(&mut min_states, &[0], &min_arr, None, |extra| {
-            let next = live_min.saturating_add(extra);
-            min_res.sync_exact(next)?;
-            live_min = next;
-            Ok(())
-        })
-        .expect_err("tight 128 B pool must refuse 4 KiB MinBytes growth");
+        let min_err =
+            update_from_arrow_array(&mut min_states, &[0], &min_arr, None, None, |extra| {
+                let next = live_min.saturating_add(extra);
+                min_res.sync_exact(next)?;
+                live_min = next;
+                Ok(())
+            })
+            .expect_err("tight 128 B pool must refuse 4 KiB MinBytes growth");
         assert!(
             matches!(min_err, DataFusionError::ResourcesExhausted(_)),
             "expected ResourcesExhausted for MinBytes, got {min_err:?}"
@@ -1605,13 +1695,14 @@ mod tests {
         let huge_max = format!("z_{}", "y".repeat(4096));
         let max_arr: ArrayRef = Arc::new(StringArray::from(vec![Some(huge_max.as_str())]));
         let mut live_max = max_res.reserved();
-        let max_err = update_from_arrow_array(&mut max_states, &[0], &max_arr, None, |extra| {
-            let next = live_max.saturating_add(extra);
-            max_res.sync_exact(next)?;
-            live_max = next;
-            Ok(())
-        })
-        .expect_err("tight 128 B pool must refuse 4 KiB MaxBytes growth");
+        let max_err =
+            update_from_arrow_array(&mut max_states, &[0], &max_arr, None, None, |extra| {
+                let next = live_max.saturating_add(extra);
+                max_res.sync_exact(next)?;
+                live_max = next;
+                Ok(())
+            })
+            .expect_err("tight 128 B pool must refuse 4 KiB MaxBytes growth");
         assert!(
             matches!(max_err, DataFusionError::ResourcesExhausted(_)),
             "expected ResourcesExhausted for MaxBytes, got {max_err:?}"
@@ -1623,5 +1714,26 @@ mod tests {
         );
         drop(max_res);
         assert_eq!(max_pool.reserved(), 0);
+    }
+
+    /// Verifies that [`update_from_arrow_array`] polls the cooperative
+    /// cancellation token inside Arrow fallback loops and returns a
+    /// cancellation error promptly without scanning the remaining rows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a cancelled token does not abort the fallback update.
+    #[test]
+    fn arrow_fallback_polls_cancellation_token() {
+        let arr: ArrayRef = Arc::new(Float64Array::from(vec![1.0_f64; 16_384]));
+        let mut states = [ScalarAggState::Avg { sum: 0.0, count: 0 }];
+        let token = CancellationToken::new();
+        token.cancel();
+        let err = update_from_arrow_array(&mut states, &[0], &arr, None, Some(&token), |_| Ok(()))
+            .expect_err("cancelled token must interrupt Arrow fallback");
+        assert!(
+            err.to_string().contains("query cancelled"),
+            "unexpected error: {err}"
+        );
     }
 }

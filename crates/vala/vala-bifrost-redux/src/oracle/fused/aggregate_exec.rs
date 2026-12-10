@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::fmt::{self, Debug, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use datafusion::common::tree_node::TreeNodeRecursion;
 
@@ -28,6 +28,7 @@ use datafusion::physical_plan::{
 use futures_util::StreamExt as _;
 use futures_util::stream;
 use object_store::ObjectStore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use vortex::array::VortexSessionExecute as _;
 use vortex_datafusion::VortexSource;
@@ -65,6 +66,10 @@ pub(crate) struct FusedScalarAggregateExec {
     /// `MetricsCollector` and leader `rewrite_distributed_plan_with_metrics`
     /// observe the exact node count of the serialized stage plan.
     metric_topology_child: Option<Arc<dyn ExecutionPlan>>,
+    /// Execution-wide worker-concurrency gate shared across `Partial`
+    /// partitions when `active_partitions > target_partitions`, preventing
+    /// `P x W` nested worker multiplication.
+    partial_worker_sem: Arc<OnceLock<Arc<Semaphore>>>,
 }
 
 impl FusedScalarAggregateExec {
@@ -86,6 +91,7 @@ impl FusedScalarAggregateExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: None,
+            partial_worker_sem: Arc::new(OnceLock::new()),
         }
     }
 
@@ -126,6 +132,7 @@ impl FusedScalarAggregateExec {
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
+            partial_worker_sem: Arc::new(OnceLock::new()),
         })
     }
 }
@@ -195,6 +202,7 @@ impl ExecutionPlan for FusedScalarAggregateExec {
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child,
+            partial_worker_sem: Arc::new(OnceLock::new()),
         }))
     }
 
@@ -204,6 +212,7 @@ impl ExecutionPlan for FusedScalarAggregateExec {
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
+            partial_worker_sem: Arc::new(OnceLock::new()),
         }))
     }
 
@@ -228,6 +237,7 @@ impl ExecutionPlan for FusedScalarAggregateExec {
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let partition_filter =
             (spec.output_mode == AggregateOutputMode::Partial).then_some(partition);
+        let partial_worker_sem = Arc::clone(&self.partial_worker_sem);
 
         // Allocate work-diagnostic counters ONLY when explicitly opted in via
         // `WYRD_ORACLE_WORK_DIAGNOSTICS=1` (or scoped test capture).
@@ -240,7 +250,14 @@ impl ExecutionPlan for FusedScalarAggregateExec {
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
-            let batch = execute_scalar_scan(spec, context, partition_filter, work_diag).await?;
+            let batch = execute_scalar_scan(
+                spec,
+                context,
+                partition_filter,
+                partial_worker_sem,
+                work_diag,
+            )
+            .await?;
             baseline.record_output(batch.num_rows());
             Ok(batch)
         };
@@ -279,12 +296,108 @@ struct ScalarWorkerShared {
     object_store: Arc<dyn ObjectStore>,
     /// Work-stealing morsel scheduler shared across all workers.
     scheduler: Arc<MorselScheduler>,
-    /// Optional attempt cancellation token.
-    cancel: Option<CancellationToken>,
+    /// Execution-local child cancellation token (cancelled on outer attempt
+    /// cancellation, sibling worker failure, or coordinator stream drop).
+    cancel: CancellationToken,
     /// Optional work-diagnostic counters.
     work_diag: Option<WorkDiagnosticCounts>,
     /// Query-owned DataFusion memory pool.
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+}
+
+/// RAII guard that cancels an execution-local [`CancellationToken`] when the
+/// coordinator future exits or is dropped, ensuring spawned workers observe
+/// cancellation inside synchronous CPU loops immediately.
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Computes `(worker_budget, needs_cross_partition_gate)` for one execution of
+/// [`FusedScalarAggregateExec`] so `Partial` partitions share one
+/// execution-wide worker budget `target_partitions` instead of multiplying
+/// `P x W` nested workers.
+///
+/// When `active_partitions <= target_partitions`, distributes `target_partitions`
+/// evenly across the non-empty file groups (their budgets sum to
+/// `target_partitions`). When `active_partitions > target_partitions`, assigns
+/// `1` worker per partition and enables the shared execution-wide semaphore so
+/// at most `target_partitions` workers run concurrently.
+fn resolve_worker_budget(
+    spec: &FusedScalarSpec,
+    partition_filter: Option<usize>,
+    target_partitions: usize,
+) -> (usize, bool) {
+    let Some(target_group) = partition_filter else {
+        return (target_partitions, false);
+    };
+    let mut active_partitions = 0_usize;
+    let mut active_ordinal = 0_usize;
+    for (idx, fg) in spec.file_scan_config.file_groups.iter().enumerate() {
+        if !fg.files().is_empty() {
+            if idx == target_group {
+                active_ordinal = active_partitions;
+            }
+            active_partitions += 1;
+        }
+    }
+    let active = active_partitions.max(1);
+    if active > target_partitions {
+        return (1, true);
+    }
+    let base = target_partitions / active;
+    let extra = usize::from(active_ordinal < target_partitions % active);
+    (base + extra, false)
+}
+
+/// Acquires one permit from the execution-wide `Partial` worker semaphore while
+/// honoring `cancel`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` fires before a permit is
+/// granted or if the semaphore is closed.
+async fn acquire_partial_worker_permit(
+    sem_slot: &OnceLock<Arc<Semaphore>>,
+    target_partitions: usize,
+    cancel: &CancellationToken,
+) -> DataFusionResult<OwnedSemaphorePermit> {
+    let sem = Arc::clone(sem_slot.get_or_init(|| Arc::new(Semaphore::new(target_partitions))));
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(DataFusionError::Execution("query cancelled".to_owned())),
+        res = sem.acquire_owned() => res.map_err(|_| {
+            DataFusionError::Execution("FusedScalarAggregateExec worker gate closed".to_owned())
+        }),
+    }
+}
+
+/// Pre-admits the exact initial accumulator reservation against `pool` BEFORE
+/// constructing an empty [`ScalarAggAccumulator`] and emits the empty-input
+/// single-row scalar result batch.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `pool` cannot admit the
+/// initial accumulator state vector, or any Arrow emission error.
+fn emit_empty_scalar_batch(
+    spec: &FusedScalarSpec,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> DataFusionResult<arrow::record_batch::RecordBatch> {
+    let initial_acc_bytes = spec.aggs.len().saturating_mul(size_of::<ScalarAggState>());
+    let mut empty_reservation = FusedReservation::new("FusedScalarAggregateExec[empty]", pool);
+    empty_reservation.sync_exact(initial_acc_bytes)?;
+    let empty_acc = ScalarAggAccumulator::new(&spec.aggs);
+    empty_reservation.sync_exact(empty_acc.allocated_bytes())?;
+    emit_scalar_batch(
+        &spec.output_schema,
+        &spec.aggs,
+        spec.output_mode,
+        empty_acc.states(),
+    )
 }
 
 /// Scans one [`Morsel`] into the caller's worker-local accumulator and scratch,
@@ -368,11 +481,7 @@ async fn run_scalar_worker(
     first_morsel: Morsel,
     shared: Arc<ScalarWorkerShared>,
 ) -> DataFusionResult<(ScalarAggAccumulator, FusedReservation)> {
-    if shared
-        .cancel
-        .as_ref()
-        .is_some_and(CancellationToken::is_cancelled)
-    {
+    if shared.cancel.is_cancelled() {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
 
@@ -404,7 +513,7 @@ async fn run_scalar_worker(
         scratch: &mut scratch,
         reservation: &mut reservation,
         ctx: &mut ctx,
-        cancel: shared.cancel.as_ref(),
+        cancel: Some(&shared.cancel),
         work_diag: shared.work_diag.as_ref(),
     };
 
@@ -425,24 +534,31 @@ async fn run_scalar_worker(
     Ok((acc, reservation))
 }
 
-/// Aborts all remaining tasks in `join_set` and awaits their exit so every
-/// worker-owned [`FusedReservation`] settles to zero before the coordinator
-/// returns an error or cancellation.
-async fn abort_and_drain<T: 'static>(join_set: &mut tokio::task::JoinSet<T>) {
+/// Signals `exec_cancel` immediately so sibling workers exit synchronous CPU
+/// loops promptly, then aborts all remaining tasks in `join_set` and awaits
+/// their exit so every worker-owned [`FusedReservation`] settles to zero
+/// before the coordinator returns an error or cancellation.
+async fn abort_and_drain<T: 'static>(
+    exec_cancel: &CancellationToken,
+    join_set: &mut tokio::task::JoinSet<T>,
+) {
+    exec_cancel.cancel();
     join_set.abort_all();
     while join_set.join_next().await.is_some() {}
 }
 
 /// Runs the scalar scan across bounded parallel [`MorselScheduler`] +
 /// [`tokio::task::JoinSet`] workers (restricted to `partition_filter`'s file
-/// group in `Partial` mode) and emits the single-row result
-/// [`arrow::record_batch::RecordBatch`].
+/// group in `Partial` mode, sharing one execution-wide `target_partitions`
+/// worker budget across all `Partial` partitions) and emits the single-row
+/// result [`arrow::record_batch::RecordBatch`].
 ///
-/// Collects all bounded seed morsels (`W = target_partitions.max(1).min(morsels.len())`)
+/// Collects all bounded seed morsels (`W = worker_budget.min(morsels.len())`)
 /// before spawning any worker so early workers cannot steal sibling seeds and
-/// shrink effective parallelism. Aborts and drains all sibling workers on any
-/// error or cancellation before returning so all governed memory reservations
-/// settle deterministically to zero.
+/// shrink effective parallelism. Signals an execution-local child
+/// [`CancellationToken`] before aborting and draining all sibling workers on
+/// any error, cancellation, or drop so CPU loops exit promptly and all governed
+/// memory reservations settle deterministically to zero.
 ///
 /// # Errors
 ///
@@ -453,6 +569,7 @@ async fn execute_scalar_scan(
     spec: Arc<FusedScalarSpec>,
     context: Arc<TaskContext>,
     partition_filter: Option<usize>,
+    partial_worker_sem: Arc<OnceLock<Arc<Semaphore>>>,
     work_diag: Option<WorkDiagnosticCounts>,
 ) -> DataFusionResult<arrow::record_batch::RecordBatch> {
     let pool = Arc::clone(context.memory_pool());
@@ -466,10 +583,12 @@ async fn execute_scalar_scan(
         Some(Arc::clone(&pool)),
     );
 
-    if attempt_cancel
+    let exec_cancel = attempt_cancel
         .as_ref()
-        .is_some_and(CancellationToken::is_cancelled)
-    {
+        .map_or_else(CancellationToken::new, CancellationToken::child_token);
+    let _cancel_guard = CancelOnDrop(exec_cancel.clone());
+
+    if exec_cancel.is_cancelled() {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
 
@@ -480,15 +599,7 @@ async fn execute_scalar_scan(
         .any(|fg| !fg.files().is_empty());
 
     if !has_files {
-        let empty_acc = ScalarAggAccumulator::new(&spec.aggs);
-        let mut empty_reservation = FusedReservation::new("FusedScalarAggregateExec[empty]", &pool);
-        empty_reservation.sync_exact(empty_acc.allocated_bytes())?;
-        return emit_scalar_batch(
-            &spec.output_schema,
-            &spec.aggs,
-            spec.output_mode,
-            empty_acc.states(),
-        );
+        return emit_empty_scalar_batch(&spec, &pool);
     }
 
     let object_store = context
@@ -496,16 +607,24 @@ async fn execute_scalar_scan(
         .object_store(&spec.file_scan_config.object_store_url)?;
 
     let target_partitions = context.session_config().target_partitions().max(1);
-    let scheduler = Arc::new(MorselScheduler::new(
-        scoped_config.as_ref(),
-        target_partitions,
-    ));
+    let (worker_budget, needs_partial_gate) =
+        resolve_worker_budget(&spec, partition_filter, target_partitions);
+    let _partial_permit = if needs_partial_gate {
+        Some(
+            acquire_partial_worker_permit(&partial_worker_sem, target_partitions, &exec_cancel)
+                .await?,
+        )
+    } else {
+        None
+    };
 
-    // Collect all bounded seed morsels (`W = target_partitions.max(1).min(morsels.len())`)
+    let scheduler = Arc::new(MorselScheduler::new(scoped_config.as_ref(), worker_budget));
+
+    // Collect all bounded seed morsels (`W = worker_budget.min(morsels.len())`)
     // BEFORE spawning any worker so fast workers cannot steal seeds and reduce
     // effective parallelism below `W`.
-    let mut seed_morsels = Vec::with_capacity(target_partitions);
-    for worker_idx in 0..target_partitions {
+    let mut seed_morsels = Vec::with_capacity(worker_budget);
+    for worker_idx in 0..worker_budget {
         let Some(first_morsel) = scheduler.next_for_worker(worker_idx) else {
             break;
         };
@@ -516,7 +635,7 @@ async fn execute_scalar_scan(
         spec: Arc::clone(&spec),
         object_store,
         scheduler,
-        cancel: attempt_cancel.clone(),
+        cancel: exec_cancel.clone(),
         work_diag,
         pool: Arc::clone(&pool),
     });
@@ -534,16 +653,13 @@ async fn execute_scalar_scan(
     let mut final_reservation: Option<FusedReservation> = None;
 
     loop {
-        let next_joined = match &attempt_cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    abort_and_drain(&mut join_set).await;
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                joined = join_set.join_next() => joined,
-            },
-            None => join_set.join_next().await,
+        let next_joined = tokio::select! {
+            biased;
+            () = exec_cancel.cancelled() => {
+                abort_and_drain(&exec_cancel, &mut join_set).await;
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            joined = join_set.join_next() => joined,
         };
         let Some(joined) = next_joined else {
             break;
@@ -551,11 +667,11 @@ async fn execute_scalar_scan(
         let (partial, partial_reservation) = match joined {
             Ok(Ok(res)) => res,
             Ok(Err(err)) => {
-                abort_and_drain(&mut join_set).await;
+                abort_and_drain(&exec_cancel, &mut join_set).await;
                 return Err(err);
             }
             Err(join_err) => {
-                abort_and_drain(&mut join_set).await;
+                abort_and_drain(&exec_cancel, &mut join_set).await;
                 return Err(DataFusionError::Execution(format!(
                     "FusedScalarAggregateExec worker join error: {join_err}"
                 )));
@@ -569,14 +685,14 @@ async fn execute_scalar_scan(
             if let Err(err) = dst_res.sync_exact(merge_budget) {
                 drop(partial);
                 drop(partial_reservation);
-                abort_and_drain(&mut join_set).await;
+                abort_and_drain(&exec_cancel, &mut join_set).await;
                 return Err(err);
             }
             dst.merge_from(&partial);
             drop(partial);
             drop(partial_reservation);
             if let Err(err) = dst_res.sync_exact(dst.allocated_bytes()) {
-                abort_and_drain(&mut join_set).await;
+                abort_and_drain(&exec_cancel, &mut join_set).await;
                 return Err(err);
             }
         } else {
@@ -593,15 +709,7 @@ async fn execute_scalar_scan(
             acc.states(),
         )
     } else {
-        let empty_acc = ScalarAggAccumulator::new(&spec.aggs);
-        let mut empty_reservation = FusedReservation::new("FusedScalarAggregateExec[empty]", &pool);
-        empty_reservation.sync_exact(empty_acc.allocated_bytes())?;
-        emit_scalar_batch(
-            &spec.output_schema,
-            &spec.aggs,
-            spec.output_mode,
-            empty_acc.states(),
-        )
+        emit_empty_scalar_batch(&spec, &pool)
     }
 }
 
@@ -1522,5 +1630,104 @@ mod tests {
             0,
             "abort-and-drain must settle live sibling reservation to 0"
         );
+    }
+
+    /// Verifies that `Partial` mode shares one execution-wide worker budget
+    /// (`target_partitions`) across partitions rather than multiplying `P x W`,
+    /// and that empty-input execution pre-admits accumulator bytes before
+    /// constructing `ScalarAggAccumulator`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if concurrent active reads exceed `target_partitions` or if
+    /// empty-input pre-admission fails to refuse under a 1-byte pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn partial_mode_shares_worker_budget_and_empty_input_pre_admits() {
+        let tenant = DataTenantId::new_v7();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "wyrd_ingested_at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("val", DataType::Int8, false),
+        ]));
+        let backing = Arc::new(InMemory::new());
+
+        // 4 file groups (4 Partial partitions), 2 files per group, target_partitions = 2.
+        // Without a shared budget, 4 partitions x 2 workers = 8 concurrent workers.
+        // With the shared execution-wide semaphore, peak active must stay <= 2.
+        let mut groups = Vec::new();
+        for g in 0..4_usize {
+            let mut g_files = Vec::new();
+            for f in 0..2_usize {
+                let (raw, _, _, _) = make_test_vortex_bytes(tenant, &schema, 1, 512);
+                let path = format!("tenant/budget_g{g}_f{f}.vortex");
+                backing
+                    .put(&ObjectPath::from(path.as_str()), raw.clone().into())
+                    .await
+                    .expect("put file");
+                g_files.push(PartitionedFile::new(path, raw.len() as u64));
+            }
+            groups.push(FileGroup::new(g_files));
+        }
+
+        let store = Arc::new(ControlledObjectStore::with_overlap_barrier(
+            Arc::clone(&backing) as Arc<dyn ObjectStore>,
+            1,
+        ));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let runtime_env = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .expect("runtime env"),
+        );
+        runtime_env.register_object_store(
+            ObjectStoreUrl::parse("memory://scalar-test")
+                .expect("url")
+                .as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_target_partitions(2))
+                .with_runtime(runtime_env),
+        );
+        let exec = build_scalar_exec(Arc::clone(&schema), groups, AggregateOutputMode::Partial);
+        let batches = collect(exec as Arc<dyn ExecutionPlan>, task_ctx)
+            .await
+            .expect("partial collect");
+        assert_eq!(batches.len(), 4);
+        assert!(
+            store.peak_active() <= 2,
+            "Partial mode must not exceed target_partitions=2 concurrent workers, observed peak_active={}",
+            store.peak_active()
+        );
+        assert_eq!(pool.reserved(), 0);
+
+        // Empty-input pre-admission must refuse before constructing ScalarAggAccumulator
+        // under a 1-byte pool and settle to 0.
+        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+        let tiny_env = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&tiny_pool))
+                .build()
+                .expect("tiny runtime env"),
+        );
+        let tiny_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_target_partitions(1))
+                .with_runtime(tiny_env),
+        );
+        let empty_exec = build_scalar_exec(schema, vec![], AggregateOutputMode::Single);
+        let err = collect(empty_exec as Arc<dyn ExecutionPlan>, tiny_ctx)
+            .await
+            .expect_err("1-byte pool must refuse empty-input accumulator pre-admission");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        assert_eq!(tiny_pool.reserved(), 0);
     }
 }

@@ -79,7 +79,8 @@ use vortex::array::{
 };
 use vortex::buffer::Buffer;
 use vortex::encodings::fastlanes::{
-    FL_CHUNK_SIZE, FastLanesChunkUnpack, PreparedPrimitive, PrimitiveTileScratch, TileValidity,
+    BitPackedArrayExt as _, FL_CHUNK_SIZE, FastLanesChunkUnpack, FoRArraySlotsExt as _,
+    PreparedPrimitive, PrimitiveTileScratch, TileValidity,
 };
 use vortex::mask::Mask;
 use vortex::scan::selection::Selection;
@@ -150,7 +151,9 @@ fn prepared_primitive_aux_bytes_from_mask<T: FastLanesChunkUnpack>(
 }
 
 /// Shared implementation estimating auxiliary heap bytes allocated by
-/// [`PreparedPrimitive::try_new`].
+/// [`PreparedPrimitive::try_new`], including validity masks, per-chunk offsets,
+/// `BitPacked` transient block offsets and materialized patch buffers, and RLE
+/// child buffers.
 fn prepared_primitive_aux_bytes_inner<T: FastLanesChunkUnpack>(
     array: &VortexArrayRef,
     ancestor_nullable: bool,
@@ -170,8 +173,28 @@ fn prepared_primitive_aux_bytes_inner<T: FastLanesChunkUnpack>(
         .saturating_mul(size_of::<u64>());
     bytes = bytes.saturating_add(chunk_meta_bytes);
     let mut inner = array.clone();
-    while let Some(sliced) = inner.as_opt::<Slice>() {
-        inner = sliced.child().clone();
+    loop {
+        if let Some(sliced) = inner.as_opt::<Slice>() {
+            inner = sliced.child().clone();
+        } else if let Some(for_arr) = inner.as_opt::<vortex::encodings::fastlanes::FoR>() {
+            inner = for_arr.encoded().clone();
+        } else {
+            break;
+        }
+    }
+    if let Some(bp) = inner.as_opt::<vortex::encodings::fastlanes::BitPacked>() {
+        // Account for transient decoded block offsets + widened u64 offsets +
+        // per-block bit widths inside `PreparedBitWidths::try_new`, plus
+        // materialized patch indices (`u64`) and values (`T`).
+        let bp_blocks = inner.len().div_ceil(FL_CHUNK_SIZE);
+        let bp_meta_bytes = bp_blocks.saturating_mul(size_of::<u64>().saturating_mul(2) + 1);
+        bytes = bytes.saturating_add(bp_meta_bytes);
+        if let Some(patches) = bp.patches() {
+            let patch_bytes = patches
+                .num_patches()
+                .saturating_mul(size_of::<u64>().saturating_add(size_of::<T>()));
+            bytes = bytes.saturating_add(patch_bytes);
+        }
     }
     if inner
         .as_opt::<vortex::encodings::fastlanes::RLE>()
@@ -255,7 +278,10 @@ struct ProbeFlightGuard<'a> {
     gate: Arc<ProbeFlightGate>,
 }
 
+/// Removes the in-flight entry from [`SharedProbeDictCache`] and wakes all
+/// waiting peer workers on scope exit (both success and error paths).
 impl Drop for ProbeFlightGuard<'_> {
+    /// Cleans up the in-flight gate registration and signals waiting workers.
     fn drop(&mut self) {
         {
             let mut guard = self
@@ -407,29 +433,35 @@ impl SharedProbeDictCache {
                     let values = if let Some(retained) = retained_opt {
                         reservation.try_grow(validity_est)?;
                         Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(retained))
-                    } else if let Some(cache) = &self.onpair_cache {
-                        reservation.try_grow(validity_est)?;
-                        cache.get_or_decode_varbinview_with_context(
-                            source_values,
-                            ctx,
-                            None,
-                            self.cancellation.as_ref(),
-                        )?
                     } else {
-                        // Pre-admit estimated VarBinView views + payload + validity BEFORE decoding.
+                        // Pre-admit conservative decoded upper bound BEFORE invoking
+                        // cache fallback or Vortex decoding (16 B/entry views +
+                        // up to 8x FSST/string expansion + validity mask), then
+                        // reconcile to exact retained bytes below.
                         let est_bytes = source_values
                             .len()
                             .saturating_mul(16)
                             .saturating_add(
-                                usize::try_from(source_values.nbytes()).unwrap_or(usize::MAX),
+                                usize::try_from(source_values.nbytes())
+                                    .unwrap_or(usize::MAX)
+                                    .saturating_mul(8),
                             )
                             .saturating_add(validity_est);
                         reservation.try_grow(est_bytes)?;
-                        let decoded = source_values
-                            .clone()
-                            .execute::<VarBinViewArray>(ctx)
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                        Arc::new(CachedDecodedVarBinView::new_uncached(decoded))
+                        if let Some(cache) = &self.onpair_cache {
+                            cache.get_or_decode_varbinview_with_context(
+                                source_values,
+                                ctx,
+                                None,
+                                self.cancellation.as_ref(),
+                            )?
+                        } else {
+                            let decoded = source_values
+                                .clone()
+                                .execute::<VarBinViewArray>(ctx)
+                                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                            Arc::new(CachedDecodedVarBinView::new_uncached(decoded))
+                        }
                     };
 
                     let validity = values.validity_mask(ctx)?;
@@ -2072,6 +2104,16 @@ fn exact_sort_view_out_of_line_bytes(winners: &[HeapEntry], sort_pos: usize) -> 
         .sum()
 }
 
+/// Computes the exact fixed out-of-line block size (at least 16 KiB when
+/// non-empty) used to pre-admit and configure Arrow byte-view builders.
+pub(super) fn view_builder_ool_block_bytes(out_of_line_bytes: usize) -> usize {
+    if out_of_line_bytes == 0 {
+        0
+    } else {
+        out_of_line_bytes.next_power_of_two().max(16 * 1024)
+    }
+}
+
 /// Estimates exact per-column Arrow output builder bytes for direct emission
 /// from `winners` before allocating the builders (including repeated projected
 /// columns, offsets, validity bitmaps, and view buffers).
@@ -2102,7 +2144,7 @@ fn estimate_direct_emit_bytes(
             }
             DataType::Utf8View | DataType::BinaryView => {
                 let ool = exact_sort_view_out_of_line_bytes(winners, sort_pos);
-                let ool_block = if ool > 0 { ool.max(8 * 1024) } else { 0 };
+                let ool_block = view_builder_ool_block_bytes(ool);
                 n.saturating_mul(16)
                     .saturating_add(ool_block)
                     .saturating_add(validity_bytes)
@@ -3374,24 +3416,34 @@ fn extract_row_indices<'a>(
         ));
     }
 
-    let need_valid_cap = matches!(col, VortexColumn::PackedPrimitive { .. })
-        .then_some(len)
-        .unwrap_or(0);
+    let is_packed = matches!(col, VortexColumn::PackedPrimitive { .. });
+    let need_valid_cap = if is_packed { len } else { 0 };
     let target_buf_cap = buf.capacity().max(len);
     let target_valid_cap = valid_buf.capacity().max(need_valid_cap);
+    // For PackedPrimitive, `resolve_u64_segment` materializes a transient
+    // `PrimitiveArray` (`len * size_of::<u64>()`) simultaneously with `buf`.
+    let transient_decode_bytes = if is_packed {
+        len.saturating_mul(size_of::<u64>())
+    } else {
+        0
+    };
     let buf_bytes = target_buf_cap
         .saturating_mul(size_of::<u64>())
         .saturating_add(target_valid_cap);
-    tracked.sync(base_bytes.saturating_add(buf_bytes))?;
+    tracked.sync(
+        base_bytes
+            .saturating_add(buf_bytes)
+            .saturating_add(transient_decode_bytes),
+    )?;
 
     buf.clear();
     if buf.capacity() < len {
-        buf.reserve(len - buf.capacity());
+        buf.reserve_exact(len.saturating_sub(buf.len()));
     }
-    if let VortexColumn::PackedPrimitive { .. } = col {
+    if is_packed {
         valid_buf.clear();
         if valid_buf.capacity() < len {
-            valid_buf.reserve(len - valid_buf.capacity());
+            valid_buf.reserve_exact(len.saturating_sub(valid_buf.len()));
         }
         let has_nulls =
             resolve_u64_segment(col, len, &mut resolver.prim_cache, ctx, buf, valid_buf)?;
@@ -3412,6 +3464,9 @@ fn extract_row_indices<'a>(
         .capacity()
         .saturating_mul(size_of::<u64>())
         .saturating_add(valid_buf.capacity());
+    if transient_decode_bytes > 0 {
+        tracked.sync(base_bytes.saturating_add(live_buf_bytes))?;
+    }
     Ok((buf.as_slice(), live_buf_bytes))
 }
 
@@ -3659,7 +3714,18 @@ fn build_array_from_sort_vals(
             let data_bytes = exact_sort_varlen_bytes(winners, sort_pos);
             emit_utf8!(LargeStringBuilder::with_capacity(n, data_bytes))
         }
-        DataType::Utf8View => emit_utf8!(StringViewBuilder::with_capacity(n)),
+        DataType::Utf8View => {
+            let ool_block =
+                view_builder_ool_block_bytes(exact_sort_view_out_of_line_bytes(winners, sort_pos));
+            let builder = if let Ok(bs) = u32::try_from(ool_block)
+                && bs > 0
+            {
+                StringViewBuilder::with_capacity(n).with_fixed_block_size(bs)
+            } else {
+                StringViewBuilder::with_capacity(n)
+            };
+            emit_utf8!(builder)
+        }
         DataType::Binary => {
             let data_bytes = exact_sort_varlen_bytes(winners, sort_pos);
             emit_bin!(BinaryBuilder::with_capacity(n, data_bytes))
@@ -3668,7 +3734,18 @@ fn build_array_from_sort_vals(
             let data_bytes = exact_sort_varlen_bytes(winners, sort_pos);
             emit_bin!(LargeBinaryBuilder::with_capacity(n, data_bytes))
         }
-        DataType::BinaryView => emit_bin!(BinaryViewBuilder::with_capacity(n)),
+        DataType::BinaryView => {
+            let ool_block =
+                view_builder_ool_block_bytes(exact_sort_view_out_of_line_bytes(winners, sort_pos));
+            let builder = if let Ok(bs) = u32::try_from(ool_block)
+                && bs > 0
+            {
+                BinaryViewBuilder::with_capacity(n).with_fixed_block_size(bs)
+            } else {
+                BinaryViewBuilder::with_capacity(n)
+            };
+            emit_bin!(builder)
+        }
         other => Err(DataFusionError::Execution(format!(
             "unsupported direct-emit sort data type: {other:?}"
         ))),
@@ -5426,7 +5503,7 @@ mod tests {
     /// gate), settling `MemoryPool::reserved()` to `0` in every case.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn top_k_scan_live_boundary_oom_and_in_flight_cancellation_settle_to_zero() {
-        use super::super::test_support::ControlledObjectStore;
+        use super::super::test_support::{ControlledObjectStore, PeakTrackingPool};
         use vortex::arrow::ArrowSessionExt as _;
         use vortex::file::WriteOptionsSessionExt as _;
 
@@ -5478,16 +5555,31 @@ mod tests {
                 .expect("shutdown");
         }
 
-        // 1. Live boundary OOM: Phase 1 failure (64 B) AND Phase 2 payload-gather
-        // failure (pool admits Phase 1 narrow Int64 scan + heap, refuses Phase 2
-        // 16 x 8 KiB payload gather), settling to 0 B in both cases.
-        for (label, pool_bytes) in [
-            ("phase1_64b", 64_usize),
-            ("phase2_boundary_48kib", 48 * 1024),
+        // 1. Live boundary OOM:
+        // - Phase 1 worker OOM: sort on 4 KiB `payload_a` with a pool large
+        //   enough to admit global heap init (~1.4 KiB) and spawn workers, but
+        //   too tight to hold 16 x 4 KiB string candidates in Phase 1 worker heaps.
+        // - Phase 2 payload-gather OOM: sort on narrow `Int64` `event_time` with
+        //   a pool that completes Phase 1 completely (narrow scan + heap) and
+        //   fails specifically inside `VortexTopKScanExec[phase2_fetch]`.
+        for (label, sql, pool_bytes, expected_consumer) in [
+            (
+                "phase1_worker_heap_growth",
+                "SELECT event_time, payload_a, payload_b FROM t ORDER BY payload_a ASC LIMIT 16",
+                16 * 1024_usize,
+                "VortexTopKScanExec[phase1_worker]",
+            ),
+            (
+                "phase2_payload_gather",
+                "SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 16",
+                48 * 1024_usize,
+                "VortexTopKScanExec[phase2_fetch]",
+            ),
         ] {
-            let pool: Arc<dyn MemoryPool> = Arc::new(
+            let peak_pool = Arc::new(PeakTrackingPool::new(Arc::new(
                 datafusion::execution::memory_pool::GreedyMemoryPool::new(pool_bytes),
-            );
+            )));
+            let pool: Arc<dyn MemoryPool> = Arc::clone(&peak_pool) as Arc<dyn MemoryPool>;
             let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
                 .with_memory_pool(Arc::clone(&pool))
                 .build_arc()
@@ -5518,7 +5610,7 @@ mod tests {
             ctx.register_table("t", table).expect("register");
 
             let plan = ctx
-                .sql("SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 16")
+                .sql(sql)
                 .await
                 .expect("sql")
                 .create_physical_plan()
@@ -5532,8 +5624,17 @@ mod tests {
 
             let res = collect(fused, ctx.task_ctx()).await;
             assert!(
-                res.is_err(),
-                "{label}: tight {pool_bytes}-byte pool must reject VortexTopKScanExec"
+                matches!(
+                    res,
+                    Err(DataFusionError::ResourcesExhausted(ref msg))
+                        if msg.contains(expected_consumer)
+                ),
+                "{label}: expected ResourcesExhausted from {expected_consumer}, got {res:?}"
+            );
+            assert!(
+                peak_pool.peak_reserved() > 17 * size_of::<HeapEntry>(),
+                "{label}: peak reservation must exceed global heap init (proving live worker/phase2 execution), got {}",
+                peak_pool.peak_reserved()
             );
             assert_eq!(
                 pool.reserved(),
@@ -5660,7 +5761,13 @@ mod tests {
         let dict_vals: Vec<String> = (0..128)
             .map(|i| format!("dict_entry_{i:04}_{}", "a".repeat(64)))
             .collect();
-        let arr = vortex::array::arrays::VarBinViewArray::from_iter_str(dict_vals).into_array();
+        // Use `VarBinArray` (not `VarBinViewArray`) so `get_str_dict` genuinely
+        // decodes into a newly allocated `VarBinViewArray` and charges it.
+        let arr = vortex::array::arrays::VarBinArray::from_iter(
+            dict_vals.iter().map(|s| Some(s.as_str())),
+            vortex::dtype::DType::Utf8(vortex::dtype::Nullability::NonNullable),
+        )
+        .into_array();
 
         let entry = resolver.get_str_dict(&arr, &mut ctx).expect("decode dict");
         assert_eq!(

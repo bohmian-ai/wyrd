@@ -71,6 +71,7 @@ use super::distinct_exec::scan_batch_to_record_batch;
 use super::memory::FusedReservation;
 use super::top_k_scan::{
     SharedProbeDictCache, SpanProbeDictResolver, check_cancelled, prepared_primitive_aux_bytes,
+    view_builder_ool_block_bytes,
 };
 use super::two_pass_exec::{CompositeKeyVal, TwoPassOutputCol, extract_composite_key_val};
 use super::unordered_limit::record_unordered_limit_locked_groups;
@@ -803,7 +804,7 @@ fn estimate_unordered_limit_output_bytes(
                     }
                     DataType::Utf8View | DataType::BinaryView => {
                         let ool = exact_group_view_out_of_line_bytes(rows, *pos);
-                        let ool_block = if ool > 0 { ool.max(8 * 1024) } else { 0 };
+                        let ool_block = view_builder_ool_block_bytes(ool);
                         n.saturating_mul(16)
                             .saturating_add(ool_block)
                             .saturating_add(validity_bytes)
@@ -833,6 +834,8 @@ fn emit_unordered_key_column(
     pos: usize,
 ) -> DataFusionResult<ArrayRef> {
     let n = rows.len();
+    /// Appends signed integer or temporal `CompositeKeyVal::Int64` keys into a
+    /// pre-sized Arrow primitive builder.
     macro_rules! emit_signed {
         ($builder:expr, $conv:expr) => {{
             let mut b = $builder;
@@ -850,6 +853,8 @@ fn emit_unordered_key_column(
             Ok(Arc::new(b.finish()))
         }};
     }
+    /// Appends unsigned integer `CompositeKeyVal::UInt64` keys into a
+    /// pre-sized Arrow primitive builder.
     macro_rules! emit_unsigned {
         ($builder:expr, $conv:expr) => {{
             let mut b = $builder;
@@ -899,7 +904,15 @@ fn emit_unordered_key_column(
             Ok(Arc::new(b.finish()))
         }
         DataType::Utf8View => {
-            let mut b = StringViewBuilder::with_capacity(n);
+            let ool_block =
+                view_builder_ool_block_bytes(exact_group_view_out_of_line_bytes(rows, pos));
+            let mut b = if let Ok(bs) = u32::try_from(ool_block)
+                && bs > 0
+            {
+                StringViewBuilder::with_capacity(n).with_fixed_block_size(bs)
+            } else {
+                StringViewBuilder::with_capacity(n)
+            };
             for (k, _) in rows {
                 match &k[pos] {
                     CompositeKeyVal::Str(s) => b.append_value(s),
@@ -944,7 +957,15 @@ fn emit_unordered_key_column(
             Ok(Arc::new(b.finish()))
         }
         DataType::BinaryView => {
-            let mut b = BinaryViewBuilder::with_capacity(n);
+            let ool_block =
+                view_builder_ool_block_bytes(exact_group_view_out_of_line_bytes(rows, pos));
+            let mut b = if let Ok(bs) = u32::try_from(ool_block)
+                && bs > 0
+            {
+                BinaryViewBuilder::with_capacity(n).with_fixed_block_size(bs)
+            } else {
+                BinaryViewBuilder::with_capacity(n)
+            };
             for (k, _) in rows {
                 match &k[pos] {
                     CompositeKeyVal::Bytes(v) => b.append_value(v),

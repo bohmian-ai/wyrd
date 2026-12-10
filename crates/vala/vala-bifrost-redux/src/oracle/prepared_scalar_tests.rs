@@ -2400,12 +2400,23 @@ fn consume_scan_batch_compressed_fastlanes_parity_and_zero_per_tile_allocs() {
             cancel: None,
             work_diag: Some(&diag),
         };
-        consume_scan_batch(
-            VortexScanBatch::Vortex(batch_arr.clone()),
-            &spec,
-            &mut scan_ctx,
-        )
-        .unwrap_or_else(|e| panic!("{label} pass 2 failed: {e}"));
+        let (res, observed_spans, tile_allocs) =
+            super::fused::scan::observe_tile_loop_allocations(|| {
+                consume_scan_batch(
+                    VortexScanBatch::Vortex(batch_arr.clone()),
+                    &spec,
+                    &mut scan_ctx,
+                )
+            });
+        res.unwrap_or_else(|e| panic!("{label} pass 2 failed: {e}"));
+        assert_eq!(
+            observed_spans, 1,
+            "{label}: expected prepared tile-loop allocator observer to fire for the compressed span"
+        );
+        assert_eq!(
+            tile_allocs, 0,
+            "{label}: steady-state prepared tile consumption loop must perform zero heap allocations"
+        );
         assert_eq!(diag.prepared_tiles_consumed.value(), expected_tiles);
         assert_eq!(diag.generic_decode_spans.value(), 0);
         assert_eq!(scratch.i64_scratch_ptr(), scratch_ptr);

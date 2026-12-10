@@ -12,6 +12,8 @@
 //!   reserved bytes and grow/shrink counts for boundary-OOM and zero-alloc
 //!   phase-isolation assertions.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -382,6 +384,106 @@ impl MemoryPool for PeakTrackingPool {
     }
 }
 
+thread_local! {
+    /// Whether the current thread is actively counting heap allocations.
+    static THREAD_ALLOC_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Number of heap allocations recorded on the current thread while
+    /// [`THREAD_ALLOC_ACTIVE`] is `true`.
+    static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Test-only [`GlobalAlloc`] delegating directly to [`System`] while recording
+/// per-thread heap allocation counts inside [`count_thread_allocations`]
+/// scopes.
+struct CountingSystemAllocator;
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: CountingSystemAllocator = CountingSystemAllocator;
+
+/// Increments [`THREAD_ALLOC_COUNT`] when the current thread is inside an
+/// active [`count_thread_allocations`] scope.
+#[inline]
+fn record_thread_allocation() {
+    let _ = THREAD_ALLOC_ACTIVE.try_with(|active| {
+        if active.get() {
+            let _ = THREAD_ALLOC_COUNT.try_with(|count| {
+                count.set(count.get().saturating_add(1));
+            });
+        }
+    });
+}
+
+// SAFETY: Every allocation method delegates directly to `std::alloc::System`
+// preserving all layout and pointer contracts. The thread-local counters use
+// `const`-initialized TLS via `try_with`, performing zero heap allocations.
+#[expect(
+    unsafe_code,
+    reason = "GlobalAlloc is an unsafe trait; test-only allocator delegates directly to std::alloc::System"
+)]
+unsafe impl GlobalAlloc for CountingSystemAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_thread_allocation();
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` safety invariants.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` safety invariants.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_thread_allocation();
+        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` safety invariants.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_thread_allocation();
+        // SAFETY: Caller upholds `GlobalAlloc::realloc` safety invariants.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+/// RAII guard restoring [`THREAD_ALLOC_ACTIVE`] and [`THREAD_ALLOC_COUNT`] on
+/// normal exit or unwind from [`count_thread_allocations`].
+struct ThreadAllocScopeGuard {
+    /// Previously active flag on the current thread.
+    prev_active: bool,
+    /// Previously accumulated count on the current thread.
+    prev_count: usize,
+}
+
+impl Drop for ThreadAllocScopeGuard {
+    fn drop(&mut self) {
+        let observed = THREAD_ALLOC_COUNT.with(Cell::get);
+        THREAD_ALLOC_ACTIVE.with(|active| active.set(self.prev_active));
+        let restored = if self.prev_active {
+            self.prev_count.saturating_add(observed)
+        } else {
+            self.prev_count
+        };
+        THREAD_ALLOC_COUNT.with(|count| count.set(restored));
+    }
+}
+
+/// Executes `f` on the current thread and returns `(result, alloc_count)`,
+/// where `alloc_count` is the exact number of global allocator `alloc`,
+/// `alloc_zeroed`, and `realloc` calls performed on this thread during `f`.
+pub(crate) fn count_thread_allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let prev_active = THREAD_ALLOC_ACTIVE.with(Cell::get);
+    let prev_count = THREAD_ALLOC_COUNT.with(Cell::get);
+    THREAD_ALLOC_COUNT.with(|count| count.set(0));
+    THREAD_ALLOC_ACTIVE.with(|active| active.set(true));
+    let _guard = ThreadAllocScopeGuard {
+        prev_active,
+        prev_count,
+    };
+    let result = f();
+    let allocs = THREAD_ALLOC_COUNT.with(Cell::get);
+    (result, allocs)
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
@@ -436,5 +538,19 @@ mod tests {
         res.shrink(256);
         assert_eq!(pool.shrink_calls(), 1);
         assert_eq!(pool.reserved(), 0);
+
+        let (sum, zero_allocs) = count_thread_allocations(|| (0_u64..32).sum::<u64>());
+        assert_eq!(sum, 496);
+        assert_eq!(zero_allocs, 0);
+        let (vec_len, heap_allocs) = count_thread_allocations(|| {
+            let mut v = Vec::with_capacity(64);
+            v.push(42_u64);
+            v.len()
+        });
+        assert_eq!(vec_len, 1);
+        assert!(
+            heap_allocs >= 1,
+            "count_thread_allocations must observe real heap allocations"
+        );
     }
 }

@@ -41,6 +41,26 @@ use super::spec::{FusedScalarSpec, ScalarAggKind};
 /// [`PrimitiveTileScratch`] is needed (e.g., `COUNT(*)` or `Float64` scans).
 pub(crate) const MIN_SCRATCH_RESERVATION_BYTES: usize = 4096;
 
+/// Admits any positive growth above `reservation`'s current high-water mark
+/// while retaining already-admitted headroom until worker teardown so repeated
+/// spans (including spans `>= 1 MiB`) never shrink and reacquire against the
+/// global memory pool.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+/// cannot admit the growth delta.
+#[inline]
+pub(crate) fn reserve_high_water(
+    reservation: &mut FusedReservation,
+    needed_bytes: usize,
+) -> DataFusionResult<()> {
+    if needed_bytes > reservation.reserved() {
+        reservation.sync_exact(needed_bytes)?;
+    }
+    Ok(())
+}
+
 /// Optional work-diagnostic counters allocated ONLY when
 /// [`super::work_diagnostics_enabled`] is `true`.
 #[derive(Clone)]
@@ -252,7 +272,7 @@ fn reserve_lazy_slot<T: FastLanesChunkUnpack>(
         .max(MIN_SCRATCH_RESERVATION_BYTES)
         .saturating_add(acc_bytes);
     if !is_allocated {
-        reservation.sync_exact(base_bytes)?;
+        reserve_high_water(reservation, base_bytes)?;
     }
     Ok(base_bytes)
 }
@@ -450,13 +470,25 @@ pub(crate) fn consume_scan_batch(
                 if agg_indices.is_empty() {
                     continue;
                 }
+                let mut live_bytes = scan_ctx
+                    .scratch
+                    .reserved_bytes()
+                    .saturating_add(scan_ctx.acc.allocated_bytes());
                 update_from_arrow_array(
                     scan_ctx.acc.states_mut(),
                     agg_indices,
                     rb.column(raw_col_idx),
                     None,
+                    |extra_bytes| {
+                        if extra_bytes > 0 {
+                            live_bytes = live_bytes.saturating_add(extra_bytes);
+                            reserve_high_water(scan_ctx.reservation, live_bytes)?;
+                        }
+                        Ok(())
+                    },
                 )?;
-                scan_ctx.reservation.sync_exact(
+                reserve_high_water(
+                    scan_ctx.reservation,
                     scan_ctx
                         .scratch
                         .reserved_bytes()
@@ -470,6 +502,10 @@ pub(crate) fn consume_scan_batch(
         }
         VortexScanBatch::Vortex(chunk) => {
             if chunk.is_empty() {
+                return Ok(());
+            }
+            if spec.needed_scan_cols.is_empty() {
+                update_count_star(scan_ctx.acc.states_mut(), &spec.aggs, chunk.len());
                 return Ok(());
             }
             let mut outer_spans = Vec::new();
@@ -768,9 +804,10 @@ fn consume_column_span(
     let est_fallback_bytes = usize::try_from(sliced.nbytes())
         .unwrap_or(0)
         .saturating_add(ancestor_mask_bytes);
-    scan_ctx
-        .reservation
-        .sync_exact(base_bytes.saturating_add(est_fallback_bytes))?;
+    reserve_high_water(
+        scan_ctx.reservation,
+        base_bytes.saturating_add(est_fallback_bytes),
+    )?;
 
     let arrow_arr = sliced
         .execute_arrow(None, scan_ctx.ctx)
@@ -786,19 +823,26 @@ fn consume_column_span(
     let actual_fallback_bytes = arrow_arr
         .get_array_memory_size()
         .saturating_add(ancestor_mask_bytes);
-    scan_ctx
-        .reservation
-        .sync_exact(base_bytes.saturating_add(actual_fallback_bytes))?;
+    let mut live_bytes = base_bytes.saturating_add(actual_fallback_bytes);
+    reserve_high_water(scan_ctx.reservation, live_bytes)?;
 
     update_from_arrow_array(
         scan_ctx.acc.states_mut(),
         agg_indices,
         &arrow_arr,
         ancestor_mask.as_ref(),
+        |extra_bytes| {
+            if extra_bytes > 0 {
+                live_bytes = live_bytes.saturating_add(extra_bytes);
+                reserve_high_water(scan_ctx.reservation, live_bytes)?;
+            }
+            Ok(())
+        },
     )?;
     drop(arrow_arr);
     drop(ancestor_mask);
-    scan_ctx.reservation.sync_exact(
+    reserve_high_water(
+        scan_ctx.reservation,
         scan_ctx
             .scratch
             .reserved_bytes()
@@ -832,6 +876,13 @@ struct TileConsumeCtx<'a, T: FastLanesChunkUnpack> {
 /// Attempts prepared-tile consumption of a signed integer column span,
 /// returning `Ok(true)` if consumed via [`PreparedPrimitive`] or `Ok(false)`
 /// when the encoding is unsupported and requires generic fallback.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if preparation auxiliary
+/// buffers exceed the memory pool, [`DataFusionError::Execution`] on
+/// cancellation, or [`DataFusionError::External`] if Vortex preparation or
+/// tile decoding fails.
 fn try_consume_signed<T: FastLanesChunkUnpack + SignedTileInt>(
     array: &VortexArrayRef,
     ancestor: &Validity,
@@ -839,15 +890,15 @@ fn try_consume_signed<T: FastLanesChunkUnpack + SignedTileInt>(
     tile_ctx: TileConsumeCtx<'_, T>,
 ) -> DataFusionResult<bool> {
     let aux_bytes = prepared_aux_bytes::<T>(array, ancestor);
-    tile_ctx
-        .reservation
-        .sync_exact(tile_ctx.base_bytes.saturating_add(aux_bytes))?;
+    reserve_high_water(
+        tile_ctx.reservation,
+        tile_ctx.base_bytes.saturating_add(aux_bytes),
+    )?;
 
     let ancestors = std::slice::from_ref(ancestor);
     let Some(prepared) = PreparedPrimitive::<T>::try_new(array.clone(), ancestors, tile_ctx.ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?
     else {
-        tile_ctx.reservation.sync_exact(tile_ctx.base_bytes)?;
         return Ok(false);
     };
     let len = prepared.len();
@@ -865,13 +916,19 @@ fn try_consume_signed<T: FastLanesChunkUnpack + SignedTileInt>(
         row = end;
     }
     drop(prepared);
-    tile_ctx.reservation.sync_exact(tile_ctx.base_bytes)?;
     Ok(true)
 }
 
 /// Attempts prepared-tile consumption of an unsigned integer column span,
 /// returning `Ok(true)` if consumed via [`PreparedPrimitive`] or `Ok(false)`
 /// when the encoding is unsupported and requires generic fallback.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if preparation auxiliary
+/// buffers exceed the memory pool, [`DataFusionError::Execution`] on
+/// cancellation, or [`DataFusionError::External`] if Vortex preparation or
+/// tile decoding fails.
 fn try_consume_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
     array: &VortexArrayRef,
     ancestor: &Validity,
@@ -879,15 +936,15 @@ fn try_consume_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
     tile_ctx: TileConsumeCtx<'_, T>,
 ) -> DataFusionResult<bool> {
     let aux_bytes = prepared_aux_bytes::<T>(array, ancestor);
-    tile_ctx
-        .reservation
-        .sync_exact(tile_ctx.base_bytes.saturating_add(aux_bytes))?;
+    reserve_high_water(
+        tile_ctx.reservation,
+        tile_ctx.base_bytes.saturating_add(aux_bytes),
+    )?;
 
     let ancestors = std::slice::from_ref(ancestor);
     let Some(prepared) = PreparedPrimitive::<T>::try_new(array.clone(), ancestors, tile_ctx.ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?
     else {
-        tile_ctx.reservation.sync_exact(tile_ctx.base_bytes)?;
         return Ok(false);
     };
     let len = prepared.len();
@@ -905,6 +962,5 @@ fn try_consume_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
         row = end;
     }
     drop(prepared);
-    tile_ctx.reservation.sync_exact(tile_ctx.base_bytes)?;
     Ok(true)
 }

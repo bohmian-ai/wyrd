@@ -416,13 +416,19 @@ impl ExecutionPlan for FusedDictGroupExec {
 }
 
 /// Emitted output [`RecordBatch`]es paired with the query-owned
-/// [`FusedReservation`]s keeping their bytes charged until each batch is
-/// yielded from the output stream or the stream is dropped.
+/// [`FusedReservation`]s keeping their bytes charged while each batch is
+/// buffered or yielded, releasing each yielded batch's charge on the next
+/// stream poll and settling any remainder on stream completion (`None`) or
+/// drop.
 struct RetainedBatches {
     /// Unemitted output batches queued for stream emission.
     batches: VecDeque<RecordBatch>,
-    /// Query-owned memory reservations backing [`Self::batches`].
+    /// Query-owned memory reservations backing [`Self::batches`] and the most
+    /// recently yielded batch.
     reservations: VecDeque<FusedReservation>,
+    /// Byte size of the previously yielded batch, released on the next
+    /// [`Self::pop_next`] call (or on stream completion / drop).
+    pending_release_bytes: usize,
 }
 
 impl Debug for RetainedBatches {
@@ -435,6 +441,7 @@ impl Debug for RetainedBatches {
         f.debug_struct("RetainedBatches")
             .field("batches", &self.batches.len())
             .field("reserved_bytes", &reserved)
+            .field("pending_release_bytes", &self.pending_release_bytes)
             .finish()
     }
 }
@@ -447,6 +454,7 @@ impl RetainedBatches {
         Self {
             batches,
             reservations: VecDeque::new(),
+            pending_release_bytes: 0,
         }
     }
 
@@ -461,6 +469,7 @@ impl RetainedBatches {
         Self {
             batches,
             reservations,
+            pending_release_bytes: 0,
         }
     }
 
@@ -473,14 +482,12 @@ impl RetainedBatches {
                 .into_iter()
                 .filter(|r| r.reserved() > 0)
                 .collect(),
+            pending_release_bytes: 0,
         }
     }
 
-    /// Pops the next batch for stream emission and releases its memory charge
-    /// from [`Self::reservations`].
-    fn pop_next(&mut self) -> Option<RecordBatch> {
-        let batch = self.batches.pop_front()?;
-        let mut to_release = batch.get_array_memory_size();
+    /// Releases `bytes` from the front of [`Self::reservations`].
+    fn release_bytes(&mut self, mut to_release: usize) {
         while to_release > 0 {
             let Some(front) = self.reservations.front_mut() else {
                 break;
@@ -494,9 +501,21 @@ impl RetainedBatches {
                 to_release = 0;
             }
         }
-        if self.batches.is_empty() {
-            self.reservations.clear();
+    }
+
+    /// Releases the previously yielded batch's reservation (if any), then pops
+    /// the next batch while retaining its reservation until the subsequent poll
+    /// or stream completion / drop.
+    fn pop_next(&mut self) -> Option<RecordBatch> {
+        let prev_release = std::mem::take(&mut self.pending_release_bytes);
+        if prev_release > 0 {
+            self.release_bytes(prev_release);
         }
+        let Some(batch) = self.batches.pop_front() else {
+            self.reservations.clear();
+            return None;
+        };
+        self.pending_release_bytes = batch.get_array_memory_size();
         Some(batch)
     }
 
@@ -1517,6 +1536,16 @@ async fn execute_dict_group_scan(
             .ok()
             .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()))
     });
+    // Bind the query-scoped `attempt_cancel` (NEVER the per-partition
+    // `CancelOnDropGuard`-backed `exec_cancel`) into the shared `vortex_source`
+    // so one partition finishing in `AggregateOutputMode::Partial` cannot
+    // cancel concurrent sibling partitions.
+    crate::oracle::vortex_scan::bind_source_attempt_context(
+        &spec.vortex_source,
+        attempt_cancel.clone(),
+        Some(Arc::clone(&pool)),
+    );
+
     // Execution-local child cancellation token cancelled on sibling error or
     // early stream drop so CPU workers stop promptly and settle reservations.
     let exec_cancel = match &attempt_cancel {
@@ -1525,11 +1554,9 @@ async fn execute_dict_group_scan(
     };
     let _exec_cancel_guard = CancelOnDropGuard(exec_cancel.clone());
 
-    crate::oracle::vortex_scan::bind_source_attempt_context(
-        &spec.vortex_source,
-        Some(exec_cancel.clone()),
-        Some(Arc::clone(&pool)),
-    );
+    if exec_cancel.is_cancelled() {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
 
     let filtered_config =
         filter_scan_config_for_partition(&spec.file_scan_config, partition_filter);
@@ -1547,7 +1574,14 @@ async fn execute_dict_group_scan(
         .object_store(&spec.file_scan_config.object_store_url)?;
 
     let target_partitions = context.session_config().target_partitions().max(1);
-    let scheduler = Arc::new(MorselScheduler::new(&filtered_config, target_partitions));
+    let mut scheduler_reservation = FusedReservation::new("FusedDictGroupExec[scheduler]", &pool);
+    let seed_bytes = target_partitions.saturating_mul(size_of::<(usize, Morsel)>());
+    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
+        &filtered_config,
+        target_partitions,
+        seed_bytes,
+        &mut scheduler_reservation,
+    )?);
 
     // Pre-claim up to `target_partitions` seed morsels BEFORE spawning so we
     // spawn exactly `W = min(target_partitions.max(1), actual_morsels)` workers
@@ -1617,6 +1651,10 @@ async fn execute_dict_group_scan(
             partials.push((acc, res));
         }
     }
+
+    drop(shared_worker);
+    drop(scheduler);
+    drop(scheduler_reservation);
 
     if partials.is_empty() {
         return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
@@ -2923,6 +2961,254 @@ mod tests {
             pool.reserved(),
             0,
             "dropping stream with unemitted batches must immediately settle pool.reserved() to 0"
+        );
+    }
+
+    /// Single-batch output-reservation retention proof: verifies that
+    /// `RetainedBatches::pop_next()` retains the yielded batch's reservation
+    /// across yielding the single/final batch (`pool.reserved() > 0`) and
+    /// releases it only on the next poll (EOF -> `None`) or on `drop(stream)`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_output_reservation_retained_across_single_batch_yield_and_settles_on_eof_or_drop()
+    {
+        use datafusion::physical_plan::ExecutionPlan as _;
+        use futures_util::StreamExt as _;
+
+        let (store, file_groups, schema, session) =
+            build_multi_file_vortex_fixture(1, 200, 32).await;
+        let url = ObjectStoreUrl::parse("memory://test").expect("url");
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("runtime");
+        rt.register_object_store(url.as_ref(), store);
+        let ctx =
+            SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(1), rt);
+        let exec = Arc::new(make_exec(
+            &schema,
+            file_groups,
+            &session,
+            AggregateOutputMode::Single,
+            None,
+        ));
+
+        // 1. Poll single batch -> reservation stays held until EOF poll.
+        let mut stream = exec.execute(0, ctx.task_ctx()).expect("execute stream");
+        let batch = stream
+            .next()
+            .await
+            .expect("single-batch stream must yield one batch")
+            .expect("batch ok");
+        assert!(batch.num_rows() > 0);
+        assert!(
+            pool.reserved() >= batch.get_array_memory_size() && pool.reserved() > 0,
+            "single-batch stream must retain emitted batch reservation until EOF/drop (reserved={}, batch={})",
+            pool.reserved(),
+            batch.get_array_memory_size()
+        );
+        assert!(
+            stream.next().await.is_none(),
+            "single-batch stream must end on second poll"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "single-batch stream must settle pool.reserved() to 0 on EOF"
+        );
+        drop(stream);
+
+        // 2. Poll single batch -> drop stream directly without polling EOF.
+        let mut stream2 = exec.execute(0, ctx.task_ctx()).expect("execute stream 2");
+        let batch2 = stream2
+            .next()
+            .await
+            .expect("second run yields one batch")
+            .expect("batch 2 ok");
+        assert!(
+            pool.reserved() >= batch2.get_array_memory_size() && pool.reserved() > 0,
+            "emitted final batch reservation must stay held before drop"
+        );
+        drop(stream2);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "dropping stream holding emitted final batch must settle pool.reserved() to 0"
+        );
+    }
+
+    /// Multi-partition `AggregateOutputMode::Partial` isolation proof: when
+    /// partition 0 completes and drops its `CancelOnDropGuard`, the shared
+    /// `VortexSource` attempt context must NOT be cancelled, so concurrent and
+    /// subsequent sibling partitions complete cleanly with exact row counts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn partial_mode_concurrent_partitions_do_not_poison_siblings_on_completion() {
+        use datafusion::physical_plan::ExecutionPlan as _;
+        use futures_util::StreamExt as _;
+
+        let (store, flat_groups, schema, session) =
+            build_multi_file_vortex_fixture(2, 500, 32).await;
+        // Split the 2 files into 2 distinct FileGroups (partitions 0 and 1).
+        let files: Vec<_> = flat_groups
+            .into_iter()
+            .flat_map(FileGroup::into_inner)
+            .collect();
+        assert_eq!(files.len(), 2);
+        let partitioned_groups = vec![
+            FileGroup::new(vec![files[0].clone()]),
+            FileGroup::new(vec![files[1].clone()]),
+        ];
+
+        let url = ObjectStoreUrl::parse("memory://test").expect("url");
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("runtime");
+        rt.register_object_store(url.as_ref(), store);
+        let ctx =
+            SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), rt);
+        let exec = Arc::new(make_exec(
+            &schema,
+            partitioned_groups,
+            &session,
+            AggregateOutputMode::Partial,
+            None,
+        ));
+
+        // Open BOTH partition streams concurrently on the same shared
+        // `FusedDictGroupExec` (sharing one `Arc<VortexSource>`).
+        let mut p0_stream = exec.execute(0, ctx.task_ctx()).expect("execute p0");
+        let mut p1_stream = exec.execute(1, ctx.task_ctx()).expect("execute p1");
+
+        // Drain and drop partition 0 FIRST so its per-partition
+        // `CancelOnDropGuard` fires while partition 1 has not yet finished.
+        let mut p0_batches = Vec::new();
+        while let Some(res) = p0_stream.next().await {
+            p0_batches.push(res.expect("partition 0 batch must succeed"));
+        }
+        drop(p0_stream);
+
+        // Partition 1 must NOT be poisoned by partition 0's drop guard.
+        let mut p1_batches = Vec::new();
+        while let Some(res) = p1_stream.next().await {
+            p1_batches.push(res.expect("partition 1 must not be cancelled by sibling completion"));
+        }
+        drop(p1_stream);
+
+        let p0_rows: i64 = batches_to_map(&p0_batches).values().sum();
+        let p1_rows: i64 = batches_to_map(&p1_batches).values().sum();
+        assert_eq!(p0_rows, 500);
+        assert_eq!(p1_rows, 500);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "pool must settle to 0 after both partitions finish"
+        );
+    }
+
+    /// Real in-flight active-stream-drop cancellation proof: runs
+    /// `FusedDictGroupExec` with NO external parent cancellation token and with
+    /// `ControlledObjectStore`'s park gate left permanently CLOSED, drops the
+    /// live stream while workers are parked holding admitted reservations, and
+    /// verifies that both `PeakTrackingPool::reserved()` and
+    /// `ControlledObjectStore::current_active()` settle to `0`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_active_stream_drop_cancels_in_flight_workers_with_closed_gate_and_settles_to_zero()
+     {
+        use datafusion::physical_plan::ExecutionPlan as _;
+        use futures_util::StreamExt as _;
+        use tokio::sync::{Notify, watch};
+
+        use crate::oracle::fused::test_support::{ControlledObjectStore, PeakTrackingPool};
+
+        let (raw_store, file_groups, schema, session) =
+            build_multi_file_vortex_fixture(4, 1_000, 32).await;
+        let url = ObjectStoreUrl::parse("memory://test").expect("url");
+
+        let park_ready = Arc::new(Notify::new());
+        // Gate stays CLOSED for the entire test (never signaled).
+        let (_release_tx, release_rx) = watch::channel(false);
+        let controlled_park = Arc::new(
+            ControlledObjectStore::with_overlap_barrier(raw_store, 0).with_park_gate(
+                2,
+                Arc::clone(&park_ready),
+                release_rx,
+            ),
+        );
+        let cancel_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            64 * 1024 * 1024,
+        ))));
+        let cancel_rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&cancel_pool) as Arc<dyn MemoryPool>)
+            .build_arc()
+            .expect("runtime");
+        cancel_rt.register_object_store(
+            url.as_ref(),
+            Arc::clone(&controlled_park) as Arc<dyn ObjectStore>,
+        );
+        let cancel_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(4),
+            cancel_rt,
+        );
+        // No `cancel_override` or external parent CancellationToken.
+        let exec = Arc::new(make_exec(
+            &schema,
+            file_groups,
+            &session,
+            AggregateOutputMode::Single,
+            None,
+        ));
+        let mut stream = exec
+            .execute(0, cancel_ctx.task_ctx())
+            .expect("execute stream");
+
+        // Poll the live stream until 2 workers park inside ControlledObjectStore.
+        tokio::select! {
+            item = stream.next() => {
+                panic!("stream unexpectedly finished while ControlledObjectStore gate was closed: {item:?}");
+            }
+            () = async {
+                tokio::time::timeout(Duration::from_secs(5), park_ready.notified())
+                    .await
+                    .expect("2 workers should park concurrently inside ControlledObjectStore");
+            } => {}
+        }
+
+        assert!(
+            cancel_pool.reserved() > 0,
+            "parked workers must hold live admitted reservations before stream drop"
+        );
+        assert!(
+            controlled_park.current_active() >= 2,
+            "expected >= 2 parked object-store reads before stream drop, got {}",
+            controlled_park.current_active()
+        );
+
+        // Drop the active stream directly with the park gate still CLOSED.
+        drop(stream);
+
+        // Allow aborted worker tasks to unwind on the runtime and settle all
+        // reservations and active object-store reads to 0.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while cancel_pool.reserved() != 0 || controlled_park.current_active() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "active stream drop did not settle within 5s (reserved={}, active={})",
+                cancel_pool.reserved(),
+                controlled_park.current_active()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            cancel_pool.reserved(),
+            0,
+            "active stream drop must settle PeakTrackingPool reserved bytes to 0"
+        );
+        assert_eq!(
+            controlled_park.current_active(),
+            0,
+            "active stream drop must drain all parked object-store reads to 0"
         );
     }
 }

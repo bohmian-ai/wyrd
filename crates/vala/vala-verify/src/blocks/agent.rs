@@ -17,7 +17,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use skald_agent::{
-    Agent, AgentError, ReviewOutputFn, WyrdGatewayCaller, agent_error_retryable,
+    Agent, AgentError, Journal, ReviewOutputFn, WyrdGatewayCaller, agent_error_retryable,
     run_config_from_agent_run_config_spec,
 };
 use skald_prompt::Prompt;
@@ -210,6 +210,9 @@ pub struct AgentExecutor {
     /// Response and Verdict schema preparation, shared with the host's other
     /// executions when it lends one.
     schemas: Arc<PreparedSchemas>,
+    /// Optional run journal recording shared Skald Agent events, including
+    /// context accounting and compaction events.
+    journal: Option<Arc<dyn Journal>>,
 }
 
 impl AgentExecutor {
@@ -230,7 +233,16 @@ impl AgentExecutor {
             toolset: None,
             routes: BTreeMap::new(),
             schemas: Arc::default(),
+            journal: None,
         }
+    }
+
+    /// Record shared Skald Agent loop events, including context accounting
+    /// and compaction events, through `journal`.
+    #[must_use]
+    pub fn with_journal(mut self, journal: Arc<dyn Journal>) -> Self {
+        self.journal = Some(journal);
+        self
     }
 
     /// Reuse `schemas` to prepare each call's narrowed response schema and
@@ -541,6 +553,9 @@ impl AgentExecutor {
             .with_execution_route(route.clone());
         if let Some(caller) = &self.gateway {
             agent = agent.with_gateway_caller(Arc::clone(caller));
+        }
+        if let Some(journal) = &self.journal {
+            agent = agent.with_journal(Arc::clone(journal));
         }
         if let Some(session) = &session {
             agent = agent.before_model(session.halt_before_model());
@@ -1022,6 +1037,11 @@ pub fn block_error(error: AgentError) -> BlockError {
         AgentError::StructuredOutputInvalid { .. } => {
             format!("{}: {error}", WyrdError::from(&error).code())
         }
+        AgentError::ContextOverflow { .. }
+        | AgentError::ContextAccountingUnsupported { .. }
+        | AgentError::ContextCompactionFailed { .. } => {
+            format!("{}: {error}", error.code())
+        }
         other => other.to_string(),
     };
     let retryable = match &error {
@@ -1119,6 +1139,59 @@ mod tests {
             block_error(gateway_problem("WYRD_PERMISSION_403_DENIED_RBAC", 403)),
             BlockError::Terminal { .. }
         ));
+    }
+
+    /// Context budget overflow, unsupported context accounting, and failed
+    /// compaction are terminal block failures carrying their stable codes so
+    /// the verification engine never retries them as transient provider errors.
+    ///
+    /// # Panics
+    /// Panics when any context error is retryable or drops its stable code.
+    #[test]
+    fn context_errors_are_terminal_with_stable_codes() {
+        let cases = [
+            (
+                AgentError::ContextOverflow {
+                    agent: "judge".to_owned(),
+                    input_tokens: 1_100,
+                    reserved_output_tokens: 100,
+                    total_tokens: 1_200,
+                    max_context_tokens: 1_000,
+                },
+                "SKALD_AGENT_413_CONTEXT_OVERFLOW",
+            ),
+            (
+                AgentError::ContextAccountingUnsupported {
+                    agent: "judge".to_owned(),
+                    detail: "unsupported dialect".to_owned(),
+                },
+                "SKALD_AGENT_422_CONTEXT_ACCOUNTING_UNSUPPORTED",
+            ),
+            (
+                AgentError::ContextCompactionFailed {
+                    agent: "judge".to_owned(),
+                    detail: "compacted request still exceeds budget".to_owned(),
+                },
+                "SKALD_AGENT_422_CONTEXT_COMPACTION_FAILED",
+            ),
+        ];
+
+        for (error, expected_code) in cases {
+            let mapped = block_error(error);
+            assert!(
+                !mapped.is_retryable(),
+                "{expected_code} must not be retryable"
+            );
+            match mapped {
+                BlockError::Terminal { reason } => {
+                    assert!(
+                        reason.starts_with(expected_code),
+                        "expected {expected_code} prefix in {reason}"
+                    );
+                }
+                other => panic!("expected Terminal for {expected_code}, got {other:?}"),
+            }
+        }
     }
 
     /// A quote in a retained pull-request string is counted as in any other

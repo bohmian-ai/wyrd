@@ -23,6 +23,11 @@ use vortex::mask::Mask;
 const ARROW_FALLBACK_CANCEL_CHUNK: usize = 4_096;
 
 /// Returns [`DataFusionError::Execution`] when `cancel` has been triggered.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] with `"query cancelled"` if `cancel`
+/// is `Some` and has been cancelled.
 #[inline]
 fn check_cancelled(cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -1716,24 +1721,51 @@ mod tests {
         assert_eq!(max_pool.reserved(), 0);
     }
 
-    /// Verifies that [`update_from_arrow_array`] polls the cooperative
-    /// cancellation token inside Arrow fallback loops and returns a
-    /// cancellation error promptly without scanning the remaining rows.
+    /// Verifies that the cooperative cancellation check inside the 4,096-row
+    /// inner loop aborts mid-span independently of entry checks (stopping at
+    /// the next 4,096-row boundary rather than scanning the remaining rows),
+    /// and that [`update_from_arrow_array`] propagates cancellation cleanly.
     ///
     /// # Panics
     ///
-    /// Panics if a cancelled token does not abort the fallback update.
+    /// Panics if mid-loop cancellation does not fire or scans past the first
+    /// 4,096-row boundary after cancellation.
     #[test]
     fn arrow_fallback_polls_cancellation_token() {
-        let arr: ArrayRef = Arc::new(Float64Array::from(vec![1.0_f64; 16_384]));
-        let mut states = [ScalarAggState::Avg { sum: 0.0, count: 0 }];
+        use std::cell::Cell;
+
+        // 1. Mid-loop cancellation: token is NOT cancelled at entry, cancels
+        //    at row 100, and must abort at the 4,096-row chunk check.
+        let values = vec![1.0_f64; 16_384];
         let token = CancellationToken::new();
-        token.cancel();
-        let err = update_from_arrow_array(&mut states, &[0], &arr, None, Some(&token), |_| Ok(()))
-            .expect_err("cancelled token must interrupt Arrow fallback");
+        let visited = Cell::new(0_usize);
+        let err = sum_f64_unrolled_checked(&values, Some(&token), |v| {
+            let n = visited.get() + 1;
+            visited.set(n);
+            if n == 100 {
+                token.cancel();
+            }
+            v
+        })
+        .expect_err("mid-loop cancellation must abort at the 4,096-row chunk check");
         assert!(
             err.to_string().contains("query cancelled"),
             "unexpected error: {err}"
+        );
+        assert!(
+            visited.get() >= 100 && visited.get() <= ARROW_FALLBACK_CANCEL_CHUNK,
+            "expected abort at first 4,096-row boundary after row 100, visited {}",
+            visited.get()
+        );
+
+        // 2. Entry-level cancellation propagation through `update_from_arrow_array`.
+        let arr: ArrayRef = Arc::new(Float64Array::from(values));
+        let mut states = [ScalarAggState::Avg { sum: 0.0, count: 0 }];
+        let err2 = update_from_arrow_array(&mut states, &[0], &arr, None, Some(&token), |_| Ok(()))
+            .expect_err("cancelled token must interrupt Arrow fallback");
+        assert!(
+            err2.to_string().contains("query cancelled"),
+            "unexpected error: {err2}"
         );
     }
 }

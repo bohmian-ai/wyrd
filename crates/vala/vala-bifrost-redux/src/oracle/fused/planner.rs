@@ -1924,10 +1924,15 @@ fn resolve_direct_scan_col(
 /// merely share `count`/`sum`/`avg`/`min`/`max` are rejected.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BuiltinScalarAggr {
+    /// Built-in `COUNT(*)` or `COUNT(col)`.
     Count,
+    /// Built-in `SUM(col)`.
     Sum,
+    /// Built-in `AVG(col)`.
     Avg,
+    /// Built-in `MIN(col)`.
     Min,
+    /// Built-in `MAX(col)`.
     Max,
 }
 

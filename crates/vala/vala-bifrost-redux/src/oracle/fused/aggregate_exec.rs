@@ -1089,7 +1089,7 @@ mod tests {
         for width in [1_usize, 2, 4] {
             let store = Arc::new(ControlledObjectStore::with_overlap_barrier(
                 Arc::clone(&backing) as Arc<dyn ObjectStore>,
-                if width >= 2 { 2 } else { 1 },
+                width,
             ));
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
             let runtime_env = Arc::new(

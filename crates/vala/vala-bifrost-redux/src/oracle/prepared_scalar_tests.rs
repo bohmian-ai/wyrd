@@ -1377,6 +1377,48 @@ fn plan_contains_fused_scalar(plan: &Arc<dyn ExecutionPlan>) -> bool {
         .any(|c| plan_contains_fused_scalar(c))
 }
 
+/// Fuses only the child subtree beneath DataFusion's `AggregateExec(Final)` so
+/// the resulting plan executes `FusedScalarAggregateExec(Partial)` feeding
+/// DataFusion's `AggregateExec(Final)`.
+fn fuse_partial_under_final(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+    use datafusion::physical_plan::execution_plan::{
+        ChildrenPropertiesMode, ReplaceChildrenOptions,
+    };
+
+    if let Some(agg) = plan.downcast_ref::<AggregateExec>()
+        && matches!(
+            agg.mode(),
+            AggregateMode::Final | AggregateMode::FinalPartitioned
+        )
+    {
+        let fused_children: Vec<Arc<dyn ExecutionPlan>> = plan
+            .children()
+            .into_iter()
+            .map(|child| fuse_vortex_plans(Arc::clone(child)))
+            .collect();
+        return plan
+            .replace_children(
+                fused_children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .expect("rebuild Final over FusedScalar(Partial)");
+    }
+    let children = plan.children();
+    if children.is_empty() {
+        return plan;
+    }
+    let rewritten: Vec<Arc<dyn ExecutionPlan>> = children
+        .into_iter()
+        .map(|c| fuse_partial_under_final(Arc::clone(c)))
+        .collect();
+    plan.replace_children(
+        rewritten,
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )
+    .expect("rebuild outer wrapper over Final->Partial")
+}
+
 /// Verifies SQL-level empty relation, all-filtered relation, and all-null
 /// column scalar aggregation across both `Single` and `Partial -> Final`
 /// execution modes: exactly 1 output row, `COUNT = 0`, nullable
@@ -1478,65 +1520,139 @@ async fn sql_empty_all_filtered_and_all_null_scalar_single_and_partial_final() {
         DataType::Int64,
     ];
 
-    for (label, files, sql, expected_count_star) in cases {
-        // Test both target_partitions = 1 (Single) and target_partitions = 4 (Partial -> Final).
-        for target_partitions in [1_usize, 4] {
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-            let (fused, batches) = execute_fused_scalar_with_pool(
-                Arc::clone(&fixture.warehouse),
-                tenant,
-                Arc::clone(&schema),
-                files.clone(),
-                sql,
-                Arc::clone(&pool),
-                target_partitions,
-            )
-            .await
-            .unwrap_or_else(|e| panic!("{label} (tp={target_partitions}) failed: {e}"));
-
+    let assert_scalar_result = |tag: &str, batches: &[RecordBatch], expected_count_star: i64| {
+        assert_eq!(batches.len(), 1, "{tag}: 1 batch");
+        let b = &batches[0];
+        assert_eq!(b.num_rows(), 1, "{tag}: 1 row");
+        for (col_idx, exp_dt) in expected_types.iter().enumerate() {
+            assert_eq!(
+                b.schema().field(col_idx).data_type(),
+                exp_dt,
+                "{tag} col {col_idx} DataType mismatch"
+            );
+        }
+        assert_eq!(
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count_star")
+                .value(0),
+            expected_count_star,
+            "{tag}: COUNT(*)"
+        );
+        assert_eq!(
+            b.column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count_v")
+                .value(0),
+            0,
+            "{tag}: COUNT(v) must be 0"
+        );
+        for col_idx in 2..6 {
             assert!(
-                plan_contains_fused_scalar(&fused),
-                "{label} (tp={target_partitions}): expected FusedScalarAggregateExec in plan:\n{}",
+                b.column(col_idx).is_null(0),
+                "{tag}: col {col_idx} (SUM/AVG/MIN/MAX) must be NULL"
+            );
+        }
+    };
+
+    for (label, files, sql, expected_count_star) in cases {
+        // Mode A: Single-stage fused scalar execution (`mode=Single`).
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let ctx =
+                SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+            let table = Arc::new(RealHotVortexMultiFileTable {
+                schema: Arc::clone(&schema),
+                warehouse: Arc::clone(&fixture.warehouse),
+                tenant,
+                files: files.clone(),
+            });
+            ctx.register_table("t", table).expect("register table");
+            let baseline = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = fuse_vortex_plans(baseline);
+            let plan_text = format!(
+                "{}",
                 datafusion::physical_plan::displayable(fused.as_ref()).indent(true)
             );
-            assert_eq!(
-                batches.len(),
-                1,
-                "{label} (tp={target_partitions}): 1 batch"
+            assert!(
+                plan_text.contains("FusedScalarAggregateExec: mode=Single"),
+                "{label} (Single): expected FusedScalarAggregateExec: mode=Single in plan:\n{plan_text}"
             );
-            let b = &batches[0];
-            assert_eq!(b.num_rows(), 1, "{label} (tp={target_partitions}): 1 row");
-            for (col_idx, exp_dt) in expected_types.iter().enumerate() {
-                assert_eq!(
-                    b.schema().field(col_idx).data_type(),
-                    exp_dt,
-                    "{label} (tp={target_partitions}) col {col_idx} DataType mismatch"
-                );
-            }
-            assert_eq!(
-                b.column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("count_star")
-                    .value(0),
+            let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+            bind_plan_attempt_context(
+                fused.as_ref(),
+                Some(grant.cancellation.clone()),
+                Some(Arc::clone(&pool)),
+            );
+            let task_ctx = bind_test_session(
+                SessionConfig::new().with_target_partitions(1),
+                Arc::clone(&pool),
+                grant,
+            );
+            let batches = collect(Arc::clone(&fused), task_ctx)
+                .await
+                .unwrap_or_else(|e| panic!("{label} (Single) failed: {e}"));
+            assert_scalar_result(&format!("{label} (Single)"), &batches, expected_count_star);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // Mode B: Two-stage `FusedScalarAggregateExec(Partial)` feeding
+        // DataFusion's `AggregateExec(Final)` (`Partial -> Final`).
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let ctx =
+                SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+            let table = Arc::new(RealHotVortexMultiFileTable {
+                schema: Arc::clone(&schema),
+                warehouse: Arc::clone(&fixture.warehouse),
+                tenant,
+                files: files.clone(),
+            });
+            ctx.register_table("t", table).expect("register table");
+            let baseline = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let partial_to_final = fuse_partial_under_final(baseline);
+            let plan_text = format!(
+                "{}",
+                datafusion::physical_plan::displayable(partial_to_final.as_ref()).indent(true)
+            );
+            assert!(
+                plan_text.contains("AggregateExec: mode=Final")
+                    && plan_text.contains("FusedScalarAggregateExec: mode=Partial"),
+                "{label} (Partial->Final): expected Final over FusedScalarAggregateExec(Partial):\n{plan_text}"
+            );
+            let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+            bind_plan_attempt_context(
+                partial_to_final.as_ref(),
+                Some(grant.cancellation.clone()),
+                Some(Arc::clone(&pool)),
+            );
+            let task_ctx = bind_test_session(
+                SessionConfig::new().with_target_partitions(4),
+                Arc::clone(&pool),
+                grant,
+            );
+            let batches = collect(Arc::clone(&partial_to_final), task_ctx)
+                .await
+                .unwrap_or_else(|e| panic!("{label} (Partial->Final) failed: {e}"));
+            assert_scalar_result(
+                &format!("{label} (Partial->Final)"),
+                &batches,
                 expected_count_star,
-                "{label} (tp={target_partitions}): COUNT(*)"
             );
-            assert_eq!(
-                b.column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("count_v")
-                    .value(0),
-                0,
-                "{label} (tp={target_partitions}): COUNT(v) must be 0"
-            );
-            for col_idx in 2..6 {
-                assert!(
-                    b.column(col_idx).is_null(0),
-                    "{label} (tp={target_partitions}): col {col_idx} (SUM/AVG/MIN/MAX) must be NULL"
-                );
-            }
             assert_eq!(pool.reserved(), 0);
         }
     }
@@ -1699,33 +1815,73 @@ struct FakeSumUdaf {
 struct FakeSumAcc;
 
 impl datafusion::logical_expr::Accumulator for FakeSumAcc {
+    /// No-op batch update for the dummy custom UDAF.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error.
     fn update_batch(&mut self, _values: &[arrow::array::ArrayRef]) -> DataFusionResult<()> {
         Ok(())
     }
+
+    /// Returns a constant sentinel `999` distinct from built-in `SUM`.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error.
     fn evaluate(&mut self) -> DataFusionResult<datafusion::scalar::ScalarValue> {
         Ok(datafusion::scalar::ScalarValue::Int64(Some(999)))
     }
+
+    /// Returns the in-memory size of this dummy accumulator.
     fn size(&self) -> usize {
         size_of::<Self>()
     }
+
+    /// Returns the single-column sentinel state vector.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error.
     fn state(&mut self) -> DataFusionResult<Vec<datafusion::scalar::ScalarValue>> {
         Ok(vec![datafusion::scalar::ScalarValue::Int64(Some(999))])
     }
+
+    /// No-op state merge for the dummy custom UDAF.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error.
     fn merge_batch(&mut self, _states: &[arrow::array::ArrayRef]) -> DataFusionResult<()> {
         Ok(())
     }
 }
 
 impl datafusion::logical_expr::AggregateUDFImpl for FakeSumUdaf {
+    /// Returns `"sum"` to collide with the built-in `SUM` function name.
     fn name(&self) -> &'static str {
         "sum"
     }
+
+    /// Returns the single-`Int64` signature.
     fn signature(&self) -> &datafusion::logical_expr::Signature {
         &self.sig
     }
+
+    /// Returns `DataType::Int64` matching built-in `SUM(Int64)`.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error.
     fn return_type(&self, _arg_types: &[DataType]) -> DataFusionResult<DataType> {
         Ok(DataType::Int64)
     }
+
+    /// Constructs a boxed [`FakeSumAcc`] instance.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error.
     fn accumulator(
         &self,
         _acc_args: datafusion::logical_expr::function::AccumulatorArgs<'_>,
@@ -1852,7 +2008,58 @@ async fn scalar_planner_rejection_matrix_and_limited_scan_decline() {
         "custom UDAF named 'sum' must NOT fuse into FusedScalarAggregateExec"
     );
 
-    // 3. SQL-level rejection matrix over real Vortex table.
+    // 3. Ordered aggregate rejection: DataFusion's `AggregateExprBuilder::build()`
+    //    strips `order_by` from order-insensitive built-ins (`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`),
+    //    so use an order-sensitive `AggregateFunctionExpr` (`HardRequirement`) and
+    //    assert `!order_bys().is_empty()` to exercise the `order_bys` guard in
+    //    `has_unsupported_scalar_clauses`.
+    let ordered_fsc = FileScanConfigBuilder::new(
+        ObjectStoreUrl::parse("memory://ordered-reject").expect("url"),
+        Arc::clone(&vs) as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+    )
+    .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+        "f.vortex", 4096,
+    )])])
+    .build();
+    let ordered_scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(ordered_fsc);
+    let col_v: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
+        Arc::new(datafusion::physical_expr::expressions::Column::new("v", 1));
+    let ordered_expr = Arc::new(
+        AggregateExprBuilder::new(
+            datafusion::functions_aggregate::first_last::first_value_udaf(),
+            vec![Arc::clone(&col_v)],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("ordered_first")
+        .order_by(vec![datafusion::physical_expr::PhysicalSortExpr {
+            expr: col_v,
+            options: arrow::compute::SortOptions::default(),
+        }])
+        .build()
+        .expect("ordered first_value expr"),
+    );
+    assert!(
+        !ordered_expr.order_bys().is_empty(),
+        "FIRST_VALUE(v ORDER BY v) must preserve non-empty order_bys to exercise the planner guard"
+    );
+    let ordered_agg: Arc<dyn ExecutionPlan> = Arc::new(
+        AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![]),
+            vec![ordered_expr],
+            vec![None],
+            ordered_scan,
+            Arc::clone(&schema),
+        )
+        .expect("ordered agg"),
+    );
+    let fused_ordered = fuse_vortex_plans(ordered_agg);
+    assert!(
+        !plan_contains_fused_scalar(&fused_ordered),
+        "ordered aggregate FIRST_VALUE(v ORDER BY v) must NOT fuse into FusedScalarAggregateExec"
+    );
+
+    // 4. SQL-level rejection matrix over real Vortex table.
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
     let ctx = SessionContext::new();
@@ -1869,7 +2076,6 @@ async fn scalar_planner_rejection_matrix_and_limited_scan_decline() {
             "aggregate_filter",
             "SELECT COUNT(*) FILTER (WHERE v > 0) FROM t",
         ),
-        ("ordered_aggregate", "SELECT ARRAY_AGG(v ORDER BY v) FROM t"),
         ("distinct_sum", "SELECT SUM(DISTINCT v) FROM t"),
         ("computed_expression", "SELECT SUM(v * v) FROM t"),
         ("unsupported_decimal_type", "SELECT SUM(dec) FROM t"),

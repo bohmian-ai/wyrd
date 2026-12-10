@@ -5498,40 +5498,48 @@ fn emit_group_key_column(
             }
         }
         DataType::Int64 => {
-            let vals: Vec<Option<i64>> = groups
-                .iter()
-                .map(|g| match g.key {
-                    FusedGroupKey::Int64(v) => Ok(v),
-                    other => Err(DataFusionError::Internal(format!(
-                        "mismatched i64 group key {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Int64Array::from(vals)))
+            let mut builder = arrow::array::Int64Builder::with_capacity(n);
+            for g in groups {
+                match g.key {
+                    FusedGroupKey::Int64(v) => builder.append_option(v),
+                    other => {
+                        return Err(DataFusionError::Internal(format!(
+                            "mismatched i64 group key {other:?}"
+                        )));
+                    }
+                }
+            }
+            Ok(Arc::new(builder.finish()))
         }
         DataType::Int32 => {
-            let vals: Vec<Option<i32>> = groups
-                .iter()
-                .map(|g| match g.key {
-                    FusedGroupKey::Int64(v) => Ok(v.map(|i| i32::try_from(i).unwrap_or(0))),
-                    other => Err(DataFusionError::Internal(format!(
-                        "mismatched i32 group key {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(Int32Array::from(vals)))
+            let mut builder = arrow::array::Int32Builder::with_capacity(n);
+            for g in groups {
+                match g.key {
+                    FusedGroupKey::Int64(v) => {
+                        builder.append_option(v.map(|i| i32::try_from(i).unwrap_or(0)));
+                    }
+                    other => {
+                        return Err(DataFusionError::Internal(format!(
+                            "mismatched i32 group key {other:?}"
+                        )));
+                    }
+                }
+            }
+            Ok(Arc::new(builder.finish()))
         }
         DataType::UInt64 => {
-            let vals: Vec<Option<u64>> = groups
-                .iter()
-                .map(|g| match g.key {
-                    FusedGroupKey::UInt64(v) => Ok(v),
-                    other => Err(DataFusionError::Internal(format!(
-                        "mismatched u64 group key {other:?}"
-                    ))),
-                })
-                .collect::<DataFusionResult<_>>()?;
-            Ok(Arc::new(UInt64Array::from(vals)))
+            let mut builder = arrow::array::UInt64Builder::with_capacity(n);
+            for g in groups {
+                match g.key {
+                    FusedGroupKey::UInt64(v) => builder.append_option(v),
+                    other => {
+                        return Err(DataFusionError::Internal(format!(
+                            "mismatched u64 group key {other:?}"
+                        )));
+                    }
+                }
+            }
+            Ok(Arc::new(builder.finish()))
         }
         other => Err(DataFusionError::Execution(format!(
             "unsupported emitted group key type: {other:?}"

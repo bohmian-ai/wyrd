@@ -883,13 +883,10 @@ impl PreparedDistinctCol {
             | DataType::Binary
             | DataType::LargeBinary
             | DataType::BinaryView => {
-                // Account for up to 8x FSST expansion plus 16 B/row views/offsets.
-                let slice_share = if array.is_empty() {
-                    0
-                } else {
-                    encoded_bytes.saturating_mul(tile_len).div_ceil(array.len())
-                };
-                slice_share
+                // Conservative unscaled upper bound: up to 8x FSST expansion
+                // across the span (safe even for skewed tiles with long strings)
+                // plus 16 B/row views/offsets and validity bitmap.
+                encoded_bytes
                     .saturating_mul(8)
                     .saturating_add(tile_len.saturating_mul(16))
                     .saturating_add(bitmap_bytes)

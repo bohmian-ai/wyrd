@@ -42,12 +42,15 @@ use vortex::encodings::fastlanes::PrimitiveTileScratch;
 use vortex_datafusion::VortexSource;
 
 use super::dictionary::countwalk::{
-    DictGroupAccumulator, DictGroupAggKind, DictTopKSpec, EmitBatchOpts, MergeSlotRemapScratch,
+    CompactConfirmedWinner, CompactEmitOpts, CompactFingerprintCollector, CompactHashBucketTable,
+    CompactHashRecord, CompactWorkerRegistry, DictGroupAccumulator, DictGroupAggKind, DictTopKSpec,
+    EmitBatchOpts, MergeSlotRemapScratch, compact_winners_allocated_bytes,
+    merge_and_emit_compact_top_k,
 };
 use super::dictionary::front_light::CodeTileScratch;
 use super::dictionary::{
-    DictFlushCtx, DictScanBatchCtx, DictWorkDiagnosticCounts, RetainedDictState,
-    consume_dict_scan_batch,
+    CompactDictScanBatchCtx, DictFlushCtx, DictScanBatchCtx, DictWorkDiagnosticCounts,
+    RetainedDictState, consume_dict_scan_batch, consume_dict_scan_batch_compact,
 };
 use super::memory::{
     CancelOnDropGuard, FusedReservation, RetainedBatchStream, RetainedBatches,
@@ -1425,6 +1428,565 @@ async fn merge_partials_parallel_radix(
     Ok(RetainedBatches::from_parts(out_batches, out_reservations))
 }
 
+/// Returns `Some(tk)` when `spec` and `top_k` qualify for the compact
+/// fingerprint-count Top-K fast path: single direct string/binary dictionary
+/// `GROUP BY` (no `key_expr`) with `COUNT(*)` / `COUNT(col)` aggregates only
+/// and a positive `ORDER BY count DESC LIMIT K` bound in `Single`/`Final` mode.
+#[must_use]
+fn is_compact_fingerprint_top_k_eligible(
+    spec: &FusedDictGroupSpec,
+    top_k: Option<DictTopKSpec>,
+) -> Option<DictTopKSpec> {
+    if spec.output_mode == AggregateOutputMode::Partial || spec.key_expr.is_some() {
+        return None;
+    }
+    let tk = top_k?;
+    if tk.limit == 0 || spec.aggs.is_empty() || tk.count_agg_idx >= spec.aggs.len() {
+        return None;
+    }
+    if !spec.aggs.iter().all(|a| {
+        matches!(
+            a,
+            DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
+        )
+    }) {
+        return None;
+    }
+    if !matches!(
+        spec.key_output_type,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    ) {
+        return None;
+    }
+    Some(tk)
+}
+
+/// Derives the power-of-two owner radix partition count `P` for compact
+/// fingerprint-count Top-K execution from CPU concurrency (`target_partitions`)
+/// and `pool`'s configured memory limit.
+#[must_use]
+fn choose_compact_partition_count(
+    worker_count: usize,
+    target_partitions: usize,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> usize {
+    let desired = target_partitions
+        .max(1)
+        .next_power_of_two()
+        .saturating_mul(4);
+    match pool.memory_limit() {
+        MemoryLimit::Finite(limit) => {
+            let header_budget = limit / 16;
+            let per_part_headers = worker_count
+                .max(1)
+                .saturating_mul(size_of::<Vec<CompactHashRecord>>());
+            let max_by_mem = header_budget
+                .checked_div(per_part_headers)
+                .map_or(desired, |v| v.max(1));
+            let bounded = desired.min(max_by_mem);
+            // Round down to the largest power of two <= bounded.
+            let highest_bit = usize::BITS - 1 - bounded.leading_zeros();
+            (1_usize << highest_bit).max(1)
+        }
+        _ => desired,
+    }
+}
+
+/// Shared immutable context passed to each spawned [`run_compact_morsel_worker`].
+struct CompactMorselWorkerShared {
+    /// Work-stealing contiguous morsel scheduler.
+    scheduler: Arc<MorselScheduler>,
+    /// Immutable grouped-scan specification.
+    spec: Arc<FusedDictGroupSpec>,
+    /// Object store backing the Vortex files.
+    object_store: Arc<dyn ObjectStore>,
+    /// Number of owner radix partitions (`P`, power of two).
+    num_parts: usize,
+    /// Optional cooperative cancellation token.
+    cancel: Option<CancellationToken>,
+    /// Optional REQ-011 work-diagnostic counters.
+    work_diag: Option<DictWorkDiagnosticCounts>,
+    /// Query memory pool for worker-local [`FusedReservation`].
+    pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    /// Optional execution-local barrier for overlap and cancellation tests.
+    #[cfg(test)]
+    worker_barrier: Option<Arc<tokio::sync::Barrier>>,
+}
+
+/// Runs one work-stealing morsel worker for the compact fingerprint-count Top-K
+/// path, counting live dictionary codes per slice and scattering 24-byte
+/// [`CompactHashRecord`]s directly into `shared.num_parts` radix partitions
+/// without worker-local string interning.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool rejects
+/// scratch, counter, or partition growth; [`DataFusionError::Execution`] if
+/// `shared.cancel` fires; or propagates any Vortex scan or decode error.
+async fn run_compact_morsel_worker(
+    worker_idx: usize,
+    seed_morsel: Morsel,
+    shared: Arc<CompactMorselWorkerShared>,
+) -> DataFusionResult<(CompactFingerprintCollector, FusedReservation)> {
+    let mut collector = CompactFingerprintCollector::new(&shared.spec.aggs, shared.num_parts);
+    let mut reservation = FusedReservation::new(
+        format!("FusedDictGroupExec[compact_w:{worker_idx}]"),
+        &shared.pool,
+    );
+    let required_scratch =
+        size_of::<PrimitiveTileScratch<u32>>().max(MIN_SCRATCH_RESERVATION_BYTES);
+    reservation.sync_exact(required_scratch.saturating_add(collector.allocated_bytes()))?;
+    let mut scratch = CodeTileScratch::new_u32();
+    let mut dict_state = RetainedDictState::new();
+
+    #[cfg(test)]
+    if let Some(barrier) = &shared.worker_barrier {
+        match &shared.cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                _ = barrier.wait() => {}
+            },
+            None => {
+                let _ = barrier.wait().await;
+            }
+        }
+    }
+
+    let vx_session = shared.spec.vortex_source.vortex_session().clone();
+    let mut ctx = vx_session.create_execution_ctx();
+
+    let mut next_morsel: Option<Morsel> = Some(seed_morsel);
+    while let Some(morsel) = next_morsel {
+        if shared
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+
+        let open_fut = shared.spec.vortex_source.open_scan_batches(
+            Arc::clone(&shared.object_store),
+            &shared.spec.file_scan_config,
+            morsel.group_idx,
+            morsel.file,
+        )?;
+
+        let mut batch_stream = match &shared.cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                res = open_fut => res?,
+            },
+            None => open_fut.await?,
+        };
+
+        loop {
+            let next_item = match &shared.cancel {
+                Some(token) => tokio::select! {
+                    biased;
+                    () = token.cancelled() => {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    item = batch_stream.next() => item,
+                },
+                None => batch_stream.next().await,
+            };
+            let Some(item) = next_item else {
+                break;
+            };
+            let batch = item?;
+            let mut scan_ctx = CompactDictScanBatchCtx {
+                source_scan_col: shared.spec.source_scan_col,
+                source_field: &shared.spec.source_field,
+                collector: &mut collector,
+                scratch: &mut scratch,
+                dict_state: &mut dict_state,
+                ctx: &mut ctx,
+                cancel: shared.cancel.as_ref(),
+                work_diag: shared.work_diag.as_ref(),
+                reservation: &mut reservation,
+            };
+            consume_dict_scan_batch_compact(batch, &mut scan_ctx)?;
+        }
+
+        next_morsel = shared.scheduler.next_for_worker(worker_idx);
+    }
+
+    dict_state.flush_compact(
+        &mut collector,
+        &scratch,
+        shared.cancel.as_ref(),
+        &mut reservation,
+    )?;
+    dict_state.unbind();
+    drop(dict_state);
+    drop(scratch);
+    collector.finalize_fallback_into_partitions(&mut reservation)?;
+    reservation.sync_exact(collector.allocated_bytes())?;
+    Ok((collector, reservation))
+}
+
+/// Borrowed execution context for [`execute_compact_fingerprint_top_k`].
+struct CompactTopKExecCtx<'a> {
+    /// Immutable grouped-scan specification.
+    spec: &'a Arc<FusedDictGroupSpec>,
+    /// Partition-filtered file scan configuration.
+    filtered_config: &'a FileScanConfig,
+    /// Object store backing the Vortex files.
+    object_store: &'a Arc<dyn ObjectStore>,
+    /// Configured parallel worker budget (`target_partitions`).
+    target_partitions: usize,
+    /// Validated count-descending Top-K contract.
+    top_k: DictTopKSpec,
+    /// Optional REQ-011 work-diagnostic counters.
+    work_diag: Option<&'a DictWorkDiagnosticCounts>,
+    /// Parent execution cancellation token (child token is created locally so
+    /// OOM fallback does not cancel the parent execution).
+    exec_cancel: &'a CancellationToken,
+    /// Query memory pool.
+    pool: &'a Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    /// Optional execution-local test hooks.
+    #[cfg(test)]
+    test_hooks: Option<&'a DictExecTestHooks>,
+}
+
+/// Per-worker chunk list for one owner compact radix partition.
+type CompactPartChunkList = Vec<(u32, Vec<CompactHashRecord>)>;
+
+/// Owned compact radix partition slot claimed exclusively by one merge worker.
+type CompactPartSlot = std::sync::Mutex<Option<CompactPartChunkList>>;
+
+/// Executes the compact fingerprint-count Top-K fast path across parallel scan
+/// workers and parallel owner radix partition resolvers.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if any compact buffer or
+/// hash-bucket table exceeds `ctx.pool` (allowing the caller to fall back
+/// cleanly to the bounded generic path), [`DataFusionError::Execution`] on
+/// cancellation or worker join failure, or propagates any scan/decode error.
+async fn execute_compact_fingerprint_top_k(
+    ctx: CompactTopKExecCtx<'_>,
+) -> DataFusionResult<RetainedBatches> {
+    let spec = ctx.spec;
+    let filtered_config = ctx.filtered_config;
+    let object_store = ctx.object_store;
+    let target_partitions = ctx.target_partitions;
+    let top_k = ctx.top_k;
+    let work_diag = ctx.work_diag;
+    let pool = ctx.pool;
+    #[cfg(test)]
+    let test_hooks = ctx.test_hooks;
+
+    let compact_cancel = ctx.exec_cancel.child_token();
+    let _compact_cancel_guard = CancelOnDropGuard(compact_cancel.clone());
+
+    let mut scheduler_reservation = FusedReservation::new("FusedDictGroupExec[scheduler]", pool);
+    let seed_bytes = target_partitions.saturating_mul(size_of::<(usize, Morsel)>());
+    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
+        filtered_config,
+        target_partitions,
+        seed_bytes,
+        &mut scheduler_reservation,
+    )?);
+
+    let mut seeds: Vec<(usize, Morsel)> = Vec::with_capacity(target_partitions);
+    for worker_idx in 0..target_partitions {
+        if let Some(morsel) = scheduler.next_for_worker(worker_idx) {
+            seeds.push((worker_idx, morsel));
+        }
+    }
+    if seeds.is_empty() {
+        return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
+    }
+
+    #[cfg(test)]
+    if let Some(hooks) = test_hooks {
+        hooks.spawned_workers.store(seeds.len(), Ordering::Relaxed);
+    }
+
+    let worker_count = seeds.len();
+    let num_parts = choose_compact_partition_count(worker_count, target_partitions, pool);
+
+    let shared_worker = Arc::new(CompactMorselWorkerShared {
+        scheduler: Arc::clone(&scheduler),
+        spec: Arc::clone(spec),
+        object_store: Arc::clone(object_store),
+        num_parts,
+        cancel: Some(compact_cancel.clone()),
+        work_diag: work_diag.cloned(),
+        pool: Arc::clone(pool),
+        #[cfg(test)]
+        worker_barrier: test_hooks.and_then(|h| h.worker_barrier.clone()),
+    });
+    let mut scan_join: JoinSet<DataFusionResult<(CompactFingerprintCollector, FusedReservation)>> =
+        JoinSet::new();
+    for (worker_idx, seed_morsel) in seeds {
+        scan_join.spawn(run_compact_morsel_worker(
+            worker_idx,
+            seed_morsel,
+            Arc::clone(&shared_worker),
+        ));
+    }
+
+    let mut worker_registries: Vec<CompactWorkerRegistry> = Vec::with_capacity(worker_count);
+    let mut worker_reservations: Vec<FusedReservation> = Vec::with_capacity(worker_count);
+    let mut part_chunks: Vec<Vec<(u32, Vec<CompactHashRecord>)>> =
+        (0..num_parts).map(|_| Vec::new()).collect();
+    let mut total_null_count = 0_u64;
+    let mut has_null_group = false;
+
+    while let Some(joined) = tokio::select! {
+        biased;
+        () = compact_cancel.cancelled() => {
+            abort_and_drain_join_set(&mut scan_join).await;
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        res = scan_join.join_next() => res,
+    } {
+        let (collector, res) = match joined {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                compact_cancel.cancel();
+                abort_and_drain_join_set(&mut scan_join).await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                compact_cancel.cancel();
+                abort_and_drain_join_set(&mut scan_join).await;
+                return Err(DataFusionError::Execution(format!(
+                    "compact morsel worker join error: {join_err}"
+                )));
+            }
+        };
+        if collector.is_empty() {
+            continue;
+        }
+        let w_u32 = u32::try_from(worker_registries.len()).expect("worker index fits in u32");
+        let (registry, parts, null_cnt, worker_has_null) = collector.into_parts();
+        total_null_count = total_null_count.saturating_add(null_cnt);
+        has_null_group |= worker_has_null;
+        worker_registries.push(registry);
+        worker_reservations.push(res);
+        for (p_idx, recs) in parts.into_iter().enumerate() {
+            if !recs.is_empty() {
+                part_chunks[p_idx].push((w_u32, recs));
+            }
+        }
+    }
+
+    drop(shared_worker);
+    drop(scheduler);
+    drop(scheduler_reservation);
+
+    let non_empty_parts: Vec<CompactPartSlot> = part_chunks
+        .into_iter()
+        .filter(|chunks| !chunks.is_empty())
+        .map(|chunks| std::sync::Mutex::new(Some(chunks)))
+        .collect();
+
+    if non_empty_parts.is_empty() {
+        drop(worker_registries);
+        drop(worker_reservations);
+        let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", pool);
+        let batch = merge_and_emit_compact_top_k(
+            Vec::new(),
+            &CompactEmitOpts {
+                total_null_count,
+                has_null_group,
+                aggs: &spec.aggs,
+                top_k,
+                output_schema: &spec.output_schema,
+                key_output_type: &spec.key_output_type,
+            },
+            &mut output_res,
+        )?;
+        return Ok(RetainedBatches::single(batch, output_res));
+    }
+
+    let registries_arc = Arc::new(worker_registries);
+    let shared_parts = Arc::new(non_empty_parts);
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let merge_workers = target_partitions.max(1).min(shared_parts.len());
+
+    let merge_cancel = compact_cancel.child_token();
+    let _merge_cancel_guard = CancelOnDropGuard(merge_cancel.clone());
+    let mut merge_join: JoinSet<DataFusionResult<(Vec<CompactConfirmedWinner>, FusedReservation)>> =
+        JoinSet::new();
+
+    for merge_idx in 0..merge_workers {
+        let parts_w = Arc::clone(&shared_parts);
+        let registries_w = Arc::clone(&registries_arc);
+        let cursor_w = Arc::clone(&cursor);
+        let pool_w = Arc::clone(pool);
+        let cancel_w = merge_cancel.clone();
+
+        merge_join.spawn(async move {
+            let mut table = CompactHashBucketTable::new();
+            let mut table_res = FusedReservation::new(
+                format!("FusedDictGroupExec[compact_merge:{merge_idx}]"),
+                &pool_w,
+            );
+            let mut local_winners: Vec<CompactConfirmedWinner> = Vec::new();
+            let mut local_winners_res = FusedReservation::new(
+                format!("FusedDictGroupExec[compact_local_winners:{merge_idx}]"),
+                &pool_w,
+            );
+            let (key_descending, _) = top_k.key_tie_break.unwrap_or((false, false));
+
+            loop {
+                if cancel_w.is_cancelled() {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                let task_idx = cursor_w.fetch_add(1, Ordering::Relaxed);
+                if task_idx >= parts_w.len() {
+                    break;
+                }
+                let chunks = {
+                    let mut guard = parts_w[task_idx].lock().map_err(|_| {
+                        DataFusionError::Internal("compact partition mutex poisoned".to_owned())
+                    })?;
+                    guard.take().unwrap_or_default()
+                };
+                if chunks.is_empty() {
+                    continue;
+                }
+                table.ingest_partition(&chunks, &mut table_res, 0, Some(&cancel_w))?;
+                let (mut part_winners, part_winners_res) = table.resolve_exact_top_k(
+                    &chunks,
+                    &registries_w,
+                    top_k,
+                    Some(&cancel_w),
+                    &pool_w,
+                )?;
+                drop(chunks);
+                if part_winners.is_empty() {
+                    drop(part_winners);
+                    drop(part_winners_res);
+                } else {
+                    let new_len = local_winners.len().saturating_add(part_winners.len());
+                    let new_cap = local_winners.capacity().max(new_len);
+                    let incoming_payload: usize =
+                        part_winners.iter().map(|w| w.key_bytes.capacity()).sum();
+                    let cur_payload: usize =
+                        local_winners.iter().map(|w| w.key_bytes.capacity()).sum();
+                    let target_bytes = new_cap
+                        .saturating_mul(size_of::<CompactConfirmedWinner>())
+                        .saturating_add(cur_payload)
+                        .saturating_add(incoming_payload);
+                    local_winners_res.sync_exact(target_bytes)?;
+                    if new_len > local_winners.capacity() {
+                        local_winners.reserve_exact(new_len - local_winners.len());
+                    }
+                    local_winners.append(&mut part_winners);
+                    drop(part_winners);
+                    drop(part_winners_res);
+                    local_winners_res
+                        .sync_exact(compact_winners_allocated_bytes(&local_winners))?;
+                }
+                if local_winners.len() > top_k.limit.saturating_mul(2) {
+                    local_winners.sort_unstable_by(|a, b| {
+                        b.count.cmp(&a.count).then_with(|| {
+                            if key_descending {
+                                b.key_bytes.cmp(&a.key_bytes)
+                            } else {
+                                a.key_bytes.cmp(&b.key_bytes)
+                            }
+                        })
+                    });
+                    local_winners.truncate(top_k.limit);
+                    local_winners_res
+                        .sync_exact(compact_winners_allocated_bytes(&local_winners))?;
+                }
+                tokio::task::yield_now().await;
+            }
+            drop(table);
+            drop(table_res);
+            Ok((local_winners, local_winners_res))
+        });
+    }
+
+    let mut all_winners: Vec<CompactConfirmedWinner> = Vec::new();
+    let mut all_winners_res =
+        FusedReservation::new("FusedDictGroupExec[compact_all_winners]", pool);
+    while let Some(joined) = tokio::select! {
+        biased;
+        () = merge_cancel.cancelled() => {
+            abort_and_drain_join_set(&mut merge_join).await;
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        res = merge_join.join_next() => res,
+    } {
+        let (mut winners, winners_res) = match joined {
+            Ok(Ok(w)) => w,
+            Ok(Err(err)) => {
+                merge_cancel.cancel();
+                abort_and_drain_join_set(&mut merge_join).await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                merge_cancel.cancel();
+                abort_and_drain_join_set(&mut merge_join).await;
+                return Err(DataFusionError::Execution(format!(
+                    "compact merge worker join error: {join_err}"
+                )));
+            }
+        };
+        if winners.is_empty() {
+            drop(winners);
+            drop(winners_res);
+        } else {
+            let new_len = all_winners.len().saturating_add(winners.len());
+            let new_cap = all_winners.capacity().max(new_len);
+            let incoming_payload: usize = winners.iter().map(|w| w.key_bytes.capacity()).sum();
+            let cur_payload: usize = all_winners.iter().map(|w| w.key_bytes.capacity()).sum();
+            let target_bytes = new_cap
+                .saturating_mul(size_of::<CompactConfirmedWinner>())
+                .saturating_add(cur_payload)
+                .saturating_add(incoming_payload);
+            all_winners_res.sync_exact(target_bytes)?;
+            if new_len > all_winners.capacity() {
+                all_winners.reserve_exact(new_len - all_winners.len());
+            }
+            all_winners.append(&mut winners);
+            drop(winners);
+            drop(winners_res);
+            all_winners_res.sync_exact(compact_winners_allocated_bytes(&all_winners))?;
+        }
+    }
+
+    drop(shared_parts);
+    drop(registries_arc);
+    drop(worker_reservations);
+
+    let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", pool);
+    let batch = merge_and_emit_compact_top_k(
+        all_winners,
+        &CompactEmitOpts {
+            total_null_count,
+            has_null_group,
+            aggs: &spec.aggs,
+            top_k,
+            output_schema: &spec.output_schema,
+            key_output_type: &spec.key_output_type,
+        },
+        &mut output_res,
+    )?;
+    drop(all_winners_res);
+    Ok(RetainedBatches::single(batch, output_res))
+}
+
 /// Runs the dictionary-domain grouped scan across bounded parallel
 /// `MorselScheduler` + `JoinSet` workers (`W = min(target_partitions, actual_morsels)`,
 /// restricted to `partition_filter`'s file group in `Partial` mode) and emits
@@ -1498,6 +2060,37 @@ async fn execute_dict_group_scan(
         .object_store(&spec.file_scan_config.object_store_url)?;
 
     let target_partitions = context.session_config().target_partitions().max(1);
+
+    if spec.output_mode != AggregateOutputMode::Partial && top_k.is_some_and(|tk| tk.limit == 0) {
+        return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
+    }
+
+    if let Some(compact_top_k) = is_compact_fingerprint_top_k_eligible(&spec, top_k) {
+        match execute_compact_fingerprint_top_k(CompactTopKExecCtx {
+            spec: &spec,
+            filtered_config: &filtered_config,
+            object_store: &object_store,
+            target_partitions,
+            top_k: compact_top_k,
+            work_diag: work_diag.as_ref(),
+            exec_cancel: &exec_cancel,
+            pool: &pool,
+            #[cfg(test)]
+            test_hooks: test_hooks.as_ref(),
+        })
+        .await
+        {
+            Ok(retained) => return Ok(retained),
+            Err(DataFusionError::ResourcesExhausted(msg)) => {
+                tracing::debug!(
+                    reason = %msg,
+                    "compact fingerprint-count Top-K path exhausted memory pool; falling back to bounded generic path"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
     let mut scheduler_reservation = FusedReservation::new("FusedDictGroupExec[scheduler]", &pool);
     let seed_bytes = target_partitions.saturating_mul(size_of::<(usize, Morsel)>());
     let scheduler = Arc::new(MorselScheduler::try_new_reserved(
@@ -3278,5 +3871,259 @@ mod tests {
             0,
             "active stream drop must drain all parked object-store reads to 0"
         );
+    }
+
+    /// End-to-end verification of the compact fingerprint-count Top-K fast path
+    /// on Q34 (`SELECT 1, url, COUNT(*) AS c ... GROUP BY 1, url ORDER BY c DESC LIMIT 5`)
+    /// and Q13 (`SELECT url, COUNT(*) AS c ... WHERE url <> '' GROUP BY url ORDER BY c DESC LIMIT 5`)
+    /// shapes across multiple Vortex files with duplicate dictionary strings,
+    /// empty strings, and NULLs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn compact_fingerprint_top_k_q34_constant_projection_and_q13_not_empty_filter() {
+        use arrow::array::Int32Array;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::PhysicalSortExpr;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::physical_plan::ExecutionPlan;
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+        use datafusion::scalar::ScalarValue;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+
+        let mut expected_all: BTreeMap<Option<String>, i64> = BTreeMap::new();
+        let mut expected_non_empty: BTreeMap<String, i64> = BTreeMap::new();
+        let mut file_groups = Vec::new();
+
+        for file_idx in 0..4_usize {
+            let mut vals: Vec<Option<String>> = Vec::with_capacity(600);
+            for r in 0..600_usize {
+                let v = if r % 10 == 0 {
+                    // Empty string is the single most frequent key overall (60/file = 240 total),
+                    // so Q13 `WHERE url <> ''` must exclude it while Q34 keeps it at rank #1.
+                    Some(String::new())
+                } else if r % 25 == 0 {
+                    None
+                } else if r % 7 == 0 {
+                    let hot = r % 3;
+                    Some(format!("https://example.com/hot/{hot}"))
+                } else {
+                    let id = (file_idx * 17 + r) % 40;
+                    Some(format!("https://example.com/page/{id:03}"))
+                };
+                *expected_all.entry(v.clone()).or_insert(0) += 1;
+                if let Some(ref s) = v
+                    && !s.is_empty()
+                {
+                    *expected_non_empty.entry(s.clone()).or_insert(0) += 1;
+                }
+                vals.push(v);
+            }
+            let arr = Arc::new(StringArray::from(vals));
+            let rb = RecordBatch::try_new(Arc::clone(&schema), vec![arr]).expect("rb");
+            let vx_arr = session
+                .arrow()
+                .from_arrow_record_batch(rb, &schema)
+                .expect("from arrow");
+            let mut buf = Vec::new();
+            session
+                .write_options()
+                .write(&mut buf, vx_arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            let len = u64::try_from(buf.len()).expect("len");
+            let path = ObjectPath::from(format!("compact_q34_q13_{file_idx}.vortex"));
+            store.put(&path, buf.into()).await.expect("put");
+            file_groups.push(FileGroup::new(vec![PartitionedFile::new(
+                path.as_ref(),
+                len,
+            )]));
+        }
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("runtime");
+        runtime.register_object_store(
+            ObjectStoreUrl::parse("memory://test/")
+                .expect("url")
+                .as_ref(),
+            Arc::clone(&store),
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(4),
+            runtime,
+        );
+
+        // 1. Q34 shape: ProjectionExec(1, url, c) -> SortExec(c DESC, url ASC, fetch=5)
+        //    over FusedDictGroupExec with DictTopKSpec(limit=5).
+        let top_k = DictTopKSpec {
+            limit: 5,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        };
+        let q34_dict_exec: Arc<dyn ExecutionPlan> = Arc::new(make_exec(
+            &schema,
+            file_groups.clone(),
+            &session,
+            AggregateOutputMode::Single,
+            Some(top_k),
+        ));
+        let q34_proj: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(
+                vec![
+                    (
+                        Arc::new(Literal::new(ScalarValue::Int32(Some(1))))
+                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                        "const_one".to_owned(),
+                    ),
+                    (
+                        Arc::new(Column::new("url", 0))
+                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                        "url".to_owned(),
+                    ),
+                    (
+                        Arc::new(Column::new("c", 1))
+                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                        "c".to_owned(),
+                    ),
+                ],
+                q34_dict_exec,
+            )
+            .expect("proj"),
+        );
+        let q34_sort: Arc<dyn ExecutionPlan> = Arc::new(
+            SortExec::new(
+                [
+                    PhysicalSortExpr::new_default(Arc::new(Column::new("c", 2))).desc(),
+                    PhysicalSortExpr::new_default(Arc::new(Column::new("url", 1))).asc(),
+                ]
+                .into(),
+                q34_proj,
+            )
+            .with_fetch(Some(5)),
+        );
+        let q34_batches = collect(q34_sort, ctx.task_ctx())
+            .await
+            .expect("collect q34");
+        let mut q34_actual: Vec<(i32, Option<String>, i64)> = Vec::new();
+        for b in &q34_batches {
+            let ones = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("i32");
+            let urls = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+            let cnts = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            for i in 0..b.num_rows() {
+                q34_actual.push((
+                    ones.value(i),
+                    (!urls.is_null(i)).then(|| urls.value(i).to_owned()),
+                    cnts.value(i),
+                ));
+            }
+        }
+        let mut q34_expected: Vec<(i32, Option<String>, i64)> = expected_all
+            .into_iter()
+            .map(|(k, c)| (1_i32, k, c))
+            .collect();
+        q34_expected.sort_by(|a, b| {
+            b.2.cmp(&a.2).then_with(|| match (&a.1, &b.1) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(ka), Some(kb)) => ka.cmp(kb),
+            })
+        });
+        q34_expected.truncate(5);
+        assert_eq!(q34_actual, q34_expected);
+        assert_eq!(q34_actual[0].1.as_deref(), Some(""));
+
+        // 2. Q13 shape: `WHERE url <> ''` pushed into VortexSource + DictTopKSpec(limit=5).
+        let not_empty_pred: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("url", 0)),
+                Operator::NotEq,
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
+            ));
+        let base_source = VortexSource::new(Arc::clone(&schema).into(), session.clone());
+        let pushed = datafusion::datasource::physical_plan::FileSource::try_pushdown_filters(
+            &base_source,
+            vec![not_empty_pred],
+            &datafusion::config::ConfigOptions::default(),
+        )
+        .expect("pushdown url <> ''");
+        let pushed_file_source = pushed
+            .updated_node
+            .expect("vortex accepts url <> '' pushdown");
+        let vortex_source = pushed_file_source
+            .downcast_ref::<VortexSource>()
+            .expect("VortexSource")
+            .clone();
+        let vortex_source = Arc::new(vortex_source);
+        let file_scan_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://test/").expect("url"),
+            Arc::clone(&vortex_source)
+                as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        )
+        .with_file_groups(file_groups)
+        .build();
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8, true),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let q13_exec: Arc<dyn ExecutionPlan> = Arc::new(
+            FusedDictGroupExec::from_spec(FusedDictGroupSpec {
+                file_scan_config,
+                vortex_source,
+                source_scan_col: 0,
+                source_field: Arc::new(schema.field(0).clone()),
+                key_expr: None,
+                key_output_type: DataType::Utf8,
+                aggs: vec![DictGroupAggKind::CountStar],
+                output_mode: AggregateOutputMode::Single,
+                output_schema: out_schema,
+                has_filter: true,
+            })
+            .with_top_k(Some(top_k)),
+        );
+        let q13_batches = collect(q13_exec, ctx.task_ctx())
+            .await
+            .expect("collect q13");
+        let mut q13_actual: Vec<(String, i64)> = Vec::new();
+        for b in &q13_batches {
+            let urls = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+            let cnts = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            for i in 0..b.num_rows() {
+                assert!(!urls.is_null(i), "url <> '' must filter out NULLs");
+                assert!(!urls.value(i).is_empty(), "url <> '' must filter out ''");
+                q13_actual.push((urls.value(i).to_owned(), cnts.value(i)));
+            }
+        }
+        let mut q13_expected: Vec<(String, i64)> = expected_non_empty.into_iter().collect();
+        q13_expected.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        q13_expected.truncate(5);
+        assert_eq!(q13_actual, q13_expected);
+        assert_eq!(pool.reserved(), 0);
     }
 }

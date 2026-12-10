@@ -4789,7 +4789,7 @@ fn shared_dict_eval_single_flight_fallback_retry_and_source_accounting() {
         let entered = Arc::clone(&a_in_flight);
         let release = Arc::clone(&release_a);
         std::thread::spawn(move || {
-            reg.get_or_eval(&src, 0, || {
+            reg.get_or_eval(&src, 0, |_| {
                 let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                 max_c.fetch_max(cur, Ordering::SeqCst);
                 att.fetch_add(1, Ordering::SeqCst);
@@ -4813,7 +4813,7 @@ fn shared_dict_eval_single_flight_fallback_retry_and_source_accounting() {
         let entered = Arc::clone(&b_in_flight);
         let release = Arc::clone(&release_b);
         std::thread::spawn(move || {
-            reg.get_or_eval(&src, 0, || {
+            reg.get_or_eval(&src, 0, |_| {
                 let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                 max_c.fetch_max(cur, Ordering::SeqCst);
                 att.fetch_add(1, Ordering::SeqCst);
@@ -4852,7 +4852,7 @@ fn shared_dict_eval_single_flight_fallback_retry_and_source_accounting() {
         let max_c = Arc::clone(&max_concurrent);
         let att = Arc::clone(&attempts);
         std::thread::spawn(move || {
-            reg.get_or_eval(&src, 0, || {
+            reg.get_or_eval(&src, 0, |_| {
                 let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                 max_c.fetch_max(cur, Ordering::SeqCst);
                 att.fetch_add(1, Ordering::SeqCst);
@@ -4906,7 +4906,7 @@ fn shared_dict_eval_single_flight_fallback_retry_and_source_accounting() {
         VarBinViewArray::from_iter_str((0..256).map(|i| format!("alt-{i:03}"))).into_array();
     let result_1_bytes = usize::try_from(result_arr_1.nbytes()).expect("nbytes fits in usize");
     let res1 = registry
-        .get_or_eval(&source_vals, 1, || {
+        .get_or_eval(&source_vals, 1, |_| {
             Ok(Some(super::dict_eval::CachedEvalResult::Values {
                 values: result_arr_1,
                 compacted: None,
@@ -7734,5 +7734,108 @@ async fn distinct_dedup_filter_redecode_compressed_and_final_parity() {
         ctx.runtime_env().memory_pool.reserved(),
         0,
         "pool.reserved() must be 0 after COUNT(DISTINCT) queries"
+    );
+}
+
+/// Verifies end-to-end `Q28`-shaped dictionary aggregation:
+/// `REGEXP_REPLACE(referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k`,
+/// `AVG(length(referer)) AS l`, `COUNT(*) AS c`, `MIN(referer)`,
+/// `WHERE referer <> ''`, `GROUP BY k`, `HAVING COUNT(*) > ...`,
+/// `ORDER BY l DESC, k ASC LIMIT 25` over > 256 unique dictionary entries
+/// (triggering compacted `FlatDict` host extraction, native UTF-8 `length()`,
+/// and sorted-dict `MIN(referer)` folding) with ASCII + multi-byte UTF-8 URLs,
+/// non-matching strings, empty strings, and `NULL`s.
+#[tokio::test]
+async fn q28_regexp_replace_avg_char_length_min_referer_parity() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "referer",
+        DataType::Utf8View,
+        true,
+    )]));
+    let mut batches = Vec::new();
+    for b in 0..4i32 {
+        let mut refs = Vec::with_capacity(4_000);
+        for i in 0..4_000i32 {
+            let v = match (i + b) % 29 {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some(format!("direct-ref-{}", (i + b) % 4)),
+                3 => Some(format!(
+                    "https://пример.рф/путь/{:03}?q=тест{}",
+                    (i * 5 + b) % 45,
+                    b
+                )),
+                4 => Some(format!(
+                    "http://café.example.org/page/{:03}/résumé",
+                    (i * 3 + b) % 45
+                )),
+                _ => {
+                    let dom = (i + b * 3) % 10;
+                    let path = (i * 7 + b) % 60;
+                    let scheme = if (i + b) % 2 == 0 {
+                        "https://www."
+                    } else {
+                        "http://"
+                    };
+                    Some(format!("{scheme}host{dom:02}.example.org/item/{path:03}"))
+                }
+            };
+            refs.push(v);
+        }
+        batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(arrow::array::StringViewArray::from(refs))],
+            )
+            .expect("batch"),
+        );
+    }
+    let ctx = setup_vortex_table(&batches, 2, None).await;
+    let sql = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                      AVG(length(referer)) AS l, COUNT(*) AS c, MIN(referer) AS m \
+               FROM t \
+               WHERE referer <> '' \
+               GROUP BY k \
+               HAVING COUNT(*) > 50 \
+               ORDER BY l DESC, k ASC LIMIT 25";
+    assert_sql_parity(&ctx, sql, "layout=GermanStr").await;
+
+    // Also verify distributed `Partial -> Final` parity.
+    let df = ctx.sql(sql).await.expect("sql");
+    let baseline_plan = df.create_physical_plan().await.expect("plan");
+    let distributed_plan = Arc::clone(&baseline_plan)
+        .transform_down(|node| {
+            if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
+            {
+                return Ok(Transformed::yes(fuse_vortex_plans(Arc::clone(&node))));
+            }
+            Ok(Transformed::no(node))
+        })
+        .expect("transform")
+        .data;
+    let explain = displayable(distributed_plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        explain.contains("VortexAggregateExec: mode=Partial"),
+        "expected VortexAggregateExec: mode=Partial in plan:\n{explain}"
+    );
+    let baseline_batches = datafusion::physical_plan::collect(baseline_plan, ctx.task_ctx())
+        .await
+        .expect("baseline collect");
+    let distributed_batches = datafusion::physical_plan::collect(distributed_plan, ctx.task_ctx())
+        .await
+        .expect("distributed collect");
+    assert_eq!(
+        batches_to_sorted_lines(&baseline_batches),
+        batches_to_sorted_lines(&distributed_batches),
+        "Q28 distributed Partial -> Final parity mismatch"
+    );
+
+    assert_eq!(
+        ctx.runtime_env().memory_pool.reserved(),
+        0,
+        "pool.reserved() must be 0 after Q28 query"
     );
 }

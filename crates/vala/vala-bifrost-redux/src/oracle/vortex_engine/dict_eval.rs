@@ -136,11 +136,15 @@ pub(crate) enum NativeKernel {
     ByteLength,
     /// `bit_length(x)` via native Vortex `ByteLength * 8`.
     BitLength,
+    /// `length(x)` / `char_length(x)` / `character_length(x)` over UTF-8
+    /// strings with an ASCII fast path (`bytes.len()`) and UTF-8 character
+    /// count fallback.
+    CharLength,
     /// `date_part('second' | 'minute' | 'hour', to_timestamp_seconds(col0))`
     /// evaluated directly over primitive Unix epoch seconds.
     TimestampSecondsPart(TimePart),
-    /// Anchored URL host `regexp_replace` evaluated directly over compressed
-    /// `OnPair` dictionaries via prefix-only token decoding.
+    /// Anchored URL host `regexp_replace` evaluated natively over compressed
+    /// `OnPair`, `FlatDict`, and `VarBinView` dictionaries.
     PrefixDelimExtract(PrefixDelimPattern),
 }
 
@@ -212,8 +216,10 @@ impl ComputedColSpec {
 
 /// Detects native kernels for a single-column `expr`:
 /// - `octet_length(col0)` / `byte_length(col0)` / `bit_length(col0)`
+/// - `length(col0)` / `char_length(col0)` / `character_length(col0)` on UTF-8
 /// - `date_part('second' | 'minute' | 'hour', to_timestamp_seconds(col0))`
 ///   (or `CAST(col0 AS Timestamp(Second, None))` / direct `Timestamp(Second, None)`).
+/// - `regexp_replace(col0, '^https?://(?:www\.)?([^/]+)/.*$', '\1')` (and without `www.`).
 fn detect_native_kernel(
     expr: &Arc<dyn PhysicalExpr>,
     input_schema: &SchemaRef,
@@ -228,6 +234,14 @@ fn detect_native_kernel(
         return match sfn.name() {
             "octet_length" | "byte_length" => Some(NativeKernel::ByteLength),
             "bit_length" => Some(NativeKernel::BitLength),
+            "character_length" | "char_length" | "length"
+                if matches!(
+                    input_dt,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) =>
+            {
+                Some(NativeKernel::CharLength)
+            }
             _ => None,
         };
     }
@@ -436,8 +450,10 @@ impl DictEvalKey {
 
 /// Interior mutable state of [`SharedDictEvalRegistry`].
 struct DictEvalRegistryState {
-    /// Completed `(key, result)` entries keyed by `(VortexArrayRef::ptr_eq, expr_idx)`.
-    entries: Vec<(DictEvalKey, Arc<CachedEvalResult>)>,
+    /// Completed `(key, result, reservation)` entries keyed by `(VortexArrayRef::ptr_eq, expr_idx)`.
+    /// Each entry retains its own [`MemoryReservation`] moved directly from
+    /// evaluation so retained bytes are never briefly freed and re-acquired.
+    entries: Vec<(DictEvalKey, Arc<CachedEvalResult>, MemoryReservation)>,
     /// Keys currently owned by one in-flight evaluating worker.
     in_flight: Vec<DictEvalKey>,
     /// Cached unpacked [`CompressedOnPairDict`]s keyed by `source_values` pointer identity,
@@ -602,11 +618,22 @@ impl SharedDictEvalRegistry {
         MemoryConsumer::new("VortexAggregateExec[dict_eval_arrow_input]").register(&self.pool)
     }
 
+    /// Creates an empty [`MemoryReservation`] against this query's execution
+    /// pool for pre-reserving scratch and output allocations during
+    /// dictionary-lifted expression evaluation.
+    #[must_use]
+    pub(crate) fn new_eval_scratch_reservation(&self) -> MemoryReservation {
+        MemoryConsumer::new("VortexAggregateExec[dict_eval_scratch]").register(&self.pool)
+    }
+
     /// Returns the bytes currently reserved by this registry.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn reserved_bytes(&self) -> usize {
-        self.inner.lock().map_or(0, |g| g.reservation.size())
+        self.inner.lock().map_or(0, |g| {
+            let entry_bytes: usize = g.entries.iter().map(|(_, _, r)| r.size()).sum();
+            g.reservation.size().saturating_add(entry_bytes)
+        })
     }
 
     /// Returns the number of cached evaluated entries stored in this registry.
@@ -640,8 +667,8 @@ impl SharedDictEvalRegistry {
         Ok(guard
             .entries
             .iter()
-            .find(|(k, _)| k.matches(source_values, expr_idx))
-            .map(|(_, res)| Arc::clone(res)))
+            .find(|(k, _, _)| k.matches(source_values, expr_idx))
+            .map(|(_, res, _)| Arc::clone(res)))
     }
 
     /// Single-flight lookup-or-evaluate for `(source_values, expr_idx)`.
@@ -660,17 +687,17 @@ impl SharedDictEvalRegistry {
         &self,
         source_values: &VortexArrayRef,
         expr_idx: usize,
-        build: impl FnOnce() -> DataFusionResult<Option<CachedEvalResult>>,
+        build: impl FnOnce(&mut MemoryReservation) -> DataFusionResult<Option<CachedEvalResult>>,
     ) -> DataFusionResult<Option<Arc<CachedEvalResult>>> {
         {
             let mut guard = self.inner.lock().map_err(|_| {
                 DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
             })?;
             loop {
-                if let Some((_, existing)) = guard
+                if let Some((_, existing, _)) = guard
                     .entries
                     .iter()
-                    .find(|(k, _)| k.matches(source_values, expr_idx))
+                    .find(|(k, _, _)| k.matches(source_values, expr_idx))
                 {
                     return Ok(Some(Arc::clone(existing)));
                 }
@@ -707,7 +734,8 @@ impl SharedDictEvalRegistry {
             active: true,
         };
 
-        let built = build();
+        let mut eval_reservation = self.new_eval_scratch_reservation();
+        let built = build(&mut eval_reservation);
 
         let mut guard = self.inner.lock().map_err(|_| {
             DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
@@ -720,10 +748,10 @@ impl SharedDictEvalRegistry {
 
         match built? {
             Some(result) => {
-                if let Some((_, existing)) = guard
+                if let Some((_, existing, _)) = guard
                     .entries
                     .iter()
-                    .find(|(k, _)| k.matches(source_values, expr_idx))
+                    .find(|(k, _, _)| k.matches(source_values, expr_idx))
                 {
                     return Ok(Some(Arc::clone(existing)));
                 }
@@ -737,17 +765,25 @@ impl SharedDictEvalRegistry {
                     0
                 };
                 let grow_bytes = result.allocated_bytes().saturating_add(source_bytes);
-                guard.reservation.try_grow(grow_bytes)?;
+                let pre_reserved = eval_reservation.size();
+                if grow_bytes > pre_reserved {
+                    eval_reservation.try_grow(grow_bytes - pre_reserved)?;
+                } else if grow_bytes < pre_reserved {
+                    eval_reservation.shrink(pre_reserved - grow_bytes);
+                }
                 if source_newly_retained {
                     guard.retained_sources.push(source_values.clone());
                 }
                 let arc = Arc::new(result);
+                // Move the already-reserved `eval_reservation` directly into the
+                // cache entry so retained capacity is never freed and re-acquired.
                 guard.entries.push((
                     DictEvalKey {
                         source_values: source_values.clone(),
                         expr_idx,
                     },
                     Arc::clone(&arc),
+                    eval_reservation,
                 ));
                 Ok(Some(arc))
             }
@@ -1220,17 +1256,23 @@ fn eval_computed_col(
                 || cumulative_rows.saturating_mul(8) >= dict_len;
             if allow_full_dict
                 && let Some(eval_res) =
-                    eval_ctx.shared_eval.get_or_eval(values, expr_idx, || {
-                        try_eval_on_dict_values(
-                            values,
-                            spec,
-                            eval_ctx.cache,
-                            eval_ctx.shared_eval,
-                            eval_ctx.shared_dicts,
-                            eval_ctx.session,
-                            eval_ctx.ctx,
-                        )
-                    })?
+                    eval_ctx
+                        .shared_eval
+                        .get_or_eval(values, expr_idx, |eval_reservation| {
+                            let env = DictEvalEnv {
+                                shared_eval: eval_ctx.shared_eval,
+                                shared_dicts: eval_ctx.shared_dicts,
+                                session: eval_ctx.session,
+                            };
+                            try_eval_on_dict_values(
+                                values,
+                                spec,
+                                eval_ctx.cache,
+                                &env,
+                                eval_reservation,
+                                eval_ctx.ctx,
+                            )
+                        })?
             {
                 eval_ctx
                     .cache
@@ -1443,9 +1485,23 @@ fn cached_result_to_col(
     }
 }
 
+/// Immutable shared registries and session borrowed during dictionary evaluation.
+struct DictEvalEnv<'a> {
+    /// Query-scoped single-flight dictionary evaluation registry.
+    shared_eval: &'a SharedDictEvalRegistry,
+    /// Optional shared borrowed string dictionary registry.
+    shared_dicts: Option<&'a SharedBorrowedDictRegistry>,
+    /// Vortex session for Arrow-to-Vortex array conversion.
+    session: &'a VortexSession,
+}
+
 /// Attempts to evaluate `spec` once over the dictionary's `values` array,
 /// automatically compacting low-cardinality GROUP BY key outputs
 /// (`unique_len * 2 <= dict_len` for `dict_len >= 256`).
+///
+/// Pre-reserves scratch and output capacity on `eval_reservation` before
+/// allocating so tight query memory pools fail cleanly with
+/// [`DataFusionError::ResourcesExhausted`].
 ///
 /// Returns `Ok(None)` if full-dict evaluation returns an error (e.g. a fallible
 /// `CAST` on an unreferenced filtered-out dictionary entry), signaling the caller
@@ -1454,15 +1510,33 @@ fn try_eval_on_dict_values(
     values: &VortexArrayRef,
     spec: &ComputedColSpec,
     cache: &mut DictEvalCache,
-    shared_eval: &SharedDictEvalRegistry,
-    shared_dicts: Option<&SharedBorrowedDictRegistry>,
-    session: &VortexSession,
+    env: &DictEvalEnv<'_>,
+    eval_reservation: &mut MemoryReservation,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Option<CachedEvalResult>> {
-    // 1. Native Vortex ByteLength / BitLength kernel fast path (zero OnPair decompression!).
+    // 1. Native Vortex ByteLength / BitLength / CharLength kernel fast path.
     if let Some(kernel @ (NativeKernel::ByteLength | NativeKernel::BitLength)) = spec.native_kernel
-        && let Some(res) =
-            try_eval_native_byte_length(values, kernel, spec.output_field.data_type(), ctx)?
+        && let Some(res) = try_eval_native_byte_length(
+            values,
+            kernel,
+            spec.output_field.data_type(),
+            eval_reservation,
+            ctx,
+        )?
+    {
+        return Ok(Some(CachedEvalResult::Values {
+            values: res,
+            compacted: None,
+        }));
+    }
+    if let Some(NativeKernel::CharLength) = spec.native_kernel
+        && let Some(res) = try_eval_native_char_length(
+            values,
+            spec.output_field.data_type(),
+            env.shared_eval,
+            eval_reservation,
+            ctx,
+        )?
     {
         return Ok(Some(CachedEvalResult::Values {
             values: res,
@@ -1470,25 +1544,60 @@ fn try_eval_on_dict_values(
         }));
     }
 
-    // 2. Native OnPair prefix-only URL host extraction with fused compaction
-    // (stops decoding at closing `/`, shares the unpacked `SharedOnPairView`).
-    if let Some(NativeKernel::PrefixDelimExtract(pattern)) = spec.native_kernel
-        && let Some(view) = shared_eval.get_or_build_onpair_view(values, ctx)?
-    {
-        let (result, _, _) = eval_native_prefix_delim_inner(
-            &view,
-            pattern,
-            spec.output_field.as_ref(),
-            spec.is_group_key,
-        )?;
-        return Ok(Some(result));
+    // 2. Native URL host extraction with fused compaction:
+    //    - `OnPair`: prefix-only token decoding (stops at closing `'/'`).
+    //    - `FlatDict`: zero-copy contiguous byte scan with whole-dict newline
+    //      check and sorted-run prefix memoization.
+    //    - Other UTF-8 dictionary arrays (`VarBinView`, `VarBin`): prefix-memoized
+    //      byte scan bypassing the generic regex engine.
+    if let Some(NativeKernel::PrefixDelimExtract(pattern)) = spec.native_kernel {
+        if let Some(view) = env.shared_eval.get_or_build_onpair_view(values, ctx)? {
+            let (result, _, _) = eval_native_prefix_delim_inner(
+                &view,
+                pattern,
+                spec.output_field.as_ref(),
+                spec.is_group_key,
+                eval_reservation,
+            )?;
+            return Ok(Some(result));
+        }
+        if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
+            let result = eval_native_prefix_delim_flat(
+                retained.flat(),
+                pattern,
+                spec.output_field.as_ref(),
+                spec.is_group_key,
+                eval_reservation,
+            )?;
+            return Ok(Some(result));
+        }
+        if matches!(values.dtype(), DType::Utf8(_)) {
+            let vbv = values
+                .clone()
+                .execute::<VarBinViewArray>(ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let result = eval_native_prefix_delim_varbinview(
+                &vbv,
+                pattern,
+                spec.output_field.as_ref(),
+                spec.is_group_key,
+                eval_reservation,
+                ctx,
+            )?;
+            return Ok(Some(result));
+        }
     }
 
     // 3. Generic DataFusion PhysicalExpr evaluation over 1-column Arrow batch of `values`,
     // reusing the cached decoded Arrow input array across multiple expressions on the same dict.
     let expected_field = spec.input_schema.field(0);
-    let arrow_vals =
-        cache.get_or_decode_arrow_input(values, expected_field, shared_eval, shared_dicts, ctx)?;
+    let arrow_vals = cache.get_or_decode_arrow_input(
+        values,
+        expected_field,
+        env.shared_eval,
+        env.shared_dicts,
+        ctx,
+    )?;
     let dict_batch = RecordBatch::try_new(Arc::clone(&spec.input_schema), vec![arrow_vals])
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
 
@@ -1506,7 +1615,8 @@ fn try_eval_on_dict_values(
                 arrow::compute::cast(&arr, target_dt)
                     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
             };
-            let vx_arr = session
+            let vx_arr = env
+                .session
                 .arrow()
                 .from_arrow_array(arr, spec.output_field.as_ref())
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -1617,8 +1727,17 @@ pub(crate) fn eval_native_prefix_delim_with_stats(
     let Some(view) = CompressedOnPairDict::try_new(values, ctx)? else {
         return Ok(None);
     };
-    let (res, early_stopped_rows, tail_tokens_skipped) =
-        eval_native_prefix_delim_inner(&view, pattern, output_field, compact_group_key)?;
+    let pool: Arc<dyn MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+    let mut reservation =
+        MemoryConsumer::new("VortexAggregateExec[prefix_delim_test]").register(&pool);
+    let (res, early_stopped_rows, tail_tokens_skipped) = eval_native_prefix_delim_inner(
+        &view,
+        pattern,
+        output_field,
+        compact_group_key,
+        &mut reservation,
+    )?;
     Ok(Some((
         res,
         PrefixDelimStats {
@@ -1626,6 +1745,25 @@ pub(crate) fn eval_native_prefix_delim_with_stats(
             tail_tokens_skipped,
         },
     )))
+}
+
+/// Appends `bytes` into `scratch`, pre-reserving any capacity growth on
+/// `reservation` before reallocating `scratch`.
+#[inline]
+fn extend_scratch_reserved(
+    scratch: &mut Vec<u8>,
+    bytes: &[u8],
+    reservation: &mut MemoryReservation,
+) -> DataFusionResult<()> {
+    let needed = scratch.len().saturating_add(bytes.len());
+    if needed > scratch.capacity() {
+        let old_cap = scratch.capacity();
+        let target = needed.max(old_cap.saturating_mul(2));
+        reservation.try_grow(target.saturating_sub(old_cap))?;
+        scratch.reserve(target.saturating_sub(scratch.len()));
+    }
+    scratch.extend_from_slice(bytes);
+    Ok(())
 }
 
 /// Incremental 2-state prefix-only URL host extractor for one compressed
@@ -1639,6 +1777,8 @@ pub(crate) fn eval_native_prefix_delim_with_stats(
 ///   scanning token bytes for `'/'`, strips optional `"www."` (preserving
 ///   `http://www./...` backtracking), checks tail tokens via `token_meta` and
 ///   `nl_matcher`, and returns `(extracted_slice, skipped_tail_token_count)`.
+///
+/// Pre-reserves any growth of `scratch` on `reservation` before reallocating.
 #[inline]
 fn extract_prefix_delim_row<'a>(
     view: &CompressedOnPairDict,
@@ -1647,7 +1787,8 @@ fn extract_prefix_delim_row<'a>(
     token_meta: &[TokenDelimMeta],
     nl_matcher: &NewlineTokenMatcher,
     scratch: &'a mut Vec<u8>,
-) -> (&'a [u8], usize) {
+    reservation: &mut MemoryReservation,
+) -> DataFusionResult<(&'a [u8], usize)> {
     scratch.clear();
     let codes = view.row_codes(row);
     let mut idx = 0usize;
@@ -1656,7 +1797,7 @@ fn extract_prefix_delim_row<'a>(
     // State 0 (Scheme): decode tokens until >= 8 bytes (or end of row).
     while idx < codes.len() && scratch.len() < 8 {
         last_tok_start = scratch.len();
-        scratch.extend_from_slice(view.dict_token(codes[idx]));
+        extend_scratch_reserved(scratch, view.dict_token(codes[idx]), reservation)?;
         idx += 1;
     }
     let host_start = if scratch.starts_with(b"http://") {
@@ -1665,9 +1806,9 @@ fn extract_prefix_delim_row<'a>(
         8
     } else {
         for &c in &codes[idx..] {
-            scratch.extend_from_slice(view.dict_token(c));
+            extend_scratch_reserved(scratch, view.dict_token(c), reservation)?;
         }
-        return (scratch.as_slice(), 0);
+        return Ok((scratch.as_slice(), 0));
     };
 
     // If State 0 decoded past `host_start`, only `codes[idx - 1]` spans bytes
@@ -1687,18 +1828,18 @@ fn extract_prefix_delim_row<'a>(
                 let remaining_codes = &codes[idx..];
                 if slash_pos == host_start {
                     for &c in remaining_codes {
-                        scratch.extend_from_slice(view.dict_token(c));
+                        extend_scratch_reserved(scratch, view.dict_token(c), reservation)?;
                     }
-                    return (scratch.as_slice(), 0);
+                    return Ok((scratch.as_slice(), 0));
                 }
                 let tail_has_newline = (last_meta.has_newline()
                     && scratch[slash_pos + 1..].contains(&b'\n'))
                     || nl_matcher.any_contains_newline(remaining_codes);
                 if tail_has_newline {
                     for &c in remaining_codes {
-                        scratch.extend_from_slice(view.dict_token(c));
+                        extend_scratch_reserved(scratch, view.dict_token(c), reservation)?;
                     }
-                    return (scratch.as_slice(), 0);
+                    return Ok((scratch.as_slice(), 0));
                 }
                 let cap_start = if pattern.strip_www
                     && slash_pos - host_start > 4
@@ -1708,7 +1849,7 @@ fn extract_prefix_delim_row<'a>(
                 } else {
                     host_start
                 };
-                return (&scratch[cap_start..slash_pos], remaining_codes.len());
+                return Ok((&scratch[cap_start..slash_pos], remaining_codes.len()));
             }
         }
     }
@@ -1720,7 +1861,7 @@ fn extract_prefix_delim_row<'a>(
         let meta = token_meta[usize::from(code)];
         let tok = view.dict_token(code);
         if !meta.has_slash() {
-            scratch.extend_from_slice(tok);
+            extend_scratch_reserved(scratch, tok, reservation)?;
             idx += 1;
             continue;
         }
@@ -1730,22 +1871,22 @@ fn extract_prefix_delim_row<'a>(
         let slash_pos = scratch.len() + rel;
         let remaining_codes = &codes[idx + 1..];
         if slash_pos == host_start {
-            scratch.extend_from_slice(tok);
+            extend_scratch_reserved(scratch, tok, reservation)?;
             for &c in remaining_codes {
-                scratch.extend_from_slice(view.dict_token(c));
+                extend_scratch_reserved(scratch, view.dict_token(c), reservation)?;
             }
-            return (scratch.as_slice(), 0);
+            return Ok((scratch.as_slice(), 0));
         }
         let tail_has_newline = (meta.has_newline() && tok[rel + 1..].contains(&b'\n'))
             || nl_matcher.any_contains_newline(remaining_codes);
         if tail_has_newline {
-            scratch.extend_from_slice(tok);
+            extend_scratch_reserved(scratch, tok, reservation)?;
             for &c in remaining_codes {
-                scratch.extend_from_slice(view.dict_token(c));
+                extend_scratch_reserved(scratch, view.dict_token(c), reservation)?;
             }
-            return (scratch.as_slice(), 0);
+            return Ok((scratch.as_slice(), 0));
         }
-        scratch.extend_from_slice(&tok[..rel]);
+        extend_scratch_reserved(scratch, &tok[..rel], reservation)?;
         let cap_start = if pattern.strip_www
             && slash_pos - host_start > 4
             && scratch[host_start..host_start + 4] == *b"www."
@@ -1754,10 +1895,95 @@ fn extract_prefix_delim_row<'a>(
         } else {
             host_start
         };
-        return (&scratch[cap_start..slash_pos], remaining_codes.len());
+        return Ok((&scratch[cap_start..slash_pos], remaining_codes.len()));
     }
 
-    (scratch.as_slice(), 0)
+    Ok((scratch.as_slice(), 0))
+}
+
+/// Computes exact per-row out-of-line (`> 12` bytes) payload bytes that
+/// compaction-abort reconstruction will copy into `VarBinViewBuilder` when
+/// replaying `remap` plus `out_slice`.
+#[inline]
+fn compaction_abort_replay_ool_bytes(
+    remap: &[u32],
+    unique_offsets: &[usize],
+    out_slice_len: usize,
+) -> usize {
+    let mut total = if out_slice_len > 12 { out_slice_len } else { 0 };
+    for &cid in remap {
+        if cid != COMPACT_NULL_ID {
+            let ci = cid as usize;
+            let len = unique_offsets[ci + 1] - unique_offsets[ci];
+            if len > 12 {
+                total = total.saturating_add(len);
+            }
+        }
+    }
+    total
+}
+
+/// Reserves initial scratch capacity for fused prefix-delim dictionary
+/// compaction (`FlatTagTable`, `unique_hashes`, `unique_arena`,
+/// `unique_offsets`, `remap`) before any of those buffers are allocated.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+/// cannot satisfy the initial scratch reservation.
+fn reserve_compaction_scratch_init(
+    reservation: &mut MemoryReservation,
+    n: usize,
+    init_cap: usize,
+) -> DataFusionResult<usize> {
+    let bytes = init_cap
+        .saturating_mul(8)
+        .saturating_add(init_cap.saturating_mul(size_of::<u64>()))
+        .saturating_add(init_cap.saturating_mul(16))
+        .saturating_add(
+            init_cap
+                .saturating_add(1)
+                .saturating_mul(size_of::<usize>()),
+        )
+        .saturating_add(n.saturating_mul(size_of::<u32>()));
+    reservation.try_grow(bytes)?;
+    Ok(bytes)
+}
+
+/// Reserves incremental growth of `unique_arena`, `unique_hashes`,
+/// `unique_offsets`, and `FlatTagTable` before inserting a new unique host.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+/// cannot satisfy the growth reservation.
+fn reserve_compaction_insert_growth(
+    reservation: &mut MemoryReservation,
+    scratch_bytes: &mut usize,
+    unique_arena: &mut Vec<u8>,
+    (hashes_len, hashes_cap): (usize, usize),
+    new_bytes_len: usize,
+) -> DataFusionResult<()> {
+    if unique_arena.len().saturating_add(new_bytes_len) > unique_arena.capacity() {
+        let old_cap = unique_arena.capacity();
+        let target = unique_arena
+            .len()
+            .saturating_add(new_bytes_len)
+            .max(old_cap.saturating_mul(2));
+        let grow = target.saturating_sub(old_cap);
+        reservation.try_grow(grow)?;
+        *scratch_bytes = scratch_bytes.saturating_add(grow);
+        unique_arena.reserve(target.saturating_sub(unique_arena.len()));
+    }
+    if hashes_len == hashes_cap {
+        let new_cap = hashes_cap.saturating_mul(2).max(16);
+        let grow = new_cap
+            .saturating_sub(hashes_cap)
+            .saturating_mul(size_of::<u64>() + size_of::<usize>() + 8);
+        reservation.try_grow(grow)?;
+        *scratch_bytes = scratch_bytes.saturating_add(grow);
+    }
+    Ok(())
 }
 
 /// Evaluates an anchored URL-host [`PrefixDelimPattern`] over a shared unpacked
@@ -1765,19 +1991,22 @@ fn extract_prefix_delim_row<'a>(
 /// `compact_group_key && n >= MIN_COMPACT_DICT_LEN` so low-cardinality GROUP BY
 /// keys never allocate a full `N`-entry intermediate `VarBinViewArray`.
 ///
+/// Pre-reserves scratch and output capacity on `reservation` before allocating.
 /// If unique cardinality exceeds `N / 2`, aborts compaction cleanly,
 /// reconstructs rows `0..row`, and finishes building the full `N`-entry
 /// `VarBinViewArray`.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::Execution`] if compacted dictionary cardinality
-/// exceeds `u32::MAX`.
+/// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+/// cannot satisfy scratch or output allocations, or [`DataFusionError::Execution`]
+/// if compacted dictionary cardinality exceeds `u32::MAX`.
 fn eval_native_prefix_delim_inner(
     view: &CompressedOnPairDict,
     pattern: PrefixDelimPattern,
     output_field: &arrow::datatypes::Field,
     compact_group_key: bool,
+    reservation: &mut MemoryReservation,
 ) -> DataFusionResult<(CachedEvalResult, usize, usize)> {
     let token_meta = view.token_delim_meta();
     let nl_matcher = NewlineTokenMatcher::from_meta(token_meta);
@@ -1788,6 +2017,7 @@ fn eval_native_prefix_delim_inner(
     } else {
         Nullability::NonNullable
     };
+    reservation.try_grow(256)?;
     let mut scratch = Vec::with_capacity(256);
     let mut early_stopped_rows = 0usize;
     let mut tail_tokens_skipped = 0usize;
@@ -1795,6 +2025,7 @@ fn eval_native_prefix_delim_inner(
     if compact_group_key && n >= MIN_COMPACT_DICT_LEN {
         let max_unique = n / 2;
         let init_cap = max_unique.min(4096);
+        let mut scratch_bytes = reserve_compaction_scratch_init(reservation, n, init_cap)?;
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let mut table: FlatTagTable<u32> = FlatTagTable::with_capacity(init_cap);
         let mut unique_hashes: Vec<u64> = Vec::with_capacity(init_cap);
@@ -1802,17 +2033,32 @@ fn eval_native_prefix_delim_inner(
         let mut unique_offsets: Vec<usize> = Vec::with_capacity(init_cap.saturating_add(1));
         unique_offsets.push(0);
         let mut remap: Vec<u32> = Vec::with_capacity(n);
+        let mut prev_cid: Option<u32> = None;
 
         for row in 0..n {
             if !all_valid && !view.is_valid(row) {
                 remap.push(COMPACT_NULL_ID);
                 continue;
             }
-            let (out_slice, skipped) =
-                extract_prefix_delim_row(view, row, pattern, token_meta, &nl_matcher, &mut scratch);
+            let (out_slice, skipped) = extract_prefix_delim_row(
+                view,
+                row,
+                pattern,
+                token_meta,
+                &nl_matcher,
+                &mut scratch,
+                reservation,
+            )?;
             if skipped > 0 {
                 early_stopped_rows += 1;
                 tail_tokens_skipped += skipped;
+            }
+            if let Some(pcid) = prev_cid {
+                let pi = pcid as usize;
+                if &unique_arena[unique_offsets[pi]..unique_offsets[pi + 1]] == out_slice {
+                    remap.push(pcid);
+                    continue;
+                }
             }
             let h = table_hash(hasher.hash_bytes(out_slice));
             if let Some(&cid) = table.find(h, |&cid| {
@@ -1820,9 +2066,15 @@ fn eval_native_prefix_delim_inner(
                 &unique_arena[unique_offsets[ci]..unique_offsets[ci + 1]] == out_slice
             }) {
                 remap.push(cid);
+                prev_cid = Some(cid);
             } else if unique_hashes.len() >= max_unique {
-                // Compaction abort (`unique_len > n / 2`): reconstruct rows
-                // `0..row` from `remap`, append `row`, then continue directly.
+                // Compaction abort (`unique_len > n / 2`): reserve descriptor
+                // buffer + exact per-row out-of-line payload bytes before
+                // allocating `full_builder`, reconstruct `0..row`, then free scratch.
+                let replay_ool =
+                    compaction_abort_replay_ool_bytes(&remap, &unique_offsets, out_slice.len());
+                let builder_init = n.saturating_mul(16).saturating_add(replay_ool);
+                reservation.try_grow(builder_init)?;
                 let mut full_builder = VarBinViewBuilder::with_capacity_in(
                     DType::Utf8(nullability),
                     n,
@@ -1844,6 +2096,7 @@ fn eval_native_prefix_delim_inner(
                 drop(unique_arena);
                 drop(unique_offsets);
                 drop(remap);
+                reservation.shrink(scratch_bytes.min(reservation.size()));
                 for rem_row in (row + 1)..n {
                     if !all_valid && !view.is_valid(rem_row) {
                         full_builder.append_null();
@@ -1856,13 +2109,20 @@ fn eval_native_prefix_delim_inner(
                         token_meta,
                         &nl_matcher,
                         &mut scratch,
-                    );
+                        reservation,
+                    )?;
                     if rem_skipped > 0 {
                         early_stopped_rows += 1;
                         tail_tokens_skipped += rem_skipped;
                     }
+                    if rem_slice.len() > 12 {
+                        reservation.try_grow(rem_slice.len())?;
+                    }
                     full_builder.append_value(rem_slice);
                 }
+                let scratch_cap = scratch.capacity();
+                drop(scratch);
+                reservation.shrink(scratch_cap.min(reservation.size()));
                 return Ok((
                     CachedEvalResult::Values {
                         values: full_builder.finish_into_varbinview().into_array(),
@@ -1875,15 +2135,27 @@ fn eval_native_prefix_delim_inner(
                 let cid = u32::try_from(unique_hashes.len()).map_err(|_| {
                     DataFusionError::Execution("compacted dictionary length exceeds u32".to_owned())
                 })?;
+                reserve_compaction_insert_growth(
+                    reservation,
+                    &mut scratch_bytes,
+                    &mut unique_arena,
+                    (unique_hashes.len(), unique_hashes.capacity()),
+                    out_slice.len(),
+                )?;
                 unique_arena.extend_from_slice(out_slice);
                 unique_offsets.push(unique_arena.len());
                 unique_hashes.push(h);
                 table.insert_unique(h, cid, |&existing_cid| unique_hashes[existing_cid as usize]);
                 remap.push(cid);
+                prev_cid = Some(cid);
             }
         }
 
         let unique_len = unique_hashes.len();
+        let unique_builder_bytes = unique_len
+            .saturating_mul(16)
+            .saturating_add(unique_arena.len());
+        reservation.try_grow(unique_builder_bytes)?;
         let mut unique_builder = VarBinViewBuilder::with_capacity_in(
             DType::Utf8(Nullability::NonNullable),
             unique_len,
@@ -1893,6 +2165,17 @@ fn eval_native_prefix_delim_inner(
             unique_builder.append_value(&unique_arena[unique_offsets[ci]..unique_offsets[ci + 1]]);
         }
         let unique_values = unique_builder.finish_into_varbinview().into_array();
+        let remap_bytes = remap.capacity().saturating_mul(size_of::<u32>());
+        drop(table);
+        drop(unique_hashes);
+        drop(unique_arena);
+        drop(unique_offsets);
+        let scratch_cap = scratch.capacity();
+        drop(scratch);
+        let release_scratch = scratch_bytes
+            .saturating_sub(remap_bytes)
+            .saturating_add(scratch_cap);
+        reservation.shrink(release_scratch.min(reservation.size()));
         return Ok((
             CachedEvalResult::Values {
                 values: unique_values.clone(),
@@ -1906,6 +2189,7 @@ fn eval_native_prefix_delim_inner(
         ));
     }
 
+    reservation.try_grow(n.saturating_mul(16))?;
     let mut builder = VarBinViewBuilder::with_capacity_in(
         DType::Utf8(nullability),
         n,
@@ -1916,14 +2200,27 @@ fn eval_native_prefix_delim_inner(
             builder.append_null();
             continue;
         }
-        let (out_slice, skipped) =
-            extract_prefix_delim_row(view, row, pattern, token_meta, &nl_matcher, &mut scratch);
+        let (out_slice, skipped) = extract_prefix_delim_row(
+            view,
+            row,
+            pattern,
+            token_meta,
+            &nl_matcher,
+            &mut scratch,
+            reservation,
+        )?;
         if skipped > 0 {
             early_stopped_rows += 1;
             tail_tokens_skipped += skipped;
         }
+        if out_slice.len() > 12 {
+            reservation.try_grow(out_slice.len())?;
+        }
         builder.append_value(out_slice);
     }
+    let scratch_cap = scratch.capacity();
+    drop(scratch);
+    reservation.shrink(scratch_cap.min(reservation.size()));
 
     Ok((
         CachedEvalResult::Values {
@@ -1933,6 +2230,388 @@ fn eval_native_prefix_delim_inner(
         early_stopped_rows,
         tail_tokens_skipped,
     ))
+}
+
+/// Extracts an anchored URL host matching `^https?://(?:www\.)?([^/]+)/.*$`
+/// (or without `(?:www\.)?` when `!pattern.strip_www`) from a raw UTF-8 byte
+/// slice.
+///
+/// Returns `(output_slice, matched_span)`:
+/// - On match: `output_slice` is the captured host and `matched_span` is
+///   `Some((cap_start, slash_pos))`, where `&bytes[..=slash_pos]` is the full
+///   matched `scheme://[www.]host/` prefix.
+/// - On mismatch: `output_slice` is `bytes` unchanged and `matched_span` is
+///   `None`.
+///
+/// When `check_tail_newline` is `false`, the caller guarantees `bytes`
+/// contains no `b'\n'`, skipping any scan of the trailing path bytes.
+#[inline]
+fn extract_prefix_delim_bytes(
+    bytes: &[u8],
+    pattern: PrefixDelimPattern,
+    check_tail_newline: bool,
+) -> (&[u8], Option<(usize, usize)>) {
+    let host_start = if bytes.starts_with(b"http://") {
+        7
+    } else if bytes.starts_with(b"https://") {
+        8
+    } else {
+        return (bytes, None);
+    };
+    let Some(rel) = bytes[host_start..].iter().position(|&b| b == b'/') else {
+        return (bytes, None);
+    };
+    let slash_pos = host_start + rel;
+    if slash_pos == host_start {
+        return (bytes, None);
+    }
+    if check_tail_newline && bytes[slash_pos + 1..].contains(&b'\n') {
+        return (bytes, None);
+    }
+    let cap_start = if pattern.strip_www
+        && slash_pos - host_start > 4
+        && bytes[host_start..host_start + 4] == *b"www."
+    {
+        host_start + 4
+    } else {
+        host_start
+    };
+    (&bytes[cap_start..slash_pos], Some((cap_start, slash_pos)))
+}
+
+/// Configuration for [`eval_native_prefix_delim_from_bytes`].
+struct PrefixDelimEvalOpts<'a> {
+    /// Compiled URL host extraction pattern.
+    pattern: PrefixDelimPattern,
+    /// Target Arrow output field (used for output nullability).
+    output_field: &'a arrow::datatypes::Field,
+    /// Whether to fuse low-cardinality GROUP BY dictionary compaction.
+    compact_group_key: bool,
+    /// Whether individual rows may contain `b'\n'` after the host-closing `'/'`.
+    check_tail_newline: bool,
+}
+
+/// Evaluates [`PrefixDelimPattern`] natively over a contiguous [`FlatDict`]
+/// with a single whole-buffer newline check and sorted-run prefix memoization,
+/// reserving scratch and output capacity on `reservation` before allocating.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+/// cannot satisfy scratch or output allocations, or [`DataFusionError::Execution`]
+/// if compacted dictionary cardinality exceeds `u32::MAX`.
+fn eval_native_prefix_delim_flat(
+    flat: &crate::storage::file_cache::FlatDict,
+    pattern: PrefixDelimPattern,
+    output_field: &arrow::datatypes::Field,
+    compact_group_key: bool,
+    reservation: &mut MemoryReservation,
+) -> DataFusionResult<CachedEvalResult> {
+    let opts = PrefixDelimEvalOpts {
+        pattern,
+        output_field,
+        compact_group_key,
+        check_tail_newline: flat.bytes.contains(&b'\n'),
+    };
+    eval_native_prefix_delim_from_bytes(
+        flat.len(),
+        true,
+        |_| true,
+        |row| {
+            let code = u32::try_from(row).expect("FlatDict row index fits in u32");
+            flat.get_bytes(code).unwrap_or(&[])
+        },
+        &opts,
+        reservation,
+    )
+}
+
+/// Evaluates [`PrefixDelimPattern`] natively over a [`VarBinViewArray`] with
+/// sorted-run prefix memoization and full null preservation, reserving scratch
+/// and output capacity on `reservation` before allocating.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+/// cannot satisfy scratch or output allocations, or a [`DataFusionError`] if
+/// reading validity fails or compacted dictionary cardinality exceeds `u32::MAX`.
+fn eval_native_prefix_delim_varbinview(
+    vbv: &VarBinViewArray,
+    pattern: PrefixDelimPattern,
+    output_field: &arrow::datatypes::Field,
+    compact_group_key: bool,
+    reservation: &mut MemoryReservation,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<CachedEvalResult> {
+    let n = vbv.len();
+    let validity = vbv
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(n, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let all_valid = validity.all_true();
+    let opts = PrefixDelimEvalOpts {
+        pattern,
+        output_field,
+        compact_group_key,
+        check_tail_newline: true,
+    };
+    eval_native_prefix_delim_from_bytes(
+        n,
+        all_valid,
+        |row| validity.value(row),
+        |row| varbinview_bytes_at(vbv, row),
+        &opts,
+        reservation,
+    )
+}
+
+/// Shared prefix-memoized host extractor over any random-access UTF-8 byte
+/// dictionary (`FlatDict` or `VarBinViewArray`), fusing `FlatTagTable`
+/// compaction when `opts.compact_group_key && n >= MIN_COMPACT_DICT_LEN`.
+///
+/// Pre-reserves scratch and output capacity on `reservation` before allocating.
+/// Adjacent dictionary entries sharing the same `scheme://[www.]host/` prefix
+/// (the common case on sorted URL dictionaries) reuse the previous compacted
+/// ID or host slice directly without re-scanning, re-hashing, or probing the
+/// hash table.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+/// cannot satisfy scratch or output allocations, or [`DataFusionError::Execution`]
+/// if compacted dictionary cardinality exceeds `u32::MAX`.
+fn eval_native_prefix_delim_from_bytes<'a>(
+    n: usize,
+    all_valid: bool,
+    is_valid: impl Fn(usize) -> bool,
+    get_bytes: impl Fn(usize) -> &'a [u8],
+    opts: &PrefixDelimEvalOpts<'_>,
+    reservation: &mut MemoryReservation,
+) -> DataFusionResult<CachedEvalResult> {
+    let pattern = opts.pattern;
+    let check_tail_newline = opts.check_tail_newline;
+    let nullability = if opts.output_field.is_nullable() || !all_valid {
+        Nullability::Nullable
+    } else {
+        Nullability::NonNullable
+    };
+
+    if opts.compact_group_key && n >= MIN_COMPACT_DICT_LEN {
+        let max_unique = n / 2;
+        let init_cap = max_unique.min(4096);
+        let mut scratch_bytes = reserve_compaction_scratch_init(reservation, n, init_cap)?;
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let mut table: FlatTagTable<u32> = FlatTagTable::with_capacity(init_cap);
+        let mut unique_hashes: Vec<u64> = Vec::with_capacity(init_cap);
+        let mut unique_arena: Vec<u8> = Vec::with_capacity(init_cap.saturating_mul(16));
+        let mut unique_offsets: Vec<usize> = Vec::with_capacity(init_cap.saturating_add(1));
+        unique_offsets.push(0);
+        let mut remap: Vec<u32> = Vec::with_capacity(n);
+        // Memoized `(prev_row, prefix_len, prev_cid)` for the last matched URL prefix.
+        let mut prev_match: Option<(usize, usize, u32)> = None;
+        let mut prev_cid: Option<u32> = None;
+
+        for row in 0..n {
+            if !all_valid && !is_valid(row) {
+                remap.push(COMPACT_NULL_ID);
+                continue;
+            }
+            let bytes = get_bytes(row);
+            if let Some((prev_row, prefix_len, pcid)) = prev_match {
+                let prev_prefix = &get_bytes(prev_row)[..prefix_len];
+                if bytes.len() >= prefix_len
+                    && bytes[..prefix_len] == *prev_prefix
+                    && (!check_tail_newline || !bytes[prefix_len..].contains(&b'\n'))
+                {
+                    remap.push(pcid);
+                    continue;
+                }
+            }
+            let (out_slice, matched_span) =
+                extract_prefix_delim_bytes(bytes, pattern, check_tail_newline);
+            if let Some(pcid) = prev_cid {
+                let pi = pcid as usize;
+                if &unique_arena[unique_offsets[pi]..unique_offsets[pi + 1]] == out_slice {
+                    remap.push(pcid);
+                    if let Some((_, slash_pos)) = matched_span {
+                        prev_match = Some((row, slash_pos + 1, pcid));
+                    }
+                    continue;
+                }
+            }
+            let h = table_hash(hasher.hash_bytes(out_slice));
+            let cid = if let Some(&existing_cid) = table.find(h, |&cid| {
+                let ci = cid as usize;
+                &unique_arena[unique_offsets[ci]..unique_offsets[ci + 1]] == out_slice
+            }) {
+                existing_cid
+            } else if unique_hashes.len() >= max_unique {
+                // Compaction abort (`unique_len > n / 2`): reserve descriptor
+                // buffer + exact per-row out-of-line payload bytes before
+                // allocating `full_builder`, reconstruct `0..row`, then free scratch.
+                let replay_ool =
+                    compaction_abort_replay_ool_bytes(&remap, &unique_offsets, out_slice.len());
+                let builder_init = n.saturating_mul(16).saturating_add(replay_ool);
+                reservation.try_grow(builder_init)?;
+                let mut full_builder = VarBinViewBuilder::with_capacity_in(
+                    DType::Utf8(nullability),
+                    n,
+                    BufferAllocatorRef::static_ref().clone(),
+                );
+                for &cid in &remap {
+                    if cid == COMPACT_NULL_ID {
+                        full_builder.append_null();
+                    } else {
+                        let ci = cid as usize;
+                        full_builder.append_value(
+                            &unique_arena[unique_offsets[ci]..unique_offsets[ci + 1]],
+                        );
+                    }
+                }
+                full_builder.append_value(out_slice);
+                drop(table);
+                drop(unique_hashes);
+                drop(unique_arena);
+                drop(unique_offsets);
+                drop(remap);
+                reservation.shrink(scratch_bytes.min(reservation.size()));
+                let mut rem_prev: Option<(usize, usize, usize)> =
+                    matched_span.map(|(cs, sp)| (row, cs, sp));
+                for rem_row in (row + 1)..n {
+                    if !all_valid && !is_valid(rem_row) {
+                        full_builder.append_null();
+                        continue;
+                    }
+                    let rem_bytes = get_bytes(rem_row);
+                    if let Some((prev_row, cap_start, slash_pos)) = rem_prev {
+                        let prefix_len = slash_pos + 1;
+                        let prev_prefix = &get_bytes(prev_row)[..prefix_len];
+                        if rem_bytes.len() >= prefix_len
+                            && rem_bytes[..prefix_len] == *prev_prefix
+                            && (!check_tail_newline || !rem_bytes[prefix_len..].contains(&b'\n'))
+                        {
+                            let host = &rem_bytes[cap_start..slash_pos];
+                            if host.len() > 12 {
+                                reservation.try_grow(host.len())?;
+                            }
+                            full_builder.append_value(host);
+                            continue;
+                        }
+                    }
+                    let (rem_slice, rem_span) =
+                        extract_prefix_delim_bytes(rem_bytes, pattern, check_tail_newline);
+                    if rem_slice.len() > 12 {
+                        reservation.try_grow(rem_slice.len())?;
+                    }
+                    full_builder.append_value(rem_slice);
+                    if let Some((cs, sp)) = rem_span {
+                        rem_prev = Some((rem_row, cs, sp));
+                    }
+                }
+                return Ok(CachedEvalResult::Values {
+                    values: full_builder.finish_into_varbinview().into_array(),
+                    compacted: None,
+                });
+            } else {
+                let new_cid = u32::try_from(unique_hashes.len()).map_err(|_| {
+                    DataFusionError::Execution("compacted dictionary length exceeds u32".to_owned())
+                })?;
+                reserve_compaction_insert_growth(
+                    reservation,
+                    &mut scratch_bytes,
+                    &mut unique_arena,
+                    (unique_hashes.len(), unique_hashes.capacity()),
+                    out_slice.len(),
+                )?;
+                unique_arena.extend_from_slice(out_slice);
+                unique_offsets.push(unique_arena.len());
+                unique_hashes.push(h);
+                table.insert_unique(h, new_cid, |&existing_cid| {
+                    unique_hashes[existing_cid as usize]
+                });
+                new_cid
+            };
+            remap.push(cid);
+            prev_cid = Some(cid);
+            if let Some((_, slash_pos)) = matched_span {
+                prev_match = Some((row, slash_pos + 1, cid));
+            }
+        }
+
+        let unique_len = unique_hashes.len();
+        let unique_builder_bytes = unique_len
+            .saturating_mul(16)
+            .saturating_add(unique_arena.len());
+        reservation.try_grow(unique_builder_bytes)?;
+        let mut unique_builder = VarBinViewBuilder::with_capacity_in(
+            DType::Utf8(Nullability::NonNullable),
+            unique_len,
+            BufferAllocatorRef::static_ref().clone(),
+        );
+        for ci in 0..unique_len {
+            unique_builder.append_value(&unique_arena[unique_offsets[ci]..unique_offsets[ci + 1]]);
+        }
+        let unique_values = unique_builder.finish_into_varbinview().into_array();
+        let remap_bytes = remap.capacity().saturating_mul(size_of::<u32>());
+        drop(table);
+        drop(unique_hashes);
+        drop(unique_arena);
+        drop(unique_offsets);
+        let release_scratch = scratch_bytes.saturating_sub(remap_bytes);
+        reservation.shrink(release_scratch.min(reservation.size()));
+        return Ok(CachedEvalResult::Values {
+            values: unique_values.clone(),
+            compacted: Some(CompactedDict {
+                remap: Arc::new(remap),
+                unique_values,
+            }),
+        });
+    }
+
+    reservation.try_grow(n.saturating_mul(16))?;
+    let mut builder = VarBinViewBuilder::with_capacity_in(
+        DType::Utf8(nullability),
+        n,
+        BufferAllocatorRef::static_ref().clone(),
+    );
+    let mut prev_match: Option<(usize, usize, usize)> = None;
+    for row in 0..n {
+        if !all_valid && !is_valid(row) {
+            builder.append_null();
+            continue;
+        }
+        let bytes = get_bytes(row);
+        if let Some((prev_row, cap_start, slash_pos)) = prev_match {
+            let prefix_len = slash_pos + 1;
+            let prev_prefix = &get_bytes(prev_row)[..prefix_len];
+            if bytes.len() >= prefix_len
+                && bytes[..prefix_len] == *prev_prefix
+                && (!check_tail_newline || !bytes[prefix_len..].contains(&b'\n'))
+            {
+                let host = &bytes[cap_start..slash_pos];
+                if host.len() > 12 {
+                    reservation.try_grow(host.len())?;
+                }
+                builder.append_value(host);
+                continue;
+            }
+        }
+        let (out_slice, matched_span) =
+            extract_prefix_delim_bytes(bytes, pattern, check_tail_newline);
+        if out_slice.len() > 12 {
+            reservation.try_grow(out_slice.len())?;
+        }
+        builder.append_value(out_slice);
+        if let Some((cs, sp)) = matched_span {
+            prev_match = Some((row, cs, sp));
+        }
+    }
+
+    Ok(CachedEvalResult::Values {
+        values: builder.finish_into_varbinview().into_array(),
+        compacted: None,
+    })
 }
 
 /// Deduplicates a string/binary dictionary of length `N >= 256` into a
@@ -2062,24 +2741,218 @@ fn try_compact_str_values(
     }))
 }
 
+/// Returns the exact Unicode character count of a UTF-8 byte slice, using an
+/// `O(1)` byte-length fast path when the slice is pure ASCII.
+#[inline]
+fn utf8_char_len(bytes: &[u8]) -> usize {
+    if bytes.is_ascii() {
+        bytes.len()
+    } else {
+        std::str::from_utf8(bytes).map_or_else(
+            |_| bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count(),
+            |s| s.chars().count(),
+        )
+    }
+}
+
+/// Returns the element width in bytes for integer output types supported by
+/// [`build_length_output_primitive`].
+#[inline]
+fn length_output_elem_bytes(output_dt: &DataType) -> Option<usize> {
+    match output_dt {
+        DataType::Int32 | DataType::UInt32 => Some(size_of::<u32>()),
+        DataType::Int64 | DataType::UInt64 => Some(size_of::<u64>()),
+        _ => None,
+    }
+}
+
+/// Evaluates SQL `length` / `char_length` / `character_length` directly over
+/// UTF-8 dictionary values (`FlatDict`, compressed `OnPair`, or `VarBinView`),
+/// using an ASCII fast path (`bytes.len()`) and exact UTF-8 character counting
+/// for non-ASCII strings.
+///
+/// Pre-reserves scratch and output capacity on `reservation` before allocating
+/// so tight memory pools return [`DataFusionError::ResourcesExhausted`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if reserving scratch or
+/// output capacity fails, or a [`DataFusionError`] if reading dictionary
+/// validity or unpacking `OnPair` fails.
+fn try_eval_native_char_length(
+    values: &VortexArrayRef,
+    output_dt: &DataType,
+    shared_eval: &SharedDictEvalRegistry,
+    reservation: &mut MemoryReservation,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<VortexArrayRef>> {
+    let Some(out_elem_bytes) = length_output_elem_bytes(output_dt) else {
+        return Ok(None);
+    };
+    let extra_out_elem_bytes = if matches!(output_dt, DataType::UInt64) {
+        0
+    } else {
+        out_elem_bytes
+    };
+    if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
+        let flat = retained.flat();
+        let n = flat.len();
+        let vals_bytes = n.saturating_mul(size_of::<u64>());
+        let out_bytes = n.saturating_mul(extra_out_elem_bytes);
+        reservation.try_grow(vals_bytes.saturating_add(out_bytes))?;
+        let mut vals_u64 = Vec::with_capacity(n);
+        if flat.bytes.is_ascii() {
+            for w in flat.offsets.windows(2) {
+                let Some(byte_len) = w[1].checked_sub(w[0]) else {
+                    return Ok(None);
+                };
+                vals_u64.push(u64::from(byte_len));
+            }
+        } else {
+            for w in flat.offsets.windows(2) {
+                let (Ok(start), Ok(end)) = (usize::try_from(w[0]), usize::try_from(w[1])) else {
+                    return Ok(None);
+                };
+                let Some(bytes) = flat.bytes.get(start..end) else {
+                    return Ok(None);
+                };
+                vals_u64.push(utf8_char_len(bytes) as u64);
+            }
+        }
+        let out = build_length_output_primitive(
+            vals_u64,
+            vortex::array::validity::Validity::NonNullable,
+            output_dt,
+        );
+        if extra_out_elem_bytes > 0 {
+            reservation.shrink(vals_bytes.min(reservation.size()));
+        }
+        return Ok(out);
+    }
+    if let Some(view) = shared_eval.get_or_build_onpair_view(values, ctx)? {
+        let num_tokens = view.num_tokens();
+        let n = view.len();
+        let tok_bytes = num_tokens.saturating_mul(size_of::<usize>());
+        let vals_bytes = n.saturating_mul(size_of::<u64>());
+        let out_bytes = n.saturating_mul(extra_out_elem_bytes);
+        reservation.try_grow(
+            tok_bytes
+                .saturating_add(vals_bytes)
+                .saturating_add(out_bytes),
+        )?;
+        let mut token_char_lens = Vec::with_capacity(num_tokens);
+        for tid in 0..num_tokens {
+            let code = u16::try_from(tid).expect("OnPair token ID fits in u16");
+            let tok = view.dict_token(code);
+            let clen = if tok.is_ascii() {
+                tok.len()
+            } else {
+                // In valid UTF-8, every code point has exactly one non-continuation
+                // byte `(b & 0xC0) != 0x80`, so character counts are additive across
+                // arbitrary byte-pair token boundaries.
+                tok.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
+            };
+            token_char_lens.push(clen);
+        }
+        let all_valid = view.all_valid();
+        let mut vals_u64 = Vec::with_capacity(n);
+        for row in 0..n {
+            if !all_valid && !view.is_valid(row) {
+                vals_u64.push(0);
+                continue;
+            }
+            let mut total = 0usize;
+            for &code in view.row_codes(row) {
+                total = total.saturating_add(token_char_lens[usize::from(code)]);
+            }
+            vals_u64.push(total as u64);
+        }
+        drop(token_char_lens);
+        let validity = if all_valid {
+            vortex::array::validity::Validity::NonNullable
+        } else {
+            vortex::array::validity::Validity::from_mask(
+                view.validity().clone(),
+                Nullability::Nullable,
+            )
+        };
+        let out = build_length_output_primitive(vals_u64, validity, output_dt);
+        let release = tok_bytes.saturating_add(if extra_out_elem_bytes > 0 {
+            vals_bytes
+        } else {
+            0
+        });
+        reservation.shrink(release.min(reservation.size()));
+        return Ok(out);
+    }
+    if matches!(values.dtype(), DType::Utf8(_)) {
+        let n = values.len();
+        let vals_bytes = n.saturating_mul(size_of::<u64>());
+        let out_bytes = n.saturating_mul(extra_out_elem_bytes);
+        reservation.try_grow(vals_bytes.saturating_add(out_bytes))?;
+        let vbv = values
+            .clone()
+            .execute::<VarBinViewArray>(ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let validity = vbv
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let mask = validity
+            .clone()
+            .execute_mask(n, ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let all_valid = mask.all_true();
+        let mut vals_u64 = Vec::with_capacity(n);
+        for row in 0..n {
+            if !all_valid && !mask.value(row) {
+                vals_u64.push(0);
+                continue;
+            }
+            vals_u64.push(utf8_char_len(varbinview_bytes_at(&vbv, row)) as u64);
+        }
+        let out = build_length_output_primitive(vals_u64, validity, output_dt);
+        if extra_out_elem_bytes > 0 {
+            reservation.shrink(vals_bytes.min(reservation.size()));
+        }
+        return Ok(out);
+    }
+    Ok(None)
+}
+
 /// Evaluates `octet_length` / `byte_length` / `bit_length` directly on `values`
-/// via Vortex's native [`byte_length`] kernel without decompressing `OnPair` strings.
+/// via Vortex's native [`byte_length`] kernel without decompressing `OnPair` strings,
+/// reserving scratch and output capacity on `reservation` before allocating.
 fn try_eval_native_byte_length(
     values: &VortexArrayRef,
     kernel: NativeKernel,
     output_dt: &DataType,
+    reservation: &mut MemoryReservation,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Option<VortexArrayRef>> {
     let mul: u64 = match kernel {
         NativeKernel::ByteLength => 1,
         NativeKernel::BitLength => 8,
-        NativeKernel::TimestampSecondsPart(_) | NativeKernel::PrefixDelimExtract(_) => {
+        NativeKernel::CharLength
+        | NativeKernel::TimestampSecondsPart(_)
+        | NativeKernel::PrefixDelimExtract(_) => {
             return Ok(None);
         }
     };
+    let Some(out_elem_bytes) = length_output_elem_bytes(output_dt) else {
+        return Ok(None);
+    };
+    let extra_out_elem_bytes = if matches!(output_dt, DataType::UInt64) {
+        0
+    } else {
+        out_elem_bytes
+    };
     if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
         let flat = retained.flat();
-        let mut vals_u64 = Vec::with_capacity(flat.len());
+        let n = flat.len();
+        let vals_bytes = n.saturating_mul(size_of::<u64>());
+        let out_bytes = n.saturating_mul(extra_out_elem_bytes);
+        reservation.try_grow(vals_bytes.saturating_add(out_bytes))?;
+        let mut vals_u64 = Vec::with_capacity(n);
         for w in flat.offsets.windows(2) {
             let Some(byte_len) = w[1].checked_sub(w[0]) else {
                 return Ok(None);
@@ -2089,19 +2962,43 @@ fn try_eval_native_byte_length(
             };
             vals_u64.push(scaled);
         }
-        return Ok(build_length_output_primitive(
+        let out = build_length_output_primitive(
             vals_u64,
             vortex::array::validity::Validity::NonNullable,
             output_dt,
-        ));
+        );
+        if extra_out_elem_bytes > 0 {
+            reservation.shrink(vals_bytes.min(reservation.size()));
+        }
+        return Ok(out);
     }
+    let len = values.len();
+    let prim_bytes = len.saturating_mul(size_of::<u64>());
+    let vals_bytes = len.saturating_mul(size_of::<u64>());
+    let out_bytes = len.saturating_mul(extra_out_elem_bytes);
+    reservation.try_grow(
+        prim_bytes
+            .saturating_add(vals_bytes)
+            .saturating_add(out_bytes),
+    )?;
     let Ok(applied) = values.clone().apply(&byte_length(root())) else {
+        reservation.shrink(
+            prim_bytes
+                .saturating_add(vals_bytes)
+                .saturating_add(out_bytes)
+                .min(reservation.size()),
+        );
         return Ok(None);
     };
     let Ok(prim) = applied.execute::<PrimitiveArray>(ctx) else {
+        reservation.shrink(
+            prim_bytes
+                .saturating_add(vals_bytes)
+                .saturating_add(out_bytes)
+                .min(reservation.size()),
+        );
         return Ok(None);
     };
-    let len = prim.len();
     let validity = prim
         .validity()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -2141,7 +3038,15 @@ fn try_eval_native_byte_length(
         }
         _ => return Ok(None),
     }
-    Ok(build_length_output_primitive(vals_u64, validity, output_dt))
+    drop(prim);
+    let out = build_length_output_primitive(vals_u64, validity, output_dt);
+    let release = prim_bytes.saturating_add(if extra_out_elem_bytes > 0 {
+        vals_bytes
+    } else {
+        0
+    });
+    reservation.shrink(release.min(reservation.size()));
+    Ok(out)
 }
 
 /// Materializes computed byte/bit length integers into the requested Arrow
@@ -2350,5 +3255,599 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Helper constructing a `FlatDict`-backed Vortex `VarBin` array from UTF-8 slices.
+    fn make_flat_dict_array(entries: &[&str], is_sorted: bool) -> VortexArrayRef {
+        use crate::storage::file_cache::{
+            FlatDict, RetainedFlatDict, UncachedFlatDictReservation,
+            varbin_array_from_retained_flat_dict,
+        };
+        let mut offsets = Vec::with_capacity(entries.len() + 1);
+        let mut bytes = Vec::new();
+        let mut empty_code = None;
+        offsets.push(0u32);
+        for (i, s) in entries.iter().enumerate() {
+            if s.is_empty() && empty_code.is_none() {
+                empty_code = Some(u32::try_from(i).expect("index fits in u32"));
+            }
+            bytes.extend_from_slice(s.as_bytes());
+            offsets.push(u32::try_from(bytes.len()).expect("bytes fit in u32"));
+        }
+        let retained = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
+            flat: FlatDict {
+                offsets: vortex::buffer::Buffer::<u32>::from(offsets),
+                bytes,
+                is_sorted,
+                empty_code,
+                is_binary: false,
+            },
+            reservation: None,
+        }));
+        varbin_array_from_retained_flat_dict(retained, DType::Utf8(Nullability::NonNullable))
+    }
+
+    /// Verifies native URL host extraction (`^https?://(?:www\.)?([^/]+)/.*$`)
+    /// directly on `FlatDict` (sorted compacted + uncompacted, with and without
+    /// embedded newlines) and nullable `VarBinViewArray`, matching canonical
+    /// `REGEXP_REPLACE` semantics across `http://`, `https://`, `https://www.`,
+    /// `http://www./...` backtracking, non-matching strings, empty strings, and
+    /// `NULL`s.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any extracted host, null mask, or compaction remap diverges
+    /// from expected `REGEXP_REPLACE` output.
+    #[test]
+    fn native_prefix_delim_flat_dict_and_varbinview_parity() {
+        let session = VortexSession::empty();
+        let mut ctx = session.create_execution_ctx();
+        let output_field = arrow::datatypes::Field::new("host", DataType::Utf8, true);
+
+        let edge_cases: &[(&str, &str, &str)] = &[
+            ("", "", ""),
+            (
+                "ftp://www.other-scheme.com/path/tail",
+                "ftp://www.other-scheme.com/path/tail",
+                "ftp://www.other-scheme.com/path/tail",
+            ),
+            ("http://a.io/p/1", "a.io", "a.io"),
+            ("http://a.io/p/2", "a.io", "a.io"),
+            (
+                "http://host\nwith-nl.com/path/tail",
+                "host\nwith-nl.com",
+                "host\nwith-nl.com",
+            ),
+            (
+                "http://no-slash.example.com",
+                "http://no-slash.example.com",
+                "http://no-slash.example.com",
+            ),
+            ("http://www./backtrack/path", "www.", "www."),
+            (
+                "http://www.example.com/a/1",
+                "example.com",
+                "www.example.com",
+            ),
+            (
+                "http://www.example.com/a/2",
+                "example.com",
+                "www.example.com",
+            ),
+            (
+                "http://www.nl-tail.com/seg1\nseg2",
+                "http://www.nl-tail.com/seg1\nseg2",
+                "http://www.nl-tail.com/seg1\nseg2",
+            ),
+            (
+                "http:///empty-host/tail",
+                "http:///empty-host/tail",
+                "http:///empty-host/tail",
+            ),
+            (
+                "https://sub.domain.org/r/1",
+                "sub.domain.org",
+                "sub.domain.org",
+            ),
+            (
+                "https://www.alpha.test/page/001",
+                "alpha.test",
+                "www.alpha.test",
+            ),
+            (
+                "https://www.alpha.test/page/002",
+                "alpha.test",
+                "www.alpha.test",
+            ),
+        ];
+
+        // Build >= MIN_COMPACT_DICT_LEN sorted entries so both compacted and
+        // uncompacted prefix-memoized paths are exercised on FlatDict.
+        let mut owned: Vec<(String, String, String)> = edge_cases
+            .iter()
+            .map(|&(i, s, ns)| (i.to_owned(), s.to_owned(), ns.to_owned()))
+            .collect();
+        for host_idx in 0..8 {
+            for page in 0..40 {
+                let url = format!(
+                    "https://www.sorted-{host_idx:02}.example.org/articles/{page:04}/detail"
+                );
+                owned.push((
+                    url,
+                    format!("sorted-{host_idx:02}.example.org"),
+                    format!("www.sorted-{host_idx:02}.example.org"),
+                ));
+            }
+        }
+        owned.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let refs: Vec<&str> = owned.iter().map(|(u, _, _)| u.as_str()).collect();
+        let flat_arr = make_flat_dict_array(&refs, true);
+        let retained = crate::storage::file_cache::extract_retained_flat_dict(&flat_arr)
+            .expect("FlatDict extracts cleanly");
+
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let mut reservation =
+            MemoryConsumer::new("VortexAggregateExec[prefix_delim_flat_test]").register(&pool);
+
+        for strip_www in [true, false] {
+            for compact in [false, true] {
+                let res = eval_native_prefix_delim_flat(
+                    retained.flat(),
+                    PrefixDelimPattern { strip_www },
+                    &output_field,
+                    compact,
+                    &mut reservation,
+                )
+                .expect("flat prefix delim eval");
+                let CachedEvalResult::Values { values, compacted } = res else {
+                    panic!("expected Values result");
+                };
+                if compact {
+                    let comp = compacted.expect("low-cardinality sorted FlatDict must compact");
+                    let unique_vbv = comp
+                        .unique_values
+                        .execute::<VarBinViewArray>(&mut ctx)
+                        .expect("unique VarBinViewArray");
+                    for (row, (_, exp_strip, exp_no_strip)) in owned.iter().enumerate() {
+                        let expected = if strip_www { exp_strip } else { exp_no_strip };
+                        let cid = comp.remap[row];
+                        assert_ne!(cid, COMPACT_NULL_ID);
+                        assert_eq!(
+                            varbinview_bytes_at(&unique_vbv, cid as usize),
+                            expected.as_bytes(),
+                            "FlatDict compacted mismatch at row {row} (strip_www={strip_www})"
+                        );
+                    }
+                } else {
+                    assert!(compacted.is_none());
+                    let out_vbv = values
+                        .execute::<VarBinViewArray>(&mut ctx)
+                        .expect("out VarBinViewArray");
+                    for (row, (_, exp_strip, exp_no_strip)) in owned.iter().enumerate() {
+                        let expected = if strip_www { exp_strip } else { exp_no_strip };
+                        assert_eq!(
+                            varbinview_bytes_at(&out_vbv, row),
+                            expected.as_bytes(),
+                            "FlatDict uncompacted mismatch at row {row} (strip_www={strip_www})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Also test a pure newline-free FlatDict (hits the zero-tail-scan path).
+        let no_nl_owned: Vec<(String, String)> = owned
+            .iter()
+            .filter(|(u, _, _)| !u.contains('\n'))
+            .map(|(u, s, _)| (u.clone(), s.clone()))
+            .collect();
+        let no_nl_refs: Vec<&str> = no_nl_owned.iter().map(|(u, _)| u.as_str()).collect();
+        let no_nl_arr = make_flat_dict_array(&no_nl_refs, true);
+        let no_nl_ret = crate::storage::file_cache::extract_retained_flat_dict(&no_nl_arr)
+            .expect("no-nl FlatDict");
+        let CachedEvalResult::Values {
+            compacted: Some(comp),
+            ..
+        } = eval_native_prefix_delim_flat(
+            no_nl_ret.flat(),
+            PrefixDelimPattern { strip_www: true },
+            &output_field,
+            true,
+            &mut reservation,
+        )
+        .expect("no-nl eval")
+        else {
+            panic!("expected compacted result for no-nl FlatDict");
+        };
+        let unique_vbv = comp
+            .unique_values
+            .execute::<VarBinViewArray>(&mut ctx)
+            .expect("unique vbv");
+        for (row, (_, expected)) in no_nl_owned.iter().enumerate() {
+            assert_eq!(
+                varbinview_bytes_at(&unique_vbv, comp.remap[row] as usize),
+                expected.as_bytes(),
+                "no-nl FlatDict mismatch at row {row}"
+            );
+        }
+
+        // Test nullable VarBinViewArray (with NULLs interleaved among sorted runs).
+        let mut vbv_inputs: Vec<Option<&str>> = Vec::new();
+        let mut vbv_expected: Vec<Option<&str>> = Vec::new();
+        for (idx, (u, exp_strip, _)) in owned.iter().enumerate() {
+            if idx % 19 == 0 {
+                vbv_inputs.push(None);
+                vbv_expected.push(None);
+            }
+            vbv_inputs.push(Some(u.as_str()));
+            vbv_expected.push(Some(exp_strip.as_str()));
+        }
+        let vbv_arr = VarBinViewArray::from_iter_nullable_str(vbv_inputs.iter().copied());
+        for compact in [false, true] {
+            let res = eval_native_prefix_delim_varbinview(
+                &vbv_arr,
+                PrefixDelimPattern { strip_www: true },
+                &output_field,
+                compact,
+                &mut reservation,
+                &mut ctx,
+            )
+            .expect("VarBinView eval");
+            let CachedEvalResult::Values { values, compacted } = res else {
+                panic!("expected Values result");
+            };
+            if compact {
+                let comp = compacted.expect("nullable VarBinView must compact");
+                let unique_vbv = comp
+                    .unique_values
+                    .execute::<VarBinViewArray>(&mut ctx)
+                    .expect("unique vbv");
+                for (row, exp) in vbv_expected.iter().enumerate() {
+                    let cid = comp.remap[row];
+                    match exp {
+                        None => assert_eq!(cid, COMPACT_NULL_ID, "row {row} must be NULL"),
+                        Some(s) => {
+                            assert_ne!(cid, COMPACT_NULL_ID, "row {row} must be valid");
+                            assert_eq!(
+                                varbinview_bytes_at(&unique_vbv, cid as usize),
+                                s.as_bytes(),
+                                "VarBinView compacted mismatch at row {row}"
+                            );
+                        }
+                    }
+                }
+            } else {
+                let out_vbv = values
+                    .execute::<VarBinViewArray>(&mut ctx)
+                    .expect("out vbv");
+                let mask = out_vbv
+                    .validity()
+                    .expect("validity")
+                    .execute_mask(out_vbv.len(), &mut ctx)
+                    .expect("mask");
+                for (row, exp) in vbv_expected.iter().enumerate() {
+                    match exp {
+                        None => assert!(!mask.value(row), "row {row} must be NULL"),
+                        Some(s) => {
+                            assert!(mask.value(row), "row {row} must be valid");
+                            assert_eq!(
+                                varbinview_bytes_at(&out_vbv, row),
+                                s.as_bytes(),
+                                "VarBinView uncompacted mismatch at row {row}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Verifies native SQL `length()` / `character_length()` detection and
+    /// evaluation across ASCII and multi-byte UTF-8 strings on `FlatDict`
+    /// (both pure-ASCII and mixed UTF-8), nullable `VarBinViewArray`, and
+    /// compressed `OnPair`, proving exact character count (not byte count).
+    ///
+    /// # Panics
+    ///
+    /// Panics if kernel detection or any computed character length diverges
+    /// from `str::chars().count()`.
+    #[test]
+    fn native_char_length_ascii_and_multibyte_utf8() {
+        let session = VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let shared_eval = SharedDictEvalRegistry::new(&pool);
+
+        // Verify detect_native_kernel recognizes DataFusion's `character_length`
+        // (SQL `length(...)` / `char_length(...)` / `character_length(...)`).
+        let df_ctx = datafusion::prelude::SessionContext::new();
+        let str_field = Arc::new(arrow::datatypes::Field::new("s", DataType::Utf8, true));
+        let input_schema = single_col_schema(&str_field);
+        for fn_name in ["character_length", "char_length", "length"] {
+            if let Some(udf) = df_ctx.state().scalar_functions().get(fn_name).cloned() {
+                let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+                    fn_name,
+                    udf,
+                    vec![Arc::new(Column::new("s", 0))],
+                    Arc::new(arrow::datatypes::Field::new("l", DataType::Int32, true)),
+                    datafusion::config::ConfigOptions::default().into(),
+                ));
+                assert_eq!(
+                    detect_native_kernel(&expr, &input_schema),
+                    Some(NativeKernel::CharLength),
+                    "expected CharLength kernel for {fn_name}"
+                );
+            }
+        }
+
+        // 1. Pure-ASCII FlatDict fast path.
+        let mut reservation = shared_eval.new_eval_scratch_reservation();
+        let ascii_inputs = ["", "a", "http://example.com/path", "https://www.wyrd.dev/"];
+        let ascii_flat = make_flat_dict_array(&ascii_inputs, true);
+        let ascii_out = try_eval_native_char_length(
+            &ascii_flat,
+            &DataType::Int32,
+            &shared_eval,
+            &mut reservation,
+            &mut ctx,
+        )
+        .expect("ascii char_length")
+        .expect("handled natively");
+        let ascii_prim = ascii_out
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("PrimitiveArray");
+        let expected_ascii: Vec<i32> = ascii_inputs
+            .iter()
+            .map(|s| i32::try_from(s.chars().count()).expect("fits i32"))
+            .collect();
+        assert_eq!(ascii_prim.as_slice::<i32>(), expected_ascii.as_slice());
+
+        // 2. Mixed ASCII + multi-byte UTF-8 (2-byte, 3-byte, 4-byte code points)
+        //    across FlatDict, OnPair, and nullable VarBinViewArray.
+        let utf8_inputs = [
+            "",
+            "ascii-only",
+            "café",                          // 4 chars, 5 bytes
+            "日本語",                        // 3 chars, 9 bytes
+            "🚀🎉",                          // 2 chars, 8 bytes
+            "https://пример.рф/путь?q=тест", // 29 chars, 45 bytes
+        ];
+        let expected_utf8: Vec<i32> = utf8_inputs
+            .iter()
+            .map(|s| i32::try_from(s.chars().count()).expect("fits i32"))
+            .collect();
+        // Sanity check that our test strings actually have byte_len != char_len.
+        assert_ne!(utf8_inputs[2].len(), utf8_inputs[2].chars().count());
+        assert_ne!(utf8_inputs[3].len(), utf8_inputs[3].chars().count());
+        assert_ne!(utf8_inputs[4].len(), utf8_inputs[4].chars().count());
+        assert_ne!(utf8_inputs[5].len(), utf8_inputs[5].chars().count());
+
+        // 2a. FlatDict
+        let utf8_flat = make_flat_dict_array(&utf8_inputs, false);
+        let flat_out = try_eval_native_char_length(
+            &utf8_flat,
+            &DataType::Int32,
+            &shared_eval,
+            &mut reservation,
+            &mut ctx,
+        )
+        .expect("utf8 flat char_length")
+        .expect("handled natively");
+        let flat_prim = flat_out
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("PrimitiveArray");
+        assert_eq!(flat_prim.as_slice::<i32>(), expected_utf8.as_slice());
+
+        // 2b. Compressed OnPair (with repeated strings to force multi-byte token splits)
+        let mut onpair_corpus: Vec<&str> = utf8_inputs.to_vec();
+        for _ in 0..32 {
+            onpair_corpus.extend_from_slice(&utf8_inputs);
+        }
+        let onpair_src = VarBinViewArray::from_iter_str(onpair_corpus.iter().copied()).into_array();
+        let onpair_arr =
+            vortex_onpair::onpair_compress(&onpair_src, vortex_onpair::Config::default(), &mut ctx)
+                .expect("onpair compress");
+        let onpair_out = try_eval_native_char_length(
+            &onpair_arr,
+            &DataType::Int32,
+            &shared_eval,
+            &mut reservation,
+            &mut ctx,
+        )
+        .expect("onpair char_length")
+        .expect("handled natively");
+        let onpair_prim = onpair_out
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("PrimitiveArray");
+        assert_eq!(
+            &onpair_prim.as_slice::<i32>()[..utf8_inputs.len()],
+            expected_utf8.as_slice()
+        );
+
+        // 2c. Nullable VarBinViewArray (Int64 output type)
+        let nullable_inputs = [
+            Some("café"),
+            None,
+            Some("日本語"),
+            Some(""),
+            Some("🚀🎉"),
+            None,
+        ];
+        let vbv_arr = VarBinViewArray::from_iter_nullable_str(nullable_inputs).into_array();
+        let vbv_out = try_eval_native_char_length(
+            &vbv_arr,
+            &DataType::Int64,
+            &shared_eval,
+            &mut reservation,
+            &mut ctx,
+        )
+        .expect("vbv char_length")
+        .expect("handled natively");
+        let vbv_prim = vbv_out
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("PrimitiveArray");
+        let vbv_mask = vbv_prim
+            .validity()
+            .expect("validity")
+            .execute_mask(vbv_prim.len(), &mut ctx)
+            .expect("mask");
+        let vbv_slice = vbv_prim.as_slice::<i64>();
+        for (i, inp) in nullable_inputs.iter().enumerate() {
+            match inp {
+                None => assert!(!vbv_mask.value(i), "row {i} must be NULL"),
+                Some(s) => {
+                    assert!(vbv_mask.value(i), "row {i} must be valid");
+                    assert_eq!(
+                        vbv_slice[i],
+                        i64::try_from(s.chars().count()).expect("fits i64"),
+                        "VarBinView char_length mismatch at row {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Verifies that native host extraction (`PrefixDelimExtract` on `FlatDict`
+    /// and `VarBinViewArray`) and native `CharLength` pre-reserve scratch and
+    /// output capacity on the query [`MemoryPool`] before allocating, returning
+    /// [`DataFusionError::ResourcesExhausted`] cleanly under a tight pool with
+    /// zero leaked reservation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a tight memory pool fails to reject oversized scratch or
+    /// leaves residual reserved bytes after rejection.
+    #[test]
+    fn tight_memory_pool_returns_resources_exhausted_before_oversized_scratch() {
+        let session = VortexSession::empty();
+        let mut ctx = session.create_execution_ctx();
+        let output_field = arrow::datatypes::Field::new("host", DataType::Utf8, true);
+
+        let urls: Vec<String> = (0..1024)
+            .map(|i| {
+                format!(
+                    "https://www.host-{:02}.example.org/articles/{i:04}/detail",
+                    i % 16
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let flat_arr = make_flat_dict_array(&refs, true);
+        let retained = crate::storage::file_cache::extract_retained_flat_dict(&flat_arr)
+            .expect("FlatDict extracts");
+        let vbv_arr = VarBinViewArray::from_iter_str(refs.iter().copied());
+        let vbv_vortex = vbv_arr.clone().into_array();
+
+        // Tight 512-byte pool: far smaller than 1024-entry compaction scratch
+        // (~25 KiB) or 1024-entry CharLength buffer (~12 KiB).
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(512),
+        );
+        let tight_registry = SharedDictEvalRegistry::new(&tight_pool);
+
+        // 1. Compacted FlatDict host extraction via `get_or_eval` must fail with
+        //    ResourcesExhausted BEFORE allocating scratch/remap/table.
+        let err_flat = tight_registry
+            .get_or_eval(&flat_arr, 0, |res| {
+                eval_native_prefix_delim_flat(
+                    retained.flat(),
+                    PrefixDelimPattern { strip_www: true },
+                    &output_field,
+                    true,
+                    res,
+                )
+                .map(Some)
+            })
+            .err()
+            .expect("tight pool must reject FlatDict host extraction");
+        assert!(
+            matches!(err_flat, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err_flat:?}"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "pool must have zero leaked bytes after FlatDict host extraction OOM"
+        );
+
+        // 2. Uncompacted VarBinView host extraction must also fail with ResourcesExhausted.
+        let err_vbv = tight_registry
+            .get_or_eval(&vbv_vortex, 0, |res| {
+                eval_native_prefix_delim_varbinview(
+                    &vbv_arr,
+                    PrefixDelimPattern { strip_www: true },
+                    &output_field,
+                    false,
+                    res,
+                    &mut ctx,
+                )
+                .map(Some)
+            })
+            .err()
+            .expect("tight pool must reject VarBinView host extraction");
+        assert!(
+            matches!(err_vbv, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err_vbv:?}"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "pool must have zero leaked bytes after VarBinView host extraction OOM"
+        );
+
+        // 3. Native CharLength on FlatDict and VarBinView must fail with ResourcesExhausted.
+        let err_len_flat = tight_registry
+            .get_or_eval(&flat_arr, 1, |res| {
+                try_eval_native_char_length(
+                    &flat_arr,
+                    &DataType::Int32,
+                    &tight_registry,
+                    res,
+                    &mut ctx,
+                )
+                .map(|o| {
+                    o.map(|values| CachedEvalResult::Values {
+                        values,
+                        compacted: None,
+                    })
+                })
+            })
+            .err()
+            .expect("tight pool must reject FlatDict CharLength");
+        assert!(
+            matches!(err_len_flat, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err_len_flat:?}"
+        );
+        assert_eq!(tight_pool.reserved(), 0);
+
+        let err_len_vbv = tight_registry
+            .get_or_eval(&vbv_vortex, 1, |res| {
+                try_eval_native_char_length(
+                    &vbv_vortex,
+                    &DataType::Int32,
+                    &tight_registry,
+                    res,
+                    &mut ctx,
+                )
+                .map(|o| {
+                    o.map(|values| CachedEvalResult::Values {
+                        values,
+                        compacted: None,
+                    })
+                })
+            })
+            .err()
+            .expect("tight pool must reject VarBinView CharLength");
+        assert!(
+            matches!(err_len_vbv, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err_len_vbv:?}"
+        );
+        assert_eq!(tight_pool.reserved(), 0);
+        assert_eq!(tight_registry.entry_count(), 0);
+        assert_eq!(tight_registry.reserved_bytes(), 0);
     }
 }

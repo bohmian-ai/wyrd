@@ -564,6 +564,83 @@ impl PendingDictPreAgg {
             }
             if matches!(kind, AggKind::MinBytes { .. } | AggKind::MaxBytes { .. })
                 && let Some(vals) = vals_opt.as_ref()
+                && let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(vals)
+            {
+                let flat = retained.flat();
+                let is_min = matches!(kind, AggKind::MinBytes { .. });
+                self.best_codes.clear();
+                self.best_codes.resize(num_groups, u32::MAX);
+                let mut null_best_code = u32::MAX;
+                if flat.is_sorted {
+                    // Sorted FlatDict: lexicographical order equals code order,
+                    // so min/max per compacted group requires zero byte reads.
+                    if is_min {
+                        for &(raw_c32, _, slot) in &self.raw_entries {
+                            let cur_best = if slot == COMPACT_NULL_ID {
+                                &mut null_best_code
+                            } else {
+                                &mut self.best_codes[slot as usize]
+                            };
+                            if raw_c32 < *cur_best {
+                                *cur_best = raw_c32;
+                            }
+                        }
+                    } else {
+                        for &(raw_c32, _, slot) in &self.raw_entries {
+                            let cur_best = if slot == COMPACT_NULL_ID {
+                                &mut null_best_code
+                            } else {
+                                &mut self.best_codes[slot as usize]
+                            };
+                            if *cur_best == u32::MAX || raw_c32 > *cur_best {
+                                *cur_best = raw_c32;
+                            }
+                        }
+                    }
+                } else {
+                    for &(raw_c32, _, slot) in &self.raw_entries {
+                        let cur_best = if slot == COMPACT_NULL_ID {
+                            &mut null_best_code
+                        } else {
+                            &mut self.best_codes[slot as usize]
+                        };
+                        if *cur_best == u32::MAX {
+                            *cur_best = raw_c32;
+                        } else if let (Some(cand), Some(best)) =
+                            (flat.get_bytes(raw_c32), flat.get_bytes(*cur_best))
+                        {
+                            let better = if is_min { cand < best } else { cand > best };
+                            if better {
+                                *cur_best = raw_c32;
+                            }
+                        }
+                    }
+                }
+                let any_winner =
+                    null_best_code != u32::MAX || self.best_codes.iter().any(|&w| w != u32::MAX);
+                if any_winner {
+                    let (dict_slot, _, _) = scratch.resolve_str_dict_direct(vals)?;
+                    for (slot, &winner) in self.best_codes.iter().enumerate() {
+                        if winner != u32::MAX
+                            && let Some(bytes) = flat.get_bytes(winner)
+                        {
+                            let gs = GermanStr::from_dict_entry(bytes, dict_slot, winner);
+                            let (lo, hi) = gs.to_u64_pair();
+                            self.compacted_accs[slot * num_aggs + ai] = AccSlot { lo, hi };
+                        }
+                    }
+                    if null_best_code != u32::MAX
+                        && let Some(bytes) = flat.get_bytes(null_best_code)
+                    {
+                        let gs = GermanStr::from_dict_entry(bytes, dict_slot, null_best_code);
+                        let (lo, hi) = gs.to_u64_pair();
+                        null_key_accs[ai] = AccSlot { lo, hi };
+                    }
+                }
+                continue;
+            }
+            if matches!(kind, AggKind::MinBytes { .. } | AggKind::MaxBytes { .. })
+                && let Some(vals) = vals_opt.as_ref()
                 && vals.as_opt::<OnPair>().is_some()
             {
                 let view_opt = if let Some(seval) = scratch.shared_eval {

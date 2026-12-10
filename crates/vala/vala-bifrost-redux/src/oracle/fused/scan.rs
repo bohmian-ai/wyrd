@@ -783,35 +783,49 @@ fn consume_borrowed_primitive<T: FastLanesChunkUnpack>(
             }
         }
         BorrowedValidity::AllValid => {
-            let mut row = 0_usize;
-            while row < span.len {
-                check_cancelled(scan_ctx.cancel)?;
-                let end = (row + FL_CHUNK_SIZE).min(span.len);
-                on_all_valid(scan_ctx.acc.states_mut(), agg_indices, &values[row..end]);
-                if let Some(diag) = scan_ctx.work_diag {
-                    diag.prepared_tiles_consumed.add(1);
+            let mut run_tile_loop = || -> DataFusionResult<()> {
+                let mut row = 0_usize;
+                while row < span.len {
+                    check_cancelled(scan_ctx.cancel)?;
+                    let end = (row + FL_CHUNK_SIZE).min(span.len);
+                    on_all_valid(scan_ctx.acc.states_mut(), agg_indices, &values[row..end]);
+                    if let Some(diag) = scan_ctx.work_diag {
+                        diag.prepared_tiles_consumed.add(1);
+                    }
+                    row = end;
                 }
-                row = end;
-            }
+                Ok(())
+            };
+            #[cfg(test)]
+            tile_alloc_observer::run_tile_loop(&mut run_tile_loop)?;
+            #[cfg(not(test))]
+            run_tile_loop()?;
         }
         BorrowedValidity::Bits(bits) => {
-            let mut words = [0_u64; TILE_MAX_WORDS];
-            let mut row = 0_usize;
-            while row < span.len {
-                check_cancelled(scan_ctx.cancel)?;
-                let end = (row + FL_CHUNK_SIZE).min(span.len);
-                let word_count = extract_bit_buffer_words(&bits, row, end, &mut words);
-                on_words(
-                    scan_ctx.acc.states_mut(),
-                    agg_indices,
-                    &values[row..end],
-                    &words[..word_count],
-                );
-                if let Some(diag) = scan_ctx.work_diag {
-                    diag.prepared_tiles_consumed.add(1);
+            let mut run_tile_loop = || -> DataFusionResult<()> {
+                let mut words = [0_u64; TILE_MAX_WORDS];
+                let mut row = 0_usize;
+                while row < span.len {
+                    check_cancelled(scan_ctx.cancel)?;
+                    let end = (row + FL_CHUNK_SIZE).min(span.len);
+                    let word_count = extract_bit_buffer_words(&bits, row, end, &mut words);
+                    on_words(
+                        scan_ctx.acc.states_mut(),
+                        agg_indices,
+                        &values[row..end],
+                        &words[..word_count],
+                    );
+                    if let Some(diag) = scan_ctx.work_diag {
+                        diag.prepared_tiles_consumed.add(1);
+                    }
+                    row = end;
                 }
-                row = end;
-            }
+                Ok(())
+            };
+            #[cfg(test)]
+            tile_alloc_observer::run_tile_loop(&mut run_tile_loop)?;
+            #[cfg(not(test))]
+            run_tile_loop()?;
         }
     }
     Ok(())
@@ -1273,18 +1287,21 @@ mod tile_alloc_observer {
         (res, spans, allocs)
     }
 
-    /// Executes `tile_loop` and, when observation is active on the current
-    /// thread, counts exact global-allocator allocations performed inside
-    /// `tile_loop`.
+    /// Executes `tile_loop`, routing heap allocations into both the
+    /// worker-scoped [`super::super::test_support::WorkerAllocScope`] (when
+    /// active across spawned worker threads) and the thread-local
+    /// [`observe`] observer (when active on the current thread).
     pub(crate) fn run_tile_loop<R>(tile_loop: impl FnOnce() -> R) -> R {
-        if OBSERVING.with(Cell::get) {
-            let (res, allocs) = super::super::test_support::count_thread_allocations(tile_loop);
-            OBSERVED_SPANS.with(|v| v.set(v.get().saturating_add(1)));
-            OBSERVED_ALLOCS.with(|v| v.set(v.get().saturating_add(allocs)));
-            res
-        } else {
-            tile_loop()
-        }
+        super::super::test_support::run_in_worker_hot_loop_scope(|| {
+            if OBSERVING.with(Cell::get) {
+                let (res, allocs) = super::super::test_support::count_thread_allocations(tile_loop);
+                OBSERVED_SPANS.with(|v| v.set(v.get().saturating_add(1)));
+                OBSERVED_ALLOCS.with(|v| v.set(v.get().saturating_add(allocs)));
+                res
+            } else {
+                tile_loop()
+            }
+        })
     }
 }
 

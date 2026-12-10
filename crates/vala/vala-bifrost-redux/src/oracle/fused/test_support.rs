@@ -17,7 +17,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -84,6 +84,9 @@ pub(crate) struct ControlledObjectStore {
     fail_on_read_ordinal: Option<usize>,
     /// Optional object path whose read returns an injected I/O error.
     fail_on_path: Option<String>,
+    /// Optional object path bypassed directly to `inner` (used for sequential
+    /// Phase A pilot reads before parallel Phase B workers enter the barrier).
+    bypass_path: Option<String>,
     /// Total read calls observed.
     read_calls: AtomicUsize,
 }
@@ -120,6 +123,7 @@ impl ControlledObjectStore {
             park_release: None,
             fail_on_read_ordinal: None,
             fail_on_path: None,
+            bypass_path: None,
             read_calls: AtomicUsize::new(0),
         }
     }
@@ -153,6 +157,15 @@ impl ControlledObjectStore {
     #[must_use]
     pub(crate) fn with_fail_on_path(mut self, path: impl Into<String>) -> Self {
         self.fail_on_path = Some(path.into());
+        self
+    }
+
+    /// Configures the store to bypass barrier, park gate, and active-worker
+    /// tracking for reads matching `path` (e.g. a sequential Phase A pilot
+    /// file that must complete before parallel Phase B workers launch).
+    #[must_use]
+    pub(crate) fn with_bypass_path(mut self, path: impl Into<String>) -> Self {
+        self.bypass_path = Some(path.into());
         self
     }
 
@@ -246,6 +259,9 @@ impl ObjectStore for ControlledObjectStore {
         location: &ObjectPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        if self.bypass_path.as_deref() == Some(location.as_ref()) {
+            return self.inner.get_opts(location, options).await;
+        }
         let _guard = self.enter_read(location).await?;
         self.inner.get_opts(location, options).await
     }
@@ -255,6 +271,9 @@ impl ObjectStore for ControlledObjectStore {
         location: &ObjectPath,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
+        if self.bypass_path.as_deref() == Some(location.as_ref()) {
+            return self.inner.get_ranges(location, ranges).await;
+        }
         let _guard = self.enter_read(location).await?;
         self.inner.get_ranges(location, ranges).await
     }
@@ -390,18 +409,41 @@ thread_local! {
     /// Number of heap allocations recorded on the current thread while
     /// [`THREAD_ALLOC_ACTIVE`] is `true`.
     static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    /// Nesting depth of active [`run_in_worker_hot_loop_scope`] regions on the
+    /// current thread. Only allocations on threads with depth `> 0` are routed
+    /// into [`WORKER_SCOPE_ALLOCS`].
+    static WORKER_HOT_LOOP_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Whether a [`WorkerAllocScope`] is currently observing worker hot-loop
+/// allocations across threads.
+static WORKER_SCOPE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Aggregated heap allocations observed across all worker threads currently
+/// inside a [`run_in_worker_hot_loop_scope`] call.
+static WORKER_SCOPE_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+/// Aggregated top-level hot-loop spans entered across all worker threads while
+/// [`WORKER_SCOPE_ACTIVE`] is `true`.
+static WORKER_SCOPE_SPANS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide async mutex serializing [`WorkerAllocScope`] owners so
+/// concurrent tests never interleave worker-scope counters.
+static WORKER_SCOPE_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Test-only [`GlobalAlloc`] delegating directly to [`System`] while recording
-/// per-thread heap allocation counts inside [`count_thread_allocations`]
-/// scopes.
+/// per-thread heap allocation counts inside [`count_thread_allocations`] and
+/// worker-scoped hot-loop counts inside [`WorkerAllocScope`].
 struct CountingSystemAllocator;
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: CountingSystemAllocator = CountingSystemAllocator;
 
 /// Increments [`THREAD_ALLOC_COUNT`] when the current thread is inside an
-/// active [`count_thread_allocations`] scope.
+/// active [`count_thread_allocations`] scope, and increments
+/// [`WORKER_SCOPE_ALLOCS`] when the current thread is inside an active
+/// [`run_in_worker_hot_loop_scope`] region while a [`WorkerAllocScope`] is
+/// active.
 #[inline]
 fn record_thread_allocation() {
     let _ = THREAD_ALLOC_ACTIVE.try_with(|active| {
@@ -409,6 +451,11 @@ fn record_thread_allocation() {
             let _ = THREAD_ALLOC_COUNT.try_with(|count| {
                 count.set(count.get().saturating_add(1));
             });
+        }
+    });
+    let _ = WORKER_HOT_LOOP_DEPTH.try_with(|depth| {
+        if depth.get() > 0 && WORKER_SCOPE_ACTIVE.load(Ordering::Relaxed) {
+            WORKER_SCOPE_ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
     });
 }
@@ -484,6 +531,84 @@ pub(crate) fn count_thread_allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
     (result, allocs)
 }
 
+/// Scoped multi-thread allocation observer aggregating heap allocations
+/// performed inside [`run_in_worker_hot_loop_scope`] regions across all
+/// spawned worker threads.
+///
+/// Serialized across tests via [`WORKER_SCOPE_MUTEX`] so parallel test cases
+/// cannot interleave counts. Disables observation automatically on drop.
+pub(crate) struct WorkerAllocScope {
+    /// Exclusive guard preventing concurrent tests from overlapping scopes.
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl WorkerAllocScope {
+    /// Acquires exclusive ownership of the global worker-scoped hot-loop
+    /// allocation observer, resets counters to zero, and activates recording.
+    pub(crate) async fn enter() -> Self {
+        let lock = WORKER_SCOPE_MUTEX.lock().await;
+        WORKER_SCOPE_ALLOCS.store(0, Ordering::SeqCst);
+        WORKER_SCOPE_SPANS.store(0, Ordering::SeqCst);
+        WORKER_SCOPE_ACTIVE.store(true, Ordering::SeqCst);
+        Self { _lock: lock }
+    }
+
+    /// Returns total heap allocations (`alloc`, `alloc_zeroed`, `realloc`)
+    /// aggregated across all worker threads inside hot-loop scopes since this
+    /// scope was entered.
+    #[must_use]
+    pub(crate) fn observed_allocs(&self) -> usize {
+        WORKER_SCOPE_ALLOCS.load(Ordering::SeqCst)
+    }
+
+    /// Returns total top-level hot-loop spans entered across all worker
+    /// threads since this scope was entered.
+    #[must_use]
+    pub(crate) fn observed_spans(&self) -> usize {
+        WORKER_SCOPE_SPANS.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for WorkerAllocScope {
+    fn drop(&mut self) {
+        WORKER_SCOPE_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard decrementing [`WORKER_HOT_LOOP_DEPTH`] on exit or unwind.
+struct WorkerHotLoopGuard;
+
+impl Drop for WorkerHotLoopGuard {
+    fn drop(&mut self) {
+        let _ = WORKER_HOT_LOOP_DEPTH.try_with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
+
+/// Runs `f` inside a worker hot-loop allocation-observation region.
+///
+/// When a [`WorkerAllocScope`] is active, entering a top-level region on the
+/// current thread increments [`WORKER_SCOPE_SPANS`] and routes every global
+/// heap allocation made on this thread during `f` into
+/// [`WORKER_SCOPE_ALLOCS`]. When no [`WorkerAllocScope`] is active, executes
+/// `f` with a single atomic load and zero heap allocation.
+pub(crate) fn run_in_worker_hot_loop_scope<R>(f: impl FnOnce() -> R) -> R {
+    if !WORKER_SCOPE_ACTIVE.load(Ordering::Acquire) {
+        return f();
+    }
+    let prev_depth = WORKER_HOT_LOOP_DEPTH.with(|depth| {
+        let prev = depth.get();
+        depth.set(prev.saturating_add(1));
+        prev
+    });
+    if prev_depth == 0 {
+        WORKER_SCOPE_SPANS.fetch_add(1, Ordering::AcqRel);
+    }
+    let _guard = WorkerHotLoopGuard;
+    f()
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
@@ -551,6 +676,87 @@ mod tests {
         assert!(
             heap_allocs >= 1,
             "count_thread_allocations must observe real heap allocations"
+        );
+    }
+
+    /// Non-vacuity self-test for [`WorkerAllocScope`] and
+    /// [`run_in_worker_hot_loop_scope`]: spawns real worker threads via both
+    /// `std::thread::spawn` and `tokio::task::spawn_blocking`, injects a
+    /// `Box::new(42_u64)` allocation (wrapped in [`std::hint::black_box`])
+    /// inside the worker hot-loop scope, and proves the aggregated counter is
+    /// `>= 1` (so an injected worker-thread allocation cannot produce a false
+    /// zero). Also verifies that allocations outside a hot-loop scope on
+    /// another thread are ignored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_alloc_scope_observes_injected_worker_thread_allocations() {
+        let scope = WorkerAllocScope::enter().await;
+
+        // Allocations outside `run_in_worker_hot_loop_scope` on a worker
+        // thread must NOT be attributed to the hot-loop counter.
+        let outside = std::thread::spawn(|| {
+            let boxed = std::hint::black_box(Box::new(7_u64));
+            *boxed
+        })
+        .join()
+        .expect("join outside thread");
+        assert_eq!(outside, 7);
+        assert_eq!(scope.observed_spans(), 0);
+        assert_eq!(scope.observed_allocs(), 0);
+
+        // 1. std::thread::spawn worker entering hot-loop scope with an injected Box allocation.
+        let std_val = std::thread::spawn(|| {
+            run_in_worker_hot_loop_scope(|| {
+                let boxed = std::hint::black_box(Box::new(42_u64));
+                *boxed
+            })
+        })
+        .join()
+        .expect("join std worker thread");
+        assert_eq!(std_val, 42);
+        assert_eq!(
+            scope.observed_spans(),
+            1,
+            "expected std::thread worker to record 1 hot-loop span"
+        );
+        let allocs_after_std = scope.observed_allocs();
+        assert!(
+            allocs_after_std >= 1,
+            "injected Box::new(42u64) on std::thread worker must be observed (got {allocs_after_std})"
+        );
+
+        // 2. tokio::task::spawn_blocking worker entering hot-loop scope with an injected Box allocation.
+        let blocking_val = tokio::task::spawn_blocking(|| {
+            run_in_worker_hot_loop_scope(|| {
+                let boxed = std::hint::black_box(Box::new(99_u64));
+                *boxed
+            })
+        })
+        .await
+        .expect("join spawn_blocking worker");
+        assert_eq!(blocking_val, 99);
+        assert_eq!(
+            scope.observed_spans(),
+            2,
+            "expected spawn_blocking worker to record a second hot-loop span"
+        );
+        assert!(
+            scope.observed_allocs() > allocs_after_std,
+            "injected Box::new(99u64) on spawn_blocking worker must increment aggregated allocs"
+        );
+
+        // 3. Zero-alloc hot-loop work on a worker thread increments spans without incrementing allocs.
+        let allocs_before_zero = scope.observed_allocs();
+        let sum = tokio::task::spawn_blocking(|| {
+            run_in_worker_hot_loop_scope(|| (0_u64..32).sum::<u64>())
+        })
+        .await
+        .expect("join zero-alloc worker");
+        assert_eq!(sum, 496);
+        assert_eq!(scope.observed_spans(), 3);
+        assert_eq!(
+            scope.observed_allocs(),
+            allocs_before_zero,
+            "zero-alloc worker hot-loop work must not increment aggregated allocs"
         );
     }
 }

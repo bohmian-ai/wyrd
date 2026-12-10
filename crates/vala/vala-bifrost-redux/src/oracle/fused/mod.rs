@@ -9,6 +9,8 @@
 pub(crate) mod admission;
 pub(crate) mod aggregate;
 pub(crate) mod aggregate_exec;
+#[cfg(test)]
+mod contract_tests;
 pub(crate) mod dictionary;
 pub(crate) mod distinct;
 pub(crate) mod distinct_exec;

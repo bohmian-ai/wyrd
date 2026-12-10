@@ -149,14 +149,6 @@ impl ContextAccountingError {
             reason: reason.into(),
         }
     }
-
-    /// Stable machine-readable error code.
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::Unsupported { .. } => "SKALD_SPEC_422_CONTEXT_ACCOUNTING_UNSUPPORTED",
-        }
-    }
 }
 
 /// Result of a provider-native context compaction call.
@@ -1236,11 +1228,15 @@ mod tests {
         );
     }
 
-    /// Unsupported accounting errors expose a stable code and clear message.
+    /// Unsupported accounting errors expose their dialect and reason clearly.
     #[test]
-    fn context_accounting_error_reports_dialect_and_code() {
+    fn context_accounting_error_reports_dialect_and_reason() {
         let err = ContextAccountingError::unsupported("raw_v1", "raw bodies have no typed bound");
-        assert_eq!(err.code(), "SKALD_SPEC_422_CONTEXT_ACCOUNTING_UNSUPPORTED");
+        assert!(matches!(
+            &err,
+            ContextAccountingError::Unsupported { dialect, reason }
+                if dialect == "raw_v1" && reason == "raw bodies have no typed bound"
+        ));
         assert!(err.to_string().contains("raw_v1"));
         assert!(err.to_string().contains("raw bodies"));
     }

@@ -68,7 +68,7 @@ impl MorselScheduler {
         let splits_per_file = if total_files == 0 {
             1
         } else {
-            target_total_morsels.div_ceil(total_files).clamp(1, 16)
+            target_total_morsels.div_ceil(total_files).max(1)
         };
 
         for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
@@ -257,5 +257,73 @@ fn rebalance_initial_deques(deques: &mut [VecDeque<Morsel>]) {
         } else {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::object_store::ObjectStoreUrl;
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+    use vortex_datafusion::VortexSource;
+
+    use super::*;
+    use crate::oracle::vortex_scan::oracle_vortex_session;
+
+    /// Verifies that a single large file is NOT capped at 16 morsels when
+    /// `worker_count = 32`, saturating all 32 workers while preserving exact
+    /// contiguous byte-range coverage with zero gaps or overlaps.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fewer than 32 workers receive initial work or if byte ranges
+    /// fail to tile the file contiguously.
+    #[test]
+    fn single_large_file_exceeds_sixteen_morsels_for_thirty_two_workers() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let source = Arc::new(VortexSource::new(
+            Arc::clone(&schema).into(),
+            oracle_vortex_session(),
+        ));
+        let file_size: u64 = 1024 * 1024 * 1024; // 1 GiB
+        let cfg = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://morsel-32c").expect("parse url"),
+            source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        )
+        .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+            "large.vortex",
+            file_size,
+        )])])
+        .build();
+
+        let scheduler = MorselScheduler::new(&cfg, 32);
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        for w in 0..32 {
+            let seed = scheduler
+                .next_for_worker(w)
+                .expect("every 32c worker must receive an initial morsel");
+            let r = seed.file.range.expect("byte range set");
+            ranges.push((r.start, r.end));
+        }
+        while let Some(m) = scheduler.next_for_worker(0) {
+            let r = m.file.range.expect("byte range set");
+            ranges.push((r.start, r.end));
+        }
+        assert!(
+            ranges.len() >= 32,
+            "expected >= 32 morsels for 1 GiB file on 32 workers, got {}",
+            ranges.len()
+        );
+        ranges.sort_unstable_by_key(|(s, _)| *s);
+        assert_eq!(ranges[0].0, 0);
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "byte ranges must be contiguous");
+        }
+        assert_eq!(
+            ranges.last().expect("non-empty").1,
+            i64::try_from(file_size).expect("fits i64")
+        );
     }
 }

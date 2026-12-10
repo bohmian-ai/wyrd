@@ -1525,24 +1525,39 @@ struct RunLoopInputs<'a> {
 
 /// Inputs bundled for one pending normal call's compaction attempt.
 struct CompactionInputs<'a> {
+    /// Provider registry used for native compaction, summary fallback, and recounting.
     providers: &'a ProviderRegistry,
+    /// Target provider name for the current invocation.
     provider: &'a ProviderName,
+    /// Resolved model identifier used for spans and telemetry.
     model: &'a str,
+    /// Zero-based loop iteration whose outgoing call triggered compaction.
     iteration: u32,
+    /// Preflight usage measured on `prepared_request` before compaction.
     before_usage: ContextUsage,
+    /// Final prepared outgoing request that exceeded the trigger or budget.
     prepared_request: &'a ProviderRequest,
+    /// Provider request template from which post-compaction requests are rebuilt.
     template: &'a ProviderRequest,
+    /// Native seed messages prepended to every dispatched conversation.
     seed_messages: &'a [MessageNum],
+    /// Active conversation prior to compaction.
     conversation: &'a Conversation,
+    /// Optional session identifier for persisting compaction checkpoints.
     session_id: Option<&'a SessionId>,
+    /// Whether `before_model` hooks are registered and must re-run after compaction.
     hooked: bool,
+    /// Invocation-scoped context accounting state updated with compaction usage and counts.
     accounting: &'a mut ContextAccounting,
 }
 
 /// Committed state produced by a validated compaction.
 struct CommittedCompaction {
+    /// Compacted conversation replacing the active run conversation.
     conversation: Conversation,
+    /// Updated provider request template for subsequent loop iterations.
     template: ProviderRequest,
+    /// Optional `before_model`-replaced request to dispatch for the pending call.
     replaced: Option<ProviderRequest>,
 }
 

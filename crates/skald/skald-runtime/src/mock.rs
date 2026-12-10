@@ -28,7 +28,9 @@ pub struct MockExpectation {
     expected: ProviderRequest,
 }
 
+/// Shared FIFO queue of scripted token-counting outcomes for [`MockProvider`].
 type TokenCountQueue = Arc<Mutex<VecDeque<Result<InputTokenCount, ProviderError>>>>;
+/// Shared FIFO queue of scripted native-compaction outcomes for [`MockProvider`].
 type CompactionQueue = Arc<Mutex<VecDeque<Result<Option<NativeCompactionResult>, ProviderError>>>>;
 
 /// Public provider mock backed by queued native responses, streams,
@@ -38,7 +40,9 @@ pub struct MockProvider {
     name: ProviderName,
     responses: Arc<Mutex<VecDeque<MockExchange>>>,
     streams: Arc<Mutex<VecDeque<Result<ProviderStream, ProviderError>>>>,
+    /// Scripted `count_input_tokens` results drained in FIFO order.
     token_counts: TokenCountQueue,
+    /// Scripted `compact` results drained in FIFO order.
     compactions: CompactionQueue,
     echo: bool,
 }
@@ -145,6 +149,7 @@ impl MockProvider {
         }
     }
 
+    /// Acquires the scripted token-count queue, recovering from lock poisoning.
     fn token_count_queue(
         &self,
     ) -> MutexGuard<'_, VecDeque<Result<InputTokenCount, ProviderError>>> {
@@ -154,6 +159,7 @@ impl MockProvider {
         }
     }
 
+    /// Acquires the scripted compaction queue, recovering from lock poisoning.
     fn compaction_queue(
         &self,
     ) -> MutexGuard<'_, VecDeque<Result<Option<NativeCompactionResult>, ProviderError>>> {

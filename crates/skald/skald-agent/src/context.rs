@@ -69,9 +69,13 @@ pub enum ContextDecision {
 /// under [`ContextOverflow::Stop`] are unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextPolicy {
+    /// Maximum active context budget in tokens.
     max_context_tokens: u64,
+    /// Policy when active context approaches or exceeds `max_context_tokens`.
     context_overflow: ContextOverflow,
+    /// Percentage of `max_context_tokens` at which compaction triggers.
     compact_at_percent: u8,
+    /// Minimum post-compaction headroom tokens required under `Compact`.
     compaction_headroom_tokens: u64,
 }
 
@@ -260,9 +264,13 @@ impl ContextPolicy {
 /// [`TokenUsage`] spent on compaction calls (including failed or rejected ones).
 #[derive(Debug, Clone)]
 pub struct ContextAccounting {
+    /// Validated context budget and overflow policy for this invocation.
     policy: ContextPolicy,
+    /// Most recent preflight context usage recorded for this invocation.
     current_usage: Option<ContextUsage>,
+    /// Number of committed compactions performed during this invocation.
     compaction_count: u32,
+    /// Cumulative provider-reported token usage spent on compaction calls.
     compaction_usage: Option<TokenUsage>,
 }
 

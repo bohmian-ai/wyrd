@@ -30,18 +30,30 @@ use wyrd_spec::ContextOverflow;
 // Deterministic test doubles (recording provider, journal, session, tools)
 // ---------------------------------------------------------------------------
 
+/// Deterministic in-process provider double that records every sent, counted,
+/// and compacted request while serving scripted FIFO responses.
 struct ScriptedProvider {
+    /// Provider name reported to the registry and loop runtime.
     name: ProviderName,
+    /// FIFO queue of scripted `send` outcomes.
     send_queue: Mutex<VecDeque<Result<ProviderResponse, ProviderError>>>,
+    /// FIFO queue of scripted `count_input_tokens` outcomes; falls back to
+    /// [`skald_spec::calculate_request_input_tokens`] when empty.
     count_queue: Mutex<VecDeque<Result<InputTokenCount, ProviderError>>>,
+    /// FIFO queue of scripted native `compact` outcomes.
     compact_queue: Mutex<VecDeque<Result<Option<NativeCompactionResult>, ProviderError>>>,
+    /// Optional artificial delay injected into `compact` to test timeout preservation.
     compact_delay: Option<Duration>,
+    /// Recorded requests passed to `send`.
     sent_requests: Mutex<Vec<ProviderRequest>>,
+    /// Recorded requests passed to `count_input_tokens`.
     counted_requests: Mutex<Vec<ProviderRequest>>,
+    /// Recorded requests passed to `compact`.
     compact_requests: Mutex<Vec<ProviderRequest>>,
 }
 
 impl ScriptedProvider {
+    /// Creates an empty recording provider for `name`.
     fn new(name: ProviderName) -> Self {
         Self {
             name,
@@ -55,11 +67,13 @@ impl ScriptedProvider {
         }
     }
 
+    /// Configures a fixed sleep before returning from `compact`.
     fn with_compact_delay(mut self, delay: Duration) -> Self {
         self.compact_delay = Some(delay);
         self
     }
 
+    /// Enqueues a successful `send` response.
     fn push_response(&self, response: ProviderResponse) {
         self.send_queue
             .lock()
@@ -67,6 +81,7 @@ impl ScriptedProvider {
             .push_back(Ok(response));
     }
 
+    /// Enqueues a successful `count_input_tokens` result.
     fn push_count(&self, count: InputTokenCount) {
         self.count_queue
             .lock()
@@ -74,6 +89,7 @@ impl ScriptedProvider {
             .push_back(Ok(count));
     }
 
+    /// Enqueues a failing `count_input_tokens` error.
     fn push_count_error(&self, error: ProviderError) {
         self.count_queue
             .lock()
@@ -81,6 +97,7 @@ impl ScriptedProvider {
             .push_back(Err(error));
     }
 
+    /// Enqueues a successful native `compact` result (`None` = unsupported).
     fn push_compact(&self, result: Option<NativeCompactionResult>) {
         self.compact_queue
             .lock()
@@ -88,6 +105,7 @@ impl ScriptedProvider {
             .push_back(Ok(result));
     }
 
+    /// Enqueues a failing native `compact` error.
     fn push_compact_error(&self, error: ProviderError) {
         self.compact_queue
             .lock()
@@ -95,6 +113,7 @@ impl ScriptedProvider {
             .push_back(Err(error));
     }
 
+    /// Returns a snapshot of all requests passed to `send`.
     fn sent_requests(&self) -> Vec<ProviderRequest> {
         self.sent_requests
             .lock()
@@ -102,6 +121,7 @@ impl ScriptedProvider {
             .clone()
     }
 
+    /// Returns a snapshot of all requests passed to `count_input_tokens`.
     fn counted_requests(&self) -> Vec<ProviderRequest> {
         self.counted_requests
             .lock()
@@ -109,6 +129,7 @@ impl ScriptedProvider {
             .clone()
     }
 
+    /// Returns a snapshot of all requests passed to `compact`.
     fn compact_requests(&self) -> Vec<ProviderRequest> {
         self.compact_requests
             .lock()
@@ -185,17 +206,21 @@ impl Provider for ScriptedProvider {
     }
 }
 
+/// In-memory [`Journal`] double that records every emitted [`JournalEvent`].
 struct RecordingJournal {
+    /// Captured journal events in emission order.
     events: Mutex<Vec<JournalEvent>>,
 }
 
 impl RecordingJournal {
+    /// Creates an empty recording journal.
     fn new() -> Self {
         Self {
             events: Mutex::new(Vec::new()),
         }
     }
 
+    /// Returns a snapshot of all recorded journal events.
     fn events(&self) -> Vec<JournalEvent> {
         self.events.lock().expect("journal lock").clone()
     }
@@ -209,17 +234,22 @@ impl Journal for RecordingJournal {
     }
 }
 
+/// In-memory [`SessionMemory`] double for testing compacted session persistence
+/// and resumption.
 struct InMemorySession {
+    /// Appended session turns in chronological order.
     turns: Mutex<Vec<SessionTurn>>,
 }
 
 impl InMemorySession {
+    /// Creates an empty in-memory session store.
     fn new() -> Self {
         Self {
             turns: Mutex::new(Vec::new()),
         }
     }
 
+    /// Returns a snapshot of all stored session turns.
     fn turns(&self) -> Vec<SessionTurn> {
         self.turns.lock().expect("session lock").clone()
     }
@@ -243,14 +273,21 @@ impl SessionMemory for InMemorySession {
     }
 }
 
+/// Deterministic [`AgentTool`] double returning a fixed JSON payload and
+/// optional [`MediaRef`] attachments while counting invocations.
 struct FixedTool {
+    /// Tool name registered on the agent.
     name: &'static str,
+    /// Fixed JSON value returned on invocation.
     output: Value,
+    /// Optional media attachments returned alongside `output`.
     media: Vec<MediaRef>,
+    /// Shared invocation counter for verifying side-effect replay behavior.
     calls: Arc<AtomicUsize>,
 }
 
 impl FixedTool {
+    /// Creates a fixed tool returning `output` with no media attachments.
     fn new(name: &'static str, output: Value) -> Self {
         Self {
             name,
@@ -260,11 +297,13 @@ impl FixedTool {
         }
     }
 
+    /// Attaches `media` to every tool invocation result.
     fn with_media(mut self, media: Vec<MediaRef>) -> Self {
         self.media = media;
         self
     }
 
+    /// Replaces the internal invocation counter with a caller-owned counter.
     fn with_counter(mut self, calls: Arc<AtomicUsize>) -> Self {
         self.calls = calls;
         self
@@ -311,6 +350,8 @@ impl AgentTool for FixedTool {
 // Prompt / response builders
 // ---------------------------------------------------------------------------
 
+/// Builds an OpenAI Chat Completions fixture prompt with an optional output
+/// token limit.
 fn chat_prompt(max_tokens: Option<u32>) -> Arc<Prompt> {
     let mut body = json!({
         "model": "gpt-4o",
@@ -329,6 +370,8 @@ fn chat_prompt(max_tokens: Option<u32>) -> Arc<Prompt> {
     ))
 }
 
+/// Builds an OpenAI Responses fixture prompt with an optional output token
+/// limit.
 fn responses_prompt(max_output_tokens: Option<u32>) -> Arc<Prompt> {
     let mut body = json!({
         "model": "gpt-5",
@@ -352,6 +395,37 @@ fn responses_prompt(max_output_tokens: Option<u32>) -> Arc<Prompt> {
     ))
 }
 
+/// Builds an Anthropic Messages fixture prompt for `model` with an initial
+/// base64 PNG image block and explicit `max_tokens`.
+fn anthropic_image_prompt(model: &str, max_tokens: u32) -> Arc<Prompt> {
+    let body = json!({
+        "model": model,
+        "max_tokens": max_tokens,
+        "system": [{ "type": "text", "text": "You are a verification agent." }],
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "Inspect this screenshot." },
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "iVBORw0KGgo="
+                    }
+                }
+            ]
+        }]
+    });
+    let request = ProviderRequest::AnthropicMessage(
+        serde_json::from_value(body).expect("anthropic image request fixture"),
+    );
+    Arc::new(Prompt::from_native(
+        SpecPrompt::new(request, model).expect("valid anthropic prompt"),
+    ))
+}
+
+/// Builds a text-only OpenAI Chat Completions response with optional usage.
 fn chat_text_response(text: &str, usage: Option<(u32, u32)>) -> ProviderResponse {
     let mut body = json!({
         "id": "chatcmpl_1",
@@ -376,6 +450,7 @@ fn chat_text_response(text: &str, usage: Option<(u32, u32)>) -> ProviderResponse
     )
 }
 
+/// Builds an OpenAI Chat Completions response requesting one function call.
 fn chat_tool_call_response(call_id: &str, name: &str, args: &str) -> ProviderResponse {
     ProviderResponse::OpenAiChatCompletion(
         serde_json::from_value(json!({
@@ -401,6 +476,7 @@ fn chat_tool_call_response(call_id: &str, name: &str, args: &str) -> ProviderRes
     )
 }
 
+/// Builds a text-only OpenAI Responses fixture response.
 fn responses_text_response(text: &str) -> ProviderResponse {
     ProviderResponse::OpenAiResponses(
         serde_json::from_value(json!({
@@ -419,6 +495,7 @@ fn responses_text_response(text: &str) -> ProviderResponse {
     )
 }
 
+/// Builds an OpenAI Responses fixture response requesting one function call.
 fn responses_tool_call_response(call_id: &str, name: &str, args: &str) -> ProviderResponse {
     ProviderResponse::OpenAiResponses(
         serde_json::from_value(json!({
@@ -438,6 +515,7 @@ fn responses_tool_call_response(call_id: &str, name: &str, args: &str) -> Provid
     )
 }
 
+/// Wraps one [`ScriptedProvider`] in a [`ProviderRegistry`].
 fn registry(provider: Arc<ScriptedProvider>) -> ProviderRegistry {
     ProviderRegistry::new().with(provider)
 }
@@ -1247,6 +1325,8 @@ async fn oversized_summary_fallback_request_is_rejected_before_dispatch() {
 // Session continuation: compact -> persist -> resume without replaying side effects
 // ---------------------------------------------------------------------------
 
+/// Resuming a session after a committed native compaction replays the persisted
+/// opaque checkpoint without re-executing completed side-effecting tool calls.
 #[tokio::test]
 async fn session_continuation_resumes_from_compacted_checkpoint_without_replaying_tools() {
     let session = Arc::new(InMemorySession::new());
@@ -1480,4 +1560,85 @@ async fn run_prompt_with_session_persists_and_recovers_compaction_checkpoint() {
         "superseded pre-compaction tool call must not be replayed after checkpoint"
     );
     assert!(serialized.contains("hosted pass 1 complete"));
+}
+
+/// Anthropic Claude 4.7+ image requests estimate at least
+/// `ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS` (4,784) input tokens and are
+/// rejected under a 4,000-token budget before dispatch (and trigger compaction
+/// attempts under `ContextOverflow::Compact`).
+#[tokio::test]
+async fn anthropic_claude_4_7_image_uses_high_res_bound_and_rejects_over_budget() {
+    // Subcase A: `ContextOverflow::Stop` rejects before dispatch with >= 4,784 input tokens.
+    let stop_provider = Arc::new(ScriptedProvider::new(ProviderName::Anthropic));
+    let stop_journal = Arc::new(RecordingJournal::new());
+    let stop_agent = Agent::from_resolved(
+        "claude-4-7-stop",
+        anthropic_image_prompt("claude-opus-4-7", 256),
+    )
+    .with_journal(stop_journal.clone())
+    .with_run_config(RunConfig {
+        max_context_tokens: 4_000,
+        context_overflow: ContextOverflow::Stop,
+        compact_at_percent: 90,
+        ..Default::default()
+    });
+
+    let stop_err = stop_agent
+        .run_with(&registry(stop_provider.clone()), None, "check image")
+        .await
+        .expect_err("claude-opus-4-7 image must exceed 4,000-token budget");
+    assert_eq!(stop_err.code(), "SKALD_AGENT_413_CONTEXT_OVERFLOW");
+    assert!(
+        stop_provider.sent_requests().is_empty(),
+        "over-budget claude-opus-4-7 image request must never be dispatched"
+    );
+    assert_eq!(stop_provider.counted_requests().len(), 1);
+    let accounted_input = stop_journal
+        .events()
+        .into_iter()
+        .find_map(|event| match event {
+            JournalEvent::ContextAccounted { usage, .. } => Some(usage.input_tokens),
+            _ => None,
+        });
+    assert!(
+        accounted_input.is_some_and(
+            |tokens| tokens >= skald_spec::ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS
+        ),
+        "expected accounted input_tokens >= {}, got {accounted_input:?}",
+        skald_spec::ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS
+    );
+
+    // Subcase B: `ContextOverflow::Compact` triggers compaction instead of admitting.
+    let compact_provider = Arc::new(ScriptedProvider::new(ProviderName::Anthropic));
+    compact_provider.push_compact(None);
+    let compact_agent = Agent::from_resolved(
+        "claude-4-7-compact",
+        anthropic_image_prompt("claude-opus-4-7", 256),
+    )
+    .with_run_config(RunConfig {
+        max_context_tokens: 4_000,
+        context_overflow: ContextOverflow::Compact,
+        compact_at_percent: 80,
+        ..Default::default()
+    });
+
+    let compact_err = compact_agent
+        .run_with(&registry(compact_provider.clone()), None, "check image")
+        .await
+        .expect_err(
+            "over-budget immutable claude-opus-4-7 image must fail compaction rather than admit",
+        );
+    assert_eq!(
+        compact_err.code(),
+        "SKALD_AGENT_422_CONTEXT_COMPACTION_FAILED"
+    );
+    assert_eq!(
+        compact_provider.compact_requests().len(),
+        1,
+        "claude-opus-4-7 image over 4,000-token budget must trigger compaction"
+    );
+    assert!(
+        compact_provider.sent_requests().is_empty(),
+        "over-budget request must not be dispatched after compaction fails"
+    );
 }

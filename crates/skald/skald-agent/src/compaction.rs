@@ -384,6 +384,8 @@ mod tests {
         }))
     }
 
+    /// A conversation containing only system instructions and an immutable
+    /// initial user task cannot be split for summary compaction.
     #[test]
     fn split_for_summary_returns_none_for_immutable_single_task() {
         let mut conv = Conversation::new();
@@ -394,6 +396,9 @@ mod tests {
         assert!(split_for_summary(&conv).is_none());
     }
 
+    /// Splitting for summary keeps the most recent assistant/tool-result
+    /// exchange group intact while moving earlier complete exchanges to the
+    /// summary input.
     #[test]
     fn split_for_summary_preserves_complete_tool_exchange_groups() {
         let mut conv = Conversation::new();
@@ -438,6 +443,8 @@ mod tests {
         ));
     }
 
+    /// Building a native compaction candidate preserves the initial task turn
+    /// and rejects empty continuation payloads.
     #[test]
     fn build_native_candidate_preserves_task_and_rejects_empty() {
         let mut conv = Conversation::new();

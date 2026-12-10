@@ -62,8 +62,14 @@ pub const OPENAI_GPT41_NANO_IMAGE_CONSERVATIVE_TOKENS: u64 = 3_779;
 /// (max 1536 patches × 1.72 multiplier, rounded up).
 pub const OPENAI_O4_MINI_IMAGE_CONSERVATIVE_TOKENS: u64 = 2_642;
 
-/// Conservative image token ceiling for Anthropic Messages (1.15 MP / 750 rounded up).
+/// Conservative image token ceiling for legacy Anthropic Messages models
+/// (`<= 4.6`, 1.15 MP / 750 rounded up).
 pub const ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS: u64 = 1600;
+
+/// Conservative high-resolution image token ceiling for Anthropic Claude 4.7+
+/// (and any newer or unversioned `claude-*` models), where images up to
+/// 2,576 px can cost up to 4,784 tokens.
+pub const ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS: u64 = 4_784;
 
 /// Conservative tiled image token ceiling for Gemini and Vertex GenerateContent
 /// (max 3072×3072 tiled image: 16 × 258 tokens).
@@ -400,10 +406,41 @@ fn openai_image_tokens(
     ))
 }
 
+/// Returns whether `normalized` names an explicitly known legacy Anthropic
+/// Claude model family (`<= 4.6`) whose documented vision token ceiling is
+/// [`ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS`] (1,600 tokens).
+///
+/// Claude 4.7+, Claude 5+, and any unversioned or unrecognized `claude-*`
+/// identifiers return `false` so they conservatively receive
+/// [`ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS`] (4,784 tokens).
+fn is_legacy_anthropic_image_model(normalized: &str) -> bool {
+    const LEGACY_PREFIXES: &[&str] = &[
+        "claude-3",
+        "claude-opus-4-0",
+        "claude-opus-4-1",
+        "claude-opus-4-5",
+        "claude-opus-4-6",
+        "claude-opus-4-20250514",
+        "claude-sonnet-4-0",
+        "claude-sonnet-4-5",
+        "claude-sonnet-4-6",
+        "claude-sonnet-4-20250514",
+        "claude-haiku-4-5",
+        "claude-haiku-4-6",
+    ];
+    LEGACY_PREFIXES
+        .iter()
+        .any(|prefix| model_matches_family(normalized, prefix))
+}
+
 /// Model-aware conservative image token bound for Anthropic Messages.
 ///
-/// Rejects non-image MIME types and unrecognized model names explicitly rather
-/// than guessing a token bound.
+/// Uses [`ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS`] (1,600) only for explicitly
+/// known legacy Claude `<= 4.6` families and
+/// [`ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS`] (4,784) for Claude 4.7+,
+/// newer, or unversioned `claude-*` models. Rejects non-image MIME types and
+/// unrecognized non-Claude model names explicitly rather than guessing a token
+/// bound.
 fn anthropic_image_tokens(
     dialect: &str,
     model: &str,
@@ -422,7 +459,11 @@ fn anthropic_image_tokens(
         .get(..7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude-"))
     {
-        Ok(ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS)
+        if is_legacy_anthropic_image_model(normalized) {
+            Ok(ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS)
+        } else {
+            Ok(ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS)
+        }
     } else {
         Err(ContextAccountingError::unsupported(
             dialect,
@@ -1222,14 +1263,14 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS, AccountingMethod, ContextAccountingError,
-        ContextUsage, DEFAULT_RESERVED_OUTPUT_TOKENS, GEMINI_IMAGE_CONSERVATIVE_TOKENS,
-        InputTokenCount, NativeCompactionResult, OPENAI_GPT4O_MINI_IMAGE_CONSERVATIVE_TOKENS,
-        OPENAI_GPT4O_MINI_IMAGE_LOW_DETAIL_TOKENS, OPENAI_GPT41_MINI_IMAGE_CONSERVATIVE_TOKENS,
-        OPENAI_GPT41_NANO_IMAGE_CONSERVATIVE_TOKENS, OPENAI_IMAGE_CONSERVATIVE_TOKENS,
-        OPENAI_IMAGE_LOW_DETAIL_TOKENS, OPENAI_O4_MINI_IMAGE_CONSERVATIVE_TOKENS,
-        calculate_request_context_usage, calculate_request_input_tokens,
-        extract_reserved_output_tokens,
+        ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS, ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS,
+        AccountingMethod, ContextAccountingError, ContextUsage, DEFAULT_RESERVED_OUTPUT_TOKENS,
+        GEMINI_IMAGE_CONSERVATIVE_TOKENS, InputTokenCount, NativeCompactionResult,
+        OPENAI_GPT4O_MINI_IMAGE_CONSERVATIVE_TOKENS, OPENAI_GPT4O_MINI_IMAGE_LOW_DETAIL_TOKENS,
+        OPENAI_GPT41_MINI_IMAGE_CONSERVATIVE_TOKENS, OPENAI_GPT41_NANO_IMAGE_CONSERVATIVE_TOKENS,
+        OPENAI_IMAGE_CONSERVATIVE_TOKENS, OPENAI_IMAGE_LOW_DETAIL_TOKENS,
+        OPENAI_O4_MINI_IMAGE_CONSERVATIVE_TOKENS, calculate_request_context_usage,
+        calculate_request_input_tokens, extract_reserved_output_tokens,
     };
     use crate::common;
     use crate::wire::anthropic_messages::{AnthropicContentBlock, AnthropicMessagesRequest};
@@ -1843,5 +1884,60 @@ mod tests {
             Err(ContextAccountingError::Unsupported { dialect, .. })
                 if dialect == "anthropic_message"
         ));
+    }
+
+    /// Anthropic Claude 4.7+, newer, and unversioned `claude-*` models use the
+    /// high-resolution conservative image bound (`>= 4_784`), while explicitly
+    /// known legacy `<= 4.6` families retain the 1,600-token bound.
+    #[test]
+    fn anthropic_image_bounds_account_for_claude_4_7_high_res() {
+        for model in [
+            "claude-opus-4-7",
+            "claude-sonnet-4-7",
+            "claude-4-7",
+            "anthropic/claude-opus-4-7-20260401",
+            "claude-opus-5-0",
+            "claude-next",
+        ] {
+            let req: AnthropicMessagesRequest = serde_json::from_value(json!({
+                "model": model,
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+                ]}]
+            }))
+            .expect("claude 4.7+ request decodes");
+            let count = calculate_request_input_tokens(&ProviderRequest::AnthropicMessage(req))
+                .expect("claude 4.7+ request accounts");
+            assert!(
+                count.input_tokens >= ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS,
+                "model {model} must bound image tokens >= {ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS}, got {}",
+                count.input_tokens
+            );
+        }
+
+        for legacy_model in [
+            "claude-3-5-sonnet-20241022",
+            "claude-sonnet-4-5",
+            "claude-opus-4-6",
+            "claude-haiku-4-5-20251001",
+        ] {
+            let req: AnthropicMessagesRequest = serde_json::from_value(json!({
+                "model": legacy_model,
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+                ]}]
+            }))
+            .expect("legacy claude request decodes");
+            let count = calculate_request_input_tokens(&ProviderRequest::AnthropicMessage(req))
+                .expect("legacy claude request accounts");
+            assert!(
+                count.input_tokens >= ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS
+                    && count.input_tokens < ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS,
+                "legacy model {legacy_model} should use 1,600-token bound, got {}",
+                count.input_tokens
+            );
+        }
     }
 }

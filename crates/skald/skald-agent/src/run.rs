@@ -12,14 +12,17 @@ use wyrd_spec::{
 use crate::conversation::Conversation;
 use crate::error::{AgentError, AgentResult};
 
+/// Serde default for [`RunConfig::max_context_tokens`].
 const fn default_max_context_tokens() -> u64 {
     DEFAULT_MAX_CONTEXT_TOKENS
 }
 
+/// Serde default for [`RunConfig::context_overflow`].
 const fn default_context_overflow() -> ContextOverflow {
     DEFAULT_CONTEXT_OVERFLOW
 }
 
+/// Serde default for [`RunConfig::compact_at_percent`].
 const fn default_compact_at_percent() -> u8 {
     DEFAULT_COMPACT_AT_PERCENT
 }

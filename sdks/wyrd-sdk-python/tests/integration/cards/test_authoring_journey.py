@@ -1174,3 +1174,118 @@ def test_author_in_code_example(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         assert changed_service.startswith("service: Service/refund-replies@"), changed_service
         assert changed_service != service, "a changed Verifier gives its Service a new version"
         assert changed_agent == agent, "the unchanged Agent keeps its version"
+
+
+def test_agent_run_config_context_budget_round_trips_through_server(
+    cards: Cards, tmp_path: Path
+) -> None:
+    """Agent context-budget ``run_config`` defaults, overrides, and rejections round-trip cleanly.
+
+    An Agent with omitted ``run_config`` declares and reads back without
+    synthesizing ``run_config`` fields while the SDK defaults stay 300,000 /
+    ``compact`` / 90; overridden ``stop`` and ``compact`` budgets declare and
+    read back verbatim from the server; and invalid values are rejected cleanly
+    both on typed construction and when declared from YAML.
+    """
+    assert AgentRunConfig.DEFAULT_MAX_CONTEXT_TOKENS == 300_000
+    assert AgentRunConfig.DEFAULT_CONTEXT_OVERFLOW == "compact"
+    assert AgentRunConfig.DEFAULT_COMPACT_AT_PERCENT == 90
+
+    prompt = Prompt.openai_chat("gpt-4o-mini", messages="Review {{item}}")
+
+    default_agent = Agent(
+        "context-budget-default",
+        "1.0.0",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+    )
+    default_receipt = cards.declare(default_agent)
+    default_spec = persisted(cards, default_receipt, "context-budget-default")
+    assert "run_config" not in default_spec, default_spec
+
+    stop_agent = Agent(
+        "context-budget-stop",
+        "1.0.0",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+        run_config=AgentRunConfig(
+            max_context_tokens=64_000,
+            context_overflow="stop",
+            compact_at_percent=80,
+        ),
+    )
+    stop_receipt = cards.declare(stop_agent)
+    stop_spec = persisted(cards, stop_receipt, "context-budget-stop")
+    assert stop_spec["run_config"] == {
+        "max_context_tokens": 64_000,
+        "context_overflow": "stop",
+        "compact_at_percent": 80,
+    }, stop_spec
+
+    compact_agent = Agent(
+        "context-budget-compact",
+        "1.0.0",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+        run_config={
+            "max_context_tokens": 128_000,
+            "context_overflow": "compact",
+            "compact_at_percent": 75,
+        },
+    )
+    compact_receipt = cards.declare(compact_agent)
+    compact_spec = persisted(cards, compact_receipt, "context-budget-compact")
+    assert compact_spec["run_config"] == {
+        "max_context_tokens": 128_000,
+        "context_overflow": "compact",
+        "compact_at_percent": 75,
+    }, compact_spec
+
+    for index, invalid_config in enumerate(
+        (
+            {"max_context_tokens": 0},
+            {"compact_at_percent": 0},
+            {"compact_at_percent": 101},
+            {"context_overflow": "truncate"},
+        )
+    ):
+        with pytest.raises(WyrdError) as typed_refused:
+            AgentRunConfig(**invalid_config)  # ty: ignore[invalid-argument-type]
+        assert code(typed_refused) == "WYRD_SPEC_400_VALIDATION", invalid_config
+
+        broken = Agent(
+            f"context-budget-invalid-{index}",
+            "1.0.0",
+            prompt=prompt,
+            execution_route=ExecutionRoute.Native,
+            run_config=invalid_config,  # ty: ignore[invalid-argument-type]
+        )
+        with pytest.raises(WyrdError) as declare_refused:
+            cards.declare(broken)
+        assert code(declare_refused) == "WYRD_LOADER_400_INVALID_ENVELOPE", invalid_config
+
+        invalid_yaml = tmp_path / f"invalid-run-config-{index}.yaml"
+        invalid_yaml.write_text(
+            json.dumps(
+                {
+                    "apiVersion": "wyrd/v1",
+                    "kind": "Agent",
+                    "metadata": {
+                        "name": f"context-budget-invalid-yaml-{index}",
+                        "version": "1.0.0",
+                    },
+                    "spec": {
+                        "execution_route": {"kind": "native"},
+                        "prompt": {
+                            "provider": "openai",
+                            "model": "gpt-4o-mini",
+                            "messages": [{"role": "user", "content": "Review {{item}}"}],
+                        },
+                        "run_config": invalid_config,
+                    },
+                }
+            )
+        )
+        with pytest.raises(WyrdError) as yaml_refused:
+            cards.declare_from_path(invalid_yaml)
+        assert code(yaml_refused) == "WYRD_LOADER_400_INVALID_ENVELOPE", invalid_config

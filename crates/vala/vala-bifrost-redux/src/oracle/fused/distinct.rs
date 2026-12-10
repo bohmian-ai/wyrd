@@ -16,6 +16,8 @@
 //!   accounting with clean release on OOM/drop, and optional
 //!   [`FUSED_DISTINCT_RIDER_ROWS_METRIC`] diagnostics.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -5216,6 +5218,29 @@ fn extend_admitted_merged_groups<K: MergeGroupKey>(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Thread-local counter incremented right before allocating the destination
+    /// `Vec<MergedGroup<FusedGroupKey>>` spine in
+    /// [`convert_int64_merged_groups_admitted`] so OOM tests prove refusal strictly
+    /// precedes destination allocation.
+    static INT64_CONVERSION_DST_ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Resets the test-only `int64 -> fused` destination-allocation counter on the
+/// current thread.
+#[cfg(test)]
+fn reset_int64_conversion_dst_allocs() {
+    INT64_CONVERSION_DST_ALLOCS.with(|c| c.set(0));
+}
+
+/// Returns the test-only `int64 -> fused` destination-allocation count on the
+/// current thread.
+#[cfg(test)]
+fn int64_conversion_dst_allocs() -> usize {
+    INT64_CONVERSION_DST_ALLOCS.with(Cell::get)
+}
+
 /// Converts `int_groups` into `Vec<MergedGroup<FusedGroupKey>>`, pre-admitting
 /// the full destination outer [`Vec`] spine BEFORE allocating while
 /// `int_groups` is still live, then releasing `int_groups`'s dropped spine from
@@ -5242,6 +5267,8 @@ fn convert_int64_merged_groups_admitted(
     let dropped_int_spine = int_groups
         .capacity()
         .saturating_mul(size_of::<MergedGroup<Int64GroupKey>>());
+    #[cfg(test)]
+    INT64_CONVERSION_DST_ALLOCS.with(|c| c.set(c.get().saturating_add(1)));
     let mut fused_groups = Vec::with_capacity(int_groups.len());
     fused_groups.extend(int_groups.into_iter().map(into_fused_merged_group));
     release_bytes_from_reservations(&mut reservations, dropped_int_spine)?;
@@ -10101,7 +10128,7 @@ mod tests {
             hasher: &hasher,
             memory_pool: &pool,
             ingest_res: None,
-            max_dedup_threads: 4,
+            max_dedup_threads: 12,
             cancel: None,
             workers_probe: Some(&par_probe),
         };
@@ -10115,8 +10142,9 @@ mod tests {
         assert_eq!(seq_total, 100_000);
         assert_eq!(par_total, seq_total);
         assert!(
-            par_probe.load(Ordering::SeqCst) > 1,
-            "large-bucket dedup_counts must fan out across > 1 worker thread"
+            par_probe.load(Ordering::SeqCst) > 8,
+            "large-bucket dedup_counts with max_dedup_threads=12 across 64 non-empty sub-buckets must exceed the old 8-thread cap (observed={})",
+            par_probe.load(Ordering::SeqCst)
         );
 
         par_probe.store(0, Ordering::SeqCst);
@@ -10129,8 +10157,9 @@ mod tests {
             .expect("par partial dedup");
         assert_eq!(par_partial_count, 100_000);
         assert!(
-            par_probe.load(Ordering::SeqCst) > 1,
-            "large-bucket Partial dedup_values must fan out across > 1 worker thread"
+            par_probe.load(Ordering::SeqCst) > 8,
+            "large-bucket Partial dedup_values with max_dedup_threads=12 across 64 non-empty sub-buckets must exceed the old 8-thread cap (observed={})",
+            par_probe.load(Ordering::SeqCst)
         );
 
         // Grouped >= 512K-pair parallel 64-sub-bucket fanout proof (both
@@ -10156,8 +10185,9 @@ mod tests {
         assert_eq!(grouped_counts.len(), 16);
         assert!(grouped_counts.values().all(|&c| c == 2_000));
         assert!(
-            par_probe.load(Ordering::SeqCst) > 1,
-            "grouped large-bucket dedup_counts must fan out across > 1 worker thread"
+            par_probe.load(Ordering::SeqCst) > 8,
+            "grouped large-bucket dedup_counts with max_dedup_threads=12 must exceed the old 8-thread cap (observed={})",
+            par_probe.load(Ordering::SeqCst)
         );
 
         par_probe.store(0, Ordering::SeqCst);
@@ -10170,8 +10200,9 @@ mod tests {
             .expect("grouped par dedup_values");
         assert_eq!(grouped_partial_total, 16 * 2_000);
         assert!(
-            par_probe.load(Ordering::SeqCst) > 1,
-            "grouped large-bucket Partial dedup_values must fan out across > 1 worker thread"
+            par_probe.load(Ordering::SeqCst) > 8,
+            "grouped large-bucket Partial dedup_values with max_dedup_threads=12 must exceed the old 8-thread cap (observed={})",
+            par_probe.load(Ordering::SeqCst)
         );
 
         // In-flight inner-loop cancellation proof through the caller-level
@@ -11244,6 +11275,92 @@ mod tests {
             pool.reserved(),
             0,
             "active drop must settle memory pool reservations to 0"
+        );
+    }
+
+    /// Allocation-ordering OOM test for
+    /// [`super::convert_int64_merged_groups_admitted`]: proves that when
+    /// pre-admission of the destination `Vec<MergedGroup<FusedGroupKey>>` spine
+    /// fails with `ResourcesExhausted`, destination allocation does NOT occur
+    /// (`int64_conversion_dst_allocs() == 0`) and all reservations settle to 0.
+    #[test]
+    fn convert_int64_merged_groups_admitted_refuses_before_destination_allocation() {
+        use super::super::merge::{Int64GroupKey, MergedGroup, TrackedReservation};
+
+        let n = 4_096usize;
+        let build_groups = || -> Vec<MergedGroup<Int64GroupKey>> {
+            (0..n)
+                .map(|i| MergedGroup {
+                    key: Int64GroupKey(Some(i64::try_from(i).expect("fits"))),
+                    distinct_counts: vec![1],
+                    distinct_values: Vec::new(),
+                    riders: Vec::new(),
+                })
+                .collect()
+        };
+
+        let sample = build_groups();
+        let int_spine_bytes = sample
+            .capacity()
+            .saturating_mul(size_of::<MergedGroup<Int64GroupKey>>());
+        let fused_spine_bytes = sample
+            .len()
+            .saturating_mul(size_of::<MergedGroup<FusedGroupKey>>());
+        assert!(fused_spine_bytes > 0);
+
+        // 1. Generous pool: succeeds and increments the destination-allocation
+        //    counter (proving the counter is non-vacuous).
+        let gen_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(
+            (int_spine_bytes + fused_spine_bytes) * 4,
+        ));
+        let mut src_res = TrackedReservation::new("test_src_int_groups", &gen_pool);
+        src_res
+            .sync_exact(int_spine_bytes)
+            .expect("source spine fits");
+        super::reset_int64_conversion_dst_allocs();
+        let (fused, res_out) =
+            super::convert_int64_merged_groups_admitted(sample, vec![src_res], &gen_pool)
+                .expect("generous pool conversion succeeds");
+        assert_eq!(
+            super::int64_conversion_dst_allocs(),
+            1,
+            "succeeding conversion must record destination spine allocation"
+        );
+        assert_eq!(fused.len(), n);
+        drop((fused, res_out));
+        assert_eq!(gen_pool.reserved(), 0);
+
+        // 2. Tight pool: fits source spine + (fused_spine_bytes - 1), so
+        //    pre-admission MUST fail strictly BEFORE destination allocation.
+        let tight_limit = int_spine_bytes + fused_spine_bytes - 1;
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+        let tight_groups = build_groups();
+        let mut tight_src_res = TrackedReservation::new("test_tight_src_int_groups", &tight_pool);
+        tight_src_res
+            .sync_exact(int_spine_bytes)
+            .expect("source spine fits in tight pool");
+
+        super::reset_int64_conversion_dst_allocs();
+        let Err(err) = super::convert_int64_merged_groups_admitted(
+            tight_groups,
+            vec![tight_src_res],
+            &tight_pool,
+        ) else {
+            panic!("tight pool below source + destination spine must return ResourcesExhausted");
+        };
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        assert_eq!(
+            super::int64_conversion_dst_allocs(),
+            0,
+            "destination Vec::with_capacity must NOT occur when pre-admission refuses"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "all reservations must settle to 0 on refused conversion"
         );
     }
 }

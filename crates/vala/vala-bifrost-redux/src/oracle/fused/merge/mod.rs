@@ -57,6 +57,14 @@ pub(crate) const MERGE_RADIX_SHIFT: u32 = NUM_PARTITIONS.trailing_zeros();
 /// [`table::MergeTable`] L2-resident.
 const MAX_RADIX_SPLIT_DEPTH: u8 = 4;
 
+/// Exclusive upper bit bound on hash bits consumed by ingest partitioning
+/// (`0..5`) and recursive radix splits (`5..29`). Keeping all radix split bits
+/// strictly below bit `33` guarantees [`table_hash`] (`h.rotate_left(24)`)
+/// maps every radix bit into `th[24..57]`, leaving `FlatTagTable`'s low H1
+/// bucket-index bits `th[0..24]` and 7-bit H2 tag `th[57..64]` completely
+/// independent.
+const MAX_RADIX_HASH_BIT_END: u32 = 33;
+
 /// Fixed seed shared across hashers so identical keys always route to the same
 /// radix partition and sub-bucket.
 pub(crate) const BYTE_HASHER_SEED: u64 = 0x517c_c1b7_2722_0a95;
@@ -73,12 +81,42 @@ pub(crate) const fn mix_u64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Rotates a 64-bit key/pair hash before probing [`datafusion::physical_expr_common::binary_view_map::FlatTagTable`]
-/// so low radix-partition bits do not bias table tag/bucket selection.
+/// Rotates a 64-bit key/pair hash left by 24 bits before probing
+/// [`datafusion::physical_expr_common::binary_view_map::FlatTagTable`].
+///
+/// Ingest partitioning (`h[0..5]`), level-1 sub-bucketing (`h[5..11]`), and
+/// recursive radix splits up to depth 4 (`h[11..29]`) stay strictly inside
+/// `h[0..33]`. Rotating left by 24 maps `h[0..33]` into `th[24..57]`, leaving
+/// `FlatTagTable`'s 24 low H1 bucket-index bits (`th[0..24] = h[40..64]`) and
+/// full 7-bit H2 SIMD tag (`th[57..64] = h[33..40]`) completely independent of
+/// all partition and sub-bucket bits.
 #[inline]
 #[must_use]
 pub(crate) const fn table_hash(h: u64) -> u64 {
-    h.rotate_right(13)
+    h.rotate_left(24)
+}
+
+/// Computes the exact heap byte size allocated by
+/// [`FlatTagTable::<u32>::with_capacity(cap)`](FlatTagTable::with_capacity)
+/// (`5 * cap.saturating_mul(4).div_ceil(3).max(16).next_power_of_two() + 16`,
+/// or `0` when `cap == 0`).
+#[inline]
+#[must_use]
+pub(crate) fn flat_tag_table_allocation_bytes(cap: usize) -> usize {
+    const GROUP_WIDTH: usize = 16;
+    const BYTES_PER_SLOT: usize = size_of::<u8>() + size_of::<u32>();
+    if cap == 0 {
+        return 0;
+    }
+    let slots = cap
+        .saturating_mul(4)
+        .div_ceil(3)
+        .max(GROUP_WIDTH)
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX / BYTES_PER_SLOT);
+    slots
+        .saturating_mul(BYTES_PER_SLOT)
+        .saturating_add(GROUP_WIDTH)
 }
 
 /// Computes the peak additional heap bytes [`FlatTagTable<u32>`] will allocate
@@ -1208,10 +1246,42 @@ impl<K: MergeGroupKey> MergedGroup<K> {
     }
 }
 
-/// Estimates total heap bytes retained by a slice of [`MergedGroup`]s.
+/// Estimates total heap bytes retained by a [`Vec`] of [`MergedGroup`]s,
+/// including unused outer [`Vec::capacity`] slack.
 #[must_use]
-pub(crate) fn merged_groups_bytes<K: MergeGroupKey>(groups: &[MergedGroup<K>]) -> usize {
-    groups.iter().map(MergedGroup::allocated_bytes).sum()
+pub(crate) fn merged_groups_bytes<K: MergeGroupKey>(groups: &Vec<MergedGroup<K>>) -> usize {
+    let items_bytes: usize = groups.iter().map(MergedGroup::allocated_bytes).sum();
+    let slack_bytes = groups
+        .capacity()
+        .saturating_sub(groups.len())
+        .saturating_mul(size_of::<MergedGroup<K>>());
+    items_bytes.saturating_add(slack_bytes)
+}
+
+/// Test-only radix split diagnostics recorded during
+/// [`merge_partition_with_threshold`] to verify pair-count guards and recursive
+/// sub-bucket splitting without affecting production code paths.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MergeSplitDiagnostics {
+    /// Total radix scatter splits executed (level-1 + recursive splits).
+    pub(crate) radix_splits: usize,
+    /// Maximum split depth reached (`0` = direct leaf, `1` = level-1 split,
+    /// `>= 2` = recursive split).
+    pub(crate) max_split_depth: u8,
+    /// Maximum leaf [`MergeTable`] allocated key capacity observed across all
+    /// leaf merges in this partition.
+    pub(crate) max_leaf_table_cap: usize,
+}
+
+#[cfg(test)]
+impl MergeSplitDiagnostics {
+    /// Combines another worker's split diagnostics into `self`.
+    fn merge_from(&mut self, other: Self) {
+        self.radix_splits = self.radix_splits.saturating_add(other.radix_splits);
+        self.max_split_depth = self.max_split_depth.max(other.max_split_depth);
+        self.max_leaf_table_cap = self.max_leaf_table_cap.max(other.max_leaf_table_cap);
+    }
 }
 
 /// Merged partition output paired with its live [`TrackedReservation`]s,
@@ -1222,6 +1292,9 @@ pub(crate) struct MergedPartition<K: MergeGroupKey> {
     pub(crate) groups: Vec<MergedGroup<K>>,
     /// Live query-pool reservations covering [`Self::groups`] until drop.
     reservations: Vec<TrackedReservation>,
+    /// Test-only radix split diagnostics.
+    #[cfg(test)]
+    split_diag: MergeSplitDiagnostics,
 }
 
 impl<K: MergeGroupKey> std::fmt::Debug for MergedPartition<K> {
@@ -1231,10 +1304,12 @@ impl<K: MergeGroupKey> std::fmt::Debug for MergedPartition<K> {
             .iter()
             .map(TrackedReservation::reserved_bytes)
             .sum();
-        f.debug_struct("MergedPartition")
-            .field("groups_len", &self.groups.len())
-            .field("reserved_bytes", &reserved)
-            .finish()
+        let mut ds = f.debug_struct("MergedPartition");
+        ds.field("groups_len", &self.groups.len())
+            .field("reserved_bytes", &reserved);
+        #[cfg(test)]
+        ds.field("split_diag", &self.split_diag);
+        ds.finish()
     }
 }
 
@@ -1254,6 +1329,13 @@ impl<K: MergeGroupKey> MergedPartition<K> {
             .iter()
             .map(TrackedReservation::reserved_bytes)
             .sum()
+    }
+
+    /// Returns the test-only radix split diagnostics recorded for this partition.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn split_diagnostics(&self) -> MergeSplitDiagnostics {
+        self.split_diag
     }
 }
 
@@ -1783,6 +1865,8 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         return Ok(MergedPartition {
             groups: Vec::new(),
             reservations: vec![tracked],
+            #[cfg(test)]
+            split_diag: MergeSplitDiagnostics::default(),
         });
     }
 
@@ -1810,6 +1894,8 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         return Ok(MergedPartition {
             groups: Vec::new(),
             reservations: vec![tracked],
+            #[cfg(test)]
+            split_diag: MergeSplitDiagnostics::default(),
         });
     }
 
@@ -1841,6 +1927,12 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         }
 
         apply_distinct_chunks(&mut table, distinct_chunks, ctx, &mut tracked, 0)?;
+        #[cfg(test)]
+        let direct_diag = MergeSplitDiagnostics {
+            radix_splits: 0,
+            max_split_depth: 0,
+            max_leaf_table_cap: table.keys_capacity(),
+        };
         let out = table.try_drain_groups(&mut tracked, 0, ctx.cancel)?;
         drop(table);
         let final_groups = if let Some(tk) = effective_top_k {
@@ -1858,6 +1950,8 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         return Ok(MergedPartition {
             groups: final_groups,
             reservations: vec![tracked],
+            #[cfg(test)]
+            split_diag: direct_diag,
         });
     }
 
@@ -1900,6 +1994,12 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         shift: MERGE_RADIX_SHIFT.saturating_add(num_buckets.trailing_zeros()),
         depth: 1,
     };
+    #[cfg(test)]
+    let mut split_diag = MergeSplitDiagnostics {
+        radix_splits: 1,
+        max_split_depth: 1,
+        max_leaf_table_cap: 0,
+    };
 
     if buckets.len() > 1
         && ctx.max_dedup_threads > 1
@@ -1929,7 +2029,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             cancel: Some(&local_cancel),
             top_k: effective_top_k,
         };
-        let worker_results: Vec<DataFusionResult<(Vec<MergedGroup<K>>, TrackedReservation)>> =
+        let worker_results: Vec<DataFusionResult<ParallelSubBucketOut<K>>> =
             std::thread::scope(|s| {
                 let handles: Vec<_> = (0..num_threads)
                     .map(|w_idx| {
@@ -1939,7 +2039,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                         let sub_ctx = &sub_ctx;
                         let local_cancel = &local_cancel;
                         s.spawn(move || {
-                            let res = (|| -> DataFusionResult<(Vec<MergedGroup<K>>, TrackedReservation)> {
+                            let res = (|| -> DataFusionResult<ParallelSubBucketOut<K>> {
                                 let mut w_tracked = TrackedReservation::new(
                                     format!("FusedDistinct::merge_sub_bucket[{w_idx}]"),
                                     sub_ctx.memory_pool,
@@ -1960,6 +2060,8 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                 };
                                 let mut local_groups = Vec::new();
                                 let mut local_groups_bytes = 0usize;
+                                #[cfg(test)]
+                                let mut w_diag = MergeSplitDiagnostics::default();
                                 loop {
                                     if sub_ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
                                         return Err(DataFusionError::Execution(
@@ -1991,6 +2093,8 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                             groups: &mut local_groups,
                                             groups_bytes: &mut local_groups_bytes,
                                             tracked: &mut w_tracked,
+                                            #[cfg(test)]
+                                            split_diag: &mut w_diag,
                                         };
                                         merge_radix_bucket_recursive(
                                             bucket,
@@ -2017,7 +2121,14 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                     local_groups = heap.try_into_sorted_groups(sub_ctx.cancel)?;
                                 }
                                 w_tracked.sync_exact(merged_groups_bytes(&local_groups))?;
-                                Ok((local_groups, w_tracked))
+                                #[cfg(test)]
+                                {
+                                    Ok((local_groups, w_tracked, w_diag))
+                                }
+                                #[cfg(not(test))]
+                                {
+                                    Ok((local_groups, w_tracked))
+                                }
                             })();
                             if res.is_err() {
                                 local_cancel.cancel();
@@ -2043,12 +2154,25 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         })?;
         tracked.sync_exact(0)?;
 
+        let mut completed = Vec::with_capacity(worker_results.len());
+        for res in worker_results {
+            #[cfg(test)]
+            {
+                let (groups, w_res, w_diag) = res?;
+                split_diag.merge_from(w_diag);
+                completed.push((groups, w_res));
+            }
+            #[cfg(not(test))]
+            {
+                completed.push(res?);
+            }
+        }
+
         if let Some(tk) = effective_top_k {
             tracked.try_grow_to(BoundedTopKHeap::<K>::initial_container_bytes(tk))?;
             let mut merged_heap = BoundedTopKHeap::new(tk, ctx.arena);
-            let mut worker_reservations = Vec::with_capacity(worker_results.len());
-            for res in worker_results {
-                let (groups, w_res) = res?;
+            let mut worker_reservations = Vec::with_capacity(completed.len());
+            for (groups, w_res) in completed {
                 merged_heap.try_offer_all(groups, &mut tracked, 0, ctx.cancel)?;
                 if w_res.reserved_bytes() > 0 {
                     worker_reservations.push(w_res);
@@ -2060,21 +2184,38 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             return Ok(MergedPartition {
                 groups: out_groups,
                 reservations: vec![tracked],
+                #[cfg(test)]
+                split_diag,
             });
         }
 
-        let mut all_groups = Vec::new();
-        let mut worker_reservations = Vec::with_capacity(worker_results.len());
-        for res in worker_results {
-            let (groups, w_res) = res?;
+        let total_groups: usize = completed.iter().map(|(g, _)| g.len()).sum();
+        tracked.try_grow_to(total_groups.saturating_mul(size_of::<MergedGroup<K>>()))?;
+        let mut all_groups = Vec::with_capacity(total_groups);
+        let mut worker_reservations = Vec::with_capacity(completed.len().saturating_add(1));
+        for (groups, mut w_res) in completed {
+            let dropped_spine = groups
+                .capacity()
+                .saturating_mul(size_of::<MergedGroup<K>>());
             all_groups.extend(groups);
+            w_res.sync_exact(w_res.reserved_bytes().saturating_sub(dropped_spine))?;
             if w_res.reserved_bytes() > 0 {
                 worker_reservations.push(w_res);
             }
         }
+        tracked.sync_exact(
+            all_groups
+                .capacity()
+                .saturating_mul(size_of::<MergedGroup<K>>()),
+        )?;
+        if tracked.reserved_bytes() > 0 {
+            worker_reservations.push(tracked);
+        }
         return Ok(MergedPartition {
             groups: all_groups,
             reservations: worker_reservations,
+            #[cfg(test)]
+            split_diag,
         });
     }
 
@@ -2128,6 +2269,8 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             groups: &mut all_groups,
             groups_bytes: &mut all_groups_bytes,
             tracked: &mut tracked,
+            #[cfg(test)]
+            split_diag: &mut split_diag,
         };
         merge_radix_bucket_recursive(
             bucket,
@@ -2151,8 +2294,22 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
     Ok(MergedPartition {
         groups: all_groups,
         reservations: vec![tracked],
+        #[cfg(test)]
+        split_diag,
     })
 }
+
+/// Output returned by one parallel sub-bucket merge worker.
+#[cfg(test)]
+type ParallelSubBucketOut<K> = (
+    Vec<MergedGroup<K>>,
+    TrackedReservation,
+    MergeSplitDiagnostics,
+);
+
+/// Output returned by one parallel sub-bucket merge worker.
+#[cfg(not(test))]
+type ParallelSubBucketOut<K> = (Vec<MergedGroup<K>>, TrackedReservation);
 
 /// Configuration for bounded recursive radix splitting of oversized
 /// [`radix::RadixBucket`]s.
@@ -2182,6 +2339,10 @@ struct BucketMergeSink<'a, 'arena, K: MergeGroupKey> {
     /// Live query-pool reservation governing `table`, `heap`/`groups`, and any
     /// recursively split child buckets.
     tracked: &'a mut TrackedReservation,
+    /// Test-only split diagnostics accumulated across recursive splits and leaf
+    /// merges.
+    #[cfg(test)]
+    split_diag: &'a mut MergeSplitDiagnostics,
 }
 
 /// Merges one [`radix::RadixBucket`] into `sink`, recursively splitting
@@ -2207,7 +2368,7 @@ fn merge_radix_bucket_recursive<'arena, K: MergeGroupKey>(
 
     if bucket_work > split_cfg.direct_threshold
         && split_cfg.depth < MAX_RADIX_SPLIT_DEPTH
-        && split_cfg.shift.saturating_add(fanout_bits) <= 64
+        && split_cfg.shift.saturating_add(fanout_bits) <= MAX_RADIX_HASH_BIT_END
     {
         let rider_chunks = if bucket.riders.is_empty() {
             Vec::new()
@@ -2251,6 +2412,11 @@ fn merge_radix_bucket_recursive<'arena, K: MergeGroupKey>(
             shift: split_cfg.shift.saturating_add(fanout_bits),
             depth: split_cfg.depth.saturating_add(1),
         };
+        #[cfg(test)]
+        {
+            sink.split_diag.radix_splits = sink.split_diag.radix_splits.saturating_add(1);
+            sink.split_diag.max_split_depth = sink.split_diag.max_split_depth.max(next_cfg.depth);
+        }
         for child in child_buckets.drain(..) {
             if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -2297,6 +2463,13 @@ fn merge_radix_bucket_recursive<'arena, K: MergeGroupKey>(
         .map(|(agg_idx, chunks, _)| (agg_idx, chunks))
         .collect();
     apply_distinct_chunks(sink.table, bucket_distincts, ctx, sink.tracked, base_bytes)?;
+    #[cfg(test)]
+    {
+        sink.split_diag.max_leaf_table_cap = sink
+            .split_diag
+            .max_leaf_table_cap
+            .max(sink.table.keys_capacity());
+    }
     let drained = sink
         .table
         .try_drain_groups(sink.tracked, base_bytes, ctx.cancel)?;
@@ -2308,10 +2481,30 @@ fn merge_radix_bucket_recursive<'arena, K: MergeGroupKey>(
         heap.try_offer_all(drained, sink.tracked, base, ctx.cancel)?;
         *sink.groups_bytes = heap.allocated_bytes();
     } else {
+        let drained_items_bytes: usize = drained.iter().map(MergedGroup::allocated_bytes).sum();
+        let drained_spine_bytes = drained
+            .capacity()
+            .saturating_mul(size_of::<MergedGroup<K>>());
+        let drained_inner_bytes = drained_items_bytes
+            .saturating_sub(drained.len().saturating_mul(size_of::<MergedGroup<K>>()));
+        let spine_growth = vec_growth_bytes_for(sink.groups, drained.len());
+        if spine_growth > 0 {
+            sink.tracked.try_grow_to(
+                outer_base_bytes
+                    .saturating_add(*sink.groups_bytes)
+                    .saturating_add(sink.table.allocated_bytes())
+                    .saturating_add(drained_inner_bytes)
+                    .saturating_add(drained_spine_bytes)
+                    .saturating_add(spine_growth),
+            )?;
+        }
+        let cap_before = sink.groups.capacity();
+        sink.groups.extend(drained);
+        let cap_delta = sink.groups.capacity().saturating_sub(cap_before);
         *sink.groups_bytes = sink
             .groups_bytes
-            .saturating_add(merged_groups_bytes(&drained));
-        sink.groups.extend(drained);
+            .saturating_add(drained_inner_bytes)
+            .saturating_add(cap_delta.saturating_mul(size_of::<MergedGroup<K>>()));
     }
     Ok(())
 }
@@ -2490,6 +2683,15 @@ mod tests {
         // Zero rider rows (`rider_chunks = vec![]`), `direct_threshold = 32`.
         let merged = merge_partition_with_threshold(Vec::new(), distinct_chunks, &ctx, 32)
             .expect("recursive radix split merge must succeed");
+        let diag = merged.split_diagnostics();
+        assert!(
+            diag.radix_splits > 1 && diag.max_split_depth >= 2,
+            "expected level-1 + recursive radix split with zero rider rows, got {diag:?}"
+        );
+        assert!(
+            diag.max_leaf_table_cap <= 32,
+            "leaf MergeTable capacity must stay bounded after recursive split, got {diag:?}"
+        );
         let (groups, reservations) = merged.into_parts();
         assert_eq!(groups.len(), 256);
         for g in &groups {
@@ -2498,5 +2700,127 @@ mod tests {
         }
         drop(reservations);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Proves [`table_hash`] preserves full 7-bit `FlatTagTable` H2 SIMD tag
+    /// entropy (`th >> 57`) and low H1 bucket-index uniformity (`th & mask`)
+    /// across partition bits (`0..5`), depth-1 sub-buckets (`5..11`), and
+    /// depth-2..4 recursive splits (`11..29`).
+    #[test]
+    fn table_hash_preserves_full_h2_entropy_and_h1_uniformity_across_radix_splits() {
+        use super::{
+            MAX_RADIX_HASH_BIT_END, MAX_RADIX_SPLIT_DEPTH, MERGE_RADIX_SHIFT,
+            MERGE_SUB_BUCKETS_NARROW, RadixSplitSpec, table_hash,
+        };
+
+        let fanout_bits = MERGE_SUB_BUCKETS_NARROW.trailing_zeros();
+        let max_used_bit = MERGE_RADIX_SHIFT + u32::from(MAX_RADIX_SPLIT_DEPTH) * fanout_bits;
+        assert!(
+            max_used_bit <= MAX_RADIX_HASH_BIT_END,
+            "all radix split bits 0..{max_used_bit} must stay below MAX_RADIX_HASH_BIT_END={MAX_RADIX_HASH_BIT_END}"
+        );
+
+        let depth1_spec = RadixSplitSpec {
+            num_buckets: MERGE_SUB_BUCKETS_NARROW,
+            shift: MERGE_RADIX_SHIFT,
+        };
+        let depth2_spec = RadixSplitSpec {
+            num_buckets: MERGE_SUB_BUCKETS_NARROW,
+            shift: MERGE_RADIX_SHIFT + fanout_bits,
+        };
+
+        // Fix ingest partition + depth-1 + depth-2 sub-bucket bits, then sweep
+        // H2 source bits (`33..40`) and low H1 source bits (`40..50`) and prove
+        // all 128 H2 tags and all 1,024 H1 buckets are hit without perturbing
+        // the partition or sub-bucket routing.
+        for &(part, d1, d2) in &[(0_u64, 0_u64, 0_u64), (17, 42, 63), (31, 63, 19)] {
+            let fixed_radix =
+                part | (d1 << MERGE_RADIX_SHIFT) | (d2 << (MERGE_RADIX_SHIFT + fanout_bits));
+
+            let mut seen_h2 = [false; 128];
+            for h2_src in 0_u64..128 {
+                let h = fixed_radix | (h2_src << 33) | (0x000A_BCDE_u64 << 40);
+                assert_eq!(h & 31, part);
+                assert_eq!(
+                    depth1_spec.bucket_for_hash(h),
+                    usize::try_from(d1).expect("d1 fits")
+                );
+                assert_eq!(
+                    depth2_spec.bucket_for_hash(h),
+                    usize::try_from(d2).expect("d2 fits")
+                );
+                let th = table_hash(h);
+                seen_h2[usize::try_from(th >> 57).expect("h2 fits")] = true;
+            }
+            assert!(
+                seen_h2.iter().all(|&s| s),
+                "all 128 FlatTagTable H2 tags must remain reachable within (part={part}, d1={d1}, d2={d2})"
+            );
+
+            let mut seen_h1 = [false; 1_024];
+            for h1_src in 0_u64..1_024 {
+                let h = fixed_radix | (0x55_u64 << 33) | (h1_src << 40);
+                assert_eq!(h & 31, part);
+                assert_eq!(
+                    depth1_spec.bucket_for_hash(h),
+                    usize::try_from(d1).expect("d1 fits")
+                );
+                assert_eq!(
+                    depth2_spec.bucket_for_hash(h),
+                    usize::try_from(d2).expect("d2 fits")
+                );
+                let th = table_hash(h);
+                seen_h1[usize::try_from(th & 1_023).expect("h1 fits")] = true;
+            }
+            assert!(
+                seen_h1.iter().all(|&s| s),
+                "all 1,024 low FlatTagTable H1 buckets must remain reachable within (part={part}, d1={d1}, d2={d2})"
+            );
+        }
+    }
+
+    /// Proves [`flat_tag_table_allocation_bytes`] and
+    /// [`MergeTable::estimate_capacity_bytes`] match actual
+    /// `FlatTagTable::<u32>::with_capacity(cap).allocation_size()` and
+    /// `MergeTable::with_capacity` at power-of-two and load-factor boundaries.
+    #[test]
+    fn flat_tag_table_and_merge_table_capacity_estimates_match_exact_boundaries() {
+        use arrow::datatypes::DataType;
+        use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+
+        use super::table::MergeTable;
+        use super::{RiderKind, flat_tag_table_allocation_bytes};
+
+        let riders = [
+            RiderKind::Sum {
+                input_type: DataType::Int64,
+                output_type: DataType::Int64,
+            },
+            RiderKind::CountStar,
+        ];
+        for cap in [0_usize, 1, 13, 12_289, 16_384] {
+            let actual_table = FlatTagTable::<u32>::with_capacity(cap).allocation_size();
+            assert_eq!(
+                flat_tag_table_allocation_bytes(cap),
+                actual_table,
+                "flat_tag_table_allocation_bytes({cap}) must match FlatTagTable::with_capacity({cap}).allocation_size()"
+            );
+
+            for collect_values in [false, true] {
+                let estimated = MergeTable::<Int64GroupKey>::estimate_capacity_bytes(
+                    cap,
+                    riders.len(),
+                    2,
+                    collect_values,
+                );
+                let actual =
+                    MergeTable::<Int64GroupKey>::with_capacity(cap, &riders, 2, collect_values)
+                        .allocated_bytes();
+                assert_eq!(
+                    estimated, actual,
+                    "MergeTable::estimate_capacity_bytes({cap}, collect_values={collect_values}) must match actual allocated_bytes"
+                );
+            }
+        }
     }
 }

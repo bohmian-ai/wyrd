@@ -50,7 +50,7 @@ use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex::mask::Mask;
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
-use crate::oracle::vortex_engine::morsel::MorselScheduler;
+use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
 use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
 
 use super::distinct::{
@@ -612,7 +612,14 @@ async fn execute_distinct_riders_scan(
         ));
     }
 
-    let scheduler = Arc::new(MorselScheduler::new(effective_fsc, target_partitions));
+    let mut scheduler_res = FusedReservation::new("FusedDistinctRidersExec[scheduler]", &pool);
+    let seed_bytes = target_partitions.saturating_mul(size_of::<(usize, Morsel)>());
+    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
+        effective_fsc,
+        target_partitions,
+        seed_bytes,
+        &mut scheduler_res,
+    )?);
     // Seed exactly `W = target_partitions.max(1).min(actual_morsels)` workers
     // directly from the scheduler so idle workers are never spawned.
     let mut seeded_workers = Vec::with_capacity(target_partitions);
@@ -624,6 +631,8 @@ async fn execute_distinct_riders_scan(
     }
 
     let (raw_batch, mut output_res) = if total_files == 0 || seeded_workers.is_empty() {
+        drop(scheduler);
+        drop(scheduler_res);
         let empty_agg = FusedDistinctAggregator::new(
             spec.distinct_spec.clone(),
             Arc::clone(&pool),
@@ -801,6 +810,8 @@ async fn execute_distinct_riders_scan(
                 }
             }
         }
+        drop(scheduler);
+        drop(scheduler_res);
 
         merge_workers_parallel(
             spec.distinct_spec.clone(),
@@ -3169,13 +3180,15 @@ mod tests {
             "parked workers must hold live reservations before cancellation"
         );
 
-        // Abort the running query task (simulating in-flight stream drop/cancellation)
-        // and release the park gate so any unwinding I/O completes promptly.
+        // Abort the running query task (simulating in-flight stream drop)
+        // WITHOUT releasing `park_tx` or cancelling any external parent token:
+        // inner workers must unwind and release all reservations solely from
+        // future drop while the parked object-store I/O gate stays closed.
         handle.abort();
-        let _ = park_tx.send(true);
         let _ = handle.await;
 
-        // Wait briefly for aborted worker Drop impls to finish unwinding.
+        // Wait briefly for aborted worker Drop impls to finish unwinding while
+        // `park_tx` remains alive and closed.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while (controlled.current_active() > 0 || cancel_pool.reserved() > 0)
             && tokio::time::Instant::now() < deadline
@@ -3185,13 +3198,14 @@ mod tests {
         assert_eq!(
             controlled.current_active(),
             0,
-            "in-flight cancellation must drain all active store reads to 0"
+            "in-flight active drop must drain all parked store reads to 0 without releasing park_tx"
         );
         assert_eq!(
             cancel_pool.reserved(),
             0,
-            "in-flight cancellation must settle memory pool to 0"
+            "in-flight active drop must settle memory pool to 0 without releasing park_tx"
         );
+        drop(park_tx);
 
         // --- Part 2: Live boundary OOM under fused Top-K with proven concurrent overlap ---
         let baseline_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));

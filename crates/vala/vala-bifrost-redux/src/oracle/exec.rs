@@ -482,9 +482,6 @@ impl OracleQueryScanStats {
         if let Some(fused) = plan.downcast_ref::<super::vortex_engine::VortexAggregateExec>() {
             Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
         }
-        if let Some(top_k) = plan.downcast_ref::<super::vortex_engine::VortexTopKScanExec>() {
-            Self::record_file_scan_config(top_k.file_scan_config(), local_metrics, stats);
-        }
         if let Some(source) = plan.downcast_ref::<LiveScribeExec>() {
             stats.remote_handles.push(Arc::clone(source.scan_metrics()));
         }

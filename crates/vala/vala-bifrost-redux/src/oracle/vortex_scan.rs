@@ -220,20 +220,6 @@ pub(super) fn bind_plan_attempt_context(
     {
         bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());
     }
-    if let Some(topk) = (plan as &dyn std::any::Any)
-        .downcast_ref::<super::vortex_engine::top_k_scan::VortexTopKScanExec>()
-    {
-        bind_source_attempt_context(
-            topk.phase1_vortex_source(),
-            cancel.clone(),
-            memory_pool.clone(),
-        );
-        bind_source_attempt_context(
-            topk.phase2_vortex_source(),
-            cancel.clone(),
-            memory_pool.clone(),
-        );
-    }
     for child in plan.children() {
         bind_plan_attempt_context(child.as_ref(), cancel.clone(), memory_pool.clone());
     }

@@ -2492,10 +2492,18 @@ async fn execute_unordered_limit_inner(
     }
 
     let target_partitions = context.session_config().target_partitions().max(1);
-    let scheduler = Arc::new(MorselScheduler::new(
+    let seed_bytes = target_partitions.saturating_mul(size_of::<(
+        usize,
+        Option<VortexBatchStream>,
+        Option<Morsel>,
+    )>());
+    let mut sched_res = FusedReservation::new("FusedUnorderedLimitExec[morsel_schedule]", &pool);
+    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
         &spec.file_scan_config,
         target_partitions,
-    ));
+        seed_bytes,
+        &mut sched_res,
+    )?);
     let object_store = context
         .runtime_env()
         .object_store(&spec.file_scan_config.object_store_url)?;
@@ -2774,6 +2782,8 @@ async fn execute_unordered_limit_inner(
             return Err(err);
         }
 
+        drop(scheduler);
+        drop(sched_res);
         drop(pilot_map);
         locked_keys.truncate(spec.limit);
         pilot_counts.truncate(spec.limit);
@@ -2917,6 +2927,9 @@ async fn execute_unordered_limit_inner(
             }
         }
     }
+
+    drop(scheduler);
+    drop(sched_res);
 
     #[cfg(test)]
     let stats_snapshot = Arc::new(PhaseBStats {
@@ -4054,6 +4067,125 @@ mod tests {
             pool.reserved(),
             0,
             "MemoryPool must settle to 0 after active stream drop without external parent cancel"
+        );
+    }
+
+    /// Verifies that `FusedUnorderedLimitExec` pre-admits [`MorselScheduler`]
+    /// and its worker `seeds` vector against `MemoryPool` BEFORE allocating or
+    /// opening any pilot/worker scan, returning `ResourcesExhausted` from
+    /// `FusedUnorderedLimitExec[morsel_schedule]` with zero object-store reads
+    /// and settling the pool back to 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unordered_limit_scheduling_pre_admission_oom_refuses_before_worker_allocation() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, false),
+        ]));
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        for idx in 0..4_i64 {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![idx, idx + 100])),
+                    Arc::new(StringArray::from(vec!["alpha", "beta"])),
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from(format!("ulim_sched_oom/part-{idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&inner), &path)
+                .await
+                .expect("open writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown");
+        }
+
+        let plan_runtime = RuntimeEnvBuilder::new().build_arc().expect("plan runtime");
+        plan_runtime.register_object_store(
+            &Url::parse("memory://ulim-sched-oom/").expect("url"),
+            Arc::clone(&inner),
+        );
+        let plan_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(4),
+            plan_runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url =
+            ListingTableUrl::parse("memory://ulim-sched-oom/ulim_sched_oom/").expect("url");
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        plan_ctx.register_table("t", table).expect("register");
+        let plan = plan_ctx
+            .sql("SELECT user_id, search_phrase, COUNT(*) FROM t GROUP BY user_id, search_phrase LIMIT 2")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = super::super::planner::fuse_vortex_plans(plan);
+        assert!(
+            fused.downcast_ref::<FusedUnorderedLimitExec>().is_some()
+                || fused
+                    .children()
+                    .into_iter()
+                    .any(|c| c.downcast_ref::<FusedUnorderedLimitExec>().is_some()),
+            "expected FusedUnorderedLimitExec"
+        );
+
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(256),
+        );
+        let controlled = Arc::new(
+            crate::oracle::fused::test_support::ControlledObjectStore::with_overlap_barrier(
+                Arc::clone(&inner),
+                0,
+            ),
+        );
+        let exec_runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&tight_pool))
+            .build_arc()
+            .expect("exec runtime");
+        exec_runtime.register_object_store(
+            &Url::parse("memory://ulim-sched-oom/").expect("url"),
+            Arc::clone(&controlled) as Arc<dyn ObjectStore>,
+        );
+        let exec_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(4),
+            exec_runtime,
+        );
+
+        let res = datafusion::physical_plan::collect(Arc::clone(&fused), exec_ctx.task_ctx()).await;
+        assert!(
+            matches!(res, Err(DataFusionError::ResourcesExhausted(_))),
+            "expected ResourcesExhausted on scheduling pre-admission, got {res:?}"
+        );
+        assert_eq!(
+            controlled.peak_active(),
+            0,
+            "scheduling pre-admission OOM must refuse before any worker opens or reads a file"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "MemoryPool must settle to 0 after scheduling pre-admission OOM"
         );
     }
 }

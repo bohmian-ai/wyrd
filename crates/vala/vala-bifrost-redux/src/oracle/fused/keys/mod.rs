@@ -29,7 +29,7 @@ use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 
 use self::strings::{
-    BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, StringArena,
+    BYTE_HASHER_SEED, CompactStringKey, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, StringArena,
 };
 
 /// Returns `true` when `dt` is supported as a single-column group key output
@@ -67,8 +67,9 @@ pub(crate) const fn is_supported_group_key_type(dt: &DataType) -> bool {
 pub(crate) enum GroupKey {
     /// SQL `NULL`.
     Null,
-    /// Pre-hashed UTF-8 or binary string key backed by [`StringArena`].
-    Str(HashedStringKey),
+    /// Compact UTF-8 or binary string key backed by its owning [`StringArena`]
+    /// (its canonical 64-bit hash is stored once in [`GroupKeyTable::hashes`]).
+    Str(CompactStringKey),
     /// Boolean scalar key.
     Bool(bool),
     /// Signed 8-bit integer key.
@@ -127,10 +128,13 @@ impl GroupKey {
     /// Computes a 64-bit hash for this key.
     #[inline]
     #[must_use]
-    pub(crate) fn hash(self, hasher: &LocalByteHasher) -> u64 {
+    pub(crate) fn hash(self, arena: &StringArena, hasher: &LocalByteHasher) -> u64 {
         match self {
             Self::Null => NULL_KEY_HASH,
-            Self::Str(s) => s.hash(),
+            Self::Str(s) => {
+                let mut inline_buf = [0u8; INLINE_STR_MAX];
+                hasher.hash_bytes(s.as_bytes(arena, &mut inline_buf))
+            }
             Self::Bool(v) => hasher.hash_bytes(&[u8::from(v)]),
             Self::Int8(v) => hasher.hash_bytes(&v.to_le_bytes()),
             Self::Int16(v) => hasher.hash_bytes(&v.to_le_bytes()),
@@ -243,7 +247,8 @@ pub(crate) struct GroupKeyTable {
     keys: Vec<GroupKey>,
     /// Cached 64-bit hashes parallel to [`Self::keys`].
     hashes: Vec<u64>,
-    /// Contiguous bump arena backing out-of-line string keys (`> 12` bytes).
+    /// Chunked 1 MiB slab arena backing out-of-line string keys (`> 12` bytes)
+    /// via packed `(chunk_idx << 32) | in_chunk_offset` locators.
     arena: StringArena,
     /// Deterministic 64-bit byte hasher.
     hasher: LocalByteHasher,
@@ -293,9 +298,17 @@ impl GroupKeyTable {
 
     /// Creates an empty [`GroupKeyTable`] pre-sized for `expected_groups`
     /// distinct keys so merges avoid repeated rehash/reallocation cycles.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_capacity(expected_groups: usize) -> Self {
-        if expected_groups == 0 {
+        Self::with_capacity_and_arena(expected_groups, expected_groups.saturating_mul(16))
+    }
+
+    /// Creates an empty [`GroupKeyTable`] pre-sized for `expected_groups`
+    /// distinct keys and `arena_bytes` of out-of-line string payload.
+    #[must_use]
+    pub(crate) fn with_capacity_and_arena(expected_groups: usize, arena_bytes: usize) -> Self {
+        if expected_groups == 0 && arena_bytes == 0 {
             return Self::new();
         }
         let min_buckets = Self::bucket_capacity_for_groups(expected_groups);
@@ -303,7 +316,7 @@ impl GroupKeyTable {
             buckets: vec![EMPTY_BUCKET; min_buckets],
             keys: Vec::with_capacity(expected_groups),
             hashes: Vec::with_capacity(expected_groups),
-            arena: StringArena::with_capacity(expected_groups.saturating_mul(16)),
+            arena: StringArena::with_capacity(arena_bytes),
             hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
             #[cfg(test)]
             hash_computations: 0,
@@ -320,6 +333,10 @@ impl GroupKeyTable {
 
     /// Ensures the open-addressing bucket table has capacity for one more
     /// entry while maintaining `<= 0.7` load factor.
+    ///
+    /// Must be called BEFORE pushing the new slot to [`Self::keys`] and
+    /// [`Self::hashes`] so the rehash populates only existing slots and
+    /// [`Self::insert_bucket_no_grow`] publishes the new slot exactly once.
     fn ensure_bucket_capacity(&mut self) {
         let next_len = self.keys.len().saturating_add(1);
         let cap = self.buckets.len();
@@ -338,9 +355,9 @@ impl GroupKeyTable {
         }
     }
 
-    /// Inserts `slot` with `hash` into [`Self::buckets`] after growing if needed.
-    fn insert_bucket(&mut self, hash: u64, slot: usize) {
-        self.ensure_bucket_capacity();
+    /// Inserts `slot` with `hash` into [`Self::buckets`] assuming
+    /// [`Self::ensure_bucket_capacity`] has already guaranteed free space.
+    fn insert_bucket_no_grow(&mut self, hash: u64, slot: usize) {
         let mask = self.buckets.len() - 1;
         let mut idx = usize::try_from(hash).unwrap_or(0) & mask;
         while self.buckets[idx] != EMPTY_BUCKET {
@@ -406,15 +423,12 @@ impl GroupKeyTable {
                 idx = (idx + 1) & mask;
             }
         }
-        let key = GroupKey::Str(HashedStringKey::from_bytes_with_hash(
-            bytes,
-            hash,
-            &mut self.arena,
-        ));
+        self.ensure_bucket_capacity();
+        let key = GroupKey::Str(CompactStringKey::from_bytes(bytes, &mut self.arena));
         let slot = self.keys.len();
         self.keys.push(key);
         self.hashes.push(hash);
-        self.insert_bucket(hash, slot);
+        self.insert_bucket_no_grow(hash, slot);
         (slot, true)
     }
 
@@ -430,7 +444,7 @@ impl GroupKeyTable {
         {
             self.hash_computations = self.hash_computations.saturating_add(1);
         }
-        let hash = key.hash(&self.hasher);
+        let hash = key.hash(&self.arena, &self.hasher);
         self.intern_scalar_with_hash(key, hash)
     }
 
@@ -448,10 +462,11 @@ impl GroupKeyTable {
                 idx = (idx + 1) & mask;
             }
         }
+        self.ensure_bucket_capacity();
         let slot = self.keys.len();
         self.keys.push(key);
         self.hashes.push(hash);
-        self.insert_bucket(hash, slot);
+        self.insert_bucket_no_grow(hash, slot);
         (slot, true)
     }
 
@@ -1103,14 +1118,70 @@ impl GroupKeyTable {
         }
     }
 
-    /// Estimates heap bytes currently allocated by this group key table.
+    /// Returns heap bytes currently allocated by this table's metadata vectors
+    /// (`keys`, `hashes`, `buckets`), excluding out-of-line [`StringArena`]
+    /// slabs.
+    #[inline]
     #[must_use]
-    pub(crate) fn allocated_bytes(&self) -> usize {
+    pub(crate) fn table_meta_bytes(&self) -> usize {
         self.keys
             .capacity()
             .saturating_mul(size_of::<GroupKey>())
             .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.buckets.capacity().saturating_mul(size_of::<u32>()))
+    }
+
+    /// Computes a conservative upper bound on additional metadata heap bytes
+    /// (`keys`, `hashes`, `buckets`) when inserting up to `additional_groups`
+    /// new distinct keys, excluding existing [`StringArena`] payload bytes.
+    #[must_use]
+    pub(crate) fn worst_case_meta_growth_bytes(&self, additional_groups: usize) -> usize {
+        if additional_groups == 0 {
+            return 0;
+        }
+        let new_len = self.keys.len().saturating_add(additional_groups);
+        let keys_growth = if new_len > self.keys.capacity() {
+            let next_cap = new_len
+                .next_power_of_two()
+                .max(self.keys.capacity().saturating_mul(2))
+                .max(4);
+            next_cap
+                .saturating_sub(self.keys.capacity())
+                .saturating_mul(size_of::<GroupKey>())
+        } else {
+            0
+        };
+        let hashes_growth = if new_len > self.hashes.capacity() {
+            let next_cap = new_len
+                .next_power_of_two()
+                .max(self.hashes.capacity().saturating_mul(2))
+                .max(4);
+            next_cap
+                .saturating_sub(self.hashes.capacity())
+                .saturating_mul(size_of::<u64>())
+        } else {
+            0
+        };
+        let bucket_cap = self.buckets.capacity();
+        let buckets_growth =
+            if bucket_cap == 0 || new_len.saturating_mul(10) > bucket_cap.saturating_mul(7) {
+                let next_cap =
+                    Self::bucket_capacity_for_groups(new_len).max(bucket_cap.saturating_mul(2));
+                // During rehash, both old and new bucket vectors briefly
+                // coexist before `self.buckets = new_buckets` drops the old one.
+                next_cap.saturating_mul(size_of::<u32>())
+            } else {
+                0
+            };
+        keys_growth
+            .saturating_add(hashes_growth)
+            .saturating_add(buckets_growth)
+    }
+
+    /// Estimates heap bytes currently allocated by this group key table.
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.table_meta_bytes()
             .saturating_add(self.arena.allocated_bytes())
     }
 }
@@ -1174,5 +1245,38 @@ mod tests {
         }
         assert_eq!(scalar_dst.hash_computations(), 0);
         assert_eq!(scalar_dst.len(), 2);
+    }
+
+    /// Proves that growing `GroupKeyTable` across multiple rehashes never
+    /// leaves duplicate occupied buckets and that `worst_case_meta_growth_bytes`
+    /// covers metadata growth without double-charging existing arena payload.
+    #[test]
+    fn rehash_never_inserts_duplicate_buckets_and_meta_growth_excludes_arena() {
+        let mut table = GroupKeyTable::new();
+        for i in 0..1_000_usize {
+            let before_meta = table.table_meta_bytes();
+            let est_meta_growth = table.worst_case_meta_growth_bytes(1);
+            let s = format!("https://example.com/rehash/key/{i:06}");
+            let (slot, is_new) = table.intern_bytes(s.as_bytes());
+            assert!(is_new);
+            assert_eq!(slot, i);
+            let after_meta = table.table_meta_bytes();
+            assert!(
+                before_meta.saturating_add(est_meta_growth) >= after_meta,
+                "meta growth estimate ({est_meta_growth}) must cover meta jump ({before_meta} -> {after_meta}) at i={i}"
+            );
+            let occupied = table
+                .buckets
+                .iter()
+                .filter(|&&b| b != super::EMPTY_BUCKET)
+                .count();
+            assert_eq!(
+                occupied,
+                table.len(),
+                "rehash at i={i} must not leave duplicate occupied buckets"
+            );
+        }
+        // `table_meta_bytes()` must strictly exclude the 1 MiB arena slab.
+        assert!(table.allocated_bytes() > table.table_meta_bytes());
     }
 }

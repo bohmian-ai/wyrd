@@ -145,11 +145,29 @@ impl RetainedDictState {
             self.counter.clear_touched();
             return Ok(());
         };
-        let touched_len = self.counter.touched().len();
-        let growth_headroom = bound
-            .dict_slice
-            .payload_bytes()
-            .saturating_add(acc.worst_case_growth_bytes(touched_len));
+        let touched = self.counter.touched();
+        let touched_len = touched.len();
+        let payload_bytes = bound.dict_slice.payload_bytes();
+        let expr_scratch = if key_expr.is_some() {
+            payload_bytes
+                .saturating_mul(2)
+                .saturating_add(touched_len.saturating_mul(20))
+        } else {
+            0
+        };
+        let growth_headroom = acc
+            .worst_case_growth_bytes_for_lengths(
+                touched_len,
+                touched.iter().map(|&code| {
+                    bound
+                        .dict_slice
+                        .get_opt_bytes(code)
+                        .ok()
+                        .flatten()
+                        .map_or(0, <[u8]>::len)
+                }),
+            )
+            .saturating_add(expr_scratch);
         let target = scratch
             .reserved_bytes()
             .saturating_add(acc.allocated_bytes())
@@ -228,6 +246,60 @@ impl DictScanBatchCtx<'_> {
             .saturating_add(self.acc.allocated_bytes())
             .saturating_add(extra_bytes);
         self.reservation.sync(target)
+    }
+}
+
+/// Estimates exact worst-case accumulator growth for any Arrow byte/string
+/// accessor column by walking its per-row byte lengths with zero heap
+/// allocations.
+fn estimate_accessor_growth<A>(acc: &DictGroupAccumulator, arr: A) -> usize
+where
+    A: arrow::array::ArrayAccessor,
+    A::Item: AsRef<[u8]>,
+{
+    let len = arr.len();
+    acc.worst_case_growth_bytes_for_lengths(
+        len,
+        (0..len).map(|i| {
+            if arr.is_null(i) {
+                0
+            } else {
+                arr.value(i).as_ref().len()
+            }
+        }),
+    )
+}
+
+/// Computes exact worst-case accumulator growth for an Arrow string/binary
+/// fallback column by walking its per-row byte lengths with zero heap
+/// allocations.
+fn estimate_arrow_fallback_growth(
+    acc: &DictGroupAccumulator,
+    col: &arrow::array::ArrayRef,
+) -> usize {
+    use arrow::array::{
+        BinaryArray, BinaryViewArray, LargeBinaryArray, LargeStringArray, StringArray,
+        StringViewArray,
+    };
+
+    let any = col.as_any();
+    if let Some(arr) = any.downcast_ref::<StringArray>() {
+        estimate_accessor_growth(acc, arr)
+    } else if let Some(arr) = any.downcast_ref::<StringViewArray>() {
+        estimate_accessor_growth(acc, arr)
+    } else if let Some(arr) = any.downcast_ref::<LargeStringArray>() {
+        estimate_accessor_growth(acc, arr)
+    } else if let Some(arr) = any.downcast_ref::<BinaryArray>() {
+        estimate_accessor_growth(acc, arr)
+    } else if let Some(arr) = any.downcast_ref::<BinaryViewArray>() {
+        estimate_accessor_growth(acc, arr)
+    } else if let Some(arr) = any.downcast_ref::<LargeBinaryArray>() {
+        estimate_accessor_growth(acc, arr)
+    } else {
+        acc.worst_case_growth_bytes_for_lengths(
+            col.len(),
+            std::iter::once(col.get_array_memory_size()),
+        )
     }
 }
 
@@ -373,9 +445,20 @@ pub(crate) fn consume_dict_scan_batch(
                 return Ok(());
             }
             let col = rb.column(scan_ctx.source_scan_col);
-            let fallback_headroom = col
-                .get_array_memory_size()
-                .saturating_add(rb.num_rows().saturating_mul(64));
+            let col_bytes = col.get_array_memory_size();
+            let expr_scratch = if scan_ctx.key_expr.is_some() {
+                col_bytes
+            } else {
+                0
+            };
+            let ext_scratch = if scan_ctx.acc.has_extremum() {
+                col_bytes
+            } else {
+                0
+            };
+            let fallback_headroom = estimate_arrow_fallback_growth(scan_ctx.acc, col)
+                .saturating_add(expr_scratch)
+                .saturating_add(ext_scratch);
             scan_ctx.sync_reservation(fallback_headroom)?;
             let res = scan_ctx.acc.consume_fallback_arrow(
                 col,
@@ -587,11 +670,28 @@ pub(crate) fn consume_dict_scan_batch(
                                 .map_err(|e| DataFusionError::External(Box::new(e)))?,
                         ),
                     };
-                    scan_ctx.sync_reservation(
-                        arrow_arr
-                            .get_array_memory_size()
-                            .saturating_add(span_len.saturating_mul(64)),
-                    )?;
+                    let arr_bytes = arrow_arr.get_array_memory_size();
+                    let expr_scratch = if scan_ctx.key_expr.is_some() {
+                        arr_bytes
+                    } else {
+                        0
+                    };
+                    let ext_scratch = if scan_ctx.acc.has_extremum() {
+                        arr_bytes
+                    } else {
+                        0
+                    };
+                    let mask_scratch = if ancestor_mask.is_some() {
+                        arr_bytes
+                    } else {
+                        0
+                    };
+                    let fallback_headroom = arr_bytes
+                        .saturating_add(estimate_arrow_fallback_growth(scan_ctx.acc, &arrow_arr))
+                        .saturating_add(expr_scratch)
+                        .saturating_add(ext_scratch)
+                        .saturating_add(mask_scratch);
+                    scan_ctx.sync_reservation(fallback_headroom)?;
                     scan_ctx.acc.consume_fallback_arrow(
                         &arrow_arr,
                         ancestor_mask.as_ref(),

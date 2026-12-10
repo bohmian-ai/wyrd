@@ -27,6 +27,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 
 use self::strings::{
     BYTE_HASHER_SEED, CompactStringKey, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, StringArena,
@@ -234,15 +235,12 @@ impl GroupKey {
     }
 }
 
-/// Sentinel bucket value indicating an unoccupied open-addressing slot.
-const EMPTY_BUCKET: u32 = u32::MAX;
-
 /// Hash-indexed cross-file group key table assigning dense group IDs
-/// `0..self.len()`.
+/// `0..self.len()`, backed by a SIMD 1-byte H2 tag table ([`FlatTagTable`]).
 pub(crate) struct GroupKeyTable {
-    /// Power-of-two open-addressing hash buckets storing group slot indices or
-    /// [`EMPTY_BUCKET`].
-    buckets: Vec<u32>,
+    /// SIMD 1-byte H2 tag open-addressing table storing dense group slot
+    /// indices `0..self.keys.len()`.
+    table: FlatTagTable<u32>,
     /// Dense group keys indexed by group slot.
     keys: Vec<GroupKey>,
     /// Cached 64-bit hashes parallel to [`Self::keys`].
@@ -269,7 +267,7 @@ impl GroupKeyTable {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
-            buckets: Vec::new(),
+            table: FlatTagTable::new(),
             keys: Vec::new(),
             hashes: Vec::new(),
             arena: StringArena::default(),
@@ -279,21 +277,23 @@ impl GroupKeyTable {
         }
     }
 
-    /// Returns the power-of-two open-addressing bucket capacity required to
-    /// insert `expected_groups` distinct keys without triggering a rehash under
-    /// [`Self::ensure_bucket_capacity`]'s `(len + 1) * 10 > cap * 7` load check.
+    /// Returns the exact heap byte allocation of a [`FlatTagTable<u32>`] sized
+    /// for `expected_groups` distinct entries (`5 * buckets + 16`, `0` when
+    /// `expected_groups == 0`).
     #[inline]
     #[must_use]
-    pub(crate) fn bucket_capacity_for_groups(expected_groups: usize) -> usize {
+    pub(crate) fn estimate_table_bytes(expected_groups: usize) -> usize {
         if expected_groups == 0 {
             return 0;
         }
-        expected_groups
-            .saturating_add(1)
-            .saturating_mul(10)
+        let buckets = expected_groups
+            .saturating_mul(8)
             .div_ceil(7)
             .max(16)
-            .next_power_of_two()
+            .next_power_of_two();
+        buckets
+            .saturating_mul(size_of::<u32>() + 1)
+            .saturating_add(16)
     }
 
     /// Creates an empty [`GroupKeyTable`] pre-sized for `expected_groups`
@@ -311,9 +311,8 @@ impl GroupKeyTable {
         if expected_groups == 0 && arena_bytes == 0 {
             return Self::new();
         }
-        let min_buckets = Self::bucket_capacity_for_groups(expected_groups);
         Self {
-            buckets: vec![EMPTY_BUCKET; min_buckets],
+            table: FlatTagTable::with_capacity(expected_groups),
             keys: Vec::with_capacity(expected_groups),
             hashes: Vec::with_capacity(expected_groups),
             arena: StringArena::with_capacity(arena_bytes),
@@ -329,41 +328,6 @@ impl GroupKeyTable {
     #[must_use]
     pub(crate) const fn hash_computations(&self) -> usize {
         self.hash_computations
-    }
-
-    /// Ensures the open-addressing bucket table has capacity for one more
-    /// entry while maintaining `<= 0.7` load factor.
-    ///
-    /// Must be called BEFORE pushing the new slot to [`Self::keys`] and
-    /// [`Self::hashes`] so the rehash populates only existing slots and
-    /// [`Self::insert_bucket_no_grow`] publishes the new slot exactly once.
-    fn ensure_bucket_capacity(&mut self) {
-        let next_len = self.keys.len().saturating_add(1);
-        let cap = self.buckets.len();
-        if cap == 0 || next_len.saturating_mul(10) > cap.saturating_mul(7) {
-            let new_cap = if cap == 0 { 16 } else { cap.saturating_mul(2) };
-            let mask = new_cap - 1;
-            let mut new_buckets = vec![EMPTY_BUCKET; new_cap];
-            for (slot, &hash) in self.hashes.iter().enumerate() {
-                let mut idx = usize::try_from(hash).unwrap_or(0) & mask;
-                while new_buckets[idx] != EMPTY_BUCKET {
-                    idx = (idx + 1) & mask;
-                }
-                new_buckets[idx] = u32::try_from(slot).expect("group slot fits in u32");
-            }
-            self.buckets = new_buckets;
-        }
-    }
-
-    /// Inserts `slot` with `hash` into [`Self::buckets`] assuming
-    /// [`Self::ensure_bucket_capacity`] has already guaranteed free space.
-    fn insert_bucket_no_grow(&mut self, hash: u64, slot: usize) {
-        let mask = self.buckets.len() - 1;
-        let mut idx = usize::try_from(hash).unwrap_or(0) & mask;
-        while self.buckets[idx] != EMPTY_BUCKET {
-            idx = (idx + 1) & mask;
-        }
-        self.buckets[idx] = u32::try_from(slot).expect("group slot fits in u32");
     }
 
     /// Returns the number of distinct groups stored in this table.
@@ -409,26 +373,23 @@ impl GroupKeyTable {
 
     /// Probes or inserts a raw byte string key using a precomputed 64-bit
     /// `hash`, returning `(group_id, is_new)` without re-hashing `bytes`.
+    #[inline]
     pub(crate) fn intern_bytes_with_hash(&mut self, bytes: &[u8], hash: u64) -> (usize, bool) {
-        if !self.buckets.is_empty() {
-            let mask = self.buckets.len() - 1;
-            let mut idx = usize::try_from(hash).unwrap_or(0) & mask;
-            while self.buckets[idx] != EMPTY_BUCKET {
-                let slot = self.buckets[idx] as usize;
-                if self.hashes[slot] == hash
-                    && matches!(self.keys[slot], GroupKey::Str(k) if k.eq_raw_bytes(bytes, &self.arena))
-                {
-                    return (slot, false);
-                }
-                idx = (idx + 1) & mask;
-            }
+        if let Some(&slot_u32) = self.table.find(hash, |&s| {
+            let idx = s as usize;
+            self.hashes[idx] == hash
+                && matches!(self.keys[idx], GroupKey::Str(k) if k.eq_raw_bytes(bytes, &self.arena))
+        }) {
+            return (slot_u32 as usize, false);
         }
-        self.ensure_bucket_capacity();
         let key = GroupKey::Str(CompactStringKey::from_bytes(bytes, &mut self.arena));
         let slot = self.keys.len();
+        let slot_u32 = u32::try_from(slot).expect("group slot fits in u32");
         self.keys.push(key);
         self.hashes.push(hash);
-        self.insert_bucket_no_grow(hash, slot);
+        let hashes = &self.hashes;
+        self.table
+            .insert_unique(hash, slot_u32, |&s| hashes[s as usize]);
         (slot, true)
     }
 
@@ -450,23 +411,21 @@ impl GroupKeyTable {
 
     /// Probes or inserts a non-string scalar [`GroupKey`] using a precomputed
     /// 64-bit `hash`, returning `(group_id, is_new)` without re-hashing.
+    #[inline]
     pub(crate) fn intern_scalar_with_hash(&mut self, key: GroupKey, hash: u64) -> (usize, bool) {
-        if !self.buckets.is_empty() {
-            let mask = self.buckets.len() - 1;
-            let mut idx = usize::try_from(hash).unwrap_or(0) & mask;
-            while self.buckets[idx] != EMPTY_BUCKET {
-                let slot = self.buckets[idx] as usize;
-                if self.hashes[slot] == hash && self.keys[slot].eq_in_arena(key, &self.arena) {
-                    return (slot, false);
-                }
-                idx = (idx + 1) & mask;
-            }
+        if let Some(&slot_u32) = self.table.find(hash, |&s| {
+            let idx = s as usize;
+            self.hashes[idx] == hash && self.keys[idx].eq_in_arena(key, &self.arena)
+        }) {
+            return (slot_u32 as usize, false);
         }
-        self.ensure_bucket_capacity();
         let slot = self.keys.len();
+        let slot_u32 = u32::try_from(slot).expect("group slot fits in u32");
         self.keys.push(key);
         self.hashes.push(hash);
-        self.insert_bucket_no_grow(hash, slot);
+        let hashes = &self.hashes;
+        self.table
+            .insert_unique(hash, slot_u32, |&s| hashes[s as usize]);
         (slot, true)
     }
 
@@ -1119,7 +1078,7 @@ impl GroupKeyTable {
     }
 
     /// Returns heap bytes currently allocated by this table's metadata vectors
-    /// (`keys`, `hashes`, `buckets`), excluding out-of-line [`StringArena`]
+    /// (`keys`, `hashes`, `table`), excluding out-of-line [`StringArena`]
     /// slabs.
     #[inline]
     #[must_use]
@@ -1128,11 +1087,11 @@ impl GroupKeyTable {
             .capacity()
             .saturating_mul(size_of::<GroupKey>())
             .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
-            .saturating_add(self.buckets.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.table.allocation_size())
     }
 
     /// Computes a conservative upper bound on additional metadata heap bytes
-    /// (`keys`, `hashes`, `buckets`) when inserting up to `additional_groups`
+    /// (`keys`, `hashes`, `table`) when inserting up to `additional_groups`
     /// new distinct keys, excluding existing [`StringArena`] payload bytes.
     #[must_use]
     pub(crate) fn worst_case_meta_growth_bytes(&self, additional_groups: usize) -> usize {
@@ -1162,20 +1121,17 @@ impl GroupKeyTable {
         } else {
             0
         };
-        let bucket_cap = self.buckets.capacity();
-        let buckets_growth =
-            if bucket_cap == 0 || new_len.saturating_mul(10) > bucket_cap.saturating_mul(7) {
-                let next_cap =
-                    Self::bucket_capacity_for_groups(new_len).max(bucket_cap.saturating_mul(2));
-                // During rehash, both old and new bucket vectors briefly
-                // coexist before `self.buckets = new_buckets` drops the old one.
-                next_cap.saturating_mul(size_of::<u32>())
-            } else {
-                0
-            };
+        let table_growth = if new_len > self.table.capacity() {
+            // During FlatTagTable::grow, both old and new tables briefly
+            // coexist before the old allocation is dropped.
+            let target_bytes = Self::estimate_table_bytes(new_len);
+            target_bytes.max(self.table.allocation_size().saturating_mul(2))
+        } else {
+            0
+        };
         keys_growth
             .saturating_add(hashes_growth)
-            .saturating_add(buckets_growth)
+            .saturating_add(table_growth)
     }
 
     /// Estimates heap bytes currently allocated by this group key table.
@@ -1265,13 +1221,8 @@ mod tests {
                 before_meta.saturating_add(est_meta_growth) >= after_meta,
                 "meta growth estimate ({est_meta_growth}) must cover meta jump ({before_meta} -> {after_meta}) at i={i}"
             );
-            let occupied = table
-                .buckets
-                .iter()
-                .filter(|&&b| b != super::EMPTY_BUCKET)
-                .count();
             assert_eq!(
-                occupied,
+                table.table.len(),
                 table.len(),
                 "rehash at i={i} must not leave duplicate occupied buckets"
             );

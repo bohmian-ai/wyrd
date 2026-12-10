@@ -80,7 +80,9 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use tokio_util::sync::CancellationToken;
 
-use super::keys::strings::{BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, StringArena};
+use super::keys::strings::{
+    BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, STRING_ARENA_SLAB_BYTES, StringArena,
+};
 use super::memory::FusedReservation;
 use super::spec::AggregateOutputMode;
 
@@ -777,22 +779,35 @@ impl FlatBytesAdmitSet {
             .capacity()
             .saturating_mul(size_of::<HashedStringKey>())
             .saturating_add(source_arena.allocated_bytes());
-        let mut arena_needed = 0usize;
+        let mut regular_payload_bytes = 0usize;
+        let mut regular_count = 0usize;
+        let mut max_regular_len = 0usize;
+        let mut oversized_bytes = 0usize;
+        let mut oversized_count = 0usize;
         let mut inline_buf = [0u8; INLINE_STR_MAX];
         for (idx, &k) in source_keys.iter().enumerate() {
             if (idx & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            let b = k.as_bytes(&source_arena, &mut inline_buf);
-            if b.len() > INLINE_STR_MAX {
-                arena_needed = arena_needed.saturating_add(b.len());
+            let len = k.as_bytes(&source_arena, &mut inline_buf).len();
+            if len > INLINE_STR_MAX {
+                if len > STRING_ARENA_SLAB_BYTES {
+                    oversized_bytes = oversized_bytes.saturating_add(len);
+                    oversized_count = oversized_count.saturating_add(1);
+                } else {
+                    regular_payload_bytes = regular_payload_bytes.saturating_add(len);
+                    regular_count = regular_count.saturating_add(1);
+                    max_regular_len = max_regular_len.max(len);
+                }
             }
         }
-        let arena_est = StringArena::default().estimate_growth_for_lengths(
-            source_keys
-                .iter()
-                .map(|k| k.as_bytes(&source_arena, &mut inline_buf).len())
-                .filter(|&len| len > INLINE_STR_MAX),
+        let arena_needed = regular_payload_bytes.saturating_add(oversized_bytes);
+        let arena_est = StringArena::estimate_fresh_slab_bytes(
+            regular_payload_bytes,
+            regular_count,
+            max_regular_len,
+            oversized_bytes,
+            oversized_count,
         );
         let est_bytes = source_keys
             .len()

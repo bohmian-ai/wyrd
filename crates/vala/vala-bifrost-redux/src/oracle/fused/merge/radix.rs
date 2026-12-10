@@ -7,11 +7,14 @@
 //! sub-bucket as its group's ordinary rider accumulators.
 
 use datafusion::common::hash_utils::LocalByteHasher;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use tokio_util::sync::CancellationToken;
 
 use crate::oracle::fused::distinct::DistinctPartitionChunks;
 
-use super::{ByteArena, MergeGroupKey, RadixSplitSpec, RiderChunk, ScatterAccounting};
+use super::{
+    ByteArena, MergeGroupKey, RadixSplitSpec, RiderChunk, ScatterAccounting, vec_growth_bytes_for,
+};
 
 /// SWWC stack-staging burst width for narrow keys (`size_of::<K>() <= 16 B`)
 /// at `<= 64` buckets.
@@ -64,7 +67,13 @@ pub(crate) fn estimate_buckets_bytes<K: MergeGroupKey>(buckets: &[RadixBucket<K>
 }
 
 /// Safe stack-staged SWWC scatter loop over `keys`, staging `(key, row_idx)`
-/// bursts per destination radix bucket before flushing into `flush_bucket`.
+/// bursts per destination radix bucket before flushing into `flush_bucket`,
+/// polling `cancel` every 4,096 rows.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or propagates any
+/// error from `flush_bucket`.
 ///
 /// # Panics
 ///
@@ -75,8 +84,9 @@ fn scatter_swwc_staged<K: MergeGroupKey, const MAX_BUCKETS: usize, const BURST: 
     spec: RadixSplitSpec,
     arena: &ByteArena,
     hasher: &LocalByteHasher,
-    mut flush_bucket: impl FnMut(usize, &[K], &[usize]),
-) {
+    cancel: Option<&CancellationToken>,
+    mut flush_bucket: impl FnMut(usize, &[K], &[usize]) -> DataFusionResult<()>,
+) -> DataFusionResult<()> {
     debug_assert!(!keys.is_empty());
     debug_assert!(spec.num_buckets <= MAX_BUCKETS);
     let init_k = keys[0];
@@ -85,13 +95,16 @@ fn scatter_swwc_staged<K: MergeGroupKey, const MAX_BUCKETS: usize, const BURST: 
     let mut stage_len = [0u8; MAX_BUCKETS];
 
     for (row_idx, &k) in keys.iter().enumerate() {
+        if row_idx.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
         let h = k.hash_key(arena, hasher);
         let sb = spec.bucket_for_hash(h);
         let cur = usize::from(stage_len[sb]);
         stage_k[sb][cur] = k;
         stage_idx[sb][cur] = row_idx;
         if cur + 1 == BURST {
-            flush_bucket(sb, &stage_k[sb], &stage_idx[sb]);
+            flush_bucket(sb, &stage_k[sb], &stage_idx[sb])?;
             stage_len[sb] = 0;
         } else {
             stage_len[sb] = u8::try_from(cur + 1).expect("SWWC burst length fits in u8");
@@ -101,25 +114,47 @@ fn scatter_swwc_staged<K: MergeGroupKey, const MAX_BUCKETS: usize, const BURST: 
     for (sb, &cnt) in stage_len.iter().enumerate().take(spec.num_buckets) {
         let n = usize::from(cnt);
         if n > 0 {
-            flush_bucket(sb, &stage_k[sb][..n], &stage_idx[sb][..n]);
+            flush_bucket(sb, &stage_k[sb][..n], &stage_idx[sb][..n])?;
         }
     }
+    Ok(())
 }
 
-/// Scatters one [`RiderChunk`] into `buckets` using stack-resident SWWC staging.
+/// Scatters one [`RiderChunk`] into `buckets` using stack-resident SWWC staging,
+/// pre-admitting any destination bucket growth through `accounting` BEFORE
+/// pushing and polling `cancel` every 4,096 rows.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if destination growth
+/// exceeds the query pool or [`DataFusionError::Execution`] on cancellation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal rider scatter helper passing chunk, buckets, tracked byte total, spec, arena, hasher, accounting, and cancel token"
+)]
 fn scatter_rider_chunk<K: MergeGroupKey>(
     chunk: &RiderChunk<K>,
     buckets: &mut [RadixBucket<K>],
+    bucket_bytes: &mut usize,
     spec: RadixSplitSpec,
     arena: &ByteArena,
     hasher: &LocalByteHasher,
-) {
+    accounting: &mut ScatterAccounting<'_>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<()> {
     if chunk.is_empty() {
-        return;
+        return Ok(());
     }
     let num_riders = chunk.num_riders;
-    let flush = |sb: usize, ks: &[K], row_indices: &[usize]| {
+    let flush = |sb: usize, ks: &[K], row_indices: &[usize]| -> DataFusionResult<()> {
         let dst = &mut buckets[sb].riders;
+        let key_growth = vec_growth_bytes_for(&dst.keys, ks.len());
+        let rider_growth = vec_growth_bytes_for(&dst.riders, row_indices.len() * num_riders);
+        let growth = key_growth.saturating_add(rider_growth);
+        if growth > 0 {
+            accounting.try_grow_with(bucket_bytes.saturating_add(growth))?;
+        }
+        let before = dst.allocated_bytes();
         dst.keys.extend_from_slice(ks);
         if num_riders > 0 {
             for &row_idx in row_indices {
@@ -128,6 +163,9 @@ fn scatter_rider_chunk<K: MergeGroupKey>(
                     .extend_from_slice(&chunk.riders[start..start + num_riders]);
             }
         }
+        let after = dst.allocated_bytes();
+        *bucket_bytes = bucket_bytes.saturating_add(after.saturating_sub(before));
+        Ok(())
     };
     if spec.num_buckets <= SWWC_MAX_BUCKETS {
         if size_of::<K>() <= 16 {
@@ -136,27 +174,42 @@ fn scatter_rider_chunk<K: MergeGroupKey>(
                 spec,
                 arena,
                 hasher,
+                cancel,
                 flush,
-            );
+            )?;
         } else {
             scatter_swwc_staged::<K, SWWC_MAX_BUCKETS, SWWC_BURST_WIDE>(
                 &chunk.keys,
                 spec,
                 arena,
                 hasher,
+                cancel,
                 flush,
-            );
+            )?;
         }
     } else {
         for (row_idx, &k) in chunk.keys.iter().enumerate() {
+            if row_idx.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let h = k.hash_key(arena, hasher);
             let sb = spec.bucket_for_hash(h);
+            let dst = &mut buckets[sb].riders;
+            let key_growth = vec_growth_bytes_for(&dst.keys, 1);
+            let rider_growth = vec_growth_bytes_for(&dst.riders, num_riders);
+            let growth = key_growth.saturating_add(rider_growth);
+            if growth > 0 {
+                accounting.try_grow_with(bucket_bytes.saturating_add(growth))?;
+            }
+            let before = dst.allocated_bytes();
             let start = row_idx * num_riders;
-            buckets[sb]
-                .riders
-                .push_row(k, &chunk.riders[start..start + num_riders]);
+            dst.push_row(k, &chunk.riders[start..start + num_riders]);
+            let after = dst.allocated_bytes();
+            *bucket_bytes = bucket_bytes.saturating_add(after.saturating_sub(before));
         }
     }
+    Ok(())
 }
 
 /// Scatters a partition's rider chunks and co-routed `COUNT(DISTINCT)` pair
@@ -165,12 +218,17 @@ fn scatter_rider_chunk<K: MergeGroupKey>(
 ///
 /// # Errors
 ///
-/// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if any
-/// bucket allocation exceeds the query memory pool limit.
+/// Returns [`DataFusionError::ResourcesExhausted`] if any bucket allocation
+/// exceeds the query memory pool limit or [`DataFusionError::Execution`] on
+/// cancellation.
 ///
 /// # Panics
 ///
 /// Panics in debug builds if `spec.num_buckets` is not a power of two.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal radix partition scatter passing rider chunks, distinct chunks, rider count, split spec, arena, hasher, accounting, and cancel token"
+)]
 pub(crate) fn scatter_partition_into_buckets<K: MergeGroupKey>(
     mut rider_chunks: Vec<RiderChunk<K>>,
     distinct_chunks: Vec<(usize, DistinctPartitionChunks<K>)>,
@@ -179,8 +237,12 @@ pub(crate) fn scatter_partition_into_buckets<K: MergeGroupKey>(
     arena: &ByteArena,
     hasher: &LocalByteHasher,
     accounting: &mut ScatterAccounting<'_>,
+    cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<Vec<RadixBucket<K>>> {
     debug_assert!(spec.num_buckets.is_power_of_two());
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
     let total_rows: usize = rider_chunks.iter().map(RiderChunk::len).sum();
     let per_bucket_cap = if total_rows > 0 {
         total_rows.div_ceil(spec.num_buckets)
@@ -203,24 +265,36 @@ pub(crate) fn scatter_partition_into_buckets<K: MergeGroupKey>(
         })
         .collect();
 
-    accounting.sync_with(estimate_buckets_bytes(&buckets))?;
+    let mut rider_bucket_bytes = estimate_buckets_bytes(&buckets);
+    accounting.sync_with(rider_bucket_bytes)?;
 
     for chunk in rider_chunks.drain(..) {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
         let freed = chunk.allocated_bytes();
-        scatter_rider_chunk(&chunk, &mut buckets, spec, arena, hasher);
+        scatter_rider_chunk(
+            &chunk,
+            &mut buckets,
+            &mut rider_bucket_bytes,
+            spec,
+            arena,
+            hasher,
+            accounting,
+            cancel,
+        )?;
         drop(chunk);
         accounting.release_drained(freed);
-        accounting.sync_with(estimate_buckets_bytes(&buckets))?;
+        accounting.sync_with(rider_bucket_bytes)?;
     }
 
-    let rider_bucket_bytes = estimate_buckets_bytes(&buckets);
     let saved_base = accounting.base_bytes;
     accounting.base_bytes = saved_base.saturating_add(rider_bucket_bytes);
     let mut dist_bucket_bytes = 0usize;
 
     for (distinct_idx, dchunks) in distinct_chunks {
         let (split_buckets, added_bytes) =
-            dchunks.scatter_by_group_bits(spec, arena, hasher, accounting)?;
+            dchunks.scatter_by_group_bits(spec, arena, hasher, accounting, cancel)?;
         for (sb, sub_chunks) in split_buckets.into_iter().enumerate() {
             let pairs = sub_chunks.total_pairs();
             if pairs > 0 {

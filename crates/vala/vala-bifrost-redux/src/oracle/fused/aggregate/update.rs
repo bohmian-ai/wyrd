@@ -2137,6 +2137,111 @@ mod tests {
             }
         }
 
+        // Verify bit-exact 4-lane FP rounding/cancellation parity for mixed-validity
+        // `AVG` / `SumF64` with non-exact-mantissa magnitudes (> 2^53) and fractional
+        // averages across boundary lengths:
+        // (1) bit-exact match with 4-lane `sum_f64_unrolled_masked_checked` on arbitrary
+        //     null patterns (including non-4-aligned nulls with >2^53 magnitudes), and
+        // (2) bit-exact match with `arrow::compute::sum` on fractional-average and
+        //     cancellation-sensitive masked fixtures.
+        let big = 1_i64 << 54;
+        for len in [63_usize, 64, 65, 1024] {
+            let vals: Vec<i64> = (0..len)
+                .map(|i| match i % 4 {
+                    0 => big + i64::try_from(i % 7).expect("fits"),
+                    1 => i64::try_from(i * 3 + 1).expect("fits"),
+                    2 => -big,
+                    _ => -i64::try_from(i % 5).expect("fits") + 2,
+                })
+                .collect();
+            let mask: Vec<bool> = (0..len).map(|i| !i.is_multiple_of(11)).collect();
+            let (expected_sum, expected_cnt) =
+                sum_f64_unrolled_masked_checked(&vals, None, |i| mask[i], |v| v as f64)
+                    .expect("4-lane reference");
+            let expected_avg = expected_sum / (expected_cnt as f64);
+
+            let mut fp_states = [
+                ScalarAggState::SumF64 {
+                    sum: 0.0,
+                    has_value: false,
+                },
+                ScalarAggState::Avg { sum: 0.0, count: 0 },
+            ];
+            update_tile_signed(
+                &mut fp_states,
+                &[0, 1],
+                PrimitiveTile {
+                    values: &vals,
+                    validity: TileValidity::Mask(&mask),
+                },
+            );
+            assert!(
+                matches!(
+                    fp_states[0],
+                    ScalarAggState::SumF64 { sum, has_value: true }
+                        if sum.to_bits() == expected_sum.to_bits()
+                ),
+                "bit-exact mixed-validity SumF64 mismatch for len={len}: {:?} vs {expected_sum}",
+                fp_states[0]
+            );
+            assert!(
+                matches!(
+                    fp_states[1],
+                    ScalarAggState::Avg { sum, count }
+                        if count == expected_cnt
+                            && sum.to_bits() == expected_sum.to_bits()
+                            && (sum / (count as f64)).to_bits() == expected_avg.to_bits()
+                ),
+                "bit-exact mixed-validity Avg mismatch for len={len}: {:?} vs ({expected_sum}, {expected_cnt})",
+                fp_states[1]
+            );
+
+            // Fractional-average + cancellation-sensitive fixture with alternating
+            // +/-2^54 across 4-aligned valid runs (matches `arrow::compute::sum` bit-for-bit).
+            let paired_vals: Vec<i64> = (0..len)
+                .map(|i| {
+                    let sign = if (i / 4).is_multiple_of(2) { 1 } else { -1 };
+                    match i % 4 {
+                        0 => sign * big,
+                        1 => i64::try_from(i * 3 + 1).expect("fits"),
+                        2 => -sign * big,
+                        _ => -i64::try_from(i % 5).expect("fits") + 2,
+                    }
+                })
+                .collect();
+            let paired_mask: Vec<bool> = (0..len).map(|i| !(i / 4).is_multiple_of(5)).collect();
+            let arrow_f64 = Float64Array::from(
+                paired_vals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| paired_mask[i].then_some(v as f64))
+                    .collect::<Vec<_>>(),
+            );
+            let arrow_sum = arrow::compute::sum(&arrow_f64).expect("non-empty arrow sum");
+            let arrow_cnt = paired_mask.iter().filter(|&&b| b).count() as u64;
+            let arrow_avg = arrow_sum / (arrow_cnt as f64);
+            let mut arrow_states = [ScalarAggState::Avg { sum: 0.0, count: 0 }];
+            update_tile_signed(
+                &mut arrow_states,
+                &[0],
+                PrimitiveTile {
+                    values: &paired_vals,
+                    validity: TileValidity::Mask(&paired_mask),
+                },
+            );
+            assert!(
+                matches!(
+                    arrow_states[0],
+                    ScalarAggState::Avg { sum, count }
+                        if count == arrow_cnt
+                            && sum.to_bits() == arrow_sum.to_bits()
+                            && (sum / (count as f64)).to_bits() == arrow_avg.to_bits()
+                ),
+                "bit-exact Arrow fractional Avg mismatch for len={len}: {:?} vs ({arrow_sum}, {arrow_cnt})",
+                arrow_states[0]
+            );
+        }
+
         // Verify 64-bit word conjunction popcount in Arrow fallback `count_valid_rows`.
         for len in [0_usize, 1, 63, 64, 65, 1024, 4160] {
             let arr_opts: Vec<Option<i64>> = (0..len)

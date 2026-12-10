@@ -9,7 +9,6 @@
 //! allocation. Unsupported encodings and legacy editions fall back cleanly to
 //! generic Arrow decoding with ancestor validity conjoined.
 
-use arrow::datatypes::DataType;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_plan::metrics::Count;
 use tokio_util::sync::CancellationToken;
@@ -37,7 +36,7 @@ use super::aggregate::update::{
     update_tile_signed, update_tile_signed_words, update_tile_unsigned, update_tile_unsigned_words,
 };
 use super::memory::FusedReservation;
-use super::spec::{FusedScalarSpec, ScalarAggKind};
+use super::spec::FusedScalarSpec;
 
 /// Minimum governed scratch reservation floor (`4 KiB`) so every active scalar
 /// execution retains a nonzero query memory charge even when no integer
@@ -101,146 +100,37 @@ pub(crate) struct TypedTileScratch {
     u64: Option<Box<PrimitiveTileScratch<u64>>>,
 }
 
-/// Bitmask of integer widths active in [`TypedTileScratch`], shared by
-/// upfront byte estimation, pre-allocation, and live allocation accounting.
-#[derive(Clone, Copy, Default)]
-struct TileScratchWidths(u8);
-
-impl TileScratchWidths {
-    const I8: u8 = 1 << 0;
-    const I16: u8 = 1 << 1;
-    const I32: u8 = 1 << 2;
-    const I64: u8 = 1 << 3;
-    const U8: u8 = 1 << 4;
-    const U16: u8 = 1 << 5;
-    const U32: u8 = 1 << 6;
-    const U64: u8 = 1 << 7;
-
-    /// Collects the set of integer widths referenced by `aggs`.
-    fn from_aggs(aggs: &[ScalarAggKind]) -> Self {
-        let mut bits = 0_u8;
-        for kind in aggs {
-            if let Some(dt) = kind.input_type() {
-                bits |= match dt {
-                    DataType::Int8 => Self::I8,
-                    DataType::Int16 => Self::I16,
-                    DataType::Int32 | DataType::Date32 => Self::I32,
-                    DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _) => Self::I64,
-                    DataType::UInt8 => Self::U8,
-                    DataType::UInt16 => Self::U16,
-                    DataType::UInt32 => Self::U32,
-                    DataType::UInt64 => Self::U64,
-                    _ => 0,
-                };
-            }
-        }
-        Self(bits)
-    }
-
-    /// Returns `true` when `bit` is enabled in this width set.
-    #[inline]
-    fn contains(self, bit: u8) -> bool {
-        (self.0 & bit) != 0
-    }
-
-    /// Returns the unfloored sum of [`PrimitiveTileScratch`] sizes for all
-    /// enabled widths.
-    fn raw_bytes(self) -> usize {
-        const SLOT_SIZES: [(u8, usize); 8] = [
-            (TileScratchWidths::I8, size_of::<PrimitiveTileScratch<i8>>()),
-            (
-                TileScratchWidths::I16,
-                size_of::<PrimitiveTileScratch<i16>>(),
-            ),
-            (
-                TileScratchWidths::I32,
-                size_of::<PrimitiveTileScratch<i32>>(),
-            ),
-            (
-                TileScratchWidths::I64,
-                size_of::<PrimitiveTileScratch<i64>>(),
-            ),
-            (TileScratchWidths::U8, size_of::<PrimitiveTileScratch<u8>>()),
-            (
-                TileScratchWidths::U16,
-                size_of::<PrimitiveTileScratch<u16>>(),
-            ),
-            (
-                TileScratchWidths::U32,
-                size_of::<PrimitiveTileScratch<u32>>(),
-            ),
-            (
-                TileScratchWidths::U64,
-                size_of::<PrimitiveTileScratch<u64>>(),
-            ),
-        ];
-        SLOT_SIZES
-            .iter()
-            .filter(|(bit, _)| self.contains(*bit))
-            .fold(0_usize, |acc, (_, sz)| acc.saturating_add(*sz))
-    }
-}
-
 impl TypedTileScratch {
-    /// Computes the exact heap bytes required by [`Self::for_aggs`] (floored at
-    /// [`MIN_SCRATCH_RESERVATION_BYTES`]) without allocating any scratch
-    /// buffers, so callers can reserve capacity against [`FusedReservation`]
-    /// before allocation.
-    #[must_use]
-    pub(crate) fn required_bytes_for_aggs(aggs: &[ScalarAggKind]) -> usize {
-        TileScratchWidths::from_aggs(aggs)
-            .raw_bytes()
-            .max(MIN_SCRATCH_RESERVATION_BYTES)
-    }
-
-    /// Pre-allocates reusable [`PrimitiveTileScratch`] buffers for every
-    /// integer input width referenced by `aggs` so tile decoding performs zero
-    /// heap allocations.
-    #[must_use]
-    pub(crate) fn for_aggs(aggs: &[ScalarAggKind]) -> Self {
-        let widths = TileScratchWidths::from_aggs(aggs);
-        Self {
-            i8: widths.contains(TileScratchWidths::I8).then(Box::default),
-            i16: widths.contains(TileScratchWidths::I16).then(Box::default),
-            i32: widths.contains(TileScratchWidths::I32).then(Box::default),
-            i64: widths.contains(TileScratchWidths::I64).then(Box::default),
-            u8: widths.contains(TileScratchWidths::U8).then(Box::default),
-            u16: widths.contains(TileScratchWidths::U16).then(Box::default),
-            u32: widths.contains(TileScratchWidths::U32).then(Box::default),
-            u64: widths.contains(TileScratchWidths::U64).then(Box::default),
-        }
-    }
-
-    /// Returns the unfloored heap bytes currently allocated by all scratch
-    /// buffers.
+    /// Returns the unfloored heap bytes currently allocated by all lazily
+    /// materialized scratch buffers.
     #[must_use]
     fn raw_allocated_bytes(&self) -> usize {
-        let mut bits = 0_u8;
+        let mut bytes = 0_usize;
         if self.i8.is_some() {
-            bits |= TileScratchWidths::I8;
+            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<i8>>());
         }
         if self.i16.is_some() {
-            bits |= TileScratchWidths::I16;
+            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<i16>>());
         }
         if self.i32.is_some() {
-            bits |= TileScratchWidths::I32;
+            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<i32>>());
         }
         if self.i64.is_some() {
-            bits |= TileScratchWidths::I64;
+            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<i64>>());
         }
         if self.u8.is_some() {
-            bits |= TileScratchWidths::U8;
+            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u8>>());
         }
         if self.u16.is_some() {
-            bits |= TileScratchWidths::U16;
+            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u16>>());
         }
         if self.u32.is_some() {
-            bits |= TileScratchWidths::U32;
+            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u32>>());
         }
         if self.u64.is_some() {
-            bits |= TileScratchWidths::U64;
+            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u64>>());
         }
-        TileScratchWidths(bits).raw_bytes()
+        bytes
     }
 
     /// Returns the total heap bytes currently allocated by all scratch buffers
@@ -588,6 +478,12 @@ pub(crate) fn consume_scan_batch(
                 if agg_indices.is_empty() {
                     continue;
                 }
+                debug_assert!(
+                    agg_indices
+                        .iter()
+                        .all(|&idx| spec.aggs[idx].input_type().is_some()),
+                    "column-bound scalar aggregates must declare an input_type"
+                );
                 let mut live_bytes = scan_ctx
                     .scratch
                     .reserved_bytes()
@@ -1487,10 +1383,12 @@ mod tests {
     fn zero_copy_borrowed_primitive_skips_scratch_and_preserves_mixed_validity_and_slices() {
         use std::sync::Arc;
 
+        use arrow::datatypes::DataType;
         use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
         use vortex::array::arrays::BoolArray;
 
         use crate::oracle::fused::aggregate::ScalarAggState;
+        use crate::oracle::fused::spec::ScalarAggKind;
         use crate::oracle::fused::test_support::PeakTrackingPool;
 
         let vx_session = oracle_vortex_session();

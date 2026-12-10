@@ -1199,7 +1199,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         }
 
         apply_distinct_chunks(&mut table, distinct_chunks, ctx, &mut tracked, 0)?;
-        let out = table.drain_groups();
+        let out = table.try_drain_groups(&mut tracked, 0, ctx.cancel)?;
         drop(table);
         tracked.sync_exact(merged_groups_bytes(&out))?;
         return Ok(MergedPartition {
@@ -1341,7 +1341,11 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                             &mut w_tracked,
                                             local_groups_bytes,
                                         )?;
-                                        let drained = table.drain_groups();
+                                        let drained = table.try_drain_groups(
+                                            &mut w_tracked,
+                                            local_groups_bytes,
+                                            sub_ctx.cancel,
+                                        )?;
                                         local_groups_bytes = local_groups_bytes
                                             .saturating_add(merged_groups_bytes(&drained));
                                         local_groups.extend(drained);
@@ -1458,7 +1462,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             &mut tracked,
             base_bytes,
         )?;
-        let drained = table.drain_groups();
+        let drained = table.try_drain_groups(&mut tracked, base_bytes, scattered_ctx.cancel)?;
         all_groups_bytes = all_groups_bytes.saturating_add(merged_groups_bytes(&drained));
         all_groups.extend(drained);
         remaining_bucket_bytes = remaining_bucket_bytes.saturating_sub(bucket_bytes);

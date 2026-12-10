@@ -3968,26 +3968,6 @@ fn collect_cacheable_vortex_leaves(
         });
         return true;
     }
-    if let Some(topk) = any.downcast_ref::<vortex_engine::VortexTopKScanExec>() {
-        let source = topk.phase1_vortex_source();
-        if source
-            .predicate()
-            .is_some_and(physical_expr_has_dynamic_filter)
-        {
-            return false;
-        }
-        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
-            return false;
-        };
-        let (pruned_stats, pruned_bloom) =
-            extract_pre_pruned_metrics(topk.file_scan_config().file_source().metrics());
-        leaves.push(planner::CachedVortexLeaf {
-            cache_writes,
-            pruned_stats,
-            pruned_bloom,
-        });
-        return true;
-    }
     if let Some(exec) = any.downcast_ref::<datafusion::datasource::source::DataSourceExec>()
         && let Some(config) = (exec.data_source().as_ref() as &dyn std::any::Any)
             .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>(
@@ -4180,29 +4160,6 @@ fn restore_cached_physical_plan(
                 );
                 restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
                 return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
-            }
-            if let Some(topk) = any.downcast_ref::<vortex_engine::VortexTopKScanExec>() {
-                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "cached physical plan vortex leaf count mismatch".to_owned(),
-                    )
-                })?;
-                leaf_index += 1;
-                let rebound = topk.rebind_vortex_sources(|src| {
-                    let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
-                        src,
-                        storage,
-                        tenant,
-                        leaf.cache_writes,
-                    );
-                    restore_pre_pruned_metrics(
-                        bound.as_ref(),
-                        leaf.pruned_stats,
-                        leaf.pruned_bloom,
-                    );
-                    bound
-                });
-                return Ok(Transformed::yes(rebound));
             }
             if let Some(exec) = any.downcast_ref::<datafusion::datasource::source::DataSourceExec>()
                 && let Some(config) = (exec.data_source().as_ref() as &dyn std::any::Any)

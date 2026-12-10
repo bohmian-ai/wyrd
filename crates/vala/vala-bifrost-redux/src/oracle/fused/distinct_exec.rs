@@ -1082,6 +1082,40 @@ impl PreparedDistinctCol {
         }
     }
 
+    /// Pre-materializes the reusable [`PrimitiveTileScratch`] slot in `scratch`
+    /// for prepared columns once per span (already pre-admitted against
+    /// `scratch_res`) so the per-tile [`Self::decode_tile`] hot loop performs
+    /// zero heap allocations.
+    fn ensure_scratch(&self, scratch: &mut ColTileScratch) {
+        match self {
+            Self::I8(_) => {
+                let _ = scratch.i8.get_or_insert_with(Box::default);
+            }
+            Self::I16(_) => {
+                let _ = scratch.i16.get_or_insert_with(Box::default);
+            }
+            Self::I32(_) => {
+                let _ = scratch.i32.get_or_insert_with(Box::default);
+            }
+            Self::I64(_) => {
+                let _ = scratch.i64.get_or_insert_with(Box::default);
+            }
+            Self::U8(_) | Self::DictFlatU8 { .. } => {
+                let _ = scratch.u8.get_or_insert_with(Box::default);
+            }
+            Self::U16(_) | Self::DictFlatU16 { .. } => {
+                let _ = scratch.u16.get_or_insert_with(Box::default);
+            }
+            Self::U32(_) | Self::DictFlatU32 { .. } => {
+                let _ = scratch.u32.get_or_insert_with(Box::default);
+            }
+            Self::U64(_) => {
+                let _ = scratch.u64.get_or_insert_with(Box::default);
+            }
+            Self::ArrowFallback { .. } => {}
+        }
+    }
+
     /// Decodes `tile_start..tile_start + tile_len` into a borrowed
     /// [`TileColumn`] using `scratch`.
     ///
@@ -1887,6 +1921,10 @@ fn consume_distinct_scan_batch(
                         reserve_high_water(scratch_res, post_chunk_scratch)?;
                     }
 
+                    for ((_, prep), scratch) in prepared_cols.iter().zip(col_scratches.iter_mut()) {
+                        prep.ensure_scratch(scratch);
+                    }
+
                     let mut tile_start = chunk_start;
                     while tile_start < chunk_end {
                         if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -1897,6 +1935,28 @@ fn consume_distinct_scan_batch(
                             for ((col_idx, prep), scratch) in
                                 prepared_cols.iter().zip(col_scratches.iter_mut())
                             {
+                                #[cfg(test)]
+                                let tc =
+                                    if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
+                                        prep.decode_tile(
+                                            tile_start,
+                                            tile_len,
+                                            chunk_start,
+                                            scratch,
+                                            ancestor_mask.as_ref(),
+                                        )?
+                                    } else {
+                                        super::test_support::run_in_worker_hot_loop_scope(|| {
+                                            prep.decode_tile(
+                                                tile_start,
+                                                tile_len,
+                                                chunk_start,
+                                                scratch,
+                                                ancestor_mask.as_ref(),
+                                            )
+                                        })?
+                                    };
+                                #[cfg(not(test))]
                                 let tc = prep.decode_tile(
                                     tile_start,
                                     tile_len,

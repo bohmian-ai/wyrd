@@ -1653,7 +1653,7 @@ impl<'a, K: MergeGroupKey> BoundedTopKHeap<'a, K> {
     }
 
     /// Consumes this heap and returns all retained `<= limit + offset` groups
-    /// in exact SQL output order, polling `cancel` every 4,096 extractions.
+    /// in exact SQL output order, polling `cancel` every 4,096 pops and swaps.
     ///
     /// # Errors
     ///
@@ -1671,8 +1671,16 @@ impl<'a, K: MergeGroupKey> BoundedTopKHeap<'a, K> {
             out.push(entry.group);
             i += 1;
         }
-        // `BinaryHeap` pops worst-to-best; reverse into exact SQL output order.
-        out.reverse();
+        // `BinaryHeap` pops worst-to-best; reverse in-place with bounded
+        // cancellation polling into exact SQL output order.
+        let len = out.len();
+        let half = len / 2;
+        for s in 0..half {
+            if s.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            out.swap(s, len - 1 - s);
+        }
         Ok(out)
     }
 
@@ -1689,12 +1697,19 @@ impl<'a, K: MergeGroupKey> BoundedTopKHeap<'a, K> {
     ) -> DataFusionResult<Vec<MergedGroup<K>>> {
         let offset = self.spec.offset;
         let limit = self.spec.limit;
-        Ok(self
-            .try_into_sorted_groups(cancel)?
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .collect())
+        let sorted = self.try_into_sorted_groups(cancel)?;
+        let out_len = sorted.len().saturating_sub(offset).min(limit);
+        let mut out = Vec::with_capacity(out_len);
+        let end = offset.saturating_add(limit);
+        for (i, g) in sorted.into_iter().enumerate() {
+            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            if i >= offset && i < end {
+                out.push(g);
+            }
+        }
+        Ok(out)
     }
 }
 

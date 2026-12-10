@@ -1,18 +1,51 @@
-//! Shared context-accounting data types and provider-native compaction results.
+//! Shared context-accounting data types, request token bounds, and
+//! provider-native compaction results.
 //!
 //! Policy decisions (budget thresholds, compaction triggers, headroom, and
-//! recounting) belong in `skald-agent`. This module defines only the normalized
-//! accounting atoms, explicit unsupported-accounting errors, and native
-//! compaction continuation carriers shared across Skald crates.
+//! recounting) belong in `skald-agent`. This module supplies only the
+//! normalized accounting atoms, model/representation-specific request input
+//! token calculation, reserved-output extraction, explicit unsupported
+//! accounting errors, and native compaction continuation carriers.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::message::MessageNum;
+use crate::request::ProviderRequest;
+use crate::wire::anthropic_messages::{
+    AnthropicContentBlock, AnthropicDocumentSource, AnthropicImageSource, AnthropicMessagesRequest,
+    AnthropicOutputFormat, AnthropicSystem, AnthropicSystemBlock, AnthropicToolResultContent,
+};
 use crate::wire::common::TokenUsage;
+use crate::wire::google_generate::{
+    GoogleContent, GoogleGenerateContentRequest, GooglePart, GoogleTool,
+};
+use crate::wire::openai_chat::{
+    OpenAiChatRequest, OpenAiChatToolChoice, OpenAiContentPart, OpenAiCustomToolFormat,
+    OpenAiMessageContent, OpenAiResponseFormat, OpenAiTool,
+};
+use crate::wire::openai_responses::{
+    OpenAiFunctionCallOutput, OpenAiReasoningSummaryPart, OpenAiResponseContentPart,
+    OpenAiResponseItem, OpenAiResponsesCustomToolFormat, OpenAiResponsesRequest,
+    OpenAiResponsesTool, OpenAiResponsesToolChoice, OpenAiTextResponseFormat,
+};
 
 /// Default reserved output-token budget used when a supported request dialect
 /// leaves its max-output field unset.
 pub const DEFAULT_RESERVED_OUTPUT_TOKENS: u64 = 4096;
+
+/// OpenAI low-detail image token cost (`detail: "low"`).
+pub const OPENAI_IMAGE_LOW_DETAIL_TOKENS: u64 = 85;
+
+/// Conservative high-detail image token ceiling for OpenAI Chat and Responses
+/// (85 base + up to 16 × 170 tile tokens), used whenever `detail` is not `"low"`.
+pub const OPENAI_IMAGE_CONSERVATIVE_TOKENS: u64 = 2805;
+
+/// Conservative image token ceiling for Anthropic Messages (1.15 MP / 750 rounded up).
+pub const ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS: u64 = 1600;
+
+/// Conservative tiled image token ceiling for Gemini and Vertex GenerateContent.
+pub const GEMINI_IMAGE_CONSERVATIVE_TOKENS: u64 = 2048;
 
 /// Method used to compute the input-token cost of a prepared provider request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -118,19 +151,918 @@ pub struct NativeCompactionResult {
     pub usage: Option<TokenUsage>,
 }
 
+/// Calculates the conservative input-token bound of a final prepared
+/// [`ProviderRequest`] across the four supported conversational Agent loop
+/// dialects (`OpenAiChatCompletion`, `OpenAiResponses`, `AnthropicMessage`, and
+/// `GeminiGenerateContent`).
+///
+/// Accounts for rendered instructions/system prompts, full message/item history
+/// (including tool calls, tool results, inspected-schema results, reasoning, and
+/// compaction items), exposed tool definitions and JSON schemas, explicit
+/// provider-specific multimodal image bounds, and response schemas.
+///
+/// # Errors
+///
+/// Returns [`ContextAccountingError::Unsupported`] for non-conversational or raw
+/// dialects (`RawV1`, `OpenAiEmbeddings`, `GoogleBatchEmbed`, `VertexPredict`,
+/// `JevSystemOne`, `GeminiDecisions`) and for media/content shapes whose token
+/// cost cannot be bounded locally (such as audio, opaque files, remote `file_id`
+/// references, or binary documents).
+pub fn calculate_request_input_tokens(
+    request: &ProviderRequest,
+) -> Result<InputTokenCount, ContextAccountingError> {
+    let input_tokens = match request {
+        ProviderRequest::OpenAiChatCompletion(req) => count_openai_chat_input(req)?,
+        ProviderRequest::OpenAiResponses(req) => count_openai_responses_input(req)?,
+        ProviderRequest::AnthropicMessage(req) => count_anthropic_input(req)?,
+        ProviderRequest::GeminiGenerateContent(req) => count_google_input(req)?,
+        other => {
+            return Err(ContextAccountingError::unsupported(
+                request_dialect_label(other),
+                "context accounting is only supported for conversational Agent loop dialects",
+            ));
+        }
+    };
+    Ok(InputTokenCount {
+        input_tokens,
+        accounting_method: AccountingMethod::Conservative,
+    })
+}
+
+/// Extracts the reserved output-token budget from a supported prepared
+/// [`ProviderRequest`], falling back to [`DEFAULT_RESERVED_OUTPUT_TOKENS`] when
+/// the dialect's max-output field is unset.
+///
+/// # Errors
+///
+/// Returns [`ContextAccountingError::Unsupported`] for dialects that do not
+/// support conversational Agent context accounting.
+pub fn extract_reserved_output_tokens(
+    request: &ProviderRequest,
+) -> Result<u64, ContextAccountingError> {
+    match request {
+        ProviderRequest::OpenAiChatCompletion(req) => Ok(req
+            .settings
+            .max_completion_tokens
+            .or(req.settings.max_tokens)
+            .map_or(DEFAULT_RESERVED_OUTPUT_TOKENS, u64::from)),
+        ProviderRequest::OpenAiResponses(req) => Ok(req
+            .settings
+            .max_output_tokens
+            .map_or(DEFAULT_RESERVED_OUTPUT_TOKENS, u64::from)),
+        ProviderRequest::AnthropicMessage(req) => Ok(u64::from(req.settings.max_tokens)),
+        ProviderRequest::GeminiGenerateContent(req) => Ok(req
+            .settings
+            .generation_config
+            .as_ref()
+            .and_then(|cfg| cfg.max_output_tokens)
+            .map_or(DEFAULT_RESERVED_OUTPUT_TOKENS, u64::from)),
+        other => Err(ContextAccountingError::unsupported(
+            request_dialect_label(other),
+            "reserved output extraction is only supported for conversational Agent loop dialects",
+        )),
+    }
+}
+
+/// Computes the normalized [`ContextUsage`] for a prepared [`ProviderRequest`]
+/// by combining [`calculate_request_input_tokens`] and
+/// [`extract_reserved_output_tokens`].
+///
+/// # Errors
+///
+/// Returns [`ContextAccountingError::Unsupported`] when the request dialect or
+/// any of its media/content parts cannot be bounded locally.
+pub fn calculate_request_context_usage(
+    request: &ProviderRequest,
+) -> Result<ContextUsage, ContextAccountingError> {
+    let input = calculate_request_input_tokens(request)?;
+    let reserved_output_tokens = extract_reserved_output_tokens(request)?;
+    Ok(ContextUsage::new(input, reserved_output_tokens))
+}
+
+/// Stable dialect label for diagnostics and unsupported-accounting errors.
+#[must_use]
+pub const fn request_dialect_label(request: &ProviderRequest) -> &'static str {
+    match request {
+        ProviderRequest::OpenAiChatCompletion(_) => "open_ai_chat_completion",
+        ProviderRequest::OpenAiResponses(_) => "open_ai_responses",
+        ProviderRequest::OpenAiEmbeddings(_) => "open_ai_embeddings",
+        ProviderRequest::AnthropicMessage(_) => "anthropic_message",
+        ProviderRequest::GeminiGenerateContent(_) => "gemini_generate_content",
+        ProviderRequest::GoogleBatchEmbed(_) => "google_batch_embed",
+        ProviderRequest::VertexPredict(_) => "vertex_predict",
+        ProviderRequest::JevSystemOne(_) => "jev_system_one",
+        ProviderRequest::GeminiDecisions(_) => "gemini_decisions",
+        ProviderRequest::RawV1 { .. } => "raw_v1",
+    }
+}
+
+/// Explicit conservative token bound for UTF-8 text across BPE and
+/// SentencePiece tokenizers: `ceil(ascii_bytes / 3) + ceil(non_ascii_bytes / 2)`.
+///
+/// Never used for raw image bytes, base64 image data, or image URLs.
+fn conservative_text_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let ascii_bytes = text.bytes().filter(u8::is_ascii).count() as u64;
+    let non_ascii_bytes = (text.len() as u64).saturating_sub(ascii_bytes);
+    ascii_bytes
+        .div_ceil(3)
+        .saturating_add(non_ascii_bytes.div_ceil(2))
+}
+
+/// Conservative token bound for opaque encrypted continuation blobs (such as
+/// OpenAI Responses `compaction` or `reasoning` `encrypted_content`).
+fn conservative_opaque_blob_tokens(blob: &str) -> u64 {
+    if blob.is_empty() {
+        return 0;
+    }
+    (blob.len() as u64).div_ceil(4)
+}
+
+/// Conservative token bound for a JSON value, walked directly without
+/// serializing into a temporary string.
+fn conservative_json_tokens(value: &Value) -> u64 {
+    match value {
+        Value::Null | Value::Bool(_) => 1,
+        Value::Number(num) => {
+            if num.is_u64() || num.is_i64() {
+                2
+            } else {
+                4
+            }
+        }
+        Value::String(text) => conservative_text_tokens(text).saturating_add(1),
+        Value::Array(items) => items.iter().fold(2u64, |acc, item| {
+            acc.saturating_add(conservative_json_tokens(item))
+                .saturating_add(1)
+        }),
+        Value::Object(map) => conservative_json_map_tokens(map),
+    }
+}
+
+/// Conservative token bound for a JSON object map.
+fn conservative_json_map_tokens(map: &Map<String, Value>) -> u64 {
+    map.iter().fold(2u64, |acc, (key, value)| {
+        acc.saturating_add(conservative_text_tokens(key))
+            .saturating_add(conservative_json_tokens(value))
+            .saturating_add(2)
+    })
+}
+
+/// Provider-specific conservative image token bound for OpenAI Chat and Responses.
+fn openai_image_tokens(detail: Option<&str>) -> u64 {
+    if detail.is_some_and(|d| d.eq_ignore_ascii_case("low")) {
+        OPENAI_IMAGE_LOW_DETAIL_TOKENS
+    } else {
+        OPENAI_IMAGE_CONSERVATIVE_TOKENS
+    }
+}
+
+/// Whether `mime_type` names an image media type (`image/*`).
+fn is_image_mime_type(mime_type: &str) -> bool {
+    mime_type
+        .trim()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+}
+
+fn count_openai_chat_input(request: &OpenAiChatRequest) -> Result<u64, ContextAccountingError> {
+    const DIALECT: &str = "open_ai_chat_completion";
+    let mut total: u64 = 3; // assistant reply priming
+
+    for message in &request.messages {
+        total = total
+            .saturating_add(4)
+            .saturating_add(conservative_text_tokens(&message.role));
+        if let Some(name) = &message.name {
+            total = total
+                .saturating_add(1)
+                .saturating_add(conservative_text_tokens(name));
+        }
+        if let Some(tool_call_id) = &message.tool_call_id {
+            total = total
+                .saturating_add(1)
+                .saturating_add(conservative_text_tokens(tool_call_id));
+        }
+        if let Some(refusal) = &message.refusal {
+            total = total.saturating_add(conservative_text_tokens(refusal));
+        }
+        if message.audio.is_some() {
+            return Err(ContextAccountingError::unsupported(
+                DIALECT,
+                "message audio payloads cannot be bounded locally without duration metadata",
+            ));
+        }
+        if let Some(content) = &message.content {
+            match content {
+                OpenAiMessageContent::Text(text) => {
+                    total = total.saturating_add(conservative_text_tokens(text));
+                }
+                OpenAiMessageContent::Parts(parts) => {
+                    for part in parts {
+                        match part {
+                            OpenAiContentPart::Text { text } => {
+                                total = total.saturating_add(conservative_text_tokens(text));
+                            }
+                            OpenAiContentPart::ImageUrl { image_url } => {
+                                total = total.saturating_add(openai_image_tokens(
+                                    image_url.detail.as_deref(),
+                                ));
+                            }
+                            OpenAiContentPart::InputAudio { .. } => {
+                                return Err(ContextAccountingError::unsupported(
+                                    DIALECT,
+                                    "input_audio parts cannot be bounded locally without duration metadata",
+                                ));
+                            }
+                            OpenAiContentPart::File { .. } => {
+                                return Err(ContextAccountingError::unsupported(
+                                    DIALECT,
+                                    "file parts cannot be bounded locally without provider token counting",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(tool_calls) = &message.tool_calls {
+            for call in tool_calls {
+                total = total
+                    .saturating_add(6)
+                    .saturating_add(conservative_text_tokens(&call.id))
+                    .saturating_add(conservative_text_tokens(&call.kind))
+                    .saturating_add(conservative_text_tokens(&call.function.name))
+                    .saturating_add(conservative_text_tokens(&call.function.arguments));
+            }
+        }
+        for annotation in &message.annotations {
+            total = total
+                .saturating_add(2)
+                .saturating_add(conservative_text_tokens(&annotation.url_citation.url))
+                .saturating_add(conservative_text_tokens(&annotation.url_citation.title));
+        }
+    }
+
+    if let Some(tools) = &request.tools
+        && !tools.is_empty()
+    {
+        total = total.saturating_add(8);
+        for tool in tools {
+            match tool {
+                OpenAiTool::Function { function } => {
+                    total = total
+                        .saturating_add(8)
+                        .saturating_add(conservative_text_tokens(&function.name));
+                    if let Some(desc) = &function.description {
+                        total = total.saturating_add(conservative_text_tokens(desc));
+                    }
+                    if let Some(params) = &function.parameters {
+                        total = total.saturating_add(conservative_json_map_tokens(params));
+                    }
+                }
+                OpenAiTool::Custom { custom } => {
+                    total = total
+                        .saturating_add(8)
+                        .saturating_add(conservative_text_tokens(&custom.name));
+                    if let Some(desc) = &custom.description {
+                        total = total.saturating_add(conservative_text_tokens(desc));
+                    }
+                    if let Some(OpenAiCustomToolFormat::Grammar { grammar }) = &custom.format {
+                        total = total
+                            .saturating_add(4)
+                            .saturating_add(conservative_text_tokens(&grammar.definition));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(choice) = &request.tool_choice {
+        total = total.saturating_add(4);
+        match choice {
+            OpenAiChatToolChoice::Mode(_) => {
+                total = total.saturating_add(1);
+            }
+            OpenAiChatToolChoice::Function(named) => {
+                total = total.saturating_add(conservative_text_tokens(&named.function.name));
+            }
+            OpenAiChatToolChoice::Custom(named) => {
+                total = total.saturating_add(conservative_text_tokens(&named.custom.name));
+            }
+            OpenAiChatToolChoice::Allowed(allowed) => {
+                for tool in &allowed.allowed_tools.tools {
+                    total = total.saturating_add(conservative_json_map_tokens(tool));
+                }
+            }
+        }
+    }
+
+    if let Some(response_format) = &request.response_format {
+        match response_format {
+            OpenAiResponseFormat::Text => {}
+            OpenAiResponseFormat::JsonObject => {
+                total = total.saturating_add(4);
+            }
+            OpenAiResponseFormat::JsonSchema { json_schema } => {
+                total = total
+                    .saturating_add(8)
+                    .saturating_add(conservative_text_tokens(&json_schema.name));
+                if let Some(desc) = &json_schema.description {
+                    total = total.saturating_add(conservative_text_tokens(desc));
+                }
+                if let Some(schema) = &json_schema.schema {
+                    total = total.saturating_add(conservative_json_map_tokens(schema));
+                }
+            }
+        }
+    }
+
+    Ok(total)
+}
+
+fn count_openai_responses_parts(
+    parts: &[OpenAiResponseContentPart],
+) -> Result<u64, ContextAccountingError> {
+    const DIALECT: &str = "open_ai_responses";
+    let mut total: u64 = 0;
+    for part in parts {
+        match part {
+            OpenAiResponseContentPart::InputText { text }
+            | OpenAiResponseContentPart::OutputText { text } => {
+                total = total.saturating_add(conservative_text_tokens(text));
+            }
+            OpenAiResponseContentPart::InputImage { detail, .. } => {
+                total = total.saturating_add(openai_image_tokens(detail.as_deref()));
+            }
+            OpenAiResponseContentPart::InputFile { .. } => {
+                return Err(ContextAccountingError::unsupported(
+                    DIALECT,
+                    "input_file content parts cannot be bounded locally without provider token counting",
+                ));
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn count_openai_responses_input(
+    request: &OpenAiResponsesRequest,
+) -> Result<u64, ContextAccountingError> {
+    const DIALECT: &str = "open_ai_responses";
+    let mut total: u64 = 3; // assistant reply priming
+
+    if let Some(instructions) = &request.instructions {
+        total = total
+            .saturating_add(4)
+            .saturating_add(conservative_text_tokens(instructions));
+    }
+
+    for item in request.input.items().iter() {
+        match item {
+            OpenAiResponseItem::Message { role, content } => {
+                total = total
+                    .saturating_add(4)
+                    .saturating_add(conservative_text_tokens(role))
+                    .saturating_add(count_openai_responses_parts(content)?);
+            }
+            OpenAiResponseItem::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                total = total
+                    .saturating_add(6)
+                    .saturating_add(conservative_text_tokens(call_id))
+                    .saturating_add(conservative_text_tokens(name))
+                    .saturating_add(conservative_text_tokens(arguments));
+            }
+            OpenAiResponseItem::FunctionCallOutput { call_id, output } => {
+                total = total
+                    .saturating_add(6)
+                    .saturating_add(conservative_text_tokens(call_id));
+                match output {
+                    OpenAiFunctionCallOutput::Text(text) => {
+                        total = total.saturating_add(conservative_text_tokens(text));
+                    }
+                    OpenAiFunctionCallOutput::Parts(parts) => {
+                        total = total.saturating_add(count_openai_responses_parts(parts)?);
+                    }
+                }
+            }
+            OpenAiResponseItem::Reasoning {
+                id,
+                summary,
+                encrypted_content,
+            } => {
+                total = total.saturating_add(4);
+                if let Some(id) = id {
+                    total = total.saturating_add(conservative_text_tokens(id));
+                }
+                for part in summary {
+                    match part {
+                        OpenAiReasoningSummaryPart::SummaryText { text } => {
+                            total = total.saturating_add(conservative_text_tokens(text));
+                        }
+                    }
+                }
+                if let Some(enc) = encrypted_content {
+                    total = total.saturating_add(conservative_opaque_blob_tokens(enc));
+                }
+            }
+            OpenAiResponseItem::Compaction {
+                id,
+                encrypted_content,
+            } => {
+                total = total
+                    .saturating_add(4)
+                    .saturating_add(conservative_opaque_blob_tokens(encrypted_content));
+                if let Some(id) = id {
+                    total = total.saturating_add(conservative_text_tokens(id));
+                }
+            }
+            OpenAiResponseItem::InputImage { detail, .. } => {
+                total = total.saturating_add(openai_image_tokens(detail.as_deref()));
+            }
+            OpenAiResponseItem::InputFile { .. } => {
+                return Err(ContextAccountingError::unsupported(
+                    DIALECT,
+                    "input_file items cannot be bounded locally without provider token counting",
+                ));
+            }
+        }
+    }
+
+    if let Some(tools) = &request.tools
+        && !tools.is_empty()
+    {
+        total = total.saturating_add(8);
+        for tool in tools {
+            match tool {
+                OpenAiResponsesTool::Function {
+                    name,
+                    description,
+                    parameters,
+                    ..
+                } => {
+                    total = total
+                        .saturating_add(8)
+                        .saturating_add(conservative_text_tokens(name));
+                    if let Some(desc) = description {
+                        total = total.saturating_add(conservative_text_tokens(desc));
+                    }
+                    if let Some(params) = parameters {
+                        total = total.saturating_add(conservative_json_map_tokens(params));
+                    }
+                }
+                OpenAiResponsesTool::Custom {
+                    name,
+                    description,
+                    format,
+                } => {
+                    total = total
+                        .saturating_add(8)
+                        .saturating_add(conservative_text_tokens(name));
+                    if let Some(desc) = description {
+                        total = total.saturating_add(conservative_text_tokens(desc));
+                    }
+                    if let Some(OpenAiResponsesCustomToolFormat::Grammar { grammar }) = format {
+                        total = total
+                            .saturating_add(4)
+                            .saturating_add(conservative_text_tokens(&grammar.definition));
+                    }
+                }
+                OpenAiResponsesTool::WebSearchPreview {}
+                | OpenAiResponsesTool::CodeInterpreter {}
+                | OpenAiResponsesTool::ImageGeneration {} => {
+                    total = total.saturating_add(32);
+                }
+                OpenAiResponsesTool::FileSearch { vector_store_ids } => {
+                    total = total.saturating_add(32);
+                    for id in vector_store_ids {
+                        total = total.saturating_add(conservative_text_tokens(id));
+                    }
+                }
+                OpenAiResponsesTool::Mcp {
+                    server_label,
+                    server_url,
+                    allowed_tools,
+                } => {
+                    total = total
+                        .saturating_add(32)
+                        .saturating_add(conservative_text_tokens(server_label))
+                        .saturating_add(conservative_text_tokens(server_url));
+                    if let Some(allowed) = allowed_tools {
+                        for name in allowed {
+                            total = total.saturating_add(conservative_text_tokens(name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(choice) = &request.tool_choice {
+        total = total.saturating_add(4);
+        match choice {
+            OpenAiResponsesToolChoice::Mode(_)
+            | OpenAiResponsesToolChoice::Hosted(_)
+            | OpenAiResponsesToolChoice::ApplyPatch(_)
+            | OpenAiResponsesToolChoice::Shell(_) => {
+                total = total.saturating_add(2);
+            }
+            OpenAiResponsesToolChoice::Function(func) => {
+                total = total.saturating_add(conservative_text_tokens(&func.name));
+            }
+            OpenAiResponsesToolChoice::Custom(custom) => {
+                total = total.saturating_add(conservative_text_tokens(&custom.name));
+            }
+            OpenAiResponsesToolChoice::Mcp(mcp) => {
+                total = total.saturating_add(conservative_text_tokens(&mcp.server_label));
+                if let Some(name) = &mcp.name {
+                    total = total.saturating_add(conservative_text_tokens(name));
+                }
+            }
+            OpenAiResponsesToolChoice::Allowed(allowed) => {
+                for tool in &allowed.tools {
+                    total = total.saturating_add(conservative_json_map_tokens(tool));
+                }
+            }
+        }
+    }
+
+    if let Some(text) = &request.text
+        && let Some(format) = &text.format
+    {
+        match format {
+            OpenAiTextResponseFormat::Text => {}
+            OpenAiTextResponseFormat::JsonObject => {
+                total = total.saturating_add(4);
+            }
+            OpenAiTextResponseFormat::JsonSchema {
+                name,
+                description,
+                schema,
+                ..
+            } => {
+                total = total
+                    .saturating_add(8)
+                    .saturating_add(conservative_text_tokens(name));
+                if let Some(desc) = description {
+                    total = total.saturating_add(conservative_text_tokens(desc));
+                }
+                if let Some(schema) = schema {
+                    total = total.saturating_add(conservative_json_map_tokens(schema));
+                }
+            }
+        }
+    }
+
+    Ok(total)
+}
+
+fn count_anthropic_blocks(
+    blocks: &[AnthropicContentBlock],
+) -> Result<u64, ContextAccountingError> {
+    const DIALECT: &str = "anthropic_message";
+    let mut total: u64 = 0;
+
+    for block in blocks {
+        match block {
+            AnthropicContentBlock::Text { text, .. } => {
+                total = total.saturating_add(conservative_text_tokens(text));
+            }
+            AnthropicContentBlock::Image { source, .. } => match source {
+                AnthropicImageSource::Base64 { .. } | AnthropicImageSource::Url { .. } => {
+                    total = total.saturating_add(ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS);
+                }
+                AnthropicImageSource::FileId { .. } => {
+                    return Err(ContextAccountingError::unsupported(
+                        DIALECT,
+                        "file_id image blocks cannot be bounded locally without provider token counting",
+                    ));
+                }
+            },
+            AnthropicContentBlock::Document {
+                source,
+                title,
+                context,
+                ..
+            } => {
+                total = total.saturating_add(4);
+                if let Some(title) = title {
+                    total = total.saturating_add(conservative_text_tokens(title));
+                }
+                if let Some(context) = context {
+                    total = total.saturating_add(conservative_text_tokens(context));
+                }
+                match source {
+                    AnthropicDocumentSource::Text { data, .. } => {
+                        total = total.saturating_add(conservative_text_tokens(data));
+                    }
+                    AnthropicDocumentSource::Content { content } => {
+                        total = total.saturating_add(count_anthropic_blocks(content)?);
+                    }
+                    AnthropicDocumentSource::Base64 { .. }
+                    | AnthropicDocumentSource::Url { .. }
+                    | AnthropicDocumentSource::FileId { .. } => {
+                        return Err(ContextAccountingError::unsupported(
+                            DIALECT,
+                            "binary or remote document blocks cannot be bounded locally without provider token counting",
+                        ));
+                    }
+                }
+            }
+            AnthropicContentBlock::Thinking { thinking, .. } => {
+                total = total
+                    .saturating_add(4)
+                    .saturating_add(conservative_text_tokens(thinking));
+            }
+            AnthropicContentBlock::RedactedThinking { data } => {
+                total = total
+                    .saturating_add(4)
+                    .saturating_add(conservative_opaque_blob_tokens(data));
+            }
+            AnthropicContentBlock::ToolUse { id, name, input } => {
+                total = total
+                    .saturating_add(6)
+                    .saturating_add(conservative_text_tokens(id))
+                    .saturating_add(conservative_text_tokens(name))
+                    .saturating_add(conservative_json_tokens(input));
+            }
+            AnthropicContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } => {
+                total = total
+                    .saturating_add(6)
+                    .saturating_add(conservative_text_tokens(tool_use_id));
+                match content {
+                    AnthropicToolResultContent::Text(text) => {
+                        total = total.saturating_add(conservative_text_tokens(text));
+                    }
+                    AnthropicToolResultContent::Blocks(nested) => {
+                        total = total.saturating_add(count_anthropic_blocks(nested)?);
+                    }
+                }
+            }
+            AnthropicContentBlock::Compaction {
+                content,
+                encrypted_content,
+            } => {
+                total = total.saturating_add(4);
+                if let Some(content) = content {
+                    total = total.saturating_add(conservative_text_tokens(content));
+                }
+                if let Some(enc) = encrypted_content {
+                    total = total.saturating_add(conservative_opaque_blob_tokens(enc));
+                }
+            }
+        }
+    }
+
+    Ok(total)
+}
+
+fn count_anthropic_input(request: &AnthropicMessagesRequest) -> Result<u64, ContextAccountingError> {
+    let mut total: u64 = 4;
+
+    if let Some(system) = &request.system {
+        total = total.saturating_add(4);
+        match system {
+            AnthropicSystem::Text(text) => {
+                total = total.saturating_add(conservative_text_tokens(text));
+            }
+            AnthropicSystem::Blocks(blocks) => {
+                for block in blocks {
+                    match block {
+                        AnthropicSystemBlock::Text { text, .. } => {
+                            total = total.saturating_add(conservative_text_tokens(text));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for message in &request.messages {
+        total = total
+            .saturating_add(4)
+            .saturating_add(conservative_text_tokens(&message.role))
+            .saturating_add(count_anthropic_blocks(&message.content)?);
+    }
+
+    if let Some(tools) = &request.tools
+        && !tools.is_empty()
+    {
+        total = total.saturating_add(8);
+        for tool in tools {
+            total = total
+                .saturating_add(8)
+                .saturating_add(conservative_text_tokens(&tool.name))
+                .saturating_add(conservative_json_tokens(&tool.input_schema));
+            if let Some(desc) = &tool.description {
+                total = total.saturating_add(conservative_text_tokens(desc));
+            }
+        }
+    }
+
+    if let Some(tool_choice) = &request.tool_choice {
+        total = total
+            .saturating_add(4)
+            .saturating_add(conservative_json_tokens(tool_choice));
+    }
+
+    if let Some(output_config) = &request.output_config {
+        match &output_config.format {
+            AnthropicOutputFormat::JsonSchema { schema } => {
+                total = total
+                    .saturating_add(8)
+                    .saturating_add(conservative_json_tokens(schema));
+            }
+        }
+    }
+
+    Ok(total)
+}
+
+fn count_google_content(content: &GoogleContent) -> Result<u64, ContextAccountingError> {
+    const DIALECT: &str = "gemini_generate_content";
+    let mut total = 4u64.saturating_add(conservative_text_tokens(&content.role));
+
+    for part in &content.parts {
+        match part {
+            GooglePart::Text { text } | GooglePart::Thought { text, .. } => {
+                total = total.saturating_add(conservative_text_tokens(text));
+            }
+            GooglePart::InlineData { inline_data } => {
+                if is_image_mime_type(&inline_data.mime_type) {
+                    total = total.saturating_add(GEMINI_IMAGE_CONSERVATIVE_TOKENS);
+                } else {
+                    return Err(ContextAccountingError::unsupported(
+                        DIALECT,
+                        format!(
+                            "inline_data with mime_type '{}' cannot be bounded locally",
+                            inline_data.mime_type
+                        ),
+                    ));
+                }
+            }
+            GooglePart::FileData { file_data } => {
+                if is_image_mime_type(&file_data.mime_type) {
+                    total = total.saturating_add(GEMINI_IMAGE_CONSERVATIVE_TOKENS);
+                } else {
+                    return Err(ContextAccountingError::unsupported(
+                        DIALECT,
+                        format!(
+                            "file_data with mime_type '{}' cannot be bounded locally",
+                            file_data.mime_type
+                        ),
+                    ));
+                }
+            }
+            GooglePart::FunctionCall { function_call, .. } => {
+                total = total
+                    .saturating_add(6)
+                    .saturating_add(conservative_text_tokens(&function_call.name))
+                    .saturating_add(conservative_json_tokens(&function_call.args));
+            }
+            GooglePart::FunctionResponse { function_response } => {
+                total = total
+                    .saturating_add(6)
+                    .saturating_add(conservative_text_tokens(&function_response.name))
+                    .saturating_add(conservative_json_tokens(&function_response.response));
+            }
+            GooglePart::ExecutableCode { executable_code } => {
+                total = total
+                    .saturating_add(6)
+                    .saturating_add(conservative_text_tokens(&executable_code.language))
+                    .saturating_add(conservative_text_tokens(&executable_code.code));
+            }
+            GooglePart::CodeExecutionResult {
+                code_execution_result,
+            } => {
+                total = total
+                    .saturating_add(6)
+                    .saturating_add(conservative_text_tokens(&code_execution_result.outcome))
+                    .saturating_add(conservative_text_tokens(&code_execution_result.output));
+            }
+        }
+    }
+
+    Ok(total)
+}
+
+fn count_google_tool(tool: &GoogleTool) -> u64 {
+    let mut total: u64 = 0;
+    if let Some(declarations) = &tool.function_declarations {
+        for decl in declarations {
+            total = total
+                .saturating_add(8)
+                .saturating_add(conservative_text_tokens(&decl.name));
+            if let Some(desc) = &decl.description {
+                total = total.saturating_add(conservative_text_tokens(desc));
+            }
+            if let Some(schema) = decl.parameter_schema() {
+                total = total.saturating_add(conservative_json_tokens(schema));
+            }
+        }
+    }
+    for extra in [
+        &tool.google_search,
+        &tool.google_search_retrieval,
+        &tool.code_execution,
+        &tool.url_context,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        total = total
+            .saturating_add(8)
+            .saturating_add(conservative_json_tokens(extra));
+    }
+    total
+}
+
+fn count_google_input(
+    request: &GoogleGenerateContentRequest,
+) -> Result<u64, ContextAccountingError> {
+    let mut total: u64 = 4;
+
+    if let Some(system_instruction) = &request.system_instruction {
+        total = total.saturating_add(count_google_content(system_instruction)?);
+    }
+
+    for content in &request.contents {
+        total = total.saturating_add(count_google_content(content)?);
+    }
+
+    if let Some(tools) = &request.tools
+        && !tools.is_empty()
+    {
+        total = total.saturating_add(8);
+        for tool in tools {
+            total = total.saturating_add(count_google_tool(tool));
+        }
+    }
+
+    if let Some(tool_config) = &request.tool_config {
+        total = total
+            .saturating_add(4)
+            .saturating_add(conservative_text_tokens(
+                &tool_config.function_calling_config.mode,
+            ));
+        if let Some(allowed) = &tool_config.function_calling_config.allowed_function_names {
+            for name in allowed {
+                total = total.saturating_add(conservative_text_tokens(name));
+            }
+        }
+    }
+
+    if let Some(gen_cfg) = &request.settings.generation_config {
+        if let Some(mime) = &gen_cfg.response_mime_type {
+            total = total.saturating_add(conservative_text_tokens(mime));
+        }
+        if let Some(schema) = &gen_cfg.response_schema {
+            total = total
+                .saturating_add(8)
+                .saturating_add(conservative_json_tokens(schema));
+        }
+        if let Some(schema) = &gen_cfg.response_json_schema {
+            total = total
+                .saturating_add(8)
+                .saturating_add(conservative_json_tokens(schema));
+        }
+    }
+
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::{
-        AccountingMethod, ContextAccountingError, ContextUsage, InputTokenCount,
-        NativeCompactionResult,
+        ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS, AccountingMethod, ContextAccountingError,
+        ContextUsage, DEFAULT_RESERVED_OUTPUT_TOKENS, GEMINI_IMAGE_CONSERVATIVE_TOKENS,
+        InputTokenCount, NativeCompactionResult, OPENAI_IMAGE_CONSERVATIVE_TOKENS,
+        OPENAI_IMAGE_LOW_DETAIL_TOKENS, calculate_request_context_usage,
+        calculate_request_input_tokens, extract_reserved_output_tokens,
     };
-    use crate::wire::anthropic_messages::AnthropicContentBlock;
+    use crate::common;
+    use crate::wire::anthropic_messages::{AnthropicContentBlock, AnthropicMessagesRequest};
+    use crate::wire::google_embeddings::GoogleBatchEmbedRequest;
+    use crate::wire::google_generate::GoogleGenerateContentRequest;
+    use crate::wire::openai_chat::OpenAiChatRequest;
+    use crate::wire::openai_embeddings::OpenAiEmbeddingsRequest;
     use crate::wire::openai_responses::{
         OpenAiResponseItem, OpenAiResponsesCompactRequest, OpenAiResponsesCompactResponse,
+        OpenAiResponsesRequest,
     };
-    use crate::{MessageNum, TokenUsage};
+    use crate::{MessageNum, ProviderName, ProviderRequest, TokenUsage};
 
     /// Accounting atoms serialize with `snake_case` methods and preserve totals.
     #[test]
@@ -252,5 +1184,353 @@ mod tests {
                 "encrypted_content": "enc-abc"
             })
         );
+    }
+
+    /// OpenAI Chat Completions accounts for system instructions, history, tool
+    /// calls/results, exposed tool schemas, image media bounds (not base64/URL
+    /// character counts), response schema, and `max_completion_tokens` / `max_tokens`.
+    #[test]
+    fn openai_chat_accounts_for_full_prepared_request_and_image_bounds() {
+        let base_req: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "Verify evidence carefully."},
+                {"role": "user", "content": "Inspect run A"}
+            ]
+        }))
+        .expect("base chat request decodes");
+        let base_usage = calculate_request_context_usage(&ProviderRequest::OpenAiChatCompletion(
+            base_req.clone(),
+        ))
+        .expect("base chat request accounts");
+        assert_eq!(base_usage.accounting_method, AccountingMethod::Conservative);
+        assert_eq!(
+            base_usage.reserved_output_tokens,
+            DEFAULT_RESERVED_OUTPUT_TOKENS
+        );
+
+        let full_req: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "max_completion_tokens": 1024,
+            "messages": [
+                {"role": "system", "content": "Verify evidence carefully."},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Inspect run A"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "high"}}
+                ]},
+                {"role": "assistant", "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "describe_tool", "arguments": "{\"tool\":\"read_artifact\"}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "{\"schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}"}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "describe_tool",
+                    "description": "Inspect one tool schema",
+                    "parameters": {"type": "object", "properties": {"tool": {"type": "string"}}}
+                }
+            }],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "verdict",
+                    "schema": {"type": "object", "properties": {"passed": {"type": "boolean"}}}
+                }
+            }
+        }))
+        .expect("full chat request decodes");
+
+        let full_usage = calculate_request_context_usage(&ProviderRequest::OpenAiChatCompletion(
+            full_req.clone(),
+        ))
+        .expect("full chat request accounts");
+        assert_eq!(full_usage.reserved_output_tokens, 1024);
+        assert!(
+            full_usage.input_tokens >= base_usage.input_tokens + OPENAI_IMAGE_CONSERVATIVE_TOKENS,
+            "high-detail image + tools + history + response schema must exceed base + image ceiling"
+        );
+
+        // Replacing a short URL with a huge base64 data URI must produce the exact
+        // same multimodal image bound (proving no character-based image guessing).
+        let mut base64_req = full_req.clone();
+        let huge_data_uri = format!("data:image/png;base64,{}", "A".repeat(40_000));
+        base64_req.messages[1].content = Some(
+            serde_json::from_value(json!([
+                {"type": "text", "text": "Inspect run A"},
+                {"type": "image_url", "image_url": {"url": huge_data_uri, "detail": "high"}}
+            ]))
+            .expect("parts decode"),
+        );
+        let base64_usage = calculate_request_context_usage(&ProviderRequest::OpenAiChatCompletion(
+            base64_req,
+        ))
+        .expect("base64 image request accounts");
+        assert_eq!(base64_usage.input_tokens, full_usage.input_tokens);
+
+        // Switching image detail to "low" reduces the image bound by (high - low).
+        let mut low_req = full_req;
+        low_req.messages[1].content = Some(
+            serde_json::from_value(json!([
+                {"type": "text", "text": "Inspect run A"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "low"}}
+            ]))
+            .expect("parts decode"),
+        );
+        let low_usage =
+            calculate_request_context_usage(&ProviderRequest::OpenAiChatCompletion(low_req))
+                .expect("low detail image request accounts");
+        assert_eq!(
+            full_usage.input_tokens - low_usage.input_tokens,
+            OPENAI_IMAGE_CONSERVATIVE_TOKENS - OPENAI_IMAGE_LOW_DETAIL_TOKENS
+        );
+    }
+
+    /// OpenAI Responses accounts for instructions, messages, function calls and
+    /// outputs, reasoning and compaction items, images, tools, response schema,
+    /// and `max_output_tokens`.
+    #[test]
+    fn openai_responses_accounts_for_full_request_including_compaction_items() {
+        let req: OpenAiResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "max_output_tokens": 2048,
+            "instructions": "Answer strictly from inspected evidence.",
+            "input": [
+                {"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque-state-blob"},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "Check chart"},
+                    {"type": "input_image", "image_url": "https://example.com/chart.png", "detail": "low"}
+                ]},
+                {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Examined chart."}], "encrypted_content": "enc-reason"},
+                {"type": "function_call", "call_id": "call_1", "name": "invoke_tool", "arguments": "{\"tool\":\"read_table\"}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_text", "text": "{\"rows\":[[1,2]]}"}]}
+            ],
+            "tools": [{"type": "function", "name": "invoke_tool", "description": "Invoke tool", "parameters": {"type": "object"}}],
+            "text": {"format": {"type": "json_schema", "name": "verdict", "schema": {"type": "object"}}}
+        }))
+        .expect("responses request decodes");
+
+        let usage = calculate_request_context_usage(&ProviderRequest::OpenAiResponses(req.clone()))
+            .expect("responses request accounts");
+        assert_eq!(usage.reserved_output_tokens, 2048);
+        assert_eq!(usage.accounting_method, AccountingMethod::Conservative);
+        assert!(usage.input_tokens > OPENAI_IMAGE_LOW_DETAIL_TOKENS);
+
+        // Removing tools and response schema must strictly reduce the input count.
+        let mut stripped = req;
+        stripped.tools = None;
+        stripped.text = None;
+        let stripped_usage =
+            calculate_request_context_usage(&ProviderRequest::OpenAiResponses(stripped))
+                .expect("stripped responses request accounts");
+        assert!(stripped_usage.input_tokens < usage.input_tokens);
+    }
+
+    /// Anthropic Messages accounts for system blocks, tool_use/tool_result,
+    /// compaction blocks, image bounds (independent of base64 size), tools,
+    /// output_config JSON schema, and required `max_tokens`.
+    #[test]
+    fn anthropic_messages_accounts_for_full_request_and_image_bounds() {
+        let req: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 768,
+            "system": [{"type": "text", "text": "Verify evidence strictly."}],
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "compaction", "content": "Prior findings for run A"},
+                    {"type": "tool_use", "id": "tu_1", "name": "read_artifact", "input": {"path": "plot.png"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": [
+                        {"type": "text", "text": "Artifact plot.png loaded"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+                    ]}
+                ]}
+            ],
+            "tools": [{"name": "read_artifact", "description": "Read artifact", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+            "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "properties": {"score": {"type": "number"}}}}}
+        }))
+        .expect("anthropic request decodes");
+
+        let usage =
+            calculate_request_context_usage(&ProviderRequest::AnthropicMessage(req.clone()))
+                .expect("anthropic request accounts");
+        assert_eq!(usage.reserved_output_tokens, 768);
+        assert!(usage.input_tokens > ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS);
+
+        // Enlarging the base64 payload must not alter the conservative image bound.
+        let mut larger_image = req;
+        larger_image.messages[1].content = vec![
+            serde_json::from_value(json!({
+                "type": "tool_result",
+                "tool_use_id": "tu_1",
+                "content": [
+                    {"type": "text", "text": "Artifact plot.png loaded"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "B".repeat(50_000)}}
+                ]
+            }))
+            .expect("tool_result decodes"),
+        ];
+        let larger_usage =
+            calculate_request_context_usage(&ProviderRequest::AnthropicMessage(larger_image))
+                .expect("larger base64 anthropic request accounts");
+        assert_eq!(larger_usage.input_tokens, usage.input_tokens);
+    }
+
+    /// Gemini / Vertex GenerateContent accounts for system_instruction,
+    /// contents, function_call/function_response, inline/file image bounds,
+    /// function declarations, response_json_schema, and `max_output_tokens`.
+    #[test]
+    fn gemini_generate_content_accounts_for_full_request_and_image_bounds() {
+        let req: GoogleGenerateContentRequest = serde_json::from_value(json!({
+            "system_instruction": {"parts": [{"text": "Verify evidence strictly."}]},
+            "contents": [
+                {"role": "user", "parts": [
+                    {"text": "Inspect run A"},
+                    {"inline_data": {"mime_type": "image/png", "data": "abcd"}}
+                ]},
+                {"role": "model", "parts": [
+                    {"function_call": {"name": "read_table", "args": {"page": 1}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"function_response": {"name": "read_table", "response": {"rows": [[1, 2]]}}}
+                ]}
+            ],
+            "tools": [{"function_declarations": [{
+                "name": "read_table",
+                "description": "Read one page of table rows",
+                "parameters_json_schema": {"type": "object", "properties": {"page": {"type": "integer"}}}
+            }]}],
+            "generation_config": {
+                "max_output_tokens": 512,
+                "response_mime_type": "application/json",
+                "response_json_schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+            }
+        }))
+        .expect("google request decodes");
+
+        let usage = calculate_request_context_usage(&ProviderRequest::GeminiGenerateContent(
+            req.clone(),
+        ))
+        .expect("google request accounts");
+        assert_eq!(usage.reserved_output_tokens, 512);
+        assert!(usage.input_tokens > GEMINI_IMAGE_CONSERVATIVE_TOKENS);
+
+        // Replacing inline image base64 with a much larger base64 string keeps
+        // the exact same multimodal image bound.
+        let mut larger = req;
+        larger.contents[0].parts[1] = serde_json::from_value(json!({
+            "inline_data": {"mime_type": "image/png", "data": "Z".repeat(60_000)}
+        }))
+        .expect("inline_data decodes");
+        let larger_usage =
+            calculate_request_context_usage(&ProviderRequest::GeminiGenerateContent(larger))
+                .expect("larger google image request accounts");
+        assert_eq!(larger_usage.input_tokens, usage.input_tokens);
+    }
+
+    /// Unsupported dialects fail explicitly with `ContextAccountingError::Unsupported`.
+    #[test]
+    fn unsupported_dialects_fail_explicitly() {
+        let embeddings: OpenAiEmbeddingsRequest =
+            serde_json::from_value(json!({"model": "text-embedding-3-small", "input": "hello"}))
+                .expect("embeddings decodes");
+        let google_embed: GoogleBatchEmbedRequest = serde_json::from_value(json!({
+            "requests": [{"model": "models/text-embedding-004", "content": {"parts": [{"text": "hi"}]}}]
+        }))
+        .expect("google batch embed decodes");
+
+        let unsupported = [
+            (
+                ProviderRequest::RawV1 {
+                    provider: ProviderName::OpenAi,
+                    body: json!({"prompt": "hi"}),
+                },
+                "raw_v1",
+            ),
+            (
+                ProviderRequest::OpenAiEmbeddings(embeddings),
+                "open_ai_embeddings",
+            ),
+            (
+                ProviderRequest::GoogleBatchEmbed(google_embed),
+                "google_batch_embed",
+            ),
+            (
+                ProviderRequest::VertexPredict(common::vertex_predict_request()),
+                "vertex_predict",
+            ),
+            (
+                ProviderRequest::JevSystemOne(common::jev_request()),
+                "jev_system_one",
+            ),
+            (
+                ProviderRequest::GeminiDecisions(common::google_decisions_request()),
+                "gemini_decisions",
+            ),
+        ];
+
+        for (request, expected_dialect) in unsupported {
+            let err = calculate_request_input_tokens(&request)
+                .expect_err("unsupported dialect must fail accounting");
+            assert!(
+                matches!(&err, ContextAccountingError::Unsupported { dialect, .. } if dialect == expected_dialect),
+                "unexpected error for {expected_dialect}: {err:?}"
+            );
+            assert!(extract_reserved_output_tokens(&request).is_err());
+        }
+    }
+
+    /// Media/content shapes that cannot establish a hard local bound fail
+    /// explicitly rather than falling back to character estimates.
+    #[test]
+    fn unsupported_media_shapes_fail_explicitly() {
+        let chat_audio: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "gpt-4o-audio-preview",
+            "messages": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+            ]}]
+        }))
+        .expect("chat audio decodes");
+        assert!(matches!(
+            calculate_request_input_tokens(&ProviderRequest::OpenAiChatCompletion(chat_audio)),
+            Err(ContextAccountingError::Unsupported { dialect, .. }) if dialect == "open_ai_chat_completion"
+        ));
+
+        let responses_file: OpenAiResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "input": [{"type": "input_file", "file_id": "file_123"}]
+        }))
+        .expect("responses file decodes");
+        assert!(matches!(
+            calculate_request_input_tokens(&ProviderRequest::OpenAiResponses(responses_file)),
+            Err(ContextAccountingError::Unsupported { dialect, .. }) if dialect == "open_ai_responses"
+        ));
+
+        let anthropic_pdf: AnthropicMessagesRequest = serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQ="}}
+            ]}]
+        }))
+        .expect("anthropic pdf decodes");
+        assert!(matches!(
+            calculate_request_input_tokens(&ProviderRequest::AnthropicMessage(anthropic_pdf)),
+            Err(ContextAccountingError::Unsupported { dialect, .. }) if dialect == "anthropic_message"
+        ));
+
+        let gemini_video: GoogleGenerateContentRequest = serde_json::from_value(json!({
+            "contents": [{"role": "user", "parts": [
+                {"file_data": {"mime_type": "video/mp4", "file_uri": "gs://bucket/clip.mp4"}}
+            ]}]
+        }))
+        .expect("gemini video decodes");
+        assert!(matches!(
+            calculate_request_input_tokens(&ProviderRequest::GeminiGenerateContent(gemini_video)),
+            Err(ContextAccountingError::Unsupported { dialect, .. }) if dialect == "gemini_generate_content"
+        ));
     }
 }

@@ -267,6 +267,40 @@ impl ProviderRequest {
 
         self
     }
+
+    /// Calculates the conservative input-token bound for this prepared request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ContextAccountingError::Unsupported`] when this request
+    /// dialect or any of its media/content parts cannot be bounded locally.
+    pub fn calculate_input_tokens(
+        &self,
+    ) -> Result<crate::InputTokenCount, crate::ContextAccountingError> {
+        crate::context::calculate_request_input_tokens(self)
+    }
+
+    /// Extracts the reserved output-token budget from this prepared request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ContextAccountingError::Unsupported`] when this request
+    /// dialect does not support conversational Agent context accounting.
+    pub fn reserved_output_tokens(&self) -> Result<u64, crate::ContextAccountingError> {
+        crate::context::extract_reserved_output_tokens(self)
+    }
+
+    /// Computes normalized preflight [`crate::ContextUsage`] for this prepared request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ContextAccountingError::Unsupported`] when this request
+    /// dialect or any of its media/content parts cannot be bounded locally.
+    pub fn calculate_context_usage(
+        &self,
+    ) -> Result<crate::ContextUsage, crate::ContextAccountingError> {
+        crate::context::calculate_request_context_usage(self)
+    }
 }
 
 fn schema_object(value: &Value) -> Option<Map<String, Value>> {

@@ -289,15 +289,16 @@ fn peel_slices(mut array: &VortexArrayRef) -> &VortexArrayRef {
 }
 
 /// Estimates auxiliary heap bytes materialized when preparing a [`BitPacked`]
-/// array (per-block bit-width/offset metadata plus host-materialized patch
-/// indices and values when patches are present).
+/// array (per-block bit-width metadata, transient decoded block offsets and
+/// widened `Buffer<u64>` held simultaneously during preparation, plus
+/// host-materialized patch indices and values when patches are present).
 fn estimate_bitpacked_aux_bytes<T: FastLanesChunkUnpack>(
     bp: &vortex::array::ArrayView<'_, BitPacked>,
 ) -> usize {
     let num_chunks = bp.len().div_ceil(FL_CHUNK_SIZE);
     let mut bytes = num_chunks
         .saturating_add(1)
-        .saturating_mul(size_of::<u64>())
+        .saturating_mul(2 * size_of::<u64>())
         .saturating_add(num_chunks);
     if let Some(patches) = bp.patches() {
         let idx_width = match patches.indices().dtype() {
@@ -377,7 +378,7 @@ fn prepared_aux_bytes<T: FastLanesChunkUnpack>(
             let idx_chunks = bp.len().div_ceil(FL_CHUNK_SIZE);
             idx_chunks
                 .saturating_add(1)
-                .saturating_mul(size_of::<u64>())
+                .saturating_mul(2 * size_of::<u64>())
                 .saturating_add(idx_chunks)
         } else {
             let idx_width = match indices_raw.dtype() {
@@ -429,8 +430,11 @@ fn estimate_dtype_decoded_bytes(dtype: &DType, span_len: usize, encoded_bytes: u
         DType::Bool(_) => span_len.div_ceil(8),
         DType::Utf8(_) | DType::Binary(_) => {
             // Arrow StringView/BinaryView allocates 16-byte view headers per row
-            // plus owned byte buffers (bounded below by encoded bytes).
-            span_len.saturating_mul(16).saturating_add(encoded_bytes)
+            // plus owned byte buffers; FSST symbol codes can expand up to 8x
+            // during canonicalization.
+            span_len
+                .saturating_mul(16)
+                .saturating_add(encoded_bytes.saturating_mul(8))
         }
         DType::Extension(ext) => {
             return estimate_dtype_decoded_bytes(ext.storage_dtype(), span_len, encoded_bytes);

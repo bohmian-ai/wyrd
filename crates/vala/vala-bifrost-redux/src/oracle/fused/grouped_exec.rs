@@ -1121,7 +1121,6 @@ async fn execute_dict_group_scan(
     let (mut final_acc, mut final_reservation) = partials.swap_remove(largest_idx);
 
     for (partial, partial_reservation) in partials {
-        let payload_hint = partial.keys().arena().allocated_bytes();
         let ext_hint = if final_acc.has_extremum() {
             partial.allocated_bytes()
         } else {
@@ -1129,7 +1128,10 @@ async fn execute_dict_group_scan(
         };
         let merge_budget = final_acc
             .allocated_bytes()
-            .saturating_add(final_acc.worst_case_growth_bytes(partial.len(), payload_hint))
+            .saturating_add(final_acc.worst_case_growth_bytes_for_lengths(
+                partial.len(),
+                partial.keys().keys().iter().map(|k| k.out_of_line_bytes()),
+            ))
             .saturating_add(ext_hint);
         final_reservation.sync_exact(merge_budget)?;
         final_acc.merge_from(partial)?;

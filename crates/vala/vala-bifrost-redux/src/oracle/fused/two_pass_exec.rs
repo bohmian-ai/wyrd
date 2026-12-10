@@ -100,7 +100,8 @@ use super::admission::{
 use super::aggregate::update::{SignedTileInt, UnsignedTileInt};
 use super::dictionary::countwalk::DictValuesSlice;
 use super::keys::strings::{
-    BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, StringArena,
+    BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, STRING_ARENA_SLAB_BYTES,
+    StringArena,
 };
 use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
@@ -885,17 +886,22 @@ where
 }
 
 /// Pops up to `target_partitions` seed morsels BEFORE spawning (`W = seeds.len()`),
-/// spawns `W` parallel workers with a shared child [`CancellationToken`]
-/// guarded by [`CancelOnDropGuard`], and collects all worker results via
-/// [`drain_join_set_with_cancel`].
+/// pre-admits [`MorselScheduler`]'s scheduling vectors plus seed storage against
+/// `pool` via [`MorselScheduler::try_new_reserved`] and retains that reservation
+/// through worker completion, spawns `W` parallel workers with a shared child
+/// [`CancellationToken`] guarded by [`CancelOnDropGuard`], and collects all
+/// worker results via [`drain_join_set_with_cancel`].
 ///
 /// # Errors
 ///
-/// Returns the first worker, panic, or cancellation [`DataFusionError`] after
-/// cancelling, aborting, and draining all sibling tasks.
+/// Returns [`DataFusionError::ResourcesExhausted`] if `pool` cannot admit the
+/// scheduling vectors and seed storage before worker startup, or the first
+/// worker, panic, or cancellation [`DataFusionError`] after cancelling,
+/// aborting, and draining all sibling tasks.
 async fn collect_parallel_morsel_workers<Res, PartFn, SpawnFn, Fut>(
     file_scan_config: &FileScanConfig,
     target_partitions: usize,
+    pool: &Arc<dyn MemoryPool>,
     parent_cancel: Option<&CancellationToken>,
     partition_count_fn: PartFn,
     mut spawn_worker: SpawnFn,
@@ -907,7 +913,14 @@ where
     Fut: Future<Output = DataFusionResult<Res>> + Send + 'static,
 {
     let max_workers = target_partitions.max(1);
-    let scheduler = Arc::new(MorselScheduler::new(file_scan_config, max_workers));
+    let mut scheduler_reservation = FusedReservation::new("FusedTwoPassTopK::scheduler", pool);
+    let seed_bytes = max_workers.saturating_mul(size_of::<Morsel>());
+    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
+        file_scan_config,
+        max_workers,
+        seed_bytes,
+        &mut scheduler_reservation,
+    )?);
 
     let mut seeds = Vec::with_capacity(max_workers);
     for _ in 0..max_workers {
@@ -944,6 +957,8 @@ where
         "two-pass worker panicked",
     )
     .await?;
+    drop(scheduler);
+    drop(scheduler_reservation);
     Ok((num_partitions, results))
 }
 
@@ -2136,9 +2151,13 @@ fn combine_pass1_bytes_owners(
     }
     eliminated_rows = eliminated_rows.saturating_add((total_singletons - keep_singletons) as u64);
 
-    // Compute exact arena bytes needed for combined admitted keys, polling
-    // `cancel` every 4,096 keys.
-    let mut arena_needed = 0usize;
+    // Compute slab-accurate arena bytes needed for combined admitted keys,
+    // polling `cancel` every 4,096 keys.
+    let mut regular_payload_bytes = 0usize;
+    let mut regular_count = 0usize;
+    let mut max_regular_len = 0usize;
+    let mut oversized_bytes = 0usize;
+    let mut oversized_count = 0usize;
     let mut inline_buf = [0u8; INLINE_STR_MAX];
     let mut size_idx = 0usize;
     for o in &owners {
@@ -2147,9 +2166,16 @@ fn combine_pass1_bytes_owners(
                 check_cancelled(cancel)?;
             }
             size_idx += 1;
-            let b = k.as_bytes(&o.arena, &mut inline_buf);
-            if b.len() > INLINE_STR_MAX {
-                arena_needed = arena_needed.saturating_add(b.len());
+            let len = k.as_bytes(&o.arena, &mut inline_buf).len();
+            if len > INLINE_STR_MAX {
+                if len > STRING_ARENA_SLAB_BYTES {
+                    oversized_bytes = oversized_bytes.saturating_add(len);
+                    oversized_count = oversized_count.saturating_add(1);
+                } else {
+                    regular_payload_bytes = regular_payload_bytes.saturating_add(len);
+                    regular_count = regular_count.saturating_add(1);
+                    max_regular_len = max_regular_len.max(len);
+                }
             }
         }
     }
@@ -2159,17 +2185,32 @@ fn combine_pass1_bytes_owners(
         }
         size_idx += 1;
         let k = owners[o_idx].singletons[s_idx];
-        let b = k.as_bytes(&owners[o_idx].arena, &mut inline_buf);
-        if b.len() > INLINE_STR_MAX {
-            arena_needed = arena_needed.saturating_add(b.len());
+        let len = k.as_bytes(&owners[o_idx].arena, &mut inline_buf).len();
+        if len > INLINE_STR_MAX {
+            if len > STRING_ARENA_SLAB_BYTES {
+                oversized_bytes = oversized_bytes.saturating_add(len);
+                oversized_count = oversized_count.saturating_add(1);
+            } else {
+                regular_payload_bytes = regular_payload_bytes.saturating_add(len);
+                regular_count = regular_count.saturating_add(1);
+                max_regular_len = max_regular_len.max(len);
+            }
         }
     }
 
+    let arena_needed = regular_payload_bytes.saturating_add(oversized_bytes);
+    let arena_est = StringArena::estimate_fresh_slab_bytes(
+        regular_payload_bytes,
+        regular_count,
+        max_regular_len,
+        oversized_bytes,
+        oversized_count,
+    );
     let total_admitted = total_repeated.saturating_add(keep_singletons);
-    let combined_bytes = total_admitted
+    let combined_est_bytes = total_admitted
         .saturating_mul(size_of::<HashedStringKey>())
-        .saturating_add(arena_needed);
-    reservation.sync_exact(heap_bytes.saturating_add(combined_bytes))?;
+        .saturating_add(arena_est);
+    reservation.sync_exact(heap_bytes.saturating_add(combined_est_bytes))?;
     let mut combined_arena = StringArena::with_capacity(arena_needed);
     let mut combined_keys = Vec::with_capacity(total_admitted);
     let mut seen_idx = 0usize;
@@ -2202,7 +2243,11 @@ fn combine_pass1_bytes_owners(
     }
     drop(top_singletons);
     drop(owners);
-    reservation.sync_exact(combined_bytes)?;
+    let actual_combined_bytes = combined_keys
+        .capacity()
+        .saturating_mul(size_of::<HashedStringKey>())
+        .saturating_add(combined_arena.allocated_bytes());
+    reservation.sync_exact(actual_combined_bytes)?;
 
     FlatBytesAdmitSet::try_from_owned_keys(
         combined_keys,
@@ -2486,6 +2531,7 @@ async fn run_pass1_parallel(
     let (num_partitions, worker_states) = collect_parallel_morsel_workers(
         &shared.config,
         target_partitions,
+        pool,
         cancel.as_ref(),
         owner_partition_count,
         |worker_idx, num_parts, seed, scheduler, worker_cancel| {
@@ -5354,6 +5400,7 @@ async fn run_pass2_parallel_topk(
     let (num_partitions, worker_shards) = collect_parallel_morsel_workers(
         &spec.file_scan_config,
         target_partitions,
+        pool,
         cancel.as_ref(),
         move |worker_count| {
             pass2_owner_partition_count(
@@ -8259,6 +8306,7 @@ mod tests {
         let err = collect_parallel_morsel_workers::<(), _, _, _>(
             two_pass.file_scan_config(),
             2,
+            &pool,
             None,
             owner_partition_count,
             |worker_idx, _num_parts, _seed, _sched, _child_cancel| {
@@ -8305,6 +8353,7 @@ mod tests {
         let cancel_err = collect_parallel_morsel_workers::<(), _, _, _>(
             two_pass.file_scan_config(),
             2,
+            &cancel_pool,
             Some(&cancel_token),
             owner_partition_count,
             |worker_idx, _num_parts, _seed, _sched, child_token| {
@@ -10797,5 +10846,206 @@ mod tests {
         );
         drop(tight_shards);
         assert_eq!(tight_pool.reserved(), 0);
+    }
+
+    /// Verifies that [`collect_parallel_morsel_workers`] pre-admits
+    /// [`MorselScheduler`] scheduling vectors plus seed storage via
+    /// [`MorselScheduler::try_new_reserved`], refuses a tight pool cleanly
+    /// BEFORE starting any worker with `0` settlement, retains the scheduler
+    /// reservation while workers execute, and settles to `0` after completion.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn morsel_scheduler_pre_admission_rejects_tight_pool_before_worker_startup() {
+        use datafusion::datasource::listing::PartitionedFile;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let vx_source = Arc::new(VortexSource::new(
+            Arc::clone(&schema).into(),
+            vortex::session::VortexSession::empty(),
+        ));
+        let many_files: Vec<PartitionedFile> = (0..128_usize)
+            .map(|i| PartitionedFile::new(format!("tenant/sched_oom_{i:03}.vortex"), 16 * 1024))
+            .collect();
+        let fsc = datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
+            datafusion::datasource::object_store::ObjectStoreUrl::parse("memory://sched-oom/")
+                .expect("url"),
+            vx_source as Arc<dyn FileSource>,
+        )
+        .with_file_group(datafusion::datasource::physical_plan::FileGroup::new(
+            many_files,
+        ))
+        .build();
+
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 * 1024));
+        let started_workers = Arc::new(AtomicUsize::new(0));
+        let err = collect_parallel_morsel_workers::<(), _, _, _>(
+            &fsc,
+            8,
+            &tight_pool,
+            None,
+            owner_partition_count,
+            |_worker_idx, _num_parts, _seed, _sched, _cancel| {
+                let started = Arc::clone(&started_workers);
+                async move {
+                    started.fetch_add(1, AtomicOrdering::AcqRel);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect_err("tight 2 KiB pool must reject 128-file MorselScheduler pre-admission");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted from scheduler pre-admission, got {err:?}"
+        );
+        assert_eq!(
+            started_workers.load(AtomicOrdering::Acquire),
+            0,
+            "scheduler OOM must refuse before spawning any worker"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "scheduler pre-admission OOM must settle pool to 0"
+        );
+
+        // Adequate pool retains scheduler reservation while workers execute and
+        // settles to 0 once workers complete.
+        let ok_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let observed_live_reserved = Arc::new(AtomicUsize::new(0));
+        let (_parts, results) = collect_parallel_morsel_workers::<(), _, _, _>(
+            &fsc,
+            4,
+            &ok_pool,
+            None,
+            owner_partition_count,
+            |_worker_idx, _num_parts, _seed, _sched, _cancel| {
+                let pool_c = Arc::clone(&ok_pool);
+                let obs = Arc::clone(&observed_live_reserved);
+                async move {
+                    obs.fetch_max(pool_c.reserved(), AtomicOrdering::AcqRel);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect("adequate pool must admit MorselScheduler and complete workers");
+        assert!(!results.is_empty());
+        assert!(
+            observed_live_reserved.load(AtomicOrdering::Acquire) > 2 * 1024,
+            "scheduler reservation must remain held while workers execute"
+        );
+        assert_eq!(
+            ok_pool.reserved(),
+            0,
+            "scheduler reservation must settle to 0 after worker completion"
+        );
+    }
+
+    /// Verifies that [`combine_pass1_bytes_owners`] pre-admits slab-accurate
+    /// arena bytes via [`StringArena::estimate_fresh_slab_bytes`] BEFORE
+    /// allocating `combined_arena` and reconciles against
+    /// `combined_arena.allocated_bytes()`: two `600 KiB` keys from separate
+    /// owners require two `1 MiB` slabs (`2 MiB`) rather than raw `1200 KiB`,
+    /// so a tight pool between `owners + 1200 KiB` and `owners + 2 MiB` refuses
+    /// cleanly with [`DataFusionError::ResourcesExhausted`] and settles to `0`.
+    #[test]
+    fn combine_pass1_bytes_owners_pre_admits_slab_accurate_arena_bytes_for_two_600kib_keys() {
+        use datafusion::common::hash_utils::LocalByteHasher;
+
+        use crate::oracle::fused::admission::{
+            DomainCoverage, ExpressionFallibility, HavingClause, PrimaryOrderKind,
+            ScalarKeyMembership, TwoPassEligibilityInput,
+        };
+        use crate::oracle::fused::spec::AggregateOutputMode;
+
+        let admission_spec = TwoPassAdmissionSpec::try_new(TwoPassEligibilityInput {
+            output_mode: AggregateOutputMode::Single,
+            domain_coverage: DomainCoverage::Complete,
+            total_selected_files: 2,
+            total_selected_partitions: 2,
+            scalar_key_membership: ScalarKeyMembership::InFinalGroupKey,
+            primary_order: PrimaryOrderKind::CountStarDesc,
+            secondary_scalar_order: Some(SecondaryScalarOrder::Asc { nulls_first: false }),
+            having_clause: HavingClause::Absent,
+            expression_fallibility: ExpressionFallibility::Infallible,
+            limit: 5,
+            offset: 0,
+        })
+        .expect("admission spec");
+
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let make_owner = |fill: u8, pool: &Arc<dyn MemoryPool>| -> Pass1BytesOwnerOut {
+            let payload = vec![fill; 600 * 1024];
+            let mut arena = StringArena::with_capacity(payload.len());
+            let key = HashedStringKey::from_bytes(&payload, &mut arena, &hasher);
+            let repeated = vec![key];
+            let mut reservation = FusedReservation::new("test_pass1_owner", pool);
+            let owner_bytes = repeated
+                .capacity()
+                .saturating_mul(size_of::<HashedStringKey>())
+                .saturating_add(arena.allocated_bytes());
+            reservation
+                .sync_exact(owner_bytes)
+                .expect("owner initial reservation");
+            Pass1BytesOwnerOut {
+                repeated,
+                singletons: Vec::new(),
+                arena,
+                has_null: false,
+                eliminated_rows: 0,
+                reservation,
+            }
+        };
+
+        // Raw payload of both keys is 1,200 KiB, while `StringArena` allocates
+        // two 1 MiB slabs (>= 2 MiB). Size the tight pool strictly above
+        // `owners + 1,200 KiB` (+256 KiB headroom) and strictly below
+        // `owners + 2 MiB` so raw-payload accounting would have let the
+        // allocation proceed over budget while slab-accurate pre-admission
+        // rejects BEFORE allocating `combined_arena`.
+        let raw_combined_payload = 2 * 600 * 1024;
+        let per_owner_approx = 600 * 1024 + size_of::<Vec<u8>>() + size_of::<HashedStringKey>();
+        let tight_cap = (2 * per_owner_approx) + raw_combined_payload + (256 * 1024);
+        assert!(
+            tight_cap < (2 * per_owner_approx) + (2 * STRING_ARENA_SLAB_BYTES),
+            "tight pool cap ({tight_cap}) must sit below owners + 2 MiB slab requirement"
+        );
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_cap));
+        let tight_owners = vec![make_owner(b'a', &tight_pool), make_owner(b'b', &tight_pool)];
+        let Err(err) = combine_pass1_bytes_owners(tight_owners, &admission_spec, &tight_pool, None)
+        else {
+            panic!("tight pool below 2 MiB slab requirement must reject before allocation");
+        };
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted from slab-accurate pre-admission, got {err:?}"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "failed combine_pass1_bytes_owners must settle pool to 0"
+        );
+
+        // Generous pool succeeds, accounts for the full two 1 MiB slabs in the
+        // resulting `FlatBytesAdmitSet`, and settles to 0 on drop.
+        let ok_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let ok_owners = vec![make_owner(b'a', &ok_pool), make_owner(b'b', &ok_pool)];
+        let Ok(admit_set) = combine_pass1_bytes_owners(ok_owners, &admission_spec, &ok_pool, None)
+        else {
+            panic!("generous pool must combine 2 x 600 KiB owners");
+        };
+        assert_eq!(admit_set.admitted_key_count(), 2);
+        assert!(
+            ok_pool.reserved() >= 2 * STRING_ARENA_SLAB_BYTES,
+            "admitted set reservation ({}) must account for both 1 MiB slabs (>= {})",
+            ok_pool.reserved(),
+            2 * STRING_ARENA_SLAB_BYTES
+        );
+        drop(admit_set);
+        assert_eq!(
+            ok_pool.reserved(),
+            0,
+            "dropping FlatBytesAdmitSet must settle pool to 0"
+        );
     }
 }

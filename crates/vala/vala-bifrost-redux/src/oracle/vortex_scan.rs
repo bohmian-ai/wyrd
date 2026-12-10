@@ -145,6 +145,52 @@ impl vortex::session::SessionVar for VortexAttemptSession {
     }
 }
 
+/// Session variable attaching the warehouse [`ObjectStore`] bound to a
+/// [`VortexSource`]'s [`VortexSession`] so footer-inspection callers (such as
+/// Phase-2 Top-K payload pre-admission) read from the exact same store as
+/// [`TenantVortexReaderFactory`] rather than DataFusion's unprefixed
+/// `LocalFileSystem`.
+#[derive(Debug, Clone)]
+struct VortexStoreSession(Arc<dyn ObjectStore>);
+
+impl vortex::session::SessionVar for VortexStoreSession {
+    /// Returns this session variable as a shared `&dyn Any` for `SessionExt::get_opt`.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    /// Returns this session variable as a mutable `&mut dyn Any`.
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Opens the Vortex [`vortex::file::Footer`] for `file` using the warehouse
+/// [`ObjectStore`] bound onto `session` when present, falling back to
+/// `fallback_store` for plain listing-table [`VortexSource`]s.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if opening or decoding the Vortex
+/// footer fails.
+pub(crate) async fn open_session_footer(
+    session: &VortexSession,
+    fallback_store: &Arc<dyn ObjectStore>,
+    file: &PartitionedFile,
+) -> DataFusionResult<vortex::file::Footer> {
+    use vortex::session::SessionExt as _;
+    let store = session
+        .get_opt::<VortexStoreSession>()
+        .map_or_else(|| Arc::clone(fallback_store), |var| Arc::clone(&var.0));
+    let opened = session
+        .open_options()
+        .with_file_size(file.object_meta.size)
+        .open_object_store(&store, file.object_meta.location.clone())
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok(opened.footer().clone())
+}
+
 /// Binds an executing query attempt's `cancel` token (when `Some`) and
 /// `memory_pool` (when `Some`) directly onto `source`'s [`VortexAttemptSession`].
 pub(super) fn bind_source_attempt_context(
@@ -2621,6 +2667,7 @@ fn tenant_reads(
         };
     let attempt = VortexAttemptContext::new();
     let dict_slices = Arc::new(RwLock::new(HashMap::new()));
+    let store_for_session = Arc::clone(&store);
     let factory = TenantVortexReaderFactory {
         store,
         metadata_cache: cache.clone(),
@@ -2635,7 +2682,8 @@ fn tenant_reads(
     };
     let mut session = oracle_vortex_session()
         .fork()
-        .with_some(VortexAttemptSession(Arc::clone(&attempt)));
+        .with_some(VortexAttemptSession(Arc::clone(&attempt)))
+        .with_some(VortexStoreSession(store_for_session));
     if let Some(file_cache) = immutable_file_cache {
         session = session
             .with_some(vortex::layout::layouts::flat::SegmentUnwrapSession::new(

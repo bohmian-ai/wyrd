@@ -794,6 +794,7 @@ fn build_fused_distinct_exec(
     group_col: Option<(usize, DataType)>,
     distincts: Vec<DistinctColSpec>,
     riders: Vec<RiderColSpec>,
+    rider_empty_is_null: Vec<bool>,
     aggr_slots: &[(bool, usize)],
     output_mode: AggregateOutputMode,
     out_schema: SchemaRef,
@@ -901,6 +902,7 @@ fn build_fused_distinct_exec(
             output_mode,
         },
         output_col_remap,
+        rider_empty_is_null,
         output_schema: out_schema,
         has_filter,
     });
@@ -998,12 +1000,14 @@ fn try_fuse_distinct_riders_aggregate(
         }
     }
 
+    let rider_empty_is_null = vec![false; riders.len()];
     let topology_child = preserve_metric_topology.then(|| Arc::clone(outer.input()));
     build_fused_distinct_exec(
         leaf,
         group_col,
         distincts,
         riders,
+        rider_empty_is_null,
         &aggr_slots,
         output_mode,
         outer.schema(),
@@ -1035,7 +1039,17 @@ fn try_fuse_single_distinct_to_group_by(
         _ => return None,
     };
 
-    let inner_top = peel_exchange(outer_bottom.input()).downcast_ref::<AggregateExec>()?;
+    let outer_child = peel_exchange(outer_bottom.input());
+    let inner_node = if let Some(proj) = outer_child.downcast_ref::<ProjectionExec>()
+        && let Some(indices) = extract_simple_column_projection(proj)
+        && indices.len() == proj.input().schema().fields().len()
+        && indices.iter().enumerate().all(|(i, &idx)| i == idx)
+    {
+        peel_exchange(proj.input())
+    } else {
+        outer_child
+    };
+    let inner_top = inner_node.downcast_ref::<AggregateExec>()?;
     if inner_top.fetch().is_some()
         || inner_top.group_expr().groups().len() > 1
         || inner_top.filter_expr().iter().any(Option::is_some)
@@ -1108,6 +1122,7 @@ fn try_fuse_single_distinct_to_group_by(
 
     let mut distincts = Vec::new();
     let mut riders = Vec::new();
+    let mut rider_empty_is_null = Vec::new();
     let mut aggr_slots = Vec::with_capacity(outer_bottom.aggr_expr().len());
 
     for outer_aggr in outer_bottom.aggr_expr() {
@@ -1130,11 +1145,20 @@ fn try_fuse_single_distinct_to_group_by(
             let inner_aggr = inner_bottom.aggr_expr().get(inner_agg_idx)?;
             let rider = match_distinct_rider_aggr(inner_aggr, &leaf)?;
             match (outer_aggr.fun().name(), &rider.kind) {
-                ("sum", RiderKind::Sum { .. } | RiderKind::CountStar | RiderKind::Count { .. })
+                ("sum", RiderKind::CountStar | RiderKind::Count { .. }) => {
+                    // Outer SQL SUM(inner_count) returns NULL on empty global
+                    // input (unlike direct COUNT(*)/COUNT(col) which returns 0).
+                    let r_idx = riders.len();
+                    riders.push(rider);
+                    rider_empty_is_null.push(true);
+                    aggr_slots.push((false, r_idx));
+                }
+                ("sum", RiderKind::Sum { .. })
                 | ("min", RiderKind::Min { .. })
                 | ("max", RiderKind::Max { .. }) => {
                     let r_idx = riders.len();
                     riders.push(rider);
+                    rider_empty_is_null.push(false);
                     aggr_slots.push((false, r_idx));
                 }
                 _ => return None,
@@ -1150,6 +1174,7 @@ fn try_fuse_single_distinct_to_group_by(
         group_col,
         distincts,
         riders,
+        rider_empty_is_null,
         &aggr_slots,
         output_mode,
         outer.schema(),

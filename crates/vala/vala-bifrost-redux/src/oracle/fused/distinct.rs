@@ -7174,29 +7174,34 @@ fn estimate_merged_batch_bytes(
                 other => other,
             };
             let list_offsets = n.saturating_add(1).saturating_mul(size_of::<i32>());
-            let total_items: usize = groups.iter().map(|g| g.distinct_values[d_idx].len()).sum();
+            let mut total_items = 0usize;
+            for (i, g) in groups.iter().enumerate() {
+                if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                total_items = total_items.saturating_add(g.distinct_values[d_idx].len());
+            }
             let item_bitmap = total_items.div_ceil(8);
             let item_bytes = match item_dt {
-                DataType::Utf8 | DataType::Binary => {
-                    let payload: usize = groups
-                        .iter()
-                        .flat_map(|g| g.distinct_values[d_idx].iter())
-                        .map(DistinctScalar::extra_heap_bytes)
-                        .sum();
-                    let offsets = total_items
-                        .saturating_add(1)
-                        .saturating_mul(size_of::<i32>());
-                    payload.saturating_add(offsets).saturating_add(item_bitmap)
-                }
-                DataType::LargeUtf8 | DataType::LargeBinary => {
-                    let payload: usize = groups
-                        .iter()
-                        .flat_map(|g| g.distinct_values[d_idx].iter())
-                        .map(DistinctScalar::extra_heap_bytes)
-                        .sum();
-                    let offsets = total_items
-                        .saturating_add(1)
-                        .saturating_mul(size_of::<i64>());
+                DataType::Utf8 | DataType::Binary | DataType::LargeUtf8 | DataType::LargeBinary => {
+                    let mut payload = 0usize;
+                    for (i, g) in groups.iter().enumerate() {
+                        if i.is_multiple_of(4_096)
+                            && cancel.is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        for s in &g.distinct_values[d_idx] {
+                            payload = payload.saturating_add(s.extra_heap_bytes());
+                        }
+                    }
+                    let offset_width =
+                        if matches!(item_dt, DataType::LargeUtf8 | DataType::LargeBinary) {
+                            size_of::<i64>()
+                        } else {
+                            size_of::<i32>()
+                        };
+                    let offsets = total_items.saturating_add(1).saturating_mul(offset_width);
                     payload.saturating_add(offsets).saturating_add(item_bitmap)
                 }
                 DataType::Utf8View | DataType::BinaryView => {

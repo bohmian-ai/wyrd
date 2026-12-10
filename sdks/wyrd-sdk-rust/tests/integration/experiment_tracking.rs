@@ -632,8 +632,7 @@ async fn stopped_trial_resumes_and_ends_once() {
     };
     assert!(
         storage_path.contains(&weights.uid.as_ref().expect("uid").to_string()),
-        "{storage_path} references {}",
-        weights
+        "{storage_path} references {weights}"
     );
     assert!(output.current());
 
@@ -1791,13 +1790,17 @@ struct Joined {
 #[derive(Debug, PartialEq, serde::Deserialize)]
 struct Associated {
     /// The `card_uid` column.
-    card_uid: String,
+    #[serde(rename = "card_uid")]
+    uid: String,
     /// The `card_kind` column.
-    card_kind: String,
+    #[serde(rename = "card_kind")]
+    kind: String,
     /// The `card_name` column.
-    card_name: String,
+    #[serde(rename = "card_name")]
+    name: String,
     /// The `card_version` column.
-    card_version: String,
+    #[serde(rename = "card_version")]
+    version: String,
 }
 
 /// One hardware measurement as `bifrost.experiments.hardware` holds it.
@@ -2070,10 +2073,10 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
         .await
         .expect("the run_cards read");
     let exact = |card: &CardRef| Associated {
-        card_uid: card.uid.as_ref().expect("exact").to_string(),
-        card_kind: card.kind.wire_name().to_owned(),
-        card_name: card.name.to_string(),
-        card_version: card.version.to_string(),
+        uid: card.uid.as_ref().expect("exact").to_string(),
+        kind: card.kind.wire_name().to_owned(),
+        name: card.name.to_string(),
+        version: card.version.to_string(),
     };
     assert_eq!(associated, [exact(&data), exact(&model)]);
     let hardware: Vec<Sampled> = bifrost

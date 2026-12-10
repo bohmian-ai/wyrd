@@ -25,7 +25,9 @@ use wyrd_ai::verify::{
     OpenAiChatOptions, Operator, Requirement, Service, Step, Trigger, Verifier, openai_chat,
 };
 use wyrd_ai::{
-    Locator, RequirementOutcome, StepResult, StepStatus, VerificationResult, VerificationVerdict,
+    AgentRunConfigSpec, ContextOverflow, DEFAULT_COMPACT_AT_PERCENT, DEFAULT_CONTEXT_OVERFLOW,
+    DEFAULT_MAX_CONTEXT_TOKENS, ExecutionRoute, Locator, RequirementOutcome, StepResult,
+    StepStatus, VerificationResult, VerificationVerdict,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::registry::DeclarationOutcomeKind;
@@ -2228,6 +2230,130 @@ mod pg_tests {
         ];
         every.sort_by_key(CardKind::wire_name);
         assert_eq!(kinds, every, "every Card kind registers");
+        deployment.shutdown().await;
+    }
+
+    /// An Agent with omitted `run_config` declares and reads back without
+    /// fabricating `run_config` fields (leaving the 300,000 / `compact` / 90
+    /// runtime defaults in force); Agents with overridden `stop` and `compact`
+    /// context-budget `run_config` values declare and read back verbatim from
+    /// the server; and invalid `run_config` values are rejected cleanly.
+    ///
+    /// # Panics
+    /// Panics when valid declarations fail, persisted specs differ from what
+    /// was declared, or an invalid `run_config` is accepted.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the repository-managed Postgres journey lifecycle"]
+    async fn agent_run_config_context_budget_round_trips_through_server() {
+        assert_eq!(DEFAULT_MAX_CONTEXT_TOKENS, 300_000);
+        assert_eq!(DEFAULT_CONTEXT_OVERFLOW, ContextOverflow::Compact);
+        assert_eq!(DEFAULT_COMPACT_AT_PERCENT, 90);
+
+        let deployment = Deployment::start().await;
+        let cards = deployment.cards().await;
+        let prompt = openai_chat(
+            "gpt-4o-mini",
+            OpenAiChatOptions {
+                messages: vec!["Review {{item}}".to_owned()],
+                ..Default::default()
+            },
+        )
+        .expect("static prompt builds");
+
+        let default_agent = Agent::new("context-budget-default", "1.0.0")
+            .prompt(prompt.clone())
+            .execution_route(ExecutionRoute::Native {});
+        let default_receipt = cards
+            .declare(&default_agent)
+            .await
+            .expect("agent with omitted run_config declares");
+        let default_persisted = persisted(&cards, &default_receipt, "context-budget-default").await;
+        assert!(
+            default_persisted.get("run_config").is_none(),
+            "omitted run_config stays omitted on server readback: {default_persisted}"
+        );
+
+        let stop_agent = Agent::new("context-budget-stop", "1.0.0")
+            .prompt(prompt.clone())
+            .execution_route(ExecutionRoute::Native {})
+            .run_config(AgentRunConfigSpec {
+                max_context_tokens: Some(64_000),
+                context_overflow: Some(ContextOverflow::Stop),
+                compact_at_percent: Some(80),
+                ..Default::default()
+            });
+        let stop_receipt = cards
+            .declare(&stop_agent)
+            .await
+            .expect("agent with stop run_config declares");
+        let stop_persisted = persisted(&cards, &stop_receipt, "context-budget-stop").await;
+        assert_eq!(
+            stop_persisted["run_config"],
+            json!({
+                "max_context_tokens": 64_000,
+                "context_overflow": "stop",
+                "compact_at_percent": 80,
+            }),
+            "overridden stop run_config reads back verbatim: {stop_persisted}"
+        );
+
+        let compact_agent = Agent::new("context-budget-compact", "1.0.0")
+            .prompt(prompt.clone())
+            .execution_route(ExecutionRoute::Native {})
+            .run_config(AgentRunConfigSpec {
+                max_context_tokens: Some(128_000),
+                context_overflow: Some(ContextOverflow::Compact),
+                compact_at_percent: Some(75),
+                ..Default::default()
+            });
+        let compact_receipt = cards
+            .declare(&compact_agent)
+            .await
+            .expect("agent with compact run_config declares");
+        let compact_persisted = persisted(&cards, &compact_receipt, "context-budget-compact").await;
+        assert_eq!(
+            compact_persisted["run_config"],
+            json!({
+                "max_context_tokens": 128_000,
+                "context_overflow": "compact",
+                "compact_at_percent": 75,
+            }),
+            "overridden compact run_config reads back verbatim: {compact_persisted}"
+        );
+
+        for (name, invalid_config) in [
+            (
+                "context-budget-invalid-max",
+                json!({"max_context_tokens": 0}),
+            ),
+            (
+                "context-budget-invalid-percent-zero",
+                json!({"compact_at_percent": 0}),
+            ),
+            (
+                "context-budget-invalid-percent-high",
+                json!({"compact_at_percent": 101}),
+            ),
+            (
+                "context-budget-invalid-overflow",
+                json!({"context_overflow": "truncate"}),
+            ),
+        ] {
+            let broken = Agent::new(name, "1.0.0")
+                .prompt(prompt.clone())
+                .execution_route(ExecutionRoute::Native {})
+                .run_config(invalid_config);
+            let refused = cards
+                .declare(&broken)
+                .await
+                .expect_err("invalid run_config is rejected");
+            assert_eq!(
+                refused.code(),
+                "WYRD_LOADER_400_INVALID_ENVELOPE",
+                "{name}: {refused:?}"
+            );
+        }
+
         deployment.shutdown().await;
     }
 }

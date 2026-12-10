@@ -51,8 +51,8 @@ use super::merge::{
     ArenaStr, BYTE_HASHER_SEED, BoundedTopKHeap, ByteArena, FusedGroupKey, IngestReservationPool,
     Int64GroupKey, MergeGroupKey, MergedGroup, NULL_KEY_HASH, NUM_PARTITIONS,
     PartitionMergeContext, RadixSplitSpec, RiderChunk, RiderKind, RiderState, ScatterAccounting,
-    TrackedReservation, flat_tag_table_next_growth_peak, merge_partition, merged_groups_bytes,
-    mix_u64, table_hash, vec_growth_bytes_for,
+    TrackedReservation, flat_tag_table_allocation_bytes, flat_tag_table_next_growth_peak,
+    merge_partition, merged_groups_bytes, mix_u64, table_hash, vec_growth_bytes_for,
 };
 use super::spec::AggregateOutputMode;
 
@@ -79,9 +79,6 @@ const DISTINCT_SUB_BUCKETS: usize = 64;
 /// Minimum pair count in a single partition before deduplicating its 64
 /// sub-buckets in parallel across worker threads.
 pub(crate) const DISTINCT_PARALLEL_THRESHOLD: usize = 512_000;
-
-/// Maximum worker threads used for parallel 64-sub-bucket distinct dedup.
-pub(crate) const DISTINCT_PARALLEL_MAX_THREADS: usize = 8;
 
 /// Maximum resident unique `(group_key, distinct_val)` pairs held in one
 /// worker's L2-resident [`LocalDedupFront`] before switching to bypass/SWWC
@@ -1302,7 +1299,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
     /// reserve memory against the query pool before allocating.
     fn estimate_capacity_bytes(init_cap: usize) -> usize {
         let pair_stores_hash = K::STORES_HASH || V::STORES_HASH;
-        let table_est = init_cap.saturating_mul(8);
+        let table_est = flat_tag_table_allocation_bytes(init_cap);
         let seen_bytes = init_cap.saturating_mul(size_of::<(K, V)>());
         let hash_bytes = if pair_stores_hash {
             init_cap.saturating_mul(size_of::<u64>())
@@ -1679,8 +1676,9 @@ where
 /// Deduplicates partition chunks and emits batched per-group unique counts.
 ///
 /// For large partitions (`>= DISTINCT_PARALLEL_THRESHOLD` pairs) with
-/// `ctx.max_dedup_threads > 1`, fans out 64-sub-bucket deduplication across up
-/// to `min(DISTINCT_PARALLEL_MAX_THREADS, ctx.max_dedup_threads)` worker threads.
+/// `ctx.max_dedup_threads > 1`, fans out 64-sub-bucket deduplication across
+/// `ctx.max_dedup_threads` worker threads bounded only by non-empty sub-bucket
+/// work.
 ///
 /// # Errors
 ///
@@ -1751,7 +1749,8 @@ fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
         cancel,
     )?;
 
-    let num_workers = max_dedup_threads.clamp(1, DISTINCT_PARALLEL_MAX_THREADS);
+    let non_empty_buckets = sub_buckets.iter().filter(|b| !b.is_empty()).count().max(1);
+    let num_workers = max_dedup_threads.max(1).min(non_empty_buckets);
     if total_pairs >= DISTINCT_PARALLEL_THRESHOLD && num_workers > 1 {
         let results = run_parallel_sub_bucket_dedup(
             sub_buckets,
@@ -1935,7 +1934,8 @@ fn dedup_partition_values<K: MergeGroupKey, V: DistinctValue>(
         cancel,
     )?;
 
-    let num_workers = max_dedup_threads.clamp(1, DISTINCT_PARALLEL_MAX_THREADS);
+    let non_empty_buckets = sub_buckets.iter().filter(|b| !b.is_empty()).count().max(1);
+    let num_workers = max_dedup_threads.max(1).min(non_empty_buckets);
     if total_pairs >= DISTINCT_PARALLEL_THRESHOLD && num_workers > 1 {
         let results = run_parallel_sub_bucket_dedup(
             sub_buckets,
@@ -5030,10 +5030,11 @@ impl FusedDistinctAggregator {
                     &memory_pool,
                     &ingest_pool,
                 )?;
-                let fused_groups: Vec<MergedGroup<FusedGroupKey>> = merged_groups
-                    .into_iter()
-                    .map(into_fused_merged_group)
-                    .collect();
+                let (fused_groups, group_reservations) = convert_int64_merged_groups_admitted(
+                    merged_groups,
+                    group_reservations,
+                    &memory_pool,
+                )?;
                 ingest_pool.shrink_to(arena.allocated_bytes());
                 Ok(RetainedMergeOutput {
                     arena,
@@ -5148,6 +5149,112 @@ fn into_fused_merged_group<K: MergeGroupKey + Into<FusedGroupKey>>(
     }
 }
 
+/// Releases up to `bytes` of dropped container memory across `reservations`.
+///
+/// # Errors
+///
+/// Propagates any [`TrackedReservation::sync_exact`] failure.
+fn release_bytes_from_reservations(
+    reservations: &mut [TrackedReservation],
+    mut bytes: usize,
+) -> DataFusionResult<()> {
+    for res in reservations.iter_mut() {
+        if bytes == 0 {
+            break;
+        }
+        let held = res.reserved_bytes();
+        if held == 0 {
+            continue;
+        }
+        let drop_now = held.min(bytes);
+        res.sync_exact(held.saturating_sub(drop_now))?;
+        bytes = bytes.saturating_sub(drop_now);
+    }
+    Ok(())
+}
+
+/// Appends `src` groups and their `src_res` reservations into `dst` / `dst_res`,
+/// pre-admitting any outer [`Vec`] spine reallocation on `spine_res` BEFORE
+/// extending `dst` and releasing `src`'s dropped outer spine bytes from
+/// `src_res`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `dst` spine growth
+/// exceeds the query memory pool.
+fn extend_admitted_merged_groups<K: MergeGroupKey>(
+    dst: &mut Vec<MergedGroup<K>>,
+    dst_res: &mut Vec<TrackedReservation>,
+    spine_res: &mut TrackedReservation,
+    src: Vec<MergedGroup<K>>,
+    mut src_res: Vec<TrackedReservation>,
+) -> DataFusionResult<()> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    if dst.is_empty() {
+        *dst = src;
+        dst_res.extend(src_res.into_iter().filter(|r| r.reserved_bytes() > 0));
+        return Ok(());
+    }
+    let prev_spine_reserved = spine_res.reserved_bytes();
+    let spine_growth = vec_growth_bytes_for(dst, src.len());
+    if spine_growth > 0 {
+        spine_res.try_grow_to(prev_spine_reserved.saturating_add(spine_growth))?;
+    }
+    let dropped_src_spine = src.capacity().saturating_mul(size_of::<MergedGroup<K>>());
+    let cap_before = dst.capacity();
+    dst.extend(src);
+    let cap_delta = dst.capacity().saturating_sub(cap_before);
+    let exact_spine_reserved =
+        prev_spine_reserved.saturating_add(cap_delta.saturating_mul(size_of::<MergedGroup<K>>()));
+    spine_res.sync_exact(exact_spine_reserved)?;
+    release_bytes_from_reservations(&mut src_res, dropped_src_spine)?;
+    dst_res.extend(src_res.into_iter().filter(|r| r.reserved_bytes() > 0));
+    Ok(())
+}
+
+/// Converts `int_groups` into `Vec<MergedGroup<FusedGroupKey>>`, pre-admitting
+/// the full destination outer [`Vec`] spine BEFORE allocating while
+/// `int_groups` is still live, then releasing `int_groups`'s dropped spine from
+/// `reservations`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the converted spine
+/// exceeds `memory_pool`.
+fn convert_int64_merged_groups_admitted(
+    int_groups: Vec<MergedGroup<Int64GroupKey>>,
+    mut reservations: Vec<TrackedReservation>,
+    memory_pool: &Arc<dyn MemoryPool>,
+) -> DataFusionResult<(Vec<MergedGroup<FusedGroupKey>>, Vec<TrackedReservation>)> {
+    if int_groups.is_empty() {
+        return Ok((Vec::new(), reservations));
+    }
+    let mut fused_spine_res =
+        TrackedReservation::new("FusedDistinct::int64_to_fused_groups", memory_pool);
+    let fused_spine_bytes = int_groups
+        .len()
+        .saturating_mul(size_of::<MergedGroup<FusedGroupKey>>());
+    fused_spine_res.try_grow_to(fused_spine_bytes)?;
+    let dropped_int_spine = int_groups
+        .capacity()
+        .saturating_mul(size_of::<MergedGroup<Int64GroupKey>>());
+    let mut fused_groups = Vec::with_capacity(int_groups.len());
+    fused_groups.extend(int_groups.into_iter().map(into_fused_merged_group));
+    release_bytes_from_reservations(&mut reservations, dropped_int_spine)?;
+    reservations.retain(|r| r.reserved_bytes() > 0);
+    fused_spine_res.sync_exact(
+        fused_groups
+            .capacity()
+            .saturating_mul(size_of::<MergedGroup<FusedGroupKey>>()),
+    )?;
+    if fused_spine_res.reserved_bytes() > 0 {
+        reservations.push(fused_spine_res);
+    }
+    Ok((fused_groups, reservations))
+}
+
 /// Runs single-worker grouped radix merge across all `NUM_PARTITIONS`
 /// partitions, optionally folding completed partitions into a bounded
 /// [`BoundedTopKHeap`] (`limit + offset`) and dropping each full partition
@@ -5217,14 +5324,21 @@ fn run_single_grouped_merge<K: MergeGroupKey>(
 
     let mut all_groups = Vec::new();
     let mut group_reservations: Vec<TrackedReservation> = Vec::new();
+    let mut spine_res = TrackedReservation::new("FusedDistinct::single_groups_spine", memory_pool);
     for (rc, dc) in rider_parts.into_iter().zip(per_part_distincts) {
         let rider_chunks = if rc.is_empty() { Vec::new() } else { vec![rc] };
         let merged = merge_partition(rider_chunks, dc, &ctx)?;
         let (p_groups, reservations) = merged.into_parts();
-        if !p_groups.is_empty() {
-            all_groups.extend(p_groups);
-            group_reservations.extend(reservations);
-        }
+        extend_admitted_merged_groups(
+            &mut all_groups,
+            &mut group_reservations,
+            &mut spine_res,
+            p_groups,
+            reservations,
+        )?;
+    }
+    if spine_res.reserved_bytes() > 0 {
+        group_reservations.push(spine_res);
     }
     Ok((all_groups, group_reservations))
 }
@@ -5711,8 +5825,7 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
     // Enforce one query-wide CPU worker budget:
     // num_merge_workers * inner_dedup_threads <= cpu_budget.
     let num_merge_workers = cpu_budget.min(non_empty_parts.len().max(1));
-    let inner_dedup_threads =
-        (cpu_budget / num_merge_workers).clamp(1, DISTINCT_PARALLEL_MAX_THREADS);
+    let inner_dedup_threads = (cpu_budget / num_merge_workers).max(1);
 
     let arena_c = Arc::clone(&arena);
     let pool_c = Arc::clone(&memory_pool);
@@ -5745,6 +5858,8 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
             let mut topk_heap = effective_top_k.map(|tk| BoundedTopKHeap::new(tk, &arena_c));
             let mut local_groups = Vec::new();
             let mut local_res = Vec::new();
+            let mut local_spine_res =
+                TrackedReservation::new("FusedDistinct::worker_groups_spine", &pool_c);
             loop {
                 if cancel_c.is_cancelled() {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -5771,15 +5886,23 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
                     // Sync bounded Top-K reservation BEFORE dropping full partition reservation.
                     res.sync_exact(heap.allocated_bytes())?;
                     drop(reservations);
-                } else if !p_groups.is_empty() {
-                    local_groups.extend(p_groups);
-                    local_res.extend(reservations);
+                } else {
+                    extend_admitted_merged_groups(
+                        &mut local_groups,
+                        &mut local_res,
+                        &mut local_spine_res,
+                        p_groups,
+                        reservations,
+                    )?;
                 }
             }
             if let (Some(heap), Some(mut res)) = (topk_heap, topk_res) {
                 let kept = heap.try_into_sorted_groups(Some(&cancel_c))?;
                 res.sync_exact(merged_groups_bytes(&kept))?;
                 return Ok((kept, vec![res]));
+            }
+            if local_spine_res.reserved_bytes() > 0 {
+                local_res.push(local_spine_res);
             }
             Ok((local_groups, local_res))
         },
@@ -5801,11 +5924,32 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
         return Ok((winning, vec![final_res]));
     }
 
-    let mut all_groups = Vec::new();
+    if worker_outputs.len() == 1 {
+        let Some((lg, lr)) = worker_outputs.into_iter().next() else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        return Ok((lg, lr));
+    }
+
+    let total_groups: usize = worker_outputs.iter().map(|(lg, _)| lg.len()).sum();
+    let mut combined_spine_res =
+        TrackedReservation::new("FusedDistinct::combined_groups_spine", &memory_pool);
+    combined_spine_res.try_grow_to(total_groups.saturating_mul(size_of::<MergedGroup<K>>()))?;
+    let mut all_groups = Vec::with_capacity(total_groups);
     let mut group_reservations: Vec<TrackedReservation> = Vec::new();
-    for (lg, lr) in worker_outputs {
+    for (lg, mut lr) in worker_outputs {
+        let dropped_spine = lg.capacity().saturating_mul(size_of::<MergedGroup<K>>());
         all_groups.extend(lg);
-        group_reservations.extend(lr);
+        release_bytes_from_reservations(&mut lr, dropped_spine)?;
+        group_reservations.extend(lr.into_iter().filter(|r| r.reserved_bytes() > 0));
+    }
+    combined_spine_res.sync_exact(
+        all_groups
+            .capacity()
+            .saturating_mul(size_of::<MergedGroup<K>>()),
+    )?;
+    if combined_spine_res.reserved_bytes() > 0 {
+        group_reservations.push(combined_spine_res);
     }
     Ok((all_groups, group_reservations))
 }
@@ -5925,8 +6069,7 @@ pub(crate) async fn merge_workers_parallel(
         // Enforce one query-wide CPU worker budget:
         // num_merge_workers * inner_dedup_threads <= cpu_budget.
         let num_merge_workers = cpu_budget.min(work_items.len().max(1));
-        let inner_dedup_threads =
-            (cpu_budget / num_merge_workers).clamp(1, DISTINCT_PARALLEL_MAX_THREADS);
+        let inner_dedup_threads = (cpu_budget / num_merge_workers).max(1);
 
         let arena_c = Arc::clone(&arena);
         let pool_c = Arc::clone(&memory_pool);
@@ -6004,20 +6147,40 @@ pub(crate) async fn merge_workers_parallel(
         .await?;
 
         let mut global_counts = vec![0u64; num_distincts];
+        let mut global_res = TrackedReservation::new("FusedDistinct::global_group", &memory_pool);
         let mut global_values: Vec<Vec<DistinctScalar>> = if mode.is_partial() {
-            (0..num_distincts).map(|_| Vec::new()).collect()
+            let mut per_distinct_lens = vec![0usize; num_distincts];
+            for (_, lv, _) in &worker_outputs {
+                for (d_idx, vals) in lv.iter().enumerate() {
+                    per_distinct_lens[d_idx] = per_distinct_lens[d_idx].saturating_add(vals.len());
+                }
+            }
+            let combined_outer_bytes: usize = per_distinct_lens
+                .iter()
+                .map(|&n| n.saturating_mul(size_of::<DistinctScalar>()))
+                .sum();
+            global_res.try_grow_to(combined_outer_bytes)?;
+            per_distinct_lens
+                .into_iter()
+                .map(Vec::with_capacity)
+                .collect()
         } else {
             Vec::new()
         };
         let mut global_val_reservations = Vec::with_capacity(worker_outputs.len());
-        for (lc, lv, w_res) in worker_outputs {
+        for (lc, lv, mut w_res) in worker_outputs {
             for (d_idx, cnt) in lc.into_iter().enumerate() {
                 global_counts[d_idx] = global_counts[d_idx].saturating_add(cnt);
             }
             if mode.is_partial() {
+                let mut dropped_outer_bytes = 0usize;
                 for (d_idx, vals) in lv.into_iter().enumerate() {
+                    dropped_outer_bytes = dropped_outer_bytes.saturating_add(
+                        vals.capacity().saturating_mul(size_of::<DistinctScalar>()),
+                    );
                     global_values[d_idx].extend(vals);
                 }
+                w_res.sync_exact(w_res.reserved_bytes().saturating_sub(dropped_outer_bytes))?;
             }
             if w_res.reserved_bytes() > 0 {
                 global_val_reservations.push(w_res);
@@ -6030,7 +6193,6 @@ pub(crate) async fn merge_workers_parallel(
             distinct_values: global_values,
             riders: global_riders,
         }];
-        let mut global_res = TrackedReservation::new("FusedDistinct::global_group", &memory_pool);
         let retained_val_bytes: usize = global_val_reservations
             .iter()
             .map(TrackedReservation::reserved_bytes)
@@ -6101,11 +6263,7 @@ pub(crate) async fn merge_workers_parallel(
             cancel,
         )
         .await?;
-        let fused_groups: Vec<MergedGroup<FusedGroupKey>> = int_groups
-            .into_iter()
-            .map(into_fused_merged_group)
-            .collect();
-        (fused_groups, reservations)
+        convert_int64_merged_groups_admitted(int_groups, reservations, &memory_pool)?
     } else {
         let mut part_riders: [Vec<RiderChunk<FusedGroupKey>>; NUM_PARTITIONS] =
             std::array::from_fn(|_| Vec::new());
@@ -10962,5 +11120,128 @@ mod tests {
             assert_eq!(c.value(r), i64::try_from(rows_per_group).expect("fits"));
         }
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Proves [`DistinctDedupScratch::estimate_capacity_bytes`] matches actual
+    /// `DistinctDedupScratch::with_capacity(cap).allocated_bytes()` at
+    /// power-of-two and load-factor boundaries (`0, 1, 13, 12_289, 16_384`).
+    #[test]
+    fn distinct_dedup_scratch_estimate_capacity_matches_actual_boundaries() {
+        use super::{ArenaStr, DistinctDedupScratch, Int64GroupKey};
+
+        for cap in [0_usize, 1, 13, 12_289, 16_384] {
+            let est_i64 = DistinctDedupScratch::<Int64GroupKey, i64>::estimate_capacity_bytes(cap);
+            let act_i64 =
+                DistinctDedupScratch::<Int64GroupKey, i64>::with_capacity(cap).allocated_bytes();
+            assert_eq!(
+                est_i64, act_i64,
+                "DistinctDedupScratch::<Int64GroupKey, i64> estimate must match actual at cap={cap}"
+            );
+
+            let est_str =
+                DistinctDedupScratch::<FusedGroupKey, ArenaStr>::estimate_capacity_bytes(cap);
+            let act_str = DistinctDedupScratch::<FusedGroupKey, ArenaStr>::with_capacity(cap)
+                .allocated_bytes();
+            assert_eq!(
+                est_str, act_str,
+                "DistinctDedupScratch::<FusedGroupKey, ArenaStr> estimate must match actual at cap={cap}"
+            );
+        }
+    }
+
+    /// Proves dropping an active [`run_bounded_merge_workers`] future (without
+    /// cancelling any external parent token) fires its [`CancelOnDropGuard`],
+    /// cancels `spawn_blocking` workers that synchronized at a [`std::sync::Barrier`],
+    /// and settles all live memory reservations back to `0`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_bounded_merge_workers_active_drop_cancels_blocking_workers_and_settles_memory() {
+        use std::sync::Barrier;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        use super::{TrackedReservation, run_bounded_merge_workers};
+
+        struct ActiveGuard(Arc<AtomicUsize>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let barrier = Arc::new(Barrier::new(2));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let all_parked = Arc::new(Notify::new());
+
+        let pool_w = Arc::clone(&pool);
+        let barrier_w = Arc::clone(&barrier);
+        let active_w = Arc::clone(&active_workers);
+        let entered_w = Arc::clone(&entered);
+        let parked_w = Arc::clone(&all_parked);
+
+        let handle = tokio::spawn(async move {
+            run_bounded_merge_workers(
+                vec![0_usize, 1_usize],
+                2,
+                None,
+                "active drop merge test",
+                move |_slots, _next_idx, cancel_c| -> DataFusionResult<()> {
+                    active_w.fetch_add(1, Ordering::SeqCst);
+                    let _active_guard = ActiveGuard(Arc::clone(&active_w));
+
+                    let mut res = TrackedReservation::new("active_drop_blocking_worker", &pool_w);
+                    res.try_grow_to(64 * 1024)?;
+
+                    // Synchronize both `spawn_blocking` workers so both are
+                    // provably concurrently active holding live reservations.
+                    barrier_w.wait();
+                    if entered_w.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                        parked_w.notify_one();
+                    }
+
+                    // Cooperatively wait for `CancelOnDropGuard` to cancel `cancel_c`.
+                    while !cancel_c.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(DataFusionError::Execution("query cancelled".to_owned()))
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), all_parked.notified())
+            .await
+            .expect("both spawn_blocking merge workers must reach the barrier");
+        assert_eq!(
+            active_workers.load(Ordering::SeqCst),
+            2,
+            "both spawn_blocking merge workers must be concurrently active before drop"
+        );
+        assert!(
+            pool.reserved() >= 128 * 1024,
+            "both parked merge workers must hold live reservations before drop"
+        );
+
+        // Drop the running merge future directly with NO external parent token.
+        handle.abort();
+        let _ = handle.await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while (active_workers.load(Ordering::SeqCst) > 0 || pool.reserved() > 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            active_workers.load(Ordering::SeqCst),
+            0,
+            "active drop must cancel and drain all spawn_blocking merge workers to 0"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "active drop must settle memory pool reservations to 0"
+        );
     }
 }

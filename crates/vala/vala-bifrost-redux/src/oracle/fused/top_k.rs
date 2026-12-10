@@ -10,7 +10,8 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use tokio_util::sync::CancellationToken;
 
 use super::memory::FusedReservation;
 use crate::oracle::vortex_engine::agg_state::{AccSlot, AggKind};
@@ -672,13 +673,34 @@ impl<'a, K> StreamingTopK<'a, K> {
     ///
     /// # Errors
     ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// `tracked` cannot admit the output key and slot vectors.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `tracked` cannot
+    /// admit the output key and slot vectors.
+    #[cfg(test)]
     pub(crate) fn finish(
         self,
         tracked: &mut FusedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<(Vec<K>, Vec<AccSlot>)> {
+        self.finish_cancellable(tracked, base_bytes, None)
+    }
+
+    /// Finalizes and returns the selected `(Vec<K>, Vec<AccSlot>)` in sorted
+    /// order, pre-admitting the output vectors against `tracked` before
+    /// allocating and polling `cancel` every 4,096 entries during heap drain
+    /// and reversal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `tracked` cannot
+    /// admit the output key and slot vectors, or [`DataFusionError::Execution`]
+    /// if `cancel` is triggered.
+    pub(crate) fn finish_cancellable(
+        mut self,
+        tracked: &mut FusedReservation,
+        base_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<(Vec<K>, Vec<AccSlot>)> {
+        const POLL_MASK: usize = 4095;
         let n = self.heap.len();
         let num_aggs = self.aggs.len();
         let out_bytes = n.saturating_mul(size_of::<K>()).saturating_add(
@@ -690,12 +712,35 @@ impl<'a, K> StreamingTopK<'a, K> {
                 .saturating_add(self.allocated_bytes())
                 .saturating_add(out_bytes),
         )?;
-        let mut entries: Vec<HeapEntry<K>> = self.heap.into_sorted_vec();
         let mut keys = Vec::with_capacity(n);
-        let mut flat_slots = Vec::with_capacity(n * num_aggs);
-        for e in entries.drain(..) {
+        let mut flat_slots = Vec::with_capacity(n.saturating_mul(num_aggs));
+        let mut popped = 0usize;
+        while let Some(e) = self.heap.pop() {
+            if (popped & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            popped += 1;
             keys.push(e.key);
             flat_slots.extend_from_slice(&e.slots);
+        }
+        // `BinaryHeap::pop` yields worst-to-best; reverse into best-to-worst
+        // order while maintaining the 4,096-entry cancellation poll bound.
+        let half = n / 2;
+        for i in 0..half {
+            if (i & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let j = n - 1 - i;
+            keys.swap(i, j);
+            if num_aggs == 1 {
+                flat_slots.swap(i, j);
+            } else if num_aggs > 1 {
+                let a = i * num_aggs;
+                let b = j * num_aggs;
+                for off in 0..num_aggs {
+                    flat_slots.swap(a + off, b + off);
+                }
+            }
         }
         Ok((keys, flat_slots))
     }

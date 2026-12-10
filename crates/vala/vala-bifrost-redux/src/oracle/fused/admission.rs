@@ -76,8 +76,9 @@ use std::mem::size_of;
 
 use arrow::datatypes::DataType;
 use datafusion::common::hash_utils::LocalByteHasher;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+use tokio_util::sync::CancellationToken;
 
 use super::keys::strings::{BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, StringArena};
 use super::memory::FusedReservation;
@@ -242,38 +243,116 @@ fn fixed_key_bit_width(dt: &DataType) -> Option<usize> {
     }
 }
 
+/// Maximum uncosted `LIMIT + OFFSET` retention bound admitted when scan row
+/// statistics are unavailable. Beyond this threshold, singleton retention is
+/// too large to assume Pass-1 savings without cardinality evidence.
+const MAX_UNCOSTED_RETENTION_BOUND: usize = 65_536;
+
+/// Estimated average byte width assumed for variable-length string/binary
+/// columns when column statistics do not provide a byte size.
+pub(crate) const DEFAULT_VARLEN_AVG_WIDTH: usize = 32;
+
+/// Per-column statistics and schema width inputs for two-pass profitability
+/// costing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TwoPassColumnCostInput {
+    /// Arrow data type of the grouping column.
+    pub(crate) data_type: DataType,
+    /// Estimated distinct value count (NDV), when known from file/table stats.
+    pub(crate) distinct_count: Option<usize>,
+    /// Estimated null row count, when known from file/table stats.
+    pub(crate) null_count: Option<usize>,
+    /// Estimated average byte width per row for this column.
+    pub(crate) avg_byte_width: usize,
+}
+
+impl TwoPassColumnCostInput {
+    /// Constructs a column cost input from schema [`DataType`] alone using
+    /// default byte-width estimates and absent cardinality statistics.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_data_type(data_type: DataType) -> Self {
+        let avg_byte_width = default_column_byte_width(&data_type);
+        Self {
+            data_type,
+            distinct_count: None,
+            null_count: None,
+            avg_byte_width,
+        }
+    }
+}
+
+/// Returns the default estimated per-row byte width for `dt`.
+#[inline]
+#[must_use]
+pub(crate) fn default_column_byte_width(dt: &DataType) -> usize {
+    match logical_key_type(dt) {
+        DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
+        DataType::Int16 | DataType::UInt16 => 2,
+        DataType::Int32 | DataType::UInt32 | DataType::Date32 => 4,
+        DataType::Int64 | DataType::UInt64 | DataType::Date64 | DataType::Timestamp(_, _) => 8,
+        _ if is_varlen_key_type(dt) => DEFAULT_VARLEN_AVG_WIDTH,
+        _ => 16,
+    }
+}
+
+/// Costing inputs for evaluating whether two-pass grouped Top-K pays for its
+/// second scan relative to single-pass aggregation (`second_read_pays`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TwoPassCostInput<'a> {
+    /// Grouping columns in `GROUP BY` order with optional column statistics.
+    pub(crate) columns: &'a [TwoPassColumnCostInput],
+    /// Optional pinned scalar key position when secondary `ORDER BY` fixes it.
+    pub(crate) pinned_scalar_pos: Option<usize>,
+    /// Total retention bound `LIMIT + OFFSET`.
+    pub(crate) retention_bound: usize,
+    /// Estimated input row count from scan statistics, when known.
+    pub(crate) estimated_rows: Option<usize>,
+    /// Whether a filter predicate is pushed down into the scan.
+    pub(crate) has_filter: bool,
+    /// Optional memory budget / grant in bytes, when known at plan time.
+    pub(crate) memory_budget_bytes: Option<usize>,
+}
+
 /// Evaluates whether two-pass grouped Top-K can eliminate enough composite
-/// variable-length key work to pay for a second scan (`second_read_pays`), and
-/// returns the chosen pass-1 scalar key position in `group_types`.
+/// variable-length key work to pay for a second scan (`second_read_pays`)
+/// using real schema, cardinality, width, `LIMIT + OFFSET`, and memory-budget
+/// inputs, returning the chosen pass-1 scalar key position in `input.columns`.
+///
+/// Falls back conservatively (declining to single-pass parallel
+/// `VortexAggregateExec`) whenever savings cannot be established or required
+/// state cannot fit within the known memory budget.
 ///
 /// # Errors
 ///
 /// Returns [`TwoPassDeclineReason::UnprofitableShape`] when:
-/// - `group_types.len() < 2`.
+/// - `columns.len() < 2`.
 /// - All group keys are fixed-width primitives (single-pass packed fixed-key
 ///   `VortexAggregateExec` is strictly cheaper than two scans).
 /// - The group keys fit single-pass `FixedPlusStr` (fixed-width key(s) fitting
-///   in `<= 128` bits plus a single variable-length column, where
-///   `VortexAggregateExec` already handles dictionary-domain + empty-string
-///   fixed-key lanes in one pass).
+///   in `<= 128` bits plus a single variable-length column).
+/// - Known row/NDV/null/retention statistics show Pass 1 cannot eliminate
+///   enough rows to pay for the second scan.
+/// - Known `memory_budget_bytes` cannot fit the minimum Pass-1 admission and
+///   Top-K retention footprint.
 /// - `pinned_scalar_pos` points to a low-cardinality fixed-width key or leaves
 ///   no remaining variable-length column to avoid in Pass 1.
-/// - No eligible high-cardinality scalar key exists.
-pub(crate) fn select_profitable_scalar_key(
-    group_types: &[DataType],
-    pinned_scalar_pos: Option<usize>,
+/// - No eligible profitable scalar key exists.
+pub(crate) fn select_profitable_scalar_key_with_cost(
+    input: &TwoPassCostInput<'_>,
 ) -> Result<usize, TwoPassDeclineReason> {
-    if group_types.len() < 2 {
+    let columns = input.columns;
+    if columns.len() < 2 {
         return Err(TwoPassDeclineReason::UnprofitableShape);
     }
 
     let mut varlen_count = 0usize;
     let mut fixed_bits = 0usize;
     let mut all_non_varlen_fit_fixed = true;
-    for dt in group_types {
-        if is_varlen_key_type(dt) {
+    for col in columns {
+        if is_varlen_key_type(&col.data_type) {
             varlen_count += 1;
-        } else if let Some(bits) = fixed_key_bit_width(dt) {
+        } else if let Some(bits) = fixed_key_bit_width(&col.data_type) {
             // Account for 1 null-validity bit per fixed column matching
             // `FixedKeySchema` packing budget.
             fixed_bits = fixed_bits.saturating_add(bits + 1);
@@ -283,7 +362,7 @@ pub(crate) fn select_profitable_scalar_key(
     }
 
     // All fixed-width keys (e.g., Q40, Q41): packed fixed-key single-pass
-    // aggregation is always cheaper than scanning twice.
+    // aggregation is strictly cheaper than scanning twice.
     if varlen_count == 0 {
         return Err(TwoPassDeclineReason::UnprofitableShape);
     }
@@ -295,43 +374,221 @@ pub(crate) fn select_profitable_scalar_key(
         return Err(TwoPassDeclineReason::UnprofitableShape);
     }
 
-    if let Some(pos) = pinned_scalar_pos {
-        let Some(dt) = group_types.get(pos) else {
-            return Err(TwoPassDeclineReason::UnprofitableShape);
-        };
-        if is_low_cardinality_fixed_type(dt) {
-            return Err(TwoPassDeclineReason::UnprofitableShape);
-        }
-        let other_varlen = varlen_count.saturating_sub(usize::from(is_varlen_key_type(dt)));
-        if other_varlen == 0 {
-            return Err(TwoPassDeclineReason::UnprofitableShape);
-        }
-        return Ok(pos);
+    // If scan row count is known and `LIMIT + OFFSET` retains every row (or
+    // input is empty), Pass 1 cannot eliminate any rows.
+    if let Some(est_rows) = input.estimated_rows
+        && (est_rows == 0 || input.retention_bound >= est_rows)
+    {
+        return Err(TwoPassDeclineReason::UnprofitableShape);
     }
 
-    // Unpinned (1-column `ORDER BY COUNT(*) DESC`): prefer a high-cardinality
-    // fixed-width key (`Int32`/`Int64`/`UInt32`/`UInt64`/`Date`/`Timestamp`)
-    // so Pass 1 runs on prepared primitive tiles without reading any varlen
-    // column; otherwise fall back to the first varlen column (leaving at least
-    // one other varlen column skipped in Pass 1).
-    if let Some(pos) = group_types.iter().position(is_high_cardinality_fixed_type) {
-        return Ok(pos);
+    // Without row-count statistics, decline extreme `LIMIT + OFFSET` bounds
+    // conservatively because singleton retention alone could dominate memory.
+    if input.estimated_rows.is_none() && input.retention_bound > MAX_UNCOSTED_RETENTION_BOUND {
+        return Err(TwoPassDeclineReason::UnprofitableShape);
     }
-    if let Some(pos) = group_types.iter().position(is_varlen_key_type) {
-        let other_varlen = varlen_count.saturating_sub(1);
-        if other_varlen > 0 {
-            return Ok(pos);
+
+    // Per-column cost model: evaluate whether choosing `pos` as the Pass-1
+    // scalar key yields lower total scan+hash+decode cost than single-pass
+    // aggregation and fits the known memory budget.
+    let total_width_cost: u128 = columns.iter().map(column_work_weight).sum();
+
+    let evaluate_candidate = |pos: usize| -> Option<u128> {
+        let col = columns.get(pos)?;
+        if is_low_cardinality_fixed_type(&col.data_type) {
+            return None;
+        }
+        let is_varlen = is_varlen_key_type(&col.data_type);
+        let other_varlen = varlen_count.saturating_sub(usize::from(is_varlen));
+        if other_varlen == 0 {
+            return None;
+        }
+
+        // Fixed-width prepared tiles are cheaper per row in Pass 1 than varlen
+        // Arrow fallback scans.
+        let scalar_pass1_weight = if is_varlen {
+            column_work_weight(col)
+        } else {
+            u128::from(col.avg_byte_width.max(4) as u64)
+        };
+        let other_cols_weight = total_width_cost.saturating_sub(column_work_weight(col));
+
+        // Memory-budget check when grant/budget is known: verify Pass-1 full
+        // working state (estimated repeated keys + retention singletons +
+        // hash table) fits comfortably within the budget.
+        if let Some(budget) = input.memory_budget_bytes {
+            let per_admitted_key = if is_varlen {
+                size_of::<HashedStringKey>() + col.avg_byte_width + 8
+            } else {
+                size_of::<u64>() + 8
+            };
+            let est_repeated_keys = match (input.estimated_rows, col.distinct_count) {
+                (Some(est_rows), Some(ndv)) => {
+                    let non_null =
+                        est_rows.saturating_sub(col.null_count.unwrap_or(0).min(est_rows));
+                    let max_singles = if non_null <= ndv {
+                        non_null
+                    } else {
+                        ndv.saturating_mul(2).saturating_sub(non_null)
+                    };
+                    ndv.saturating_sub(max_singles)
+                }
+                (Some(est_rows), None) => est_rows / 4,
+                (None, Some(ndv)) => ndv / 2,
+                (None, None) => 0,
+            };
+            let retained_singletons = col
+                .distinct_count
+                .map_or(input.retention_bound, |ndv| ndv.min(input.retention_bound));
+            let est_admitted_keys = est_repeated_keys.saturating_add(retained_singletons);
+            let min_state_bytes = est_admitted_keys
+                .saturating_mul(per_admitted_key)
+                .saturating_add(estimate_flat_tag_table_bytes(est_admitted_keys));
+            if min_state_bytes.saturating_mul(2) > budget {
+                return None;
+            }
+        }
+
+        // Cardinality / repeat-rate / null-rate costing when statistics exist.
+        if let Some(est_rows) = input.estimated_rows {
+            let null_rows = col.null_count.unwrap_or(0).min(est_rows);
+            // NULL is unconditionally admitted; if >= 50% of rows are NULL,
+            // Pass 2 must still decode and aggregate most rows.
+            if null_rows.saturating_mul(2) >= est_rows {
+                return None;
+            }
+            let non_null_rows = est_rows.saturating_sub(null_rows);
+
+            if let Some(ndv) = col.distinct_count {
+                // If every distinct key fits in `retention_bound`, zero rows
+                // can be eliminated.
+                if ndv <= input.retention_bound {
+                    return None;
+                }
+                // Estimate upper-bound singleton rows: if average multiplicity
+                // is high (`non_null_rows >= 2 * ndv`), nearly all keys repeat
+                // at least twice and are admitted in Pass 1.
+                let max_singletons = if non_null_rows <= ndv {
+                    non_null_rows
+                } else {
+                    // Under uniform/moderate repeat distribution, keys that
+                    // appear once are bounded by `2*ndv - non_null_rows` when
+                    // `non_null_rows < 2*ndv`, falling to ~0 at >= 2*ndv.
+                    ndv.saturating_mul(2).saturating_sub(non_null_rows)
+                };
+                let est_eliminated = max_singletons.saturating_sub(input.retention_bound);
+                let est_surviving = est_rows.saturating_sub(est_eliminated);
+
+                let rows_u = est_rows as u128;
+                let surv_u = est_surviving as u128;
+                let filter_overhead: u128 = if input.has_filter { 4 } else { 0 };
+                let one_pass_cost = rows_u.saturating_mul(total_width_cost + filter_overhead);
+                // Pass 1 reads scalar + filter; Pass 2 reads scalar + filter +
+                // survivor-only composite columns.
+                let two_pass_cost = rows_u
+                    .saturating_mul(scalar_pass1_weight.saturating_mul(2) + filter_overhead * 2)
+                    .saturating_add(surv_u.saturating_mul(other_cols_weight));
+                if two_pass_cost >= one_pass_cost {
+                    return None;
+                }
+                // Normalize to per-row milli-cost so costed and uncosted
+                // candidates compare on the same unit scale.
+                let per_row_milli = two_pass_cost.saturating_mul(1_000) / rows_u.max(1);
+                return Some(per_row_milli);
+            }
+
+            // When row count is known but NDV is absent, require `retention_bound`
+            // to be strictly small relative to `est_rows` (`< 10%`) so large
+            // retention fractions decline conservatively.
+            if input.retention_bound.saturating_mul(10) >= est_rows {
+                return None;
+            }
+        }
+
+        // Fallback when NDV statistics are absent: require avoided composite
+        // work to be at least as large as the extra Pass-1 scalar scan cost,
+        // scoring on the same per-row milli-cost scale with a preference for
+        // high-cardinality fixed-width scalar keys (prepared-tile Pass 1).
+        if other_cols_weight < scalar_pass1_weight {
+            return None;
+        }
+        let base_milli = scalar_pass1_weight
+            .saturating_mul(2_000)
+            .saturating_add(other_cols_weight.saturating_mul(500));
+        let score = if is_high_cardinality_fixed_type(&col.data_type) {
+            base_milli
+        } else {
+            base_milli.saturating_add(1_000_000)
+        };
+        Some(score)
+    };
+
+    if let Some(pos) = input.pinned_scalar_pos {
+        return evaluate_candidate(pos)
+            .map(|_| pos)
+            .ok_or(TwoPassDeclineReason::UnprofitableShape);
+    }
+
+    let mut best: Option<(usize, u128)> = None;
+    for pos in 0..columns.len() {
+        if let Some(cost) = evaluate_candidate(pos)
+            && best.is_none_or(|(_, best_cost)| cost < best_cost)
+        {
+            best = Some((pos, cost));
         }
     }
-    Err(TwoPassDeclineReason::UnprofitableShape)
+    best.map(|(pos, _)| pos)
+        .ok_or(TwoPassDeclineReason::UnprofitableShape)
 }
 
-/// Conservative upper-bound byte estimate for a [`FlatTagTable<u32>`] sized
-/// for `cap` entries, used to pre-admit memory before allocation.
+/// Estimates per-row read + decode + hash work weight for one grouping column.
+#[inline]
+fn column_work_weight(col: &TwoPassColumnCostInput) -> u128 {
+    let width = u128::from(col.avg_byte_width.max(1) as u64);
+    if is_varlen_key_type(&col.data_type) {
+        // Variable-length string/binary columns pay Arrow offset/UTF-8 decode,
+        // byte hashing, and arena copy overhead beyond raw byte width.
+        width.saturating_mul(3).saturating_add(24)
+    } else {
+        width.saturating_add(4)
+    }
+}
+
+/// Evaluates whether two-pass grouped Top-K can eliminate enough composite
+/// variable-length key work to pay for a second scan using schema types only
+/// (convenience wrapper over [`select_profitable_scalar_key_with_cost`] for
+/// callers without scan statistics).
 ///
-/// DataFusion's `FlatTagTable<u32>` grows at a `3/4` load factor with a
-/// power-of-two bucket array (at least 16 buckets), 1 control byte + 4-byte
-/// `u32` slot per bucket, plus 16-byte SIMD group padding.
+/// # Errors
+///
+/// Returns [`TwoPassDeclineReason::UnprofitableShape`] when the shape is
+/// unprofitable.
+#[cfg(test)]
+pub(crate) fn select_profitable_scalar_key(
+    group_types: &[DataType],
+    pinned_scalar_pos: Option<usize>,
+) -> Result<usize, TwoPassDeclineReason> {
+    let cols: Vec<TwoPassColumnCostInput> = group_types
+        .iter()
+        .cloned()
+        .map(TwoPassColumnCostInput::from_data_type)
+        .collect();
+    select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+        columns: &cols,
+        pinned_scalar_pos,
+        retention_bound: 10,
+        estimated_rows: None,
+        has_filter: false,
+        memory_budget_bytes: None,
+    })
+}
+
+/// Exact byte-size formula for a [`FlatTagTable<u32>`] sized for `cap`
+/// entries, used to pre-admit memory before allocation.
+///
+/// DataFusion's `FlatTagTable<u32>` allocates `buckets = max(16, ceil(4*cap/3)).next_power_of_two()`,
+/// `ctrl: Vec<u8>` of length `buckets + 16`, and `slots: Vec<u32>` of length
+/// `buckets`, totaling `5 * buckets + 16` bytes.
 #[inline]
 #[must_use]
 pub(crate) fn estimate_flat_tag_table_bytes(cap: usize) -> usize {
@@ -341,9 +598,36 @@ pub(crate) fn estimate_flat_tag_table_bytes(cap: usize) -> usize {
     let buckets = cap
         .saturating_mul(4)
         .div_ceil(3)
-        .next_power_of_two()
-        .max(16);
-    buckets.saturating_mul(5).saturating_add(32)
+        .max(16)
+        .next_power_of_two();
+    buckets.saturating_mul(5).saturating_add(16)
+}
+
+/// Estimates peak live bytes for a [`StringArena`] when appending
+/// `extra_bytes` to an arena with `cur_allocated` capacity and `cur_used`
+/// bytes already written.
+///
+/// Returns `cur_allocated` without phantom doubling whenever the existing
+/// buffer already has room (`cur_used + extra_bytes <= cur_allocated`). When
+/// growth is required, accounts for old + new buffer coexistence during
+/// reallocation so callers can pre-admit peak bytes and reconcile via
+/// `sync_exact` once the old buffer drops.
+#[inline]
+#[must_use]
+pub(crate) fn estimate_string_arena_growth(
+    cur_allocated: usize,
+    cur_used: usize,
+    extra_bytes: usize,
+) -> usize {
+    if extra_bytes == 0 {
+        return cur_allocated;
+    }
+    let needed = cur_used.saturating_add(extra_bytes);
+    if needed <= cur_allocated {
+        return cur_allocated;
+    }
+    let new_cap = cur_allocated.saturating_mul(2).max(needed);
+    cur_allocated.saturating_add(new_cap)
 }
 
 /// Fast 64-bit integer hash mixer (splitmix64 finalizer) used by compact
@@ -370,19 +654,23 @@ pub(crate) struct FlatU64AdmitSet {
 
 impl FlatU64AdmitSet {
     /// Builds a [`FlatU64AdmitSet`] from already-deduplicated `keys`,
-    /// pre-admitting the projected table footprint before allocating and
-    /// reconciling the reservation to exact live bytes before returning.
+    /// pre-admitting the projected table footprint before allocating, polling
+    /// `cancel` every 4,096 keys, and reconciling the reservation to exact live
+    /// bytes before returning.
     ///
     /// # Errors
     ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// `reservation` cannot admit the table storage.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` cannot
+    /// admit the table storage, or [`DataFusionError::Execution`] if `cancel`
+    /// is triggered.
     pub(crate) fn try_from_keys(
         keys: Vec<u64>,
         admit_null: bool,
         eliminated_rows: u64,
         mut reservation: FusedReservation,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Self> {
+        const POLL_MASK: usize = 4095;
         let est_bytes = keys
             .capacity()
             .saturating_mul(size_of::<u64>())
@@ -390,6 +678,9 @@ impl FlatU64AdmitSet {
         reservation.sync_exact(est_bytes)?;
         let mut table = FlatTagTable::with_capacity(keys.len());
         for (slot, &key) in keys.iter().enumerate() {
+            if (slot & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let h = mix_u64(key);
             let idx = u32::try_from(slot).expect("admitted key slot fits in u32");
             table.insert_unique(h, idx, |&s| mix_u64(keys[s as usize]));
@@ -491,51 +782,56 @@ pub(crate) struct FlatBytesAdmitSet {
 impl FlatBytesAdmitSet {
     /// Builds a [`FlatBytesAdmitSet`] by taking ownership of deduplicated
     /// `source_keys` and `source_arena`, pre-admitting both source and new set
-    /// storage before allocating, dropping the owned source buffers, and
-    /// reconciling the reservation to exact live bytes before returning.
+    /// storage before allocating, polling `cancel` every 4,096 keys, dropping
+    /// the owned source buffers, and reconciling the reservation to exact live
+    /// bytes before returning.
     ///
     /// # Errors
     ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// `reservation` cannot admit the coexisting source and candidate set.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` cannot
+    /// admit the coexisting source and candidate set, or
+    /// [`DataFusionError::Execution`] if `cancel` is triggered.
     pub(crate) fn try_from_owned_keys(
         source_keys: Vec<HashedStringKey>,
         source_arena: StringArena,
         admit_null: bool,
         eliminated_rows: u64,
         mut reservation: FusedReservation,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Self> {
+        const POLL_MASK: usize = 4095;
         let source_bytes = source_keys
             .capacity()
             .saturating_mul(size_of::<HashedStringKey>())
             .saturating_add(source_arena.allocated_bytes());
         let mut arena_needed = 0usize;
         let mut inline_buf = [0u8; INLINE_STR_MAX];
-        for &k in &source_keys {
+        for (idx, &k) in source_keys.iter().enumerate() {
+            if (idx & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let b = k.as_bytes(&source_arena, &mut inline_buf);
             if b.len() > INLINE_STR_MAX {
                 arena_needed = arena_needed.saturating_add(b.len());
             }
         }
-        let arena_cap_est = if arena_needed == 0 {
-            0
-        } else {
-            arena_needed.next_power_of_two()
-        };
         let est_bytes = source_keys
             .len()
             .saturating_mul(size_of::<HashedStringKey>())
             .saturating_add(estimate_flat_tag_table_bytes(source_keys.len()))
-            .saturating_add(arena_cap_est);
+            .saturating_add(arena_needed);
         reservation.sync_exact(source_bytes.saturating_add(est_bytes))?;
 
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let mut arena = StringArena::default();
+        let mut arena = StringArena::with_capacity(arena_needed);
         let mut keys = Vec::with_capacity(source_keys.len());
         let mut table = FlatTagTable::with_capacity(source_keys.len());
         for (slot, &src) in source_keys.iter().enumerate() {
+            if (slot & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let b = src.as_bytes(&source_arena, &mut inline_buf);
-            let k = HashedStringKey::from_bytes(b, &mut arena, &hasher);
+            let k = HashedStringKey::from_bytes_with_hash(b, src.hash(), &mut arena);
             let h = k.hash();
             keys.push(k);
             let idx = u32::try_from(slot).expect("admitted bytes slot fits in u32");
@@ -1079,6 +1375,7 @@ mod tests {
                 true,
                 15,
                 FusedReservation::new("test_i64_admit", &pool),
+                None,
             )
             .expect("admit i64 set");
             let i64_set = CompactAdmitSet::I64(set);
@@ -1109,6 +1406,7 @@ mod tests {
                 false,
                 50,
                 FusedReservation::new("test_bytes_admit", &pool),
+                None,
             )
             .expect("admit bytes set");
             let bytes_set = CompactAdmitSet::Bytes(set);
@@ -1129,10 +1427,147 @@ mod tests {
             false,
             0,
             FusedReservation::new("test_tight_admit", &tight),
+            None,
         )
         .err()
         .expect("32 B pool must refuse FlatU64AdmitSet pre-admission");
         assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
         assert_eq!(tight.reserved(), 0);
+    }
+
+    /// Verifies [`estimate_flat_tag_table_bytes`] matches DataFusion's exact
+    /// `FlatTagTable::allocation_size()` across empty, small, boundary, and
+    /// large capacities.
+    #[test]
+    fn estimate_flat_tag_table_bytes_matches_actual_allocation_size() {
+        for cap in [0, 1, 11, 12, 13, 24, 25, 100, 1024, 4096] {
+            let table: FlatTagTable<u32> = FlatTagTable::with_capacity(cap);
+            assert_eq!(
+                estimate_flat_tag_table_bytes(cap),
+                table.allocation_size(),
+                "estimate must match FlatTagTable::allocation_size for cap={cap}"
+            );
+        }
+    }
+
+    /// Verifies [`estimate_string_arena_growth`] avoids phantom doubling when
+    /// remaining arena capacity already fits the appended bytes and accounts
+    /// for coexistence peak only on actual reallocation.
+    #[test]
+    fn estimate_string_arena_growth_avoids_phantom_doubling() {
+        // When remaining capacity holds the new string, no growth is charged.
+        assert_eq!(estimate_string_arena_growth(1024, 500, 100), 1024);
+        assert_eq!(estimate_string_arena_growth(1024, 924, 100), 1024);
+        // Zero extra bytes never charges growth.
+        assert_eq!(estimate_string_arena_growth(1024, 1024, 0), 1024);
+        // Crossing capacity charges old + new (doubled) coexistence peak.
+        assert_eq!(estimate_string_arena_growth(1024, 1000, 100), 1024 + 2048);
+        // First allocation from empty charges exact needed bytes.
+        assert_eq!(estimate_string_arena_growth(0, 0, 64), 64);
+    }
+
+    /// Verifies [`select_profitable_scalar_key_with_cost`] uses cardinality,
+    /// null counts, retention bounds, and memory budgets to admit profitable
+    /// shapes and conservatively decline unprofitable or over-budget shapes.
+    #[test]
+    fn profitability_cost_model_uses_cardinality_nulls_retention_and_budget() {
+        let base_cols = [
+            TwoPassColumnCostInput {
+                data_type: DataType::Int64,
+                distinct_count: Some(90_000),
+                null_count: Some(100),
+                avg_byte_width: 8,
+            },
+            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
+            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
+        ];
+
+        // High-NDV scalar key over 100k rows with small LIMIT+OFFSET -> profitable!
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &base_cols,
+                pinned_scalar_pos: None,
+                retention_bound: 10,
+                estimated_rows: Some(100_000),
+                has_filter: false,
+                memory_budget_bytes: Some(64 * 1024 * 1024),
+            }),
+            Ok(0)
+        );
+
+        // Low-NDV scalar key where every key repeats heavily (100k rows, 1k NDV)
+        // -> Pass 1 eliminates nothing -> MUST decline.
+        let mut low_ndv_cols = base_cols.clone();
+        low_ndv_cols[0].distinct_count = Some(1_000);
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &low_ndv_cols,
+                pinned_scalar_pos: Some(0),
+                retention_bound: 10,
+                estimated_rows: Some(100_000),
+                has_filter: false,
+                memory_budget_bytes: Some(64 * 1024 * 1024),
+            }),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+
+        // High null rate (>= 50% NULLs unconditionally admitted) -> MUST decline.
+        let mut high_null_cols = base_cols.clone();
+        high_null_cols[0].null_count = Some(60_000);
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &high_null_cols,
+                pinned_scalar_pos: Some(0),
+                retention_bound: 10,
+                estimated_rows: Some(100_000),
+                has_filter: false,
+                memory_budget_bytes: Some(64 * 1024 * 1024),
+            }),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+
+        // Retention bound >= NDV or >= estimated_rows -> zero eliminable rows -> MUST decline.
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &base_cols,
+                pinned_scalar_pos: Some(0),
+                retention_bound: 95_000,
+                estimated_rows: Some(100_000),
+                has_filter: false,
+                memory_budget_bytes: Some(64 * 1024 * 1024),
+            }),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+
+        // Uncosted huge retention bound (no row stats) -> conservatively decline.
+        let uncosted_cols = [
+            TwoPassColumnCostInput::from_data_type(DataType::Int64),
+            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
+            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
+        ];
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &uncosted_cols,
+                pinned_scalar_pos: None,
+                retention_bound: 100_000,
+                estimated_rows: None,
+                has_filter: false,
+                memory_budget_bytes: None,
+            }),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
+
+        // Memory budget too tight for retention state -> decline.
+        assert_eq!(
+            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
+                columns: &base_cols,
+                pinned_scalar_pos: Some(0),
+                retention_bound: 10_000,
+                estimated_rows: Some(100_000),
+                has_filter: false,
+                memory_budget_bytes: Some(64 * 1024),
+            }),
+            Err(TwoPassDeclineReason::UnprofitableShape)
+        );
     }
 }

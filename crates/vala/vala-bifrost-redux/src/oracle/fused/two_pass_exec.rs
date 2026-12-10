@@ -92,7 +92,7 @@ use vortex_datafusion::{VortexScanBatch, VortexSource};
 use super::admission::{
     CompactAdmitSet, FlatBoolAdmitSet, FlatBytesAdmitSet, FlatU64AdmitSet, SecondaryScalarOrder,
     TWO_PASS_ADMITTED_KEYS_METRIC, TWO_PASS_DECLINED_METRIC, TWO_PASS_ELIMINATED_ROWS_METRIC,
-    TwoPassAdmissionSpec, estimate_flat_tag_table_bytes, mix_u64,
+    TwoPassAdmissionSpec, estimate_flat_tag_table_bytes, estimate_string_arena_growth, mix_u64,
 };
 use super::aggregate::update::{SignedTileInt, UnsignedTileInt};
 use super::keys::strings::{
@@ -584,16 +584,58 @@ impl CompositeKeyVal {
     }
 }
 
+/// Bitmask for polling cancellation every 4,096 iterations inside synchronous
+/// merge, finalization, selection, and Arrow ingestion loops.
+const CANCEL_POLL_MASK: usize = 4095;
+
+/// Computes the disjoint owner partition count for `worker_count` parallel
+/// workers (`1` when single-worker so there is zero partitioning overhead,
+/// power-of-two `<= 64` when multi-worker).
+#[inline]
+#[must_use]
+fn owner_partition_count(worker_count: usize) -> usize {
+    if worker_count <= 1 {
+        1
+    } else {
+        worker_count.next_power_of_two().min(64)
+    }
+}
+
+/// Maps a 64-bit key hash to a disjoint owner partition in `0..=part_mask`
+/// using middle hash bits disjoint from `FlatTagTable`'s low bucket bits and
+/// top 7-bit H2 control tags.
+#[inline]
+#[must_use]
+const fn partition_for_hash(hash: u64, part_mask: usize) -> usize {
+    if part_mask == 0 {
+        0
+    } else {
+        ((hash >> 24) as usize) & part_mask
+    }
+}
+
+/// Derives a child [`CancellationToken`] from `parent` (or creates a fresh
+/// standalone token when `parent` is `None`) so the first sibling worker or
+/// owner failure cancels all peer tasks promptly even inside synchronous loops.
+#[inline]
+#[must_use]
+fn child_cancel_token(parent: Option<&CancellationToken>) -> CancellationToken {
+    match parent {
+        Some(token) => token.child_token(),
+        None => CancellationToken::new(),
+    }
+}
+
 /// Returns `true` when `dt` is a supported scalar or composite group key type
 /// for [`FusedTwoPassTopKExec`].
+///
+/// Arrow schema-level [`DataType::Dictionary`] columns are declined at planner
+/// admission (Vortex's internal dictionary encoding on logical `Utf8` columns
+/// still presents `DataType::Utf8` in the Arrow schema and remains supported).
 #[must_use]
 pub(crate) fn is_supported_two_pass_key_type(dt: &DataType) -> bool {
-    let logical = match dt {
-        DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
-        other => other,
-    };
     matches!(
-        logical,
+        dt,
         DataType::Utf8
             | DataType::LargeUtf8
             | DataType::Utf8View
@@ -711,33 +753,84 @@ fn build_pass1_scalar_scan(
     Ok((pass1_source, pass1_config))
 }
 
-/// Shared coordinator worker lifecycle: pops up to `target_partitions` seed
-/// morsels BEFORE spawning (`W = seeds.len()`, strictly bounded by actual
-/// morsels), runs workers on a [`JoinSet`], merges completed worker states, and
-/// aborts AND drains all remaining sibling tasks on any error, panic, or
-/// cancellation so sibling [`FusedReservation`]s drop before returning.
+/// Drains a [`JoinSet`] of parallel workers or partition owners. On the first
+/// error or panic, cancels `child_cancel` (interrupting synchronous loops at
+/// the next 4,096-entry poll), calls `join_set.abort_all()`, drains every
+/// remaining sibling task, and drops all partial results so every
+/// [`FusedReservation`] settles to zero before returning.
 ///
 /// # Errors
 ///
-/// Returns the first worker, panic, cancellation, or merge [`DataFusionError`]
-/// after aborting and draining all sibling tasks.
-async fn run_parallel_morsel_workers<Res, SpawnFn, Fut, MergeFn>(
-    file_scan_config: &FileScanConfig,
-    target_partitions: usize,
-    mut spawn_worker: SpawnFn,
-    mut merge_state: MergeFn,
-) -> DataFusionResult<Option<Res>>
+/// Returns the first task, panic, or cancellation [`DataFusionError`] after
+/// cancelling, aborting, and draining all sibling tasks.
+async fn drain_join_set_with_cancel<Res>(
+    join_set: &mut JoinSet<DataFusionResult<Res>>,
+    child_cancel: &CancellationToken,
+    capacity: usize,
+    panic_context: &str,
+) -> DataFusionResult<Vec<Res>>
 where
     Res: Send + 'static,
-    SpawnFn: FnMut(usize, Morsel, Arc<MorselScheduler>) -> Fut,
+{
+    let mut results = Vec::with_capacity(capacity);
+    let mut first_err: Option<DataFusionError> = None;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(item)) => {
+                if first_err.is_some() {
+                    drop(item);
+                    continue;
+                }
+                results.push(item);
+            }
+            Ok(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                    child_cancel.cancel();
+                    join_set.abort_all();
+                }
+            }
+            Err(join_err) => {
+                if first_err.is_none() {
+                    first_err = Some(DataFusionError::Execution(format!(
+                        "{panic_context}: {join_err}"
+                    )));
+                    child_cancel.cancel();
+                    join_set.abort_all();
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_err {
+        drop(results);
+        return Err(err);
+    }
+    Ok(results)
+}
+
+/// Pops up to `target_partitions` seed morsels BEFORE spawning (`W = seeds.len()`),
+/// spawns `W` parallel workers with a shared child [`CancellationToken`], and
+/// collects all worker results via [`drain_join_set_with_cancel`].
+///
+/// # Errors
+///
+/// Returns the first worker, panic, or cancellation [`DataFusionError`] after
+/// cancelling, aborting, and draining all sibling tasks.
+async fn collect_parallel_morsel_workers<Res, SpawnFn, Fut>(
+    file_scan_config: &FileScanConfig,
+    target_partitions: usize,
+    parent_cancel: Option<&CancellationToken>,
+    mut spawn_worker: SpawnFn,
+) -> DataFusionResult<(usize, Vec<Res>)>
+where
+    Res: Send + 'static,
+    SpawnFn: FnMut(usize, usize, Morsel, Arc<MorselScheduler>, CancellationToken) -> Fut,
     Fut: Future<Output = DataFusionResult<Res>> + Send + 'static,
-    MergeFn: FnMut(&mut Res, Res) -> DataFusionResult<()>,
 {
     let max_workers = target_partitions.max(1);
     let scheduler = Arc::new(MorselScheduler::new(file_scan_config, max_workers));
 
-    // Pop up to `max_workers` initial seed morsels BEFORE spawning so worker
-    // width `W = seeds.len()` is exact (zero idle workers, zero seed-steal race).
     let mut seeds = Vec::with_capacity(max_workers);
     for _ in 0..max_workers {
         let Some(m) = scheduler.pop_pilot() else {
@@ -746,61 +839,114 @@ where
         seeds.push(m);
     }
     if seeds.is_empty() {
-        return Ok(None);
+        return Ok((0, Vec::new()));
     }
+
+    let worker_count = seeds.len();
+    let num_partitions = owner_partition_count(worker_count);
+    let child_cancel = child_cancel_token(parent_cancel);
 
     let mut join_set: JoinSet<DataFusionResult<Res>> = JoinSet::new();
     for (worker_idx, seed) in seeds.into_iter().enumerate() {
-        let fut = spawn_worker(worker_idx, seed, Arc::clone(&scheduler));
+        let fut = spawn_worker(
+            worker_idx,
+            num_partitions,
+            seed,
+            Arc::clone(&scheduler),
+            child_cancel.clone(),
+        );
         join_set.spawn(fut);
     }
 
-    let mut merged: Option<Res> = None;
-    let mut first_err: Option<DataFusionError> = None;
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok(worker_state)) => {
-                if first_err.is_some() {
-                    drop(worker_state);
-                    continue;
-                }
-                match &mut merged {
-                    None => merged = Some(worker_state),
-                    Some(dst) => {
-                        if let Err(err) = merge_state(dst, worker_state) {
-                            first_err = Some(err);
-                            join_set.abort_all();
-                        }
-                    }
-                }
-            }
-            Ok(Err(err)) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                    join_set.abort_all();
-                }
-            }
-            Err(join_err) => {
-                if first_err.is_none() {
-                    first_err = Some(DataFusionError::Execution(format!(
-                        "two-pass worker panicked: {join_err}"
-                    )));
-                    join_set.abort_all();
-                }
-            }
-        }
-    }
-
-    if let Some(err) = first_err {
-        drop(merged);
-        return Err(err);
-    }
-    Ok(merged)
+    let results = drain_join_set_with_cancel(
+        &mut join_set,
+        &child_cancel,
+        worker_count,
+        "two-pass worker panicked",
+    )
+    .await?;
+    Ok((num_partitions, results))
 }
 
-/// Executes Pass 1 (parallel scalar-only `twopass_bare` + compact `AdmitSet`)
-/// and Pass 2 (parallel scalar-probe-first survivor-only `CompositeGroupTable`
-/// + production [`StreamingTopK`] bounded selection).
+/// Runs disjoint partition owner tasks concurrently on a [`JoinSet`] with a
+/// shared child [`CancellationToken`], draining via
+/// [`drain_join_set_with_cancel`].
+///
+/// # Errors
+///
+/// Returns the first owner, panic, or cancellation [`DataFusionError`] after
+/// cancelling, aborting, and draining all sibling owner tasks.
+async fn run_parallel_owner_tasks<Res, Fut>(
+    futs: Vec<Fut>,
+    parent_cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Vec<Res>>
+where
+    Res: Send + 'static,
+    Fut: FnOnce(CancellationToken) -> DataFusionResult<Res> + Send + 'static,
+{
+    if futs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let child_cancel = child_cancel_token(parent_cancel);
+    if futs.len() == 1 {
+        let single = futs.into_iter().next().expect("checked len == 1");
+        return single(child_cancel).map(|res| vec![res]);
+    }
+
+    let mut join_set: JoinSet<DataFusionResult<Res>> = JoinSet::new();
+    let count = futs.len();
+    for task in futs {
+        let token = child_cancel.clone();
+        join_set.spawn_blocking(move || task(token));
+    }
+
+    drain_join_set_with_cancel(
+        &mut join_set,
+        &child_cancel,
+        count,
+        "two-pass owner merge panicked",
+    )
+    .await
+}
+
+/// Builds the [`TopKSpec`] (`COUNT(*) DESC [, scalar_key ASC|DESC]`) for
+/// bounded Pass-2 selection with retention `retention`.
+fn build_two_pass_topk_spec(spec: &FusedTwoPassTopKSpec, retention: usize) -> TopKSpec {
+    let num_key_cols = spec.group_scan_cols.len();
+    let mut sort_cols = Vec::with_capacity(2);
+    sort_cols.push(TopKSortCol {
+        output_col: num_key_cols,
+        descending: true,
+        nulls_first: false,
+    });
+    match spec.admission_spec.secondary_order() {
+        SecondaryScalarOrder::Asc { nulls_first } => {
+            sort_cols.push(TopKSortCol {
+                output_col: spec.scalar_group_pos,
+                descending: false,
+                nulls_first,
+            });
+        }
+        SecondaryScalarOrder::Desc { nulls_first } => {
+            sort_cols.push(TopKSortCol {
+                output_col: spec.scalar_group_pos,
+                descending: true,
+                nulls_first,
+            });
+        }
+        SecondaryScalarOrder::Unspecified => {}
+    }
+    TopKSpec {
+        limit: retention,
+        sort_cols,
+    }
+}
+
+/// Executes Pass 1 (hash-partitioned parallel scalar-only `twopass_bare` +
+/// parallel owner merge into compact `AdmitSet`) and Pass 2 (hash-partitioned
+/// parallel scalar-probe-first survivor-only aggregation + parallel owner merge
+/// with per-partition [`StreamingTopK`] that drops each full group table
+/// immediately before final output emission).
 ///
 /// # Errors
 ///
@@ -846,7 +992,8 @@ async fn execute_two_pass_top_k(
         .object_store(&spec.file_scan_config.object_store_url)?;
     let target_partitions = context.session_config().target_partitions().max(1);
 
-    // Pass 1: strict scalar-column-only parallel `twopass_bare` admission.
+    // Pass 1: strict scalar-column-only parallel `twopass_bare` admission with
+    // hash-partitioned parallel owner merge.
     let admission = Arc::new(
         run_pass1_parallel(
             &spec,
@@ -876,14 +1023,17 @@ async fn execute_two_pass_top_k(
     }
 
     // Pass 2: parallel scalar-probe-first composite aggregation over admitted
-    // scalar keys only while keeping `admission` (and its Pass-1 reservation)
-    // live throughout Pass 2.
-    let mut table = run_pass2_parallel(
+    // scalar keys only. Drops `admission` as soon as Pass-2 scanning finishes,
+    // merges disjoint hash partitions in parallel owners, feeds each completed
+    // owner directly into bounded `StreamingTopK`, and drops each full
+    // `CompositeGroupTable` immediately so only `<= P * (offset + limit)`
+    // winning rows survive.
+    let partition_winners = run_pass2_parallel_topk(
         Arc::clone(&spec),
         Arc::clone(&object_store),
-        attempt_cancel,
+        attempt_cancel.clone(),
         &pool,
-        Arc::clone(&admission),
+        admission,
         target_partitions,
         diag_metrics.as_ref(),
     )
@@ -893,97 +1043,87 @@ async fn execute_two_pass_top_k(
         diag.publish_peak_overlap();
     }
 
-    // Pass 2 is complete; drop the Pass-1 candidate set and release its
-    // reservation before running bounded Top-K selection.
-    drop(admission);
-
+    let total_candidates: usize = partition_winners.iter().map(WinningRows::len).sum();
     let offset = spec.admission_spec.offset();
     let limit = spec.admission_spec.limit();
-    if offset >= table.len() || limit == 0 {
+    if offset >= total_candidates || limit == 0 {
         return Ok((
             RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
             None,
         ));
     }
 
-    let retention = offset.saturating_add(limit).min(table.len());
-    let num_key_cols = spec.group_scan_cols.len();
-    let aggs = [AggKind::CountStar];
-    let mut sort_cols = Vec::with_capacity(2);
-    sort_cols.push(TopKSortCol {
-        output_col: num_key_cols,
-        descending: true,
-        nulls_first: false,
-    });
-    match spec.admission_spec.secondary_order() {
-        SecondaryScalarOrder::Asc { nulls_first } => {
-            sort_cols.push(TopKSortCol {
-                output_col: spec.scalar_group_pos,
-                descending: false,
-                nulls_first,
-            });
-        }
-        SecondaryScalarOrder::Desc { nulls_first } => {
-            sort_cols.push(TopKSortCol {
-                output_col: spec.scalar_group_pos,
-                descending: true,
-                nulls_first,
-            });
-        }
-        SecondaryScalarOrder::Unspecified => {}
-    }
+    let retention = offset.saturating_add(limit).min(total_candidates);
+    let mut output_reservation = FusedReservation::new("FusedTwoPassTopK::output", &pool);
 
-    let topk_spec = TopKSpec {
-        limit: retention,
-        sort_cols,
-    };
-    let base_bytes = table.allocated_bytes();
-    let mut topk = StreamingTopK::<usize>::try_new(
-        &topk_spec,
-        num_key_cols,
-        &aggs,
-        &mut table.reservation,
-        base_bytes,
-    )?;
-    let empty_store = StrStore::new(&[], &[]);
-    let scalar_pos = spec.scalar_group_pos;
-    let mut inline_buf = [0u8; INLINE_STR_MAX];
-
-    for slot in 0..table.len() {
-        let count = table.counts[slot];
-        let acc_slots = [AccSlot { lo: count, hi: 0 }];
-        let scalar_val =
-            borrowed_col_sort_val(&table.cols[scalar_pos], &table.arena, slot, &mut inline_buf);
-        topk.push_candidate(
-            slot,
-            &acc_slots,
-            |_| scalar_val,
-            &empty_store,
-            &mut table.reservation,
-            base_bytes,
+    let batch = if partition_winners.len() == 1 {
+        // Single non-empty partition is already in exact final Top-K order.
+        let winners = &partition_winners[0];
+        let slice_indices: Vec<usize> = (offset..winners.len().min(retention)).collect();
+        let output_est = winners.estimate_emit_bytes(&spec, &slice_indices);
+        output_reservation.sync_exact(output_est)?;
+        emit_winning_rows_batch(&spec, winners, &slice_indices)?
+    } else {
+        // Merge the `<= P * retention` partition winners through one bounded
+        // `StreamingTopK<(usize, usize)>` (owner_idx, row_idx).
+        let topk_spec = build_two_pass_topk_spec(&spec, retention);
+        let num_key_cols = spec.group_scan_cols.len();
+        let aggs = [AggKind::CountStar];
+        let mut topk = StreamingTopK::<(usize, usize)>::try_new(
+            &topk_spec,
+            num_key_cols,
+            &aggs,
+            &mut output_reservation,
+            0,
         )?;
-    }
+        let empty_store = StrStore::new(&[], &[]);
+        let scalar_pos = spec.scalar_group_pos;
+        let mut inline_buf = [0u8; INLINE_STR_MAX];
+        let mut seen = 0usize;
 
-    let (winning_slots, winning_acc) = topk.finish(&mut table.reservation, base_bytes)?;
-    if offset >= winning_slots.len() {
-        return Ok((
-            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-            None,
-        ));
-    }
-    let slice_slots = &winning_slots[offset..];
-    let slice_counts = &winning_acc[offset..];
+        for (part_idx, winners) in partition_winners.iter().enumerate() {
+            for row_idx in 0..winners.len() {
+                if (seen & CANCEL_POLL_MASK) == 0 {
+                    check_cancelled(attempt_cancel.as_ref())?;
+                }
+                seen += 1;
+                let acc_slots = [AccSlot {
+                    lo: winners.counts[row_idx],
+                    hi: 0,
+                }];
+                let scalar_val = borrowed_col_sort_val(
+                    &winners.cols[scalar_pos],
+                    &winners.arena,
+                    row_idx,
+                    &mut inline_buf,
+                );
+                topk.push_candidate(
+                    (part_idx, row_idx),
+                    &acc_slots,
+                    |_| scalar_val,
+                    &empty_store,
+                    &mut output_reservation,
+                    0,
+                )?;
+            }
+        }
 
-    let output_est = table.estimate_emit_bytes(slice_slots);
-    let live_bytes = table.reservation.reserved().max(table.allocated_bytes());
-    table
-        .reservation
-        .sync_exact(live_bytes.saturating_add(output_est))?;
+        let (winning_refs, _winning_acc) =
+            topk.finish_cancellable(&mut output_reservation, 0, attempt_cancel.as_ref())?;
+        if offset >= winning_refs.len() {
+            return Ok((
+                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+                None,
+            ));
+        }
+        let slice_refs = &winning_refs[offset..];
+        let output_est = estimate_multi_partition_emit_bytes(&spec, &partition_winners, slice_refs);
+        let live_res = output_reservation.reserved();
+        output_reservation.sync_exact(live_res.saturating_add(output_est))?;
+        emit_multi_partition_winners_batch(&spec, &partition_winners, slice_refs)?
+    };
 
-    let batch = emit_compact_two_pass_batch(&spec, &table, slice_slots, slice_counts)?;
-    drop(winning_slots);
-    drop(winning_acc);
-    let mut output_reservation = table.into_reservation();
+    drop(partition_winners);
     output_reservation.sync_exact(batch.get_array_memory_size())?;
     Ok((batch, Some(output_reservation)))
 }
@@ -1071,12 +1211,14 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
 
     /// Pre-admits projected growth (including coexisting old + new buffers
     /// during table/vector reallocation) before inserting a new distinct key.
+    /// Returns `true` if any underlying buffer is expected to grow so the
+    /// caller can reconcile exact live bytes once old buffers drop.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
     /// refuses the projected capacity growth.
-    fn reserve_for_insert(&mut self) -> DataFusionResult<()> {
+    fn reserve_for_insert(&mut self) -> DataFusionResult<bool> {
         let next_len = self.keys.len().saturating_add(1);
         let vec_growing = next_len > self.keys.capacity();
         let projected_cap = if vec_growing {
@@ -1085,9 +1227,9 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
             self.keys.capacity()
         };
         let cur_table = self.table.allocation_size();
-        let next_table = estimate_flat_tag_table_bytes(next_len);
-        let table_est = if next_table > cur_table {
-            cur_table.saturating_add(next_table)
+        let table_growing = next_len > self.table.capacity();
+        let table_est = if table_growing {
+            cur_table.saturating_add(estimate_flat_tag_table_bytes(next_len))
         } else {
             cur_table
         };
@@ -1102,27 +1244,29 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
         let projected = table_est
             .saturating_add(keys_est)
             .saturating_add(DupBitset::estimate_bytes(projected_cap));
-        self.reservation.sync(projected)
+        self.reservation.sync(projected)?;
+        Ok(table_growing || vec_growing)
     }
 
-    /// Records a collapsed run of `val` (`is_dup = run_len >= 2`).
+    /// Records a collapsed run of `val` (`is_dup = run_len >= 2`) using
+    /// precomputed hash `h`.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new
     /// distinct key exceeds the memory pool.
-    fn record_run(
+    fn record_run_with_hash(
         &mut self,
         val: T,
+        h: u64,
         is_dup: bool,
         hash_fn: impl Fn(T) -> u64,
     ) -> DataFusionResult<()> {
-        let h = hash_fn(val);
         if let Some(&slot) = self.table.find(h, |&s| self.keys[s as usize] == val) {
             self.dup_bits.mark_dup(slot as usize);
             return Ok(());
         }
-        self.reserve_for_insert()?;
+        let grew = self.reserve_for_insert()?;
         let slot = self.keys.len();
         let next_idx = u32::try_from(slot).expect("pass1 keys fit in u32");
         self.keys.push(val);
@@ -1130,6 +1274,9 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
         let keys_ref = &self.keys;
         self.table
             .insert_unique(h, next_idx, |&s| hash_fn(keys_ref[s as usize]));
+        if grew {
+            self.reservation.sync_exact(self.allocated_bytes())?;
+        }
         Ok(())
     }
 
@@ -1139,16 +1286,32 @@ impl<T: Copy + Eq> Pass1PrimBare<T> {
         self.has_null = true;
     }
 
-    /// Merges another worker's bare Pass-1 primitive set into `self`.
+    /// Returns `true` when this shard holds no keys and no `NULL` observation.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && !self.has_null
+    }
+
+    /// Merges another worker's bare Pass-1 primitive shard into `self`,
+    /// polling `cancel` every 4,096 entries.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if merging exceeds the
-    /// memory pool.
-    fn merge_from(&mut self, other: Self, hash_fn: impl Fn(T) -> u64) -> DataFusionResult<()> {
+    /// Returns [`DataFusionError::ResourcesExhausted`] on memory exhaustion or
+    /// [`DataFusionError::Execution`] on cancellation.
+    fn merge_from(
+        &mut self,
+        other: Self,
+        hash_fn: impl Fn(T) -> u64,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
         self.has_null |= other.has_null;
         for (idx, &val) in other.keys.iter().enumerate() {
-            self.record_run(val, other.dup_bits.is_dup(idx), &hash_fn)?;
+            if (idx & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            let h = hash_fn(val);
+            self.record_run_with_hash(val, h, other.dup_bits.is_dup(idx), &hash_fn)?;
         }
         Ok(())
     }
@@ -1161,7 +1324,9 @@ struct Pass1BytesBare {
     keys: Vec<HashedStringKey>,
     dup_bits: DupBitset,
     arena: StringArena,
-    hasher: LocalByteHasher,
+    /// Exact payload bytes already written into [`Self::arena`], used to avoid
+    /// phantom doubling when remaining capacity fits the next key.
+    arena_used_bytes: usize,
     has_null: bool,
     reservation: FusedReservation,
 }
@@ -1174,10 +1339,16 @@ impl Pass1BytesBare {
             keys: Vec::new(),
             dup_bits: DupBitset::default(),
             arena: StringArena::default(),
-            hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+            arena_used_bytes: 0,
             has_null: false,
             reservation: FusedReservation::new("FusedTwoPassTopK::pass1", pool),
         }
+    }
+
+    /// Returns `true` when this shard holds no keys and no `NULL` observation.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && !self.has_null
     }
 
     /// Returns live allocated bytes held by this bare Pass-1 bytes set.
@@ -1201,7 +1372,7 @@ impl Pass1BytesBare {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
     /// refuses the projected capacity growth.
-    fn reserve_for_insert(&mut self, extra_arena_bytes: usize) -> DataFusionResult<()> {
+    fn reserve_for_insert(&mut self, extra_arena_bytes: usize) -> DataFusionResult<bool> {
         let next_len = self.keys.len().saturating_add(1);
         let vec_growing = next_len > self.keys.capacity();
         let projected_cap = if vec_growing {
@@ -1210,9 +1381,9 @@ impl Pass1BytesBare {
             self.keys.capacity()
         };
         let cur_table = self.table.allocation_size();
-        let next_table = estimate_flat_tag_table_bytes(next_len);
-        let table_est = if next_table > cur_table {
-            cur_table.saturating_add(next_table)
+        let table_growing = next_len > self.table.capacity();
+        let table_est = if table_growing {
+            cur_table.saturating_add(estimate_flat_tag_table_bytes(next_len))
         } else {
             cur_table
         };
@@ -1225,30 +1396,25 @@ impl Pass1BytesBare {
             projected_cap.saturating_mul(size_of::<HashedStringKey>())
         };
         let cur_arena = self.arena.allocated_bytes();
-        let arena_projected = if extra_arena_bytes == 0 {
-            cur_arena
-        } else {
-            cur_arena.saturating_add(
-                cur_arena
-                    .saturating_add(extra_arena_bytes)
-                    .next_power_of_two(),
-            )
-        };
+        let arena_projected =
+            estimate_string_arena_growth(cur_arena, self.arena_used_bytes, extra_arena_bytes);
+        let arena_growing = arena_projected > cur_arena;
         let projected = table_est
             .saturating_add(keys_est)
             .saturating_add(DupBitset::estimate_bytes(projected_cap))
             .saturating_add(arena_projected);
-        self.reservation.sync(projected)
+        self.reservation.sync(projected)?;
+        Ok(table_growing || vec_growing || arena_growing)
     }
 
-    /// Records one observation of borrowed `bytes` and returns its dense slot.
+    /// Records one observation of borrowed `bytes` with precomputed hash `h`
+    /// and returns its dense slot.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new
     /// distinct key exceeds the memory pool.
-    fn record_bytes(&mut self, bytes: &[u8]) -> DataFusionResult<usize> {
-        let h = HashedStringKey::hash_bytes(bytes, &self.hasher);
+    fn record_bytes_with_hash(&mut self, bytes: &[u8], h: u64) -> DataFusionResult<usize> {
         if let Some(&slot) = self.table.find(h, |&s| {
             let k = self.keys[s as usize];
             k.hash() == h && k.eq_raw_bytes(bytes, &self.arena)
@@ -1262,8 +1428,9 @@ impl Pass1BytesBare {
         } else {
             0
         };
-        self.reserve_for_insert(extra)?;
-        let k = HashedStringKey::from_bytes(bytes, &mut self.arena, &self.hasher);
+        let grew = self.reserve_for_insert(extra)?;
+        let k = HashedStringKey::from_bytes_with_hash(bytes, h, &mut self.arena);
+        self.arena_used_bytes = self.arena_used_bytes.saturating_add(extra);
         let slot = self.keys.len();
         let idx = u32::try_from(slot).expect("pass1 bytes keys fit in u32");
         self.keys.push(k);
@@ -1271,6 +1438,9 @@ impl Pass1BytesBare {
         let keys_ref = &self.keys;
         self.table
             .insert_unique(h, idx, |&s| keys_ref[s as usize].hash());
+        if grew {
+            self.reservation.sync_exact(self.allocated_bytes())?;
+        }
         Ok(slot)
     }
 
@@ -1287,17 +1457,24 @@ impl Pass1BytesBare {
         self.has_null = true;
     }
 
-    /// Merges another worker's bare Pass-1 bytes set into `self` reusing cached
-    /// hashes.
+    /// Merges another worker's bare Pass-1 bytes shard into `self` reusing
+    /// cached hashes and polling `cancel` every 4,096 entries.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if merging exceeds the
-    /// memory pool.
-    fn merge_from(&mut self, other: Self) -> DataFusionResult<()> {
+    /// Returns [`DataFusionError::ResourcesExhausted`] on memory exhaustion or
+    /// [`DataFusionError::Execution`] on cancellation.
+    fn merge_from(
+        &mut self,
+        other: Self,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
         self.has_null |= other.has_null;
         let mut inline_buf = [0u8; INLINE_STR_MAX];
         for (src_slot, &k) in other.keys.iter().enumerate() {
+            if (src_slot & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
             let bytes = k.as_bytes(&other.arena, &mut inline_buf);
             let h = k.hash();
             if let Some(&slot) = self.table.find(h, |&s| {
@@ -1312,8 +1489,9 @@ impl Pass1BytesBare {
             } else {
                 0
             };
-            self.reserve_for_insert(extra)?;
-            let new_k = HashedStringKey::from_bytes(bytes, &mut self.arena, &self.hasher);
+            let grew = self.reserve_for_insert(extra)?;
+            let new_k = HashedStringKey::from_bytes_with_hash(bytes, h, &mut self.arena);
+            self.arena_used_bytes = self.arena_used_bytes.saturating_add(extra);
             let dst_slot = self.keys.len();
             let idx = u32::try_from(dst_slot).expect("pass1 merged keys fit in u32");
             self.keys.push(new_k);
@@ -1322,256 +1500,281 @@ impl Pass1BytesBare {
             let keys_ref = &self.keys;
             self.table
                 .insert_unique(h, idx, |&s| keys_ref[s as usize].hash());
+            if grew {
+                self.reservation.sync_exact(self.allocated_bytes())?;
+            }
         }
         Ok(())
     }
 }
 
-/// Per-worker bare Pass-1 state specialized by [`ScalarKeyFamily`].
+/// Partitioned per-worker bare Pass-1 state specialized by [`ScalarKeyFamily`].
+/// Each worker routes keys into `num_partitions` disjoint hash shards so owner
+/// tasks can merge and select candidates concurrently without a serial global
+/// coordinator merge.
 enum Pass1WorkerState {
-    I64(Pass1PrimBare<i64>),
-    U64(Pass1PrimBare<u64>),
+    I64 {
+        shards: Vec<Pass1PrimBare<i64>>,
+        part_mask: usize,
+    },
+    U64 {
+        shards: Vec<Pass1PrimBare<u64>>,
+        part_mask: usize,
+    },
     Bool {
         /// `0` = unseen, `1` = seen once, `2` = seen at least twice.
         false_state: u8,
         /// `0` = unseen, `1` = seen once, `2` = seen at least twice.
         true_state: u8,
         has_null: bool,
-        reservation: FusedReservation,
     },
-    Bytes(Pass1BytesBare),
+    Bytes {
+        shards: Vec<Pass1BytesBare>,
+        part_mask: usize,
+        hasher: LocalByteHasher,
+    },
 }
 
 impl Pass1WorkerState {
-    /// Creates an empty per-worker bare Pass-1 state for `family`.
-    fn new(family: ScalarKeyFamily, pool: &Arc<dyn MemoryPool>) -> Self {
+    /// Creates an empty hash-partitioned per-worker bare Pass-1 state for
+    /// `family` with `num_partitions` disjoint shards.
+    fn new(family: ScalarKeyFamily, num_partitions: usize, pool: &Arc<dyn MemoryPool>) -> Self {
+        let p = num_partitions.max(1);
+        let part_mask = p - 1;
         match family {
-            ScalarKeyFamily::I64 => Self::I64(Pass1PrimBare::new(pool)),
-            ScalarKeyFamily::U64 => Self::U64(Pass1PrimBare::new(pool)),
+            ScalarKeyFamily::I64 => Self::I64 {
+                shards: (0..p).map(|_| Pass1PrimBare::new(pool)).collect(),
+                part_mask,
+            },
+            ScalarKeyFamily::U64 => Self::U64 {
+                shards: (0..p).map(|_| Pass1PrimBare::new(pool)).collect(),
+                part_mask,
+            },
             ScalarKeyFamily::Bool => Self::Bool {
                 false_state: 0,
                 true_state: 0,
                 has_null: false,
-                reservation: FusedReservation::new("FusedTwoPassTopK::pass1", pool),
             },
-            ScalarKeyFamily::Bytes => Self::Bytes(Pass1BytesBare::new(pool)),
-        }
-    }
-
-    /// Merges `other` into `self`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] on memory exhaustion or
-    /// [`DataFusionError::Internal`] on family mismatch.
-    fn merge_from(&mut self, other: Self) -> DataFusionResult<()> {
-        match (self, other) {
-            (Self::I64(dst), Self::I64(src)) => dst.merge_from(src, |v| mix_u64(v.cast_unsigned())),
-            (Self::U64(dst), Self::U64(src)) => dst.merge_from(src, mix_u64),
-            (
-                Self::Bool {
-                    false_state: df,
-                    true_state: dt,
-                    has_null: dn,
-                    ..
-                },
-                Self::Bool {
-                    false_state: sf,
-                    true_state: st,
-                    has_null: sn,
-                    ..
-                },
-            ) => {
-                *df = df.saturating_add(sf).min(2);
-                *dt = dt.saturating_add(st).min(2);
-                *dn |= sn;
-                Ok(())
-            }
-            (Self::Bytes(dst), Self::Bytes(src)) => dst.merge_from(src),
-            _ => Err(DataFusionError::Internal(
-                "Pass-1 worker state family mismatch".to_owned(),
-            )),
-        }
-    }
-
-    /// Finalizes the merged bare Pass-1 state into a compact
-    /// [`CompactAdmitSet`], pre-admitting all temporary selection buffers and
-    /// coexisting source/destination storage BEFORE allocation, and shrinking
-    /// the reservation ONLY AFTER source buffers drop.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
-    /// refuses temporary selection or candidate-set storage.
-    fn finalize(self, spec: &TwoPassAdmissionSpec) -> DataFusionResult<CompactAdmitSet> {
-        let retention_bound = spec.limit().saturating_add(spec.offset());
-        let order = spec.secondary_order();
-
-        match self {
-            Self::I64(mut tbl) => {
-                let (admitted_keys, eliminated_rows) = select_bare_prim_candidates(&mut tbl, spec)?;
-                let admit_null = tbl.has_null;
-                let reservation = tbl.reservation;
-                drop(tbl.table);
-                drop(tbl.keys);
-                drop(tbl.dup_bits);
-                let raw_keys: Vec<u64> =
-                    admitted_keys.into_iter().map(i64::cast_unsigned).collect();
-                let set = FlatU64AdmitSet::try_from_keys(
-                    raw_keys,
-                    admit_null,
-                    eliminated_rows,
-                    reservation,
-                )?;
-                Ok(CompactAdmitSet::I64(set))
-            }
-            Self::U64(mut tbl) => {
-                let (admitted_keys, eliminated_rows) = select_bare_prim_candidates(&mut tbl, spec)?;
-                let admit_null = tbl.has_null;
-                let reservation = tbl.reservation;
-                drop(tbl.table);
-                drop(tbl.keys);
-                drop(tbl.dup_bits);
-                let set = FlatU64AdmitSet::try_from_keys(
-                    admitted_keys,
-                    admit_null,
-                    eliminated_rows,
-                    reservation,
-                )?;
-                Ok(CompactAdmitSet::U64(set))
-            }
-            Self::Bool {
-                false_state,
-                true_state,
-                has_null,
-                reservation,
-            } => {
-                let mut admit_false = false_state >= 2;
-                let mut admit_true = true_state >= 2;
-                let mut singletons = Vec::new();
-                if false_state == 1 {
-                    singletons.push(false);
-                }
-                if true_state == 1 {
-                    singletons.push(true);
-                }
-                let singleton_count = singletons.len();
-                if matches!(order, SecondaryScalarOrder::Desc { .. }) {
-                    singletons.reverse();
-                }
-                let mut admitted_singletons = 0usize;
-                for b in singletons.into_iter().take(retention_bound) {
-                    if b {
-                        admit_true = true;
-                    } else {
-                        admit_false = true;
-                    }
-                    admitted_singletons += 1;
-                }
-                let eliminated_rows = (singleton_count - admitted_singletons) as u64;
-                Ok(CompactAdmitSet::Bool(FlatBoolAdmitSet::new(
-                    admit_false,
-                    admit_true,
-                    has_null,
-                    eliminated_rows,
-                    reservation,
-                )))
-            }
-            Self::Bytes(mut tbl) => {
-                let mut repeated_count = 0usize;
-                let mut singleton_count = 0usize;
-                for idx in 0..tbl.keys.len() {
-                    if tbl.dup_bits.is_dup(idx) {
-                        repeated_count += 1;
-                    } else {
-                        singleton_count += 1;
-                    }
-                }
-                let heap_cap = retention_bound.min(singleton_count);
-                let base_bytes = tbl.allocated_bytes();
-                let total_selected = repeated_count.saturating_add(heap_cap);
-                let sel_bytes = singleton_count
-                    .saturating_mul(size_of::<usize>())
-                    .saturating_add(total_selected.saturating_mul(size_of::<HashedStringKey>()));
-                // Pre-admit selection index buffer + selected key buffer BEFORE allocating.
-                tbl.reservation
-                    .sync_exact(base_bytes.saturating_add(sel_bytes))?;
-
-                let mut singleton_indices = Vec::with_capacity(singleton_count);
-                let mut selected_keys = Vec::with_capacity(total_selected);
-                for (idx, &k) in tbl.keys.iter().enumerate() {
-                    if tbl.dup_bits.is_dup(idx) {
-                        selected_keys.push(k);
-                    } else {
-                        singleton_indices.push(idx);
-                    }
-                }
-                let selected_singletons = select_top_bytes_singletons(
-                    &mut singleton_indices,
-                    &tbl.keys,
-                    &tbl.arena,
-                    heap_cap,
-                    order,
-                );
-                let admitted_singletons = selected_singletons.len();
-                for &idx in selected_singletons {
-                    selected_keys.push(tbl.keys[idx]);
-                }
-                let eliminated_rows = (singleton_count - admitted_singletons) as u64;
-                drop(singleton_indices);
-                drop(tbl.table);
-                drop(tbl.keys);
-                drop(tbl.dup_bits);
-
-                let set = FlatBytesAdmitSet::try_from_owned_keys(
-                    selected_keys,
-                    tbl.arena,
-                    tbl.has_null,
-                    eliminated_rows,
-                    tbl.reservation,
-                )?;
-                Ok(CompactAdmitSet::Bytes(set))
-            }
+            ScalarKeyFamily::Bytes => Self::Bytes {
+                shards: (0..p).map(|_| Pass1BytesBare::new(pool)).collect(),
+                part_mask,
+                hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+            },
         }
     }
 }
 
-/// Selects all repeated primitive keys (`dup_bits == true`) plus the top
-/// `retention_bound` singletons in `order` directly from bare Pass-1 state,
-/// pre-admitting all temporary selection buffers before allocating.
+/// Pruned per-partition Pass-1 primitive owner output (all repeated keys plus
+/// at most `retention_bound` top singletons for one disjoint hash partition,
+/// emitted after dropping the full partition hash table).
+struct Pass1PrimOwnerOut<T> {
+    repeated: Vec<T>,
+    singletons: Vec<T>,
+    has_null: bool,
+    eliminated_rows: u64,
+    _reservation: FusedReservation,
+}
+
+/// Pruned per-partition Pass-1 bytes owner output (all repeated keys plus at
+/// most `retention_bound` top singletons for one disjoint hash partition,
+/// emitted after dropping the full partition hash table).
+struct Pass1BytesOwnerOut {
+    repeated: Vec<HashedStringKey>,
+    singletons: Vec<HashedStringKey>,
+    arena: StringArena,
+    has_null: bool,
+    eliminated_rows: u64,
+    reservation: FusedReservation,
+}
+
+/// Merges one owner partition's primitive Pass-1 shards, selects all repeated
+/// keys plus the top `retention_bound` singletons, and drops the full hash
+/// table immediately before returning.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool cannot
-/// admit the selection heap and output key vector.
-fn select_bare_prim_candidates<T: Copy + Ord>(
-    tbl: &mut Pass1PrimBare<T>,
-    spec: &TwoPassAdmissionSpec,
-) -> DataFusionResult<(Vec<T>, u64)> {
+/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+fn finalize_pass1_prim_owner<T: Copy + Ord>(
+    mut shards: Vec<Pass1PrimBare<T>>,
+    spec: TwoPassAdmissionSpec,
+    hash_fn: impl Fn(T) -> u64,
+    cancel: &CancellationToken,
+) -> DataFusionResult<Pass1PrimOwnerOut<T>> {
+    // Pick the largest shard as destination to minimize rehash/copy work.
+    let best_idx = shards
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, s)| s.keys.len())
+        .map_or(0, |(idx, _)| idx);
+    let mut dst = shards.swap_remove(best_idx);
+    for src in shards {
+        if !src.is_empty() {
+            dst.merge_from(src, &hash_fn, Some(cancel))?;
+        }
+    }
+    let (repeated, singletons, eliminated_rows) =
+        select_bare_prim_candidates_split(&mut dst, &spec, Some(cancel))?;
+    let has_null = dst.has_null;
+    let mut reservation = dst.reservation;
+    drop(dst.table);
+    drop(dst.keys);
+    drop(dst.dup_bits);
+    let live_bytes = repeated
+        .capacity()
+        .saturating_add(singletons.capacity())
+        .saturating_mul(size_of::<T>());
+    reservation.sync_exact(live_bytes)?;
+    Ok(Pass1PrimOwnerOut {
+        repeated,
+        singletons,
+        has_null,
+        eliminated_rows,
+        _reservation: reservation,
+    })
+}
+
+/// Merges one owner partition's byte-key Pass-1 shards, selects all repeated
+/// keys plus the top `retention_bound` singletons, and drops the full hash
+/// table immediately before returning.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+fn finalize_pass1_bytes_owner(
+    mut shards: Vec<Pass1BytesBare>,
+    spec: TwoPassAdmissionSpec,
+    cancel: &CancellationToken,
+) -> DataFusionResult<Pass1BytesOwnerOut> {
+    let best_idx = shards
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, s)| s.keys.len())
+        .map_or(0, |(idx, _)| idx);
+    let mut dst = shards.swap_remove(best_idx);
+    for src in shards {
+        if !src.is_empty() {
+            dst.merge_from(src, Some(cancel))?;
+        }
+    }
+
     let retention_bound = spec.limit().saturating_add(spec.offset());
     let order = spec.secondary_order();
-    let base_bytes = tbl.allocated_bytes();
     let mut repeated_count = 0usize;
     let mut singleton_count = 0usize;
-    for idx in 0..tbl.keys.len() {
-        if tbl.dup_bits.is_dup(idx) {
+    for idx in 0..dst.keys.len() {
+        if (idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(Some(cancel))?;
+        }
+        if dst.dup_bits.is_dup(idx) {
             repeated_count += 1;
         } else {
             singleton_count += 1;
         }
     }
     let heap_cap = retention_bound.min(singleton_count);
-    let total_admitted = repeated_count.saturating_add(heap_cap);
-    let temp_bytes = heap_cap
-        .saturating_add(total_admitted)
-        .saturating_mul(size_of::<T>());
-    tbl.reservation
-        .sync_exact(base_bytes.saturating_add(temp_bytes))?;
+    let base_bytes = dst.allocated_bytes();
+    let sel_bytes = heap_cap.saturating_mul(size_of::<usize>()).saturating_add(
+        repeated_count
+            .saturating_add(heap_cap)
+            .saturating_mul(size_of::<HashedStringKey>()),
+    );
+    dst.reservation
+        .sync_exact(base_bytes.saturating_add(sel_bytes))?;
 
-    let mut out = Vec::with_capacity(total_admitted);
-    for (idx, &k) in tbl.keys.iter().enumerate() {
-        if tbl.dup_bits.is_dup(idx) {
-            out.push(k);
+    let mut repeated = Vec::with_capacity(repeated_count);
+    let mut top_singleton_heap: Vec<usize> = Vec::with_capacity(heap_cap);
+    let cmp_idx = |&a: &usize, &b: &usize| -> Ordering {
+        let mut buf_a = [0u8; INLINE_STR_MAX];
+        let mut buf_b = [0u8; INLINE_STR_MAX];
+        let ba = dst.keys[a].as_bytes(&dst.arena, &mut buf_a);
+        let bb = dst.keys[b].as_bytes(&dst.arena, &mut buf_b);
+        match order {
+            SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => ba.cmp(bb),
+            SecondaryScalarOrder::Desc { .. } => bb.cmp(ba),
+        }
+    };
+    for (idx, &k) in dst.keys.iter().enumerate() {
+        if (idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(Some(cancel))?;
+        }
+        if dst.dup_bits.is_dup(idx) {
+            repeated.push(k);
+        } else if heap_cap > 0 {
+            bounded_max_heap_push(&mut top_singleton_heap, heap_cap, idx, &cmp_idx);
+        }
+    }
+    let mut singletons = Vec::with_capacity(top_singleton_heap.len());
+    for (i, idx) in top_singleton_heap.into_iter().enumerate() {
+        if (i & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(Some(cancel))?;
+        }
+        singletons.push(dst.keys[idx]);
+    }
+    let eliminated_rows = (singleton_count - singletons.len()) as u64;
+    let has_null = dst.has_null;
+    let arena = dst.arena;
+    let mut reservation = dst.reservation;
+    drop(dst.table);
+    drop(dst.keys);
+    drop(dst.dup_bits);
+    let live_bytes = repeated
+        .capacity()
+        .saturating_add(singletons.capacity())
+        .saturating_mul(size_of::<HashedStringKey>())
+        .saturating_add(arena.allocated_bytes());
+    reservation.sync_exact(live_bytes)?;
+    Ok(Pass1BytesOwnerOut {
+        repeated,
+        singletons,
+        arena,
+        has_null,
+        eliminated_rows,
+        reservation,
+    })
+}
+
+/// Combines pruned per-partition primitive Pass-1 owner outputs into the final
+/// [`FlatU64AdmitSet`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+fn combine_pass1_prim_owners<T: Copy + Ord>(
+    owners: Vec<Pass1PrimOwnerOut<T>>,
+    spec: &TwoPassAdmissionSpec,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
+    to_u64: impl Fn(T) -> u64,
+) -> DataFusionResult<FlatU64AdmitSet> {
+    let retention_bound = spec.limit().saturating_add(spec.offset());
+    let order = spec.secondary_order();
+    let mut admit_null = false;
+    let mut eliminated_rows = 0u64;
+    let mut total_repeated = 0usize;
+    let mut total_singletons = 0usize;
+    for o in &owners {
+        admit_null |= o.has_null;
+        eliminated_rows = eliminated_rows.saturating_add(o.eliminated_rows);
+        total_repeated = total_repeated.saturating_add(o.repeated.len());
+        total_singletons = total_singletons.saturating_add(o.singletons.len());
+    }
+    let heap_cap = retention_bound.min(total_singletons);
+    let total_admitted = total_repeated.saturating_add(heap_cap);
+    let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool);
+    let temp_bytes = total_admitted
+        .saturating_mul(size_of::<u64>())
+        .saturating_add(heap_cap.saturating_mul(size_of::<T>()));
+    reservation.sync_exact(temp_bytes)?;
+
+    let mut raw_keys = Vec::with_capacity(total_admitted);
+    let mut seen_idx = 0usize;
+    for o in &owners {
+        for &k in &o.repeated {
+            if (seen_idx & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            seen_idx += 1;
+            raw_keys.push(to_u64(k));
         }
     }
 
@@ -1579,7 +1782,290 @@ fn select_bare_prim_candidates<T: Copy + Ord>(
         match order {
             SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => {
                 let mut smallest: BinaryHeap<T> = BinaryHeap::with_capacity(heap_cap);
+                for o in &owners {
+                    for &k in &o.singletons {
+                        if (seen_idx & CANCEL_POLL_MASK) == 0 {
+                            check_cancelled(cancel)?;
+                        }
+                        seen_idx += 1;
+                        if smallest.len() < heap_cap {
+                            smallest.push(k);
+                        } else if let Some(&worst) = smallest.peek()
+                            && k < worst
+                        {
+                            let _ = smallest.pop();
+                            smallest.push(k);
+                        }
+                    }
+                }
+                raw_keys.extend(smallest.into_iter().map(to_u64));
+            }
+            SecondaryScalarOrder::Desc { .. } => {
+                let mut largest: BinaryHeap<Reverse<T>> = BinaryHeap::with_capacity(heap_cap);
+                for o in &owners {
+                    for &k in &o.singletons {
+                        if (seen_idx & CANCEL_POLL_MASK) == 0 {
+                            check_cancelled(cancel)?;
+                        }
+                        seen_idx += 1;
+                        if largest.len() < heap_cap {
+                            largest.push(Reverse(k));
+                        } else if let Some(&Reverse(worst)) = largest.peek()
+                            && k > worst
+                        {
+                            let _ = largest.pop();
+                            largest.push(Reverse(k));
+                        }
+                    }
+                }
+                raw_keys.extend(largest.into_iter().map(|Reverse(k)| to_u64(k)));
+            }
+        }
+    }
+    eliminated_rows = eliminated_rows.saturating_add((total_singletons - heap_cap) as u64);
+    drop(owners);
+
+    FlatU64AdmitSet::try_from_keys(raw_keys, admit_null, eliminated_rows, reservation, cancel)
+}
+
+/// Combines pruned per-partition byte-key Pass-1 owner outputs into the final
+/// [`FlatBytesAdmitSet`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+fn combine_pass1_bytes_owners(
+    owners: Vec<Pass1BytesOwnerOut>,
+    spec: &TwoPassAdmissionSpec,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<FlatBytesAdmitSet> {
+    if owners.len() == 1 {
+        let mut o = owners.into_iter().next().expect("checked len == 1");
+        let total = o.repeated.len().saturating_add(o.singletons.len());
+        let existing_bytes = o
+            .repeated
+            .capacity()
+            .saturating_add(o.singletons.capacity())
+            .saturating_mul(size_of::<HashedStringKey>())
+            .saturating_add(o.arena.allocated_bytes());
+        let combined_vec_bytes = total.saturating_mul(size_of::<HashedStringKey>());
+        // Pre-admit combined key vector while `o.repeated` + `o.singletons` coexist.
+        o.reservation
+            .sync_exact(existing_bytes.saturating_add(combined_vec_bytes))?;
+        let mut keys = Vec::with_capacity(total);
+        let mut copied = 0usize;
+        for k in o.repeated {
+            if (copied & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            copied += 1;
+            keys.push(k);
+        }
+        for k in o.singletons {
+            if (copied & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            copied += 1;
+            keys.push(k);
+        }
+        o.reservation.sync_exact(
+            keys.capacity()
+                .saturating_mul(size_of::<HashedStringKey>())
+                .saturating_add(o.arena.allocated_bytes()),
+        )?;
+        return FlatBytesAdmitSet::try_from_owned_keys(
+            keys,
+            o.arena,
+            o.has_null,
+            o.eliminated_rows,
+            o.reservation,
+            cancel,
+        );
+    }
+
+    let retention_bound = spec.limit().saturating_add(spec.offset());
+    let order = spec.secondary_order();
+    let mut admit_null = false;
+    let mut eliminated_rows = 0u64;
+    let mut total_repeated = 0usize;
+    let mut total_singletons = 0usize;
+    for o in &owners {
+        admit_null |= o.has_null;
+        eliminated_rows = eliminated_rows.saturating_add(o.eliminated_rows);
+        total_repeated = total_repeated.saturating_add(o.repeated.len());
+        total_singletons = total_singletons.saturating_add(o.singletons.len());
+    }
+    let keep_singletons = retention_bound.min(total_singletons);
+
+    // Pre-admit bounded top-K singleton heap BEFORE allocating, then scan all
+    // owners' singletons while polling `cancel` every 4,096 items.
+    let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool);
+    let heap_bytes = keep_singletons.saturating_mul(size_of::<(usize, usize)>());
+    reservation.sync_exact(heap_bytes)?;
+    let mut top_singletons: Vec<(usize, usize)> = Vec::with_capacity(keep_singletons);
+    if keep_singletons > 0 {
+        let cmp_ref = |&(oa, sa): &(usize, usize), &(ob, sb): &(usize, usize)| -> Ordering {
+            let mut buf_a = [0u8; INLINE_STR_MAX];
+            let mut buf_b = [0u8; INLINE_STR_MAX];
+            let ba = owners[oa].singletons[sa].as_bytes(&owners[oa].arena, &mut buf_a);
+            let bb = owners[ob].singletons[sb].as_bytes(&owners[ob].arena, &mut buf_b);
+            match order {
+                SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => ba.cmp(bb),
+                SecondaryScalarOrder::Desc { .. } => bb.cmp(ba),
+            }
+        };
+        let mut scan_idx = 0usize;
+        for (o_idx, o) in owners.iter().enumerate() {
+            for s_idx in 0..o.singletons.len() {
+                if (scan_idx & CANCEL_POLL_MASK) == 0 {
+                    check_cancelled(cancel)?;
+                }
+                scan_idx += 1;
+                bounded_max_heap_push(
+                    &mut top_singletons,
+                    keep_singletons,
+                    (o_idx, s_idx),
+                    &cmp_ref,
+                );
+            }
+        }
+    }
+    eliminated_rows = eliminated_rows.saturating_add((total_singletons - keep_singletons) as u64);
+
+    // Compute exact arena bytes needed for combined admitted keys, polling
+    // `cancel` every 4,096 keys.
+    let mut arena_needed = 0usize;
+    let mut inline_buf = [0u8; INLINE_STR_MAX];
+    let mut size_idx = 0usize;
+    for o in &owners {
+        for &k in &o.repeated {
+            if (size_idx & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            size_idx += 1;
+            let b = k.as_bytes(&o.arena, &mut inline_buf);
+            if b.len() > INLINE_STR_MAX {
+                arena_needed = arena_needed.saturating_add(b.len());
+            }
+        }
+    }
+    for &(o_idx, s_idx) in &top_singletons {
+        if (size_idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        size_idx += 1;
+        let k = owners[o_idx].singletons[s_idx];
+        let b = k.as_bytes(&owners[o_idx].arena, &mut inline_buf);
+        if b.len() > INLINE_STR_MAX {
+            arena_needed = arena_needed.saturating_add(b.len());
+        }
+    }
+
+    let total_admitted = total_repeated.saturating_add(keep_singletons);
+    let combined_bytes = total_admitted
+        .saturating_mul(size_of::<HashedStringKey>())
+        .saturating_add(arena_needed);
+    reservation.sync_exact(heap_bytes.saturating_add(combined_bytes))?;
+    let mut combined_arena = StringArena::with_capacity(arena_needed);
+    let mut combined_keys = Vec::with_capacity(total_admitted);
+    let mut seen_idx = 0usize;
+    for o in &owners {
+        for &k in &o.repeated {
+            if (seen_idx & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            seen_idx += 1;
+            let b = k.as_bytes(&o.arena, &mut inline_buf);
+            combined_keys.push(HashedStringKey::from_bytes_with_hash(
+                b,
+                k.hash(),
+                &mut combined_arena,
+            ));
+        }
+    }
+    for &(o_idx, s_idx) in &top_singletons {
+        if (seen_idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        seen_idx += 1;
+        let k = owners[o_idx].singletons[s_idx];
+        let b = k.as_bytes(&owners[o_idx].arena, &mut inline_buf);
+        combined_keys.push(HashedStringKey::from_bytes_with_hash(
+            b,
+            k.hash(),
+            &mut combined_arena,
+        ));
+    }
+    drop(top_singletons);
+    drop(owners);
+    reservation.sync_exact(combined_bytes)?;
+
+    FlatBytesAdmitSet::try_from_owned_keys(
+        combined_keys,
+        combined_arena,
+        admit_null,
+        eliminated_rows,
+        reservation,
+        cancel,
+    )
+}
+
+/// Selects all repeated primitive keys (`dup_bits == true`) plus the top
+/// `retention_bound` singletons in `order` directly from bare Pass-1 state,
+/// pre-admitting all temporary selection buffers before allocating and polling
+/// `cancel` every 4,096 entries.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on memory exhaustion or
+/// [`DataFusionError::Execution`] on cancellation.
+fn select_bare_prim_candidates_split<T: Copy + Ord>(
+    tbl: &mut Pass1PrimBare<T>,
+    spec: &TwoPassAdmissionSpec,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<(Vec<T>, Vec<T>, u64)> {
+    let retention_bound = spec.limit().saturating_add(spec.offset());
+    let order = spec.secondary_order();
+    let base_bytes = tbl.allocated_bytes();
+    let mut repeated_count = 0usize;
+    let mut singleton_count = 0usize;
+    for idx in 0..tbl.keys.len() {
+        if (idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        if tbl.dup_bits.is_dup(idx) {
+            repeated_count += 1;
+        } else {
+            singleton_count += 1;
+        }
+    }
+    let heap_cap = retention_bound.min(singleton_count);
+    let temp_bytes = repeated_count
+        .saturating_add(heap_cap.saturating_mul(2))
+        .saturating_mul(size_of::<T>());
+    tbl.reservation
+        .sync_exact(base_bytes.saturating_add(temp_bytes))?;
+
+    let mut repeated = Vec::with_capacity(repeated_count);
+    for (idx, &k) in tbl.keys.iter().enumerate() {
+        if (idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        if tbl.dup_bits.is_dup(idx) {
+            repeated.push(k);
+        }
+    }
+
+    let mut singletons = Vec::with_capacity(heap_cap);
+    if heap_cap > 0 {
+        match order {
+            SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => {
+                let mut smallest: BinaryHeap<T> = BinaryHeap::with_capacity(heap_cap);
                 for (idx, &k) in tbl.keys.iter().enumerate() {
+                    if (idx & CANCEL_POLL_MASK) == 0 {
+                        check_cancelled(cancel)?;
+                    }
                     if !tbl.dup_bits.is_dup(idx) {
                         if smallest.len() < heap_cap {
                             smallest.push(k);
@@ -1591,11 +2077,14 @@ fn select_bare_prim_candidates<T: Copy + Ord>(
                         }
                     }
                 }
-                out.extend(smallest);
+                singletons.extend(smallest);
             }
             SecondaryScalarOrder::Desc { .. } => {
                 let mut largest: BinaryHeap<Reverse<T>> = BinaryHeap::with_capacity(heap_cap);
                 for (idx, &k) in tbl.keys.iter().enumerate() {
+                    if (idx & CANCEL_POLL_MASK) == 0 {
+                        check_cancelled(cancel)?;
+                    }
                     if !tbl.dup_bits.is_dup(idx) {
                         if largest.len() < heap_cap {
                             largest.push(Reverse(k));
@@ -1607,7 +2096,7 @@ fn select_bare_prim_candidates<T: Copy + Ord>(
                         }
                     }
                 }
-                out.extend(largest.into_iter().map(|Reverse(k)| k));
+                singletons.extend(largest.into_iter().map(|Reverse(k)| k));
             }
         }
     }
@@ -1615,35 +2104,59 @@ fn select_bare_prim_candidates<T: Copy + Ord>(
     // Exact eliminated rows: every repeated key and NULL is admitted, so only
     // non-admitted singletons (each appearing exactly once) are eliminated.
     let eliminated_rows = (singleton_count - heap_cap) as u64;
-    Ok((out, eliminated_rows))
+    Ok((repeated, singletons, eliminated_rows))
 }
 
-/// Selects the top `cap` singleton byte-key indices in place in exact `order`.
-fn select_top_bytes_singletons<'a>(
-    singleton_indices: &'a mut [usize],
-    keys: &[HashedStringKey],
-    arena: &StringArena,
+/// Maintains a bounded binary max-heap of at most `cap` elements under `cmp`
+/// (retaining the `cap` smallest elements according to `cmp` so the worst kept
+/// element sits at index `0`).
+fn bounded_max_heap_push<T>(
+    heap: &mut Vec<T>,
     cap: usize,
-    order: SecondaryScalarOrder,
-) -> &'a [usize] {
-    if cap == 0 || singleton_indices.is_empty() {
-        return &[];
+    item: T,
+    cmp: &impl Fn(&T, &T) -> Ordering,
+) {
+    if cap == 0 {
+        return;
     }
-    let cmp_idx = |&a: &usize, &b: &usize| -> Ordering {
-        let mut buf_a = [0u8; INLINE_STR_MAX];
-        let mut buf_b = [0u8; INLINE_STR_MAX];
-        let ba = keys[a].as_bytes(arena, &mut buf_a);
-        let bb = keys[b].as_bytes(arena, &mut buf_b);
-        match order {
-            SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => ba.cmp(bb),
-            SecondaryScalarOrder::Desc { .. } => bb.cmp(ba),
+    if heap.len() < cap {
+        let mut idx = heap.len();
+        heap.push(item);
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if cmp(&heap[idx], &heap[parent]) == Ordering::Greater {
+                heap.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
         }
-    };
-    let take = cap.min(singleton_indices.len());
-    if take < singleton_indices.len() {
-        singleton_indices.select_nth_unstable_by(take.saturating_sub(1), cmp_idx);
+        return;
     }
-    &singleton_indices[..take]
+    if cmp(&item, &heap[0]) != Ordering::Less {
+        return;
+    }
+    heap[0] = item;
+    let len = heap.len();
+    let mut idx = 0usize;
+    loop {
+        let left = idx * 2 + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let largest = if right < len && cmp(&heap[right], &heap[left]) == Ordering::Greater {
+            right
+        } else {
+            left
+        };
+        if cmp(&heap[largest], &heap[idx]) == Ordering::Greater {
+            heap.swap(idx, largest);
+            idx = largest;
+        } else {
+            break;
+        }
+    }
 }
 
 /// Reusable per-worker primitive tile scratch for Pass 1 and Pass 2.
@@ -1659,13 +2172,66 @@ struct ScalarTileScratch {
     u64: Option<Box<PrimitiveTileScratch<u64>>>,
 }
 
+impl ScalarTileScratch {
+    /// Returns the exact total heap bytes retained across all boxed
+    /// [`PrimitiveTileScratch`] instances currently allocated in this scratch.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        if self.i8.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<i8>>());
+        }
+        if self.i16.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<i16>>());
+        }
+        if self.i32.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<i32>>());
+        }
+        if self.i64.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<i64>>());
+        }
+        if self.u8.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<u8>>());
+        }
+        if self.u16.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<u16>>());
+        }
+        if self.u32.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<u32>>());
+        }
+        if self.u64.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<u64>>());
+        }
+        total
+    }
+
+    /// Pre-admits `size_of::<PrimitiveTileScratch<T>>()` on `res` before
+    /// boxing a new scratch slot when `slot` is `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit
+    /// the new scratch allocation.
+    fn get_or_alloc<'a, T: FastLanesChunkUnpack + Default>(
+        slot: &'a mut Option<Box<PrimitiveTileScratch<T>>>,
+        cur_total: usize,
+        res: &mut FusedReservation,
+    ) -> DataFusionResult<&'a mut PrimitiveTileScratch<T>> {
+        if slot.is_none() {
+            let needed = cur_total.saturating_add(size_of::<PrimitiveTileScratch<T>>());
+            res.sync(needed)?;
+            *slot = Some(Box::default());
+        }
+        Ok(slot.as_deref_mut().expect("just initialized"))
+    }
+}
+
 /// Shared immutable configuration for Pass-1 parallel workers.
 struct Pass1WorkerConfig {
     source: Arc<VortexSource>,
     config: Arc<FileScanConfig>,
     object_store: Arc<dyn ObjectStore>,
     family: ScalarKeyFamily,
-    cancel: Option<CancellationToken>,
     pool: Arc<dyn MemoryPool>,
     diag: Option<TwoPassDiagCounters>,
 }
@@ -1674,18 +2240,20 @@ struct Pass1WorkerConfig {
 struct Pass1SpanCtx<'a> {
     state: &'a mut Pass1WorkerState,
     scratch: &'a mut ScalarTileScratch,
+    scratch_res: &'a mut FusedReservation,
     ctx: &'a mut ExecutionCtx,
     cancel: Option<&'a CancellationToken>,
     diag: Option<&'a TwoPassDiagCounters>,
 }
 
 /// Runs Pass 1 in parallel across [`MorselScheduler`] + `JoinSet` workers with
-/// strict scalar-column-only projection and prepared-tile run-collapsing.
+/// strict scalar-column-only projection, hash-partitioned worker shards, and
+/// parallel owner merges + per-partition candidate selection.
 ///
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] if scalar projection narrowing fails, a worker
-/// fails or is cancelled, or memory reservation is exhausted.
+/// or owner fails or is cancelled, or memory reservation is exhausted.
 async fn run_pass1_parallel(
     spec: &FusedTwoPassTopKSpec,
     object_store: &Arc<dyn ObjectStore>,
@@ -1708,24 +2276,215 @@ async fn run_pass1_parallel(
         config: Arc::new(pass1_config),
         object_store: Arc::clone(object_store),
         family,
-        cancel,
         pool: Arc::clone(pool),
         diag: diag.cloned(),
     });
 
-    let merged = run_parallel_morsel_workers(
+    let (num_partitions, worker_states) = collect_parallel_morsel_workers(
         &shared.config,
         target_partitions,
-        |worker_idx, seed, scheduler| {
+        cancel.as_ref(),
+        |worker_idx, num_parts, seed, scheduler, worker_cancel| {
             let cfg = Arc::clone(&shared);
-            async move { run_pass1_worker(worker_idx, seed, scheduler, cfg).await }
+            async move {
+                run_pass1_worker(worker_idx, num_parts, seed, scheduler, worker_cancel, cfg).await
+            }
         },
-        Pass1WorkerState::merge_from,
     )
     .await?;
 
-    let final_state = merged.unwrap_or_else(|| Pass1WorkerState::new(family, pool));
-    final_state.finalize(&spec.admission_spec)
+    if worker_states.is_empty() {
+        return Ok(match family {
+            ScalarKeyFamily::I64 => CompactAdmitSet::I64(FlatU64AdmitSet::try_from_keys(
+                Vec::new(),
+                false,
+                0,
+                FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+                cancel.as_ref(),
+            )?),
+            ScalarKeyFamily::U64 => CompactAdmitSet::U64(FlatU64AdmitSet::try_from_keys(
+                Vec::new(),
+                false,
+                0,
+                FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+                cancel.as_ref(),
+            )?),
+            ScalarKeyFamily::Bool => CompactAdmitSet::Bool(FlatBoolAdmitSet::new(
+                false,
+                false,
+                false,
+                0,
+                FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+            )),
+            ScalarKeyFamily::Bytes => {
+                CompactAdmitSet::Bytes(FlatBytesAdmitSet::try_from_owned_keys(
+                    Vec::new(),
+                    StringArena::default(),
+                    false,
+                    0,
+                    FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+                    cancel.as_ref(),
+                )?)
+            }
+        });
+    }
+
+    let admission_spec = spec.admission_spec;
+    match family {
+        ScalarKeyFamily::I64 => {
+            let mut buckets: Vec<Vec<Pass1PrimBare<i64>>> =
+                (0..num_partitions).map(|_| Vec::new()).collect();
+            for ws in worker_states {
+                let Pass1WorkerState::I64 { shards, .. } = ws else {
+                    return Err(DataFusionError::Internal(
+                        "Pass-1 worker state family mismatch".to_owned(),
+                    ));
+                };
+                for (p, shard) in shards.into_iter().enumerate() {
+                    if !shard.is_empty() {
+                        buckets[p].push(shard);
+                    }
+                }
+            }
+            let owner_tasks: Vec<_> = buckets
+                .into_iter()
+                .filter(|b| !b.is_empty())
+                .map(|shards| {
+                    move |tok: CancellationToken| {
+                        finalize_pass1_prim_owner(
+                            shards,
+                            admission_spec,
+                            |v: i64| mix_u64(v.cast_unsigned()),
+                            &tok,
+                        )
+                    }
+                })
+                .collect();
+            let owners = run_parallel_owner_tasks(owner_tasks, cancel.as_ref()).await?;
+            let set = combine_pass1_prim_owners(
+                owners,
+                &admission_spec,
+                pool,
+                cancel.as_ref(),
+                i64::cast_unsigned,
+            )?;
+            Ok(CompactAdmitSet::I64(set))
+        }
+        ScalarKeyFamily::U64 => {
+            let mut buckets: Vec<Vec<Pass1PrimBare<u64>>> =
+                (0..num_partitions).map(|_| Vec::new()).collect();
+            for ws in worker_states {
+                let Pass1WorkerState::U64 { shards, .. } = ws else {
+                    return Err(DataFusionError::Internal(
+                        "Pass-1 worker state family mismatch".to_owned(),
+                    ));
+                };
+                for (p, shard) in shards.into_iter().enumerate() {
+                    if !shard.is_empty() {
+                        buckets[p].push(shard);
+                    }
+                }
+            }
+            let owner_tasks: Vec<_> = buckets
+                .into_iter()
+                .filter(|b| !b.is_empty())
+                .map(|shards| {
+                    move |tok: CancellationToken| {
+                        finalize_pass1_prim_owner(shards, admission_spec, mix_u64, &tok)
+                    }
+                })
+                .collect();
+            let owners = run_parallel_owner_tasks(owner_tasks, cancel.as_ref()).await?;
+            let set =
+                combine_pass1_prim_owners(owners, &admission_spec, pool, cancel.as_ref(), |v| v)?;
+            Ok(CompactAdmitSet::U64(set))
+        }
+        ScalarKeyFamily::Bool => {
+            let mut false_state = 0u8;
+            let mut true_state = 0u8;
+            let mut has_null = false;
+            for ws in worker_states {
+                let Pass1WorkerState::Bool {
+                    false_state: sf,
+                    true_state: st,
+                    has_null: sn,
+                    ..
+                } = ws
+                else {
+                    return Err(DataFusionError::Internal(
+                        "Pass-1 worker state family mismatch".to_owned(),
+                    ));
+                };
+                false_state = false_state.saturating_add(sf).min(2);
+                true_state = true_state.saturating_add(st).min(2);
+                has_null |= sn;
+            }
+            let retention_bound = admission_spec
+                .limit()
+                .saturating_add(admission_spec.offset());
+            let mut admit_false = false_state >= 2;
+            let mut admit_true = true_state >= 2;
+            let mut singletons = Vec::new();
+            if false_state == 1 {
+                singletons.push(false);
+            }
+            if true_state == 1 {
+                singletons.push(true);
+            }
+            let singleton_count = singletons.len();
+            if matches!(
+                admission_spec.secondary_order(),
+                SecondaryScalarOrder::Desc { .. }
+            ) {
+                singletons.reverse();
+            }
+            let mut admitted_singletons = 0usize;
+            for b in singletons.into_iter().take(retention_bound) {
+                if b {
+                    admit_true = true;
+                } else {
+                    admit_false = true;
+                }
+                admitted_singletons += 1;
+            }
+            let eliminated_rows = (singleton_count - admitted_singletons) as u64;
+            Ok(CompactAdmitSet::Bool(FlatBoolAdmitSet::new(
+                admit_false,
+                admit_true,
+                has_null,
+                eliminated_rows,
+                FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+            )))
+        }
+        ScalarKeyFamily::Bytes => {
+            let mut buckets: Vec<Vec<Pass1BytesBare>> =
+                (0..num_partitions).map(|_| Vec::new()).collect();
+            for ws in worker_states {
+                let Pass1WorkerState::Bytes { shards, .. } = ws else {
+                    return Err(DataFusionError::Internal(
+                        "Pass-1 worker state family mismatch".to_owned(),
+                    ));
+                };
+                for (p, shard) in shards.into_iter().enumerate() {
+                    if !shard.is_empty() {
+                        buckets[p].push(shard);
+                    }
+                }
+            }
+            let owner_tasks: Vec<_> = buckets
+                .into_iter()
+                .filter(|b| !b.is_empty())
+                .map(|shards| {
+                    move |tok: CancellationToken| {
+                        finalize_pass1_bytes_owner(shards, admission_spec, &tok)
+                    }
+                })
+                .collect();
+            let owners = run_parallel_owner_tasks(owner_tasks, cancel.as_ref()).await?;
+            let set = combine_pass1_bytes_owners(owners, &admission_spec, pool, cancel.as_ref())?;
+            Ok(CompactAdmitSet::Bytes(set))
+        }
+    }
 }
 
 /// Executes one Pass-1 worker starting from `seed` and draining remaining
@@ -1737,27 +2496,28 @@ async fn run_pass1_parallel(
 /// exhaustion.
 async fn run_pass1_worker(
     worker_idx: usize,
+    num_partitions: usize,
     seed: Morsel,
     scheduler: Arc<MorselScheduler>,
+    cancel: CancellationToken,
     cfg: Arc<Pass1WorkerConfig>,
 ) -> DataFusionResult<Pass1WorkerState> {
     let _overlap_guard = cfg.diag.as_ref().map(TwoPassDiagCounters::enter_worker);
-    let mut state = Pass1WorkerState::new(cfg.family, &cfg.pool);
-    // Pre-admit the maximum 1,024-element prepared tile scratch buffer (8 KiB)
-    // before entering the scan loop so Pass-1 scratch stays charged until exit.
+    let mut state = Pass1WorkerState::new(cfg.family, num_partitions, &cfg.pool);
+    // Pre-admit the actual `PrimitiveTileScratch<i64>` size (19,456 B) for
+    // primitive scalar keys before entering the scan loop so Pass-1 scratch
+    // stays accurately charged until worker exit.
     let mut scratch_res = FusedReservation::new("FusedTwoPassTopKExec::pass1_scratch", &cfg.pool);
-    scratch_res.sync_exact(size_of::<[i64; 1024]>())?;
+    if matches!(cfg.family, ScalarKeyFamily::I64 | ScalarKeyFamily::U64) {
+        scratch_res.sync_exact(size_of::<PrimitiveTileScratch<i64>>())?;
+    }
     let mut scratch = ScalarTileScratch::default();
     let vx_session = cfg.source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
 
     let mut next_morsel = Some(seed);
     while let Some(morsel) = next_morsel {
-        if cfg
-            .cancel
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
+        if cancel.is_cancelled() {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
         let open_fut = cfg.source.open_scan_batches(
@@ -1766,26 +2526,20 @@ async fn run_pass1_worker(
             morsel.group_idx,
             morsel.file,
         )?;
-        let mut batch_stream = match &cfg.cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                res = open_fut => res?,
-            },
-            None => open_fut.await?,
+        let mut batch_stream = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            res = open_fut => res?,
         };
         loop {
-            let next_item = match &cfg.cancel {
-                Some(token) => tokio::select! {
-                    biased;
-                    () = token.cancelled() => {
-                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                    }
-                    item = batch_stream.next() => item,
-                },
-                None => batch_stream.next().await,
+            let next_item = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                item = batch_stream.next() => item,
             };
             let Some(item) = next_item else {
                 break;
@@ -1794,8 +2548,9 @@ async fn run_pass1_worker(
             let mut span_ctx = Pass1SpanCtx {
                 state: &mut state,
                 scratch: &mut scratch,
+                scratch_res: &mut scratch_res,
                 ctx: &mut ctx,
-                cancel: cfg.cancel.as_ref(),
+                cancel: Some(&cancel),
                 diag: cfg.diag.as_ref(),
             };
             consume_pass1_scan_batch(scan_batch, &mut span_ctx)?;
@@ -1803,6 +2558,8 @@ async fn run_pass1_worker(
         next_morsel = scheduler.next_for_worker(worker_idx);
     }
 
+    drop(scratch);
+    drop(scratch_res);
     Ok(state)
 }
 
@@ -1826,7 +2583,7 @@ fn consume_pass1_scan_batch(
             if let Some(d) = span_ctx.diag {
                 d.pass1_arrow_fallbacks.add(1);
             }
-            ingest_pass1_arrow_array(rb.column(0).as_ref(), None, span_ctx.state)
+            ingest_pass1_arrow_array(rb.column(0).as_ref(), None, span_ctx.state, span_ctx.cancel)
         }
         VortexScanBatch::Vortex(chunk) => {
             if chunk.is_empty() {
@@ -1908,101 +2665,134 @@ fn consume_pass1_column_span(
     };
 
     if let DType::Primitive(ptype, _) = sliced.dtype() {
+        let cur_scratch_bytes = span_ctx.scratch.allocated_bytes();
         let consumed = match (ptype, &mut *span_ctx.state) {
-            (PType::I8, Pass1WorkerState::I64(tbl)) => {
-                let buf = span_ctx.scratch.i8.get_or_insert_with(Box::default);
+            (PType::I8, Pass1WorkerState::I64 { shards, part_mask }) => {
+                let buf = ScalarTileScratch::get_or_alloc(
+                    &mut span_ctx.scratch.i8,
+                    cur_scratch_bytes,
+                    span_ctx.scratch_res,
+                )?;
                 try_pass1_prepared_signed::<i8>(
                     &sliced,
                     &ancestor,
-                    tbl,
+                    shards,
+                    *part_mask,
                     buf,
                     span_ctx.ctx,
-                    span_ctx.cancel,
-                    span_ctx.diag,
+                    (span_ctx.cancel, span_ctx.diag),
                 )?
             }
-            (PType::I16, Pass1WorkerState::I64(tbl)) => {
-                let buf = span_ctx.scratch.i16.get_or_insert_with(Box::default);
+            (PType::I16, Pass1WorkerState::I64 { shards, part_mask }) => {
+                let buf = ScalarTileScratch::get_or_alloc(
+                    &mut span_ctx.scratch.i16,
+                    cur_scratch_bytes,
+                    span_ctx.scratch_res,
+                )?;
                 try_pass1_prepared_signed::<i16>(
                     &sliced,
                     &ancestor,
-                    tbl,
+                    shards,
+                    *part_mask,
                     buf,
                     span_ctx.ctx,
-                    span_ctx.cancel,
-                    span_ctx.diag,
+                    (span_ctx.cancel, span_ctx.diag),
                 )?
             }
-            (PType::I32, Pass1WorkerState::I64(tbl)) => {
-                let buf = span_ctx.scratch.i32.get_or_insert_with(Box::default);
+            (PType::I32, Pass1WorkerState::I64 { shards, part_mask }) => {
+                let buf = ScalarTileScratch::get_or_alloc(
+                    &mut span_ctx.scratch.i32,
+                    cur_scratch_bytes,
+                    span_ctx.scratch_res,
+                )?;
                 try_pass1_prepared_signed::<i32>(
                     &sliced,
                     &ancestor,
-                    tbl,
+                    shards,
+                    *part_mask,
                     buf,
                     span_ctx.ctx,
-                    span_ctx.cancel,
-                    span_ctx.diag,
+                    (span_ctx.cancel, span_ctx.diag),
                 )?
             }
-            (PType::I64, Pass1WorkerState::I64(tbl)) => {
-                let buf = span_ctx.scratch.i64.get_or_insert_with(Box::default);
+            (PType::I64, Pass1WorkerState::I64 { shards, part_mask }) => {
+                let buf = ScalarTileScratch::get_or_alloc(
+                    &mut span_ctx.scratch.i64,
+                    cur_scratch_bytes,
+                    span_ctx.scratch_res,
+                )?;
                 try_pass1_prepared_signed::<i64>(
                     &sliced,
                     &ancestor,
-                    tbl,
+                    shards,
+                    *part_mask,
                     buf,
                     span_ctx.ctx,
-                    span_ctx.cancel,
-                    span_ctx.diag,
+                    (span_ctx.cancel, span_ctx.diag),
                 )?
             }
-            (PType::U8, Pass1WorkerState::U64(tbl)) => {
-                let buf = span_ctx.scratch.u8.get_or_insert_with(Box::default);
+            (PType::U8, Pass1WorkerState::U64 { shards, part_mask }) => {
+                let buf = ScalarTileScratch::get_or_alloc(
+                    &mut span_ctx.scratch.u8,
+                    cur_scratch_bytes,
+                    span_ctx.scratch_res,
+                )?;
                 try_pass1_prepared_unsigned::<u8>(
                     &sliced,
                     &ancestor,
-                    tbl,
+                    shards,
+                    *part_mask,
                     buf,
                     span_ctx.ctx,
-                    span_ctx.cancel,
-                    span_ctx.diag,
+                    (span_ctx.cancel, span_ctx.diag),
                 )?
             }
-            (PType::U16, Pass1WorkerState::U64(tbl)) => {
-                let buf = span_ctx.scratch.u16.get_or_insert_with(Box::default);
+            (PType::U16, Pass1WorkerState::U64 { shards, part_mask }) => {
+                let buf = ScalarTileScratch::get_or_alloc(
+                    &mut span_ctx.scratch.u16,
+                    cur_scratch_bytes,
+                    span_ctx.scratch_res,
+                )?;
                 try_pass1_prepared_unsigned::<u16>(
                     &sliced,
                     &ancestor,
-                    tbl,
+                    shards,
+                    *part_mask,
                     buf,
                     span_ctx.ctx,
-                    span_ctx.cancel,
-                    span_ctx.diag,
+                    (span_ctx.cancel, span_ctx.diag),
                 )?
             }
-            (PType::U32, Pass1WorkerState::U64(tbl)) => {
-                let buf = span_ctx.scratch.u32.get_or_insert_with(Box::default);
+            (PType::U32, Pass1WorkerState::U64 { shards, part_mask }) => {
+                let buf = ScalarTileScratch::get_or_alloc(
+                    &mut span_ctx.scratch.u32,
+                    cur_scratch_bytes,
+                    span_ctx.scratch_res,
+                )?;
                 try_pass1_prepared_unsigned::<u32>(
                     &sliced,
                     &ancestor,
-                    tbl,
+                    shards,
+                    *part_mask,
                     buf,
                     span_ctx.ctx,
-                    span_ctx.cancel,
-                    span_ctx.diag,
+                    (span_ctx.cancel, span_ctx.diag),
                 )?
             }
-            (PType::U64, Pass1WorkerState::U64(tbl)) => {
-                let buf = span_ctx.scratch.u64.get_or_insert_with(Box::default);
+            (PType::U64, Pass1WorkerState::U64 { shards, part_mask }) => {
+                let buf = ScalarTileScratch::get_or_alloc(
+                    &mut span_ctx.scratch.u64,
+                    cur_scratch_bytes,
+                    span_ctx.scratch_res,
+                )?;
                 try_pass1_prepared_unsigned::<u64>(
                     &sliced,
                     &ancestor,
-                    tbl,
+                    shards,
+                    *part_mask,
                     buf,
                     span_ctx.ctx,
-                    span_ctx.cancel,
-                    span_ctx.diag,
+                    (span_ctx.cancel, span_ctx.diag),
                 )?
             }
             _ => false,
@@ -2027,7 +2817,12 @@ fn consume_pass1_column_span(
                 .map_err(|e| DataFusionError::External(Box::new(e)))?,
         ),
     };
-    ingest_pass1_arrow_array(arrow_arr.as_ref(), ancestor_mask.as_ref(), span_ctx.state)
+    ingest_pass1_arrow_array(
+        arrow_arr.as_ref(),
+        ancestor_mask.as_ref(),
+        span_ctx.state,
+        span_ctx.cancel,
+    )
 }
 
 /// Prepared-tile Pass-1 bare run-collapsing ingestion for signed integer columns.
@@ -2039,11 +2834,11 @@ fn consume_pass1_column_span(
 fn try_pass1_prepared_signed<T: FastLanesChunkUnpack + SignedTileInt>(
     array: &VortexArrayRef,
     ancestor: &Validity,
-    tbl: &mut Pass1PrimBare<i64>,
+    shards: &mut [Pass1PrimBare<i64>],
+    part_mask: usize,
     scratch: &mut PrimitiveTileScratch<T>,
     ctx: &mut ExecutionCtx,
-    cancel: Option<&CancellationToken>,
-    diag: Option<&TwoPassDiagCounters>,
+    (cancel, diag): (Option<&CancellationToken>, Option<&TwoPassDiagCounters>),
 ) -> DataFusionResult<bool> {
     let ancestors = std::slice::from_ref(ancestor);
     let Some(prepared) = PreparedPrimitive::<T>::try_new(array.clone(), ancestors, ctx)
@@ -2056,6 +2851,11 @@ fn try_pass1_prepared_signed<T: FastLanesChunkUnpack + SignedTileInt>(
     let mut prev: Option<i64> = None;
     let mut run_dup = false;
     let hash_i64 = |v: i64| mix_u64(v.cast_unsigned());
+    let record_i64 =
+        |shards: &mut [Pass1PrimBare<i64>], v: i64, is_dup: bool| -> DataFusionResult<()> {
+            let h = hash_i64(v);
+            shards[partition_for_hash(h, part_mask)].record_run_with_hash(v, h, is_dup, hash_i64)
+        };
 
     while row < len {
         check_cancelled(cancel)?;
@@ -2069,11 +2869,11 @@ fn try_pass1_prepared_signed<T: FastLanesChunkUnpack + SignedTileInt>(
         match tile.validity {
             TileValidity::AllNull => {
                 if let Some(p) = prev.take() {
-                    tbl.record_run(p, run_dup, hash_i64)?;
+                    record_i64(shards, p, run_dup)?;
                     run_dup = false;
                 }
                 if !tile.values.is_empty() {
-                    tbl.record_null();
+                    shards[0].record_null();
                 }
             }
             TileValidity::AllValid => {
@@ -2083,7 +2883,7 @@ fn try_pass1_prepared_signed<T: FastLanesChunkUnpack + SignedTileInt>(
                         run_dup = true;
                     } else {
                         if let Some(p) = prev {
-                            tbl.record_run(p, run_dup, hash_i64)?;
+                            record_i64(shards, p, run_dup)?;
                         }
                         prev = Some(v);
                         run_dup = false;
@@ -2094,10 +2894,10 @@ fn try_pass1_prepared_signed<T: FastLanesChunkUnpack + SignedTileInt>(
                 for (&raw, &is_valid) in tile.values.iter().zip(mask.iter()) {
                     if !is_valid {
                         if let Some(p) = prev.take() {
-                            tbl.record_run(p, run_dup, hash_i64)?;
+                            record_i64(shards, p, run_dup)?;
                             run_dup = false;
                         }
-                        tbl.record_null();
+                        shards[0].record_null();
                         continue;
                     }
                     let v = raw.into_i64();
@@ -2105,7 +2905,7 @@ fn try_pass1_prepared_signed<T: FastLanesChunkUnpack + SignedTileInt>(
                         run_dup = true;
                     } else {
                         if let Some(p) = prev {
-                            tbl.record_run(p, run_dup, hash_i64)?;
+                            record_i64(shards, p, run_dup)?;
                         }
                         prev = Some(v);
                         run_dup = false;
@@ -2116,7 +2916,7 @@ fn try_pass1_prepared_signed<T: FastLanesChunkUnpack + SignedTileInt>(
         row = end;
     }
     if let Some(p) = prev {
-        tbl.record_run(p, run_dup, hash_i64)?;
+        record_i64(shards, p, run_dup)?;
     }
     Ok(true)
 }
@@ -2131,11 +2931,11 @@ fn try_pass1_prepared_signed<T: FastLanesChunkUnpack + SignedTileInt>(
 fn try_pass1_prepared_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
     array: &VortexArrayRef,
     ancestor: &Validity,
-    tbl: &mut Pass1PrimBare<u64>,
+    shards: &mut [Pass1PrimBare<u64>],
+    part_mask: usize,
     scratch: &mut PrimitiveTileScratch<T>,
     ctx: &mut ExecutionCtx,
-    cancel: Option<&CancellationToken>,
-    diag: Option<&TwoPassDiagCounters>,
+    (cancel, diag): (Option<&CancellationToken>, Option<&TwoPassDiagCounters>),
 ) -> DataFusionResult<bool> {
     let ancestors = std::slice::from_ref(ancestor);
     let Some(prepared) = PreparedPrimitive::<T>::try_new(array.clone(), ancestors, ctx)
@@ -2147,6 +2947,11 @@ fn try_pass1_prepared_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
     let mut row = 0usize;
     let mut prev: Option<u64> = None;
     let mut run_dup = false;
+    let record_u64 =
+        |shards: &mut [Pass1PrimBare<u64>], v: u64, is_dup: bool| -> DataFusionResult<()> {
+            let h = mix_u64(v);
+            shards[partition_for_hash(h, part_mask)].record_run_with_hash(v, h, is_dup, mix_u64)
+        };
 
     while row < len {
         check_cancelled(cancel)?;
@@ -2160,11 +2965,11 @@ fn try_pass1_prepared_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
         match tile.validity {
             TileValidity::AllNull => {
                 if let Some(p) = prev.take() {
-                    tbl.record_run(p, run_dup, mix_u64)?;
+                    record_u64(shards, p, run_dup)?;
                     run_dup = false;
                 }
                 if !tile.values.is_empty() {
-                    tbl.record_null();
+                    shards[0].record_null();
                 }
             }
             TileValidity::AllValid => {
@@ -2174,7 +2979,7 @@ fn try_pass1_prepared_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
                         run_dup = true;
                     } else {
                         if let Some(p) = prev {
-                            tbl.record_run(p, run_dup, mix_u64)?;
+                            record_u64(shards, p, run_dup)?;
                         }
                         prev = Some(v);
                         run_dup = false;
@@ -2185,10 +2990,10 @@ fn try_pass1_prepared_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
                 for (&raw, &is_valid) in tile.values.iter().zip(mask.iter()) {
                     if !is_valid {
                         if let Some(p) = prev.take() {
-                            tbl.record_run(p, run_dup, mix_u64)?;
+                            record_u64(shards, p, run_dup)?;
                             run_dup = false;
                         }
-                        tbl.record_null();
+                        shards[0].record_null();
                         continue;
                     }
                     let v = raw.into_u64();
@@ -2196,7 +3001,7 @@ fn try_pass1_prepared_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
                         run_dup = true;
                     } else {
                         if let Some(p) = prev {
-                            tbl.record_run(p, run_dup, mix_u64)?;
+                            record_u64(shards, p, run_dup)?;
                         }
                         prev = Some(v);
                         run_dup = false;
@@ -2207,53 +3012,63 @@ fn try_pass1_prepared_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
         row = end;
     }
     if let Some(p) = prev {
-        tbl.record_run(p, run_dup, mix_u64)?;
+        record_u64(shards, p, run_dup)?;
     }
     Ok(true)
 }
 
-/// Ingests one Arrow scalar column into bare Pass 1 with borrowed probes and
-/// consecutive-run collapsing (zero per-row `String` or `CompositeKeyVal`
-/// allocation).
+/// Ingests one Arrow scalar column into bare Pass 1 with borrowed probes,
+/// consecutive-run collapsing, and periodic cancellation polling.
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError`] on unsupported Arrow type, state mismatch, or
-/// memory exhaustion.
+/// Returns a [`DataFusionError`] on unsupported Arrow type, state mismatch,
+/// cancellation, or memory exhaustion.
 fn ingest_pass1_arrow_array(
     array: &dyn Array,
     ancestor_mask: Option<&vortex::mask::Mask>,
     state: &mut Pass1WorkerState,
+    cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
     let len = array.len();
     match state {
-        Pass1WorkerState::I64(tbl) => {
+        Pass1WorkerState::I64 { shards, part_mask } => {
             let hash_i64 = |v: i64| mix_u64(v.cast_unsigned());
+            let mask = *part_mask;
             let mut prev: Option<i64> = None;
             let mut run_dup = false;
             for row in 0..len {
+                if (row & CANCEL_POLL_MASK) == 0 {
+                    check_cancelled(cancel)?;
+                }
                 if !ancestor_is_valid(ancestor_mask, row) {
                     if let Some(p) = prev.take() {
-                        tbl.record_run(p, run_dup, hash_i64)?;
+                        let h = hash_i64(p);
+                        shards[partition_for_hash(h, mask)]
+                            .record_run_with_hash(p, h, run_dup, hash_i64)?;
                         run_dup = false;
                     }
-                    tbl.record_null();
+                    shards[0].record_null();
                     continue;
                 }
                 match extract_borrowed_val(array, row)? {
                     BorrowedKeyVal::Null => {
                         if let Some(p) = prev.take() {
-                            tbl.record_run(p, run_dup, hash_i64)?;
+                            let h = hash_i64(p);
+                            shards[partition_for_hash(h, mask)]
+                                .record_run_with_hash(p, h, run_dup, hash_i64)?;
                             run_dup = false;
                         }
-                        tbl.record_null();
+                        shards[0].record_null();
                     }
                     BorrowedKeyVal::Int64(v) => {
                         if prev == Some(v) {
                             run_dup = true;
                         } else {
                             if let Some(p) = prev {
-                                tbl.record_run(p, run_dup, hash_i64)?;
+                                let h = hash_i64(p);
+                                shards[partition_for_hash(h, mask)]
+                                    .record_run_with_hash(p, h, run_dup, hash_i64)?;
                             }
                             prev = Some(v);
                             run_dup = false;
@@ -2267,36 +3082,48 @@ fn ingest_pass1_arrow_array(
                 }
             }
             if let Some(p) = prev {
-                tbl.record_run(p, run_dup, hash_i64)?;
+                let h = hash_i64(p);
+                shards[partition_for_hash(h, mask)]
+                    .record_run_with_hash(p, h, run_dup, hash_i64)?;
             }
             Ok(())
         }
-        Pass1WorkerState::U64(tbl) => {
+        Pass1WorkerState::U64 { shards, part_mask } => {
+            let mask = *part_mask;
             let mut prev: Option<u64> = None;
             let mut run_dup = false;
             for row in 0..len {
+                if (row & CANCEL_POLL_MASK) == 0 {
+                    check_cancelled(cancel)?;
+                }
                 if !ancestor_is_valid(ancestor_mask, row) {
                     if let Some(p) = prev.take() {
-                        tbl.record_run(p, run_dup, mix_u64)?;
+                        let h = mix_u64(p);
+                        shards[partition_for_hash(h, mask)]
+                            .record_run_with_hash(p, h, run_dup, mix_u64)?;
                         run_dup = false;
                     }
-                    tbl.record_null();
+                    shards[0].record_null();
                     continue;
                 }
                 match extract_borrowed_val(array, row)? {
                     BorrowedKeyVal::Null => {
                         if let Some(p) = prev.take() {
-                            tbl.record_run(p, run_dup, mix_u64)?;
+                            let h = mix_u64(p);
+                            shards[partition_for_hash(h, mask)]
+                                .record_run_with_hash(p, h, run_dup, mix_u64)?;
                             run_dup = false;
                         }
-                        tbl.record_null();
+                        shards[0].record_null();
                     }
                     BorrowedKeyVal::UInt64(v) => {
                         if prev == Some(v) {
                             run_dup = true;
                         } else {
                             if let Some(p) = prev {
-                                tbl.record_run(p, run_dup, mix_u64)?;
+                                let h = mix_u64(p);
+                                shards[partition_for_hash(h, mask)]
+                                    .record_run_with_hash(p, h, run_dup, mix_u64)?;
                             }
                             prev = Some(v);
                             run_dup = false;
@@ -2310,7 +3137,8 @@ fn ingest_pass1_arrow_array(
                 }
             }
             if let Some(p) = prev {
-                tbl.record_run(p, run_dup, mix_u64)?;
+                let h = mix_u64(p);
+                shards[partition_for_hash(h, mask)].record_run_with_hash(p, h, run_dup, mix_u64)?;
             }
             Ok(())
         }
@@ -2321,6 +3149,9 @@ fn ingest_pass1_arrow_array(
             ..
         } => {
             for row in 0..len {
+                if (row & CANCEL_POLL_MASK) == 0 {
+                    check_cancelled(cancel)?;
+                }
                 if !ancestor_is_valid(ancestor_mask, row) {
                     *has_null = true;
                     continue;
@@ -2343,31 +3174,41 @@ fn ingest_pass1_arrow_array(
             }
             Ok(())
         }
-        Pass1WorkerState::Bytes(tbl) => {
-            let mut last_slot: Option<usize> = None;
+        Pass1WorkerState::Bytes {
+            shards,
+            part_mask,
+            hasher,
+        } => {
+            let mask = *part_mask;
+            let mut last_slot: Option<(usize, usize)> = None;
             let mut last_bytes: Option<&[u8]> = None;
             for row in 0..len {
+                if (row & CANCEL_POLL_MASK) == 0 {
+                    check_cancelled(cancel)?;
+                }
                 if !ancestor_is_valid(ancestor_mask, row) {
                     last_slot = None;
                     last_bytes = None;
-                    tbl.record_null();
+                    shards[0].record_null();
                     continue;
                 }
                 match extract_borrowed_val(array, row)? {
                     BorrowedKeyVal::Null => {
                         last_slot = None;
                         last_bytes = None;
-                        tbl.record_null();
+                        shards[0].record_null();
                     }
                     BorrowedKeyVal::Bytes(b) => {
-                        if let (Some(slot), Some(prev_b)) = (last_slot, last_bytes)
+                        if let (Some((part, slot)), Some(prev_b)) = (last_slot, last_bytes)
                             && prev_b == b
                         {
-                            tbl.mark_slot_dup(slot);
+                            shards[part].mark_slot_dup(slot);
                             continue;
                         }
-                        let slot = tbl.record_bytes(b)?;
-                        last_slot = Some(slot);
+                        let h = HashedStringKey::hash_bytes(b, hasher);
+                        let part = partition_for_hash(h, mask);
+                        let slot = shards[part].record_bytes_with_hash(b, h)?;
+                        last_slot = Some((part, slot));
                         last_bytes = Some(b);
                     }
                     other => {
@@ -2412,6 +3253,28 @@ impl CompactKeyCol {
             ScalarKeyFamily::U64 => Self::UInt64(Vec::new()),
             ScalarKeyFamily::Bool => Self::Bool(Vec::new()),
             ScalarKeyFamily::Bytes => Self::Bytes(Vec::new()),
+        }
+    }
+
+    /// Creates an empty column store with pre-allocated capacity `cap` for
+    /// `family`.
+    fn with_capacity(family: ScalarKeyFamily, cap: usize) -> Self {
+        match family {
+            ScalarKeyFamily::I64 => Self::Int64(Vec::with_capacity(cap)),
+            ScalarKeyFamily::U64 => Self::UInt64(Vec::with_capacity(cap)),
+            ScalarKeyFamily::Bool => Self::Bool(Vec::with_capacity(cap)),
+            ScalarKeyFamily::Bytes => Self::Bytes(Vec::with_capacity(cap)),
+        }
+    }
+
+    /// Returns the logical [`ScalarKeyFamily`] of this column.
+    #[inline]
+    const fn family(&self) -> ScalarKeyFamily {
+        match self {
+            Self::Int64(_) => ScalarKeyFamily::I64,
+            Self::UInt64(_) => ScalarKeyFamily::U64,
+            Self::Bool(_) => ScalarKeyFamily::Bool,
+            Self::Bytes(_) => ScalarKeyFamily::Bytes,
         }
     }
 
@@ -2501,7 +3364,7 @@ impl CompactKeyCol {
     }
 
     /// Pushes `src_slot` from `other` into `self`, copying out-of-line bytes
-    /// into `dst_arena` only when needed.
+    /// into `dst_arena` only when needed and reusing cached string hashes.
     ///
     /// # Errors
     ///
@@ -2513,7 +3376,6 @@ impl CompactKeyCol {
         other: &Self,
         src_slot: usize,
         src_arena: &StringArena,
-        hasher: &LocalByteHasher,
     ) -> DataFusionResult<()> {
         match (self, other) {
             (Self::Int64(dst), Self::Int64(src)) => dst.push(src[src_slot]),
@@ -2524,7 +3386,11 @@ impl CompactKeyCol {
                 Some(k) => {
                     let mut buf = [0u8; INLINE_STR_MAX];
                     let bytes = k.as_bytes(src_arena, &mut buf);
-                    dst.push(Some(HashedStringKey::from_bytes(bytes, dst_arena, hasher)));
+                    dst.push(Some(HashedStringKey::from_bytes_with_hash(
+                        bytes,
+                        k.hash(),
+                        dst_arena,
+                    )));
                 }
             },
             _ => {
@@ -2578,6 +3444,9 @@ struct CompositeGroupTable {
     counts: Vec<u64>,
     cols: Vec<CompactKeyCol>,
     arena: StringArena,
+    /// Exact payload bytes written into [`Self::arena`] to prevent phantom
+    /// doubling when remaining buffer capacity fits the next key.
+    arena_used_bytes: usize,
     hasher: LocalByteHasher,
     reservation: FusedReservation,
 }
@@ -2603,6 +3472,7 @@ impl CompositeGroupTable {
             counts: Vec::new(),
             cols,
             arena: StringArena::default(),
+            arena_used_bytes: 0,
             hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
             reservation: FusedReservation::new("FusedTwoPassTopK::pass2", pool),
         })
@@ -2612,6 +3482,12 @@ impl CompositeGroupTable {
     #[inline]
     fn len(&self) -> usize {
         self.counts.len()
+    }
+
+    /// Returns `true` when this table holds no composite groups.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.counts.is_empty()
     }
 
     /// Returns live allocated heap bytes across hash table, columns, and arena.
@@ -2628,12 +3504,14 @@ impl CompositeGroupTable {
 
     /// Pre-admits projected growth (including coexisting old + new buffers
     /// during table/vector/arena reallocation) before inserting a new group.
+    /// Returns `true` when any underlying buffer is expected to grow so the
+    /// caller reconciles exact live bytes after old buffers drop.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
     /// refuses projected table/column/arena growth.
-    fn reserve_for_insert(&mut self, extra_arena_bytes: usize) -> DataFusionResult<()> {
+    fn reserve_for_insert(&mut self, extra_arena_bytes: usize) -> DataFusionResult<bool> {
         let next_len = self.counts.len().saturating_add(1);
         let vec_growing = next_len > self.counts.capacity();
         let projected_cap = if vec_growing {
@@ -2644,9 +3522,9 @@ impl CompositeGroupTable {
         let per_row_col_bytes: usize = self.cols.iter().map(CompactKeyCol::elem_bytes).sum();
         let per_row_total = per_row_col_bytes.saturating_add(2 * size_of::<u64>());
         let cur_table = self.table.allocation_size();
-        let next_table = estimate_flat_tag_table_bytes(next_len);
-        let table_est = if next_table > cur_table {
-            cur_table.saturating_add(next_table)
+        let table_growing = next_len > self.table.capacity();
+        let table_est = if table_growing {
+            cur_table.saturating_add(estimate_flat_tag_table_bytes(next_len))
         } else {
             cur_table
         };
@@ -2659,48 +3537,14 @@ impl CompositeGroupTable {
             projected_cap.saturating_mul(per_row_total)
         };
         let cur_arena = self.arena.allocated_bytes();
-        let arena_projected = if extra_arena_bytes == 0 {
-            cur_arena
-        } else {
-            cur_arena.saturating_add(
-                cur_arena
-                    .saturating_add(extra_arena_bytes)
-                    .next_power_of_two(),
-            )
-        };
+        let arena_projected =
+            estimate_string_arena_growth(cur_arena, self.arena_used_bytes, extra_arena_bytes);
+        let arena_growing = arena_projected > cur_arena;
         let projected = table_est
             .saturating_add(vecs_est)
             .saturating_add(arena_projected);
-        self.reservation.sync(projected)
-    }
-
-    /// Computes a combined 64-bit hash over borrowed composite key columns.
-    #[inline]
-    fn hash_probe(&self, vals: &[BorrowedKeyVal<'_>]) -> u64 {
-        let mut h = 0x9e37_79b9_7f4a_7c15_u64;
-        for &val in vals {
-            let part = match val {
-                BorrowedKeyVal::Null => NULL_KEY_HASH,
-                BorrowedKeyVal::Bool(b) => mix_u64(u64::from(b) + 1),
-                BorrowedKeyVal::Int64(v) => mix_u64(v.cast_unsigned()),
-                BorrowedKeyVal::UInt64(v) => mix_u64(v),
-                BorrowedKeyVal::Bytes(b) => HashedStringKey::hash_bytes(b, &self.hasher),
-            };
-            h = mix_u64(h.rotate_left(13) ^ part);
-        }
-        h
-    }
-
-    /// Probes or inserts borrowed composite key `vals`, adding `delta` to its
-    /// group count.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new group
-    /// exceeds the memory pool.
-    fn add_group(&mut self, vals: &[BorrowedKeyVal<'_>], delta: u64) -> DataFusionResult<()> {
-        let hash = self.hash_probe(vals);
-        self.add_group_with_hash(vals, hash, delta)
+        self.reservation.sync(projected)?;
+        Ok(table_growing || vec_growing || arena_growing)
     }
 
     /// Probes or inserts borrowed composite key `vals` with precomputed `hash`.
@@ -2740,30 +3584,41 @@ impl CompositeGroupTable {
                 extra_arena = extra_arena.saturating_add(b.len());
             }
         }
-        self.reserve_for_insert(extra_arena)?;
+        let grew = self.reserve_for_insert(extra_arena)?;
 
         let slot = u32::try_from(self.counts.len()).expect("composite groups fit in u32");
         for (col, &val) in self.cols.iter_mut().zip(vals) {
             col.push(val, &mut self.arena, &self.hasher)?;
         }
+        self.arena_used_bytes = self.arena_used_bytes.saturating_add(extra_arena);
         self.hashes.push(hash);
         self.counts.push(delta);
         let hashes_ref = &self.hashes;
         self.table
             .insert_unique(hash, slot, |&s| hashes_ref[s as usize]);
+        if grew {
+            self.reservation.sync_exact(self.allocated_bytes())?;
+        }
         Ok(())
     }
 
-    /// Merges another worker's [`CompositeGroupTable`] into `self`, reusing
-    /// cached 64-bit composite hashes with zero per-group or per-column heap
-    /// probe allocations for any column width.
+    /// Merges another worker's [`CompositeGroupTable`] shard into `self`,
+    /// reusing cached 64-bit composite and component hashes and polling
+    /// `cancel` every 4,096 entries.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if merging exceeds the
-    /// memory pool.
-    fn merge_from(&mut self, other: Self) -> DataFusionResult<()> {
+    /// Returns [`DataFusionError::ResourcesExhausted`] on memory exhaustion or
+    /// [`DataFusionError::Execution`] on cancellation.
+    fn merge_from(
+        &mut self,
+        other: Self,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
         for src_slot in 0..other.len() {
+            if (src_slot & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
             let hash = other.hashes[src_slot];
             let cnt = other.counts[src_slot];
             if let Some(&slot) = self.table.find(hash, |&s| {
@@ -2794,71 +3649,462 @@ impl CompositeGroupTable {
                 .iter()
                 .map(|c| c.extra_arena_bytes_at(src_slot, &other.arena))
                 .sum();
-            self.reserve_for_insert(extra_arena)?;
+            let grew = self.reserve_for_insert(extra_arena)?;
 
             let slot = u32::try_from(self.counts.len()).expect("composite groups fit in u32");
             for (dst_col, src_col) in self.cols.iter_mut().zip(&other.cols) {
-                dst_col.push_from_other(
-                    &mut self.arena,
-                    src_col,
-                    src_slot,
-                    &other.arena,
-                    &self.hasher,
-                )?;
+                dst_col.push_from_other(&mut self.arena, src_col, src_slot, &other.arena)?;
             }
+            self.arena_used_bytes = self.arena_used_bytes.saturating_add(extra_arena);
             self.hashes.push(hash);
             self.counts.push(cnt);
             let hashes_ref = &self.hashes;
             self.table
                 .insert_unique(hash, slot, |&s| hashes_ref[s as usize]);
+            if grew {
+                self.reservation.sync_exact(self.allocated_bytes())?;
+            }
         }
         Ok(())
     }
+}
 
-    /// Estimates output Arrow batch bytes for `winning_slots`.
-    fn estimate_emit_bytes(&self, winning_slots: &[usize]) -> usize {
-        let mut total = winning_slots.len().saturating_mul(size_of::<i64>());
-        for col in &self.cols {
-            match col {
-                CompactKeyCol::Int64(_) | CompactKeyCol::UInt64(_) => {
-                    total = total.saturating_add(winning_slots.len().saturating_mul(16));
-                }
-                CompactKeyCol::Bool(_) => {
-                    total = total.saturating_add(winning_slots.len().saturating_mul(2));
-                }
-                CompactKeyCol::Bytes(v) => {
-                    for &s in winning_slots {
-                        if let Some(k) = v[s] {
-                            let mut buf = [0u8; INLINE_STR_MAX];
-                            let b = k.as_bytes(&self.arena, &mut buf);
-                            total = total.saturating_add(b.len().saturating_add(16));
+/// Computes a combined 64-bit hash over borrowed composite key columns.
+#[inline]
+fn hash_composite_probe(vals: &[BorrowedKeyVal<'_>], hasher: &LocalByteHasher) -> u64 {
+    let mut h = 0x9e37_79b9_7f4a_7c15_u64;
+    for &val in vals {
+        let part = match val {
+            BorrowedKeyVal::Null => NULL_KEY_HASH,
+            BorrowedKeyVal::Bool(b) => mix_u64(u64::from(b) + 1),
+            BorrowedKeyVal::Int64(v) => mix_u64(v.cast_unsigned()),
+            BorrowedKeyVal::UInt64(v) => mix_u64(v),
+            BorrowedKeyVal::Bytes(b) => HashedStringKey::hash_bytes(b, hasher),
+        };
+        h = mix_u64(h.rotate_left(13) ^ part);
+    }
+    h
+}
+
+/// Hash-partitioned per-worker Pass-2 shard container routing composite rows
+/// into `num_partitions` disjoint [`CompositeGroupTable`]s so owner tasks can
+/// merge and run bounded [`StreamingTopK`] concurrently.
+struct Pass2WorkerShards {
+    shards: Vec<CompositeGroupTable>,
+    part_mask: usize,
+    hasher: LocalByteHasher,
+}
+
+impl Pass2WorkerShards {
+    /// Creates `num_partitions` empty Pass-2 shards for `group_scan_cols`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if any group column type is
+    /// unsupported.
+    fn try_new(
+        group_scan_cols: &[(usize, DataType)],
+        num_partitions: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<Self> {
+        let p = num_partitions.max(1);
+        let mut shards = Vec::with_capacity(p);
+        for _ in 0..p {
+            shards.push(CompositeGroupTable::try_new(group_scan_cols, pool)?);
+        }
+        Ok(Self {
+            shards,
+            part_mask: p - 1,
+            hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+        })
+    }
+
+    /// Hashes `vals` once and routes the composite group update into its
+    /// disjoint hash partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new group
+    /// exceeds the memory pool.
+    #[inline]
+    fn add_group(&mut self, vals: &[BorrowedKeyVal<'_>], delta: u64) -> DataFusionResult<()> {
+        let hash = hash_composite_probe(vals, &self.hasher);
+        let part = partition_for_hash(hash, self.part_mask);
+        self.shards[part].add_group_with_hash(vals, hash, delta)
+    }
+}
+
+/// Compact winning-row container holding at most `offset + limit` rows
+/// extracted from one completed Pass-2 owner partition so the owner can drop
+/// its full [`CompositeGroupTable`] and reservation immediately.
+struct WinningRows {
+    cols: Vec<CompactKeyCol>,
+    counts: Vec<u64>,
+    arena: StringArena,
+    _reservation: FusedReservation,
+}
+
+impl WinningRows {
+    /// Returns the number of winning rows stored in this partition result.
+    #[inline]
+    fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    /// Copies ONLY `winning_slots` from `table` into a compact [`WinningRows`]
+    /// governed by its own [`FusedReservation`] so the caller can drop `table`
+    /// immediately afterwards, polling `cancel` every 4,096 entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
+    /// refuses the compact winner storage, or [`DataFusionError::Execution`] on
+    /// cancellation.
+    fn try_from_table_slots(
+        table: &CompositeGroupTable,
+        winning_slots: &[usize],
+        winning_acc: &[AccSlot],
+        pool: &Arc<dyn MemoryPool>,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<Self> {
+        let n = winning_slots.len();
+        let mut arena_needed = 0usize;
+        for (i, &slot) in winning_slots.iter().enumerate() {
+            if (i & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            for col in &table.cols {
+                arena_needed =
+                    arena_needed.saturating_add(col.extra_arena_bytes_at(slot, &table.arena));
+            }
+        }
+        let col_vec_bytes: usize = table
+            .cols
+            .iter()
+            .map(|c| n.saturating_mul(c.elem_bytes()))
+            .sum();
+        let est_bytes = n
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(col_vec_bytes)
+            .saturating_add(arena_needed);
+        let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass2_winners", pool);
+        reservation.sync_exact(est_bytes)?;
+
+        let mut cols: Vec<CompactKeyCol> = table
+            .cols
+            .iter()
+            .map(|c| CompactKeyCol::with_capacity(c.family(), n))
+            .collect();
+        let mut counts = Vec::with_capacity(n);
+        let mut arena = StringArena::with_capacity(arena_needed);
+        for (i, (&slot, acc)) in winning_slots.iter().zip(winning_acc).enumerate() {
+            if (i & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            for (dst_col, src_col) in cols.iter_mut().zip(&table.cols) {
+                dst_col.push_from_other(&mut arena, src_col, slot, &table.arena)?;
+            }
+            counts.push(acc.lo);
+        }
+        let actual: usize = cols
+            .iter()
+            .map(CompactKeyCol::allocated_bytes)
+            .sum::<usize>()
+            .saturating_add(counts.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(arena.allocated_bytes());
+        reservation.sync_exact(actual)?;
+        Ok(Self {
+            cols,
+            counts,
+            arena,
+            _reservation: reservation,
+        })
+    }
+
+    /// Estimates output Arrow batch bytes for `indices` across every unique
+    /// projected column in `spec.output_col_map`.
+    fn estimate_emit_bytes(&self, spec: &FusedTwoPassTopKSpec, indices: &[usize]) -> usize {
+        estimate_output_batch_bytes_inner(spec, indices.len(), |group_pos, is_view| {
+            let mut total_payload = 0usize;
+            let mut out_of_line = 0usize;
+            if let CompactKeyCol::Bytes(v) = &self.cols[group_pos] {
+                let mut inline_buf = [0u8; INLINE_STR_MAX];
+                for &idx in indices {
+                    if let Some(k) = v[idx] {
+                        let len = k.as_bytes(&self.arena, &mut inline_buf).len();
+                        total_payload = total_payload.saturating_add(len);
+                        if len > INLINE_STR_MAX {
+                            out_of_line = out_of_line.saturating_add(len);
                         }
                     }
                 }
+                if is_view {
+                    let Some(bs) = view_builder_fixed_block_size(out_of_line) else {
+                        return 0;
+                    };
+                    return exact_view_builder_block_bytes(
+                        indices.iter().filter_map(|&idx| {
+                            v[idx].map(|k| k.as_bytes(&self.arena, &mut inline_buf).len())
+                        }),
+                        bs as usize,
+                    );
+                }
+            }
+            total_payload
+        })
+    }
+}
+
+/// Estimates output Arrow batch bytes for multi-partition winner references
+/// `refs` (`(part_idx, row_idx)`) across every unique projected column in
+/// `spec.output_col_map`.
+fn estimate_multi_partition_emit_bytes(
+    spec: &FusedTwoPassTopKSpec,
+    parts: &[WinningRows],
+    refs: &[(usize, usize)],
+) -> usize {
+    estimate_output_batch_bytes_inner(spec, refs.len(), |group_pos, is_view| {
+        let mut total_payload = 0usize;
+        let mut out_of_line = 0usize;
+        let mut inline_buf = [0u8; INLINE_STR_MAX];
+        for &(p_idx, row_idx) in refs {
+            if let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[group_pos]
+                && let Some(k) = v[row_idx]
+            {
+                let len = k.as_bytes(&parts[p_idx].arena, &mut inline_buf).len();
+                total_payload = total_payload.saturating_add(len);
+                if len > INLINE_STR_MAX {
+                    out_of_line = out_of_line.saturating_add(len);
+                }
             }
         }
-        total
+        if is_view {
+            let Some(bs) = view_builder_fixed_block_size(out_of_line) else {
+                return 0;
+            };
+            return exact_view_builder_block_bytes(
+                refs.iter().filter_map(|&(p_idx, row_idx)| {
+                    if let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[group_pos] {
+                        v[row_idx].map(|k| k.as_bytes(&parts[p_idx].arena, &mut inline_buf).len())
+                    } else {
+                        None
+                    }
+                }),
+                bs as usize,
+            );
+        }
+        total_payload
+    })
+}
+
+/// Computes the explicit fixed data-block size (`16 KiB..=2 MiB`) for Arrow
+/// `StringViewBuilder` / `BinaryViewBuilder` when out-of-line (`> 12 B`)
+/// strings exist, or `None` when all values fit inline.
+#[inline]
+#[must_use]
+fn view_builder_fixed_block_size(out_of_line_bytes: usize) -> Option<u32> {
+    if out_of_line_bytes == 0 {
+        None
+    } else {
+        let clamped = out_of_line_bytes.clamp(16 * 1024, 2 * 1024 * 1024);
+        Some(u32::try_from(clamped).expect("clamped block size fits in u32"))
+    }
+}
+
+/// Simulates exact Next-Fit fixed data-block packing for Arrow
+/// `StringViewBuilder` / `BinaryViewBuilder` configured with
+/// `.with_fixed_block_size(block_size)` over actual winner byte lengths,
+/// accurately accounting for block fragmentation and oversized (`> block_size`)
+/// values with zero heap allocations.
+fn exact_view_builder_block_bytes(
+    lengths: impl IntoIterator<Item = usize>,
+    block_size: usize,
+) -> usize {
+    let mut total_bytes = 0usize;
+    let mut cur_used = 0usize;
+    for len in lengths {
+        if len <= INLINE_STR_MAX {
+            continue;
+        }
+        if cur_used == 0 || cur_used.saturating_add(len) > block_size {
+            total_bytes = total_bytes.saturating_add(len.max(block_size));
+            cur_used = if len >= block_size { 0 } else { len };
+        } else {
+            cur_used = cur_used.saturating_add(len);
+        }
+    }
+    total_bytes
+}
+
+/// Shared accurate output Arrow allocation estimator covering every unique
+/// projected column in `spec.output_col_map` (buffers, offsets, null bitmaps,
+/// alignment, exact Next-Fit fixed view-builder blocks, and temporary
+/// conversion vectors).
+fn estimate_output_batch_bytes_inner(
+    spec: &FusedTwoPassTopKSpec,
+    num_rows: usize,
+    mut bytes_for_group: impl FnMut(usize, bool) -> usize,
+) -> usize {
+    let mut total = spec
+        .output_col_map
+        .len()
+        .saturating_mul(size_of::<ArrayRef>());
+    let mut seen_group = vec![false; spec.group_scan_cols.len()];
+    let mut seen_count = false;
+    let null_bitmap_bytes = num_rows.div_ceil(8).saturating_add(64);
+
+    for (out_idx, mapping) in spec.output_col_map.iter().enumerate() {
+        match *mapping {
+            TwoPassOutputCol::CountStar => {
+                if seen_count {
+                    continue;
+                }
+                seen_count = true;
+                // `Vec<i64>` -> `Int64Array::from` + 64B alignment headroom.
+                total = total
+                    .saturating_add(num_rows.saturating_mul(size_of::<i64>()))
+                    .saturating_add(64);
+            }
+            TwoPassOutputCol::GroupCol(pos) => {
+                if seen_group[pos] {
+                    continue;
+                }
+                seen_group[pos] = true;
+                let dt = spec.output_schema.field(out_idx).data_type();
+                let col_est = match dt {
+                    DataType::Utf8 | DataType::Binary => {
+                        let payload = bytes_for_group(pos, false);
+                        payload
+                            .saturating_add(
+                                num_rows.saturating_add(1).saturating_mul(size_of::<i32>()),
+                            )
+                            .saturating_add(null_bitmap_bytes)
+                            .saturating_add(64)
+                    }
+                    DataType::LargeUtf8 | DataType::LargeBinary => {
+                        let payload = bytes_for_group(pos, false);
+                        payload
+                            .saturating_add(
+                                num_rows.saturating_add(1).saturating_mul(size_of::<i64>()),
+                            )
+                            .saturating_add(null_bitmap_bytes)
+                            .saturating_add(64)
+                    }
+                    DataType::Utf8View | DataType::BinaryView => {
+                        let block_bytes = bytes_for_group(pos, true);
+                        block_bytes
+                            .saturating_add(num_rows.saturating_mul(16))
+                            .saturating_add(null_bitmap_bytes)
+                            .saturating_add(128)
+                    }
+                    DataType::Boolean => num_rows
+                        .div_ceil(8)
+                        .saturating_add(null_bitmap_bytes)
+                        .saturating_add(64),
+                    DataType::Int8 | DataType::UInt8 => num_rows
+                        .saturating_mul(size_of::<Option<i8>>() + size_of::<i8>())
+                        .saturating_add(null_bitmap_bytes)
+                        .saturating_add(64),
+                    DataType::Int16 | DataType::UInt16 => num_rows
+                        .saturating_mul(size_of::<Option<i16>>() + size_of::<i16>())
+                        .saturating_add(null_bitmap_bytes)
+                        .saturating_add(64),
+                    DataType::Int32 | DataType::UInt32 | DataType::Date32 => num_rows
+                        .saturating_mul(size_of::<Option<i32>>() + size_of::<i32>())
+                        .saturating_add(null_bitmap_bytes)
+                        .saturating_add(64),
+                    _ => num_rows
+                        .saturating_mul(size_of::<Option<i64>>() + size_of::<i64>())
+                        .saturating_add(null_bitmap_bytes)
+                        .saturating_add(64),
+                };
+                total = total.saturating_add(col_est);
+            }
+        }
+    }
+    total
+}
+
+/// Merges one Pass-2 owner partition's worker shards, feeds the merged table
+/// directly into bounded [`StreamingTopK`] (`retention = offset + limit`),
+/// extracts ONLY the `<= retention` winning rows into [`WinningRows`], and
+/// **immediately drops the full [`CompositeGroupTable`] and its reservation**.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+fn finalize_pass2_owner_partition(
+    mut shards: Vec<CompositeGroupTable>,
+    spec: Arc<FusedTwoPassTopKSpec>,
+    pool: Arc<dyn MemoryPool>,
+    cancel: &CancellationToken,
+) -> DataFusionResult<Option<WinningRows>> {
+    let best_idx = shards
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, s)| s.len())
+        .map_or(0, |(idx, _)| idx);
+    let mut dst = shards.swap_remove(best_idx);
+    for src in shards {
+        if !src.is_empty() {
+            dst.merge_from(src, Some(cancel))?;
+        }
+    }
+    if dst.is_empty() {
+        return Ok(None);
     }
 
-    /// Consumes this table and returns its governed [`FusedReservation`] after
-    /// dropping all internal buffers.
-    fn into_reservation(self) -> FusedReservation {
-        let Self {
-            table,
-            hashes,
-            counts,
-            cols,
-            arena,
-            hasher: _,
-            reservation,
-        } = self;
-        drop(table);
-        drop(hashes);
-        drop(counts);
-        drop(cols);
-        drop(arena);
-        reservation
+    let retention = spec
+        .admission_spec
+        .offset()
+        .saturating_add(spec.admission_spec.limit())
+        .min(dst.len());
+    if retention == 0 {
+        return Ok(None);
     }
+
+    let topk_spec = build_two_pass_topk_spec(&spec, retention);
+    let num_key_cols = spec.group_scan_cols.len();
+    let aggs = [AggKind::CountStar];
+    let base_bytes = dst.allocated_bytes();
+    let mut topk = StreamingTopK::<usize>::try_new(
+        &topk_spec,
+        num_key_cols,
+        &aggs,
+        &mut dst.reservation,
+        base_bytes,
+    )?;
+    let empty_store = StrStore::new(&[], &[]);
+    let scalar_pos = spec.scalar_group_pos;
+    let mut inline_buf = [0u8; INLINE_STR_MAX];
+
+    for slot in 0..dst.len() {
+        if (slot & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(Some(cancel))?;
+        }
+        let count = dst.counts[slot];
+        let acc_slots = [AccSlot { lo: count, hi: 0 }];
+        let scalar_val =
+            borrowed_col_sort_val(&dst.cols[scalar_pos], &dst.arena, slot, &mut inline_buf);
+        topk.push_candidate(
+            slot,
+            &acc_slots,
+            |_| scalar_val,
+            &empty_store,
+            &mut dst.reservation,
+            base_bytes,
+        )?;
+    }
+
+    let (winning_slots, winning_acc) =
+        topk.finish_cancellable(&mut dst.reservation, base_bytes, Some(cancel))?;
+    let winners =
+        WinningRows::try_from_table_slots(&dst, &winning_slots, &winning_acc, &pool, Some(cancel))?;
+    // Drop the full composite group table and its reservation immediately!
+    drop(winning_slots);
+    drop(winning_acc);
+    drop(dst);
+    Ok(Some(winners))
 }
 
 /// Produces a zero-allocation [`BorrowedSortVal`] for `col` at group `slot`
@@ -2884,21 +4130,22 @@ fn borrowed_col_sort_val<'a>(
 struct Pass2WorkerConfig {
     spec: Arc<FusedTwoPassTopKSpec>,
     object_store: Arc<dyn ObjectStore>,
-    cancel: Option<CancellationToken>,
     pool: Arc<dyn MemoryPool>,
     admission: Arc<CompactAdmitSet>,
     diag: Option<TwoPassDiagCounters>,
 }
 
-/// Runs Pass 2 in parallel across [`MorselScheduler`] + `JoinSet` workers,
-/// probing `admission` on the raw scalar column BEFORE decoding composite
-/// columns and applying survivor-only Vortex `take` selection on mixed spans.
+/// Runs Pass 2 in parallel across [`MorselScheduler`] + `JoinSet` workers with
+/// hash-partitioned worker shards, drops `admission` immediately once scanning
+/// finishes, runs disjoint parallel owner merges that feed directly into
+/// bounded [`StreamingTopK`], and drops every full [`CompositeGroupTable`]
+/// immediately after extracting its `<= offset + limit` [`WinningRows`].
 ///
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] on cancellation, scan/decode error, or memory
-/// exhaustion after aborting and draining all sibling workers.
-async fn run_pass2_parallel(
+/// exhaustion after cancelling, aborting, and draining all sibling tasks.
+async fn run_pass2_parallel_topk(
     spec: Arc<FusedTwoPassTopKSpec>,
     object_store: Arc<dyn ObjectStore>,
     cancel: Option<CancellationToken>,
@@ -2906,41 +4153,71 @@ async fn run_pass2_parallel(
     admission: Arc<CompactAdmitSet>,
     target_partitions: usize,
     diag: Option<&TwoPassDiagCounters>,
-) -> DataFusionResult<CompositeGroupTable> {
+) -> DataFusionResult<Vec<WinningRows>> {
     let shared = Arc::new(Pass2WorkerConfig {
         spec: Arc::clone(&spec),
         object_store,
-        cancel,
         pool: Arc::clone(pool),
         admission,
         diag: diag.cloned(),
     });
 
-    let merged = run_parallel_morsel_workers(
+    let (num_partitions, worker_shards) = collect_parallel_morsel_workers(
         &spec.file_scan_config,
         target_partitions,
-        |worker_idx, seed, scheduler| {
+        cancel.as_ref(),
+        |worker_idx, num_parts, seed, scheduler, worker_cancel| {
             let cfg = Arc::clone(&shared);
-            async move { run_pass2_worker(worker_idx, seed, scheduler, cfg).await }
+            async move {
+                run_pass2_worker(worker_idx, num_parts, seed, scheduler, worker_cancel, cfg).await
+            }
         },
-        CompositeGroupTable::merge_from,
     )
     .await?;
 
-    match merged {
-        Some(tbl) => Ok(tbl),
-        None => CompositeGroupTable::try_new(&spec.group_scan_cols, pool),
+    // Pass-2 scanning is complete; drop `shared` (releasing `CompactAdmitSet`
+    // and its Pass-1 reservation) BEFORE parallel owner merges and Top-K begin.
+    drop(shared);
+
+    if worker_shards.is_empty() {
+        return Ok(Vec::new());
     }
+
+    let mut buckets: Vec<Vec<CompositeGroupTable>> =
+        (0..num_partitions).map(|_| Vec::new()).collect();
+    for ws in worker_shards {
+        for (p, shard) in ws.shards.into_iter().enumerate() {
+            if !shard.is_empty() {
+                buckets[p].push(shard);
+            }
+        }
+    }
+
+    let owner_tasks: Vec<_> = buckets
+        .into_iter()
+        .filter(|b| !b.is_empty())
+        .map(|shards| {
+            let spec_clone = Arc::clone(&spec);
+            let pool_clone = Arc::clone(pool);
+            move |tok: CancellationToken| {
+                finalize_pass2_owner_partition(shards, spec_clone, pool_clone, &tok)
+            }
+        })
+        .collect();
+
+    let results = run_parallel_owner_tasks(owner_tasks, cancel.as_ref()).await?;
+    Ok(results.into_iter().flatten().collect())
 }
 
 /// Per-worker mutable context passed through Pass-2 scan and scalar probing.
 struct Pass2BatchCtx<'a> {
     spec: &'a FusedTwoPassTopKSpec,
     admission: &'a CompactAdmitSet,
-    table: &'a mut CompositeGroupTable,
+    shards: &'a mut Pass2WorkerShards,
     /// Dedicated reservation for worker-local auxiliary buffers (`scratch`,
-    /// `admitted_rows`, and row probe vectors) kept independent of
-    /// `table.reservation` so table reconciliation never drops live aux charges.
+    /// `admitted_rows`, Vortex `take_indices`, and row probe vectors) kept
+    /// independent of shard table reservations so table reconciliation never
+    /// drops live aux charges.
     aux_reservation: &'a mut FusedReservation,
     scratch: &'a mut ScalarTileScratch,
     admitted_rows: &'a mut Vec<u32>,
@@ -2958,12 +4235,15 @@ struct Pass2BatchCtx<'a> {
 /// exhaustion.
 async fn run_pass2_worker(
     worker_idx: usize,
+    num_partitions: usize,
     seed: Morsel,
     scheduler: Arc<MorselScheduler>,
+    cancel: CancellationToken,
     cfg: Arc<Pass2WorkerConfig>,
-) -> DataFusionResult<CompositeGroupTable> {
+) -> DataFusionResult<Pass2WorkerShards> {
     let _overlap_guard = cfg.diag.as_ref().map(TwoPassDiagCounters::enter_worker);
-    let mut table = CompositeGroupTable::try_new(&cfg.spec.group_scan_cols, &cfg.pool)?;
+    let mut shards =
+        Pass2WorkerShards::try_new(&cfg.spec.group_scan_cols, num_partitions, &cfg.pool)?;
     let mut aux_reservation = FusedReservation::new("FusedTwoPassTopK::pass2_aux", &cfg.pool);
     let mut scratch = ScalarTileScratch::default();
     let mut admitted_rows: Vec<u32> = Vec::new();
@@ -2972,11 +4252,7 @@ async fn run_pass2_worker(
 
     let mut next_morsel = Some(seed);
     while let Some(morsel) = next_morsel {
-        if cfg
-            .cancel
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
+        if cancel.is_cancelled() {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
         let open_fut = cfg.spec.vortex_source.open_scan_batches(
@@ -2985,26 +4261,20 @@ async fn run_pass2_worker(
             morsel.group_idx,
             morsel.file,
         )?;
-        let mut batch_stream = match &cfg.cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                res = open_fut => res?,
-            },
-            None => open_fut.await?,
+        let mut batch_stream = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            res = open_fut => res?,
         };
         loop {
-            let next_item = match &cfg.cancel {
-                Some(token) => tokio::select! {
-                    biased;
-                    () = token.cancelled() => {
-                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                    }
-                    item = batch_stream.next() => item,
-                },
-                None => batch_stream.next().await,
+            let next_item = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                item = batch_stream.next() => item,
             };
             let Some(item) = next_item else {
                 break;
@@ -3013,12 +4283,12 @@ async fn run_pass2_worker(
             let mut batch_ctx = Pass2BatchCtx {
                 spec: &cfg.spec,
                 admission: &cfg.admission,
-                table: &mut table,
+                shards: &mut shards,
                 aux_reservation: &mut aux_reservation,
                 scratch: &mut scratch,
                 admitted_rows: &mut admitted_rows,
                 ctx: &mut ctx,
-                cancel: cfg.cancel.as_ref(),
+                cancel: Some(&cancel),
                 diag: cfg.diag.as_ref(),
             };
             consume_pass2_scan_batch(scan_batch, &mut batch_ctx)?;
@@ -3029,11 +4299,12 @@ async fn run_pass2_worker(
     drop(admitted_rows);
     drop(scratch);
     drop(aux_reservation);
-    Ok(table)
+    Ok(shards)
 }
 
 /// Pre-admits Pass-2 worker auxiliary buffers (`tile_scratch`, `admitted_rows`,
-/// and row probe vector) against `aux_reservation` before allocating.
+/// row probe vector, and owned/borrowed column-reference vectors) against
+/// `aux_reservation` before allocating, returning the settled base byte count.
 ///
 /// # Errors
 ///
@@ -3043,18 +4314,20 @@ fn pre_admit_pass2_aux(
     bctx: &mut Pass2BatchCtx<'_>,
     span_len: usize,
     include_tile_scratch: bool,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<usize> {
+    let cur_scratch = bctx.scratch.allocated_bytes();
     let tile_scratch_bytes = if include_tile_scratch
         && matches!(
             bctx.admission,
             CompactAdmitSet::I64(_) | CompactAdmitSet::U64(_)
         ) {
-        size_of::<PrimitiveTileScratch<i64>>()
+        cur_scratch.max(size_of::<PrimitiveTileScratch<i64>>())
     } else {
-        0
+        cur_scratch
     };
     let next_admitted_cap = bctx.admitted_rows.capacity().max(span_len);
-    let admitted_bytes = if next_admitted_cap > bctx.admitted_rows.capacity() {
+    let admitted_growing = next_admitted_cap > bctx.admitted_rows.capacity();
+    let admitted_bytes = if admitted_growing {
         bctx.admitted_rows
             .capacity()
             .saturating_add(next_admitted_cap)
@@ -3062,21 +4335,31 @@ fn pre_admit_pass2_aux(
     } else {
         next_admitted_cap.saturating_mul(size_of::<u32>())
     };
-    let probe_bytes = bctx
-        .spec
-        .group_scan_cols
-        .len()
-        .saturating_mul(size_of::<BorrowedKeyVal<'_>>());
-    bctx.aux_reservation.sync(
-        tile_scratch_bytes
-            .saturating_add(admitted_bytes)
-            .saturating_add(probe_bytes),
-    )?;
-    if next_admitted_cap > bctx.admitted_rows.capacity() {
+    let num_group_cols = bctx.spec.group_scan_cols.len();
+    let aux_vecs_bytes = num_group_cols.saturating_mul(
+        size_of::<BorrowedKeyVal<'_>>()
+            .saturating_add(size_of::<ArrayRef>())
+            .saturating_add(size_of::<&dyn Array>()),
+    );
+    let peak = tile_scratch_bytes
+        .saturating_add(admitted_bytes)
+        .saturating_add(aux_vecs_bytes);
+    bctx.aux_reservation.sync(peak)?;
+    if admitted_growing {
         bctx.admitted_rows
             .reserve_exact(next_admitted_cap - bctx.admitted_rows.len());
     }
-    Ok(())
+    let settled = tile_scratch_bytes
+        .saturating_add(
+            bctx.admitted_rows
+                .capacity()
+                .saturating_mul(size_of::<u32>()),
+        )
+        .saturating_add(aux_vecs_bytes);
+    if admitted_growing {
+        bctx.aux_reservation.sync_exact(settled)?;
+    }
+    Ok(settled)
 }
 
 /// Consumes one [`VortexScanBatch`] in Pass 2, probing `admission` on the raw
@@ -3099,12 +4382,13 @@ fn consume_pass2_scan_batch(
             }
             let num_rows = rb.num_rows();
             bctx.admitted_rows.clear();
-            pre_admit_pass2_aux(bctx, num_rows, false)?;
+            let _base_aux = pre_admit_pass2_aux(bctx, num_rows, false)?;
             collect_admitted_rows_arrow(
                 rb.column(scalar_scan_col).as_ref(),
                 None,
                 bctx.admission,
                 bctx.admitted_rows,
+                bctx.cancel,
             )?;
             if let Some(d) = bctx.diag {
                 // Direct Arrow batches already carry decoded composite columns,
@@ -3120,7 +4404,13 @@ fn consume_pass2_scan_batch(
                 .iter()
                 .map(|&(scan_col, _)| rb.column(scan_col).as_ref())
                 .collect();
-            aggregate_admitted_arrow_rows(&group_arrays, None, bctx.admitted_rows, bctx.table)
+            aggregate_admitted_arrow_rows(
+                &group_arrays,
+                None,
+                bctx.admitted_rows,
+                bctx.shards,
+                bctx.cancel,
+            )
         }
         VortexScanBatch::Vortex(chunk) => {
             if chunk.is_empty() {
@@ -3150,7 +4440,7 @@ fn consume_pass2_scan_batch(
                 //    tiles when available, or single-column Arrow decode).
                 // Pre-admit auxiliary buffers on the dedicated `aux_reservation`.
                 bctx.admitted_rows.clear();
-                pre_admit_pass2_aux(bctx, base_len, true)?;
+                let base_aux = pre_admit_pass2_aux(bctx, base_len, true)?;
                 let scalar_arrow = probe_vortex_scalar_column(
                     struct_arr.unmasked_field(scalar_scan_col),
                     base_off,
@@ -3188,8 +4478,19 @@ fn consume_pass2_scan_batch(
 
                 // 2. Decode ONLY surviving rows of composite columns via Vortex
                 //    `take` when `surviving < base_len` so rejected rows never
-                //    undergo string decoding!
+                //    undergo string decoding! Pre-admit the copied take-index
+                //    buffer (`4 * surviving` bytes) before allocating and keep
+                //    it charged until `take_indices` drops.
                 let use_take = surviving < base_len;
+                let take_bytes = if use_take {
+                    surviving.saturating_mul(size_of::<u32>())
+                } else {
+                    0
+                };
+                if take_bytes > 0 {
+                    bctx.aux_reservation
+                        .sync(base_aux.saturating_add(take_bytes))?;
+                }
                 let take_indices: Option<VortexArrayRef> = use_take.then(|| {
                     PrimitiveArray::from_iter(bctx.admitted_rows.iter().copied()).into_array()
                 });
@@ -3226,6 +4527,11 @@ fn consume_pass2_scan_batch(
                     owned_arrays.push(arrow_col);
                 }
 
+                drop(take_indices);
+                if take_bytes > 0 {
+                    bctx.aux_reservation.sync_exact(base_aux)?;
+                }
+
                 let array_refs: Vec<&dyn Array> = owned_arrays.iter().map(Arc::as_ref).collect();
                 if use_take {
                     aggregate_taken_arrow_rows(
@@ -3234,14 +4540,16 @@ fn consume_pass2_scan_batch(
                         reused_full_scalar,
                         ancestor_mask.as_ref(),
                         bctx.admitted_rows,
-                        bctx.table,
+                        bctx.shards,
+                        bctx.cancel,
                     )?;
                 } else {
                     aggregate_admitted_arrow_rows(
                         &array_refs,
                         ancestor_mask.as_ref(),
                         bctx.admitted_rows,
-                        bctx.table,
+                        bctx.shards,
+                        bctx.cancel,
                     )?;
                 }
             }
@@ -3473,6 +4781,7 @@ fn probe_vortex_scalar_column(
         ancestor_mask.as_ref(),
         bctx.admission,
         bctx.admitted_rows,
+        bctx.cancel,
     )?;
     Ok(Some(arrow_arr))
 }
@@ -3614,19 +4923,25 @@ fn try_probe_prepared_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
 }
 
 /// Probes an Arrow scalar array against `admission` using zero-allocation
-/// borrowed values, appending admitted row indices into `admitted_rows`.
+/// borrowed values, appending admitted row indices into `admitted_rows` and
+/// polling `cancel` every 4,096 rows.
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError`] on unsupported Arrow data types.
+/// Returns a [`DataFusionError`] on unsupported Arrow data types or
+/// cancellation.
 fn collect_admitted_rows_arrow(
     array: &dyn Array,
     ancestor_mask: Option<&vortex::mask::Mask>,
     admission: &CompactAdmitSet,
     admitted_rows: &mut Vec<u32>,
+    cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
     let admit_null = admission.admit_null();
     for row in 0..array.len() {
+        if (row & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
         let is_admitted = if ancestor_is_valid(ancestor_mask, row) {
             match extract_borrowed_val(array, row)? {
                 BorrowedKeyVal::Null => admit_null,
@@ -3645,7 +4960,8 @@ fn collect_admitted_rows_arrow(
     Ok(())
 }
 
-/// Aggregates survivor-only `take`-compacted Arrow columns into `table`.
+/// Aggregates survivor-only `take`-compacted Arrow columns into `shards`,
+/// polling `cancel` every 4,096 rows.
 ///
 /// When `reused_full_scalar` is `true`, `group_arrays[scalar_group_pos]` has
 /// full span length (indexed at `admitted_rows[i]`), while all other columns
@@ -3653,17 +4969,21 @@ fn collect_admitted_rows_arrow(
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError`] on decode or memory exhaustion.
+/// Returns a [`DataFusionError`] on decode, cancellation, or memory exhaustion.
 fn aggregate_taken_arrow_rows(
     group_arrays: &[&dyn Array],
     scalar_group_pos: usize,
     reused_full_scalar: bool,
     ancestor_mask: Option<&vortex::mask::Mask>,
     admitted_rows: &[u32],
-    table: &mut CompositeGroupTable,
+    shards: &mut Pass2WorkerShards,
+    cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
     let mut probe_buf = Vec::with_capacity(group_arrays.len());
     for (compact_idx, &orig_row_u32) in admitted_rows.iter().enumerate() {
+        if (compact_idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
         let orig_row = orig_row_u32 as usize;
         probe_buf.clear();
         let valid = ancestor_is_valid(ancestor_mask, orig_row);
@@ -3679,25 +4999,30 @@ fn aggregate_taken_arrow_rows(
                 probe_buf.push(BorrowedKeyVal::Null);
             }
         }
-        table.add_group(&probe_buf, 1)?;
+        shards.add_group(&probe_buf, 1)?;
     }
     Ok(())
 }
 
-/// Aggregates ONLY `admitted_rows` from full-span `group_arrays` into `table`
-/// with zero per-row `Vec`/`String` allocation.
+/// Aggregates ONLY `admitted_rows` from full-span `group_arrays` into `shards`
+/// with zero per-row `Vec`/`String` allocation, polling `cancel` every 4,096
+/// rows.
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError`] on decode or memory exhaustion.
+/// Returns a [`DataFusionError`] on decode, cancellation, or memory exhaustion.
 fn aggregate_admitted_arrow_rows(
     group_arrays: &[&dyn Array],
     ancestor_mask: Option<&vortex::mask::Mask>,
     admitted_rows: &[u32],
-    table: &mut CompositeGroupTable,
+    shards: &mut Pass2WorkerShards,
+    cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
     let mut probe_buf = Vec::with_capacity(group_arrays.len());
-    for &row_u32 in admitted_rows {
+    for (idx, &row_u32) in admitted_rows.iter().enumerate() {
+        if (idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
         let row = row_u32 as usize;
         probe_buf.clear();
         let valid = ancestor_is_valid(ancestor_mask, row);
@@ -3708,7 +5033,7 @@ fn aggregate_admitted_arrow_rows(
                 probe_buf.push(BorrowedKeyVal::Null);
             }
         }
-        table.add_group(&probe_buf, 1)?;
+        shards.add_group(&probe_buf, 1)?;
     }
     Ok(())
 }
@@ -3950,31 +5275,62 @@ fn extract_dict_borrowed_val<'a>(
     }
 }
 
-/// Emits the final sorted and sliced Top-K [`RecordBatch`] from `table` for
-/// ONLY the `winning_slots`.
+/// Emits the final sorted and sliced Top-K [`RecordBatch`] from a single
+/// [`WinningRows`] partition for ONLY `indices`, reusing built `ArrayRef`s for
+/// duplicate output projections and sizing every Arrow builder explicitly.
 ///
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] if array encoding or batch construction fails.
-fn emit_compact_two_pass_batch(
+fn emit_winning_rows_batch(
     spec: &FusedTwoPassTopKSpec,
-    table: &CompositeGroupTable,
-    winning_slots: &[usize],
-    winning_acc: &[AccSlot],
+    winners: &WinningRows,
+    indices: &[usize],
 ) -> DataFusionResult<RecordBatch> {
+    let refs: Vec<(usize, usize)> = indices.iter().map(|&i| (0, i)).collect();
+    emit_multi_partition_winners_batch(spec, std::slice::from_ref(winners), &refs)
+}
+
+/// Emits the final sorted and sliced Top-K [`RecordBatch`] from
+/// `parts` indexed by `(part_idx, row_idx)` pairs in `refs`, reusing built
+/// [`ArrayRef`]s for duplicate output projections and sizing every Arrow
+/// builder explicitly from `refs.len()` and winning payload byte length.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if array encoding or batch construction fails.
+fn emit_multi_partition_winners_batch(
+    spec: &FusedTwoPassTopKSpec,
+    parts: &[WinningRows],
+    refs: &[(usize, usize)],
+) -> DataFusionResult<RecordBatch> {
+    let mut built_groups: Vec<Option<ArrayRef>> = vec![None; spec.group_scan_cols.len()];
+    let mut built_count: Option<ArrayRef> = None;
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(spec.output_col_map.len());
     for (out_idx, mapping) in spec.output_col_map.iter().enumerate() {
         let out_dt = spec.output_schema.field(out_idx).data_type();
-        let col: ArrayRef = match mapping {
+        let col: ArrayRef = match *mapping {
             TwoPassOutputCol::CountStar => {
-                let vals: Vec<i64> = winning_acc
-                    .iter()
-                    .map(|s| i64::try_from(s.lo).unwrap_or(i64::MAX))
-                    .collect();
-                Arc::new(Int64Array::from(vals))
+                if let Some(ref cached) = built_count {
+                    Arc::clone(cached)
+                } else {
+                    let mut vals = Vec::with_capacity(refs.len());
+                    for &(p_idx, row_idx) in refs {
+                        vals.push(i64::try_from(parts[p_idx].counts[row_idx]).unwrap_or(i64::MAX));
+                    }
+                    let arr: ArrayRef = Arc::new(Int64Array::from(vals));
+                    built_count = Some(Arc::clone(&arr));
+                    arr
+                }
             }
             TwoPassOutputCol::GroupCol(pos) => {
-                emit_compact_key_column(out_dt, &table.cols[*pos], &table.arena, winning_slots)?
+                if let Some(ref cached) = built_groups[pos] {
+                    Arc::clone(cached)
+                } else {
+                    let arr = emit_compact_key_column(out_dt, parts, pos, refs)?;
+                    built_groups[pos] = Some(Arc::clone(&arr));
+                    arr
+                }
             }
         };
         columns.push(col);
@@ -3983,8 +5339,33 @@ fn emit_compact_two_pass_batch(
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
 
-/// Encodes one [`CompactKeyCol`] for `winning_slots` into an Arrow array of
-/// `dt`.
+/// Computes exact total byte length and out-of-line (`> 12 B`) byte length of
+/// all non-null byte values for group column `col_pos` across `refs` so Arrow
+/// string/binary and view builders can be sized explicitly matching pre-admission.
+fn winning_bytes_lengths(
+    parts: &[WinningRows],
+    col_pos: usize,
+    refs: &[(usize, usize)],
+) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut out_of_line = 0usize;
+    let mut inline_buf = [0u8; INLINE_STR_MAX];
+    for &(p_idx, row_idx) in refs {
+        if let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos]
+            && let Some(k) = v[row_idx]
+        {
+            let len = k.as_bytes(&parts[p_idx].arena, &mut inline_buf).len();
+            total = total.saturating_add(len);
+            if len > INLINE_STR_MAX {
+                out_of_line = out_of_line.saturating_add(len);
+            }
+        }
+    }
+    (total, out_of_line)
+}
+
+/// Encodes one [`CompactKeyCol`] across `parts` at `col_pos` for `refs` into an
+/// explicitly sized Arrow array of `dt`.
 ///
 /// # Errors
 ///
@@ -3992,19 +5373,26 @@ fn emit_compact_two_pass_batch(
 /// unsupported output types.
 fn emit_compact_key_column(
     dt: &DataType,
-    col: &CompactKeyCol,
-    arena: &StringArena,
-    winning_slots: &[usize],
+    parts: &[WinningRows],
+    col_pos: usize,
+    refs: &[(usize, usize)],
 ) -> DataFusionResult<ArrayRef> {
+    let n = refs.len();
     let mut inline_buf = [0u8; INLINE_STR_MAX];
-    match (dt, col) {
-        (DataType::Utf8, CompactKeyCol::Bytes(v)) => {
-            let mut b = StringBuilder::new();
-            for &s in winning_slots {
-                match v[s] {
+    match dt {
+        DataType::Utf8 => {
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = StringBuilder::with_capacity(n, total_bytes);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for Utf8".to_owned(),
+                    ));
+                };
+                match v[row_idx] {
                     None => b.append_null(),
                     Some(k) => {
-                        let bytes = k.as_bytes(arena, &mut inline_buf);
+                        let bytes = k.as_bytes(&parts[p_idx].arena, &mut inline_buf);
                         let text = std::str::from_utf8(bytes).map_err(|e| {
                             DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
                         })?;
@@ -4014,13 +5402,19 @@ fn emit_compact_key_column(
             }
             Ok(Arc::new(b.finish()))
         }
-        (DataType::LargeUtf8, CompactKeyCol::Bytes(v)) => {
-            let mut b = LargeStringBuilder::new();
-            for &s in winning_slots {
-                match v[s] {
+        DataType::LargeUtf8 => {
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = LargeStringBuilder::with_capacity(n, total_bytes);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for LargeUtf8".to_owned(),
+                    ));
+                };
+                match v[row_idx] {
                     None => b.append_null(),
                     Some(k) => {
-                        let bytes = k.as_bytes(arena, &mut inline_buf);
+                        let bytes = k.as_bytes(&parts[p_idx].arena, &mut inline_buf);
                         let text = std::str::from_utf8(bytes).map_err(|e| {
                             DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
                         })?;
@@ -4030,13 +5424,22 @@ fn emit_compact_key_column(
             }
             Ok(Arc::new(b.finish()))
         }
-        (DataType::Utf8View, CompactKeyCol::Bytes(v)) => {
-            let mut b = StringViewBuilder::new();
-            for &s in winning_slots {
-                match v[s] {
+        DataType::Utf8View => {
+            let (_, out_of_line) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = match view_builder_fixed_block_size(out_of_line) {
+                Some(bs) => StringViewBuilder::with_capacity(n).with_fixed_block_size(bs),
+                None => StringViewBuilder::with_capacity(n),
+            };
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for Utf8View".to_owned(),
+                    ));
+                };
+                match v[row_idx] {
                     None => b.append_null(),
                     Some(k) => {
-                        let bytes = k.as_bytes(arena, &mut inline_buf);
+                        let bytes = k.as_bytes(&parts[p_idx].arena, &mut inline_buf);
                         let text = std::str::from_utf8(bytes).map_err(|e| {
                             DataFusionError::Internal(format!("invalid UTF-8 group key: {e}"))
                         })?;
@@ -4046,108 +5449,183 @@ fn emit_compact_key_column(
             }
             Ok(Arc::new(b.finish()))
         }
-        (DataType::Binary, CompactKeyCol::Bytes(v)) => {
-            let mut b = BinaryBuilder::new();
-            for &s in winning_slots {
-                match v[s] {
+        DataType::Binary => {
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = BinaryBuilder::with_capacity(n, total_bytes);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for Binary".to_owned(),
+                    ));
+                };
+                match v[row_idx] {
                     None => b.append_null(),
-                    Some(k) => b.append_value(k.as_bytes(arena, &mut inline_buf)),
+                    Some(k) => b.append_value(k.as_bytes(&parts[p_idx].arena, &mut inline_buf)),
                 }
             }
             Ok(Arc::new(b.finish()))
         }
-        (DataType::LargeBinary, CompactKeyCol::Bytes(v)) => {
-            let mut b = LargeBinaryBuilder::new();
-            for &s in winning_slots {
-                match v[s] {
+        DataType::LargeBinary => {
+            let (total_bytes, _) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = LargeBinaryBuilder::with_capacity(n, total_bytes);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for LargeBinary".to_owned(),
+                    ));
+                };
+                match v[row_idx] {
                     None => b.append_null(),
-                    Some(k) => b.append_value(k.as_bytes(arena, &mut inline_buf)),
+                    Some(k) => b.append_value(k.as_bytes(&parts[p_idx].arena, &mut inline_buf)),
                 }
             }
             Ok(Arc::new(b.finish()))
         }
-        (DataType::BinaryView, CompactKeyCol::Bytes(v)) => {
-            let mut b = BinaryViewBuilder::new();
-            for &s in winning_slots {
-                match v[s] {
+        DataType::BinaryView => {
+            let (_, out_of_line) = winning_bytes_lengths(parts, col_pos, refs);
+            let mut b = match view_builder_fixed_block_size(out_of_line) {
+                Some(bs) => BinaryViewBuilder::with_capacity(n).with_fixed_block_size(bs),
+                None => BinaryViewBuilder::with_capacity(n),
+            };
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Bytes(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for BinaryView".to_owned(),
+                    ));
+                };
+                match v[row_idx] {
                     None => b.append_null(),
-                    Some(k) => b.append_value(k.as_bytes(arena, &mut inline_buf)),
+                    Some(k) => b.append_value(k.as_bytes(&parts[p_idx].arena, &mut inline_buf)),
                 }
             }
             Ok(Arc::new(b.finish()))
         }
-        (DataType::Boolean, CompactKeyCol::Bool(v)) => {
-            let mut b = BooleanBuilder::new();
-            for &s in winning_slots {
-                match v[s] {
+        DataType::Boolean => {
+            let mut b = BooleanBuilder::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Bool(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for Boolean".to_owned(),
+                    ));
+                };
+                match v[row_idx] {
                     None => b.append_null(),
                     Some(x) => b.append_value(x),
                 }
             }
             Ok(Arc::new(b.finish()))
         }
-        (DataType::Int8, CompactKeyCol::Int64(v)) => {
-            let vals: Vec<Option<i8>> = winning_slots
-                .iter()
-                .map(|&s| {
-                    v[s].map(|x| {
-                        i8::try_from(x)
-                            .map_err(|_| DataFusionError::Internal("i8 overflow".to_owned()))
-                    })
-                    .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
+        DataType::Int8 => {
+            let mut vals: Vec<Option<i8>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for Int8".to_owned(),
+                    ));
+                };
+                vals.push(
+                    v[row_idx]
+                        .map(|x| {
+                            i8::try_from(x)
+                                .map_err(|_| DataFusionError::Internal("i8 overflow".to_owned()))
+                        })
+                        .transpose()?,
+                );
+            }
             Ok(Arc::new(Int8Array::from(vals)))
         }
-        (DataType::Int16, CompactKeyCol::Int64(v)) => {
-            let vals: Vec<Option<i16>> = winning_slots
-                .iter()
-                .map(|&s| {
-                    v[s].map(|x| {
-                        i16::try_from(x)
-                            .map_err(|_| DataFusionError::Internal("i16 overflow".to_owned()))
-                    })
-                    .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
+        DataType::Int16 => {
+            let mut vals: Vec<Option<i16>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for Int16".to_owned(),
+                    ));
+                };
+                vals.push(
+                    v[row_idx]
+                        .map(|x| {
+                            i16::try_from(x)
+                                .map_err(|_| DataFusionError::Internal("i16 overflow".to_owned()))
+                        })
+                        .transpose()?,
+                );
+            }
             Ok(Arc::new(Int16Array::from(vals)))
         }
-        (DataType::Int32, CompactKeyCol::Int64(v)) => {
-            let vals: Vec<Option<i32>> = winning_slots
-                .iter()
-                .map(|&s| {
-                    v[s].map(|x| {
-                        i32::try_from(x)
-                            .map_err(|_| DataFusionError::Internal("i32 overflow".to_owned()))
-                    })
-                    .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
+        DataType::Int32 => {
+            let mut vals: Vec<Option<i32>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for Int32".to_owned(),
+                    ));
+                };
+                vals.push(
+                    v[row_idx]
+                        .map(|x| {
+                            i32::try_from(x)
+                                .map_err(|_| DataFusionError::Internal("i32 overflow".to_owned()))
+                        })
+                        .transpose()?,
+                );
+            }
             Ok(Arc::new(Int32Array::from(vals)))
         }
-        (DataType::Int64, CompactKeyCol::Int64(v)) => {
-            let vals: Vec<Option<i64>> = winning_slots.iter().map(|&s| v[s]).collect();
+        DataType::Int64 => {
+            let mut vals: Vec<Option<i64>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for Int64".to_owned(),
+                    ));
+                };
+                vals.push(v[row_idx]);
+            }
             Ok(Arc::new(Int64Array::from(vals)))
         }
-        (DataType::Date32, CompactKeyCol::Int64(v)) => {
-            let vals: Vec<Option<i32>> = winning_slots
-                .iter()
-                .map(|&s| {
-                    v[s].map(|x| {
-                        i32::try_from(x)
-                            .map_err(|_| DataFusionError::Internal("Date32 overflow".to_owned()))
-                    })
-                    .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
+        DataType::Date32 => {
+            let mut vals: Vec<Option<i32>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for Date32".to_owned(),
+                    ));
+                };
+                vals.push(
+                    v[row_idx]
+                        .map(|x| {
+                            i32::try_from(x).map_err(|_| {
+                                DataFusionError::Internal("Date32 overflow".to_owned())
+                            })
+                        })
+                        .transpose()?,
+                );
+            }
             Ok(Arc::new(Date32Array::from(vals)))
         }
-        (DataType::Date64, CompactKeyCol::Int64(v)) => {
-            let vals: Vec<Option<i64>> = winning_slots.iter().map(|&s| v[s]).collect();
+        DataType::Date64 => {
+            let mut vals: Vec<Option<i64>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for Date64".to_owned(),
+                    ));
+                };
+                vals.push(v[row_idx]);
+            }
             Ok(Arc::new(Date64Array::from(vals)))
         }
-        (DataType::Timestamp(unit, tz), CompactKeyCol::Int64(v)) => {
-            let vals: Vec<Option<i64>> = winning_slots.iter().map(|&s| v[s]).collect();
+        DataType::Timestamp(unit, tz) => {
+            let mut vals: Vec<Option<i64>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::Int64(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for Timestamp".to_owned(),
+                    ));
+                };
+                vals.push(v[row_idx]);
+            }
             let arr: ArrayRef = match unit {
                 TimeUnit::Second => {
                     Arc::new(TimestampSecondArray::from(vals).with_timezone_opt(tz.clone()))
@@ -4164,50 +5642,76 @@ fn emit_compact_key_column(
             };
             Ok(arr)
         }
-        (DataType::UInt8, CompactKeyCol::UInt64(v)) => {
-            let vals: Vec<Option<u8>> = winning_slots
-                .iter()
-                .map(|&s| {
-                    v[s].map(|x| {
-                        u8::try_from(x)
-                            .map_err(|_| DataFusionError::Internal("u8 overflow".to_owned()))
-                    })
-                    .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
+        DataType::UInt8 => {
+            let mut vals: Vec<Option<u8>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::UInt64(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for UInt8".to_owned(),
+                    ));
+                };
+                vals.push(
+                    v[row_idx]
+                        .map(|x| {
+                            u8::try_from(x)
+                                .map_err(|_| DataFusionError::Internal("u8 overflow".to_owned()))
+                        })
+                        .transpose()?,
+                );
+            }
             Ok(Arc::new(UInt8Array::from(vals)))
         }
-        (DataType::UInt16, CompactKeyCol::UInt64(v)) => {
-            let vals: Vec<Option<u16>> = winning_slots
-                .iter()
-                .map(|&s| {
-                    v[s].map(|x| {
-                        u16::try_from(x)
-                            .map_err(|_| DataFusionError::Internal("u16 overflow".to_owned()))
-                    })
-                    .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
+        DataType::UInt16 => {
+            let mut vals: Vec<Option<u16>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::UInt64(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for UInt16".to_owned(),
+                    ));
+                };
+                vals.push(
+                    v[row_idx]
+                        .map(|x| {
+                            u16::try_from(x)
+                                .map_err(|_| DataFusionError::Internal("u16 overflow".to_owned()))
+                        })
+                        .transpose()?,
+                );
+            }
             Ok(Arc::new(UInt16Array::from(vals)))
         }
-        (DataType::UInt32, CompactKeyCol::UInt64(v)) => {
-            let vals: Vec<Option<u32>> = winning_slots
-                .iter()
-                .map(|&s| {
-                    v[s].map(|x| {
-                        u32::try_from(x)
-                            .map_err(|_| DataFusionError::Internal("u32 overflow".to_owned()))
-                    })
-                    .transpose()
-                })
-                .collect::<DataFusionResult<_>>()?;
+        DataType::UInt32 => {
+            let mut vals: Vec<Option<u32>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::UInt64(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for UInt32".to_owned(),
+                    ));
+                };
+                vals.push(
+                    v[row_idx]
+                        .map(|x| {
+                            u32::try_from(x)
+                                .map_err(|_| DataFusionError::Internal("u32 overflow".to_owned()))
+                        })
+                        .transpose()?,
+                );
+            }
             Ok(Arc::new(UInt32Array::from(vals)))
         }
-        (DataType::UInt64, CompactKeyCol::UInt64(v)) => {
-            let vals: Vec<Option<u64>> = winning_slots.iter().map(|&s| v[s]).collect();
+        DataType::UInt64 => {
+            let mut vals: Vec<Option<u64>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                let CompactKeyCol::UInt64(v) = &parts[p_idx].cols[col_pos] else {
+                    return Err(DataFusionError::Internal(
+                        "unexpected column family for UInt64".to_owned(),
+                    ));
+                };
+                vals.push(v[row_idx]);
+            }
             Ok(Arc::new(UInt64Array::from(vals)))
         }
-        (other, _) => Err(DataFusionError::Execution(format!(
+        other => Err(DataFusionError::Execution(format!(
             "unsupported emitted two-pass key type: {other:?}"
         ))),
     }
@@ -4666,8 +6170,10 @@ pub(super) fn emit_key_column(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Duration;
 
     use arrow::array::{
         Date32Array, Int16Array, Int64Array, RecordBatch, StringArray, StringViewArray,
@@ -4683,7 +6189,7 @@ mod tests {
     use datafusion::prelude::{Expr, SessionConfig, SessionContext};
     use object_store::ObjectStoreExt as _;
     use object_store::path::Path as ObjectPath;
-    use tokio::sync::Barrier;
+    use tokio::sync::{Barrier, Notify};
     use wyrd_spec::DataTenantId;
     use wyrd_spec::vala::api::QueryClass;
 
@@ -4693,6 +6199,7 @@ mod tests {
     use crate::oracle::bindings::{OracleExecutionGrant, bind_test_session};
     use crate::oracle::exec::{HotFileSource, HotObjects, hot_file_scan};
     use crate::oracle::fused::fuse_vortex_plans;
+    use crate::oracle::fused::test_support::ControlledObjectStore;
     use crate::oracle::vortex_engine::planner::fuse_vortex_plans as fuse_vortex_engine_plans;
     use crate::oracle::vortex_scan::{bind_plan_attempt_context, vortex_source_with_options};
     use crate::resources::{OracleResources, OracleSessionShape};
@@ -4989,11 +6496,11 @@ mod tests {
             ),
             (
                 "Q40",
-                "SELECT user_id, event_date, COUNT(*) AS c FROM t GROUP BY user_id, event_date ORDER BY c DESC LIMIT 100 OFFSET 10",
+                "SELECT user_id, event_date, COUNT(*) AS c FROM t GROUP BY user_id, event_date ORDER BY c DESC LIMIT 10 OFFSET 100",
             ),
             (
                 "Q41",
-                "SELECT width, height, COUNT(*) AS c FROM t GROUP BY width, height ORDER BY c DESC LIMIT 10000 OFFSET 10",
+                "SELECT width, height, COUNT(*) AS c FROM t GROUP BY width, height ORDER BY c DESC LIMIT 10 OFFSET 10000",
             ),
         ] {
             let plan = ctx
@@ -5272,10 +6779,11 @@ mod tests {
         let barrier = Arc::new(Barrier::new(2));
         let live_workers = Arc::new(AtomicUsize::new(0));
 
-        let err = run_parallel_morsel_workers::<(), _, _, _>(
+        let err = collect_parallel_morsel_workers::<(), _, _>(
             two_pass.file_scan_config(),
             2,
-            |worker_idx, _seed, _sched| {
+            None,
+            |worker_idx, _num_parts, _seed, _sched, _child_cancel| {
                 let pool = Arc::clone(&pool);
                 let barrier = Arc::clone(&barrier);
                 let live_workers = Arc::clone(&live_workers);
@@ -5297,7 +6805,6 @@ mod tests {
                     Ok(())
                 }
             },
-            |(), ()| Ok(()),
         )
         .await
         .expect_err("injected OOM must fail coordinator");
@@ -5317,27 +6824,27 @@ mod tests {
         let cancel_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
         let cancel_barrier = Arc::new(Barrier::new(2));
         let cancel_token = CancellationToken::new();
-        let cancel_err = run_parallel_morsel_workers::<(), _, _, _>(
+        let cancel_err = collect_parallel_morsel_workers::<(), _, _>(
             two_pass.file_scan_config(),
             2,
-            |worker_idx, _seed, _sched| {
+            Some(&cancel_token),
+            |worker_idx, _num_parts, _seed, _sched, child_token| {
                 let pool = Arc::clone(&cancel_pool);
                 let barrier = Arc::clone(&cancel_barrier);
-                let token = cancel_token.clone();
+                let parent_token = cancel_token.clone();
                 async move {
                     let mut res =
                         FusedReservation::new(format!("cancel_sibling_{worker_idx}"), &pool);
                     res.sync_exact(4096)?;
                     barrier.wait().await;
                     if worker_idx == 0 {
-                        token.cancel();
+                        parent_token.cancel();
                     }
-                    token.cancelled().await;
+                    child_token.cancelled().await;
                     drop(res);
                     Err(DataFusionError::Execution("query cancelled".to_owned()))
                 }
             },
-            |(), ()| Ok(()),
         )
         .await
         .expect_err("in-flight cancellation must return Err");
@@ -5437,10 +6944,11 @@ mod tests {
         );
         assert_eq!(p1_pool.reserved(), 0);
 
-        // 2. Tight Pass-2 pool (12 KiB): Pass 1 (8 KiB tile scratch + key table)
-        //    completes (`admitted_keys > 0`), Pass 2 OOMs after live allocations
-        //    and settles to 0.
-        let p2_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(12 * 1024));
+        // 2. Tight Pass-2 pool (24 KiB): Pass 1 (19,456 B `PrimitiveTileScratch<i64>`
+        //    + 1-key table, then scratch drops before Pass 2) completes
+        //    (`admitted_keys > 0`), Pass 2 OOMs after live allocations and
+        //    settles to 0.
+        let p2_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(24 * 1024));
         let p2_grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
         bind_plan_attempt_context(
             fused_p2.as_ref(),
@@ -5511,6 +7019,7 @@ mod tests {
                 false,
                 3,
                 FusedReservation::new("arrow_test_admit", &pool),
+                None,
             )
             .expect("admit"),
         );
@@ -5562,8 +7071,8 @@ mod tests {
         let rb = RecordBatch::try_new(Arc::clone(&two_pass.spec.raw_schema), raw_cols)
             .expect("build arrow batch");
 
-        let mut table =
-            CompositeGroupTable::try_new(&two_pass.spec.group_scan_cols, &pool).expect("table");
+        let mut shards =
+            Pass2WorkerShards::try_new(&two_pass.spec.group_scan_cols, 1, &pool).expect("shards");
         let mut aux_reservation = FusedReservation::new("arrow_test_aux", &pool);
         let mut scratch = ScalarTileScratch::default();
         let mut admitted_rows = Vec::new();
@@ -5575,7 +7084,7 @@ mod tests {
         let mut bctx = Pass2BatchCtx {
             spec: &two_pass.spec,
             admission: &admission,
-            table: &mut table,
+            shards: &mut shards,
             aux_reservation: &mut aux_reservation,
             scratch: &mut scratch,
             admitted_rows: &mut admitted_rows,
@@ -5587,13 +7096,1092 @@ mod tests {
 
         assert_eq!(diag.pass2_decoded_composite_rows.value(), 5);
         assert_eq!(diag.pass2_rejected_before_decode.value(), 0);
-        assert_eq!(table.len(), 1);
-        assert_eq!(table.counts[0], 2);
+        assert_eq!(shards.shards[0].len(), 1);
+        assert_eq!(shards.shards[0].counts[0], 2);
         drop(admitted_rows);
         drop(scratch);
         drop(aux_reservation);
-        drop(table);
+        drop(shards);
         drop(admission);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Executes Q14, Q16, Q40 (`LIMIT 10 OFFSET 100`), and Q41 (`LIMIT 10 OFFSET 10000`)
+    /// fallback plans through `VortexAggregateExec` on real persisted Vortex data
+    /// and asserts exact rows, counts, and ordering against an independent oracle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn q14_q16_q40_q41_fallback_plans_execute_with_exact_oracle_parity_and_real_offsets() {
+        let fixture = ParityFixture::new();
+        let tenant = DataTenantId::new_v7();
+        let schema = parity_schema();
+
+        // Build 10,030 distinct (width, height) pairs (so LIMIT 10 OFFSET 10000
+        // returns 10 real rows!), with varied counts so ordering is exercised.
+        let mut ts = Vec::new();
+        let mut engine_ids = Vec::new();
+        let mut widths = Vec::new();
+        let mut heights = Vec::new();
+        let mut event_dates = Vec::new();
+        let mut user_ids = Vec::new();
+        let mut urls = Vec::new();
+        let mut phrases = Vec::new();
+
+        let mut q14_oracle: HashMap<(i16, String), i64> = HashMap::new();
+        let mut q16_oracle: HashMap<(i64, String), i64> = HashMap::new();
+        let mut q40_oracle: HashMap<(i64, i32), i64> = HashMap::new();
+        let mut q41_oracle: HashMap<(i16, i16), i64> = HashMap::new();
+
+        let mut row_ts = 1_700_000_000_000_000_i64;
+        for g in 0..10_030_usize {
+            let w = i16::try_from(g / 100).expect("width fits i16");
+            let h = i16::try_from(g % 100).expect("height fits i16");
+            // Top 50 groups get higher counts; rest get 1 or 2 for varied tie ranks.
+            let copies = if g < 20 {
+                4
+            } else if g < 60 {
+                3
+            } else if g < 200 {
+                2
+            } else {
+                1
+            };
+            let eng = i16::try_from(g % 8).expect("eng fits i16");
+            let uid = i64::try_from(g % 150).expect("uid fits i64");
+            let edate = 16_000_i32 + i32::try_from(g % 7).expect("day fits i32");
+            let phrase = format!("p_{:03}", g % 40);
+            for _ in 0..copies {
+                ts.push(row_ts);
+                row_ts += 1;
+                engine_ids.push(eng);
+                widths.push(w);
+                heights.push(h);
+                event_dates.push(edate);
+                user_ids.push(Some(uid));
+                urls.push("https://fallback.example/x".to_owned());
+                phrases.push(phrase.clone());
+
+                *q14_oracle.entry((eng, phrase.clone())).or_default() += 1;
+                *q16_oracle.entry((uid, phrase.clone())).or_default() += 1;
+                *q40_oracle.entry((uid, edate)).or_default() += 1;
+                *q41_oracle.entry((w, h)).or_default() += 1;
+            }
+        }
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")),
+                Arc::new(Int16Array::from(engine_ids)),
+                Arc::new(Int16Array::from(widths)),
+                Arc::new(Int16Array::from(heights)),
+                Arc::new(Date32Array::from(event_dates)),
+                Arc::new(Int64Array::from(user_ids)),
+                Arc::new(StringArray::from(urls)),
+                Arc::new(StringArray::from(phrases)),
+            ],
+        )
+        .expect("build fallback batch");
+
+        let rel_path = "tenant/q14_q16_q40_q41_fallback.vortex";
+        let mut writer = BifrostVortexWriter::try_new_with_options(
+            Vec::new(),
+            batch.schema_ref(),
+            rel_path,
+            VortexWriterOptions {
+                time_column: Some("ts"),
+                two_layer_compact: false,
+                ..VortexWriterOptions::default()
+            },
+        )
+        .expect("writer");
+        writer.write(&batch).expect("write");
+        let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish");
+        let bytes = Bytes::from(raw_bytes);
+        let size = bytes.len();
+        fixture
+            .warehouse
+            .storage()
+            .objects()
+            .put(&ObjectPath::from(rel_path), bytes.into())
+            .await
+            .expect("put");
+
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "t",
+            Arc::new(MultiFileTable {
+                schema,
+                warehouse: Arc::clone(&fixture.warehouse),
+                tenant,
+                files: vec![(rel_path.to_owned(), size)],
+                max_partitions: Some(2),
+            }),
+        )
+        .expect("register");
+
+        let run_fallback = |sql: &'static str, label: &'static str| {
+            let ctx = ctx.clone();
+            async move {
+                let plan = ctx
+                    .sql(sql)
+                    .await
+                    .expect("sql")
+                    .create_physical_plan()
+                    .await
+                    .expect("plan");
+                let fused = fuse_vortex_engine_plans(fuse_vortex_plans(plan));
+                let display = format!("{}", displayable(fused.as_ref()).indent(true));
+                assert!(
+                    !display.contains("FusedTwoPassTopKExec"),
+                    "{label} must decline FusedTwoPassTopKExec, got:\n{display}"
+                );
+                assert!(
+                    display.contains("VortexAggregateExec"),
+                    "{label} must fall back to VortexAggregateExec, got:\n{display}"
+                );
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+                let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+                bind_plan_attempt_context(
+                    fused.as_ref(),
+                    Some(grant.cancellation.clone()),
+                    Some(Arc::clone(&pool)),
+                );
+                let task_ctx = bind_test_session(
+                    SessionConfig::new().with_target_partitions(2),
+                    Arc::clone(&pool),
+                    grant,
+                );
+                let batches = collect(fused, task_ctx).await.expect("execute fallback");
+                assert_eq!(pool.reserved(), 0, "{label} must settle pool to 0");
+                batches
+            }
+        };
+
+        // Q14: (Int16, Utf8) LIMIT 10
+        let q14_batches = run_fallback(
+            "SELECT engine_id, phrase, COUNT(*) AS c FROM t GROUP BY engine_id, phrase ORDER BY c DESC, engine_id ASC, phrase ASC LIMIT 10",
+            "Q14",
+        )
+        .await;
+        let mut q14_expected: Vec<(i16, String, i64)> = q14_oracle
+            .into_iter()
+            .map(|((e, p), c)| (e, p, c))
+            .collect();
+        q14_expected.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+        q14_expected.truncate(10);
+        let mut q14_actual = Vec::new();
+        for b in &q14_batches {
+            let e = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int16Array>()
+                .expect("i16");
+            let c = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            for r in 0..b.num_rows() {
+                q14_actual.push((e.value(r), extract_str(b.column(1).as_ref(), r), c.value(r)));
+            }
+        }
+        assert_eq!(q14_actual, q14_expected, "Q14 exact parity");
+
+        // Q16: (Int64, Utf8) LIMIT 10
+        let q16_batches = run_fallback(
+            "SELECT user_id, phrase, COUNT(*) AS c FROM t GROUP BY user_id, phrase ORDER BY c DESC, user_id ASC, phrase ASC LIMIT 10",
+            "Q16",
+        )
+        .await;
+        let mut q16_expected: Vec<(i64, String, i64)> = q16_oracle
+            .into_iter()
+            .map(|((u, p), c)| (u, p, c))
+            .collect();
+        q16_expected.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+        q16_expected.truncate(10);
+        let mut q16_actual = Vec::new();
+        for b in &q16_batches {
+            let u = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            let c = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            for r in 0..b.num_rows() {
+                q16_actual.push((u.value(r), extract_str(b.column(1).as_ref(), r), c.value(r)));
+            }
+        }
+        assert_eq!(q16_actual, q16_expected, "Q16 exact parity");
+
+        // Q40: (Int64, Date32) LIMIT 10 OFFSET 100
+        let q40_batches = run_fallback(
+            "SELECT user_id, event_date, COUNT(*) AS c FROM t GROUP BY user_id, event_date ORDER BY c DESC, user_id ASC, event_date ASC LIMIT 10 OFFSET 100",
+            "Q40",
+        )
+        .await;
+        let mut q40_expected: Vec<(i64, i32, i64)> = q40_oracle
+            .into_iter()
+            .map(|((u, d), c)| (u, d, c))
+            .collect();
+        q40_expected.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+        let q40_expected: Vec<_> = q40_expected.into_iter().skip(100).take(10).collect();
+        assert_eq!(q40_expected.len(), 10);
+        let mut q40_actual = Vec::new();
+        for b in &q40_batches {
+            let u = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            let d = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Date32Array>()
+                .expect("date32");
+            let c = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            for r in 0..b.num_rows() {
+                q40_actual.push((u.value(r), d.value(r), c.value(r)));
+            }
+        }
+        assert_eq!(
+            q40_actual, q40_expected,
+            "Q40 LIMIT 10 OFFSET 100 exact parity"
+        );
+
+        // Q41: (Int16, Int16) LIMIT 10 OFFSET 10000
+        let q41_batches = run_fallback(
+            "SELECT width, height, COUNT(*) AS c FROM t GROUP BY width, height ORDER BY c DESC, width ASC, height ASC LIMIT 10 OFFSET 10000",
+            "Q41",
+        )
+        .await;
+        let mut q41_expected: Vec<(i16, i16, i64)> = q41_oracle
+            .into_iter()
+            .map(|((w, h), c)| (w, h, c))
+            .collect();
+        q41_expected.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+        let q41_expected: Vec<_> = q41_expected.into_iter().skip(10_000).take(10).collect();
+        assert_eq!(q41_expected.len(), 10);
+        let mut q41_actual = Vec::new();
+        for b in &q41_batches {
+            let w = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int16Array>()
+                .expect("i16");
+            let h = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int16Array>()
+                .expect("i16");
+            let c = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            for r in 0..b.num_rows() {
+                q41_actual.push((w.value(r), h.value(r), c.value(r)));
+            }
+        }
+        assert_eq!(
+            q41_actual, q41_expected,
+            "Q41 LIMIT 10 OFFSET 10000 exact parity"
+        );
+    }
+
+    /// 10/6/6 threshold counterexample: scalar key `100` has total Pass-1 count
+    /// 10 spread across 10 distinct composite groups (each count 1), while
+    /// scalar keys `200` and `300` each have count 6 concentrated in one
+    /// composite group. Proves Pass-1 admission retains all repeated keys and
+    /// never drops a true winner across `W = 1, 2, 4`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn threshold_10_6_6_counterexample_never_drops_valid_winner() {
+        let fixture = ParityFixture::new();
+        let tenant = DataTenantId::new_v7();
+
+        // Write 4 separate persisted Vortex files so `W = 4` genuinely spawns
+        // 4 concurrent scan workers across 4 seed morsels.
+        let mut files = Vec::new();
+        let a_per_file = [3_i64, 3, 2, 2]; // total 10 distinct composite keys for scalar 100
+        let bc_per_file = [2_usize, 2, 1, 1]; // total 6 identical composite keys each for 200 & 300
+        let mut a_id = 0_i64;
+        for f_idx in 0..4_usize {
+            let mut rows: Vec<(Option<i64>, String, String)> = Vec::new();
+            for _ in 0..a_per_file[f_idx] {
+                rows.push((
+                    Some(100),
+                    format!("https://split.example/u{a_id}"),
+                    format!("split_p{a_id}"),
+                ));
+                a_id += 1;
+            }
+            for _ in 0..bc_per_file[f_idx] {
+                rows.push((
+                    Some(200),
+                    "https://win-b.example/b".to_owned(),
+                    "win_b".to_owned(),
+                ));
+            }
+            for _ in 0..bc_per_file[f_idx] {
+                rows.push((
+                    Some(300),
+                    "https://win-c.example/c".to_owned(),
+                    "win_c".to_owned(),
+                ));
+            }
+            // 200 losing singleton scalar keys per file.
+            let f_i64 = i64::try_from(f_idx).expect("file idx fits i64");
+            for s in 0..200_i64 {
+                let uid = 10_000 + f_i64 * 10_000 + s;
+                rows.push((
+                    Some(uid),
+                    format!("https://single.example/{uid}"),
+                    format!("single_{uid}"),
+                ));
+            }
+            let borrowed: Vec<(Option<i64>, &str, &str)> = rows
+                .iter()
+                .map(|(u, url, p)| (*u, url.as_str(), p.as_str()))
+                .collect();
+            let file = write_parity_file(
+                &fixture,
+                tenant,
+                &format!("tenant/thresh_10_6_6_{f_idx}.vortex"),
+                1_700_000_000_000_000 + f_i64 * 100_000,
+                &borrowed,
+            )
+            .await;
+            files.push(file);
+        }
+
+        let sql = "SELECT user_id, url, phrase, COUNT(*) AS c \
+                   FROM t \
+                   GROUP BY user_id, url, phrase \
+                   ORDER BY c DESC, user_id ASC \
+                   LIMIT 2";
+        for width in [1_usize, 2, 4] {
+            let ctx = SessionContext::new();
+            ctx.register_table(
+                "t",
+                Arc::new(MultiFileTable {
+                    schema: parity_schema(),
+                    warehouse: Arc::clone(&fixture.warehouse),
+                    tenant,
+                    files: files.clone(),
+                    max_partitions: Some(width),
+                }),
+            )
+            .expect("register");
+            let plan = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = fuse_vortex_plans(plan);
+            assert!(
+                fused.downcast_ref::<FusedTwoPassTopKExec>().is_some(),
+                "must plan through FusedTwoPassTopKExec"
+            );
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+            bind_plan_attempt_context(
+                fused.as_ref(),
+                Some(grant.cancellation.clone()),
+                Some(Arc::clone(&pool)),
+            );
+            let task_ctx = bind_test_session(
+                SessionConfig::new().with_target_partitions(width),
+                Arc::clone(&pool),
+                grant,
+            );
+            let batches = collect(fused, task_ctx).await.expect("execute");
+            let rows = collect_user_url_phrase_counts(&batches);
+            assert_eq!(
+                rows,
+                vec![
+                    (
+                        Some(200),
+                        "https://win-b.example/b".to_owned(),
+                        "win_b".to_owned(),
+                        6
+                    ),
+                    (
+                        Some(300),
+                        "https://win-c.example/c".to_owned(),
+                        "win_c".to_owned(),
+                        6
+                    ),
+                ],
+                "10/6/6 counterexample must return both count-6 winners at W={width}"
+            );
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    /// ObjectStore wrapper that bypasses `controlled` for the first `skip_reads`
+    /// read operations (allowing Pass 1 to complete cleanly) and routes all
+    /// subsequent reads (Pass 2) through `controlled` for live in-flight
+    /// cancellation and error injection.
+    struct Pass2GatedStore {
+        raw: Arc<dyn ObjectStore>,
+        controlled: Arc<ControlledObjectStore>,
+        skip_reads: usize,
+        seen: AtomicUsize,
+    }
+
+    impl std::fmt::Debug for Pass2GatedStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Pass2GatedStore")
+                .field("skip_reads", &self.skip_reads)
+                .field("seen", &self.seen.load(AtomicOrdering::SeqCst))
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl std::fmt::Display for Pass2GatedStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Pass2GatedStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Pass2GatedStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectPath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.raw.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectPath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.raw.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let n = self.seen.fetch_add(1, AtomicOrdering::SeqCst);
+            if n < self.skip_reads {
+                self.raw.get_opts(location, options).await
+            } else {
+                self.controlled.get_opts(location, options).await
+            }
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &ObjectPath,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            let n = self.seen.fetch_add(1, AtomicOrdering::SeqCst);
+            if n < self.skip_reads {
+                self.raw.get_ranges(location, ranges).await
+            } else {
+                self.controlled.get_ranges(location, ranges).await
+            }
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.raw.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.raw.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&ObjectPath>,
+            offset: &ObjectPath,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.raw.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.raw.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.raw.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Full-operator live in-flight cancellation and read-error tests in BOTH
+    /// Pass 1 and Pass 2 via [`ControlledObjectStore`], proving sibling abort
+    /// and drain settle `pool.reserved() == 0` and `current_active() == 0`
+    /// immediately on return.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn full_operator_live_pass1_and_pass2_cancellation_and_read_error_settle_all_memory() {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use object_store::memory::InMemory;
+        use vortex_datafusion::VortexTableOptions;
+
+        use crate::oracle::fused::admission::{
+            DomainCoverage, ExpressionFallibility, HavingClause, PrimaryOrderKind,
+            ScalarKeyMembership, TwoPassEligibilityInput,
+        };
+        use crate::oracle::fused::spec::AggregateOutputMode;
+        use crate::oracle::vortex_scan::oracle_vortex_session;
+
+        let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let tenant = DataTenantId::new_v7();
+        let schema = parity_schema();
+        let backing = Arc::new(InMemory::new());
+        let mut part_files = Vec::new();
+        for f_idx in 0..2_i64 {
+            let rows = [
+                (Some(42), "https://hot.example/a", "hot"),
+                (Some(42), "https://hot.example/a", "hot"),
+                (Some(100 + f_idx), "https://cold.example/b", "cold"),
+            ];
+            let n = rows.len();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(
+                        TimestampMicrosecondArray::from(
+                            (0..n)
+                                .map(|i| {
+                                    1_700_000_000_000_000
+                                        + f_idx * 10_000
+                                        + i64::try_from(i).expect("row index fits i64")
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .with_timezone("UTC"),
+                    ),
+                    Arc::new(Int16Array::from(vec![1_i16; n])),
+                    Arc::new(Int16Array::from(vec![1920_i16; n])),
+                    Arc::new(Int16Array::from(vec![1080_i16; n])),
+                    Arc::new(Date32Array::from(vec![16_000_i32; n])),
+                    Arc::new(Int64Array::from(
+                        rows.iter().map(|(u, _, _)| *u).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        rows.iter().map(|(_, u, _)| *u).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        rows.iter().map(|(_, _, p)| *p).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            let path = format!("live_cancel_{f_idx}.vortex");
+            let mut writer = BifrostVortexWriter::try_new_with_options(
+                Vec::new(),
+                batch.schema_ref(),
+                &path,
+                VortexWriterOptions {
+                    time_column: Some("ts"),
+                    two_layer_compact: false,
+                    ..VortexWriterOptions::default()
+                },
+            )
+            .expect("writer");
+            writer.write(&batch).expect("write");
+            let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish");
+            let bytes = Bytes::from(raw_bytes);
+            let len = bytes.len() as u64;
+            backing
+                .put(&ObjectPath::from(path.as_str()), bytes.into())
+                .await
+                .expect("put");
+            part_files.push(PartitionedFile::new(path, len));
+        }
+
+        let store_url = ObjectStoreUrl::parse("memory://two-pass-live-test").expect("url");
+        let build_exec = || -> Arc<dyn ExecutionPlan> {
+            let mut opts = VortexTableOptions::default();
+            opts.scan_v2 = true;
+            let vortex_source = Arc::new(
+                VortexSource::new(Arc::clone(&schema).into(), oracle_vortex_session())
+                    .with_options(opts)
+                    .with_projection_pushdown(true),
+            );
+            let fsc = FileScanConfigBuilder::new(
+                store_url.clone(),
+                Arc::clone(&vortex_source) as Arc<dyn FileSource>,
+            )
+            .with_file_groups(vec![
+                FileGroup::new(vec![part_files[0].clone()]),
+                FileGroup::new(vec![part_files[1].clone()]),
+            ])
+            .build();
+            let admission_spec = TwoPassAdmissionSpec::try_new(TwoPassEligibilityInput {
+                output_mode: AggregateOutputMode::Single,
+                domain_coverage: DomainCoverage::Complete,
+                total_selected_files: 2,
+                total_selected_partitions: 2,
+                scalar_key_membership: ScalarKeyMembership::InFinalGroupKey,
+                primary_order: PrimaryOrderKind::CountStarDesc,
+                secondary_scalar_order: Some(SecondaryScalarOrder::Asc { nulls_first: false }),
+                having_clause: HavingClause::Absent,
+                expression_fallibility: ExpressionFallibility::Infallible,
+                limit: 2,
+                offset: 0,
+            })
+            .expect("admission spec");
+            let output_schema = Arc::new(Schema::new(vec![
+                Field::new("user_id", DataType::Int64, true),
+                Field::new("url", DataType::Utf8, false),
+                Field::new("phrase", DataType::Utf8, false),
+                Field::new("c", DataType::Int64, false),
+            ]));
+            Arc::new(FusedTwoPassTopKExec::from_spec(FusedTwoPassTopKSpec {
+                file_scan_config: fsc,
+                vortex_source,
+                raw_schema: Arc::clone(&schema),
+                group_scan_cols: vec![
+                    (5, DataType::Int64),
+                    (6, DataType::Utf8),
+                    (7, DataType::Utf8),
+                ],
+                scalar_group_pos: 0,
+                admission_spec,
+                output_col_map: vec![
+                    TwoPassOutputCol::GroupCol(0),
+                    TwoPassOutputCol::GroupCol(1),
+                    TwoPassOutputCol::GroupCol(2),
+                    TwoPassOutputCol::CountStar,
+                ],
+                output_schema,
+                output_ordering: None,
+                has_filter: false,
+            }))
+        };
+
+        let raw_store: Arc<dyn ObjectStore> = Arc::clone(&backing) as Arc<dyn ObjectStore>;
+
+        // 1. Live in-flight Pass-1 cancellation while 2 workers are parked in I/O.
+        {
+            let fused = build_exec();
+            let park_ready = Arc::new(Notify::new());
+            let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+            let controlled = Arc::new(
+                ControlledObjectStore::with_overlap_barrier(Arc::clone(&raw_store), 2)
+                    .with_park_gate(2, Arc::clone(&park_ready), release_rx),
+            );
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+            let cancel_token = grant.cancellation.clone();
+            let task_ctx = bind_test_session(
+                SessionConfig::new().with_target_partitions(2),
+                Arc::clone(&pool),
+                grant,
+            );
+            task_ctx.runtime_env().register_object_store(
+                store_url.as_ref(),
+                Arc::clone(&controlled) as Arc<dyn ObjectStore>,
+            );
+
+            let notified = park_ready.notified();
+            let handle = tokio::spawn(collect(Arc::clone(&fused), task_ctx));
+            tokio::time::timeout(Duration::from_secs(5), notified)
+                .await
+                .expect("both Pass-1 workers must park concurrently in I/O");
+            assert!(
+                pool.reserved() > 0,
+                "Pass-1 workers must hold live scratch reservations while parked"
+            );
+            cancel_token.cancel();
+
+            let err = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("Pass-1 cancel must complete promptly")
+                .expect("join ok")
+                .expect_err("cancelled Pass 1 must return error");
+            assert!(
+                err.to_string().contains("cancelled"),
+                "expected cancellation error, got {err}"
+            );
+            assert_eq!(
+                plan_metric_sum(fused.as_ref(), TWO_PASS_ADMITTED_KEYS_METRIC),
+                0,
+                "cancellation must happen inside Pass 1"
+            );
+            assert_eq!(pool.reserved(), 0, "Pass-1 cancel must settle pool to 0");
+            assert_eq!(controlled.current_active(), 0, "all I/O guards must drop");
+        }
+
+        // 2. Live in-flight Pass-1 read error while 2 workers overlap.
+        {
+            let fused = build_exec();
+            let controlled = Arc::new(
+                ControlledObjectStore::with_overlap_barrier(Arc::clone(&raw_store), 2)
+                    .with_fail_on_read(2),
+            );
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+            let task_ctx = bind_test_session(
+                SessionConfig::new().with_target_partitions(2),
+                Arc::clone(&pool),
+                grant,
+            );
+            task_ctx.runtime_env().register_object_store(
+                store_url.as_ref(),
+                Arc::clone(&controlled) as Arc<dyn ObjectStore>,
+            );
+
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                collect(Arc::clone(&fused), task_ctx),
+            )
+            .await
+            .expect("Pass-1 error must terminate promptly")
+            .expect_err("injected Pass-1 read error must fail query");
+            assert!(
+                err.to_string().contains("injected read failure"),
+                "expected injected error, got {err}"
+            );
+            assert_eq!(
+                plan_metric_sum(fused.as_ref(), TWO_PASS_ADMITTED_KEYS_METRIC),
+                0
+            );
+            assert_eq!(pool.reserved(), 0, "Pass-1 error must settle pool to 0");
+            assert_eq!(controlled.current_active(), 0);
+        }
+
+        // Probe exact total read count on this 2-file in-memory layout so we
+        // gate strictly into Pass 2 (after Pass 1 completes with `admitted_keys > 0`).
+        let skip_pass1_reads = {
+            let fused = build_exec();
+            let probe_ctrl = Arc::new(ControlledObjectStore::with_overlap_barrier(
+                Arc::clone(&raw_store),
+                1,
+            ));
+            let gated = Arc::new(Pass2GatedStore {
+                raw: Arc::clone(&raw_store),
+                controlled: probe_ctrl,
+                skip_reads: usize::MAX,
+                seen: AtomicUsize::new(0),
+            });
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+            let task_ctx = bind_test_session(
+                SessionConfig::new().with_target_partitions(2),
+                Arc::clone(&pool),
+                grant,
+            );
+            task_ctx.runtime_env().register_object_store(
+                store_url.as_ref(),
+                Arc::clone(&gated) as Arc<dyn ObjectStore>,
+            );
+            let _ = collect(fused, task_ctx).await.expect("probe run");
+            let total_reads = gated.seen.load(AtomicOrdering::SeqCst);
+            assert!(total_reads >= 4, "expected >= 4 reads, got {total_reads}");
+            total_reads.saturating_sub(2)
+        };
+
+        // 3. Live in-flight Pass-2 read error (Pass 1 completes: `admitted_keys > 0`).
+        {
+            let fused = build_exec();
+            let controlled = Arc::new(
+                ControlledObjectStore::with_overlap_barrier(Arc::clone(&raw_store), 1)
+                    .with_fail_on_read(1),
+            );
+            let gated = Arc::new(Pass2GatedStore {
+                raw: Arc::clone(&raw_store),
+                controlled: Arc::clone(&controlled),
+                skip_reads: skip_pass1_reads,
+                seen: AtomicUsize::new(0),
+            });
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+            let task_ctx = bind_test_session(
+                SessionConfig::new().with_target_partitions(2),
+                Arc::clone(&pool),
+                grant,
+            );
+            task_ctx.runtime_env().register_object_store(
+                store_url.as_ref(),
+                Arc::clone(&gated) as Arc<dyn ObjectStore>,
+            );
+
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                collect(Arc::clone(&fused), task_ctx),
+            )
+            .await
+            .expect("Pass-2 error must terminate promptly")
+            .expect_err("injected Pass-2 read error must fail query");
+            assert!(
+                err.to_string().contains("injected read failure"),
+                "expected injected Pass-2 read error, got {err}"
+            );
+            assert!(
+                plan_metric_sum(fused.as_ref(), TWO_PASS_ADMITTED_KEYS_METRIC) > 0,
+                "Pass 1 must have completed before Pass-2 read error"
+            );
+            assert_eq!(pool.reserved(), 0, "Pass-2 error must settle pool to 0");
+            assert_eq!(controlled.current_active(), 0);
+        }
+
+        // 4. Live in-flight Pass-2 cancellation while parked inside Pass-2 I/O.
+        {
+            let fused = build_exec();
+            let park_ready = Arc::new(Notify::new());
+            let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+            let controlled = Arc::new(
+                ControlledObjectStore::with_overlap_barrier(Arc::clone(&raw_store), 1)
+                    .with_park_gate(1, Arc::clone(&park_ready), release_rx),
+            );
+            let gated = Arc::new(Pass2GatedStore {
+                raw: raw_store,
+                controlled: Arc::clone(&controlled),
+                skip_reads: skip_pass1_reads,
+                seen: AtomicUsize::new(0),
+            });
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+            let cancel_token = grant.cancellation.clone();
+            let task_ctx = bind_test_session(
+                SessionConfig::new().with_target_partitions(2),
+                Arc::clone(&pool),
+                grant,
+            );
+            task_ctx.runtime_env().register_object_store(
+                store_url.as_ref(),
+                Arc::clone(&gated) as Arc<dyn ObjectStore>,
+            );
+
+            let notified = park_ready.notified();
+            let handle = tokio::spawn(collect(Arc::clone(&fused), task_ctx));
+            tokio::time::timeout(Duration::from_secs(5), notified)
+                .await
+                .expect("Pass-2 worker must park in I/O");
+            assert!(
+                pool.reserved() > 0,
+                "Pass-1 admission set must remain reserved while Pass 2 is parked"
+            );
+            cancel_token.cancel();
+
+            let err = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("Pass-2 cancel must terminate promptly")
+                .expect("join ok")
+                .expect_err("cancelled Pass 2 must return error");
+            assert!(
+                err.to_string().contains("cancelled"),
+                "expected cancellation error, got {err}"
+            );
+            assert!(
+                plan_metric_sum(fused.as_ref(), TWO_PASS_ADMITTED_KEYS_METRIC) > 0,
+                "Pass 1 must have completed before Pass-2 cancellation"
+            );
+            assert_eq!(pool.reserved(), 0, "Pass-2 cancel must settle pool to 0");
+            assert_eq!(controlled.current_active(), 0);
+        }
+    }
+
+    /// Proves Arrow `DataType::Dictionary` group columns are rejected at
+    /// planner admission (Row 7) so they never fail after scanning, and that
+    /// reordered/duplicate output projections execute cleanly (Row 6).
+    #[tokio::test]
+    async fn dictionary_key_type_declines_and_reordered_duplicate_projections_execute() {
+        assert!(!is_supported_two_pass_key_type(&DataType::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(DataType::Utf8),
+        )));
+        assert!(is_supported_two_pass_key_type(&DataType::Utf8));
+        assert!(is_supported_two_pass_key_type(&DataType::Int64));
+
+        let fixture = ParityFixture::new();
+        let tenant = DataTenantId::new_v7();
+        let file = write_parity_file(
+            &fixture,
+            tenant,
+            "tenant/reordered_dup_proj.vortex",
+            1_700_000_000_000_000,
+            &[
+                (Some(10), "https://a.example", "alpha"),
+                (Some(10), "https://a.example", "alpha"),
+                (Some(10), "https://a.example", "alpha"),
+                (Some(20), "https://b.example", "beta"),
+                (Some(20), "https://b.example", "beta"),
+                (Some(30), "https://c.example", "gamma"),
+            ],
+        )
+        .await;
+
+        // Verify an actual Arrow `DataType::Dictionary` physical plan declines
+        // `FusedTwoPassTopKExec` at planner admission rather than failing later.
+        let dict_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("user_id", DataType::Int64, true),
+            Field::new(
+                "dict_url",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+            Field::new("phrase", DataType::Utf8, false),
+        ]));
+        let dict_ctx = SessionContext::new();
+        dict_ctx
+            .register_table(
+                "dict_t",
+                Arc::new(MultiFileTable {
+                    schema: dict_schema,
+                    warehouse: Arc::clone(&fixture.warehouse),
+                    tenant,
+                    files: vec![file.clone()],
+                    max_partitions: Some(1),
+                }),
+            )
+            .expect("register dict table");
+        let dict_plan = dict_ctx
+            .sql(
+                "SELECT user_id, dict_url, phrase, COUNT(*) AS c \
+                 FROM dict_t \
+                 GROUP BY user_id, dict_url, phrase \
+                 ORDER BY c DESC, user_id ASC \
+                 LIMIT 2",
+            )
+            .await
+            .expect("dict sql")
+            .create_physical_plan()
+            .await
+            .expect("dict plan");
+        let dict_fused = fuse_vortex_plans(dict_plan);
+        let dict_display = format!("{}", displayable(dict_fused.as_ref()).indent(true));
+        assert!(
+            !dict_display.contains("FusedTwoPassTopKExec"),
+            "Arrow Dictionary-typed group column must decline FusedTwoPassTopKExec at planner admission, got:\n{dict_display}"
+        );
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "t",
+            Arc::new(MultiFileTable {
+                schema: parity_schema(),
+                warehouse: Arc::clone(&fixture.warehouse),
+                tenant,
+                files: vec![file],
+                max_partitions: Some(2),
+            }),
+        )
+        .expect("register");
+        let sql = "SELECT phrase, user_id, user_id AS user_id_dup, COUNT(*) AS c \
+                   FROM t \
+                   GROUP BY user_id, url, phrase \
+                   ORDER BY c DESC, user_id ASC \
+                   LIMIT 2";
+        let plan = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = fuse_vortex_plans(plan);
+        assert!(
+            fused.downcast_ref::<FusedTwoPassTopKExec>().is_some(),
+            "reordered/duplicate projection over profitable shape must admit FusedTwoPassTopKExec"
+        );
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+        bind_plan_attempt_context(
+            fused.as_ref(),
+            Some(grant.cancellation.clone()),
+            Some(Arc::clone(&pool)),
+        );
+        let task_ctx = bind_test_session(
+            SessionConfig::new().with_target_partitions(2),
+            Arc::clone(&pool),
+            grant,
+        );
+        let batches = collect(fused, task_ctx).await.expect("execute");
+        let mut rows = Vec::new();
+        for b in &batches {
+            let u1 = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("u1");
+            let u2 = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("u2");
+            let c = b
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("c");
+            for r in 0..b.num_rows() {
+                rows.push((
+                    extract_str(b.column(0).as_ref(), r),
+                    u1.value(r),
+                    u2.value(r),
+                    c.value(r),
+                ));
+            }
+        }
+        assert_eq!(
+            rows,
+            vec![
+                ("alpha".to_owned(), 10, 10, 3),
+                ("beta".to_owned(), 20, 20, 2),
+            ]
+        );
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies [`exact_view_builder_block_bytes`] accounts for Next-Fit fixed
+    /// block fragmentation (e.g. `6 * 1_048_577` B on 2 MiB blocks -> 12 MiB),
+    /// oversized values (`> block_size`), and inline (`<= 12 B`) values.
+    #[test]
+    fn exact_view_builder_block_bytes_handles_fragmentation_and_oversized() {
+        let two_mib = 2 * 1024 * 1024;
+        // 6 values of (1 MiB + 1 B) cannot share a 2 MiB block -> 6 blocks = 12 MiB.
+        let fragmented = [1_048_577_usize; 6];
+        assert_eq!(
+            exact_view_builder_block_bytes(fragmented, two_mib),
+            6 * two_mib
+        );
+        // Inline values (<= 12 B) allocate zero blocks.
+        assert_eq!(exact_view_builder_block_bytes([0, 4, 12], 16 * 1024), 0);
+        // Oversized value (> block_size) allocates its exact length.
+        assert_eq!(
+            exact_view_builder_block_bytes([3 * 1024 * 1024, 100], two_mib),
+            3 * 1024 * 1024 + two_mib
+        );
     }
 }

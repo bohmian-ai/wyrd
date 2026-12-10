@@ -2090,3 +2090,367 @@ async fn scalar_planner_rejection_matrix_and_limited_scan_decline() {
         );
     }
 }
+
+/// Non-cheatable compressed FastLanes test driving real `BitPacked`, `FoR`
+/// (over `BitPacked`), and `RLE` Vortex encodings directly through
+/// [`super::fused::scan::consume_scan_batch`].
+///
+/// Verifies for every encoding:
+/// 1. The column array is genuinely compressed (`fastlanes.bitpacked*`,
+///    `fastlanes.for`, `fastlanes.rle` — never uncompressed `vortex.primitive`).
+/// 2. Exact scalar aggregate parity (`COUNT(*)`, `COUNT(val)`, `SUM(val)`,
+///    `AVG(val)`, `MIN(val)`, `MAX(val)`) under conjoined array nulls and
+///    ancestor `StructArray` nulls.
+/// 3. Exact prepared tile count (`ceil(rows / 1024)`) with
+///    `generic_decode_spans == 0` (zero generic Arrow fallbacks).
+/// 4. Zero per-tile heap reallocations: [`super::fused::scan::TypedTileScratch`]
+///    allocates its `PrimitiveTileScratch<i64>` once and reuses the identical
+///    heap buffer across all tiles and encodings, with zero additional
+///    [`PeakTrackingPool`] growth or shrink calls on repeated multi-tile passes.
+/// 5. Tight-pool OOM pre-admission rejects compressed preparation cleanly with
+///    [`DataFusionError::ResourcesExhausted`] and settles to `0`.
+///
+/// # Panics
+///
+/// Panics if any encoding is not compressed, any aggregate disagrees with the
+/// reference calculation, generic fallback fires, scratch reallocates, or pool
+/// accounting violates invariants.
+#[test]
+fn consume_scan_batch_compressed_fastlanes_parity_and_zero_per_tile_allocs() {
+    use datafusion::datasource::object_store::ObjectStoreUrl;
+    use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+    use datafusion::physical_plan::metrics::Count;
+    use vortex::array::arrays::{BoolArray, PrimitiveArray, StructArray};
+    use vortex::array::validity::Validity;
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    use vortex::dtype::FieldNames;
+    use vortex::encodings::fastlanes::bitpack_compress::bitpack_encode;
+    use vortex::encodings::fastlanes::{FL_CHUNK_SIZE, FoR, RLE};
+    use vortex::scalar::Scalar;
+    use vortex_datafusion::{VortexScanBatch, VortexSource};
+
+    use super::fused::aggregate::{ScalarAggAccumulator, ScalarAggState};
+    use super::fused::memory::FusedReservation;
+    use super::fused::scan::{
+        ScalarScanBatchCtx, TypedTileScratch, WorkDiagnosticCounts, consume_scan_batch,
+    };
+    use super::fused::spec::{AggregateOutputMode, FusedScalarSpec, ScalarAggKind};
+    use super::fused::test_support::PeakTrackingPool;
+
+    let vx_session = oracle_vortex_session();
+    let mut ctx = vx_session.create_execution_ctx();
+
+    let n = 4_500_usize;
+    let expected_tiles = n.div_ceil(FL_CHUNK_SIZE);
+    assert_eq!(expected_tiles, 5);
+
+    // Ancestor StructArray validity (nulls every 11th row) conjoined with
+    // per-column nullable validity on every encoding.
+    let anc_bools: Vec<bool> = (0..n).map(|i| !i.is_multiple_of(11)).collect();
+    let make_struct = |col: VortexArrayRef| -> VortexArrayRef {
+        let anc_validity =
+            Validity::Array(BoolArray::from_iter(anc_bools.iter().copied()).into_array());
+        StructArray::try_new(FieldNames::from(["val"]), vec![col], n, anc_validity)
+            .expect("build struct array")
+            .into_array()
+    };
+
+    // 1. Real compressed `fastlanes.bitpacked` (nullable Int64 in [0..511]).
+    let bp_vals: Vec<Option<i64>> = (0..n)
+        .map(|i| (!i.is_multiple_of(7)).then_some(i64::try_from((i * 13) % 512).expect("fits")))
+        .collect();
+    let bp_prim = PrimitiveArray::from_option_iter(bp_vals.iter().copied());
+    let bp_arr = bitpack_encode(&bp_prim, 9, None, &mut ctx)
+        .expect("bitpack encode")
+        .into_array();
+    assert!(
+        matches!(
+            bp_arr.encoding_id().as_ref(),
+            "fastlanes.bitpacked" | "fastlanes.bitpacked.v2"
+        ),
+        "expected compressed fastlanes.bitpacked, got {}",
+        bp_arr.encoding_id()
+    );
+
+    // 2. Real compressed `fastlanes.for` wrapping `fastlanes.bitpacked`
+    //    (nullable Int64 shifted by +1_000_000_000).
+    let for_base = 1_000_000_000_i64;
+    let for_offsets: Vec<Option<i64>> = (0..n)
+        .map(|i| (!i.is_multiple_of(9)).then_some(i64::try_from((i * 7) % 256).expect("fits")))
+        .collect();
+    let for_vals: Vec<Option<i64>> = for_offsets
+        .iter()
+        .map(|opt| opt.map(|d| for_base + d))
+        .collect();
+    let for_bp_child = bitpack_encode(
+        &PrimitiveArray::from_option_iter(for_offsets.iter().copied()),
+        8,
+        None,
+        &mut ctx,
+    )
+    .expect("bitpack child for FoR")
+    .into_array();
+    let for_arr = FoR::try_new(for_bp_child, Scalar::from(for_base))
+        .expect("build FoR array")
+        .into_array();
+    assert!(
+        matches!(
+            for_arr.encoding_id().as_ref(),
+            "fastlanes.for" | "fastlanes.for.v2"
+        ),
+        "expected compressed fastlanes.for, got {}",
+        for_arr.encoding_id()
+    );
+
+    // 3. Real compressed `fastlanes.rle` (nullable Int64 with 16-row runs).
+    let rle_vals: Vec<Option<i64>> = (0..n)
+        .map(|i| {
+            let run = i / 16;
+            (!run.is_multiple_of(6))
+                .then_some(i64::try_from(run % 37).expect("fits i64") * 10 - 150)
+        })
+        .collect();
+    let rle_prim = PrimitiveArray::from_option_iter(rle_vals.iter().copied());
+    let rle_arr = RLE::encode(rle_prim.as_view(), &mut ctx)
+        .expect("rle encode")
+        .into_array();
+    assert!(
+        matches!(
+            rle_arr.encoding_id().as_ref(),
+            "fastlanes.rle" | "fastlanes.rle.v2"
+        ),
+        "expected compressed fastlanes.rle, got {}",
+        rle_arr.encoding_id()
+    );
+
+    let table_schema = Arc::new(Schema::new(vec![Field::new("val", DataType::Int64, true)]));
+    let vortex_source = Arc::new(VortexSource::new(
+        Arc::clone(&table_schema).into(),
+        oracle_vortex_session(),
+    ));
+    let file_scan_config = FileScanConfigBuilder::new(
+        ObjectStoreUrl::parse("memory://fastlanes-parity").expect("url"),
+        Arc::clone(&vortex_source) as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+    )
+    .build();
+    let aggs = vec![
+        ScalarAggKind::CountStar,
+        ScalarAggKind::Count {
+            col_idx: 0,
+            input_type: DataType::Int64,
+        },
+        ScalarAggKind::Sum {
+            col_idx: 0,
+            input_type: DataType::Int64,
+            output_type: DataType::Int64,
+            input_nullable: true,
+        },
+        ScalarAggKind::Avg {
+            col_idx: 0,
+            input_type: DataType::Int64,
+            input_nullable: true,
+        },
+        ScalarAggKind::Min {
+            col_idx: 0,
+            data_type: DataType::Int64,
+            input_nullable: true,
+        },
+        ScalarAggKind::Max {
+            col_idx: 0,
+            data_type: DataType::Int64,
+            input_nullable: true,
+        },
+    ];
+    let output_schema = Arc::new(Schema::new(vec![
+        Field::new("count_star", DataType::Int64, false),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("sum_v", DataType::Int64, true),
+        Field::new("avg_v", DataType::Float64, true),
+        Field::new("min_v", DataType::Int64, true),
+        Field::new("max_v", DataType::Int64, true),
+    ]));
+    let spec = FusedScalarSpec {
+        vortex_source,
+        file_scan_config,
+        needed_scan_cols: vec![0],
+        col_to_aggs: vec![vec![1, 2, 3, 4, 5]],
+        aggs: aggs.clone(),
+        output_schema,
+        output_mode: AggregateOutputMode::Single,
+        has_filter: false,
+    };
+
+    let cases: [(&str, VortexArrayRef, &[Option<i64>]); 3] = [
+        ("fastlanes.bitpacked", make_struct(bp_arr), &bp_vals),
+        ("fastlanes.for", make_struct(for_arr), &for_vals),
+        ("fastlanes.rle", make_struct(rle_arr), &rle_vals),
+    ];
+
+    let inner_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let pool = Arc::new(PeakTrackingPool::new(inner_pool));
+    let pool_dyn: Arc<dyn MemoryPool> = pool.clone();
+    let mut reservation = FusedReservation::new("compressed-fastlanes-test", &pool_dyn);
+    let mut scratch = TypedTileScratch::default();
+    assert!(
+        scratch.i64_scratch_ptr().is_none(),
+        "tile scratch must start unallocated"
+    );
+
+    let mut scratch_ptr: Option<usize> = None;
+
+    // Pass 1: warm scratch + high-water reservation across all 3 compressed
+    // encodings and verify exact aggregate parity + zero generic fallbacks.
+    for (label, batch_arr, vals) in &cases {
+        let mut acc = ScalarAggAccumulator::new(&aggs);
+        let diag = WorkDiagnosticCounts {
+            prepared_tiles_consumed: Count::new(),
+            generic_decode_spans: Count::new(),
+        };
+        let mut scan_ctx = ScalarScanBatchCtx {
+            acc: &mut acc,
+            scratch: &mut scratch,
+            reservation: &mut reservation,
+            ctx: &mut ctx,
+            cancel: None,
+            work_diag: Some(&diag),
+        };
+        consume_scan_batch(
+            VortexScanBatch::Vortex(batch_arr.clone()),
+            &spec,
+            &mut scan_ctx,
+        )
+        .unwrap_or_else(|e| panic!("{label}: consume_scan_batch failed: {e}"));
+
+        assert_eq!(
+            diag.prepared_tiles_consumed.value(),
+            expected_tiles,
+            "{label}: expected {expected_tiles} prepared tiles"
+        );
+        assert_eq!(
+            diag.generic_decode_spans.value(),
+            0,
+            "{label}: compressed fastlanes encoding must NOT fall back to generic Arrow decode"
+        );
+
+        let cur_ptr = scratch
+            .i64_scratch_ptr()
+            .expect("compressed i64 span must materialize i64 scratch once");
+        if let Some(prev) = scratch_ptr {
+            assert_eq!(
+                cur_ptr, prev,
+                "{label}: PrimitiveTileScratch<i64> must be reused without reallocation"
+            );
+        } else {
+            scratch_ptr = Some(cur_ptr);
+        }
+
+        let mut exp_cnt = 0_i64;
+        let mut exp_sum = 0_i64;
+        let mut exp_min = i64::MAX;
+        let mut exp_max = i64::MIN;
+        for (i, &anc_ok) in anc_bools.iter().enumerate() {
+            if anc_ok && let Some(v) = vals[i] {
+                exp_cnt += 1;
+                exp_sum += v;
+                exp_min = exp_min.min(v);
+                exp_max = exp_max.max(v);
+            }
+        }
+        assert!(
+            matches!(acc.states()[0], ScalarAggState::Count(c) if c == i64::try_from(n).expect("fits i64"))
+        );
+        assert!(matches!(acc.states()[1], ScalarAggState::Count(c) if c == exp_cnt));
+        assert!(matches!(
+            acc.states()[2],
+            ScalarAggState::SumI64 { sum, has_value: true } if sum == exp_sum
+        ));
+        assert!(matches!(
+            acc.states()[3],
+            ScalarAggState::Avg { sum, count }
+                if count == u64::try_from(exp_cnt).expect("non-neg")
+                    && (sum - (exp_sum as f64)).abs() <= 1e-6 * (exp_sum as f64).abs().max(1.0)
+        ));
+        assert!(matches!(
+            acc.states()[4],
+            ScalarAggState::MinI64 { value, has_value: true } if value == exp_min
+        ));
+        assert!(matches!(
+            acc.states()[5],
+            ScalarAggState::MaxI64 { value, has_value: true } if value == exp_max
+        ));
+    }
+
+    // Pass 2: once scratch and high-water headroom are warmed, consuming all 3
+    // compressed encodings (15 tiles total) must trigger ZERO additional memory
+    // pool growth, ZERO shrinks, ZERO generic decode spans, and reuse the exact
+    // same `PrimitiveTileScratch<i64>` heap buffer.
+    let grows_after_warmup = pool.grow_calls();
+    assert_eq!(pool.shrink_calls(), 0);
+    for (label, batch_arr, _) in &cases {
+        let mut acc = ScalarAggAccumulator::new(&aggs);
+        let diag = WorkDiagnosticCounts {
+            prepared_tiles_consumed: Count::new(),
+            generic_decode_spans: Count::new(),
+        };
+        let mut scan_ctx = ScalarScanBatchCtx {
+            acc: &mut acc,
+            scratch: &mut scratch,
+            reservation: &mut reservation,
+            ctx: &mut ctx,
+            cancel: None,
+            work_diag: Some(&diag),
+        };
+        consume_scan_batch(
+            VortexScanBatch::Vortex(batch_arr.clone()),
+            &spec,
+            &mut scan_ctx,
+        )
+        .unwrap_or_else(|e| panic!("{label} pass 2 failed: {e}"));
+        assert_eq!(diag.prepared_tiles_consumed.value(), expected_tiles);
+        assert_eq!(diag.generic_decode_spans.value(), 0);
+        assert_eq!(scratch.i64_scratch_ptr(), scratch_ptr);
+    }
+    assert_eq!(
+        pool.grow_calls(),
+        grows_after_warmup,
+        "steady-state multi-tile compressed scans must trigger zero extra MemoryPool growth"
+    );
+    assert_eq!(
+        pool.shrink_calls(),
+        0,
+        "steady-state multi-tile compressed scans must trigger zero intermediate shrinks"
+    );
+    drop(scratch);
+    drop(reservation);
+    assert_eq!(pool.reserved(), 0);
+
+    // Tight-pool OOM pre-admission check on compressed BitPacked input.
+    let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024));
+    let mut tight_res = FusedReservation::new("compressed-fastlanes-oom", &tight_pool);
+    let mut tight_acc = ScalarAggAccumulator::new(&aggs);
+    let mut tight_scratch = TypedTileScratch::default();
+    let mut tight_ctx = ScalarScanBatchCtx {
+        acc: &mut tight_acc,
+        scratch: &mut tight_scratch,
+        reservation: &mut tight_res,
+        ctx: &mut ctx,
+        cancel: None,
+        work_diag: None,
+    };
+    let err = consume_scan_batch(
+        VortexScanBatch::Vortex(cases[0].1.clone()),
+        &spec,
+        &mut tight_ctx,
+    )
+    .expect_err("tight 4 KiB pool must refuse compressed i64 PrimitiveTileScratch pre-admission");
+    assert!(
+        matches!(err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted, got {err:?}"
+    );
+    assert!(
+        tight_scratch.i64_scratch_ptr().is_none(),
+        "tight pool refusal must happen BEFORE allocating PrimitiveTileScratch<i64>"
+    );
+    drop(tight_res);
+    assert_eq!(tight_pool.reserved(), 0);
+}

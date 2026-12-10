@@ -250,7 +250,7 @@ impl ExecutionPlan for FusedScalarAggregateExec {
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
-            let batch = execute_scalar_scan(
+            let (batch, output_reservation) = execute_scalar_scan(
                 spec,
                 context,
                 partition_filter,
@@ -259,14 +259,41 @@ impl ExecutionPlan for FusedScalarAggregateExec {
             )
             .await?;
             baseline.record_output(batch.num_rows());
-            Ok(batch)
+            Ok((batch, output_reservation))
         };
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            stream::once(fut),
-        )))
+        let out_stream = stream::unfold(ScalarStreamState::Pending(Box::pin(fut)), |state| async {
+            match state {
+                ScalarStreamState::Pending(fut) => match fut.await {
+                    Ok((batch, output_reservation)) => Some((
+                        Ok(batch),
+                        ScalarStreamState::Emitted(Some(output_reservation)),
+                    )),
+                    Err(err) => Some((Err(err), ScalarStreamState::Done)),
+                },
+                ScalarStreamState::Emitted(output_reservation) => {
+                    drop(output_reservation);
+                    None
+                }
+                ScalarStreamState::Done => None,
+            }
+        });
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out_stream)))
     }
+}
+
+/// Stream state machine for [`FusedScalarAggregateExec::execute`] that retains
+/// the emitted single-row [`arrow::record_batch::RecordBatch`] reservation
+/// across yielding the batch until stream completion (`None`) or early drop.
+enum ScalarStreamState<F> {
+    /// Scan future has not yet produced the single-row aggregate batch.
+    Pending(F),
+    /// Single-row batch has been yielded; retains its output
+    /// [`FusedReservation`] until the stream completes or is dropped.
+    Emitted(Option<FusedReservation>),
+    /// Terminal state after error emission.
+    Done,
 }
 
 /// Builds a [`FileScanConfig`] restricted to `partition_filter` when in
@@ -364,29 +391,65 @@ async fn acquire_partial_worker_permit(
     }
 }
 
-/// Pre-admits the exact initial accumulator reservation against `pool` BEFORE
-/// constructing an empty [`ScalarAggAccumulator`] and emits the empty-input
-/// single-row scalar result batch.
+/// Estimates the byte footprint of the single-row Arrow
+/// [`arrow::record_batch::RecordBatch`] emitted for `spec` and `states` before
+/// Arrow builders allocate buffers.
+fn estimate_output_batch_bytes(spec: &FusedScalarSpec, states: &[ScalarAggState]) -> usize {
+    let fixed_cols = spec.output_schema.fields().len().saturating_mul(64);
+    let byte_payloads: usize = states
+        .iter()
+        .map(|s| match s {
+            ScalarAggState::MinBytes(Some(b)) | ScalarAggState::MaxBytes(Some(b)) => b.len(),
+            _ => 0,
+        })
+        .sum();
+    fixed_cols.saturating_add(byte_payloads)
+}
+
+/// Pre-admits the output [`arrow::record_batch::RecordBatch`] estimate on a
+/// dedicated [`FusedReservation`], emits the single-row scalar batch, and
+/// refines the reservation to the exact `batch.get_array_memory_size()` so the
+/// caller can retain it through stream completion or drop.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` cannot admit the
-/// initial accumulator state vector, or any Arrow emission error.
+/// output batch, or any Arrow emission error.
+fn emit_reserved_scalar_batch(
+    spec: &FusedScalarSpec,
+    states: &[ScalarAggState],
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> DataFusionResult<(arrow::record_batch::RecordBatch, FusedReservation)> {
+    let mut output_reservation = FusedReservation::new("FusedScalarAggregateExec[output]", pool);
+    output_reservation.sync_exact(estimate_output_batch_bytes(spec, states))?;
+    let batch = emit_scalar_batch(&spec.output_schema, &spec.aggs, spec.output_mode, states)?;
+    output_reservation.sync_exact(batch.get_array_memory_size())?;
+    Ok((batch, output_reservation))
+}
+
+/// Pre-admits the exact initial accumulator reservation against `pool` BEFORE
+/// constructing an empty [`ScalarAggAccumulator`], emits the empty-input
+/// single-row scalar result batch, and returns the emitted batch paired with
+/// its retained output [`FusedReservation`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `pool` cannot admit the
+/// initial accumulator state vector or emitted output batch, or any Arrow
+/// emission error.
 fn emit_empty_scalar_batch(
     spec: &FusedScalarSpec,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-) -> DataFusionResult<arrow::record_batch::RecordBatch> {
+) -> DataFusionResult<(arrow::record_batch::RecordBatch, FusedReservation)> {
     let initial_acc_bytes = spec.aggs.len().saturating_mul(size_of::<ScalarAggState>());
     let mut empty_reservation = FusedReservation::new("FusedScalarAggregateExec[empty]", pool);
     empty_reservation.sync_exact(initial_acc_bytes)?;
     let empty_acc = ScalarAggAccumulator::new(&spec.aggs);
     empty_reservation.sync_exact(empty_acc.allocated_bytes())?;
-    emit_scalar_batch(
-        &spec.output_schema,
-        &spec.aggs,
-        spec.output_mode,
-        empty_acc.states(),
-    )
+    let (batch, output_reservation) = emit_reserved_scalar_batch(spec, empty_acc.states(), pool)?;
+    drop(empty_acc);
+    drop(empty_reservation);
+    Ok((batch, output_reservation))
 }
 
 /// Scans one [`Morsel`] into the caller's worker-local accumulator and scratch,
@@ -559,7 +622,7 @@ async fn execute_scalar_scan(
     partition_filter: Option<usize>,
     partial_worker_sem: Arc<OnceLock<Arc<Semaphore>>>,
     work_diag: Option<WorkDiagnosticCounts>,
-) -> DataFusionResult<arrow::record_batch::RecordBatch> {
+) -> DataFusionResult<(arrow::record_batch::RecordBatch, FusedReservation)> {
     let pool = Arc::clone(context.memory_pool());
     let attempt_cancel = crate::oracle::bindings::bindings_for_task(&context)
         .ok()
@@ -606,7 +669,15 @@ async fn execute_scalar_scan(
         None
     };
 
-    let scheduler = Arc::new(MorselScheduler::new(scoped_config.as_ref(), worker_budget));
+    let mut scheduler_reservation =
+        FusedReservation::new("FusedScalarAggregateExec[scheduler]", &pool);
+    let seed_bytes = worker_budget.saturating_mul(size_of::<(usize, RunningClaim)>());
+    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
+        scoped_config.as_ref(),
+        worker_budget,
+        seed_bytes,
+        &mut scheduler_reservation,
+    )?);
 
     // Collect all bounded seed claims (`W = worker_budget.min(claims)`) BEFORE
     // spawning any worker so fast workers cannot drain seeds and reduce
@@ -689,13 +760,14 @@ async fn execute_scalar_scan(
         }
     }
 
+    drop(shared);
+    drop(scheduler_reservation);
+
     if let Some(acc) = final_acc {
-        emit_scalar_batch(
-            &spec.output_schema,
-            &spec.aggs,
-            spec.output_mode,
-            acc.states(),
-        )
+        let (batch, output_reservation) = emit_reserved_scalar_batch(&spec, acc.states(), &pool)?;
+        drop(acc);
+        drop(final_reservation);
+        Ok((batch, output_reservation))
     } else {
         emit_empty_scalar_batch(&spec, &pool)
     }
@@ -1278,8 +1350,17 @@ mod tests {
         );
         assert_eq!(
             partial_pool.reserved(),
+            p1_batch.get_array_memory_size(),
+            "output batch reservation must remain retained while partial stream is live"
+        );
+        assert!(
+            p1_stream.next().await.is_none(),
+            "partial scalar stream must complete after single row"
+        );
+        assert_eq!(
+            partial_pool.reserved(),
             0,
-            "pool must settle to 0 after partial"
+            "pool must settle to 0 after partial stream completion"
         );
 
         // Class D: tight MemoryPool refuses before scratch allocation and settles to 0.
@@ -1965,5 +2046,150 @@ mod tests {
             pool.peak_reserved()
         );
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies both G1/G2 closeout memory invariants on
+    /// [`FusedScalarAggregateExec`]:
+    ///
+    /// 1. Scheduling vectors (`MorselScheduler` `segments`, `slots`, and
+    ///    `seed_claims`) are pre-admitted against [`FusedReservation`] BEFORE
+    ///    allocation so a tight pool rejects large file-group scheduling
+    ///    cleanly with [`DataFusionError::ResourcesExhausted`] and settles to
+    ///    zero.
+    /// 2. The emitted single-row output [`RecordBatch`] reservation stays
+    ///    retained across yielding the batch until stream completion (`None`)
+    ///    or early stream drop (for both non-empty and empty-input scans).
+    ///
+    /// # Panics
+    ///
+    /// Panics if tight scheduling OOM fails to reject, if output reservation
+    /// drops before stream completion/drop, or if pool does not settle to zero.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scalar_exec_pre_admits_scheduler_and_retains_emitted_output_reservation() {
+        let tenant = DataTenantId::new_v7();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "wyrd_ingested_at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("val", DataType::Int8, false),
+        ]));
+
+        // 1. Scheduling pre-admission OOM: 128 files require > 16 KiB for
+        //    MorselScheduler segments + slots + seeds; a 2 KiB pool must reject
+        //    BEFORE allocating scheduling vectors or touching the object store.
+        let many_files: Vec<PartitionedFile> = (0..128_usize)
+            .map(|i| PartitionedFile::new(format!("tenant/oom_sched_{i:03}.vortex"), 16 * 1024))
+            .collect();
+        let sched_exec = build_scalar_exec(
+            Arc::clone(&schema),
+            vec![FileGroup::new(many_files)],
+            AggregateOutputMode::Single,
+        );
+        let store = Arc::new(InMemory::new());
+        let tight_sched_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 * 1024));
+        let tight_sched_env = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&tight_sched_pool))
+                .build()
+                .expect("tight sched runtime env"),
+        );
+        tight_sched_env.register_object_store(
+            ObjectStoreUrl::parse("memory://scalar-test")
+                .expect("url")
+                .as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let tight_sched_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_target_partitions(8))
+                .with_runtime(tight_sched_env),
+        );
+        let err = collect(sched_exec as Arc<dyn ExecutionPlan>, tight_sched_ctx)
+            .await
+            .expect_err("tight pool must reject MorselScheduler scheduling allocation");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted from scheduler pre-admission, got {err:?}"
+        );
+        assert_eq!(tight_sched_pool.reserved(), 0);
+
+        // 2. Non-empty output reservation retained until early stream drop.
+        let (raw, _, _, _) = make_test_vortex_bytes(tenant, &schema, 5, 512);
+        let path = "tenant/output_retain.vortex";
+        store
+            .put(&ObjectPath::from(path), raw.clone().into())
+            .await
+            .expect("put file");
+        let retain_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let retain_env = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&retain_pool))
+                .build()
+                .expect("retain runtime env"),
+        );
+        retain_env.register_object_store(
+            ObjectStoreUrl::parse("memory://scalar-test")
+                .expect("url")
+                .as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let retain_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_target_partitions(1))
+                .with_runtime(Arc::clone(&retain_env)),
+        );
+        let retain_exec = build_scalar_exec(
+            Arc::clone(&schema),
+            vec![FileGroup::new(vec![PartitionedFile::new(
+                path,
+                raw.len() as u64,
+            )])],
+            AggregateOutputMode::Single,
+        );
+        let mut stream = retain_exec
+            .execute(0, Arc::clone(&retain_ctx))
+            .expect("execute");
+        let batch = stream
+            .next()
+            .await
+            .expect("yields single row")
+            .expect("batch ok");
+        let expected_out_bytes = batch.get_array_memory_size();
+        assert!(expected_out_bytes > 0);
+        assert_eq!(
+            retain_pool.reserved(),
+            expected_out_bytes,
+            "emitted batch reservation must stay held while stream is alive"
+        );
+        drop(stream);
+        assert_eq!(
+            retain_pool.reserved(),
+            0,
+            "dropping stream after yielding batch must settle output reservation to 0"
+        );
+
+        // 3. Empty-input output reservation retained until stream completion.
+        let empty_exec = build_scalar_exec(schema, vec![], AggregateOutputMode::Single);
+        let mut empty_stream = empty_exec.execute(0, retain_ctx).expect("execute empty");
+        let empty_batch = empty_stream
+            .next()
+            .await
+            .expect("yields empty-input row")
+            .expect("empty batch ok");
+        let expected_empty_bytes = empty_batch.get_array_memory_size();
+        assert!(expected_empty_bytes > 0);
+        assert_eq!(
+            retain_pool.reserved(),
+            expected_empty_bytes,
+            "empty-input output batch reservation must stay held until stream completion"
+        );
+        assert!(empty_stream.next().await.is_none());
+        assert_eq!(
+            retain_pool.reserved(),
+            0,
+            "completing empty-input stream must settle output reservation to 0"
+        );
     }
 }

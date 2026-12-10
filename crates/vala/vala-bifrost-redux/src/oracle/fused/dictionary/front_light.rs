@@ -18,23 +18,40 @@ use vortex::encodings::fastlanes::{
     TileValidity,
 };
 
-/// Worker-retained dense code frequency table `(cnt, touched)` with a
-/// duplicate-free touched-code list and `NULL` counter.
+/// Minimum touched-code density denominator (`touched * 4 >= active_dict_len`,
+/// i.e., `>= 25%` of dictionary codes live) at which Pass 2 and
+/// [`SliceCodeCounter::clear_touched`] switch from sparse `touched`-list
+/// traversal to sequential dictionary-order (`0..active_dict_len`) scan.
+///
+/// Sequential dictionary-order traversal improves hardware prefetching, clears
+/// `cnt` with a single vectorized fill, and visits sorted dictionary codes in
+/// ascending lexicographical order so adjacent equal derived keys collapse.
+pub(crate) const DENSE_WALK_DENSITY_DENOM: usize = 4;
+
+/// Worker-retained dense code frequency table `(cnt, touched)` with adaptive
+/// sparse vs dense ordered traversal and a `NULL` counter.
 ///
 /// Counts accumulate across consecutive spans sharing the same dictionary
 /// identity and are flushed into [`super::countwalk::DictGroupAccumulator`]
 /// only when the dictionary changes, a `u32` count could overflow, or the
-/// worker finishes. On flush, [`Self::clear_touched`] zeroes ONLY touched
-/// slots so `cnt` is reused across dictionaries without full-array zeroing.
+/// worker finishes. While live density stays below `1 / DENSE_WALK_DENSITY_DENOM`,
+/// first-touch codes are recorded in `touched` and [`Self::clear_touched`]
+/// zeroes ONLY touched slots; once live density reaches the threshold,
+/// `touched` stops growing and both Pass 2 and clearing run sequentially over
+/// `0..active_dict_len`.
 #[derive(Default)]
 pub(crate) struct SliceCodeCounter {
-    /// Reusable dense per-code `u32` counts; every slot not in `touched` is
-    /// guaranteed to be `0`.
+    /// Reusable dense per-code `u32` counts; every inactive slot is guaranteed
+    /// to be `0`.
     cnt: Vec<u32>,
     /// Logical entry count of the currently bound dictionary (`<= cnt.len()`).
     active_dict_len: usize,
-    /// Distinct local codes with `cnt[code] > 0` in first-seen order.
+    /// Distinct local codes with `cnt[code] > 0` in first-seen order while
+    /// operating in sparse mode (`!self.is_dense()`).
     touched: Vec<u32>,
+    /// Exact count of distinct live codes (`cnt[code] > 0`) since the last
+    /// [`Self::clear_touched`], maintained in both sparse and dense modes.
+    live_code_count: usize,
     /// Count of selected rows whose code (or ancestor struct row) was `NULL`.
     null_count: u64,
     /// Total selected rows counted since the last [`Self::clear_touched`].
@@ -53,7 +70,7 @@ impl SliceCodeCounter {
     /// dictionary so all existing slots in `cnt` are zero.
     pub(crate) fn prepare_for_dict(&mut self, dict_len: usize) {
         debug_assert!(
-            self.touched.is_empty(),
+            self.live_code_count == 0 && self.touched.is_empty(),
             "clear_touched must be called before binding a new dictionary"
         );
         if dict_len > self.cnt.len() {
@@ -66,13 +83,56 @@ impl SliceCodeCounter {
         self.active_dict_len = dict_len;
     }
 
-    /// Zeroes ONLY the slots recorded in `touched` and resets `touched`,
-    /// `null_count`, and `selected_rows`, retaining the `cnt` allocation.
+    /// Returns `true` when touched-code density has reached the dense-walk
+    /// threshold (`live_code_count * DENSE_WALK_DENSITY_DENOM >= active_dict_len`)
+    /// so Pass 2 and clearing should scan `0..active_dict_len` sequentially.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_dense(&self) -> bool {
+        self.active_dict_len > 0
+            && self
+                .live_code_count
+                .saturating_mul(DENSE_WALK_DENSITY_DENOM)
+                >= self.active_dict_len
+    }
+
+    /// Returns the logical entry count of the currently bound dictionary.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn active_dict_len(&self) -> usize {
+        self.active_dict_len
+    }
+
+    /// Returns the exact number of distinct live codes (`cnt[code] > 0`)
+    /// accumulated since the last [`Self::clear_touched`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn live_code_count(&self) -> usize {
+        self.live_code_count
+    }
+
+    /// Borrows the dense per-code `u32` count slice `0..active_dict_len` for
+    /// sequential dense Pass-2 traversal.
+    #[inline]
+    #[must_use]
+    pub(crate) fn counts(&self) -> &[u32] {
+        &self.cnt[..self.active_dict_len]
+    }
+
+    /// Zeroes active count slots (vectorized fill in dense mode; touched-slot
+    /// scatter in sparse mode) and resets counters while retaining the `cnt`
+    /// allocation.
     pub(crate) fn clear_touched(&mut self) {
-        for &code in &self.touched {
-            self.cnt[code as usize] = 0;
+        if self.is_dense() {
+            self.cnt[..self.active_dict_len].fill(0);
+        } else {
+            for &code in &self.touched {
+                self.cnt[code as usize] = 0;
+            }
         }
         self.touched.clear();
+        self.live_code_count = 0;
         self.null_count = 0;
         self.selected_rows = 0;
     }
@@ -86,12 +146,12 @@ impl SliceCodeCounter {
         self.selected_rows.saturating_add(span_u64) > u64::from(u32::MAX)
     }
 
-    /// Returns `true` when this counter holds unflushed touched codes or
+    /// Returns `true` when this counter holds unflushed live codes or
     /// `NULL` rows.
     #[inline]
     #[must_use]
     pub(crate) fn has_pending(&self) -> bool {
-        !self.touched.is_empty() || self.null_count > 0
+        self.live_code_count > 0 || self.null_count > 0
     }
 
     /// Estimates heap bytes required by `cnt` and `touched` if grown to cover
@@ -102,11 +162,12 @@ impl SliceCodeCounter {
         let cnt_bytes = dict_len
             .max(self.cnt.capacity())
             .saturating_mul(size_of::<u32>());
+        let max_sparse_touched = dict_len.div_ceil(DENSE_WALK_DENSITY_DENOM);
         let touched_bytes = self
             .touched
             .len()
             .saturating_add(extra_touched)
-            .min(dict_len)
+            .min(max_sparse_touched)
             .max(self.touched.capacity())
             .saturating_mul(size_of::<u32>());
         cnt_bytes.saturating_add(touched_bytes)
@@ -157,7 +218,14 @@ impl SliceCodeCounter {
                         DataFusionError::Internal("u32 slice code counter overflow".to_owned())
                     })?;
                     if prev == 0 {
-                        self.touched.push(code);
+                        self.live_code_count = self.live_code_count.saturating_add(1);
+                        if self
+                            .live_code_count
+                            .saturating_mul(DENSE_WALK_DENSITY_DENOM)
+                            < active_len
+                        {
+                            self.touched.push(code);
+                        }
                     }
                 }
             }
@@ -175,7 +243,14 @@ impl SliceCodeCounter {
                             DataFusionError::Internal("u32 slice code counter overflow".to_owned())
                         })?;
                         if prev == 0 {
-                            self.touched.push(code);
+                            self.live_code_count = self.live_code_count.saturating_add(1);
+                            if self
+                                .live_code_count
+                                .saturating_mul(DENSE_WALK_DENSITY_DENOM)
+                                < active_len
+                            {
+                                self.touched.push(code);
+                            }
                         }
                     } else {
                         self.null_count = self.null_count.saturating_add(1);

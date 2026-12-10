@@ -145,29 +145,53 @@ impl RetainedDictState {
             self.counter.clear_touched();
             return Ok(());
         };
-        let touched = self.counter.touched();
-        let touched_len = touched.len();
-        let payload_bytes = bound.dict_slice.payload_bytes();
-        let expr_scratch = if key_expr.is_some() {
-            payload_bytes
+        let live_len = self.counter.live_code_count();
+        let reg_growth = acc.registry_growth_bytes(1);
+        let growth_headroom = if key_expr.is_some() {
+            let payload_bytes = bound.dict_slice.payload_bytes();
+            let expr_scratch = payload_bytes
                 .saturating_mul(2)
-                .saturating_add(touched_len.saturating_mul(20))
+                .saturating_add(live_len.saturating_mul(20));
+            let acc_growth = if self.counter.is_dense() {
+                acc.worst_case_growth_bytes_for_lengths(
+                    live_len,
+                    self.counter
+                        .counts()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| **c > 0)
+                        .map(|(idx, _)| {
+                            let code = u32::try_from(idx).expect("dictionary code fits in u32");
+                            bound
+                                .dict_slice
+                                .get_opt_bytes(code)
+                                .ok()
+                                .flatten()
+                                .map_or(0, <[u8]>::len)
+                        }),
+                )
+            } else {
+                acc.worst_case_growth_bytes_for_lengths(
+                    live_len,
+                    self.counter.touched().iter().map(|&code| {
+                        bound
+                            .dict_slice
+                            .get_opt_bytes(code)
+                            .ok()
+                            .flatten()
+                            .map_or(0, <[u8]>::len)
+                    }),
+                )
+            };
+            acc_growth
+                .saturating_add(expr_scratch)
+                .saturating_add(reg_growth)
         } else {
-            0
+            // Direct dictionary grouping stores zero-copy `GroupKey::DictStr`
+            // handles backed by `DictRegistry` with zero `StringArena` copies.
+            acc.worst_case_growth_bytes_for_lengths(live_len, std::iter::empty())
+                .saturating_add(reg_growth)
         };
-        let growth_headroom = acc
-            .worst_case_growth_bytes_for_lengths(
-                touched_len,
-                touched.iter().map(|&code| {
-                    bound
-                        .dict_slice
-                        .get_opt_bytes(code)
-                        .ok()
-                        .flatten()
-                        .map_or(0, <[u8]>::len)
-                }),
-            )
-            .saturating_add(expr_scratch);
         let target = scratch
             .reserved_bytes()
             .saturating_add(acc.allocated_bytes())

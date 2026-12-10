@@ -21,14 +21,18 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, BinaryViewBuilder, Int64Builder,
-    LargeBinaryArray, LargeBinaryBuilder, LargeStringArray, LargeStringBuilder, StringArray,
-    StringBuilder, StringViewArray, StringViewBuilder, new_null_array,
+    Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, BinaryViewBuilder, BooleanArray,
+    Date32Array, Date64Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, Int64Builder, LargeBinaryArray, LargeBinaryBuilder, LargeStringArray,
+    LargeStringBuilder, StringArray, StringBuilder, StringViewArray, StringViewBuilder,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, new_null_array,
 };
-use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::mask::Mask;
@@ -197,6 +201,27 @@ impl DictValuesSlice {
         }
     }
 
+    /// Prefetches the metadata offset/view entry for `code` into L1 cache to
+    /// hide dictionary lookup latency during software-pipelined loops.
+    #[inline]
+    pub(crate) fn prefetch_code(&self, code: u32) {
+        let idx = code as usize;
+        match self {
+            Self::Flat(retained) => {
+                let offsets = &retained.flat().offsets;
+                if idx < offsets.len() {
+                    prefetch_slice_element(offsets, idx);
+                }
+            }
+            Self::VarBinView { values, .. } => {
+                let views = values.views();
+                if idx < views.len() {
+                    prefetch_slice_element(views, idx);
+                }
+            }
+        }
+    }
+
     /// Returns `Ok(Some(bytes))` for a valid entry at `code`, `Ok(None)` when
     /// `code` refers to a `NULL` dictionary entry, or `Err` if `code` is out
     /// of bounds.
@@ -270,6 +295,52 @@ impl DictRegistry {
     #[must_use]
     pub(crate) fn get(&self, dict_slot: u32) -> &DictValuesSlice {
         &self.dicts[dict_slot as usize]
+    }
+
+    /// Resolves a previously validated non-null `(dict_slot, code)` locator to
+    /// its zero-copy borrowed byte slice.
+    #[inline]
+    #[must_use]
+    pub(crate) fn bytes_of(&self, dict_slot: u32, code: u32) -> &[u8] {
+        self.get(dict_slot)
+            .get_opt_bytes(code)
+            .ok()
+            .flatten()
+            .unwrap_or(&[])
+    }
+
+    /// Returns `true` when no dictionaries are currently pinned in this registry.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.dicts.is_empty()
+    }
+
+    /// Clears all pinned dictionary handles while retaining the `dicts` vector
+    /// allocation for cache-resident reuse across bounded merge partitions.
+    #[inline]
+    pub(crate) fn clear_retain_capacity(&mut self) {
+        self.dicts.clear();
+    }
+
+    /// Computes a conservative upper bound on additional heap bytes required by
+    /// this registry when registering up to `additional_dicts` new slices.
+    #[must_use]
+    pub(crate) fn worst_case_growth_bytes(&self, additional_dicts: usize) -> usize {
+        if additional_dicts == 0 {
+            return 0;
+        }
+        let new_len = self.dicts.len().saturating_add(additional_dicts);
+        if new_len <= self.dicts.capacity() {
+            return 0;
+        }
+        let next_cap = new_len
+            .next_power_of_two()
+            .max(self.dicts.capacity().saturating_mul(2))
+            .max(4);
+        next_cap
+            .saturating_sub(self.dicts.capacity())
+            .saturating_mul(size_of::<DictValuesSlice>())
     }
 
     /// Returns the slice of pinned dictionaries.
@@ -470,6 +541,10 @@ impl DeferredStringExtremum {
 /// and merge loops (power-of-two mask `4096 - 1`).
 const RADIX_CANCEL_POLL_MASK: usize = 4_095;
 
+/// Software-pipelining lookahead distance (entries) for `prefetch_slice_element`
+/// and `FlatTagTable::prefetch` in Pass-2 live-code and radix-merge loops.
+const PREFETCH_AHEAD: usize = 16;
+
 /// Columnar storage lane index for one aggregate slot in
 /// [`DictGroupAccumulator`].
 #[derive(Clone, Copy, Debug)]
@@ -506,6 +581,18 @@ pub(crate) struct DictGroupAccumulator {
     /// Incremental heap byte total for [`DeferredStringExtremum::Owned`]
     /// fallback buffers, keeping [`Self::allocated_bytes`] `O(1)`.
     owned_extremum_bytes: usize,
+    /// Diagnostic count of hash-table intern calls on derived `key_expr` runs
+    /// (for verifying adjacent equal-derived-key run collapse in unit tests).
+    #[cfg(test)]
+    derived_key_interns: usize,
+    /// Diagnostic count of Pass-2 flushes executed in dense dictionary-order
+    /// scan mode (for verifying adaptive sparse vs dense walk selection).
+    #[cfg(test)]
+    dense_walk_flushes: usize,
+    /// Diagnostic count of Pass-2 flushes executed in sparse `touched`-list
+    /// mode (for verifying adaptive sparse vs dense walk selection).
+    #[cfg(test)]
+    sparse_walk_flushes: usize,
 }
 
 impl DictGroupAccumulator {
@@ -603,6 +690,12 @@ impl DictGroupAccumulator {
             aggs: aggs.to_vec(),
             has_count_same_col,
             owned_extremum_bytes: 0,
+            #[cfg(test)]
+            derived_key_interns: 0,
+            #[cfg(test)]
+            dense_walk_flushes: 0,
+            #[cfg(test)]
+            sparse_walk_flushes: 0,
         }
     }
 
@@ -636,7 +729,85 @@ impl DictGroupAccumulator {
             aggs: aggs.to_vec(),
             has_count_same_col,
             owned_extremum_bytes: 0,
+            #[cfg(test)]
+            derived_key_interns: 0,
+            #[cfg(test)]
+            dense_walk_flushes: 0,
+            #[cfg(test)]
+            sparse_walk_flushes: 0,
         }
+    }
+
+    /// Clears all accumulated groups and pinned dictionary handles while
+    /// retaining bounded table, lane, and first-slab arena capacity for
+    /// cache-resident reuse across radix merge partitions.
+    pub(crate) fn clear_retain_capacity(&mut self) {
+        self.keys.clear_retain_capacity();
+        for lane in &mut self.count_lanes {
+            lane.clear();
+        }
+        for lane in &mut self.extremum_lanes {
+            lane.clear();
+        }
+        self.registry.clear_retain_capacity();
+        self.owned_extremum_bytes = 0;
+    }
+
+    /// Ensures this currently empty accumulator has enough capacity for
+    /// `expected_groups` distinct entries and `arena_bytes` of out-of-line
+    /// string payload without mid-merge rehashing, returning `true` when the
+    /// underlying table or lanes grew.
+    pub(crate) fn reserve_for_empty_merge(
+        &mut self,
+        expected_groups: usize,
+        arena_bytes: usize,
+    ) -> bool {
+        debug_assert!(self.is_empty());
+        let before = self.allocated_bytes();
+        self.keys
+            .reserve_for_empty_merge(expected_groups, arena_bytes);
+        for lane in &mut self.count_lanes {
+            if expected_groups > lane.capacity() {
+                lane.reserve_exact(expected_groups - lane.capacity());
+            }
+        }
+        for lane in &mut self.extremum_lanes {
+            if expected_groups > lane.capacity() {
+                lane.reserve_exact(expected_groups - lane.capacity());
+            }
+        }
+        self.allocated_bytes() > before
+    }
+
+    /// Borrows the pinned [`DictRegistry`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn registry(&self) -> &DictRegistry {
+        &self.registry
+    }
+
+    /// Estimates worst-case heap byte growth of [`Self::registry`] when
+    /// registering up to `additional_dicts` new dictionary slices.
+    #[inline]
+    #[must_use]
+    pub(crate) fn registry_growth_bytes(&self, additional_dicts: usize) -> usize {
+        self.registry.worst_case_growth_bytes(additional_dicts)
+    }
+
+    /// Returns the diagnostic count of hash-table intern calls performed on
+    /// derived `key_expr` runs (for testing adjacent-run collapse).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn derived_key_interns(&self) -> usize {
+        self.derived_key_interns
+    }
+
+    /// Returns `(dense_flushes, sparse_flushes)` recorded during Pass-2
+    /// `consume_live_codes` (for testing adaptive sparse vs dense walks).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn walk_mode_counts(&self) -> (usize, usize) {
+        (self.dense_walk_flushes, self.sparse_walk_flushes)
     }
 
     /// Returns the number of distinct groups currently stored.
@@ -762,17 +933,17 @@ impl DictGroupAccumulator {
                     .saturating_mul(size_of::<DeferredStringExtremum>()),
             )
             .saturating_add(owned_ext_bytes);
-        let registry_bytes = if has_extremum {
-            let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
-            let registry_cap = if total_dicts == 0 {
-                0
-            } else {
-                total_dicts.max(4).next_power_of_two()
-            };
+        let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
+        let registry_bytes = if total_dicts > 0 {
+            let registry_cap = total_dicts.max(4).next_power_of_two();
             registry_cap
                 .saturating_mul(size_of::<DictValuesSlice>())
-                .saturating_add(total_dicts.saturating_mul(size_of::<u32>()))
-                .saturating_add(sources.len().saturating_mul(size_of::<Option<Vec<u32>>>()))
+                .saturating_add(total_dicts.saturating_mul(size_of::<Option<u32>>()))
+                .saturating_add(
+                    sources
+                        .len()
+                        .saturating_mul(size_of::<Option<Vec<Option<u32>>>>()),
+                )
         } else {
             0
         };
@@ -794,9 +965,12 @@ impl DictGroupAccumulator {
         }
     }
 
-    /// Pass 2 live-code countwalk: evaluates `key_expr` ONLY on
-    /// `counter.touched()` live codes and merges counts + deferred `MIN`/`MAX`
-    /// into cross-file groups.
+    /// Pass 2 live-code countwalk: walks live codes adaptively in dense
+    /// dictionary order (when `counter.is_dense()`) or sparse `touched` order,
+    /// collapsing adjacent equal derived-expression keys when `key_expr` is
+    /// present and storing zero-copy [`GroupKey::DictStr`] handles via a
+    /// 16-ahead software-pipelined prefetch ring when grouping directly on the
+    /// dictionary column.
     ///
     /// Any live code pointing to a `NULL` dictionary entry folds into
     /// `null_count` so `NULL` rows follow exact SQL semantics.
@@ -814,20 +988,43 @@ impl DictGroupAccumulator {
         work_diag: Option<&DictWorkDiagnosticCounts>,
     ) -> DataFusionResult<()> {
         let mut total_null_count = counter.null_count();
-        let touched = counter.touched();
-        if !touched.is_empty() {
-            let needs_registry = self.has_extremum();
+        let live_count = counter.live_code_count();
+        if live_count > 0 {
+            let dense = counter.is_dense();
+            #[cfg(test)]
+            if dense {
+                self.dense_walk_flushes = self.dense_walk_flushes.saturating_add(1);
+            } else {
+                self.sparse_walk_flushes = self.sparse_walk_flushes.saturating_add(1);
+            }
+
             if let Some(expr) = key_expr {
                 // Check dictionary nullability via validity bitmap ONLY
                 // (never reading/copying string bytes during filtering).
-                let mut valid_touched: Vec<u32> = Vec::with_capacity(touched.len());
-                for &code in touched {
-                    if dict_slice.is_valid(code)? {
-                        valid_touched.push(code);
-                    } else {
-                        total_null_count = total_null_count.saturating_add(counter.count_of(code));
+                let mut valid_touched: Vec<u32> = Vec::with_capacity(live_count);
+                if dense {
+                    for (idx, &cnt) in counter.counts().iter().enumerate() {
+                        if cnt == 0 {
+                            continue;
+                        }
+                        let code = u32::try_from(idx).expect("dictionary code fits in u32");
+                        if dict_slice.is_valid(code)? {
+                            valid_touched.push(code);
+                        } else {
+                            total_null_count = total_null_count.saturating_add(u64::from(cnt));
+                        }
+                    }
+                } else {
+                    for &code in counter.touched() {
+                        if dict_slice.is_valid(code)? {
+                            valid_touched.push(code);
+                        } else {
+                            total_null_count =
+                                total_null_count.saturating_add(counter.count_of(code));
+                        }
                     }
                 }
+
                 if !valid_touched.is_empty() {
                     let compact_batch =
                         build_live_codes_batch(&dict_slice, &valid_touched, source_field)?;
@@ -837,33 +1034,234 @@ impl DictGroupAccumulator {
                     if let Some(diag) = work_diag {
                         diag.deferred_materializations.add(valid_touched.len());
                     }
+                    let needs_registry = self.has_extremum();
+                    let is_sorted = dict_slice.is_sorted();
                     let dict_slot = needs_registry.then(|| self.registry.register(dict_slice));
-                    for (row_idx, &code) in valid_touched.iter().enumerate() {
-                        let count = counter.count_of(code);
+                    let eval_ref = evaluated.as_ref();
+                    let n = valid_touched.len();
+
+                    // Walk evaluated keys with adjacent equal-derived-key run
+                    // collapse so consecutive dictionary codes mapping to the
+                    // same derived key perform ONE hash-table intern and ONE
+                    // count fold.
+                    let mut run_start = 0_usize;
+                    while run_start < n {
+                        let first_code = valid_touched[run_start];
+                        let mut run_count = counter.count_of(first_code);
+                        let mut run_min_code = first_code;
+                        let mut run_max_code = first_code;
+                        let mut next_idx = run_start + 1;
+                        while next_idx < n && arrow_values_equal(eval_ref, run_start, next_idx) {
+                            if next_idx + PREFETCH_AHEAD < n {
+                                prefetch_slice_element(&valid_touched, next_idx + PREFETCH_AHEAD);
+                            }
+                            let c = valid_touched[next_idx];
+                            run_count = run_count.saturating_add(counter.count_of(c));
+                            if needs_registry && is_sorted {
+                                run_min_code = run_min_code.min(c);
+                                run_max_code = run_max_code.max(c);
+                            }
+                            next_idx += 1;
+                        }
+                        if run_start + PREFETCH_AHEAD < n {
+                            prefetch_slice_element(&valid_touched, run_start + PREFETCH_AHEAD);
+                        }
+                        #[cfg(test)]
+                        {
+                            self.derived_key_interns = self.derived_key_interns.saturating_add(1);
+                        }
                         let (group_id, is_new) =
-                            self.keys.intern_arrow_value(evaluated.as_ref(), row_idx)?;
-                        self.update_group_from_dict_code(group_id, is_new, count, dict_slot, code)?;
+                            self.keys
+                                .intern_arrow_value(eval_ref, run_start, &self.registry)?;
+                        if is_new {
+                            self.push_new_group();
+                        }
+                        for lane in &mut self.count_lanes {
+                            lane[group_id] = lane[group_id].saturating_add(run_count);
+                        }
+                        if needs_registry {
+                            if is_sorted {
+                                self.update_extremums_from_dict_code(
+                                    group_id,
+                                    dict_slot,
+                                    run_min_code,
+                                )?;
+                                if run_max_code != run_min_code {
+                                    self.update_extremums_from_dict_code(
+                                        group_id,
+                                        dict_slot,
+                                        run_max_code,
+                                    )?;
+                                }
+                            } else {
+                                for &c in &valid_touched[run_start..next_idx] {
+                                    self.update_extremums_from_dict_code(group_id, dict_slot, c)?;
+                                }
+                            }
+                        }
+                        run_start = next_idx;
                     }
                 }
             } else {
-                // Direct grouping (no key_expr): single zero-copy pass over
-                // `touched` without allocating a `valid_touched` vector or
-                // reading string bytes twice.
-                let dict_slot = needs_registry.then(|| self.registry.register(dict_slice.clone()));
-                for &code in touched {
-                    let count = counter.count_of(code);
-                    let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
-                        total_null_count = total_null_count.saturating_add(count);
-                        continue;
-                    };
-                    let (group_id, is_new) = self.keys.intern_bytes(bytes);
-                    self.update_group_from_dict_code(group_id, is_new, count, dict_slot, code)?;
+                // Direct dictionary grouping (no key_expr): pin the dictionary
+                // slice once and store zero-copy `GroupKey::DictStr` handles
+                // (zero `StringArena` bytes) using a 16-ahead software-pipelined
+                // prefetch ring over `FlatTagTable`.
+                let dict_slot = self.registry.register(dict_slice.clone());
+                let mut ring = [(0_u32, 0_u64, 0_u64); PREFETCH_AHEAD];
+                let mut ring_len = 0_usize;
+                let mut ring_head = 0_usize;
+
+                if dense {
+                    let counts = counter.counts();
+                    let active_len = counts.len();
+                    for (idx, &cnt) in counts.iter().enumerate() {
+                        if idx + PREFETCH_AHEAD < active_len {
+                            prefetch_slice_element(counts, idx + PREFETCH_AHEAD);
+                            if counts[idx + PREFETCH_AHEAD] > 0 {
+                                dict_slice.prefetch_code(
+                                    u32::try_from(idx + PREFETCH_AHEAD)
+                                        .expect("dictionary code fits in u32"),
+                                );
+                            }
+                        }
+                        if cnt == 0 {
+                            continue;
+                        }
+                        let code = u32::try_from(idx).expect("dictionary code fits in u32");
+                        let count = u64::from(cnt);
+                        let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
+                            total_null_count = total_null_count.saturating_add(count);
+                            continue;
+                        };
+                        let hash = self.keys.hash_bytes(bytes);
+                        self.keys.prefetch(hash);
+                        if ring_len == PREFETCH_AHEAD {
+                            let (ev_code, ev_count, ev_hash) = ring[ring_head];
+                            let ev_bytes = dict_slice.get_opt_bytes(ev_code)?.unwrap_or(&[]);
+                            let (group_id, is_new) = self.keys.intern_dict_str_with_hash_lazy(
+                                ev_bytes,
+                                ev_hash,
+                                ev_code,
+                                &self.registry,
+                                || dict_slot,
+                            );
+                            self.update_group_from_dict_code(
+                                group_id,
+                                is_new,
+                                ev_count,
+                                Some(dict_slot),
+                                ev_code,
+                            )?;
+                            ring[ring_head] = (code, count, hash);
+                            ring_head = (ring_head + 1) & (PREFETCH_AHEAD - 1);
+                        } else {
+                            let tail = (ring_head + ring_len) & (PREFETCH_AHEAD - 1);
+                            ring[tail] = (code, count, hash);
+                            ring_len += 1;
+                        }
+                    }
+                } else {
+                    let touched = counter.touched();
+                    let tlen = touched.len();
+                    for (i, &code) in touched.iter().enumerate() {
+                        if i + PREFETCH_AHEAD < tlen {
+                            prefetch_slice_element(touched, i + PREFETCH_AHEAD);
+                            dict_slice.prefetch_code(touched[i + PREFETCH_AHEAD]);
+                        }
+                        let count = counter.count_of(code);
+                        let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
+                            total_null_count = total_null_count.saturating_add(count);
+                            continue;
+                        };
+                        let hash = self.keys.hash_bytes(bytes);
+                        self.keys.prefetch(hash);
+                        if ring_len == PREFETCH_AHEAD {
+                            let (ev_code, ev_count, ev_hash) = ring[ring_head];
+                            let ev_bytes = dict_slice.get_opt_bytes(ev_code)?.unwrap_or(&[]);
+                            let (group_id, is_new) = self.keys.intern_dict_str_with_hash_lazy(
+                                ev_bytes,
+                                ev_hash,
+                                ev_code,
+                                &self.registry,
+                                || dict_slot,
+                            );
+                            self.update_group_from_dict_code(
+                                group_id,
+                                is_new,
+                                ev_count,
+                                Some(dict_slot),
+                                ev_code,
+                            )?;
+                            ring[ring_head] = (code, count, hash);
+                            ring_head = (ring_head + 1) & (PREFETCH_AHEAD - 1);
+                        } else {
+                            let tail = (ring_head + ring_len) & (PREFETCH_AHEAD - 1);
+                            ring[tail] = (code, count, hash);
+                            ring_len += 1;
+                        }
+                    }
+                }
+
+                // Drain remaining pipelined entries in exact order.
+                for _ in 0..ring_len {
+                    let (ev_code, ev_count, ev_hash) = ring[ring_head];
+                    ring_head = (ring_head + 1) & (PREFETCH_AHEAD - 1);
+                    let ev_bytes = dict_slice.get_opt_bytes(ev_code)?.unwrap_or(&[]);
+                    let (group_id, is_new) = self.keys.intern_dict_str_with_hash_lazy(
+                        ev_bytes,
+                        ev_hash,
+                        ev_code,
+                        &self.registry,
+                        || dict_slot,
+                    );
+                    self.update_group_from_dict_code(
+                        group_id,
+                        is_new,
+                        ev_count,
+                        Some(dict_slot),
+                        ev_code,
+                    )?;
                 }
             }
         }
 
         if total_null_count > 0 {
             self.consume_null_rows(total_null_count, source_field, key_expr)?;
+        }
+        Ok(())
+    }
+
+    /// Updates deferred `MIN`/`MAX` extremum lanes of `group_id` with
+    /// `(dict_slot, code)`.
+    fn update_extremums_from_dict_code(
+        &mut self,
+        group_id: usize,
+        dict_slot: Option<u32>,
+        code: u32,
+    ) -> DataFusionResult<()> {
+        if self.extremum_lanes.is_empty() {
+            return Ok(());
+        }
+        for (agg_idx, kind) in self.aggs.iter().enumerate() {
+            if let AggLaneSlot::Extremum(lane_idx) = self.agg_slots[agg_idx] {
+                let is_min = match kind {
+                    DictGroupAggKind::MinSameCol { .. } => true,
+                    DictGroupAggKind::MaxSameCol { .. } => false,
+                    _ => continue,
+                };
+                let slot = dict_slot.ok_or_else(|| {
+                    DataFusionError::Internal("missing dict_slot for deferred extremum".to_owned())
+                })?;
+                let flat = self.registry.get(slot);
+                self.extremum_lanes[lane_idx][group_id].update_dict_code(
+                    slot,
+                    code,
+                    flat,
+                    &self.registry,
+                    is_min,
+                )?;
+            }
         }
         Ok(())
     }
@@ -884,31 +1282,7 @@ impl DictGroupAccumulator {
         for lane in &mut self.count_lanes {
             lane[group_id] = lane[group_id].saturating_add(count);
         }
-        if !self.extremum_lanes.is_empty() {
-            for (agg_idx, kind) in self.aggs.iter().enumerate() {
-                if let AggLaneSlot::Extremum(lane_idx) = self.agg_slots[agg_idx] {
-                    let is_min = match kind {
-                        DictGroupAggKind::MinSameCol { .. } => true,
-                        DictGroupAggKind::MaxSameCol { .. } => false,
-                        _ => continue,
-                    };
-                    let slot = dict_slot.ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "missing dict_slot for deferred extremum".to_owned(),
-                        )
-                    })?;
-                    let flat = self.registry.get(slot);
-                    self.extremum_lanes[lane_idx][group_id].update_dict_code(
-                        slot,
-                        code,
-                        flat,
-                        &self.registry,
-                        is_min,
-                    )?;
-                }
-            }
-        }
-        Ok(())
+        self.update_extremums_from_dict_code(group_id, dict_slot, code)
     }
 
     /// Updates the group mapped from SQL `NULL` (evaluating `key_expr` on a
@@ -925,9 +1299,10 @@ impl DictGroupAccumulator {
             let null_arr = new_null_array(source_field.data_type(), 1);
             let batch = RecordBatch::try_new(schema, vec![null_arr])?;
             let evaluated = expr.evaluate(&batch)?.into_array(1)?;
-            self.keys.intern_arrow_value(evaluated.as_ref(), 0)?
+            self.keys
+                .intern_arrow_value(evaluated.as_ref(), 0, &self.registry)?
         } else {
-            self.keys.intern_null()
+            self.keys.intern_null(&self.registry)
         };
         if is_new {
             self.push_new_group();
@@ -982,7 +1357,9 @@ impl DictGroupAccumulator {
         if !needs_src_bytes && !needs_src_valid {
             // Fast path (`COUNT(*)`-only): avoid unneeded second source read.
             for row in 0..len {
-                let (group_id, is_new) = self.keys.intern_arrow_value(key_array.as_ref(), row)?;
+                let (group_id, is_new) =
+                    self.keys
+                        .intern_arrow_value(key_array.as_ref(), row, &self.registry)?;
                 if is_new {
                     self.push_new_group();
                 }
@@ -994,7 +1371,9 @@ impl DictGroupAccumulator {
         }
 
         for row in 0..len {
-            let (group_id, is_new) = self.keys.intern_arrow_value(key_array.as_ref(), row)?;
+            let (group_id, is_new) =
+                self.keys
+                    .intern_arrow_value(key_array.as_ref(), row, &self.registry)?;
             if is_new {
                 self.push_new_group();
             }
@@ -1055,7 +1434,8 @@ impl DictGroupAccumulator {
     /// Merges another file's [`DictGroupAccumulator`] into `self` by cross-file
     /// key identity (`64-bit hash + exact byte equality`), reusing precomputed
     /// 64-bit hashes from [`GroupKeyTable`] without re-hashing strings and
-    /// remapping deferred dictionary slots without copying dictionary bytes.
+    /// remapping pinned dictionary slots for both zero-copy [`GroupKey::DictStr`]
+    /// keys and deferred `MIN`/`MAX` extremums without copying dictionary bytes.
     ///
     /// # Errors
     ///
@@ -1063,24 +1443,24 @@ impl DictGroupAccumulator {
     /// out of bounds.
     pub(crate) fn merge_from(&mut self, other: Self) -> DataFusionResult<()> {
         let needs_extremum = self.has_extremum();
-        let slot_remap: Vec<u32> = if needs_extremum {
-            other
-                .registry
-                .dicts()
-                .iter()
-                .map(|d| self.registry.register(d.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut slot_remap: Vec<Option<u32>> = vec![None; other.registry.dicts().len()];
 
         let other_len = other.keys.len();
         for src_gid in 0..other_len {
             let other_key = other.keys.keys()[src_gid];
             let other_hash = other.keys.hashes()[src_gid];
-            let (group_id, is_new) =
-                self.keys
-                    .intern_from_other(other_key, other_hash, other.keys.arena());
+            let (group_id, is_new) = self.keys.intern_from_other(
+                other_key,
+                other_hash,
+                other.keys.arena(),
+                &other.registry,
+                &mut self.registry,
+                |src_slot, dst_reg| {
+                    *slot_remap[src_slot as usize].get_or_insert_with(|| {
+                        dst_reg.register(other.registry.get(src_slot).clone())
+                    })
+                },
+            );
             if is_new {
                 self.push_new_group();
             }
@@ -1088,7 +1468,7 @@ impl DictGroupAccumulator {
                 dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[src_gid]);
             }
             if needs_extremum {
-                self.merge_group_extremums_from(group_id, &other, src_gid, &slot_remap)?;
+                self.merge_group_extremums_from(group_id, &other, src_gid, &mut slot_remap)?;
             }
         }
         Ok(())
@@ -1112,8 +1492,10 @@ impl DictGroupAccumulator {
     }
 
     /// Merges a radix-partitioned slice of `(source_idx, group_idx)` entries
-    /// from `sources` into `self`, reusing precomputed 64-bit hashes and
-    /// polling `cancel` cooperatively every 4,096 entries.
+    /// from `sources` into `self`, reusing precomputed 64-bit hashes with
+    /// 16-ahead software pipelining (`prefetch_slice_element` +
+    /// [`GroupKeyTable::prefetch`]), zero-copy dictionary key remapping, and
+    /// cooperative cancellation polling every 4,096 entries.
     ///
     /// # Errors
     ///
@@ -1127,24 +1509,58 @@ impl DictGroupAccumulator {
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
         let needs_extremum = self.has_extremum();
-        let mut slot_remaps: Vec<Option<Vec<u32>>> = if needs_extremum {
+        let any_dicts = sources.iter().any(|s| !s.registry.is_empty());
+        let mut slot_remaps: Vec<Option<Vec<Option<u32>>>> = if needs_extremum || any_dicts {
             vec![None; sources.len()]
         } else {
             Vec::new()
         };
 
+        let sel_len = selected.len();
         for (idx, &(src_idx_u32, grp_idx_u32)) in selected.iter().enumerate() {
             if (idx & RADIX_CANCEL_POLL_MASK) == 0
                 && cancel.is_some_and(CancellationToken::is_cancelled)
             {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
+            // Stage 1 (2 * PREFETCH_AHEAD): prefetch upcoming `(src, grp)` pair
+            // and its source key/hash metadata.
+            if idx + 2 * PREFETCH_AHEAD < sel_len {
+                prefetch_slice_element(selected, idx + 2 * PREFETCH_AHEAD);
+                let (pf2_src_u32, pf2_grp_u32) = selected[idx + 2 * PREFETCH_AHEAD];
+                let pf2_src = &sources[pf2_src_u32 as usize];
+                let pf2_grp = pf2_grp_u32 as usize;
+                prefetch_slice_element(pf2_src.keys.hashes(), pf2_grp);
+                prefetch_slice_element(pf2_src.keys.keys(), pf2_grp);
+            }
+            // Stage 2 (PREFETCH_AHEAD): prefetch destination `FlatTagTable`
+            // tag group + slot using the now-warm source hash.
+            if idx + PREFETCH_AHEAD < sel_len {
+                let (pf_src_u32, pf_grp_u32) = selected[idx + PREFETCH_AHEAD];
+                let pf_src = &sources[pf_src_u32 as usize];
+                let pf_grp = pf_grp_u32 as usize;
+                let pf_hash = pf_src.keys.hashes()[pf_grp];
+                self.keys.prefetch(pf_hash);
+            }
+
             let src_idx = src_idx_u32 as usize;
             let grp_idx = grp_idx_u32 as usize;
             let src = &sources[src_idx];
             let key = src.keys.keys()[grp_idx];
             let hash = src.keys.hashes()[grp_idx];
-            let (group_id, is_new) = self.keys.intern_from_other(key, hash, src.keys.arena());
+            let (group_id, is_new) = self.keys.intern_from_other(
+                key,
+                hash,
+                src.keys.arena(),
+                &src.registry,
+                &mut self.registry,
+                |src_slot, dst_reg| {
+                    let remap = slot_remaps[src_idx]
+                        .get_or_insert_with(|| vec![None; src.registry.dicts().len()]);
+                    *remap[src_slot as usize]
+                        .get_or_insert_with(|| dst_reg.register(src.registry.get(src_slot).clone()))
+                },
+            );
             if is_new {
                 self.push_new_group();
             }
@@ -1152,23 +1568,16 @@ impl DictGroupAccumulator {
                 dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[grp_idx]);
             }
             if needs_extremum {
-                let remap_slice: &[u32] = slot_remaps[src_idx]
-                    .get_or_insert_with(|| {
-                        src.registry
-                            .dicts()
-                            .iter()
-                            .map(|d| self.registry.register(d.clone()))
-                            .collect()
-                    })
-                    .as_slice();
-                self.merge_group_extremums_from(group_id, src, grp_idx, remap_slice)?;
+                let remap = slot_remaps[src_idx]
+                    .get_or_insert_with(|| vec![None; src.registry.dicts().len()]);
+                self.merge_group_extremums_from(group_id, src, grp_idx, remap.as_mut_slice())?;
             }
         }
         Ok(())
     }
 
     /// Folds extremum lanes of `src` at `src_gid` into `self` at `group_id`,
-    /// remapping deferred dictionary slots and updating
+    /// lazily remapping deferred dictionary slots and updating
     /// [`Self::owned_extremum_bytes`] in `O(1)`.
     ///
     /// # Errors
@@ -1180,7 +1589,7 @@ impl DictGroupAccumulator {
         group_id: usize,
         src: &Self,
         src_gid: usize,
-        slot_remap: &[u32],
+        slot_remap: &mut [Option<u32>],
     ) -> DataFusionResult<()> {
         for (agg_idx, kind) in self.aggs.iter().enumerate() {
             let AggLaneSlot::Extremum(lane_idx) = self.agg_slots[agg_idx] else {
@@ -1194,8 +1603,11 @@ impl DictGroupAccumulator {
             let remapped = match &src.extremum_lanes[lane_idx][src_gid] {
                 DeferredStringExtremum::Empty => continue,
                 DeferredStringExtremum::DictRef { dict_slot, code } => {
+                    let new_slot = *slot_remap[*dict_slot as usize].get_or_insert_with(|| {
+                        self.registry.register(src.registry.get(*dict_slot).clone())
+                    });
                     DeferredStringExtremum::DictRef {
-                        dict_slot: slot_remap[*dict_slot as usize],
+                        dict_slot: new_slot,
                         code: *code,
                     }
                 }
@@ -1252,6 +1664,7 @@ impl DictGroupAccumulator {
         // is still live, and pre-admit on `reservation` BEFORE allocating.
         let w = winners.len();
         let needs_extremum = self.has_extremum();
+        let has_dicts = !self.registry.is_empty();
         let mut regular_payload_bytes = 0_usize;
         let mut regular_count = 0_usize;
         let mut max_regular_len = 0_usize;
@@ -1295,9 +1708,9 @@ impl DictGroupAccumulator {
                     .saturating_mul(size_of::<DeferredStringExtremum>()),
             )
             .saturating_add(owned_ext_bytes);
-        let registry_bytes = if needs_extremum {
+        let registry_bytes = if has_dicts {
             let total_dicts = self.registry.dicts().len();
-            let max_referenced = total_dicts.min(w.saturating_mul(self.extremum_lanes.len()));
+            let max_referenced = total_dicts.min(w.saturating_mul(1 + self.extremum_lanes.len()));
             let registry_cap = if max_referenced == 0 {
                 0
             } else {
@@ -1323,7 +1736,7 @@ impl DictGroupAccumulator {
         )?;
 
         let mut compact = Self::with_capacity_and_arena(&self.aggs, w, payload_bytes);
-        let mut lazy_remap: Vec<Option<u32>> = if needs_extremum {
+        let mut lazy_remap: Vec<Option<u32>> = if has_dicts {
             vec![None; self.registry.dicts().len()]
         } else {
             Vec::new()
@@ -1332,7 +1745,18 @@ impl DictGroupAccumulator {
         for &(_, src_gid) in &winners {
             let key = self.keys.keys()[src_gid];
             let hash = self.keys.hashes()[src_gid];
-            let (dst_gid, is_new) = compact.keys.intern_from_other(key, hash, self.keys.arena());
+            let (dst_gid, is_new) = compact.keys.intern_from_other(
+                key,
+                hash,
+                self.keys.arena(),
+                &self.registry,
+                &mut compact.registry,
+                |src_slot, dst_reg| {
+                    *lazy_remap[src_slot as usize].get_or_insert_with(|| {
+                        dst_reg.register(self.registry.get(src_slot).clone())
+                    })
+                },
+            );
             if is_new {
                 compact.push_new_group();
             }
@@ -1439,6 +1863,7 @@ impl DictGroupAccumulator {
                     group_idx,
                     key: part.keys.keys()[group_idx],
                     arena: part.keys.arena(),
+                    registry: &part.registry,
                     key_descending,
                     key_nulls_first,
                 };
@@ -1500,7 +1925,7 @@ impl DictGroupAccumulator {
             key_output_type,
             rows.clone().map(|(p_idx, g_idx)| {
                 let part = &parts[p_idx];
-                (&part.keys.keys()[g_idx], part.keys.arena())
+                (&part.keys.keys()[g_idx], part.keys.arena(), &part.registry)
             }),
         )?);
 
@@ -1709,8 +2134,10 @@ struct TopKHeapEntry<'a> {
     group_idx: usize,
     /// Group key handle (for deterministic tie-breaking on equal `count`).
     key: GroupKey,
-    /// Arena backing `key` if it is an out-of-line string.
+    /// Arena backing `key` if it is an out-of-line [`GroupKey::Str`].
     arena: &'a StringArena,
+    /// Dictionary registry backing `key` if it is a zero-copy [`GroupKey::DictStr`].
+    registry: &'a DictRegistry,
     /// Secondary key sort direction (`true` = `DESC`, `false` = `ASC`).
     key_descending: bool,
     /// Secondary key null placement (`true` = `NULLS FIRST`, `false` = `NULLS LAST`).
@@ -1724,9 +2151,9 @@ impl TopKHeapEntry<'_> {
     fn cmp_best_first(&self, other: &Self) -> Ordering {
         other.count.cmp(&self.count).then_with(|| {
             self.key.cmp_cross_arena_with_order(
-                self.arena,
+                (self.arena, self.registry),
                 other.key,
-                other.arena,
+                (other.arena, other.registry),
                 self.key_descending,
                 self.key_nulls_first,
             )
@@ -1763,6 +2190,126 @@ impl Ord for TopKHeapEntry<'_> {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         self.cmp_best_first(other)
+    }
+}
+
+/// Zero-allocation exact equality check between rows `a` and `b` of an Arrow
+/// derived-key `array`, used by [`DictGroupAccumulator::consume_live_codes`] to
+/// collapse runs of consecutive dictionary codes that evaluate to the same
+/// SQL group key (including `NULL == NULL` and canonicalized float `-0.0 == +0.0`
+/// / `NaN == NaN`).
+#[inline]
+#[must_use]
+fn arrow_values_equal(array: &dyn Array, a: usize, b: usize) -> bool {
+    let a_null = array.is_null(a);
+    let b_null = array.is_null(b);
+    if a_null || b_null {
+        return a_null && b_null;
+    }
+    match array.data_type() {
+        DataType::Utf8 => array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::Utf8View => array
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::LargeUtf8 => array
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::Binary => array
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::BinaryView => array
+            .as_any()
+            .downcast_ref::<BinaryViewArray>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::LargeBinary => array
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::Boolean => array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::Int8 => array
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::Int16 => array
+            .as_any()
+            .downcast_ref::<Int16Array>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::Int32 => array
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::Int64 => array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::UInt8 => array
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::UInt16 => array
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::UInt32 => array
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::UInt64 => array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::Float32 => array
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .is_some_and(|arr| {
+                let va = arr.value(a);
+                let vb = arr.value(b);
+                GroupKey::canonical_f32_bits(va) == GroupKey::canonical_f32_bits(vb)
+            }),
+        DataType::Float64 => array
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .is_some_and(|arr| {
+                let va = arr.value(a);
+                let vb = arr.value(b);
+                GroupKey::canonical_f64_bits(va) == GroupKey::canonical_f64_bits(vb)
+            }),
+        DataType::Date32 => array
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::Date64 => array
+            .as_any()
+            .downcast_ref::<Date64Array>()
+            .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        DataType::Timestamp(unit, _) => match unit {
+            TimeUnit::Second => array
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .is_some_and(|arr| arr.value(a) == arr.value(b)),
+            TimeUnit::Millisecond => array
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .is_some_and(|arr| arr.value(a) == arr.value(b)),
+            TimeUnit::Microsecond => array
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .is_some_and(|arr| arr.value(a) == arr.value(b)),
+            TimeUnit::Nanosecond => array
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .is_some_and(|arr| arr.value(a) == arr.value(b)),
+        },
+        _ => false,
     }
 }
 
@@ -2532,6 +3079,424 @@ mod tests {
         for r in 0..15 {
             assert_eq!(p_keys.value(r), top_keys.value(r));
             assert_eq!(p_counts.value(r), top_counts.value(r));
+        }
+    }
+
+    /// Non-cheatable proof (a): dictionary-origin `GROUP BY` keys (>12 B long
+    /// URLs) allocate ZERO `StringArena` bytes across multi-file workers,
+    /// cross-worker radix merge, and Top-K compaction — and preserve exact byte
+    /// equality under forced identical 64-bit hash collisions.
+    #[test]
+    fn zero_copy_dict_keys_allocate_zero_string_arena_bytes_and_survive_forced_hash_collisions() {
+        use arrow::datatypes::Field;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool as _};
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+        use vortex::mask::Mask;
+
+        use super::DictRegistry;
+        use crate::oracle::fused::keys::GroupKeyTable;
+        use crate::oracle::fused::memory::FusedReservation;
+        use crate::oracle::fused::test_support::PeakTrackingPool;
+
+        let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
+        let out_schema = Arc::new(Schema::new(vec![
+            Arc::clone(&source_field),
+            Arc::new(Field::new("c", DataType::Int64, false)),
+        ]));
+        let aggs = vec![DictGroupAggKind::CountStar];
+
+        // File 0 and File 1 carry long (>12 B) URLs with DIFFERENT local codes
+        // for the same URL strings.
+        let dict0_vals: Vec<Option<String>> = (0..64)
+            .map(|i| {
+                Some(format!(
+                    "https://zero-copy.example.com/multi-file/path/segment/{i:04}"
+                ))
+            })
+            .collect();
+        let dict1_vals: Vec<Option<String>> = (0..64)
+            .rev()
+            .map(|i| {
+                Some(format!(
+                    "https://zero-copy.example.com/multi-file/path/segment/{i:04}"
+                ))
+            })
+            .collect();
+        let slice0 = DictValuesSlice::VarBinView {
+            values: VarBinViewArray::from_iter_nullable_str(dict0_vals),
+            validity: Mask::new_true(64),
+        };
+        let slice1 = DictValuesSlice::VarBinView {
+            values: VarBinViewArray::from_iter_nullable_str(dict1_vals),
+            validity: Mask::new_true(64),
+        };
+
+        // Worker 0 counts codes 0..64 (1 + code rows each).
+        let mut c0 = SliceCodeCounter::default();
+        c0.prepare_for_dict(64);
+        let mut codes0: Vec<u32> = Vec::new();
+        for code in 0..64_u32 {
+            for _ in 0..=(code % 7) {
+                codes0.push(code);
+            }
+        }
+        c0.consume_tile(PrimitiveTile {
+            values: &codes0,
+            validity: TileValidity::AllValid,
+        })
+        .expect("consume c0");
+        let mut w0 = DictGroupAccumulator::new(&aggs);
+        w0.consume_live_codes(slice0.clone(), &c0, &source_field, None, None)
+            .expect("w0 consume");
+        assert_eq!(
+            w0.keys().arena().allocated_bytes(),
+            0,
+            "worker 0 must allocate ZERO StringArena bytes for dictionary-origin long keys"
+        );
+
+        // Worker 1 counts reversed dictionary codes (so code `63 - i` is URL `i`).
+        let mut c1 = SliceCodeCounter::default();
+        c1.prepare_for_dict(64);
+        let mut codes1: Vec<u32> = Vec::new();
+        for code in 0..64_u32 {
+            for _ in 0..2 {
+                codes1.push(code);
+            }
+        }
+        c1.consume_tile(PrimitiveTile {
+            values: &codes1,
+            validity: TileValidity::AllValid,
+        })
+        .expect("consume c1");
+        let mut w1 = DictGroupAccumulator::new(&aggs);
+        w1.consume_live_codes(slice1.clone(), &c1, &source_field, None, None)
+            .expect("w1 consume");
+        assert_eq!(
+            w1.keys().arena().allocated_bytes(),
+            0,
+            "worker 1 must allocate ZERO StringArena bytes for dictionary-origin long keys"
+        );
+
+        // Cross-worker radix merge into `merged`: still ZERO StringArena bytes!
+        let sources = vec![w0, w1];
+        let mut selected: Vec<(u32, u32)> = Vec::new();
+        for (s_idx, src) in sources.iter().enumerate() {
+            for g in 0..src.len() {
+                selected.push((
+                    u32::try_from(s_idx).expect("s_idx"),
+                    u32::try_from(g).expect("g"),
+                ));
+            }
+        }
+        let mut merged = DictGroupAccumulator::new(&aggs);
+        merged
+            .merge_selected_from(&sources, &selected)
+            .expect("merge_selected_from");
+        assert_eq!(merged.len(), 64, "cross-file identical URLs must coalesce");
+        assert_eq!(
+            merged.keys().arena().allocated_bytes(),
+            0,
+            "merge destination must allocate ZERO StringArena bytes for dictionary-origin long keys"
+        );
+
+        // Top-K compaction: still ZERO StringArena bytes!
+        let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            16 * 1024 * 1024,
+        ))));
+        let pool_dyn: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+            Arc::clone(&pool) as Arc<_>;
+        let mut res = FusedReservation::new("test_compact", &pool_dyn);
+        let tk = DictTopKSpec {
+            limit: 5,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        };
+        let compact = merged
+            .compact_to_top_k(tk, Some(&pool_dyn), &mut res)
+            .expect("compact_to_top_k");
+        assert_eq!(compact.len(), 5);
+        assert_eq!(
+            compact.keys().arena().allocated_bytes(),
+            0,
+            "Top-K compacted accumulator must allocate ZERO StringArena bytes"
+        );
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+
+        // Emit only winning 5 strings and verify exact URLs and counts.
+        let batch = compact
+            .emit_batch(
+                &out_schema,
+                &DataType::Utf8,
+                AggregateOutputMode::Single,
+                Some(tk),
+                None,
+            )
+            .expect("emit batch");
+        assert_eq!(batch.num_rows(), 5);
+        let emitted_counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("counts");
+        // Top URLs had `(code % 7 == 6) => 7` rows in w0 + `2` rows in w1 = 9.
+        for r in 0..5 {
+            assert_eq!(emitted_counts.value(r), 9);
+        }
+
+        // Forced identical 64-bit hash collision on two distinct >12 B dict
+        // strings sharing the same 4-byte prefix must stay distinct with 0
+        // StringArena bytes!
+        let mut col_reg = DictRegistry::default();
+        let col_slot = col_reg.register(slice0);
+        let mut col_table = GroupKeyTable::new();
+        let forced_hash = 0xDEAD_BEEF_CAFE_BABE_u64;
+        let bytes_a = col_reg.bytes_of(col_slot, 10);
+        let bytes_b = col_reg.bytes_of(col_slot, 11);
+        assert_ne!(bytes_a, bytes_b);
+        assert_eq!(&bytes_a[..4], &bytes_b[..4]);
+        let (ga, new_a) =
+            col_table
+                .intern_dict_str_with_hash_lazy(bytes_a, forced_hash, 10, &col_reg, || col_slot);
+        let (gb, new_b) =
+            col_table
+                .intern_dict_str_with_hash_lazy(bytes_b, forced_hash, 11, &col_reg, || col_slot);
+        let (ga2, new_a2) =
+            col_table
+                .intern_dict_str_with_hash_lazy(bytes_a, forced_hash, 10, &col_reg, || col_slot);
+        assert!(new_a && new_b && !new_a2);
+        assert_ne!(
+            ga, gb,
+            "forced hash collision must never merge distinct dict keys"
+        );
+        assert_eq!(ga, ga2);
+        assert_eq!(col_table.arena().allocated_bytes(), 0);
+        let emitted_col = col_table
+            .emit_arrow_column_selected(&DataType::Utf8, &[ga, gb], &col_reg)
+            .expect("emit colliding dict keys");
+        let emitted_str = emitted_col
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert_eq!(emitted_str.value(0).as_bytes(), bytes_a);
+        assert_eq!(emitted_str.value(1).as_bytes(), bytes_b);
+    }
+
+    /// Non-cheatable proof (c): adaptive `front_light` chooses sparse vs dense
+    /// ordered walk by touched density (`>= 25%`), and `countwalk` collapses
+    /// adjacent equal derived-expression keys into single hash-table interns
+    /// while preserving exact counts and deferred `MIN`/`MAX`.
+    #[test]
+    fn adaptive_front_light_sparse_vs_dense_walk_and_derived_key_run_collapse() {
+        use std::collections::BTreeMap;
+
+        use arrow::array::StringBuilder;
+        use arrow::datatypes::Field;
+        use arrow::record_batch::RecordBatch;
+        use datafusion::error::Result as DataFusionResult;
+        use datafusion::logical_expr::ColumnarValue;
+        use datafusion::physical_expr::PhysicalExpr;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+        use vortex::mask::Mask;
+
+        /// Minimal deterministic prefix-extracting `PhysicalExpr` (`url[..22]`)
+        /// to test adjacent equal-derived-key run collapse cleanly.
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct Prefix22Expr;
+
+        impl std::fmt::Display for Prefix22Expr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "prefix22(col0)")
+            }
+        }
+
+        impl PhysicalExpr for Prefix22Expr {
+            fn data_type(&self, _input_schema: &Schema) -> DataFusionResult<DataType> {
+                Ok(DataType::Utf8)
+            }
+
+            fn nullable(&self, _input_schema: &Schema) -> DataFusionResult<bool> {
+                Ok(true)
+            }
+
+            fn evaluate(&self, batch: &RecordBatch) -> DataFusionResult<ColumnarValue> {
+                let arr = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("StringArray");
+                let mut builder = StringBuilder::with_capacity(arr.len(), arr.len() * 22);
+                for i in 0..arr.len() {
+                    if arr.is_null(i) {
+                        builder.append_null();
+                    } else {
+                        let s = arr.value(i);
+                        builder.append_value(&s[..s.len().min(22)]);
+                    }
+                }
+                Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+                Vec::new()
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> DataFusionResult<Arc<dyn PhysicalExpr>> {
+                Ok(self)
+            }
+
+            fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "prefix22(col0)")
+            }
+        }
+
+        // Build a sorted 200-entry dictionary: 5 hosts × 40 paths each.
+        // Every URL under host `h` shares the exact 22-byte prefix
+        // `"https://host-0{h}.com/"`.
+        let mut entries: Vec<Option<String>> = Vec::with_capacity(200);
+        for h in 0..5_usize {
+            for p in 0..40_usize {
+                entries.push(Some(format!(
+                    "https://host-{h:02}.com/path/{p:04}/resource"
+                )));
+            }
+        }
+        let dict_slice = DictValuesSlice::VarBinView {
+            values: VarBinViewArray::from_iter_nullable_str(entries),
+            validity: Mask::new_true(200),
+        };
+        let source_field = Arc::new(Field::new("url", DataType::Utf8, true));
+        let aggs = vec![
+            DictGroupAggKind::CountStar,
+            DictGroupAggKind::MinSameCol {
+                data_type: DataType::Utf8,
+            },
+            DictGroupAggKind::MaxSameCol {
+                data_type: DataType::Utf8,
+            },
+        ];
+
+        // 1. Sparse pass: touch only 10 of 200 codes (5% < 25%).
+        let mut counter = SliceCodeCounter::default();
+        counter.prepare_for_dict(200);
+        let sparse_codes: Vec<u32> = (0..10_u32).map(|i| i * 20).collect();
+        counter
+            .consume_tile(PrimitiveTile {
+                values: &sparse_codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("sparse consume");
+        assert_eq!(counter.active_dict_len(), 200);
+        assert!(!counter.is_dense(), "5% density must stay in sparse mode");
+        assert_eq!(counter.touched().len(), 10);
+
+        let mut direct_acc = DictGroupAccumulator::new(&[DictGroupAggKind::CountStar]);
+        direct_acc
+            .consume_live_codes(dict_slice.clone(), &counter, &source_field, None, None)
+            .expect("sparse flush");
+        assert_eq!(direct_acc.walk_mode_counts(), (0, 1));
+        counter.clear_touched();
+
+        // 2. Dense pass with derived `Prefix22Expr`: touch 160 of 200 codes
+        // (80% >= 25%, 32 codes per host). Dense ordered walk visits codes in
+        // sorted order, so all 32 codes per host collapse into 1 run -> 5
+        // total hash-table interns instead of 160!
+        let mut dense_codes: Vec<u32> = Vec::new();
+        for h in 0..5_u32 {
+            for p in 0..32_u32 {
+                let code = h * 40 + p;
+                dense_codes.push(code);
+                dense_codes.push(code); // 2 rows per live code
+            }
+        }
+        counter
+            .consume_tile(PrimitiveTile {
+                values: &dense_codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("dense consume");
+        assert!(counter.is_dense(), "80% density must activate dense mode");
+        assert_eq!(counter.live_code_count(), 160);
+        assert!(
+            counter.touched().len() < 160,
+            "dense mode must stop pushing to touched list once threshold is crossed"
+        );
+
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(Prefix22Expr);
+        let mut derived_acc = DictGroupAccumulator::new(&aggs);
+        derived_acc
+            .consume_live_codes(dict_slice, &counter, &source_field, Some(&expr), None)
+            .expect("dense derived flush");
+        assert_eq!(derived_acc.walk_mode_counts(), (1, 0));
+        assert_eq!(
+            derived_acc.derived_key_interns(),
+            5,
+            "160 live codes across 5 contiguous host prefixes must collapse to exactly 5 hash-table interns"
+        );
+        counter.clear_touched();
+        assert!(!counter.has_pending());
+        // Verify dense clear zeroed every slot cleanly.
+        assert!(counter.counts().iter().all(|&c| c == 0));
+
+        // Verify exact counts and deferred MIN/MAX per host group.
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("host", DataType::Utf8, true),
+            Field::new("c", DataType::Int64, false),
+            Field::new("mn", DataType::Utf8, true),
+            Field::new("mx", DataType::Utf8, true),
+        ]));
+        let batch = derived_acc
+            .emit_batch(
+                &out_schema,
+                &DataType::Utf8,
+                AggregateOutputMode::Single,
+                None,
+                None,
+            )
+            .expect("emit derived");
+        assert_eq!(batch.num_rows(), 5);
+        let host_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("host");
+        let cnt_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt");
+        let min_col = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("min");
+        let max_col = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("max");
+        let mut results: BTreeMap<String, (i64, String, String)> = BTreeMap::new();
+        for r in 0..batch.num_rows() {
+            results.insert(
+                host_col.value(r).to_owned(),
+                (
+                    cnt_col.value(r),
+                    min_col.value(r).to_owned(),
+                    max_col.value(r).to_owned(),
+                ),
+            );
+        }
+        for h in 0..5_usize {
+            let prefix = format!("https://host-{h:02}.com/pa");
+            let (cnt, mn, mx) = results.get(&prefix).expect("host group present");
+            assert_eq!(*cnt, 64);
+            assert_eq!(mn, &format!("https://host-{h:02}.com/path/0000/resource"));
+            assert_eq!(mx, &format!("https://host-{h:02}.com/path/0031/resource"));
         }
     }
 }

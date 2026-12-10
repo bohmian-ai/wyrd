@@ -10900,6 +10900,119 @@ mod tests {
         );
     }
 
+    /// Zero-allocation [`MemoryPool`] wrapper recording exact `try_grow`
+    /// success/failure parameters so pre-admission proofs verify the exact
+    /// requested byte count, existing reservation size, and live pool state
+    /// without instrumenting production code.
+    struct PreAdmissionAuditPool {
+        /// Underlying greedy memory pool enforcing the tight cap.
+        inner: GreedyMemoryPool,
+        /// Number of successful `grow`/`try_grow` calls observed.
+        grow_calls: AtomicUsize,
+        /// Peak live reserved bytes observed across all successful grows.
+        peak_reserved: AtomicUsize,
+        /// Total number of failed `try_grow` attempts.
+        failed_try_grows: AtomicUsize,
+        /// Existing reservation size on the first failed `try_grow`.
+        first_failed_existing: AtomicUsize,
+        /// Additional bytes requested on the first failed `try_grow`.
+        first_failed_additional: AtomicUsize,
+        /// Total pool reserved bytes at the moment of the first failed `try_grow`.
+        first_failed_pool_reserved: AtomicUsize,
+    }
+
+    impl PreAdmissionAuditPool {
+        /// Creates a new audit pool backed by a [`GreedyMemoryPool`] of `cap` bytes.
+        fn new(cap: usize) -> Self {
+            Self {
+                inner: GreedyMemoryPool::new(cap),
+                grow_calls: AtomicUsize::new(0),
+                peak_reserved: AtomicUsize::new(0),
+                failed_try_grows: AtomicUsize::new(0),
+                first_failed_existing: AtomicUsize::new(usize::MAX),
+                first_failed_additional: AtomicUsize::new(0),
+                first_failed_pool_reserved: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl std::fmt::Debug for PreAdmissionAuditPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("PreAdmissionAuditPool")
+                .field("reserved", &self.inner.reserved())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl std::fmt::Display for PreAdmissionAuditPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PreAdmissionAuditPool(inner={})", self.inner)
+        }
+    }
+
+    impl MemoryPool for PreAdmissionAuditPool {
+        fn name(&self) -> &'static str {
+            "PreAdmissionAuditPool"
+        }
+
+        fn grow(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) {
+            self.inner.grow(reservation, additional);
+            self.grow_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            self.peak_reserved
+                .fetch_max(self.inner.reserved(), AtomicOrdering::SeqCst);
+        }
+
+        fn shrink(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            shrink: usize,
+        ) {
+            self.inner.shrink(reservation, shrink);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) -> DataFusionResult<()> {
+            match self.inner.try_grow(reservation, additional) {
+                Ok(()) => {
+                    self.grow_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    self.peak_reserved
+                        .fetch_max(self.inner.reserved(), AtomicOrdering::SeqCst);
+                    Ok(())
+                }
+                Err(err) => {
+                    if self.failed_try_grows.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                        self.first_failed_existing
+                            .store(reservation.size(), AtomicOrdering::SeqCst);
+                        self.first_failed_additional
+                            .store(additional, AtomicOrdering::SeqCst);
+                        self.first_failed_pool_reserved
+                            .store(self.inner.reserved(), AtomicOrdering::SeqCst);
+                    }
+                    Err(err)
+                }
+            }
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+
+        fn register(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+            self.inner.register(consumer);
+        }
+
+        fn unregister(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+            self.inner.unregister(consumer);
+        }
+    }
+
     /// Verifies that [`combine_pass1_bytes_owners`] pre-admits slab-accurate
     /// arena bytes via [`StringArena::estimate_fresh_slab_bytes`] BEFORE
     /// allocating `combined_arena` and reconciles against
@@ -10961,7 +11074,8 @@ mod tests {
         // `owners + 1,200 KiB` (+256 KiB headroom) and strictly below
         // `owners + 2 MiB` so raw-payload accounting would have let the
         // allocation proceed over budget while slab-accurate pre-admission
-        // rejects BEFORE allocating `combined_arena`.
+        // rejects BEFORE allocating `combined_arena` or reaching
+        // `FlatBytesAdmitSet::try_from_owned_keys`.
         let raw_combined_payload = 2 * 600 * 1024;
         let per_owner_approx = 600 * 1024 + size_of::<Vec<u8>>() + size_of::<HashedStringKey>();
         let tight_cap = (2 * per_owner_approx) + raw_combined_payload + (256 * 1024);
@@ -10969,10 +11083,46 @@ mod tests {
             tight_cap < (2 * per_owner_approx) + (2 * STRING_ARENA_SLAB_BYTES),
             "tight pool cap ({tight_cap}) must sit below owners + 2 MiB slab requirement"
         );
-        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_cap));
+        let expected_combined_est_bytes = (2 * size_of::<HashedStringKey>()).saturating_add(
+            StringArena::estimate_fresh_slab_bytes(raw_combined_payload, 2, 600 * 1024, 0, 0),
+        );
+        assert!(
+            expected_combined_est_bytes >= 2 * STRING_ARENA_SLAB_BYTES,
+            "slab-accurate estimate ({expected_combined_est_bytes}) must cover at least two 1 MiB slabs"
+        );
+
+        let tight_audit = Arc::new(PreAdmissionAuditPool::new(tight_cap));
+        let tight_pool: Arc<dyn MemoryPool> = tight_audit.clone();
         let tight_owners = vec![make_owner(b'a', &tight_pool), make_owner(b'b', &tight_pool)];
-        let Err(err) = combine_pass1_bytes_owners(tight_owners, &admission_spec, &tight_pool, None)
-        else {
+        let owners_reserved = tight_pool.reserved();
+
+        // Baseline allocation count of a pure pre-admission refusal under the
+        // exact same pool capacity and live owner reservation (creating one
+        // reservation + failing `sync_exact` with zero arena/key allocations).
+        let baseline_pool: Arc<dyn MemoryPool> = Arc::new(PreAdmissionAuditPool::new(tight_cap));
+        let mut baseline_owners_res = FusedReservation::new("baseline_owners", &baseline_pool);
+        baseline_owners_res
+            .sync_exact(owners_reserved)
+            .expect("baseline owner reservation");
+        let (baseline_res, baseline_refusal_allocs) =
+            crate::oracle::fused::test_support::count_thread_allocations(|| {
+                let mut res =
+                    FusedReservation::new("FusedTwoPassTopK::pass1_admit", &baseline_pool);
+                res.sync_exact(expected_combined_est_bytes)
+            });
+        drop(baseline_owners_res);
+        assert!(
+            matches!(baseline_res, Err(DataFusionError::ResourcesExhausted(_))),
+            "baseline pre-admission probe must refuse"
+        );
+
+        let grows_before = tight_audit.grow_calls.load(AtomicOrdering::SeqCst);
+        let peak_before = tight_audit.peak_reserved.load(AtomicOrdering::SeqCst);
+        let (combine_res, refused_allocs) =
+            crate::oracle::fused::test_support::count_thread_allocations(|| {
+                combine_pass1_bytes_owners(tight_owners, &admission_spec, &tight_pool, None)
+            });
+        let Err(err) = combine_res else {
             panic!("tight pool below 2 MiB slab requirement must reject before allocation");
         };
         assert!(
@@ -10980,19 +11130,71 @@ mod tests {
             "expected ResourcesExhausted from slab-accurate pre-admission, got {err:?}"
         );
         assert_eq!(
+            refused_allocs, baseline_refusal_allocs,
+            "refused combine_pass1_bytes_owners must perform zero arena/key allocations \
+             beyond the reservation refusal baseline (got {refused_allocs}, baseline {baseline_refusal_allocs})"
+        );
+        assert_eq!(
+            tight_audit.failed_try_grows.load(AtomicOrdering::SeqCst),
+            1,
+            "expected exactly one failed try_grow during combine_pass1_bytes_owners"
+        );
+        assert_eq!(
+            tight_audit
+                .first_failed_existing
+                .load(AtomicOrdering::SeqCst),
+            0,
+            "refused try_grow must originate from combine_pass1_bytes_owners pre-admission \
+             (0 bytes already reserved), not downstream FlatBytesAdmitSet::try_from_owned_keys"
+        );
+        assert_eq!(
+            tight_audit
+                .first_failed_additional
+                .load(AtomicOrdering::SeqCst),
+            expected_combined_est_bytes,
+            "refused try_grow must request exact slab-accurate combined bytes, not raw payload"
+        );
+        assert_eq!(
+            tight_audit
+                .first_failed_pool_reserved
+                .load(AtomicOrdering::SeqCst),
+            owners_reserved,
+            "owners must still be live when pre-admission refuses (before drop(owners) / admit-set handoff)"
+        );
+        assert_eq!(
+            tight_audit.grow_calls.load(AtomicOrdering::SeqCst),
+            grows_before,
+            "refused combine_pass1_bytes_owners must not succeed on any intermediate pool growth"
+        );
+        assert_eq!(
+            tight_audit.peak_reserved.load(AtomicOrdering::SeqCst),
+            peak_before,
+            "refused combine_pass1_bytes_owners must not raise peak reserved above initial owners"
+        );
+        assert_eq!(
             tight_pool.reserved(),
             0,
             "failed combine_pass1_bytes_owners must settle pool to 0"
         );
 
-        // Generous pool succeeds, accounts for the full two 1 MiB slabs in the
-        // resulting `FlatBytesAdmitSet`, and settles to 0 on drop.
+        // Generous pool succeeds, performs real arena/key allocations above the
+        // refusal baseline (proving allocation-count non-vacuity), accounts for
+        // the full two 1 MiB slabs in the resulting `FlatBytesAdmitSet`, and
+        // settles to 0 on drop.
         let ok_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
         let ok_owners = vec![make_owner(b'a', &ok_pool), make_owner(b'b', &ok_pool)];
-        let Ok(admit_set) = combine_pass1_bytes_owners(ok_owners, &admission_spec, &ok_pool, None)
-        else {
+        let (ok_res, ok_allocs) =
+            crate::oracle::fused::test_support::count_thread_allocations(|| {
+                combine_pass1_bytes_owners(ok_owners, &admission_spec, &ok_pool, None)
+            });
+        let Ok(admit_set) = ok_res else {
             panic!("generous pool must combine 2 x 600 KiB owners");
         };
+        assert!(
+            ok_allocs > baseline_refusal_allocs,
+            "generous combine_pass1_bytes_owners must observe real arena/key allocations \
+             above refusal baseline (got {ok_allocs}, baseline {baseline_refusal_allocs})"
+        );
         assert_eq!(admit_set.admitted_key_count(), 2);
         assert!(
             ok_pool.reserved() >= 2 * STRING_ARENA_SLAB_BYTES,

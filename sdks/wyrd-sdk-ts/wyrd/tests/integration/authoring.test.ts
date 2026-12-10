@@ -936,3 +936,74 @@ test("author_in_code_example_declares_verifies_and_writes", async ({ server }) =
   expect(new Set(rows.map(({ subject_card_uid }) => subject_card_uid))).toEqual(new Set([agentUid]));
   expect(new Set(rows.map(({ run_id }) => run_id)).size, "each answer has its own Run").toBe(4);
 });
+
+test("agent_run_config_context_budget_round_trips_through_server", async ({ cards }) => {
+  const prompt = Prompt.openaiChat("gpt-4o-mini", { messages: ["Review {{item}}"] });
+
+  const defaultReceipt = await cards.declare(
+    new Agent("context-budget-default", {
+      version: "1.0.0",
+      prompt,
+      execution_route: { kind: "native" },
+    }),
+  );
+  const defaultSpec = await persisted(cards, defaultReceipt, "context-budget-default");
+  expect("run_config" in defaultSpec, "omitted run_config stays omitted on server readback").toBe(false);
+
+  const stopReceipt = await cards.declare(
+    new Agent("context-budget-stop", {
+      version: "1.0.0",
+      prompt,
+      execution_route: { kind: "native" },
+    }).runConfig({
+      max_context_tokens: 64_000,
+      context_overflow: "stop",
+      compact_at_percent: 80,
+    }),
+  );
+  const stopSpec = await persisted(cards, stopReceipt, "context-budget-stop");
+  expect(stopSpec.run_config, "overridden stop run_config reads back verbatim").toEqual({
+    max_context_tokens: 64_000,
+    context_overflow: "stop",
+    compact_at_percent: 80,
+  });
+
+  const compactReceipt = await cards.declare(
+    new Agent("context-budget-compact", {
+      version: "1.0.0",
+      prompt,
+      execution_route: { kind: "native" },
+    }).runConfig({
+      max_context_tokens: 128_000,
+      context_overflow: "compact",
+      compact_at_percent: 75,
+    }),
+  );
+  const compactSpec = await persisted(cards, compactReceipt, "context-budget-compact");
+  expect(compactSpec.run_config, "overridden compact run_config reads back verbatim").toEqual({
+    max_context_tokens: 128_000,
+    context_overflow: "compact",
+    compact_at_percent: 75,
+  });
+
+  const invalidCases = [
+    ["context-budget-invalid-max", { max_context_tokens: 0 }],
+    ["context-budget-invalid-percent-zero", { compact_at_percent: 0 }],
+    ["context-budget-invalid-percent-high", { compact_at_percent: 101 }],
+    ["context-budget-invalid-overflow", { context_overflow: "truncate" as never }],
+  ] as const;
+
+  for (const [name, invalidConfig] of invalidCases) {
+    const broken = new Agent(name, {
+      version: "1.0.0",
+      prompt,
+      execution_route: { kind: "native" },
+    }).runConfig(invalidConfig);
+    const refused = await cards.declare(broken).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(refused, `${name} is rejected`).toBeInstanceOf(WyrdError);
+    expect((refused as WyrdError).code, `${name} fails validation cleanly`).toBe("WYRD_LOADER_400_INVALID_ENVELOPE");
+  }
+});

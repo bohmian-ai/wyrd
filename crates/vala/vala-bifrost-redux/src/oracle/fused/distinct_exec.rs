@@ -50,8 +50,8 @@ use crate::oracle::vortex_engine::morsel::MorselScheduler;
 use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
 
 use super::distinct::{
-    DistinctTopKSpec, FUSED_DISTINCT_RIDER_ROWS_METRIC, FusedDistinctAggregator, FusedDistinctSpec,
-    TileColumn, merge_workers_parallel,
+    CancelOnDropGuard, DistinctTopKSpec, FUSED_DISTINCT_RIDER_ROWS_METRIC, FusedDistinctAggregator,
+    FusedDistinctSpec, TileColumn, merge_workers_parallel,
 };
 use super::memory::FusedReservation;
 use super::scan::MIN_SCRATCH_RESERVATION_BYTES;
@@ -597,6 +597,7 @@ async fn execute_distinct_riders_scan(
             Some(parent) => parent.child_token(),
             None => CancellationToken::new(),
         };
+        let _cancel_on_drop = CancelOnDropGuard(invocation_cancel.clone());
         let mut join_set: tokio::task::JoinSet<DataFusionResult<FusedDistinctAggregator>> =
             tokio::task::JoinSet::new();
 
@@ -2826,58 +2827,73 @@ mod tests {
             "in-flight cancellation must settle memory pool to 0"
         );
 
-        // --- Part 2: Live boundary OOM under fused Top-K settles to 0 ---
+        // --- Part 2: Live boundary OOM under fused Top-K with proven concurrent overlap ---
         let baseline_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
         let baseline_tracker = Arc::new(PeakTrackingPool::new(baseline_inner));
         let baseline_pool: Arc<dyn MemoryPool> = baseline_tracker.clone();
-        let run_topk_with_pool = |pool: Arc<dyn MemoryPool>| {
-            let store = Arc::clone(&raw_store);
-            let schema = Arc::clone(&schema);
-            let session = session.clone();
-            async move {
-                let rt = RuntimeEnvBuilder::new()
-                    .with_memory_pool(Arc::clone(&pool))
-                    .build_arc()
-                    .expect("rt");
-                rt.register_object_store(&Url::parse("memory://live-oom/").expect("url"), store);
-                let ctx = SessionContext::new_with_config_rt(
-                    SessionConfig::new().with_target_partitions(2),
-                    rt,
-                );
-                let table = Arc::new(
-                    ListingTable::try_new(
-                        ListingTableConfig::new(
-                            ListingTableUrl::parse("memory://live-oom/live_cancel/").expect("url"),
-                        )
-                        .with_listing_options(
-                            ListingOptions::new(Arc::new(VortexFormat::new(session)))
-                                .with_file_extension(".vortex"),
-                        )
-                        .with_schema(schema),
-                    )
-                    .expect("table"),
-                );
-                ctx.register_table("t", table).expect("register");
-                let plan = ctx
-                    .sql("SELECT grp, COUNT(DISTINCT uid), SUM(val) FROM t GROUP BY grp")
-                    .await
-                    .expect("sql")
-                    .create_physical_plan()
-                    .await
-                    .expect("plan");
-                let fused = fuse_vortex_plans(plan);
-                let exec: Arc<dyn ExecutionPlan> = Arc::new(
-                    find_fused_distinct(&fused)
-                        .expect("FusedDistinctRidersExec")
-                        .with_top_k_cloned(Some(tk)),
-                );
-                collect(exec, ctx.task_ctx()).await
-            }
-        };
 
-        let ok_batches = run_topk_with_pool(Arc::clone(&baseline_pool))
+        let oom_plan_rt = RuntimeEnvBuilder::new().build_arc().expect("oom plan rt");
+        oom_plan_rt.register_object_store(
+            &Url::parse("memory://live-oom/").expect("url"),
+            Arc::clone(&raw_store),
+        );
+        let oom_plan_ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            oom_plan_rt,
+        );
+        let oom_table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(
+                    ListingTableUrl::parse("memory://live-oom/live_cancel/").expect("url"),
+                )
+                .with_listing_options(
+                    ListingOptions::new(Arc::new(VortexFormat::new(session)))
+                        .with_file_extension(".vortex"),
+                )
+                .with_schema(schema),
+            )
+            .expect("table"),
+        );
+        oom_plan_ctx
+            .register_table("t", oom_table)
+            .expect("register");
+        let oom_plan = oom_plan_ctx
+            .sql("SELECT grp, COUNT(DISTINCT uid), SUM(val) FROM t GROUP BY grp")
             .await
-            .expect("baseline top-k run");
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let oom_fused = fuse_vortex_plans(oom_plan);
+        let oom_exec_template = find_fused_distinct(&oom_fused)
+            .expect("FusedDistinctRidersExec")
+            .with_top_k_cloned(Some(tk));
+
+        let run_topk_with_store_and_pool =
+            |store: Arc<dyn ObjectStore>, pool: Arc<dyn MemoryPool>| {
+                let exec: Arc<dyn ExecutionPlan> =
+                    Arc::new(oom_exec_template.with_top_k_cloned(Some(tk)));
+                async move {
+                    let rt = RuntimeEnvBuilder::new()
+                        .with_memory_pool(pool)
+                        .build_arc()
+                        .expect("rt");
+                    rt.register_object_store(
+                        &Url::parse("memory://live-oom/").expect("url"),
+                        store,
+                    );
+                    let ctx = SessionContext::new_with_config_rt(
+                        SessionConfig::new().with_target_partitions(2),
+                        rt,
+                    );
+                    collect(exec, ctx.task_ctx()).await
+                }
+            };
+
+        let ok_batches =
+            run_topk_with_store_and_pool(Arc::clone(&raw_store), Arc::clone(&baseline_pool))
+                .await
+                .expect("baseline top-k run");
         assert_eq!(ok_batches[0].num_rows(), 10);
         assert_eq!(baseline_pool.reserved(), 0);
         let peak = baseline_tracker.peak_reserved();
@@ -2886,14 +2902,40 @@ mod tests {
             "expected non-trivial peak reservation, got {peak}"
         );
 
-        // Cap pool at peak / 4 to force live ResourcesExhausted mid-execution.
-        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(peak / 4));
-        let err = run_topk_with_pool(Arc::clone(&tight_pool))
-            .await
-            .expect_err("tight pool must trigger ResourcesExhausted");
+        // Wire ControlledObjectStore(overlap_barrier = 2) with a boundary pool
+        // (`peak * 3 / 4`) sized so both workers pass initial scratch admission
+        // and genuinely overlap inside I/O before hitting live ResourcesExhausted
+        // on dynamic growth / merge.
+        let oom_controlled = Arc::new(ControlledObjectStore::with_overlap_barrier(
+            Arc::clone(&raw_store),
+            2,
+        ));
+        let tight_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new((peak * 3) / 4));
+        let oom_tracker = Arc::new(PeakTrackingPool::new(tight_inner));
+        let tight_pool: Arc<dyn MemoryPool> = oom_tracker.clone();
+        let err = run_topk_with_store_and_pool(
+            Arc::clone(&oom_controlled) as Arc<dyn ObjectStore>,
+            Arc::clone(&tight_pool),
+        )
+        .await
+        .expect_err("tight pool must trigger ResourcesExhausted");
         assert!(
             matches!(err, DataFusionError::ResourcesExhausted(_)),
             "expected ResourcesExhausted, got {err:?}"
+        );
+        assert!(
+            oom_controlled.peak_active() >= 2,
+            "live OOM must occur after >= 2 workers genuinely overlapped in I/O (got {})",
+            oom_controlled.peak_active()
+        );
+        assert!(
+            oom_tracker.peak_reserved() > 0,
+            "workers must have held live reservations before OOM"
+        );
+        assert_eq!(
+            oom_controlled.current_active(),
+            0,
+            "live OOM must drain all active store reads to 0"
         );
         assert_eq!(
             tight_pool.reserved(),

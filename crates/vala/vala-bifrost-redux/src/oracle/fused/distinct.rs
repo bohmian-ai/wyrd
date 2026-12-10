@@ -5107,6 +5107,17 @@ fn into_fused_merged_group<K: MergeGroupKey + Into<FusedGroupKey>>(
     }
 }
 
+/// RAII guard that cancels an execution-local [`CancellationToken`] on drop
+/// (including when a caller drops a streaming future early) so spawned async
+/// and `spawn_blocking` workers stop promptly and settle reservations to 0.
+pub(super) struct CancelOnDropGuard(pub(super) CancellationToken);
+
+impl Drop for CancelOnDropGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Runs single-worker grouped radix merge across all `NUM_PARTITIONS`
 /// partitions, optionally folding completed partitions into a bounded
 /// [`BoundedTopKHeap`] (`limit + offset`) and dropping each full partition
@@ -5165,9 +5176,7 @@ fn run_single_grouped_merge<K: MergeGroupKey>(
             let rider_chunks = if rc.is_empty() { Vec::new() } else { vec![rc] };
             let merged = merge_partition(rider_chunks, dc, &ctx)?;
             let (p_groups, reservations) = merged.into_parts();
-            for g in p_groups {
-                topk_heap.offer(g);
-            }
+            topk_heap.try_offer_all(p_groups, &mut topk_res, 0, None)?;
             topk_res.sync_exact(topk_heap.allocated_bytes())?;
             drop(reservations);
         }
@@ -5575,6 +5584,9 @@ where
         Some(parent) => parent.child_token(),
         None => CancellationToken::new(),
     };
+    // Dropping this future (early stream cancellation) immediately cancels
+    // `child_cancel` so `spawn_blocking` workers stop on their next poll.
+    let _cancel_on_drop = CancelOnDropGuard(child_cancel.clone());
     let mut join_set: tokio::task::JoinSet<DataFusionResult<Out>> = tokio::task::JoinSet::new();
 
     for _ in 0..num_merge_workers {
@@ -5728,9 +5740,7 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
                 let merged = merge_partition(rc, dc, &ctx)?;
                 let (p_groups, reservations) = merged.into_parts();
                 if let (Some(heap), Some(res)) = (&mut topk_heap, &mut topk_res) {
-                    for g in p_groups {
-                        heap.offer(g);
-                    }
+                    heap.try_offer_all(p_groups, res, 0, Some(&cancel_c))?;
                     // Sync bounded Top-K reservation BEFORE dropping full partition reservation.
                     res.sync_exact(heap.allocated_bytes())?;
                     drop(reservations);
@@ -5740,6 +5750,9 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
                 }
             }
             if let (Some(heap), Some(mut res)) = (topk_heap, topk_res) {
+                if cancel_c.is_cancelled() {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
                 let kept = heap.into_sorted_groups();
                 res.sync_exact(merged_groups_bytes(&kept))?;
                 return Ok((kept, vec![res]));
@@ -5755,10 +5768,11 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
         let mut final_heap = BoundedTopKHeap::new(tk, &arena);
         let mut worker_reservations: Vec<TrackedReservation> = Vec::new();
         for (lg, lr) in worker_outputs {
-            for g in lg {
-                final_heap.offer(g);
-            }
+            final_heap.try_offer_all(lg, &mut final_res, 0, cancel)?;
             worker_reservations.extend(lr);
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
         let winning = final_heap.into_final_groups();
         final_res.sync_exact(merged_groups_bytes(&winning))?;

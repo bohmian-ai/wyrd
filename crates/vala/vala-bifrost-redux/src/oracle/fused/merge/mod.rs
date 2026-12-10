@@ -51,6 +51,12 @@ pub(crate) const MERGE_SUB_BUCKETS_WIDE: usize = 32;
 /// Bit shift past ingest's `NUM_PARTITIONS` radix bits (`log2(32) = 5`).
 pub(crate) const MERGE_RADIX_SHIFT: u32 = NUM_PARTITIONS.trailing_zeros();
 
+/// Maximum recursive radix split depth beyond the initial 32-way ingest
+/// partition (`64^4 = 16,777,216` sub-buckets per partition), bounding
+/// recursion on skewed/single-key partitions while keeping every uniform
+/// [`table::MergeTable`] L2-resident.
+const MAX_RADIX_SPLIT_DEPTH: u8 = 4;
+
 /// Fixed seed shared across hashers so identical keys always route to the same
 /// radix partition and sub-bucket.
 pub(crate) const BYTE_HASHER_SEED: u64 = 0x517c_c1b7_2722_0a95;
@@ -155,8 +161,12 @@ impl TrackedReservation {
         self.reserved
     }
 
-    /// Syncs `current_bytes` against the pool on the first non-zero allocation
-    /// or whenever the delta reaches [`MEMORY_SYNC_GRANULARITY`].
+    /// Admits any positive growth above [`Self::reserved`] immediately against
+    /// the memory pool, and shrinks when freed bytes reach
+    /// [`MEMORY_SYNC_GRANULARITY`].
+    ///
+    /// Positive growth is never deferred so retained operator state cannot
+    /// exceed admitted memory before reconciliation.
     ///
     /// # Errors
     ///
@@ -165,10 +175,8 @@ impl TrackedReservation {
     pub(crate) fn sync(&mut self, current_bytes: usize) -> DataFusionResult<()> {
         if current_bytes > self.reserved {
             let delta = current_bytes - self.reserved;
-            if self.reserved == 0 || delta >= MEMORY_SYNC_GRANULARITY {
-                self.reservation.try_grow(delta)?;
-                self.reserved = current_bytes;
-            }
+            self.reservation.try_grow(delta)?;
+            self.reserved = current_bytes;
         } else if self.reserved - current_bytes >= MEMORY_SYNC_GRANULARITY {
             let delta = self.reserved - current_bytes;
             self.reservation.shrink(delta);
@@ -1805,8 +1813,8 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         });
     }
 
-    if total_rows <= direct_threshold {
-        let init_cap = total_rows.min(16_384);
+    if total_rows.max(total_pairs) <= direct_threshold {
+        let init_cap = total_rows.max(total_pairs).min(16_384);
         let est_bytes = MergeTable::<K>::estimate_capacity_bytes(
             init_cap,
             ctx.rider_kinds.len(),
@@ -1885,6 +1893,13 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         .map(radix::RadixBucket::allocated_bytes)
         .sum();
     tracked.sync_exact(remaining_bucket_bytes)?;
+
+    let next_split_cfg = RecursiveSplitConfig {
+        direct_threshold,
+        num_buckets,
+        shift: MERGE_RADIX_SHIFT.saturating_add(num_buckets.trailing_zeros()),
+        depth: 1,
+    };
 
     if buckets.len() > 1
         && ctx.max_dedup_threads > 1
@@ -1970,53 +1985,20 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                     if bucket.is_empty() {
                                         drop(bucket);
                                     } else {
-                                        table.clear();
-                                        let mut prev_alloc = table.allocated_bytes();
-                                        w_tracked
-                                            .sync(local_groups_bytes.saturating_add(prev_alloc))?;
-                                        table.merge_rider_chunk(
-                                            &bucket.riders,
+                                        let mut sink = BucketMergeSink {
+                                            table: &mut table,
+                                            heap: local_heap.as_mut(),
+                                            groups: &mut local_groups,
+                                            groups_bytes: &mut local_groups_bytes,
+                                            tracked: &mut w_tracked,
+                                        };
+                                        merge_radix_bucket_recursive(
+                                            bucket,
                                             sub_ctx,
-                                            &mut w_tracked,
-                                            local_groups_bytes,
-                                            &mut prev_alloc,
+                                            next_split_cfg,
+                                            0,
+                                            &mut sink,
                                         )?;
-                                        let bucket_distincts: Vec<(
-                                            usize,
-                                            DistinctPartitionChunks<K>,
-                                        )> = bucket
-                                            .distinct
-                                            .into_iter()
-                                            .map(|(agg_idx, chunks, _)| (agg_idx, chunks))
-                                            .collect();
-                                        apply_distinct_chunks(
-                                            &mut table,
-                                            bucket_distincts,
-                                            sub_ctx,
-                                            &mut w_tracked,
-                                            local_groups_bytes,
-                                        )?;
-                                        let drained = table.try_drain_groups(
-                                            &mut w_tracked,
-                                            local_groups_bytes,
-                                            sub_ctx.cancel,
-                                        )?;
-                                        if let Some(ref mut heap) = local_heap {
-                                            let drained_bytes = merged_groups_bytes(&drained);
-                                            let base = drained_bytes
-                                                .saturating_add(table.allocated_bytes());
-                                            heap.try_offer_all(
-                                                drained,
-                                                &mut w_tracked,
-                                                base,
-                                                sub_ctx.cancel,
-                                            )?;
-                                            local_groups_bytes = heap.allocated_bytes();
-                                        } else {
-                                            local_groups_bytes = local_groups_bytes
-                                                .saturating_add(merged_groups_bytes(&drained));
-                                            local_groups.extend(drained);
-                                        }
                                     }
                                     if bucket_bytes > 0 {
                                         let mut guard = sb_tracked.lock().map_err(|_| {
@@ -2140,42 +2122,20 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             )?;
             continue;
         }
-        table.clear();
-        let mut prev_alloc = table.allocated_bytes();
-        let base_bytes = remaining_bucket_bytes.saturating_add(all_groups_bytes);
-        tracked.sync(base_bytes.saturating_add(prev_alloc))?;
-
-        table.merge_rider_chunk(
-            &bucket.riders,
+        let mut sink = BucketMergeSink {
+            table: &mut table,
+            heap: serial_heap.as_mut(),
+            groups: &mut all_groups,
+            groups_bytes: &mut all_groups_bytes,
+            tracked: &mut tracked,
+        };
+        merge_radix_bucket_recursive(
+            bucket,
             &scattered_ctx,
-            &mut tracked,
-            base_bytes,
-            &mut prev_alloc,
+            next_split_cfg,
+            remaining_bucket_bytes,
+            &mut sink,
         )?;
-        let bucket_distincts: Vec<(usize, DistinctPartitionChunks<K>)> = bucket
-            .distinct
-            .into_iter()
-            .map(|(agg_idx, chunks, _)| (agg_idx, chunks))
-            .collect();
-        apply_distinct_chunks(
-            &mut table,
-            bucket_distincts,
-            &scattered_ctx,
-            &mut tracked,
-            base_bytes,
-        )?;
-        let drained = table.try_drain_groups(&mut tracked, base_bytes, scattered_ctx.cancel)?;
-        if let Some(ref mut heap) = serial_heap {
-            let drained_bytes = merged_groups_bytes(&drained);
-            let base = remaining_bucket_bytes
-                .saturating_add(drained_bytes)
-                .saturating_add(table.allocated_bytes());
-            heap.try_offer_all(drained, &mut tracked, base, scattered_ctx.cancel)?;
-            all_groups_bytes = heap.allocated_bytes();
-        } else {
-            all_groups_bytes = all_groups_bytes.saturating_add(merged_groups_bytes(&drained));
-            all_groups.extend(drained);
-        }
         remaining_bucket_bytes = remaining_bucket_bytes.saturating_sub(bucket_bytes);
         tracked.sync(
             remaining_bucket_bytes
@@ -2192,6 +2152,168 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         groups: all_groups,
         reservations: vec![tracked],
     })
+}
+
+/// Configuration for bounded recursive radix splitting of oversized
+/// [`radix::RadixBucket`]s.
+#[derive(Clone, Copy)]
+struct RecursiveSplitConfig {
+    /// Maximum `rows.max(pairs)` allowed in one leaf [`MergeTable`].
+    direct_threshold: usize,
+    /// Power-of-two sub-bucket fanout per split level.
+    num_buckets: usize,
+    /// Next hash bit-slice right-shift to apply when splitting an oversized bucket.
+    shift: u32,
+    /// Current recursion depth (`1` for level-1 sub-buckets).
+    depth: u8,
+}
+
+/// Mutable merge sink threaded through [`merge_radix_bucket_recursive`] so
+/// parallel and serial sub-bucket loops share one bounded merge implementation.
+struct BucketMergeSink<'a, 'arena, K: MergeGroupKey> {
+    /// Reusable leaf merge table.
+    table: &'a mut MergeTable<K>,
+    /// Optional bounded Top-K heap retaining `<= limit + offset` winners.
+    heap: Option<&'a mut BoundedTopKHeap<'arena, K>>,
+    /// Unbounded group accumulator used when `heap` is `None`.
+    groups: &'a mut Vec<MergedGroup<K>>,
+    /// Running heap byte total for `heap` (if `Some`) or `groups` (if `None`).
+    groups_bytes: &'a mut usize,
+    /// Live query-pool reservation governing `table`, `heap`/`groups`, and any
+    /// recursively split child buckets.
+    tracked: &'a mut TrackedReservation,
+}
+
+/// Merges one [`radix::RadixBucket`] into `sink`, recursively splitting
+/// oversized buckets (`rows.max(pairs) > split_cfg.direct_threshold`) along
+/// subsequent hash bit-slices up to [`MAX_RADIX_SPLIT_DEPTH`] so high-distinct-
+/// pair or skewed inputs cannot bypass the bounded [`MergeTable`] split guard.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if any table, scatter
+/// bucket, or dedup allocation exceeds `ctx.memory_pool`, or
+/// [`DataFusionError::Execution`] on cancellation.
+fn merge_radix_bucket_recursive<'arena, K: MergeGroupKey>(
+    bucket: radix::RadixBucket<K>,
+    ctx: &PartitionMergeContext<'arena>,
+    split_cfg: RecursiveSplitConfig,
+    outer_base_bytes: usize,
+    sink: &mut BucketMergeSink<'_, 'arena, K>,
+) -> DataFusionResult<()> {
+    let bucket_pairs: usize = bucket.distinct.iter().map(|(_, _, p)| *p).sum();
+    let bucket_work = bucket.riders.len().max(bucket_pairs);
+    let fanout_bits = split_cfg.num_buckets.trailing_zeros();
+
+    if bucket_work > split_cfg.direct_threshold
+        && split_cfg.depth < MAX_RADIX_SPLIT_DEPTH
+        && split_cfg.shift.saturating_add(fanout_bits) <= 64
+    {
+        let rider_chunks = if bucket.riders.is_empty() {
+            Vec::new()
+        } else {
+            vec![bucket.riders]
+        };
+        let distinct_chunks: Vec<(usize, DistinctPartitionChunks<K>)> = bucket
+            .distinct
+            .into_iter()
+            .map(|(agg_idx, chunks, _)| (agg_idx, chunks))
+            .collect();
+        let child_spec = RadixSplitSpec {
+            num_buckets: split_cfg.num_buckets,
+            shift: split_cfg.shift,
+        };
+        let scatter_base = outer_base_bytes
+            .saturating_add(*sink.groups_bytes)
+            .saturating_add(sink.table.allocated_bytes());
+        let mut accounting = ScatterAccounting {
+            tracked: sink.tracked,
+            base_bytes: scatter_base,
+            ingest_res: None,
+        };
+        let mut child_buckets = scatter_partition_into_buckets(
+            rider_chunks,
+            distinct_chunks,
+            ctx.rider_kinds.len(),
+            child_spec,
+            ctx.arena,
+            ctx.hasher,
+            &mut accounting,
+            ctx.cancel,
+        )?;
+        let mut child_remaining_bytes: usize = child_buckets
+            .iter()
+            .map(radix::RadixBucket::allocated_bytes)
+            .sum();
+        let next_cfg = RecursiveSplitConfig {
+            direct_threshold: split_cfg.direct_threshold,
+            num_buckets: split_cfg.num_buckets,
+            shift: split_cfg.shift.saturating_add(fanout_bits),
+            depth: split_cfg.depth.saturating_add(1),
+        };
+        for child in child_buckets.drain(..) {
+            if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let child_bytes = child.allocated_bytes();
+            if child.is_empty() {
+                drop(child);
+                child_remaining_bytes = child_remaining_bytes.saturating_sub(child_bytes);
+                continue;
+            }
+            merge_radix_bucket_recursive(
+                child,
+                ctx,
+                next_cfg,
+                outer_base_bytes.saturating_add(child_remaining_bytes),
+                sink,
+            )?;
+            child_remaining_bytes = child_remaining_bytes.saturating_sub(child_bytes);
+            sink.tracked.sync(
+                outer_base_bytes
+                    .saturating_add(child_remaining_bytes)
+                    .saturating_add(*sink.groups_bytes)
+                    .saturating_add(sink.table.allocated_bytes()),
+            )?;
+        }
+        return Ok(());
+    }
+
+    sink.table.clear();
+    let mut prev_alloc = sink.table.allocated_bytes();
+    let base_bytes = outer_base_bytes.saturating_add(*sink.groups_bytes);
+    sink.tracked.sync(base_bytes.saturating_add(prev_alloc))?;
+
+    sink.table.merge_rider_chunk(
+        &bucket.riders,
+        ctx,
+        sink.tracked,
+        base_bytes,
+        &mut prev_alloc,
+    )?;
+    let bucket_distincts: Vec<(usize, DistinctPartitionChunks<K>)> = bucket
+        .distinct
+        .into_iter()
+        .map(|(agg_idx, chunks, _)| (agg_idx, chunks))
+        .collect();
+    apply_distinct_chunks(sink.table, bucket_distincts, ctx, sink.tracked, base_bytes)?;
+    let drained = sink
+        .table
+        .try_drain_groups(sink.tracked, base_bytes, ctx.cancel)?;
+    if let Some(heap) = sink.heap.as_deref_mut() {
+        let drained_bytes = merged_groups_bytes(&drained);
+        let base = outer_base_bytes
+            .saturating_add(drained_bytes)
+            .saturating_add(sink.table.allocated_bytes());
+        heap.try_offer_all(drained, sink.tracked, base, ctx.cancel)?;
+        *sink.groups_bytes = heap.allocated_bytes();
+    } else {
+        *sink.groups_bytes = sink
+            .groups_bytes
+            .saturating_add(merged_groups_bytes(&drained));
+        sink.groups.extend(drained);
+    }
+    Ok(())
 }
 
 /// Deduplicates each distinct aggregate's chunks and records either exact counts
@@ -2255,4 +2377,126 @@ fn apply_distinct_chunks<K: MergeGroupKey>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    use crate::oracle::fused::distinct::{
+        DistinctPartitionChunks, DistinctSwwcStage, DistinctWorkerStream,
+    };
+    use crate::oracle::fused::spec::AggregateOutputMode;
+
+    use super::{
+        BYTE_HASHER_SEED, ByteArena, Int64GroupKey, MergeGroupKey, PartitionMergeContext,
+        TrackedReservation, merge_partition_with_threshold,
+    };
+
+    /// Proves [`TrackedReservation::sync`] admits any positive growth delta
+    /// immediately (never deferring sub-1 MiB growth) and rejects growth beyond
+    /// a tight pool limit right away.
+    #[test]
+    fn tracked_reservation_sync_admits_positive_growth_immediately() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512));
+        let mut res = TrackedReservation::new("test_sync_immediate", &pool);
+
+        res.sync(64).expect("initial 64 B fits");
+        assert_eq!(res.reserved_bytes(), 64);
+        assert_eq!(pool.reserved(), 64);
+
+        // Positive delta of 64 B (< MEMORY_SYNC_GRANULARITY = 1 MiB) must be
+        // admitted immediately, never deferred.
+        res.sync(128).expect("128 B fits");
+        assert_eq!(res.reserved_bytes(), 128);
+        assert_eq!(pool.reserved(), 128);
+
+        res.sync(512).expect("512 B fits");
+        assert_eq!(res.reserved_bytes(), 512);
+        assert_eq!(pool.reserved(), 512);
+
+        // Growing by 1 byte past the 512 B pool must fail immediately.
+        let err = res
+            .sync(513)
+            .expect_err("513 B must immediately fail with ResourcesExhausted");
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(res.reserved_bytes(), 512);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Proves `merge_partition_with_threshold` checks `total_rows.max(total_pairs)`
+    /// (so rider-less high-distinct-pair inputs with `total_rows == 0` cannot
+    /// bypass the split guard) and recursively splits oversized sub-buckets
+    /// cleanly while settling all reservations to 0.
+    #[test]
+    fn high_distinct_pairs_with_zero_rider_rows_triggers_recursive_radix_split() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let arena = ByteArena::new();
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+        // Build one partition's distinct stream with ZERO rider rows and
+        // 4,096 distinct pairs across 256 groups (16 unique values per group).
+        // With `direct_threshold = 32` and 64 sub-buckets (~64 pairs/bucket),
+        // BOTH the initial partition AND level-1 sub-buckets exceed the
+        // threshold, exercising recursive radix splitting.
+        let mut stream: DistinctWorkerStream<Int64GroupKey, i64> = DistinctWorkerStream::new(false);
+        let mut stage = DistinctSwwcStage::new();
+        let mut expected: HashMap<i64, u64> = HashMap::new();
+        let mut group_id = 0_i64;
+        let mut emitted_groups = 0usize;
+        while emitted_groups < 256 {
+            let gk = Int64GroupKey(Some(group_id));
+            let gh = gk.hash_key(&arena, &hasher);
+            // Route all test groups into partition 0 so one partition owns all pairs.
+            if gh.trailing_zeros() >= 5 {
+                for v in 0..16_i64 {
+                    let vh = super::mix_u64(v.cast_unsigned());
+                    stage.push(gk, gh, v, vh, &arena, &mut stream);
+                    // Duplicate pair to verify exact dedup across recursive splits.
+                    if v % 4 == 0 {
+                        stage.push(gk, gh, v, vh, &arena, &mut stream);
+                    }
+                }
+                expected.insert(group_id, 16);
+                emitted_groups += 1;
+            }
+            group_id += 1;
+        }
+        stage.flush(&mut stream);
+        let mut parts = stream.finish();
+        let part0 = std::mem::take(&mut parts[0]);
+        assert!(!part0.is_empty());
+        let distinct_chunks = vec![(0usize, DistinctPartitionChunks::I64(part0))];
+
+        let ctx = PartitionMergeContext {
+            rider_kinds: &[],
+            num_distincts: 1,
+            mode: AggregateOutputMode::Single,
+            arena: &arena,
+            hasher: &hasher,
+            memory_pool: &pool,
+            ingest_res: None,
+            max_dedup_threads: 1,
+            cancel: None,
+            top_k: None,
+        };
+
+        // Zero rider rows (`rider_chunks = vec![]`), `direct_threshold = 32`.
+        let merged = merge_partition_with_threshold(Vec::new(), distinct_chunks, &ctx, 32)
+            .expect("recursive radix split merge must succeed");
+        let (groups, reservations) = merged.into_parts();
+        assert_eq!(groups.len(), 256);
+        for g in &groups {
+            let key = g.key.0.expect("non-null group key");
+            assert_eq!(g.distinct_counts, vec![expected[&key]]);
+        }
+        drop(reservations);
+        assert_eq!(pool.reserved(), 0);
+    }
 }

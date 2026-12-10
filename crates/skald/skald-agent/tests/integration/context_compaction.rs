@@ -1036,15 +1036,14 @@ async fn scenario_5_compaction_respects_existing_run_timeout() {
         input_tokens: 850,
         accounting_method: AccountingMethod::Exact,
     });
-    let agent = Agent::from_resolved("timeout-agent", responses_prompt(Some(100))).with_run_config(
-        RunConfig {
+    let agent = Agent::from_resolved("compaction-timeout-agent", responses_prompt(Some(100)))
+        .with_run_config(RunConfig {
             max_context_tokens: 1_000,
             context_overflow: ContextOverflow::Compact,
             compact_at_percent: 80,
             timeout: Some(Duration::from_millis(40)),
             ..Default::default()
-        },
-    );
+        });
 
     let err = agent
         .run_with(&registry(provider), None, "slow compact")

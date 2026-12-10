@@ -6,8 +6,11 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::common::hash_utils::LocalByteHasher;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use vortex::array::arrays::PrimitiveArray;
 use vortex::dtype::PType;
+use vortex::mask::Mask;
 use vortex_onpair::OnPair;
 
 use super::super::agg_state::{AccSlot, AggKind, PreResolvedDictAgg, TypedScatterCol};
@@ -22,51 +25,332 @@ use super::super::vector::{
     DecodedSegment, DictCodes, VortexColumn, WorkerScratch, visit_dict_codes,
 };
 use super::worker::WorkerKeyState;
+use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
 
-/// Maximum dictionary length eligible for L1 cross-segment code-count pre-aggregation.
-const MAX_PREAGG_DICT_LEN: usize = 262_144;
+/// Returns the canonical heap address of the underlying
+/// [`crate::storage::file_cache::FlatDict`] when `arr` wraps a
+/// [`RetainedFlatDict`], allowing pointer-identity matching across distinct
+/// outer `ArrayRef` wrappers sharing the same flat dictionary.
+#[inline]
+fn extract_flat_dict_ptr(arr: &vortex::array::ArrayRef) -> Option<usize> {
+    extract_retained_flat_dict(arr).map(|r| std::ptr::from_ref(r.flat()) as usize)
+}
+
+/// Returns `true` when `candidate` shares the exact same underlying dictionary
+/// values as `expected` (by `ArrayRef::ptr_eq`, or by canonical `FlatDict`
+/// address when both wrap the same [`RetainedFlatDict`]).
+#[inline]
+fn same_dict_values(
+    expected: &vortex::array::ArrayRef,
+    expected_flat_ptr: Option<usize>,
+    candidate: &vortex::array::ArrayRef,
+) -> bool {
+    if vortex::array::ArrayRef::ptr_eq(expected, candidate) {
+        return true;
+    }
+    if let Some(exp_ptr) = expected_flat_ptr
+        && let Some(cand_ptr) = extract_flat_dict_ptr(candidate)
+    {
+        return exp_ptr == cand_ptr;
+    }
+    false
+}
+
+/// Registers `values_arr` in `scratch.shared_dicts` and returns
+/// `(dict_slot, BorrowedDict, Mask)` without triggering lazy `VarBinViewArray`
+/// materialization when `values_arr` is backed by a [`RetainedFlatDict`].
+fn resolve_str_dict_for_flush(
+    scratch: &mut WorkerScratch<'_>,
+    values_arr: &vortex::array::ArrayRef,
+) -> DataFusionResult<(u32, BorrowedDict, Mask)> {
+    if scratch.shared_dicts.allow_compressed()
+        && let Some((dict_slot, comp)) = scratch
+            .shared_dicts
+            .get_or_try_build_compressed(values_arr, scratch.ctx)?
+    {
+        scratch.dict_cache.mark_saw_compressed();
+        if (dict_slot as usize) >= scratch.local_dicts.len() {
+            *scratch.local_dicts = scratch.shared_dicts.snapshot();
+        }
+        let validity = comp.validity().clone();
+        return Ok((dict_slot, BorrowedDict::Compressed(comp), validity));
+    }
+    let (dict_slot, values) = scratch
+        .shared_dicts
+        .get_or_decode_varbinview(values_arr, scratch.ctx)?;
+    if (dict_slot as usize) >= scratch.local_dicts.len() {
+        *scratch.local_dicts = scratch.shared_dicts.snapshot();
+    }
+    let validity = values.validity_mask(scratch.ctx)?;
+    Ok((dict_slot, BorrowedDict::Decoded(values), validity))
+}
+
+/// Per-aggregate streaming reader used when [`PendingDictPreAgg`] accumulates
+/// directly into `compacted.unique_values.len()`-sized slots without allocating
+/// raw-dictionary-sized arrays.
+enum DirectAggSource {
+    /// `COUNT(*)` / `COUNT(1)`.
+    CountStar,
+    /// `COUNT(col)` over a primitive or all-valid `FlatDict` dictionary.
+    Count {
+        /// Optional validity mask (`None` when all dictionary entries are valid).
+        validity: Option<Mask>,
+    },
+    /// `AVG(col)` over a primitive dictionary.
+    Avg {
+        /// Decoded primitive dictionary values.
+        values: PrimitiveArray,
+        /// Optional validity mask (`None` when all dictionary entries are valid).
+        validity: Option<Mask>,
+    },
+    /// `SUM(col)` over a primitive dictionary.
+    Sum {
+        /// Decoded primitive dictionary values.
+        values: PrimitiveArray,
+        /// Optional validity mask (`None` when all dictionary entries are valid).
+        validity: Option<Mask>,
+        /// Target sum output type (`Int64`, `UInt64`, or `Float64`).
+        output_type: DataType,
+    },
+    /// `MIN(col)` / `MAX(col)` over a sorted [`RetainedFlatDict`] tracking only
+    /// the winning `raw_code: u32` per compacted group.
+    SortedFlatBytes {
+        /// `true` for `MIN`, `false` for `MAX`.
+        is_min: bool,
+        /// Slot index in `direct_best_codes` for this bytes aggregate.
+        bytes_agg_idx: usize,
+    },
+}
+
+/// Reads element `idx` of a supported primitive dictionary as `f64`.
+#[inline]
+fn read_prim_dict_f64(values: &PrimitiveArray, idx: usize) -> f64 {
+    match values.ptype() {
+        PType::I8 => f64::from(values.as_slice::<i8>()[idx]),
+        PType::I16 => f64::from(values.as_slice::<i16>()[idx]),
+        PType::I32 => f64::from(values.as_slice::<i32>()[idx]),
+        PType::I64 => values.as_slice::<i64>()[idx] as f64,
+        PType::U8 => f64::from(values.as_slice::<u8>()[idx]),
+        PType::U16 => f64::from(values.as_slice::<u16>()[idx]),
+        PType::U32 => f64::from(values.as_slice::<u32>()[idx]),
+        PType::U64 => values.as_slice::<u64>()[idx] as f64,
+        PType::F32 => f64::from(values.as_slice::<f32>()[idx]),
+        PType::F64 => values.as_slice::<f64>()[idx],
+        PType::F16 => 0.0,
+    }
+}
+
+/// Reads element `idx` of a supported primitive dictionary as `i64`.
+#[inline]
+fn read_prim_dict_i64(values: &PrimitiveArray, idx: usize) -> i64 {
+    match values.ptype() {
+        PType::I8 => i64::from(values.as_slice::<i8>()[idx]),
+        PType::I16 => i64::from(values.as_slice::<i16>()[idx]),
+        PType::I32 => i64::from(values.as_slice::<i32>()[idx]),
+        PType::I64 => values.as_slice::<i64>()[idx],
+        PType::U8 => i64::from(values.as_slice::<u8>()[idx]),
+        PType::U16 => i64::from(values.as_slice::<u16>()[idx]),
+        PType::U32 => i64::from(values.as_slice::<u32>()[idx]),
+        _ => 0,
+    }
+}
+
+/// Reads element `idx` of a supported primitive dictionary as `u64`.
+#[inline]
+fn read_prim_dict_u64(values: &PrimitiveArray, idx: usize) -> u64 {
+    match values.ptype() {
+        PType::U8 => u64::from(values.as_slice::<u8>()[idx]),
+        PType::U16 => u64::from(values.as_slice::<u16>()[idx]),
+        PType::U32 => u64::from(values.as_slice::<u32>()[idx]),
+        PType::U64 => values.as_slice::<u64>()[idx],
+        _ => 0,
+    }
+}
+
+/// Attempts to prepare direct-compacted streaming aggregate readers for `aggs`
+/// over `seg`. Returns `Ok(Some((sources, num_bytes_aggs)))` when every
+/// aggregate can accumulate directly into `compacted.unique_values.len()`-sized
+/// arrays without allocating raw-dictionary-sized scratch.
+fn prepare_direct_compacted_sources(
+    aggs: &[AggKind],
+    seg: &DecodedSegment,
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<Option<(Vec<DirectAggSource>, usize)>> {
+    let mut sources = Vec::with_capacity(aggs.len());
+    let mut num_bytes_aggs = 0usize;
+    for agg in aggs {
+        match agg {
+            AggKind::CountStar => sources.push(DirectAggSource::CountStar),
+            AggKind::Count { proj_col, .. } => {
+                let VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] else {
+                    return Ok(None);
+                };
+                if extract_retained_flat_dict(values).is_some() {
+                    sources.push(DirectAggSource::Count { validity: None });
+                } else if values.dtype().is_primitive() {
+                    let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                    let validity = (!cached.validity.all_true()).then(|| cached.validity.clone());
+                    sources.push(DirectAggSource::Count { validity });
+                } else {
+                    return Ok(None);
+                }
+            }
+            AggKind::Avg { proj_col, .. } => {
+                let VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] else {
+                    return Ok(None);
+                };
+                if !values.dtype().is_primitive() {
+                    return Ok(None);
+                }
+                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                if matches!(cached.values.ptype(), PType::F16) {
+                    return Ok(None);
+                }
+                let validity = (!cached.validity.all_true()).then(|| cached.validity.clone());
+                sources.push(DirectAggSource::Avg {
+                    values: cached.values.clone(),
+                    validity,
+                });
+            }
+            AggKind::Sum {
+                proj_col,
+                output_type,
+                ..
+            } => {
+                let VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] else {
+                    return Ok(None);
+                };
+                if !values.dtype().is_primitive() {
+                    return Ok(None);
+                }
+                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                let supported = match output_type {
+                    DataType::Float32 | DataType::Float64 => {
+                        !matches!(cached.values.ptype(), PType::F16)
+                    }
+                    DataType::UInt64 => matches!(
+                        cached.values.ptype(),
+                        PType::U8 | PType::U16 | PType::U32 | PType::U64
+                    ),
+                    _ => matches!(
+                        cached.values.ptype(),
+                        PType::I8
+                            | PType::I16
+                            | PType::I32
+                            | PType::I64
+                            | PType::U8
+                            | PType::U16
+                            | PType::U32
+                    ),
+                };
+                if !supported {
+                    return Ok(None);
+                }
+                let validity = (!cached.validity.all_true()).then(|| cached.validity.clone());
+                sources.push(DirectAggSource::Sum {
+                    values: cached.values.clone(),
+                    validity,
+                    output_type: output_type.clone(),
+                });
+            }
+            AggKind::MinBytes { proj_col, .. } | AggKind::MaxBytes { proj_col, .. } => {
+                let VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] else {
+                    return Ok(None);
+                };
+                let Some(retained) = extract_retained_flat_dict(values) else {
+                    return Ok(None);
+                };
+                if !retained.flat().is_sorted {
+                    return Ok(None);
+                }
+                let bytes_agg_idx = num_bytes_aggs;
+                num_bytes_aggs += 1;
+                sources.push(DirectAggSource::SortedFlatBytes {
+                    is_min: matches!(agg, AggKind::MinBytes { .. }),
+                    bytes_agg_idx,
+                });
+            }
+            AggKind::Min { .. } | AggKind::Max { .. } => return Ok(None),
+        }
+    }
+    Ok(Some((sources, num_bytes_aggs)))
+}
 
 /// Target dictionary set for cross-segment L1 same-dict pre-aggregation.
 ///
 /// While consecutive segments share the exact same `(key_values, agg_values...)`
-/// dictionaries (by [`vortex::array::ArrayRef::ptr_eq`]), `dict_counts` and
-/// `active_codes` accumulate across segments and flush into
+/// dictionaries (by [`vortex::array::ArrayRef::ptr_eq`] or canonical
+/// [`crate::storage::file_cache::FlatDict`] identity), counts or direct
+/// compacted accumulators accumulate across segments and flush into
 /// `WorkerKeyState<HashedGermanStr>` **once per dictionary** instead of once
 /// per segment.
 struct PendingDictTarget {
     /// Group-key dictionary values array.
     key_values: vortex::array::ArrayRef,
+    /// Canonical `FlatDict` pointer for `key_values`, if backed by a [`RetainedFlatDict`].
+    key_flat_ptr: Option<usize>,
     /// Optional compacted deduplication `(remap, unique_values)` for low-cardinality
     /// GROUP BY key expressions (`unique_len * 2 <= raw_dict_len`).
     key_compacted: Option<CompactedDict>,
+    /// Canonical `FlatDict` pointer for `key_compacted.unique_values`, if any.
+    key_compacted_unique_flat_ptr: Option<usize>,
     /// Per-aggregate dictionary values (`Some(values)` for Dict-backed aggs,
-    /// `None` for `CountStar` / `CountDistinct`).
+    /// `None` for `CountStar`).
     agg_values: Vec<Option<vortex::array::ArrayRef>>,
+    /// Per-aggregate canonical `FlatDict` pointers aligned with `agg_values`.
+    agg_flat_ptrs: Vec<Option<usize>>,
     /// Whether all aggregates are `CountStar`.
     is_count_star_only: bool,
+    /// Whether this target streams directly into `unique_len`-sized compacted
+    /// accumulators (`direct_accs`, `direct_best_codes`) instead of raw-code
+    /// `dict_counts`.
+    direct_compacted: bool,
+    /// Number of `SortedFlatBytes` aggregates tracked in `direct_best_codes`.
+    num_direct_bytes_aggs: usize,
     /// Cumulative null-code row count across consecutive segments of this dict.
     null_count: u64,
 }
 
 impl PendingDictTarget {
-    /// Returns `true` when `seg`'s key and aggregate dictionary values are
-    /// pointer-identical to this pending target.
+    /// Returns `true` when `seg`'s key and aggregate dictionary values match
+    /// this pending target by pointer or canonical `FlatDict` identity.
     fn matches(
         &self,
         key_values: &vortex::array::ArrayRef,
+        key_compacted: Option<&CompactedDict>,
         is_count_star_only: bool,
         aggs: &[AggKind],
         seg: &DecodedSegment,
     ) -> bool {
         if self.is_count_star_only != is_count_star_only
-            || !vortex::array::ArrayRef::ptr_eq(&self.key_values, key_values)
+            || !same_dict_values(&self.key_values, self.key_flat_ptr, key_values)
         {
             return false;
+        }
+        match (&self.key_compacted, key_compacted) {
+            (None, None) => {}
+            (Some(exp), Some(cand)) => {
+                if exp.remap.len() != cand.remap.len()
+                    || exp.remap.as_ptr() != cand.remap.as_ptr()
+                    || !same_dict_values(
+                        &exp.unique_values,
+                        self.key_compacted_unique_flat_ptr,
+                        &cand.unique_values,
+                    )
+                {
+                    return false;
+                }
+            }
+            _ => return false,
         }
         if is_count_star_only {
             return true;
         }
-        for (agg, expected) in aggs.iter().zip(self.agg_values.iter()) {
+        for ((agg, expected), exp_flat_ptr) in aggs
+            .iter()
+            .zip(self.agg_values.iter())
+            .zip(self.agg_flat_ptrs.iter())
+        {
             let Some(proj_col) = agg.proj_col() else {
                 continue;
             };
@@ -76,7 +360,7 @@ impl PendingDictTarget {
             let VortexColumn::Dict { values, .. } = &seg.columns[proj_col] else {
                 return false;
             };
-            if !vortex::array::ArrayRef::ptr_eq(exp_vals, values) {
+            if !same_dict_values(exp_vals, *exp_flat_ptr, values) {
                 return false;
             }
         }
@@ -88,31 +372,72 @@ impl PendingDictTarget {
         key_values: &vortex::array::ArrayRef,
         key_compacted: Option<&CompactedDict>,
         is_count_star_only: bool,
+        direct_compacted: bool,
+        num_direct_bytes_aggs: usize,
         aggs: &[AggKind],
         seg: &DecodedSegment,
     ) -> Self {
-        let agg_values = if is_count_star_only {
-            Vec::new()
-        } else {
-            aggs.iter()
-                .map(|agg| {
-                    agg.proj_col().and_then(|proj_col| {
-                        if let VortexColumn::Dict { values, .. } = &seg.columns[proj_col] {
-                            Some(values.clone())
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .collect()
-        };
+        let mut agg_values = Vec::new();
+        let mut agg_flat_ptrs = Vec::new();
+        if !is_count_star_only {
+            agg_values.reserve(aggs.len());
+            agg_flat_ptrs.reserve(aggs.len());
+            for agg in aggs {
+                let val_opt = agg.proj_col().and_then(|proj_col| {
+                    if let VortexColumn::Dict { values, .. } = &seg.columns[proj_col] {
+                        Some(values.clone())
+                    } else {
+                        None
+                    }
+                });
+                let flat_ptr = val_opt.as_ref().and_then(extract_flat_dict_ptr);
+                agg_values.push(val_opt);
+                agg_flat_ptrs.push(flat_ptr);
+            }
+        }
         Self {
             key_values: key_values.clone(),
+            key_flat_ptr: extract_flat_dict_ptr(key_values),
             key_compacted: key_compacted.cloned(),
+            key_compacted_unique_flat_ptr: key_compacted
+                .and_then(|c| extract_flat_dict_ptr(&c.unique_values)),
             agg_values,
+            agg_flat_ptrs,
             is_count_star_only,
+            direct_compacted,
+            num_direct_bytes_aggs,
             null_count: 0,
         }
+    }
+}
+
+/// Worst-case byte delta for a geometric `Vec::reserve` growth from `cur_bytes`
+/// to at least `needed_bytes` (including `RawVec::MIN_NON_ZERO_CAP` floor for
+/// 1-byte and 16-byte element vectors), later reconciled back to exact capacity
+/// via `PendingDictPreAgg::sync_reservation`.
+#[inline]
+fn geometric_growth_delta(cur_bytes: usize, needed_bytes: usize) -> usize {
+    if needed_bytes <= cur_bytes {
+        return 0;
+    }
+    cur_bytes
+        .saturating_mul(2)
+        .max(needed_bytes)
+        .max(64)
+        .saturating_sub(cur_bytes)
+}
+
+/// Per-active-code heap byte size allocated by [`PreResolvedDictAgg::refill_for_values`]
+/// for aggregate `kind`.
+#[inline]
+const fn pre_resolved_agg_entry_bytes(kind: &AggKind) -> usize {
+    match kind {
+        AggKind::CountStar => 0,
+        AggKind::Count { .. } => size_of::<u8>(),
+        AggKind::Sum { .. } | AggKind::Avg { .. } | AggKind::Min { .. } | AggKind::Max { .. } => {
+            size_of::<Option<u64>>()
+        }
+        AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => size_of::<GermanStr>(),
     }
 }
 
@@ -120,7 +445,8 @@ impl PendingDictTarget {
 ///
 /// Only `WorkerState::GermanStr` owns a [`PendingDictPreAgg`], making it
 /// structurally impossible for a non-string worker to hold pending dictionary
-/// runs.
+/// runs. All internal scratch buffers are pre-reserved against the query
+/// [`MemoryPool`] before allocation.
 #[derive(Default)]
 pub(crate) struct PendingDictPreAgg {
     /// Active cross-segment dictionary target, flushed on dict switch or end-of-worker.
@@ -141,14 +467,27 @@ pub(crate) struct PendingDictPreAgg {
     raw_entries: Vec<(u32, u64, u32)>,
     /// Reusable per-compacted-group folded [`AccSlot`] matrix (`active_cids.len() * aggs.len()`).
     compacted_accs: Vec<AccSlot>,
+    /// Reusable NULL-group folded [`AccSlot`] row (`aggs.len()`) for compacted folding.
+    null_key_accs: Vec<AccSlot>,
     /// Reusable per-compacted-group winning raw dictionary code for lazy `OnPair` `MIN`/`MAX`.
     best_codes: Vec<u32>,
+    /// Per-compacted-slot active flag (`0` = untouched, `1` = touched) for direct-compacted mode.
+    direct_active_flags: Vec<u8>,
+    /// Per-compacted-slot [`AccSlot`] matrix (`(unique_len + 1) * aggs.len()`) for direct-compacted mode.
+    direct_accs: Vec<AccSlot>,
+    /// Per-compacted-slot winning raw dictionary code (`(unique_len + 1) * num_bytes_aggs`) for
+    /// sorted `FlatDict` `MIN`/`MAX` in direct-compacted mode.
+    direct_best_codes: Vec<u32>,
+    /// Live query-pool reservation governing every scratch buffer owned by this
+    /// pre-aggregator. Declared LAST so Rust drops all governed vectors before
+    /// releasing the reservation.
+    reservation: Option<MemoryReservation>,
 }
 
 impl PendingDictPreAgg {
-    /// Estimates heap bytes currently retained by this pre-aggregation state.
+    /// Returns heap bytes currently retained by all internal scratch buffers.
     #[must_use]
-    pub(crate) fn allocated_bytes(&self) -> usize {
+    fn scratch_bytes(&self) -> usize {
         let pre_resolved_bytes: usize = self
             .pre_resolved_aggs
             .capacity()
@@ -169,11 +508,76 @@ impl PendingDictPreAgg {
             .saturating_add(self.active_cids.capacity() * size_of::<u32>())
             .saturating_add(self.raw_entries.capacity() * size_of::<(u32, u64, u32)>())
             .saturating_add(self.compacted_accs.capacity() * size_of::<AccSlot>())
+            .saturating_add(self.null_key_accs.capacity() * size_of::<AccSlot>())
             .saturating_add(self.best_codes.capacity() * size_of::<u32>())
+            .saturating_add(self.direct_active_flags.capacity())
+            .saturating_add(self.direct_accs.capacity() * size_of::<AccSlot>())
+            .saturating_add(self.direct_best_codes.capacity() * size_of::<u32>())
     }
 
-    /// Attempts to absorb `seg` into cross-segment L1 dictionary code-count
-    /// pre-aggregation for `key_proj_col`.
+    /// Returns uncharged heap bytes for `WorkerState::allocated_bytes()`.
+    ///
+    /// Always `0` because every internal scratch buffer is pre-reserved and
+    /// governed directly by [`Self::reservation`] against the query
+    /// [`MemoryPool`], preventing double-charging.
+    #[must_use]
+    pub(crate) const fn allocated_bytes(&self) -> usize {
+        0
+    }
+
+    /// Pre-reserves `additional_bytes` against `pool` before growing internal
+    /// scratch buffers so oversized allocations fail cleanly before touching
+    /// the heap.
+    fn pre_reserve(
+        &mut self,
+        pool: &Arc<dyn MemoryPool>,
+        additional_bytes: usize,
+    ) -> DataFusionResult<()> {
+        if additional_bytes == 0 {
+            return Ok(());
+        }
+        let target = self.scratch_bytes().saturating_add(additional_bytes);
+        let res = self.reservation.get_or_insert_with(|| {
+            MemoryConsumer::new("VortexAggregateExec::pending_dict_pre_agg").register(pool)
+        });
+        if target > res.size() {
+            res.try_grow(target - res.size())?;
+        }
+        Ok(())
+    }
+
+    /// Synchronizes [`Self::reservation`] with actual post-allocation buffer
+    /// capacity so exact heap usage stays accounted.
+    fn sync_reservation(&mut self, pool: &Arc<dyn MemoryPool>) -> DataFusionResult<()> {
+        let actual = self.scratch_bytes();
+        if actual == 0 {
+            if let Some(res) = self.reservation.as_mut() {
+                res.free();
+            }
+            return Ok(());
+        }
+        let res = self.reservation.get_or_insert_with(|| {
+            MemoryConsumer::new("VortexAggregateExec::pending_dict_pre_agg").register(pool)
+        });
+        match actual.cmp(&res.size()) {
+            Ordering::Greater => res.try_grow(actual - res.size())?,
+            Ordering::Less => res.shrink(res.size() - actual),
+            Ordering::Equal => {}
+        }
+        Ok(())
+    }
+
+    /// Attempts to absorb `seg` into cross-segment L1 dictionary pre-aggregation
+    /// for `key_proj_col`.
+    ///
+    /// When the group key carries a [`CompactedDict`] and every aggregate can
+    /// stream directly into `unique_values.len()`-sized slots (`COUNT(*)`,
+    /// `COUNT`, `AVG`/`SUM` on primitive dictionaries, and `MIN`/`MAX` on sorted
+    /// [`RetainedFlatDict`]s), accumulates directly by compacted group ID
+    /// without allocating raw-dictionary-sized arrays. Otherwise dynamically
+    /// admits raw-dictionary pre-aggregation via the query [`MemoryPool`],
+    /// pre-reserving every buffer before allocating and cleanly falling back to
+    /// row-wise ingestion if the pool rejects the pre-allocation.
     ///
     /// Returns `Ok(true)` if the segment was fully absorbed, or `Ok(false)` if
     /// the caller should fall back to row-wise ingestion (after flushing any
@@ -181,8 +585,9 @@ impl PendingDictPreAgg {
     ///
     /// # Errors
     ///
-    /// Returns a [`datafusion::error::DataFusionError`] if flushing a previous
-    /// dictionary or unpacking FastLanes dictionary codes fails.
+    /// Returns a [`DataFusionError`] if flushing a previous dictionary,
+    /// decoding primitive dictionary values, reserving memory for an already
+    /// active target, or unpacking FastLanes dictionary codes fails.
     pub(crate) fn try_ingest_segment(
         &mut self,
         state: &mut WorkerKeyState<HashedGermanStr>,
@@ -208,32 +613,245 @@ impl PendingDictPreAgg {
         if !(is_count_star_only || all_same_dict) {
             return Ok(false);
         }
-        let dict_len = compacted.as_ref().map_or(values.len(), |c| c.remap.len());
-        if dict_len > MAX_PREAGG_DICT_LEN {
-            return Ok(false);
-        }
 
         let same_target = self
             .target
             .as_ref()
-            .is_some_and(|t| t.matches(values, is_count_star_only, aggs, seg));
+            .is_some_and(|t| t.matches(values, compacted.as_ref(), is_count_star_only, aggs, seg));
         if !same_target {
             self.flush_into(state, aggs, scratch)?;
+        }
+
+        let pool = Arc::clone(scratch.shared_dicts.memory_pool());
+        let off = *offset;
+        let mut seg_nulls = 0u64;
+
+        // Direct-compacted streaming mode: accumulate directly into
+        // `unique_len`-sized arrays without allocating raw-dictionary arrays.
+        if !is_count_star_only
+            && let Some(comp) = compacted
+            && (!same_target || self.target.as_ref().is_some_and(|t| t.direct_compacted))
+            && let Some((direct_sources, num_bytes_aggs)) =
+                prepare_direct_compacted_sources(aggs, seg, scratch)?
+        {
+            let unique_len = comp.unique_values.len();
+            let total_slots = unique_len.saturating_add(1);
+            let num_aggs = aggs.len();
+            let needed_accs = total_slots.saturating_mul(num_aggs);
+            let needed_best = total_slots.saturating_mul(num_bytes_aggs);
+            let max_active_cids = self
+                .active_cids
+                .len()
+                .saturating_add(seg.len)
+                .min(unique_len);
+
+            let add_flags = total_slots.saturating_sub(self.direct_active_flags.capacity());
+            let add_accs = needed_accs
+                .saturating_sub(self.direct_accs.capacity())
+                .saturating_mul(size_of::<AccSlot>());
+            let add_best = needed_best
+                .saturating_sub(self.direct_best_codes.capacity())
+                .saturating_mul(size_of::<u32>());
+            let add_cids = max_active_cids
+                .saturating_sub(self.active_cids.capacity())
+                .saturating_mul(size_of::<u32>());
+            let add_bytes = add_flags
+                .saturating_add(add_accs)
+                .saturating_add(add_best)
+                .saturating_add(add_cids);
+            if let Err(err) = self.pre_reserve(&pool, add_bytes) {
+                if matches!(err, DataFusionError::ResourcesExhausted(_)) && !same_target {
+                    return Ok(false);
+                }
+                return Err(err);
+            }
+
+            if self.direct_active_flags.len() < total_slots {
+                self.direct_active_flags
+                    .reserve_exact(total_slots - self.direct_active_flags.len());
+                self.direct_active_flags.resize(total_slots, 0);
+            }
+            if self.direct_accs.len() < needed_accs {
+                self.direct_accs
+                    .reserve_exact(needed_accs - self.direct_accs.len());
+                self.direct_accs.resize(needed_accs, AccSlot::default());
+            }
+            if self.direct_best_codes.len() < needed_best {
+                self.direct_best_codes
+                    .reserve_exact(needed_best - self.direct_best_codes.len());
+                self.direct_best_codes.resize(needed_best, u32::MAX);
+            }
+            if self.active_cids.capacity() < max_active_cids {
+                self.active_cids
+                    .reserve_exact(max_active_cids - self.active_cids.len());
+            }
+            self.sync_reservation(&pool)?;
+
+            if !same_target {
+                self.target = Some(PendingDictTarget::from_segment(
+                    values,
+                    Some(comp),
+                    false,
+                    true,
+                    num_bytes_aggs,
+                    aggs,
+                    seg,
+                ));
+            }
+
+            let remap = comp.remap.as_slice();
+            let direct_active_flags = &mut self.direct_active_flags;
+            let active_cids = &mut self.active_cids;
+            let direct_accs = &mut self.direct_accs;
+            let direct_best_codes = &mut self.direct_best_codes;
+
+            let mut absorb_row = |raw_code: usize| {
+                let cid = remap[raw_code];
+                let slot = if cid == COMPACT_NULL_ID {
+                    unique_len
+                } else {
+                    cid as usize
+                };
+                let base = slot * num_aggs;
+                let bbase = slot * num_bytes_aggs;
+                if direct_active_flags[slot] == 0 {
+                    direct_active_flags[slot] = 1;
+                    if slot < unique_len {
+                        active_cids.push(cid);
+                    }
+                    for (ai, kind) in aggs.iter().enumerate() {
+                        direct_accs[base + ai] = AccSlot::init(kind);
+                    }
+                    for bi in 0..num_bytes_aggs {
+                        direct_best_codes[bbase + bi] = u32::MAX;
+                    }
+                }
+                let raw_c32 = u32::try_from(raw_code).expect("dict code fits in u32");
+                for (ai, src) in direct_sources.iter().enumerate() {
+                    match src {
+                        DirectAggSource::CountStar => {
+                            direct_accs[base + ai].add_count(1);
+                        }
+                        DirectAggSource::Count { validity } => {
+                            if validity.as_ref().is_none_or(|v| v.value(raw_code)) {
+                                direct_accs[base + ai].add_count(1);
+                            }
+                        }
+                        DirectAggSource::Avg { values, validity } => {
+                            if validity.as_ref().is_none_or(|v| v.value(raw_code)) {
+                                let v = read_prim_dict_f64(values, raw_code);
+                                let acc = &mut direct_accs[base + ai];
+                                acc.lo = (f64::from_bits(acc.lo) + v).to_bits();
+                                acc.hi = acc.hi.wrapping_add(1);
+                            }
+                        }
+                        DirectAggSource::Sum {
+                            values,
+                            validity,
+                            output_type,
+                        } => {
+                            if validity.as_ref().is_none_or(|v| v.value(raw_code)) {
+                                let acc = &mut direct_accs[base + ai];
+                                match output_type {
+                                    DataType::Float32 | DataType::Float64 => {
+                                        acc.update_sum_f64(read_prim_dict_f64(values, raw_code));
+                                    }
+                                    DataType::UInt64 => {
+                                        acc.update_sum_u64(read_prim_dict_u64(values, raw_code));
+                                    }
+                                    _ => {
+                                        acc.update_sum_i64(read_prim_dict_i64(values, raw_code));
+                                    }
+                                }
+                            }
+                        }
+                        DirectAggSource::SortedFlatBytes {
+                            is_min,
+                            bytes_agg_idx,
+                        } => {
+                            let cur_best = &mut direct_best_codes[bbase + *bytes_agg_idx];
+                            if *is_min {
+                                if raw_c32 < *cur_best {
+                                    *cur_best = raw_c32;
+                                }
+                            } else if *cur_best == u32::MAX || raw_c32 > *cur_best {
+                                *cur_best = raw_c32;
+                            }
+                        }
+                    }
+                }
+            };
+
+            if codes_validity.all_true() {
+                visit_dict_codes(codes, off, seg.len, scratch.ctx, |_, raw_code| {
+                    absorb_row(raw_code);
+                })?;
+            } else {
+                visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, raw_code| {
+                    if codes_validity.value(off + r) {
+                        absorb_row(raw_code);
+                    } else {
+                        seg_nulls += 1;
+                    }
+                })?;
+            }
+
+            if let Some(t) = self.target.as_mut() {
+                t.null_count = t.null_count.saturating_add(seg_nulls);
+            }
+            return Ok(true);
+        }
+
+        // Standard count-array mode (compacted `CountStar`-only uses `unique_len`
+        // slots; uncompacted / fallback compacted uses `raw_dict_len` slots),
+        // dynamically admitted via `MemoryPool` without any hardcoded size cap.
+        let count_len = if is_count_star_only && let Some(comp) = compacted {
+            comp.unique_values.len()
+        } else {
+            compacted.as_ref().map_or(values.len(), |c| c.remap.len())
+        };
+        let max_active = self
+            .active_codes
+            .len()
+            .saturating_add(seg.len)
+            .min(count_len);
+        let add_counts = count_len
+            .saturating_sub(self.dict_counts.capacity())
+            .saturating_mul(size_of::<u64>());
+        let add_active = max_active
+            .saturating_sub(self.active_codes.capacity())
+            .saturating_mul(size_of::<u32>());
+        if let Err(err) = self.pre_reserve(&pool, add_counts.saturating_add(add_active)) {
+            if matches!(err, DataFusionError::ResourcesExhausted(_)) && !same_target {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+
+        if self.dict_counts.len() < count_len {
+            self.dict_counts
+                .reserve_exact(count_len - self.dict_counts.len());
+            self.dict_counts.resize(count_len, 0);
+        }
+        if self.active_codes.capacity() < max_active {
+            self.active_codes
+                .reserve_exact(max_active - self.active_codes.len());
+        }
+        self.sync_reservation(&pool)?;
+
+        if !same_target {
             self.target = Some(PendingDictTarget::from_segment(
                 values,
                 compacted.as_ref(),
                 is_count_star_only,
+                false,
+                0,
                 aggs,
                 seg,
             ));
         }
-        let off = *offset;
-        let mut seg_nulls = 0u64;
+
         if is_count_star_only && let Some(comp) = compacted {
-            let unique_len = comp.unique_values.len();
-            if self.dict_counts.len() < unique_len {
-                self.dict_counts.resize(unique_len, 0);
-            }
             let remap = comp.remap.as_slice();
             if codes_validity.all_true() {
                 visit_dict_codes(codes, off, seg.len, scratch.ctx, |_, code| {
@@ -266,31 +884,26 @@ impl PendingDictPreAgg {
                     }
                 })?;
             }
+        } else if codes_validity.all_true() {
+            visit_dict_codes(codes, off, seg.len, scratch.ctx, |_, code| {
+                if self.dict_counts[code] == 0 {
+                    self.active_codes
+                        .push(u32::try_from(code).expect("dict code fits in u32"));
+                }
+                self.dict_counts[code] += 1;
+            })?;
         } else {
-            if self.dict_counts.len() < dict_len {
-                self.dict_counts.resize(dict_len, 0);
-            }
-            if codes_validity.all_true() {
-                visit_dict_codes(codes, off, seg.len, scratch.ctx, |_, code| {
+            visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
+                if codes_validity.value(off + r) {
                     if self.dict_counts[code] == 0 {
                         self.active_codes
                             .push(u32::try_from(code).expect("dict code fits in u32"));
                     }
                     self.dict_counts[code] += 1;
-                })?;
-            } else {
-                visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
-                    if codes_validity.value(off + r) {
-                        if self.dict_counts[code] == 0 {
-                            self.active_codes
-                                .push(u32::try_from(code).expect("dict code fits in u32"));
-                        }
-                        self.dict_counts[code] += 1;
-                    } else {
-                        seg_nulls += 1;
-                    }
-                })?;
-            }
+                } else {
+                    seg_nulls += 1;
+                }
+            })?;
         }
         if let Some(t) = self.target.as_mut() {
             t.null_count = t.null_count.saturating_add(seg_nulls);
@@ -298,18 +911,14 @@ impl PendingDictPreAgg {
         Ok(true)
     }
 
-    /// Flushes any accumulated cross-segment dictionary code counts into `state`,
-    /// resolving each active dictionary code and aggregate value **once per
-    /// dictionary** instead of once per segment.
-    ///
-    /// When the GROUP BY key dictionary carries a [`CompactedDict`], folds
-    /// co-located aggregates (and lazy prefix-first `OnPair` `MIN`/`MAX`) by
-    /// `compacted_id` before hashing or probing L2.
+    /// Flushes any accumulated cross-segment dictionary code counts or direct
+    /// compacted accumulators into `state`, resolving each active dictionary
+    /// entry **once per dictionary** instead of once per segment.
     ///
     /// # Errors
     ///
-    /// Returns a [`datafusion::error::DataFusionError`] if dictionary decoding
-    /// or memory reservation fails.
+    /// Returns a [`DataFusionError`] if dictionary decoding or memory
+    /// reservation fails.
     pub(crate) fn flush_into(
         &mut self,
         state: &mut WorkerKeyState<HashedGermanStr>,
@@ -319,6 +928,13 @@ impl PendingDictPreAgg {
         let Some(target) = self.target.take() else {
             return Ok(());
         };
+        if target.direct_compacted {
+            let compacted = target
+                .key_compacted
+                .as_ref()
+                .expect("direct_compacted target always carries key_compacted");
+            return self.flush_direct_compacted_into(state, &target, compacted, aggs, scratch);
+        }
         if self.active_codes.is_empty() && target.null_count == 0 {
             return Ok(());
         }
@@ -333,18 +949,30 @@ impl PendingDictPreAgg {
         };
         let dict_len = key_vals_ref.len();
         let is_dense = self.active_codes.len().saturating_mul(4) >= dict_len;
-        let (dict_slot, dict, validity) = scratch.resolve_str_dict_direct(key_vals_ref)?;
+        let (dict_slot, dict, validity) = resolve_str_dict_for_flush(scratch, key_vals_ref)?;
         let hasher = scratch.hasher;
         let null_hash = hash_opt_bytes(hasher, None);
         let all_valid = validity.all_true();
 
+        let pool = Arc::clone(scratch.shared_dicts.memory_pool());
+        let needed_runs = self.active_codes.len().saturating_add(1);
+        let add_runs = needed_runs
+            .saturating_sub(self.resolved_runs.capacity())
+            .saturating_mul(size_of::<(HashedGermanStr, Option<usize>, u64)>());
+        self.pre_reserve(&pool, add_runs)?;
         self.resolved_runs.clear();
-        self.resolved_runs.reserve(self.active_codes.len() + 1);
+        if self.resolved_runs.capacity() < needed_runs {
+            self.resolved_runs.reserve_exact(needed_runs);
+        }
+        self.sync_reservation(&pool)?;
 
         if is_dense {
             self.active_codes.clear();
             match &dict {
                 BorrowedDict::Decoded(vbv) => {
+                    let entry_hashes = vbv
+                        .retained_flat_dict()
+                        .and_then(RetainedFlatDict::entry_hashes);
                     for c in 0..dict_len {
                         let cnt = self.dict_counts[c];
                         if cnt == 0 {
@@ -356,10 +984,11 @@ impl PendingDictPreAgg {
                         self.active_codes.push(c32);
                         let (gs, h) = if all_valid || validity.value(c) {
                             let bytes = vbv.bytes_at(c);
-                            (
-                                GermanStr::from_dict_entry(bytes, dict_slot, c32),
-                                hash_opt_bytes(hasher, Some(bytes)),
-                            )
+                            let hash = match entry_hashes {
+                                Some(hashes) => hashes[c],
+                                None => hash_opt_bytes(hasher, Some(bytes)),
+                            };
+                            (GermanStr::from_dict_entry(bytes, dict_slot, c32), hash)
                         } else {
                             (GermanStr::NULL, null_hash)
                         };
@@ -394,16 +1023,20 @@ impl PendingDictPreAgg {
         } else {
             match &dict {
                 BorrowedDict::Decoded(vbv) => {
+                    let entry_hashes = vbv
+                        .retained_flat_dict()
+                        .and_then(RetainedFlatDict::entry_hashes);
                     for (aidx, &c32) in self.active_codes.iter().enumerate() {
                         let c = c32 as usize;
                         let cnt = self.dict_counts[c];
                         self.dict_counts[c] = 0;
                         let (gs, h) = if all_valid || validity.value(c) {
                             let bytes = vbv.bytes_at(c);
-                            (
-                                GermanStr::from_dict_entry(bytes, dict_slot, c32),
-                                hash_opt_bytes(hasher, Some(bytes)),
-                            )
+                            let hash = match entry_hashes {
+                                Some(hashes) => hashes[c],
+                                None => hash_opt_bytes(hasher, Some(bytes)),
+                            };
+                            (GermanStr::from_dict_entry(bytes, dict_slot, c32), hash)
                         } else {
                             (GermanStr::NULL, null_hash)
                         };
@@ -443,6 +1076,23 @@ impl PendingDictPreAgg {
                 state.ingest_count_run(hk, hk.hash, cnt, aggs, scratch.local_dicts, scratch.arena);
             }
         } else {
+            let add_outer = aggs
+                .len()
+                .saturating_sub(self.pre_resolved_aggs.capacity())
+                .saturating_mul(size_of::<PreResolvedDictAgg>());
+            let mut add_inner = 0usize;
+            for (ai, kind) in aggs.iter().enumerate() {
+                let needed = self
+                    .active_codes
+                    .len()
+                    .saturating_mul(pre_resolved_agg_entry_bytes(kind));
+                let cur = self
+                    .pre_resolved_aggs
+                    .get(ai)
+                    .map_or(0, PreResolvedDictAgg::allocated_bytes);
+                add_inner = add_inner.saturating_add(geometric_growth_delta(cur, needed));
+            }
+            self.pre_reserve(&pool, add_outer.saturating_add(add_inner))?;
             if self.pre_resolved_aggs.len() != aggs.len() {
                 self.pre_resolved_aggs =
                     aggs.iter().map(PreResolvedDictAgg::new_for_kind).collect();
@@ -455,6 +1105,7 @@ impl PendingDictPreAgg {
             {
                 pre.refill_for_values(kind, vals_opt.as_ref(), &self.active_codes, scratch)?;
             }
+            self.sync_reservation(&pool)?;
             for &(hk, aidx_opt, cnt) in &self.resolved_runs {
                 state.ingest_pre_resolved_dict_run(
                     (hk, hk.hash),
@@ -467,6 +1118,172 @@ impl PendingDictPreAgg {
             }
         }
         self.active_codes.clear();
+        Ok(())
+    }
+
+    /// Flushes direct-compacted streaming accumulators into `state`, resolving
+    /// only the winning raw codes for sorted `FlatDict` `MIN`/`MAX` aggregates
+    /// and emitting each active compacted group once per dictionary.
+    fn flush_direct_compacted_into(
+        &mut self,
+        state: &mut WorkerKeyState<HashedGermanStr>,
+        target: &PendingDictTarget,
+        compacted: &CompactedDict,
+        aggs: &[AggKind],
+        scratch: &mut WorkerScratch<'_>,
+    ) -> DataFusionResult<()> {
+        let unique_len = compacted.unique_values.len();
+        let num_aggs = aggs.len();
+        let num_bytes_aggs = target.num_direct_bytes_aggs;
+        let null_slot_touched = self
+            .direct_active_flags
+            .get(unique_len)
+            .copied()
+            .unwrap_or(0)
+            != 0;
+        let has_null_key = null_slot_touched || target.null_count > 0;
+        if self.active_cids.is_empty() && !has_null_key {
+            return Ok(());
+        }
+
+        // Materialize winning `GermanStr` handles for sorted `FlatDict` MIN/MAX
+        // aggregates without triggering `VarBinViewArray` canonicalization.
+        if num_bytes_aggs > 0 {
+            let mut bytes_agg_idx = 0usize;
+            for (ai, (kind, vals_opt)) in aggs.iter().zip(target.agg_values.iter()).enumerate() {
+                if !matches!(kind, AggKind::MinBytes { .. } | AggKind::MaxBytes { .. }) {
+                    continue;
+                }
+                let vals = vals_opt
+                    .as_ref()
+                    .expect("direct sorted bytes agg carries values");
+                let retained = extract_retained_flat_dict(vals)
+                    .expect("direct sorted bytes agg is backed by RetainedFlatDict");
+                let flat = retained.flat();
+                let (dict_slot, _) = scratch
+                    .shared_dicts
+                    .get_or_decode_varbinview(vals, scratch.ctx)?;
+                if (dict_slot as usize) >= scratch.local_dicts.len() {
+                    *scratch.local_dicts = scratch.shared_dicts.snapshot();
+                }
+                for &cid in &self.active_cids {
+                    let slot = cid as usize;
+                    let winner = self.direct_best_codes[slot * num_bytes_aggs + bytes_agg_idx];
+                    if winner != u32::MAX
+                        && let Some(bytes) = flat.get_bytes(winner)
+                    {
+                        let gs = GermanStr::from_dict_entry(bytes, dict_slot, winner);
+                        let (lo, hi) = gs.to_u64_pair();
+                        self.direct_accs[slot * num_aggs + ai] = AccSlot { lo, hi };
+                    }
+                }
+                if null_slot_touched {
+                    let winner =
+                        self.direct_best_codes[unique_len * num_bytes_aggs + bytes_agg_idx];
+                    if winner != u32::MAX
+                        && let Some(bytes) = flat.get_bytes(winner)
+                    {
+                        let gs = GermanStr::from_dict_entry(bytes, dict_slot, winner);
+                        let (lo, hi) = gs.to_u64_pair();
+                        self.direct_accs[unique_len * num_aggs + ai] = AccSlot { lo, hi };
+                    }
+                }
+                bytes_agg_idx += 1;
+            }
+        }
+
+        if target.null_count > 0 {
+            let base = unique_len * num_aggs;
+            if !null_slot_touched {
+                for (ai, kind) in aggs.iter().enumerate() {
+                    self.direct_accs[base + ai] = AccSlot::init(kind);
+                }
+            }
+            for (ai, kind) in aggs.iter().enumerate() {
+                if matches!(kind, AggKind::CountStar) {
+                    self.direct_accs[base + ai].add_count(target.null_count);
+                }
+            }
+        }
+
+        let (dict_slot, dict, validity) =
+            resolve_str_dict_for_flush(scratch, &compacted.unique_values)?;
+        let hasher = scratch.hasher;
+        let null_hash = hash_opt_bytes(hasher, None);
+        let all_valid = validity.all_true();
+
+        match &dict {
+            BorrowedDict::Decoded(vbv) => {
+                let entry_hashes = vbv
+                    .retained_flat_dict()
+                    .and_then(RetainedFlatDict::entry_hashes);
+                for &cid in &self.active_cids {
+                    let c = cid as usize;
+                    let (gs, h) = if all_valid || validity.value(c) {
+                        let bytes = vbv.bytes_at(c);
+                        let hash = match entry_hashes {
+                            Some(hashes) => hashes[c],
+                            None => hash_opt_bytes(hasher, Some(bytes)),
+                        };
+                        (GermanStr::from_dict_entry(bytes, dict_slot, cid), hash)
+                    } else {
+                        (GermanStr::NULL, null_hash)
+                    };
+                    let base = c * num_aggs;
+                    state.ingest_pre_folded_accs(
+                        HashedGermanStr::new(gs, h),
+                        h,
+                        &self.direct_accs[base..base + num_aggs],
+                        aggs,
+                        scratch.local_dicts,
+                        scratch.arena,
+                    );
+                }
+            }
+            BorrowedDict::Compressed(comp) => {
+                for &cid in &self.active_cids {
+                    let c = cid as usize;
+                    let (gs, h) = if all_valid || validity.value(c) {
+                        let tok = comp.token_bytes_at(c);
+                        (
+                            GermanStr::from_compressed_dict_entry(tok, dict_slot, cid),
+                            hash_opt_bytes(hasher, Some(tok)),
+                        )
+                    } else {
+                        (GermanStr::NULL, null_hash)
+                    };
+                    let base = c * num_aggs;
+                    state.ingest_pre_folded_accs(
+                        HashedGermanStr::new(gs, h),
+                        h,
+                        &self.direct_accs[base..base + num_aggs],
+                        aggs,
+                        scratch.local_dicts,
+                        scratch.arena,
+                    );
+                }
+            }
+        }
+
+        if has_null_key {
+            let base = unique_len * num_aggs;
+            state.ingest_pre_folded_accs(
+                HashedGermanStr::new(GermanStr::NULL, null_hash),
+                null_hash,
+                &self.direct_accs[base..base + num_aggs],
+                aggs,
+                scratch.local_dicts,
+                scratch.arena,
+            );
+        }
+
+        for &cid in &self.active_cids {
+            self.direct_active_flags[cid as usize] = 0;
+        }
+        if unique_len < self.direct_active_flags.len() {
+            self.direct_active_flags[unique_len] = 0;
+        }
+        self.active_cids.clear();
         Ok(())
     }
 
@@ -483,15 +1300,42 @@ impl PendingDictPreAgg {
         aggs: &[AggKind],
         scratch: &mut WorkerScratch<'_>,
     ) -> DataFusionResult<()> {
+        let pool = Arc::clone(scratch.shared_dicts.memory_pool());
         let num_aggs = aggs.len();
         let unique_len = compacted.unique_values.len();
         let remap = compacted.remap.as_slice();
+        let active_len = self.active_codes.len();
+
+        let add_cid_map = unique_len
+            .saturating_sub(self.cid_to_slot.capacity())
+            .saturating_mul(size_of::<u32>());
+        let add_active_cids = active_len
+            .min(unique_len)
+            .saturating_sub(self.active_cids.capacity())
+            .saturating_mul(size_of::<u32>());
+        let add_raw = active_len
+            .saturating_sub(self.raw_entries.capacity())
+            .saturating_mul(size_of::<(u32, u64, u32)>());
+        self.pre_reserve(
+            &pool,
+            add_cid_map
+                .saturating_add(add_active_cids)
+                .saturating_add(add_raw),
+        )?;
+
         if self.cid_to_slot.len() < unique_len {
+            self.cid_to_slot
+                .reserve_exact(unique_len - self.cid_to_slot.len());
             self.cid_to_slot.resize(unique_len, u32::MAX);
         }
         self.active_cids.clear();
+        if self.active_cids.capacity() < active_len.min(unique_len) {
+            self.active_cids.reserve_exact(active_len.min(unique_len));
+        }
         self.raw_entries.clear();
-        self.raw_entries.reserve(self.active_codes.len());
+        if self.raw_entries.capacity() < active_len {
+            self.raw_entries.reserve_exact(active_len);
+        }
 
         let mut has_null_key = target.null_count > 0;
         for &raw_c32 in &self.active_codes {
@@ -521,41 +1365,65 @@ impl PendingDictPreAgg {
         }
 
         let num_groups = self.active_cids.len();
+        let needed_compacted_accs = num_groups.saturating_mul(num_aggs);
+        let add_compacted_accs = needed_compacted_accs
+            .saturating_sub(self.compacted_accs.capacity())
+            .saturating_mul(size_of::<AccSlot>());
+        let add_null_key_accs = if has_null_key {
+            num_aggs
+                .saturating_sub(self.null_key_accs.capacity())
+                .saturating_mul(size_of::<AccSlot>())
+        } else {
+            0
+        };
+        let add_best_codes = num_groups
+            .saturating_sub(self.best_codes.capacity())
+            .saturating_mul(size_of::<u32>());
+        let add_pre_outer = num_aggs
+            .saturating_sub(self.pre_resolved_aggs.capacity())
+            .saturating_mul(size_of::<PreResolvedDictAgg>());
+        self.pre_reserve(
+            &pool,
+            add_compacted_accs
+                .saturating_add(add_null_key_accs)
+                .saturating_add(add_best_codes)
+                .saturating_add(add_pre_outer),
+        )?;
         self.compacted_accs.clear();
-        self.compacted_accs.reserve(num_groups * num_aggs);
+        if self.compacted_accs.capacity() < needed_compacted_accs {
+            self.compacted_accs.reserve_exact(needed_compacted_accs);
+        }
         for _ in 0..num_groups {
             for kind in aggs {
                 self.compacted_accs.push(AccSlot::init(kind));
             }
         }
-        let mut null_key_accs: Vec<AccSlot> = if has_null_key {
-            let mut accs: Vec<AccSlot> = aggs.iter().map(AccSlot::init).collect();
+        self.null_key_accs.clear();
+        if has_null_key {
+            if self.null_key_accs.capacity() < num_aggs {
+                self.null_key_accs.reserve_exact(num_aggs);
+            }
+            for kind in aggs {
+                self.null_key_accs.push(AccSlot::init(kind));
+            }
             if target.null_count > 0 {
                 for (ai, kind) in aggs.iter().enumerate() {
                     if matches!(kind, AggKind::CountStar) {
-                        accs[ai].add_count(target.null_count);
+                        self.null_key_accs[ai].add_count(target.null_count);
                     }
                 }
             }
-            accs
-        } else {
-            Vec::new()
-        };
+        }
 
         if self.pre_resolved_aggs.len() != num_aggs {
             self.pre_resolved_aggs = aggs.iter().map(PreResolvedDictAgg::new_for_kind).collect();
         }
-        for (ai, ((pre, kind), vals_opt)) in self
-            .pre_resolved_aggs
-            .iter_mut()
-            .zip(aggs.iter())
-            .zip(target.agg_values.iter())
-            .enumerate()
-        {
+        self.sync_reservation(&pool)?;
+        for (ai, (kind, vals_opt)) in aggs.iter().zip(target.agg_values.iter()).enumerate() {
             if matches!(kind, AggKind::CountStar) {
                 for &(_, cnt, slot) in &self.raw_entries {
                     if slot == COMPACT_NULL_ID {
-                        null_key_accs[ai].add_count(cnt);
+                        self.null_key_accs[ai].add_count(cnt);
                     } else {
                         self.compacted_accs[(slot as usize) * num_aggs + ai].add_count(cnt);
                     }
@@ -564,11 +1432,14 @@ impl PendingDictPreAgg {
             }
             if matches!(kind, AggKind::MinBytes { .. } | AggKind::MaxBytes { .. })
                 && let Some(vals) = vals_opt.as_ref()
-                && let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(vals)
+                && let Some(retained) = extract_retained_flat_dict(vals)
             {
                 let flat = retained.flat();
                 let is_min = matches!(kind, AggKind::MinBytes { .. });
                 self.best_codes.clear();
+                if self.best_codes.capacity() < num_groups {
+                    self.best_codes.reserve_exact(num_groups);
+                }
                 self.best_codes.resize(num_groups, u32::MAX);
                 let mut null_best_code = u32::MAX;
                 if flat.is_sorted {
@@ -619,7 +1490,12 @@ impl PendingDictPreAgg {
                 let any_winner =
                     null_best_code != u32::MAX || self.best_codes.iter().any(|&w| w != u32::MAX);
                 if any_winner {
-                    let (dict_slot, _, _) = scratch.resolve_str_dict_direct(vals)?;
+                    let (dict_slot, _) = scratch
+                        .shared_dicts
+                        .get_or_decode_varbinview(vals, scratch.ctx)?;
+                    if (dict_slot as usize) >= scratch.local_dicts.len() {
+                        *scratch.local_dicts = scratch.shared_dicts.snapshot();
+                    }
                     for (slot, &winner) in self.best_codes.iter().enumerate() {
                         if winner != u32::MAX
                             && let Some(bytes) = flat.get_bytes(winner)
@@ -634,7 +1510,7 @@ impl PendingDictPreAgg {
                     {
                         let gs = GermanStr::from_dict_entry(bytes, dict_slot, null_best_code);
                         let (lo, hi) = gs.to_u64_pair();
-                        null_key_accs[ai] = AccSlot { lo, hi };
+                        self.null_key_accs[ai] = AccSlot { lo, hi };
                     }
                 }
                 continue;
@@ -654,6 +1530,9 @@ impl PendingDictPreAgg {
                     let is_min = matches!(kind, AggKind::MinBytes { .. });
                     let all_valid = view.all_valid();
                     self.best_codes.clear();
+                    if self.best_codes.capacity() < num_groups {
+                        self.best_codes.reserve_exact(num_groups);
+                    }
                     self.best_codes.resize(num_groups, u32::MAX);
                     let mut null_best_code = u32::MAX;
                     for &(raw_c32, _, slot) in &self.raw_entries {
@@ -714,7 +1593,7 @@ impl PendingDictPreAgg {
                     if null_best_code != u32::MAX {
                         let gs = view.decode_row_into_arena(null_best_code as usize, scratch.arena);
                         let (lo, hi) = gs.to_u64_pair();
-                        null_key_accs[ai] = AccSlot { lo, hi };
+                        self.null_key_accs[ai] = AccSlot { lo, hi };
                     }
                     continue;
                 }
@@ -725,40 +1604,58 @@ impl PendingDictPreAgg {
                     vals,
                     &self.raw_entries,
                     &mut self.compacted_accs,
-                    &mut null_key_accs,
+                    &mut self.null_key_accs,
                     (num_aggs, ai),
                     scratch,
                 )?
             {
                 continue;
             }
-            pre.refill_for_values(kind, vals_opt.as_ref(), &self.active_codes, scratch)?;
+            let needed_pre = self
+                .active_codes
+                .len()
+                .saturating_mul(pre_resolved_agg_entry_bytes(kind));
+            let cur_pre = self.pre_resolved_aggs[ai].allocated_bytes();
+            self.pre_reserve(&pool, geometric_growth_delta(cur_pre, needed_pre))?;
+            self.pre_resolved_aggs[ai].refill_for_values(
+                kind,
+                vals_opt.as_ref(),
+                &self.active_codes,
+                scratch,
+            )?;
+            self.sync_reservation(&pool)?;
+            let pre = &self.pre_resolved_aggs[ai];
             let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
             for (aidx, &(_, cnt, slot)) in self.raw_entries.iter().enumerate() {
                 if slot == COMPACT_NULL_ID {
-                    null_key_accs[ai].update_from_pre_resolved_dict(pre, aidx, cnt, &store);
+                    self.null_key_accs[ai].update_from_pre_resolved_dict(pre, aidx, cnt, &store);
                 } else {
                     self.compacted_accs[(slot as usize) * num_aggs + ai]
                         .update_from_pre_resolved_dict(pre, aidx, cnt, &store);
                 }
             }
         }
+        self.sync_reservation(&pool)?;
 
         let (dict_slot, dict, validity) =
-            scratch.resolve_str_dict_direct(&compacted.unique_values)?;
+            resolve_str_dict_for_flush(scratch, &compacted.unique_values)?;
         let hasher = scratch.hasher;
         let null_hash = hash_opt_bytes(hasher, None);
         let all_valid = validity.all_true();
         match &dict {
             BorrowedDict::Decoded(vbv) => {
+                let entry_hashes = vbv
+                    .retained_flat_dict()
+                    .and_then(RetainedFlatDict::entry_hashes);
                 for (slot, &cid) in self.active_cids.iter().enumerate() {
                     let c = cid as usize;
                     let (gs, h) = if all_valid || validity.value(c) {
                         let bytes = vbv.bytes_at(c);
-                        (
-                            GermanStr::from_dict_entry(bytes, dict_slot, cid),
-                            hash_opt_bytes(hasher, Some(bytes)),
-                        )
+                        let hash = match entry_hashes {
+                            Some(hashes) => hashes[c],
+                            None => hash_opt_bytes(hasher, Some(bytes)),
+                        };
+                        (GermanStr::from_dict_entry(bytes, dict_slot, cid), hash)
                     } else {
                         (GermanStr::NULL, null_hash)
                     };
@@ -801,7 +1698,7 @@ impl PendingDictPreAgg {
             state.ingest_pre_folded_accs(
                 HashedGermanStr::new(GermanStr::NULL, null_hash),
                 null_hash,
-                &null_key_accs,
+                &self.null_key_accs,
                 aggs,
                 scratch.local_dicts,
                 scratch.arena,

@@ -36,11 +36,11 @@ use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
 use super::german_str::{BYTE_HASHER_SEED, GermanStr, StrStore};
 use super::having::{HavingPredicate, matches_all_having};
 use super::key_layout::{FixedPlusStrOutputSlot, GroupKey};
-use super::memory::{IngestReservationPool, TrackedReservation};
+use super::memory::{IngestReservationPool, ScatterAccounting, TrackedReservation};
 use super::output::build_output_batches;
 use super::partitions::{
     EmptyStrPartitions, FlushedPart, IngestOutput, IngestPartitions, NUM_PARTITIONS,
-    PartitionInput, PartitionSlot, RadixSplitSpec,
+    PartitionInput, PartitionScatter, PartitionSlot, RadixSplitSpec,
 };
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSpec};
 use super::unordered_limit::emit_locked_results;
@@ -49,20 +49,28 @@ use super::unordered_limit::emit_locked_results;
 /// into adaptive 64/32 L2-resident sub-buckets.
 pub(crate) const MERGE_DIRECT_THRESHOLD: usize = 32_768;
 
-/// Row threshold above which a zero-column (`cols.is_empty()`) merge partition
-/// uses a 2-level `16 -> 8` (128-leaf, 16-TLB-entry) flat-slab radix split
-/// instead of 1-pass `64`-way.
+/// Row threshold above which a zero-column (`cols.is_empty()`) narrow-key merge
+/// partition uses a 1-pass 128-bucket reusable flat-slab radix split instead of
+/// 1-pass 64-way so each leaf [`MergeTable`] stays L2-resident without a second
+/// full-key scatter pass.
 pub(crate) const MERGE_LEAF_128_THRESHOLD: usize = 1_500_000;
 
 /// Row threshold above which a merge partition uses an adaptive 2-pass
-/// `16 -> 16` (256-leaf, 16-TLB-entry) radix split instead of 1-pass `64/32`
+/// `16 -> 16` (256-leaf, 16-TLB-entry) radix split instead of 1-pass `128/64/32`
 /// so extreme-cardinality single partitions stay L2-resident and never suffer
 /// DTLB thrash.
 pub(crate) const MERGE_TWO_LEVEL_THRESHOLD: usize = 8_000_000;
 
-/// Pass-2 radix fanout for the 2-level `16 -> 8` (128-leaf) zero-column split
+/// Single-pass leaf fanout for high-cardinality zero-column narrow-key partitions
 /// (`total_rows > MERGE_LEAF_128_THRESHOLD` and `<= MERGE_TWO_LEVEL_THRESHOLD`).
-const MERGE_TWO_LEVEL_128_PASS2_FANOUT: usize = 8;
+const MERGE_LEAF_128_BUCKETS: usize = 128;
+
+/// Maximum bucket count supported by [`FlatSlabScratch`] 1-pass SWWC staging.
+const FLAT_SLAB_MAX_BUCKETS: usize = MERGE_LEAF_128_BUCKETS;
+
+/// Stack-staging SWWC burst width for [`FlatSlabScratch`] (`128 * 8 * 16 B = 16 KiB`
+/// on stack for `u128` keys, fitting cleanly in L1d cache).
+const FLAT_SLAB_SWWC_BURST: usize = 8;
 
 /// Adaptive 1-pass sub-bucket fanout for narrow scatter specs (`<= 2` cols):
 /// `64` L2-resident sub-buckets (strictly within L1 DTLB capacity).
@@ -368,8 +376,388 @@ fn null_fixed_borrowed_sort_val(dt: &arrow::datatypes::DataType) -> BorrowedSort
     }
 }
 
+/// Reusable single-pass contiguous flat-slab radix buffer shared across all
+/// partitions owned by one output-partition worker.
+///
+/// Eliminates per-partition `Vec<K>` slab allocations, kernel page-zeroing on
+/// partition reuse, and double-scatter traffic for narrow (`size_of::<K>() <= 16`)
+/// zero-column (`cols.is_empty()`) partitions up to `128` leaf buckets.
+struct FlatSlabScratch<K: GroupKey> {
+    /// Contiguous scattered keys across all leaf buckets (retained across partitions).
+    keys: Vec<K>,
+    /// Optional contiguous RLE run lengths aligned with [`Self::keys`].
+    run_lens: Vec<u16>,
+    /// Prefix-sum bucket boundaries (`len == num_buckets + 1`).
+    offsets: Vec<usize>,
+    /// Reusable per-bucket flushed pre-aggregated chunks (`len >= num_buckets`).
+    flushed: Vec<FlushedPart<K>>,
+    /// Whether [`Self::run_lens`] holds active RLE run lengths for the current partition.
+    has_rle: bool,
+}
+
+impl<K: GroupKey> FlatSlabScratch<K> {
+    /// Creates an empty reusable [`FlatSlabScratch`].
+    fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            run_lens: Vec::new(),
+            offsets: Vec::new(),
+            flushed: Vec::new(),
+            has_rle: false,
+        }
+    }
+
+    /// Returns heap bytes currently retained by this reusable flat-slab scratch.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        let flushed_bytes: usize = self.flushed.iter().map(FlushedPart::allocated_bytes).sum();
+        self.keys
+            .capacity()
+            .saturating_mul(size_of::<K>())
+            .saturating_add(self.run_lens.capacity().saturating_mul(size_of::<u16>()))
+            .saturating_add(self.offsets.capacity().saturating_mul(size_of::<usize>()))
+            .saturating_add(flushed_bytes)
+    }
+
+    /// Borrows leaf bucket `b` as a zero-copy [`ScatteredSlice`].
+    #[inline]
+    fn bucket(&self, b: usize) -> ScatteredSlice<'_, K> {
+        let start = self.offsets[b];
+        let end = self.offsets[b + 1];
+        let run_lens = if self.has_rle {
+            &self.run_lens[start..end]
+        } else {
+            &[]
+        };
+        ScatteredSlice {
+            keys: &self.keys[start..end],
+            run_lens,
+            cols: &[],
+        }
+    }
+
+    /// Clears all per-bucket flushed vectors while retaining their heap capacities.
+    fn clear_flushed(&mut self) {
+        for fl in &mut self.flushed {
+            fl.clear();
+        }
+    }
+
+    /// Scatters zero-column `inp_flushed` and `inp_scattered` chunks in a single
+    /// radix pass (`spec.num_buckets <= FLAT_SLAB_MAX_BUCKETS`) into this reusable
+    /// contiguous slab using 2-pass exact count-then-scatter with stack-staged SWWC.
+    ///
+    /// Pre-reserves exact required bytes in `tracked` before any allocation so
+    /// tight memory pools return `ResourcesExhausted` cleanly with zero leaked bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if reserving slab or flushed-bucket capacity
+    /// exceeds the task memory pool limit.
+    fn scatter_single_pass(
+        &mut self,
+        mut inp_flushed: Vec<FlushedPart<K>>,
+        mut inp_scattered: Vec<PartitionScatter<K>>,
+        spec: RadixSplitSpec,
+        base_bytes: usize,
+        ctx: &MergeContext<'_>,
+        tracked: &mut TrackedReservation,
+    ) -> DataFusionResult<()> {
+        let num_buckets = spec.num_buckets;
+        debug_assert!(num_buckets.is_power_of_two() && num_buckets <= FLAT_SLAB_MAX_BUCKETS);
+        debug_assert!(ctx.scatter_spec.cols.is_empty());
+
+        let MergeContext {
+            aggs,
+            scatter_spec,
+            store,
+            hasher,
+            ingest_res,
+            ..
+        } = *ctx;
+        let num_aggs = aggs.len();
+        let key_mask = scatter_spec.key_mask();
+
+        let mut accounting = ScatterAccounting {
+            tracked,
+            base_bytes,
+            ingest_res: Some(ingest_res),
+        };
+
+        self.clear_flushed();
+        if self.flushed.len() < num_buckets {
+            self.flushed.resize_with(num_buckets, || FlushedPart {
+                keys: Vec::new(),
+                accs: Vec::new(),
+            });
+        }
+
+        // 1. Exact 2-pass count + pre-reserve + scatter for pre-aggregated flushed chunks.
+        let total_flushed: usize = inp_flushed.iter().map(|f| f.keys.len()).sum();
+        if total_flushed == 0 {
+            for chunk in inp_flushed.drain(..) {
+                let freed = chunk.allocated_bytes();
+                drop(chunk);
+                accounting.release_drained(freed);
+            }
+        } else {
+            let mut fl_counts = [0usize; FLAT_SLAB_MAX_BUCKETS];
+            for chunk in &inp_flushed {
+                for &k in &chunk.keys {
+                    let h = k.mask_key(key_mask).hash_key(store, hasher);
+                    fl_counts[spec.bucket_for_hash(h)] += 1;
+                }
+            }
+            let mut est_extra_flushed = 0usize;
+            for (b, &cnt) in fl_counts.iter().enumerate().take(num_buckets) {
+                let fl = &self.flushed[b];
+                if cnt > fl.keys.capacity() {
+                    est_extra_flushed = est_extra_flushed
+                        .saturating_add((cnt - fl.keys.capacity()).saturating_mul(size_of::<K>()));
+                }
+                let acc_needed = cnt.saturating_mul(num_aggs);
+                if acc_needed > fl.accs.capacity() {
+                    est_extra_flushed = est_extra_flushed.saturating_add(
+                        (acc_needed - fl.accs.capacity()).saturating_mul(size_of::<AccSlot>()),
+                    );
+                }
+            }
+            accounting.tracked.sync_exact(
+                accounting
+                    .base_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(est_extra_flushed),
+            )?;
+            for (b, &cnt) in fl_counts.iter().enumerate().take(num_buckets) {
+                let fl = &mut self.flushed[b];
+                if cnt > fl.keys.capacity() {
+                    fl.keys.reserve_exact(cnt);
+                }
+                let acc_needed = cnt.saturating_mul(num_aggs);
+                if acc_needed > fl.accs.capacity() {
+                    fl.accs.reserve_exact(acc_needed);
+                }
+            }
+            accounting.sync_with(self.allocated_bytes())?;
+            for chunk in inp_flushed.drain(..) {
+                let freed = chunk.allocated_bytes();
+                for (i, &k) in chunk.keys.iter().enumerate() {
+                    let h = k.mask_key(key_mask).hash_key(store, hasher);
+                    let sb = spec.bucket_for_hash(h);
+                    self.flushed[sb].keys.push(k);
+                    if num_aggs > 0 {
+                        let base = i * num_aggs;
+                        self.flushed[sb]
+                            .accs
+                            .extend_from_slice(&chunk.accs[base..base + num_aggs]);
+                    }
+                }
+                drop(chunk);
+                accounting.release_drained(freed);
+                accounting.sync_with(self.allocated_bytes())?;
+            }
+        }
+
+        // 2. Exact 2-pass count + pre-reserve + SWWC scatter for raw scattered chunks.
+        let total_scattered: usize = inp_scattered.iter().map(|s| s.keys.len()).sum();
+        let has_rle = inp_scattered.iter().any(|s| !s.run_lens.is_empty());
+        self.has_rle = has_rle;
+
+        if total_scattered == 0 {
+            for sp in inp_scattered.drain(..) {
+                let freed = sp.allocated_bytes();
+                drop(sp);
+                accounting.release_drained(freed);
+            }
+            self.offsets.clear();
+            self.offsets.resize(num_buckets + 1, 0);
+            accounting.sync_with(self.allocated_bytes())?;
+            return Ok(());
+        }
+
+        let mut counts = [0usize; FLAT_SLAB_MAX_BUCKETS];
+        for sp in &inp_scattered {
+            for &k in &sp.keys {
+                let h = k.mask_key(key_mask).hash_key(store, hasher);
+                counts[spec.bucket_for_hash(h)] += 1;
+            }
+        }
+        let offsets_target_cap = self.offsets.capacity().max(num_buckets + 1);
+        let keys_target_cap = self.keys.capacity().max(total_scattered);
+        let rle_target_cap = if has_rle {
+            self.run_lens.capacity().max(total_scattered)
+        } else {
+            self.run_lens.capacity()
+        };
+        let flushed_bytes: usize = self.flushed.iter().map(FlushedPart::allocated_bytes).sum();
+        let est_slab_bytes = keys_target_cap
+            .saturating_mul(size_of::<K>())
+            .saturating_add(rle_target_cap.saturating_mul(size_of::<u16>()))
+            .saturating_add(offsets_target_cap.saturating_mul(size_of::<usize>()))
+            .saturating_add(flushed_bytes);
+        accounting
+            .tracked
+            .sync_exact(accounting.base_bytes.saturating_add(est_slab_bytes))?;
+
+        self.offsets.clear();
+        if self.offsets.capacity() < num_buckets + 1 {
+            self.offsets.reserve_exact(num_buckets + 1);
+        }
+        let mut acc = 0usize;
+        for &c in &counts[..num_buckets] {
+            self.offsets.push(acc);
+            acc += c;
+        }
+        self.offsets.push(acc);
+        debug_assert_eq!(acc, total_scattered);
+
+        let mut cursors = [0usize; FLAT_SLAB_MAX_BUCKETS];
+        cursors[..num_buckets].copy_from_slice(&self.offsets[..num_buckets]);
+
+        if self.keys.len() < total_scattered {
+            if self.keys.capacity() < total_scattered {
+                self.keys.reserve_exact(total_scattered - self.keys.len());
+            }
+            self.keys.resize(total_scattered, K::ZERO);
+        }
+        if has_rle && self.run_lens.len() < total_scattered {
+            if self.run_lens.capacity() < total_scattered {
+                self.run_lens
+                    .reserve_exact(total_scattered - self.run_lens.len());
+            }
+            self.run_lens.resize(total_scattered, 0u16);
+        }
+        accounting.sync_with(self.allocated_bytes())?;
+
+        let keys_dst = &mut self.keys[..total_scattered];
+        let run_lens_dst = if has_rle {
+            &mut self.run_lens[..total_scattered]
+        } else {
+            &mut []
+        };
+        for sp in inp_scattered.drain(..) {
+            let freed = sp.allocated_bytes();
+            if !sp.keys.is_empty() {
+                if has_rle {
+                    scatter_flat_rle_swwc(
+                        &sp.keys,
+                        &sp.run_lens,
+                        (keys_dst, run_lens_dst),
+                        &mut cursors,
+                        key_mask,
+                        spec,
+                        (store, hasher),
+                    );
+                } else {
+                    scatter_flat_keys_swwc(
+                        &sp.keys,
+                        keys_dst,
+                        &mut cursors,
+                        key_mask,
+                        spec,
+                        (store, hasher),
+                    );
+                }
+            }
+            drop(sp);
+            accounting.release_drained(freed);
+        }
+        for (b, &cursor) in cursors.iter().enumerate().take(num_buckets) {
+            debug_assert_eq!(cursor, self.offsets[b + 1]);
+        }
+        accounting.sync_with(self.allocated_bytes())?;
+        Ok(())
+    }
+}
+
+/// Stack-staged SWWC scatter of non-RLE keys into a pre-sized contiguous slab
+/// for up to [`FLAT_SLAB_MAX_BUCKETS`] (`128`) buckets in one pass.
+fn scatter_flat_keys_swwc<K: GroupKey>(
+    keys: &[K],
+    keys_slab: &mut [K],
+    cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
+    key_mask: u128,
+    spec: RadixSplitSpec,
+    hash_ctx: (&StrStore<'_>, &LocalByteHasher),
+) {
+    let (store, hasher) = hash_ctx;
+    let mut stage = [[keys[0]; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+    let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+    for &k in keys {
+        let h = k.mask_key(key_mask).hash_key(store, hasher);
+        let sb = spec.bucket_for_hash(h);
+        let cur = usize::from(stage_len[sb]);
+        stage[sb][cur] = k;
+        if cur + 1 == FLAT_SLAB_SWWC_BURST {
+            let pos = cursors[sb];
+            let end = pos + FLAT_SLAB_SWWC_BURST;
+            keys_slab[pos..end].copy_from_slice(&stage[sb]);
+            cursors[sb] = end;
+            stage_len[sb] = 0;
+        } else {
+            stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+        }
+    }
+    for (sb, &cnt) in stage_len.iter().enumerate().take(spec.num_buckets) {
+        let n = usize::from(cnt);
+        if n > 0 {
+            let pos = cursors[sb];
+            let end = pos + n;
+            keys_slab[pos..end].copy_from_slice(&stage[sb][..n]);
+            cursors[sb] = end;
+        }
+    }
+}
+
+/// Stack-staged SWWC scatter of RLE `(keys, run_lens)` into pre-sized contiguous
+/// slabs for up to [`FLAT_SLAB_MAX_BUCKETS`] (`128`) buckets in one pass.
+fn scatter_flat_rle_swwc<K: GroupKey>(
+    keys: &[K],
+    run_lens: &[u16],
+    dst_slabs: (&mut [K], &mut [u16]),
+    cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
+    key_mask: u128,
+    spec: RadixSplitSpec,
+    hash_ctx: (&StrStore<'_>, &LocalByteHasher),
+) {
+    let (store, hasher) = hash_ctx;
+    let (keys_slab, run_lens_slab) = dst_slabs;
+    let has_run_lens = !run_lens.is_empty();
+    let mut stage_k = [[keys[0]; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+    let mut stage_r = [[0u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+    let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+    for (i, &k) in keys.iter().enumerate() {
+        let h = k.mask_key(key_mask).hash_key(store, hasher);
+        let sb = spec.bucket_for_hash(h);
+        let cur = usize::from(stage_len[sb]);
+        stage_k[sb][cur] = k;
+        stage_r[sb][cur] = if has_run_lens { run_lens[i] } else { 1 };
+        if cur + 1 == FLAT_SLAB_SWWC_BURST {
+            let pos = cursors[sb];
+            let end = pos + FLAT_SLAB_SWWC_BURST;
+            keys_slab[pos..end].copy_from_slice(&stage_k[sb]);
+            run_lens_slab[pos..end].copy_from_slice(&stage_r[sb]);
+            cursors[sb] = end;
+            stage_len[sb] = 0;
+        } else {
+            stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+        }
+    }
+    for (sb, &cnt) in stage_len.iter().enumerate().take(spec.num_buckets) {
+        let n = usize::from(cnt);
+        if n > 0 {
+            let pos = cursors[sb];
+            let end = pos + n;
+            keys_slab[pos..end].copy_from_slice(&stage_k[sb][..n]);
+            run_lens_slab[pos..end].copy_from_slice(&stage_r[sb][..n]);
+            cursors[sb] = end;
+        }
+    }
+}
+
 /// Runs the merge stage across all `part_indices` owned by one output partition,
-/// reusing one [`MergeScratch`] across partitions to eliminate allocator churn.
+/// reusing one [`MergeScratch`], one [`MergeTable`], and one [`FlatSlabScratch`]
+/// across partitions to eliminate allocator churn.
 fn run_merge_parts<K: GroupKey>(
     parts: &[PartitionSlot<K>; NUM_PARTITIONS],
     part_indices: &[usize],
@@ -380,6 +768,8 @@ fn run_merge_parts<K: GroupKey>(
 ) -> DataFusionResult<Vec<RecordBatch>> {
     let mut out = Vec::new();
     let mut scratch = MergeScratch::<K>::new(ctx.aggs.len());
+    let mut reusable_table = MergeTable::<K>::new(ctx.aggs);
+    let mut flat_slab = FlatSlabScratch::<K>::new();
     let thresholds = MergeThresholds {
         direct: MERGE_DIRECT_THRESHOLD,
         leaf_128: MERGE_LEAF_128_THRESHOLD,
@@ -394,33 +784,37 @@ fn run_merge_parts<K: GroupKey>(
                 thresholds,
                 tracked,
                 &mut scratch,
+                &mut reusable_table,
+                &mut flat_slab,
                 &key_sort_val,
                 &decode_keys,
             )?;
             out.append(&mut batches);
         }
     }
+    drop(flat_slab);
+    drop(reusable_table);
     drop(scratch);
     tracked.sync_exact(0)?;
     Ok(out)
 }
 
-/// Retained per-partition leaf-bucket executor owning the reusable [`MergeTable`],
-/// optional [`StreamingTopK`] heap, output batches, and row-unpack scratch.
-struct LeafBucketExecutor<'a, K: GroupKey> {
-    /// Reusable L2-resident hash table cleared per leaf bucket.
-    table: MergeTable<K>,
+/// Retained per-partition leaf-bucket executor borrowing the worker's reusable
+/// [`MergeTable`] and owning the optional [`StreamingTopK`] heap and output batches.
+struct LeafBucketExecutor<'a, 't, K: GroupKey> {
+    /// Reusable L2-resident hash table cleared per leaf bucket and retained across partitions.
+    table: &'t mut MergeTable<K>,
     /// Optional local Top-K selector fed across all leaf buckets.
     topk_heap: Option<StreamingTopK<'a, Option<K>>>,
     /// Accumulated output batches when Top-K is inactive.
     out_batches: Vec<RecordBatch>,
 }
 
-impl<'a, K: GroupKey> LeafBucketExecutor<'a, K> {
-    /// Creates a new [`LeafBucketExecutor`] for `ctx`.
-    fn new(ctx: &MergeContext<'a>) -> Self {
+impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
+    /// Creates a new [`LeafBucketExecutor`] borrowing `table` for `ctx`.
+    fn new(ctx: &MergeContext<'a>, table: &'t mut MergeTable<K>) -> Self {
         Self {
-            table: MergeTable::new(ctx.aggs),
+            table,
             topk_heap: ctx
                 .top_k
                 .map(|spec| StreamingTopK::<Option<K>>::new(spec, ctx.num_key_cols, ctx.aggs)),
@@ -630,6 +1024,8 @@ pub(crate) fn execute_merge_partition_with_all_thresholds<K: GroupKey>(
     decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
     let mut scratch = MergeScratch::<K>::new(ctx.aggs.len());
+    let mut reusable_table = MergeTable::<K>::new(ctx.aggs);
+    let mut flat_slab = FlatSlabScratch::<K>::new();
     tracked.sync_exact(scratch.allocated_bytes())?;
     let thresholds = MergeThresholds {
         direct: thresholds_tuple.0,
@@ -642,27 +1038,37 @@ pub(crate) fn execute_merge_partition_with_all_thresholds<K: GroupKey>(
         thresholds,
         tracked,
         &mut scratch,
+        &mut reusable_table,
+        &mut flat_slab,
         key_sort_val,
         decode_keys,
     );
+    drop(flat_slab);
+    drop(reusable_table);
     drop(scratch);
     tracked.sync_exact(0)?;
     res
 }
 
-/// Core merge partition execution sharing `scratch` across all partitions
-/// owned by a single output-partition worker.
+/// Core merge partition execution sharing `scratch`, `reusable_table`, and
+/// `flat_slab` across all partitions owned by a single output-partition worker.
 ///
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] if memory reservation, distinct dedup, key
 /// decoding, or batch construction fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal worker partition merge threads reusable scratch, table, and flat-slab state"
+)]
 fn execute_merge_partition_inner<K: GroupKey>(
     mut inp: PartitionInput<K>,
     ctx: &MergeContext<'_>,
     thresholds: MergeThresholds,
     tracked: &mut TrackedReservation,
     scratch: &mut MergeScratch<K>,
+    reusable_table: &mut MergeTable<K>,
+    flat_slab: &mut FlatSlabScratch<K>,
     key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
     decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
@@ -687,20 +1093,35 @@ fn execute_merge_partition_inner<K: GroupKey>(
         .take()
         .filter(|null_accs| matches_all_having(having, null_accs, aggs));
 
+    let worker_retained_without_table = || {
+        scratch
+            .allocated_bytes()
+            .saturating_add(flat_slab.allocated_bytes())
+    };
+
     // Direct path for small partitions: single L2-resident table.
     if total_rows <= thresholds.direct {
         let mut table = MergeTable::with_capacity(total_rows.min(16_384), aggs);
-        let scratch_bytes = scratch.allocated_bytes();
-        tracked.sync(table.allocated_bytes().saturating_add(scratch_bytes))?;
+        let retained_worker_bytes = scratch
+            .allocated_bytes()
+            .saturating_add(reusable_table.allocated_bytes())
+            .saturating_add(flat_slab.allocated_bytes());
+        tracked.sync(
+            table
+                .allocated_bytes()
+                .saturating_add(retained_worker_bytes),
+        )?;
         table.merge_chunks(
             inp.flushed,
             inp.scattered,
             ctx,
             tracked,
-            scratch_bytes,
+            retained_worker_bytes,
             true,
         )?;
-        let base_bytes = table.allocated_bytes().saturating_add(scratch_bytes);
+        let base_bytes = table
+            .allocated_bytes()
+            .saturating_add(retained_worker_bytes);
         let res = table.emit_results(
             null_group,
             ctx,
@@ -709,12 +1130,13 @@ fn execute_merge_partition_inner<K: GroupKey>(
             key_sort_val,
             decode_keys,
         );
-        tracked.sync_exact(scratch.allocated_bytes())?;
+        tracked.sync_exact(retained_worker_bytes)?;
         return res;
     }
 
-    // Shared state for 1-pass (64/32) and 2-pass (16 -> 16) radix paths.
-    let mut executor = LeafBucketExecutor::<K>::new(ctx);
+    // Shared state for 1-pass (128/64/32) and 2-pass (16 -> 16) radix paths.
+    reusable_table.clear();
+    let mut executor = LeafBucketExecutor::<K>::new(ctx, reusable_table);
 
     if let Some(null_accs) = null_group {
         if let Some(heap) = executor.topk_heap.as_mut() {
@@ -724,7 +1146,7 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 |ci| key_sort_val(None, ci),
                 store,
                 tracked,
-                scratch.allocated_bytes(),
+                worker_retained_without_table().saturating_add(executor.table.allocated_bytes()),
             )?;
         } else {
             let key_arrays = decode_keys(&[None])?;
@@ -734,20 +1156,54 @@ fn execute_merge_partition_inner<K: GroupKey>(
         }
     }
 
-    let has_rle = inp.scattered.iter().any(|s| !s.run_lens.is_empty());
-    let use_flat_slab = scatter_spec.cols.is_empty() && !has_rle && size_of::<K>() <= 16;
-    let use_two_level =
-        total_rows > thresholds.two_level || (use_flat_slab && total_rows > thresholds.leaf_128);
-    if use_two_level && use_flat_slab {
-        // 2-level non-RLE narrow fixed-key flat-slab radix split (`16 -> 8` = 128 leaves
-        // above `thresholds.leaf_128`, or `16 -> 16` = 256 leaves above `thresholds.two_level`):
-        // each pass touches <= 16 streams (100% L1 DTLB resident) with 1 contiguous slab.
-        let pass2_fanout = if total_rows > thresholds.two_level {
-            MERGE_TWO_LEVEL_FANOUT
+    let use_flat_slab = scatter_spec.cols.is_empty() && size_of::<K>() <= 16;
+    let use_two_level = total_rows > thresholds.two_level;
+    if use_flat_slab && !use_two_level {
+        // 1-pass L2-resident 64- or 128-way contiguous flat-slab scatter reusing
+        // `flat_slab` and `executor.table` across partitions (zero double-scatter,
+        // zero per-partition slab reallocs).
+        let num_buckets = if total_rows > thresholds.leaf_128 {
+            MERGE_LEAF_128_BUCKETS
         } else {
-            MERGE_TWO_LEVEL_128_PASS2_FANOUT
+            MERGE_SUB_BUCKETS_NARROW
         };
         let topk_init = executor.topk_bytes();
+        let scatter_base = topk_init
+            .saturating_add(scratch.allocated_bytes())
+            .saturating_add(executor.table.allocated_bytes());
+        flat_slab.scatter_single_pass(
+            inp.flushed,
+            inp.scattered,
+            RadixSplitSpec {
+                num_buckets,
+                shift: MERGE_RADIX_SHIFT,
+            },
+            scatter_base,
+            ctx,
+            tracked,
+        )?;
+        for b in 0..num_buckets {
+            let retained = flat_slab
+                .allocated_bytes()
+                .saturating_add(scratch.allocated_bytes());
+            executor.process_leaf(
+                (&flat_slab.flushed[b], flat_slab.bucket(b)),
+                &mut scratch.row_scratch,
+                ctx,
+                tracked,
+                retained,
+                (key_sort_val, decode_keys),
+            )?;
+            flat_slab.flushed[b].clear();
+        }
+    } else if use_flat_slab && use_two_level {
+        // Extreme single-partition skew (> `thresholds.two_level`): 2-level `16 -> 16`
+        // flat-slab radix split reusing `executor.table` across leaves and partitions.
+        let topk_init = executor.topk_bytes();
+        let worker_base = topk_init
+            .saturating_add(scratch.allocated_bytes())
+            .saturating_add(flat_slab.allocated_bytes())
+            .saturating_add(executor.table.allocated_bytes());
         let mut mid = scatter_into_flat_slab(
             RadixScatterInput {
                 flushed: inp.flushed,
@@ -756,7 +1212,7 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     num_buckets: MERGE_TWO_LEVEL_FANOUT,
                     shift: MERGE_RADIX_SHIFT,
                 },
-                base_bytes: topk_init.saturating_add(scratch.allocated_bytes()),
+                base_bytes: worker_base,
                 release_ingest: true,
             },
             ctx,
@@ -781,12 +1237,13 @@ fn execute_merge_partition_inner<K: GroupKey>(
             let pass2_base = mid_retained
                 .saturating_add(executor.table.allocated_bytes())
                 .saturating_add(scratch.allocated_bytes())
+                .saturating_add(flat_slab.allocated_bytes())
                 .saturating_add(topk_bytes);
             let mut leaf = scatter_slice_into_flat_slab(
                 Some(mid_fl),
                 mid_sc,
                 RadixSplitSpec {
-                    num_buckets: pass2_fanout,
+                    num_buckets: MERGE_TWO_LEVEL_FANOUT,
                     shift: MERGE_PASS2_SHIFT,
                 },
                 pass2_base,
@@ -800,12 +1257,14 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     .saturating_add(leaf_retained)
                     .saturating_add(executor.table.allocated_bytes())
                     .saturating_add(scratch.allocated_bytes())
+                    .saturating_add(flat_slab.allocated_bytes())
                     .saturating_add(topk_bytes),
             )?;
-            for b in 0..pass2_fanout {
+            for b in 0..MERGE_TWO_LEVEL_FANOUT {
                 let retained = mid_retained
                     .saturating_add(leaf_retained)
-                    .saturating_add(scratch.allocated_bytes());
+                    .saturating_add(scratch.allocated_bytes())
+                    .saturating_add(flat_slab.allocated_bytes());
                 executor.process_leaf(
                     (&leaf.flushed[b], leaf.slab.bucket(b)),
                     &mut scratch.row_scratch,
@@ -832,7 +1291,9 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     num_buckets: MERGE_TWO_LEVEL_FANOUT,
                     shift: MERGE_RADIX_SHIFT,
                 },
-                base_bytes: topk_init,
+                base_bytes: topk_init
+                    .saturating_add(executor.table.allocated_bytes())
+                    .saturating_add(flat_slab.allocated_bytes()),
                 release_ingest: true,
             },
             ctx,
@@ -850,6 +1311,7 @@ fn execute_merge_partition_inner<K: GroupKey>(
             let topk_bytes = executor.topk_bytes();
             let pass2_base = mid_bytes
                 .saturating_add(executor.table.allocated_bytes())
+                .saturating_add(flat_slab.allocated_bytes())
                 .saturating_add(topk_bytes);
             let mid_flushed = if mid.flushed.keys.is_empty() {
                 Vec::new()
@@ -882,11 +1344,14 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 outer_bytes
                     .saturating_add(executor.table.allocated_bytes())
                     .saturating_add(scratch.allocated_bytes())
+                    .saturating_add(flat_slab.allocated_bytes())
                     .saturating_add(topk_bytes),
             )?;
             for leaf in leaf_buckets {
                 let leaf_bytes_this = leaf.allocated_bytes();
-                let retained = outer_bytes.saturating_add(scratch.allocated_bytes());
+                let retained = outer_bytes
+                    .saturating_add(scratch.allocated_bytes())
+                    .saturating_add(flat_slab.allocated_bytes());
                 executor.process_leaf(
                     (&leaf.flushed, ScatteredSlice::from_scatter(&leaf.scattered)),
                     &mut scratch.row_scratch,
@@ -900,39 +1365,6 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 outer_bytes = outer_bytes.saturating_sub(leaf_bytes_this);
             }
         }
-    } else if use_flat_slab {
-        // 1-pass L2-resident 64-way contiguous flat-slab scatter for non-RLE
-        // narrow fixed-width keys (1 allocation, zero reallocs).
-        let topk_init = executor.topk_bytes();
-        let mut flat = scatter_into_flat_slab(
-            RadixScatterInput {
-                flushed: inp.flushed,
-                scattered: inp.scattered,
-                spec: RadixSplitSpec {
-                    num_buckets: MERGE_SUB_BUCKETS_NARROW,
-                    shift: MERGE_RADIX_SHIFT,
-                },
-                base_bytes: topk_init.saturating_add(scratch.allocated_bytes()),
-                release_ingest: true,
-            },
-            ctx,
-            tracked,
-        )?;
-        let flat_retained = flat.total_bytes;
-        for sb in 0..MERGE_SUB_BUCKETS_NARROW {
-            let retained = flat_retained.saturating_add(scratch.allocated_bytes());
-            executor.process_leaf(
-                (&flat.flushed[sb], flat.slab.bucket(sb)),
-                &mut scratch.row_scratch,
-                ctx,
-                tracked,
-                retained,
-                (key_sort_val, decode_keys),
-            )?;
-            flat.flushed[sb].clear();
-        }
-        drop(flat.flushed);
-        drop(flat.slab);
     } else {
         // 1-pass L2-resident 64/32-way columnar sub-buckets reusing `scratch.sb_flushed`
         // and `scratch.sb_scattered` across partitions (capped at 64 for L1 DTLB residency).
@@ -955,7 +1387,10 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     num_buckets: num_sb,
                     shift: MERGE_RADIX_SHIFT,
                 },
-                base_bytes: topk_init.saturating_add(row_scratch_bytes),
+                base_bytes: topk_init
+                    .saturating_add(row_scratch_bytes)
+                    .saturating_add(executor.table.allocated_bytes())
+                    .saturating_add(flat_slab.allocated_bytes()),
                 release_ingest: true,
             },
             RadixScatterDst {
@@ -967,7 +1402,9 @@ fn execute_merge_partition_inner<K: GroupKey>(
             tracked,
         )?;
         for sb in 0..num_sb {
-            let retained = scratch.allocated_bytes();
+            let retained = scratch
+                .allocated_bytes()
+                .saturating_add(flat_slab.allocated_bytes());
             let fl = &scratch.sb_flushed[sb];
             let sp = ScatteredSlice::from_scatter(&scratch.sb_scattered[sb]);
             executor.process_leaf(
@@ -983,11 +1420,12 @@ fn execute_merge_partition_inner<K: GroupKey>(
         }
     }
 
+    let worker_end_bytes = scratch
+        .allocated_bytes()
+        .saturating_add(executor.table.allocated_bytes())
+        .saturating_add(flat_slab.allocated_bytes());
     if let Some(heap) = executor.topk_heap {
-        tracked.sync_exact(
-            heap.allocated_bytes()
-                .saturating_add(scratch.allocated_bytes()),
-        )?;
+        tracked.sync_exact(heap.allocated_bytes().saturating_add(worker_end_bytes))?;
         let (top_keys, top_accs) = heap.finish();
         let num_groups = top_keys.len();
         let key_arrays = decode_keys(&top_keys)?;
@@ -1000,9 +1438,286 @@ fn execute_merge_partition_inner<K: GroupKey>(
             num_groups,
             store,
         )?;
-        tracked.sync_exact(scratch.allocated_bytes())?;
+        tracked.sync_exact(worker_end_bytes)?;
         return Ok(batches);
     }
-    tracked.sync_exact(scratch.allocated_bytes())?;
+    tracked.sync_exact(worker_end_bytes)?;
     Ok(executor.out_batches)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use arrow::array::{Array as _, Float64Array, Int64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, UnboundedMemoryPool};
+
+    use super::*;
+    use crate::oracle::vortex_engine::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
+    use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
+    use crate::oracle::vortex_engine::top_k::{TopKSortCol, TopKSpec};
+
+    /// Verifies that the single-pass 128-leaf narrow `u128` inline-payload
+    /// flat-slab merge reuses `FlatSlabScratch` and `MergeTable` across multiple
+    /// partitions, matches direct-path aggregate and Top-K results identically
+    /// (including mixed flushed + RLE chunks), and releases all pool reservations.
+    #[test]
+    fn single_pass_flat_slab_u128_reuse_aggregate_and_topk_parity() {
+        let store = StrStore::new(&[], &[]);
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let ingest_res = IngestReservationPool::new(Vec::new());
+        let key_field = Arc::new(Field::new("k", DataType::Int64, false));
+        let key_cols = vec![(0usize, Arc::clone(&key_field))];
+        let mut layout = KeyLayout::FixedU64(
+            FixedKeySchema::try_new(&[(0, DataType::Int64, false)], 64, false)
+                .expect("FixedU64 schema"),
+        );
+        let aggs = vec![
+            AggKind::CountStar,
+            AggKind::Sum {
+                proj_col: 1,
+                input_type: DataType::Int32,
+                output_type: DataType::Int64,
+                input_nullable: false,
+            },
+            AggKind::Avg {
+                proj_col: 2,
+                input_type: DataType::Int32,
+                input_nullable: false,
+            },
+        ];
+        let scatter_spec = ScatterSpec::build_with_inline(
+            &aggs,
+            &[None, Some((-100, 100)), Some((0, 4096))],
+            &key_cols,
+            &mut layout,
+        );
+        let inline = scatter_spec
+            .inline_payload
+            .as_ref()
+            .expect("inline payload active");
+        let sum_shift = inline.cols[0].fixed_col.bit_offset;
+        let avg_shift = inline.cols[1].fixed_col.bit_offset;
+
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("cnt", DataType::Int64, false),
+            Field::new("s", DataType::Int64, true),
+            Field::new("a", DataType::Float64, true),
+        ]));
+        let KeyLayout::FixedU128(fixed_schema) = &layout else {
+            panic!("expected promoted FixedU128 layout");
+        };
+        let key_sort = |k_opt: Option<u128>, ci: usize| {
+            fixed_schema.borrowed_sort_val(k_opt.expect("non-null key"), ci)
+        };
+        let decode_keys = |ks: &[Option<u128>]| Ok(fixed_schema.decode_u128_keys_opt(ks));
+
+        let make_partition = |seed: usize, rows: usize| -> PartitionInput<u128> {
+            let mut sp = PartitionScatter::<u128>::new(&scatter_spec);
+            for i in 0..rows {
+                let key = i64::try_from((seed * 10_000 + i) % 409).expect("key fits i64");
+                let s_val = i8::try_from((i + seed) % 21).expect("s_val fits i8") - 10;
+                let a_val = u16::try_from(((i * 19) + seed * 7) % 1920).expect("a_val fits u16");
+                let packed = u128::from(key.cast_unsigned())
+                    | (u128::from(s_val.cast_unsigned()) << sum_shift)
+                    | (u128::from(a_val) << avg_shift);
+                sp.keys.push(packed);
+            }
+            PartitionInput {
+                flushed: Vec::new(),
+                scattered: vec![sp],
+                null_acc: None,
+            }
+        };
+
+        let collect_map = |batches: &[RecordBatch]| -> BTreeMap<i64, (i64, i64, u64)> {
+            let mut map = BTreeMap::new();
+            for b in batches {
+                let ks = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("k");
+                let cs = b
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("cnt");
+                let ss = b
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("sum");
+                let av = b
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("avg");
+                for r in 0..b.num_rows() {
+                    assert!(!ss.is_null(r) && !av.is_null(r));
+                    let prev = map.insert(
+                        ks.value(r),
+                        (cs.value(r), ss.value(r), av.value(r).to_bits()),
+                    );
+                    assert!(prev.is_none(), "duplicate group key in output");
+                }
+            }
+            map
+        };
+
+        // 1. Reuse one `FlatSlabScratch` and one `MergeTable` across 3 partitions
+        //    entering the 1-pass 128-leaf flat-slab path, verifying exact parity
+        //    with direct path and zero slab reallocation on partitions 1..2.
+        let ctx_full = MergeContext {
+            aggs: &aggs,
+            scatter_spec: &scatter_spec,
+            mode: AggregateOutputMode::Final,
+            having: &[],
+            top_k: None,
+            num_key_cols: 1,
+            store: &store,
+            hasher: &hasher,
+            output_schema: &output_schema,
+            ingest_res: &ingest_res,
+        };
+        let mut scratch = MergeScratch::<u128>::new(aggs.len());
+        let mut reusable_table = MergeTable::<u128>::new(&aggs);
+        let mut flat_slab = FlatSlabScratch::<u128>::new();
+        let mut tracked = TrackedReservation::new("reuse_128", &pool);
+        tracked.sync_exact(scratch.allocated_bytes()).expect("sync");
+
+        let thresholds_128 = MergeThresholds {
+            direct: 16,
+            leaf_128: 64,
+            two_level: usize::MAX,
+        };
+        let mut cap_after_p0 = 0usize;
+        let mut table_bytes_after_p0 = 0usize;
+        for (p_idx, &(seed, rows)) in [(0usize, 4096usize), (1, 3072), (2, 2048)]
+            .iter()
+            .enumerate()
+        {
+            let got = execute_merge_partition_inner(
+                make_partition(seed, rows),
+                &ctx_full,
+                thresholds_128,
+                &mut tracked,
+                &mut scratch,
+                &mut reusable_table,
+                &mut flat_slab,
+                &key_sort,
+                &decode_keys,
+            )
+            .expect("1-pass 128-leaf merge");
+            if p_idx == 0 {
+                cap_after_p0 = flat_slab.keys.capacity();
+                table_bytes_after_p0 = reusable_table.allocated_bytes();
+                assert!(cap_after_p0 >= rows);
+                assert!(table_bytes_after_p0 > 0);
+            } else {
+                assert_eq!(
+                    flat_slab.keys.capacity(),
+                    cap_after_p0,
+                    "flat_slab must reuse allocation without growing on smaller partitions"
+                );
+                assert!(
+                    reusable_table.allocated_bytes() >= table_bytes_after_p0,
+                    "reusable_table must retain allocation across partitions"
+                );
+            }
+
+            let mut tracked_direct = TrackedReservation::new("direct_ref", &pool);
+            let expected = execute_merge_partition_with_all_thresholds(
+                make_partition(seed, rows),
+                &ctx_full,
+                &mut tracked_direct,
+                (usize::MAX, usize::MAX, usize::MAX),
+                &key_sort,
+                &decode_keys,
+            )
+            .expect("direct ref");
+            drop(tracked_direct);
+            assert_eq!(
+                collect_map(&got),
+                collect_map(&expected),
+                "partition {p_idx} aggregate parity mismatch"
+            );
+        }
+        drop(flat_slab);
+        drop(reusable_table);
+        drop(scratch);
+        tracked.sync_exact(0).expect("sync zero");
+        drop(tracked);
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. Top-K parity on 1-pass 128-leaf flat-slab path.
+        let top_k = TopKSpec {
+            limit: 10,
+            sort_cols: vec![
+                TopKSortCol {
+                    output_col: 1,
+                    descending: true,
+                    nulls_first: false,
+                },
+                TopKSortCol {
+                    output_col: 0,
+                    descending: false,
+                    nulls_first: false,
+                },
+            ],
+        };
+        let ctx_topk = MergeContext {
+            top_k: Some(&top_k),
+            ..ctx_full
+        };
+        let mut tracked_tk_direct = TrackedReservation::new("tk_direct", &pool);
+        let tk_direct = execute_merge_partition_with_all_thresholds(
+            make_partition(7, 4096),
+            &ctx_topk,
+            &mut tracked_tk_direct,
+            (usize::MAX, usize::MAX, usize::MAX),
+            &key_sort,
+            &decode_keys,
+        )
+        .expect("direct topk");
+        drop(tracked_tk_direct);
+
+        let mut tracked_tk_128 = TrackedReservation::new("tk_128", &pool);
+        let tk_128 = execute_merge_partition_with_all_thresholds(
+            make_partition(7, 4096),
+            &ctx_topk,
+            &mut tracked_tk_128,
+            (16, 64, usize::MAX),
+            &key_sort,
+            &decode_keys,
+        )
+        .expect("128-leaf topk");
+        drop(tracked_tk_128);
+        assert_eq!(collect_map(&tk_128), collect_map(&tk_direct));
+        assert_eq!(pool.reserved(), 0);
+
+        // 3. Tight MemoryPool OOM during flat-slab pre-reservation must return
+        //    ResourcesExhausted and leave `tight_pool.reserved() == 0`.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let mut tracked_oom = TrackedReservation::new("oom_128", &tight_pool);
+        let err = execute_merge_partition_with_all_thresholds(
+            make_partition(3, 4096),
+            &ctx_full,
+            &mut tracked_oom,
+            (16, 64, usize::MAX),
+            &key_sort,
+            &decode_keys,
+        );
+        assert!(
+            matches!(err, Err(DataFusionError::ResourcesExhausted(_))),
+            "expected ResourcesExhausted on tight pool, got {err:?}"
+        );
+        drop(tracked_oom);
+        assert_eq!(tight_pool.reserved(), 0);
+    }
 }

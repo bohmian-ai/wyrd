@@ -10,6 +10,7 @@ use super::super::german_str::{
     BorrowedDict, GermanStr, SharedBorrowedDictRegistry, hash_opt_bytes,
 };
 use super::read::{read_prim_f64, read_prim_i64, read_prim_u64};
+use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
 
 /// Maximum number of decoded dictionaries retained in a worker's MRU cache.
 const DICT_CACHE_CAPACITY: usize = 16;
@@ -119,6 +120,10 @@ pub(crate) struct CachedStrDict {
     pub(crate) validity: Mask,
     /// Slot index inside [`SharedBorrowedDictRegistry`].
     pub(crate) dict_slot: u32,
+    /// Canonical pointer address of the underlying [`crate::storage::file_cache::FlatDict`]
+    /// when `dict` is backed by a [`RetainedFlatDict`], enabling cache hits across
+    /// distinct outer `VortexArrayRef` wrappers sharing the same flat dictionary.
+    flat_dict_ptr: Option<usize>,
     /// Precomputed empty-string `""` code classifier.
     empty_str_code: EmptyStrCode,
     /// Lazily populated per-code `(GermanStr, hash)` table.
@@ -149,7 +154,14 @@ impl CachedStrDict {
                             entry.gstr = GermanStr::from_dict_entry(bytes, self.dict_slot, idx_u32);
                             entry.gstr_resolved = true;
                         }
-                        entry.hash = hash_opt_bytes(hasher, Some(bytes));
+                        entry.hash = if let Some(hashes) = values
+                            .retained_flat_dict()
+                            .and_then(RetainedFlatDict::entry_hashes)
+                        {
+                            hashes[idx]
+                        } else {
+                            hash_opt_bytes(hasher, Some(bytes))
+                        };
                     }
                     BorrowedDict::Compressed(comp) => {
                         let token_bytes = comp.token_bytes_at(idx);
@@ -278,13 +290,25 @@ impl DictValuesCache {
         self.saw_compressed
     }
 
-    /// Returns `true` if `values_arr` is already cached in this worker's string
-    /// dictionary MRU cache.
+    /// Returns `true` if `values_arr` (or its canonical underlying `FlatDict`)
+    /// is already cached in this worker's string dictionary MRU cache.
     #[inline]
     pub(crate) fn contains_str(&self, values_arr: &VortexArrayRef) -> bool {
-        self.str_entries
+        if self
+            .str_entries
             .iter()
             .any(|e| VortexArrayRef::ptr_eq(&e.source_values, values_arr))
+        {
+            return true;
+        }
+        if let Some(retained) = extract_retained_flat_dict(values_arr) {
+            let ptr = std::ptr::from_ref(retained.flat()) as usize;
+            return self
+                .str_entries
+                .iter()
+                .any(|e| e.flat_dict_ptr == Some(ptr));
+        }
+        false
     }
 
     /// Returns total worker-local heap bytes retained by this cache.
@@ -320,6 +344,13 @@ impl DictValuesCache {
             .str_entries
             .iter()
             .position(|e| VortexArrayRef::ptr_eq(&e.source_values, values_arr))
+            .or_else(|| {
+                let retained = extract_retained_flat_dict(values_arr)?;
+                let ptr = std::ptr::from_ref(retained.flat()) as usize;
+                self.str_entries
+                    .iter()
+                    .position(|e| e.flat_dict_ptr == Some(ptr))
+            })
         {
             mru_touch(&mut self.str_entries, pos);
             if matches!(self.str_entries[0].dict, BorrowedDict::Compressed(_)) {
@@ -342,6 +373,7 @@ impl DictValuesCache {
                 dict: BorrowedDict::Compressed(comp),
                 validity,
                 dict_slot,
+                flat_dict_ptr: None,
                 empty_str_code,
             };
             if self.str_entries.len() >= DICT_CACHE_CAPACITY {
@@ -353,6 +385,9 @@ impl DictValuesCache {
 
         let (dict_slot, values) = shared_dicts.get_or_decode_varbinview(values_arr, ctx)?;
         let validity = values.validity_mask(ctx)?;
+        let flat_dict_ptr = values
+            .retained_flat_dict()
+            .map(|r| std::ptr::from_ref(r.flat()) as usize);
 
         let empty_str_code = if let Some(retained) = values.retained_flat_dict() {
             match retained.flat().empty_code {
@@ -372,6 +407,7 @@ impl DictValuesCache {
             dict: BorrowedDict::Decoded(values),
             validity,
             dict_slot,
+            flat_dict_ptr,
             empty_str_code,
         };
         if self.str_entries.len() >= DICT_CACHE_CAPACITY {

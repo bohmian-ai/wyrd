@@ -32,7 +32,7 @@ use datafusion::physical_plan::{
 use futures_util::StreamExt as _;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::chunked::ChunkedArrayExt as _;
-use vortex::array::arrays::dict::DictArraySlotsExt as _;
+use vortex::array::arrays::dict::{DictArrayExt as _, DictArraySlotsExt as _};
 use vortex::array::arrays::extension::ExtensionArrayExt as _;
 use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
@@ -1220,7 +1220,7 @@ async fn execute_distinct_riders_scan(
                                 break;
                             };
                             let scan_batch = item?;
-                            consume_distinct_scan_batch(
+                            consume_distinct_scan_batch_inner(
                                 scan_batch,
                                 &spec_w.raw_schema,
                                 &needed_w,
@@ -1230,6 +1230,7 @@ async fn execute_distinct_riders_scan(
                                 &mut aggregator,
                                 &mut ctx,
                                 cancel_w.as_ref(),
+                                !spec_w.has_filter,
                             )?;
                         }
                         next_morsel = sched.next_for_worker(worker_idx);
@@ -2335,6 +2336,43 @@ fn prepare_column_span(
 /// Pco-encoded columns decode once per chunk instead of 64x per 1,024-row tile.
 const FALLBACK_CHUNK_ROWS: usize = 65_536;
 
+/// Attempts to extract a full, unmasked, non-null [`RetainedFlatDict`] whose
+/// Vortex [`Dict`] layout guarantees every dictionary entry is referenced by at
+/// least one row in `base_off..base_off + base_len`.
+///
+/// Returns `None` if the column is sliced, chunked across multiple leaves,
+/// nullable in either codes or values, or does not carry
+/// `dict.has_all_values_referenced() == true`.
+fn try_extract_full_referenced_flat_dict(
+    field_arr: &VortexArrayRef,
+    base_off: usize,
+    base_len: usize,
+) -> Option<RetainedFlatDict> {
+    let mut peeled = Vec::new();
+    peel_chunked_and_slice(field_arr, base_off, base_len, &mut peeled);
+    if peeled.len() != 1 {
+        return None;
+    }
+    let (leaf, leaf_off, leaf_len) = peeled.pop().expect("len checked to be 1");
+    let unwrapped = unwrap_shared(leaf);
+    let dict = unwrapped.as_opt::<Dict>()?;
+    if !dict.has_all_values_referenced() {
+        return None;
+    }
+    let codes_raw = unwrap_shared(dict.codes().clone());
+    if leaf_off != 0 || leaf_len != codes_raw.len() {
+        return None;
+    }
+    if !matches!(
+        codes_raw.validity().ok()?,
+        Validity::NonNullable | Validity::AllValid
+    ) {
+        return None;
+    }
+    let values = unwrap_shared(dict.values().clone());
+    extract_retained_flat_dict(&values)
+}
+
 /// Consumes one [`VortexScanBatch`] into `aggregator` using Journey 2
 /// [`PreparedPrimitive`] tiles (`<= 1,024` rows) and Journey 3
 /// [`extract_retained_flat_dict`] dictionary owners, falling back per-column
@@ -2347,6 +2385,7 @@ const FALLBACK_CHUNK_ROWS: usize = 65_536;
 ///
 /// Returns a [`DataFusionError`] on cancellation, Vortex decoding failure,
 /// Arrow fallback failure, or memory pool exhaustion.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal scan driver passing borrowed scratch, reservation, aggregator, and Vortex execution context"
@@ -2361,6 +2400,44 @@ fn consume_distinct_scan_batch(
     aggregator: &mut FusedDistinctAggregator,
     ctx: &mut ExecutionCtx,
     cancel: Option<&CancellationToken>,
+) -> DataFusionResult<()> {
+    consume_distinct_scan_batch_inner(
+        batch,
+        raw_schema,
+        needed_cols,
+        col_scratches,
+        tile_cols,
+        scratch_res,
+        aggregator,
+        ctx,
+        cancel,
+        true,
+    )
+}
+
+/// Internal scan-batch consumer supporting the unfiltered full-dictionary
+/// value-set fast path when `allow_full_dict_fast_path` is `true` and the
+/// underlying Vortex `Dict` guarantees all values are referenced without nulls.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, Vortex decoding failure,
+/// Arrow fallback failure, or memory pool exhaustion.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal scan driver passing borrowed scratch, reservation, aggregator, Vortex execution context, and filter flag"
+)]
+fn consume_distinct_scan_batch_inner(
+    batch: VortexScanBatch,
+    raw_schema: &SchemaRef,
+    needed_cols: &[usize],
+    col_scratches: &mut [ColTileScratch],
+    tile_cols: &mut TileColsScratch,
+    scratch_res: &mut FusedReservation,
+    aggregator: &mut FusedDistinctAggregator,
+    ctx: &mut ExecutionCtx,
+    cancel: Option<&CancellationToken>,
+    allow_full_dict_fast_path: bool,
 ) -> DataFusionResult<()> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -2400,6 +2477,24 @@ fn consume_distinct_scan_batch(
                 } else {
                     slice_validity(&struct_validity, base_off, base_len)?
                 };
+
+                // Unfiltered global single-column `COUNT(DISTINCT str)` fast path:
+                // when the Vortex `Dict` layout guarantees every dictionary entry
+                // is referenced and both ancestor and codes are non-null over the
+                // full un-sliced span, read the dictionary value set directly
+                // without preparing or decoding per-row codes.
+                if allow_full_dict_fast_path
+                    && matches!(base_ancestor, Validity::NonNullable | Validity::AllValid)
+                    && let Some(d_col_idx) = aggregator.is_global_single_bytes_distinct()
+                    && let Some(retained) = try_extract_full_referenced_flat_dict(
+                        struct_arr.unmasked_field(d_col_idx),
+                        base_off,
+                        base_len,
+                    )
+                {
+                    aggregator.ingest_global_full_dict(0, &retained, base_len)?;
+                    continue;
+                }
 
                 let base_scratch = col_scratches
                     .iter()
@@ -4691,5 +4786,121 @@ mod tests {
         let out = gen_agg.finish_final().expect("finish");
         assert_eq!(out.num_rows(), 256);
         assert_eq!(generous_pool.reserved(), 0);
+    }
+
+    /// Proves `Q05` global `COUNT(DISTINCT str)` across multiple Vortex
+    /// dictionary slices with overlapping strings, empty strings, nulls, and
+    /// unreferenced phantom dictionary entries produces exact results on both
+    /// the full-dictionary fast path and the `u64` bitmap fallback path.
+    #[test]
+    fn q05_global_dict_distinct_exact_across_full_and_unreferenced_slices_with_nulls_and_empty() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let raw_schema = Arc::new(Schema::new(vec![Field::new(
+            "phrase",
+            DataType::Utf8,
+            true,
+        )]));
+        let spec = FusedDistinctSpec {
+            group_col: None,
+            distincts: vec![DistinctColSpec {
+                col_idx: 0,
+                data_type: DataType::Utf8,
+                val_kind: DistinctValKind::Bytes,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        let needed_cols = collect_needed_columns(&spec);
+        let mut scratch_res = FusedReservation::new("test_q05_dict", &pool);
+        scratch_res
+            .sync_exact(estimate_tile_scratch_bytes(&needed_cols, &raw_schema))
+            .expect("scratch reserve");
+        let mut col_scratches: Vec<ColTileScratch> = needed_cols
+            .iter()
+            .map(|_| ColTileScratch::default())
+            .collect();
+        let mut tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
+        let mut agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
+        let vx_session = VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+
+        // Slice 1: ["", "alpha", "beta", "gamma"] with all entries referenced ->
+        // exercises unfiltered full-dictionary fast path directly AND pointer-skip.
+        let dict1 = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
+            flat: FlatDict {
+                offsets: Buffer::from_iter([0u32, 0, 5, 9, 14]),
+                bytes: b"alphabetagamma".to_vec(),
+                is_binary: false,
+                is_sorted: true,
+                empty_code: Some(0),
+            },
+            reservation: None,
+        }));
+        agg.ingest_global_full_dict(0, &dict1, 400)
+            .expect("ingest slice1 full dict");
+
+        // Slice 2: ["gamma", "phantom_unreferenced", "delta", ""] with
+        // all_values_referenced=false, code 1 NEVER referenced, and NULL rows ->
+        // exercises u64 bitmap path and proves phantom entries and NULLs are excluded.
+        let dict2 = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
+            flat: FlatDict {
+                offsets: Buffer::from_iter([0u32, 5, 25, 30, 30]),
+                bytes: b"gammaphantom_unreferenceddelta".to_vec(),
+                is_binary: false,
+                is_sorted: false,
+                empty_code: Some(3),
+            },
+            reservation: None,
+        }));
+        let vals2 =
+            varbin_array_from_retained_flat_dict(dict2, DType::Utf8(Nullability::NonNullable));
+        let raw_codes2: Vec<u32> = (0..300)
+            .map(|i| match i % 3 {
+                0 => 0, // "gamma" (overlap)
+                1 => 2, // "delta" (new)
+                _ => 3, // "" (overlap)
+            })
+            .collect();
+        let validity2 = Validity::from_iter((0..300).map(|i| i % 5 != 0));
+        let codes2 = PrimitiveArray::new(Buffer::from_iter(raw_codes2), validity2).into_array();
+        let dict_arr2 = DictArray::try_new(codes2, vals2)
+            .expect("dict2")
+            .into_array();
+        let struct2 = VortexStructArray::try_new(
+            FieldNames::from(["phrase"]),
+            vec![dict_arr2],
+            300,
+            Validity::NonNullable,
+        )
+        .expect("struct2")
+        .into_array();
+
+        consume_distinct_scan_batch(
+            VortexScanBatch::Vortex(struct2),
+            &raw_schema,
+            &needed_cols,
+            &mut col_scratches,
+            &mut tile_cols,
+            &mut scratch_res,
+            &mut agg,
+            &mut ctx,
+            None,
+        )
+        .expect("consume slice2");
+        // Re-ingest slice1 sharing the exact same RetainedFlatDict identity (pointer-skip).
+        agg.ingest_global_full_dict(0, &dict1, 400)
+            .expect("ingest slice1 repeat");
+
+        drop((tile_cols, col_scratches, scratch_res));
+        let out = agg.finish_final().expect("finish q05");
+        let cnt = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt")
+            .value(0);
+        // Exact distinct set: {"", "alpha", "beta", "gamma", "delta"} = 5.
+        assert_eq!(cnt, 5);
+        assert_eq!(pool.reserved(), 0);
     }
 }

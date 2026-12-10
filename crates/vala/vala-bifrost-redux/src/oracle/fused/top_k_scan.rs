@@ -1763,40 +1763,41 @@ impl VortexTopKScanExec {
 
         // Deduplicate physical files across file_groups/ranges for Phase 2 and share one
         // query-scoped `ScanCache` per physical file across its Phase 1 morsels.
-        let mut unique_files: Vec<PartitionedFile> = Vec::with_capacity(total_raw_files);
+        // Coalesce repartitioned contiguous `0..size` byte-range slices back into
+        // unsliced `PartitionedFile`s (`range: None`) so Option-A ZoneWalk and
+        // `Zoned` granule pruning unlock on repartitioned scans without widening
+        // any partial genuine byte-range subsets.
+        let coalesced_files = coalesce_full_file_ranges(&spec.file_scan_config.file_groups);
+        let mut unique_files: Vec<PartitionedFile> = Vec::with_capacity(coalesced_files.len());
         let mut file_caches: Vec<vortex::layout::scan::v2::ScanCache> =
-            Vec::with_capacity(total_raw_files);
-        let mut path_to_idx: HashMap<String, u32> = HashMap::with_capacity(total_raw_files);
-        let mut raw_morsels: Vec<TopKMorsel> = Vec::with_capacity(total_raw_files);
-        for (group_idx, group) in spec.file_scan_config.file_groups.iter().enumerate() {
-            for file in group.iter() {
-                let loc = file.object_meta.location.to_string();
-                let file_idx = if let Some(&idx) = path_to_idx.get(&loc) {
-                    idx
-                } else {
-                    let idx = u32::try_from(unique_files.len()).map_err(|_| {
-                        DataFusionError::Execution("file count exceeds u32".to_owned())
-                    })?;
-                    let mut clean = file.clone();
-                    clean.range = None;
-                    let _ = std::mem::take(&mut clean.extensions);
-                    unique_files.push(clean);
-                    file_caches.push(vortex::layout::scan::v2::ScanCache::default());
-                    path_to_idx.insert(loc, idx);
-                    idx
-                };
-                let mut morsel_file = file.clone();
-                morsel_file
-                    .extensions
-                    .insert(file_caches[file_idx as usize].clone());
-                raw_morsels.push(TopKMorsel {
-                    group_idx,
-                    file: morsel_file,
-                    file_idx,
-                    granule_stats: None,
-                    ordered_prunable: false,
-                });
-            }
+            Vec::with_capacity(coalesced_files.len());
+        let mut path_to_idx: HashMap<String, u32> = HashMap::with_capacity(coalesced_files.len());
+        let mut raw_morsels: Vec<TopKMorsel> = Vec::with_capacity(coalesced_files.len());
+        for (group_idx, mut morsel_file) in coalesced_files {
+            let loc = morsel_file.object_meta.location.to_string();
+            let file_idx = if let Some(&idx) = path_to_idx.get(&loc) {
+                idx
+            } else {
+                let idx = u32::try_from(unique_files.len())
+                    .map_err(|_| DataFusionError::Execution("file count exceeds u32".to_owned()))?;
+                let mut clean = morsel_file.clone();
+                clean.range = None;
+                let _ = std::mem::take(&mut clean.extensions);
+                unique_files.push(clean);
+                file_caches.push(vortex::layout::scan::v2::ScanCache::default());
+                path_to_idx.insert(loc, idx);
+                idx
+            };
+            morsel_file
+                .extensions
+                .insert(file_caches[file_idx as usize].clone());
+            raw_morsels.push(TopKMorsel {
+                group_idx,
+                file: morsel_file,
+                file_idx,
+                granule_stats: None,
+                ordered_prunable: false,
+            });
         }
 
         if raw_morsels.is_empty() {
@@ -3548,13 +3549,9 @@ async fn open_primary_col_zoned_header(
     leading_col_name: &str,
     cancel: &CancellationToken,
 ) -> DataFusionResult<Option<OpenedZonedColumnHeader>> {
-    use vortex::file::OpenOptionsSessionExt as _;
-
     check_cancelled(Some(cancel))?;
-    let open_fut = session
-        .open_options()
-        .with_file_size(file.object_meta.size)
-        .open_object_store(object_store, file.object_meta.location.clone());
+    let open_fut =
+        crate::oracle::vortex_scan::open_session_vortex_file(session, object_store, file);
     let opened = tokio::select! {
         biased;
         () = cancel.cancelled() => {
@@ -3820,6 +3817,113 @@ async fn read_zoned_plan_granules(
         return Ok(None);
     }
     Ok(Some(granules))
+}
+
+/// Collapses repartitioned byte-range slices that contiguously and
+/// non-overlappingly cover an entire physical file (`0..file.object_meta.size`)
+/// with no [`VortexAccessPlan`] extension back into a single unsliced
+/// [`PartitionedFile`] (`range: None`), returning `(group_idx, file)` pairs in
+/// deterministic order.
+///
+/// Any file whose slices do not contiguously cover `0..size` (partial subsets,
+/// gaps, overlaps, mismatched sizes or partition values, zero-byte files, or
+/// any slice carrying a [`VortexAccessPlan`]) is left completely untouched with
+/// its original ranged slices preserved verbatim. Already-unsliced files
+/// (`range: None`) are preserved untouched.
+#[must_use]
+pub(crate) fn coalesce_full_file_ranges(
+    file_groups: &[datafusion::datasource::physical_plan::FileGroup],
+) -> Vec<(usize, PartitionedFile)> {
+    /// Per-entry action decided after inspecting all slices for a physical path.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CoalesceAction {
+        /// Keep the original `PartitionedFile` unchanged.
+        KeepOriginal,
+        /// Collapse all slices of this path into one unsliced `PartitionedFile`.
+        CollapseToUnsliced,
+        /// Drop this secondary slice because it was merged into `CollapseToUnsliced`.
+        DropMerged,
+    }
+
+    let mut entries: Vec<(usize, &PartitionedFile)> = Vec::new();
+    for (group_idx, group) in file_groups.iter().enumerate() {
+        for file in group.files() {
+            entries.push((group_idx, file));
+        }
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let mut by_path: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, (_, file)) in entries.iter().enumerate() {
+        by_path
+            .entry(file.object_meta.location.as_ref())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut actions = vec![CoalesceAction::KeepOriginal; entries.len()];
+    for indices in by_path.values() {
+        let first = entries[indices[0]].1;
+        let file_size = first.object_meta.size;
+        let Ok(size_i64) = i64::try_from(file_size) else {
+            continue;
+        };
+        if size_i64 <= 0 {
+            continue;
+        }
+        let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(indices.len());
+        let mut eligible = true;
+        for &entry_idx in indices {
+            let file = entries[entry_idx].1;
+            let Some(ref range) = file.range else {
+                eligible = false;
+                break;
+            };
+            if file.object_meta.size != file_size
+                || file.partition_values != first.partition_values
+                || file.extensions.get::<VortexAccessPlan>().is_some()
+            {
+                eligible = false;
+                break;
+            }
+            ranges.push((range.start, range.end));
+        }
+        if !eligible {
+            continue;
+        }
+        ranges.sort_unstable();
+        let mut cursor = 0_i64;
+        let mut contiguous = true;
+        for (start, end) in ranges {
+            if start != cursor || end <= start {
+                contiguous = false;
+                break;
+            }
+            cursor = end;
+        }
+        if contiguous && cursor == size_i64 {
+            actions[indices[0]] = CoalesceAction::CollapseToUnsliced;
+            for &entry_idx in &indices[1..] {
+                actions[entry_idx] = CoalesceAction::DropMerged;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(entries.len());
+    for ((group_idx, file), action) in entries.into_iter().zip(actions) {
+        match action {
+            CoalesceAction::KeepOriginal => out.push((group_idx, file.clone())),
+            CoalesceAction::CollapseToUnsliced => {
+                let mut unsliced = file.clone();
+                unsliced.range = None;
+                out.push((group_idx, unsliced));
+            }
+            CoalesceAction::DropMerged => {}
+        }
+    }
+    out
 }
 
 /// Attempts to expand unsliced Vortex files in `raw_morsels` into per-granule
@@ -11716,6 +11820,259 @@ mod tests {
             fused_scores.value(1).to_bits(),
             base_scores.value(1).to_bits(),
             "row 1 bit-level parity with baseline"
+        );
+    }
+
+    /// Verifies `coalesce_full_file_ranges` collapses contiguous `0..size`
+    /// byte-range slices into ONE unsliced `PartitionedFile` (`range: None`)
+    /// while preserving partial subsets, gapped ranges, overlapping ranges,
+    /// files with `VortexAccessPlan`, and already-unsliced files untouched.
+    #[test]
+    fn coalesce_full_file_ranges_collapses_contiguous_and_preserves_partial_subsets() {
+        use datafusion::datasource::listing::FileRange;
+        use datafusion::datasource::physical_plan::FileGroup;
+
+        let make_ranged = |path: &str, size: u64, start: i64, end: i64| {
+            let mut pf = PartitionedFile::new(path, size);
+            pf.range = Some(FileRange { start, end });
+            pf
+        };
+
+        // 1. Contiguous 3-way split across multiple FileGroups -> collapses to 1 unsliced file.
+        let full_a = make_ranged("full_a.vortex", 900, 0, 300);
+        let full_b = make_ranged("full_a.vortex", 900, 300, 600);
+        let full_c = make_ranged("full_a.vortex", 900, 600, 900);
+
+        // 2. Partial genuine subset (`0..500` of `1000`) -> must NOT coalesce.
+        let partial = make_ranged("partial.vortex", 1000, 0, 500);
+
+        // 3. Gapped slices (`0..400` and `500..1000`) -> must NOT coalesce.
+        let gap1 = make_ranged("gapped.vortex", 1000, 0, 400);
+        let gap2 = make_ranged("gapped.vortex", 1000, 500, 1000);
+
+        // 4. Overlapping slices (`0..600` and `400..1000`) -> must NOT coalesce.
+        let ov1 = make_ranged("overlap.vortex", 1000, 0, 600);
+        let ov2 = make_ranged("overlap.vortex", 1000, 400, 1000);
+
+        // 5. Full range WITH a custom `VortexAccessPlan` -> must NOT coalesce.
+        let mut with_plan = make_ranged("planned.vortex", 500, 0, 500);
+        with_plan
+            .extensions
+            .insert(VortexAccessPlan::default().with_row_range(0..10));
+
+        // 6. Already unsliced -> preserved untouched.
+        let unsliced = PartitionedFile::new("already_unsliced.vortex", 700);
+
+        let groups = vec![
+            FileGroup::new(vec![full_a, partial, gap1, ov1]),
+            FileGroup::new(vec![full_b, gap2, ov2, with_plan]),
+            FileGroup::new(vec![full_c, unsliced]),
+        ];
+
+        let out = coalesce_full_file_ranges(&groups);
+        let find_all = |name: &str| -> Vec<&PartitionedFile> {
+            out.iter()
+                .filter(|(_, f)| f.object_meta.location.as_ref() == name)
+                .map(|(_, f)| f)
+                .collect()
+        };
+
+        let full_out = find_all("full_a.vortex");
+        assert_eq!(full_out.len(), 1, "contiguous 0..size must collapse to 1");
+        assert!(
+            full_out[0].range.is_none(),
+            "collapsed file must have range: None"
+        );
+
+        let partial_out = find_all("partial.vortex");
+        assert_eq!(partial_out.len(), 1);
+        assert_eq!(partial_out[0].range, Some(FileRange { start: 0, end: 500 }));
+
+        let gap_out = find_all("gapped.vortex");
+        assert_eq!(gap_out.len(), 2, "gapped slices must remain separate");
+        assert!(gap_out.iter().all(|f| f.range.is_some()));
+
+        let ov_out = find_all("overlap.vortex");
+        assert_eq!(ov_out.len(), 2, "overlapping slices must remain separate");
+        assert!(ov_out.iter().all(|f| f.range.is_some()));
+
+        let plan_out = find_all("planned.vortex");
+        assert_eq!(plan_out.len(), 1);
+        assert_eq!(plan_out[0].range, Some(FileRange { start: 0, end: 500 }));
+        assert!(plan_out[0].extensions.get::<VortexAccessPlan>().is_some());
+
+        let unsliced_out = find_all("already_unsliced.vortex");
+        assert_eq!(unsliced_out.len(), 1);
+        assert!(unsliced_out[0].range.is_none());
+    }
+
+    /// Verifies that a repartitioned `VortexTopKScanExec` whose `FileScanConfig`
+    /// has contiguous `0..size` `FileRange` slices unlocks `Zoned` granule
+    /// pruning (`topk_granules_pruned > 0`) and returns exact Top-K results.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repartitioned_vortex_top_k_scan_unlocks_zoned_granule_pruning() {
+        use std::num::NonZeroUsize;
+
+        use datafusion::datasource::listing::FileRange;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::SessionConfig;
+        use object_store::ObjectStoreExt as _;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::{PrimitiveArray, StructArray};
+        use vortex::array::validity::Validity;
+        use vortex::dtype::FieldNames;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::layout::LayoutStrategy;
+        use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
+        use vortex::layout::layouts::struct_::writer::StructStrategy;
+        use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+
+        let session = crate::oracle::vortex_scan::oracle_vortex_session();
+        // 8 zones x 512 rows = 4096 rows, ascending `ts` per zone.
+        let mut ts_vals = Vec::with_capacity(4096);
+        let mut payload_vals = Vec::with_capacity(4096);
+        for zone in 0..8_i64 {
+            for r in 0..512_i64 {
+                ts_vals.push(zone * 10_000 + r);
+                payload_vals.push(zone * 1_000 + r);
+            }
+        }
+        let struct_arr = StructArray::try_new(
+            FieldNames::from(["ts", "payload"]),
+            vec![
+                PrimitiveArray::from_iter(ts_vals).into_array(),
+                PrimitiveArray::from_iter(payload_vals).into_array(),
+            ],
+            4096,
+            Validity::NonNullable,
+        )
+        .expect("struct");
+
+        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+        let chunked_flat: Arc<dyn LayoutStrategy> =
+            Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
+        let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
+            chunked_flat,
+            Arc::clone(&flat),
+            ZonedLayoutOptions {
+                block_size: NonZeroUsize::new(512).expect("non-zero"),
+                ..ZonedLayoutOptions::default()
+            },
+        ));
+        let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
+            zoned,
+            RepartitionWriterOptions {
+                block_size_minimum: 0,
+                block_len_multiple: 512,
+                block_size_target: None,
+                canonicalize: false,
+            },
+        ));
+        let root_strategy: Arc<dyn LayoutStrategy> =
+            Arc::new(StructStrategy::new(Arc::clone(&flat), repartition));
+        let mut raw = Vec::new();
+        session
+            .write_options()
+            .with_strategy(root_strategy)
+            .write(&mut raw, struct_arr.into_array().to_array_stream())
+            .await
+            .expect("write zoned vortex");
+
+        let file_size = raw.len() as u64;
+        let mid = i64::try_from(file_size / 2).expect("mid");
+        let end = i64::try_from(file_size).expect("end");
+
+        let store = Arc::new(InMemory::new());
+        let path = "repart_topk/part-0.vortex";
+        store
+            .put(&ObjectPath::from(path), raw.into())
+            .await
+            .expect("put");
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("ts", DataType::Int64, false),
+            arrow::datatypes::Field::new("payload", DataType::Int64, false),
+        ]));
+        let vortex_source = VortexSource::new(Arc::clone(&schema).into(), session);
+
+        // Simulate DataFusion `repartitioned(...)`: split 0..size across 2 FileGroups.
+        let mut slice0 = PartitionedFile::new(path, file_size);
+        slice0.range = Some(FileRange { start: 0, end: mid });
+        let mut slice1 = PartitionedFile::new(path, file_size);
+        slice1.range = Some(FileRange { start: mid, end });
+
+        let fsc = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://repart-topk").expect("url"),
+            Arc::new(vortex_source.clone()) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(vec![
+            FileGroup::new(vec![slice0]),
+            FileGroup::new(vec![slice1]),
+        ])
+        .build();
+
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr {
+            expr: Arc::new(Column::new("ts", 0)),
+            options: SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        }])
+        .expect("ordering");
+
+        let exec = Arc::new(
+            VortexTopKScanExec::try_new(
+                ordering,
+                0,
+                5,
+                fsc,
+                vortex_source,
+                Arc::clone(&schema),
+                None,
+            )
+            .expect("try_new"),
+        );
+
+        let runtime_env = Arc::new(RuntimeEnvBuilder::new().build().expect("runtime"));
+        runtime_env.register_object_store(
+            ObjectStoreUrl::parse("memory://repart-topk")
+                .expect("url")
+                .as_ref(),
+            store,
+        );
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_target_partitions(2))
+                .with_runtime(runtime_env),
+        );
+
+        let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let batches = collect(Arc::clone(&exec) as Arc<dyn ExecutionPlan>, task_ctx)
+            .await
+            .expect("collect");
+        let cat = concat_batches(&schema, &batches).expect("concat");
+        let ts_col = cat
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("ts");
+        assert_eq!(ts_col.values().as_ref(), &[0, 1, 2, 3, 4]);
+
+        let metrics = exec.metrics().expect("metrics");
+        let pruned = metrics
+            .sum_by_name(TOPK_GRANULES_PRUNED_METRIC)
+            .map_or(0, |v| v.as_usize());
+        assert!(
+            pruned > 0,
+            "repartitioned 0..size VortexTopKScanExec must unlock Zoned granule pruning, got pruned={pruned}"
         );
     }
 }

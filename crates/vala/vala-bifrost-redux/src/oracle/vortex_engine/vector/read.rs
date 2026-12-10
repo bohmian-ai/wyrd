@@ -21,6 +21,18 @@ use super::super::german_str::{
 };
 use super::dictionary::{CachedPrimDict, DictValuesCache};
 use super::{DictCodes, VortexColumn, WorkerScratch};
+use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
+
+#[cfg(test)]
+static SPARSE_STR_DICT_TAKE_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns the cumulative number of sparse dictionary `take()` executions in
+/// [`resolve_sparse_str_dict_segment`] (test instrumentation only).
+#[cfg(test)]
+pub(crate) fn sparse_str_dict_take_calls() -> usize {
+    SPARSE_STR_DICT_TAKE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Visits dictionary codes `codes[offset..offset + len]` as `(row_idx, code)`.
 ///
@@ -425,6 +437,58 @@ pub(crate) fn resolve_str_segment(
             let off = *offset;
             if let Some(comp) = compacted {
                 let remap = comp.remap.as_slice();
+                if let Some(retained) = extract_retained_flat_dict(&comp.unique_values) {
+                    let (dict_slot, _) = scratch
+                        .shared_dicts
+                        .get_or_decode_varbinview(&comp.unique_values, scratch.ctx)?;
+                    if (dict_slot as usize) >= scratch.local_dicts.len() {
+                        *scratch.local_dicts = scratch.shared_dicts.snapshot();
+                    }
+                    let flat = retained.flat();
+                    let entry_hashes = retained.entry_hashes();
+                    let hasher = scratch.hasher;
+                    let null_h = hash_opt_bytes(hasher, None);
+                    if codes_validity.all_true() {
+                        visit_dict_codes(codes, off, len, scratch.ctx, |_, code| {
+                            let cid = remap[code];
+                            if cid == COMPACT_NULL_ID {
+                                out.push((GermanStr::NULL, null_h));
+                            } else {
+                                let bytes = flat
+                                    .get_bytes(cid)
+                                    .expect("compacted code within FlatDict bounds");
+                                let gs = GermanStr::from_dict_entry(bytes, dict_slot, cid);
+                                let h = match entry_hashes {
+                                    Some(hashes) => hashes[cid as usize],
+                                    None => hash_opt_bytes(hasher, Some(bytes)),
+                                };
+                                out.push((gs, h));
+                            }
+                        })?;
+                    } else {
+                        visit_dict_codes(codes, off, len, scratch.ctx, |r, code| {
+                            if codes_validity.value(off + r) {
+                                let cid = remap[code];
+                                if cid == COMPACT_NULL_ID {
+                                    out.push((GermanStr::NULL, null_h));
+                                } else {
+                                    let bytes = flat
+                                        .get_bytes(cid)
+                                        .expect("compacted code within FlatDict bounds");
+                                    let gs = GermanStr::from_dict_entry(bytes, dict_slot, cid);
+                                    let h = match entry_hashes {
+                                        Some(hashes) => hashes[cid as usize],
+                                        None => hash_opt_bytes(hasher, Some(bytes)),
+                                    };
+                                    out.push((gs, h));
+                                }
+                            } else {
+                                out.push((GermanStr::NULL, null_h));
+                            }
+                        })?;
+                    }
+                    return Ok(());
+                }
                 let (cached, ctx, hasher) =
                     scratch.get_or_decode_str_with_ctx(&comp.unique_values)?;
                 let null_h = hash_opt_bytes(hasher, None);
@@ -452,6 +516,21 @@ pub(crate) fn resolve_str_segment(
                     })?;
                 }
                 return Ok(());
+            }
+            // Already-decoded `RetainedFlatDict`: `would_full_decompress == false`.
+            // Borrow bytes/offsets directly and retain the owner in `shared_dicts`
+            // without sparse `HashMap`/`take()`/arena copies or per-entry lazy tables,
+            // reusing cached `FlatDict::entry_hashes()` when cache-resident.
+            if let Some(retained) = extract_retained_flat_dict(values) {
+                return resolve_retained_flat_dict_segment(
+                    codes,
+                    codes_validity,
+                    values,
+                    &retained,
+                    (off, len),
+                    scratch,
+                    out,
+                );
             }
             // Sparse post-filter fast path (e.g. Q22/Q21 `WHERE Title LIKE ...`):
             // when the dictionary is not yet cached and we would otherwise
@@ -530,6 +609,68 @@ pub(crate) fn resolve_str_segment(
     Ok(())
 }
 
+/// Resolves an already-decoded [`RetainedFlatDict`] segment in O(1) per row
+/// without sparse `HashMap`/`take()`/arena copying or per-entry lazy tables,
+/// retaining the dictionary owner in `scratch.shared_dicts` and reusing cached
+/// [`RetainedFlatDict::entry_hashes`] when available.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if registering the dictionary or unpacking
+/// FastLanes codes fails.
+fn resolve_retained_flat_dict_segment(
+    codes: &DictCodes,
+    codes_validity: &Mask,
+    values: &VortexArrayRef,
+    retained: &RetainedFlatDict,
+    (offset, len): (usize, usize),
+    scratch: &mut WorkerScratch<'_>,
+    out: &mut Vec<(GermanStr, u64)>,
+) -> DataFusionResult<()> {
+    let (dict_slot, _) = scratch
+        .shared_dicts
+        .get_or_decode_varbinview(values, scratch.ctx)?;
+    if (dict_slot as usize) >= scratch.local_dicts.len() {
+        *scratch.local_dicts = scratch.shared_dicts.snapshot();
+    }
+    let flat = retained.flat();
+    let entry_hashes = retained.entry_hashes();
+    let hasher = scratch.hasher;
+    let null_h = hash_opt_bytes(hasher, None);
+    if codes_validity.all_true() {
+        visit_dict_codes(codes, offset, len, scratch.ctx, |_, code| {
+            let c32 = u32::try_from(code).expect("dict code fits in u32");
+            let bytes = flat
+                .get_bytes(c32)
+                .expect("dict code within FlatDict bounds");
+            let gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
+            let h = match entry_hashes {
+                Some(hashes) => hashes[code],
+                None => hash_opt_bytes(hasher, Some(bytes)),
+            };
+            out.push((gs, h));
+        })?;
+    } else {
+        visit_dict_codes(codes, offset, len, scratch.ctx, |r, code| {
+            if codes_validity.value(offset + r) {
+                let c32 = u32::try_from(code).expect("dict code fits in u32");
+                let bytes = flat
+                    .get_bytes(c32)
+                    .expect("dict code within FlatDict bounds");
+                let gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
+                let h = match entry_hashes {
+                    Some(hashes) => hashes[code],
+                    None => hash_opt_bytes(hasher, Some(bytes)),
+                };
+                out.push((gs, h));
+            } else {
+                out.push((GermanStr::NULL, null_h));
+            }
+        })?;
+    }
+    Ok(())
+}
+
 /// Decompresses ONLY the unique active dictionary codes referenced by a sparse
 /// filtered `VortexColumn::Dict` segment (`len * 4 < values.len()`) via
 /// `values.take(unique_codes)`, copying the few decoded strings into
@@ -548,6 +689,8 @@ fn resolve_sparse_str_dict_segment(
     scratch: &mut WorkerScratch<'_>,
     out: &mut Vec<(GermanStr, u64)>,
 ) -> DataFusionResult<()> {
+    #[cfg(test)]
+    SPARSE_STR_DICT_TAKE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let null_h = hash_opt_bytes(scratch.hasher, None);
     let mut row_to_unique: Vec<u32> = Vec::with_capacity(len);
     let mut unique_codes: Vec<u32> = Vec::with_capacity(len.min(256));
@@ -1681,5 +1824,142 @@ pub(crate) fn read_arrow_bytes(array: &dyn arrow::array::Array, idx: usize) -> O
         Some(a.value(idx))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod flat_dict_read_tests {
+    use std::sync::Arc;
+
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use uuid::Uuid;
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::dtype::{DType, Nullability};
+    use vortex::mask::Mask;
+    use vortex::session::VortexSession;
+    use wyrd_spec::DataTenantId;
+
+    use super::{resolve_str_segment, sparse_str_dict_take_calls};
+    use crate::oracle::vortex_engine::german_str::{
+        BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrStore, hash_opt_bytes,
+    };
+    use crate::oracle::vortex_engine::vector::{
+        DictCodes, DictValuesCache, VortexColumn, WorkerScratch,
+    };
+    use crate::storage::file_cache::{
+        CacheOutcome, FlatDict, FlatDictKey, ImmutableFileCache, ObjectIdentity, RetainedFlatDict,
+        varbin_array_from_retained_flat_dict,
+    };
+
+    /// Verifies that `resolve_str_segment` recognizes an already-decoded
+    /// `RetainedFlatDict` BEFORE sparse decompression (`would_full_decompress == false`),
+    /// never invokes `take(...).execute::<VarBinViewArray>()`, copies zero bytes
+    /// into `scratch.arena`, and reuses cached `FlatDict::entry_hashes()`.
+    #[test]
+    fn retained_flat_dict_skips_sparse_take_and_reuses_entry_hashes() {
+        let dict_len = 4_096usize;
+        let mut offsets = Vec::with_capacity(dict_len + 1);
+        let mut bytes = Vec::new();
+        offsets.push(0u32);
+        for i in 0..dict_len {
+            let s = format!("https://domain-{:03}.example.com/path/{i:06}", i % 64);
+            bytes.extend_from_slice(s.as_bytes());
+            offsets.push(u32::try_from(bytes.len()).expect("offset fits in u32"));
+        }
+        let flat = FlatDict {
+            offsets: vortex::buffer::Buffer::from(offsets),
+            bytes,
+            is_sorted: false,
+            empty_code: None,
+            is_binary: false,
+        };
+        let cache = ImmutableFileCache::new(64 * 1024 * 1024, None);
+        let key = FlatDictKey {
+            tenant_id: DataTenantId::new(Uuid::now_v7()).expect("valid tenant id"),
+            object: ObjectIdentity::from_path("test/flat_dict_read.vortex", None),
+            col_id: 0,
+            dict_slice_id: 1,
+        };
+        let est_bytes = flat.retained_bytes();
+        let CacheOutcome::Cached(entry) = cache
+            .get_or_insert_flat_dict(key, est_bytes, || Ok::<_, ()>(flat.clone()))
+            .expect("cache admits flat dict")
+        else {
+            panic!("expected cached FlatDict");
+        };
+        let expected_hashes = entry.entry_hashes();
+        let retained = RetainedFlatDict::Cached(Arc::clone(&entry));
+        let values =
+            varbin_array_from_retained_flat_dict(retained, DType::Utf8(Nullability::NonNullable));
+
+        // Sparse segment: 32 rows out of 4,096 dict entries (`len * 4 < values.len()`).
+        let codes_vec: Vec<u32> = (0..32u32).map(|r| (r * 97) % 4_096).collect();
+        let col = VortexColumn::Dict {
+            codes: DictCodes::Primitive(PrimitiveArray::from_iter(codes_vec.clone())),
+            codes_validity: Mask::new_true(codes_vec.len()),
+            values: values.clone(),
+            compacted: None,
+            offset: 0,
+            len: codes_vec.len(),
+        };
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+        let mut dict_cache = DictValuesCache::default();
+        let mut local_dicts = Vec::new();
+        let mut arena = StrArena::default();
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let session = VortexSession::default();
+        let mut vx_ctx = session.create_execution_ctx();
+        let mut out = Vec::new();
+
+        let takes_before = sparse_str_dict_take_calls();
+        {
+            let mut scratch = WorkerScratch {
+                dict_cache: &mut dict_cache,
+                shared_dicts: &shared_dicts,
+                shared_eval: None,
+                local_dicts: &mut local_dicts,
+                arena: &mut arena,
+                hasher: &hasher,
+                ctx: &mut vx_ctx,
+            };
+            resolve_str_segment(&col, codes_vec.len(), &mut scratch, &mut out)
+                .expect("resolve retained flat dict segment");
+        }
+        let takes_after = sparse_str_dict_take_calls();
+
+        assert_eq!(
+            takes_after, takes_before,
+            "retained FlatDict must NOT invoke sparse take(...).execute::<VarBinViewArray>()"
+        );
+        assert_eq!(
+            arena.allocated_bytes(),
+            0,
+            "retained FlatDict must borrow strings zero-copy without copying into scratch.arena"
+        );
+        assert!(
+            shared_dicts.contains(&values).expect("registry lock"),
+            "retained FlatDict owner must be registered in shared_dicts"
+        );
+        assert_eq!(out.len(), codes_vec.len());
+
+        let store = StrStore::single(&local_dicts, arena.as_slice());
+        for (r, &(gs, h)) in out.iter().enumerate() {
+            let code = codes_vec[r];
+            let expected_bytes = flat.get_bytes(code).expect("valid code");
+            assert!(
+                gs.is_dict_ref(),
+                "long FlatDict string (> 12B) must remain a zero-copy dict ref"
+            );
+            store.with_bytes(gs, |opt| {
+                assert_eq!(opt, Some(expected_bytes));
+            });
+            assert_eq!(h, expected_hashes[code as usize]);
+            assert_eq!(h, hash_opt_bytes(&hasher, Some(expected_bytes)));
+        }
     }
 }

@@ -37,18 +37,24 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSource as _;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::logical_expr::Operator;
 use datafusion::object_store::ObjectStore;
-use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNullExpr, Literal, in_list};
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter_pushdown::PushedDown;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream,
 };
+use datafusion::scalar::ScalarValue;
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
 use tokio::task::JoinSet;
@@ -91,6 +97,11 @@ type EscapeWorkerResult =
 /// Maximum distinct primary fixed-key values checked via flat L1 linear scan
 /// before switching to a hash set for O(1) lookup.
 const LINEAR_PRIMARY_FILTER_MAX: usize = 32;
+
+/// Maximum distinct non-null locked primary keys pushed into Phase B's
+/// [`VortexSource`] `IN (...)` predicate so Bloom filters and `Zoned` bounds
+/// skip non-matching granules before decoding.
+const PHASE_B_PUSHDOWN_MAX_KEYS: usize = 1024;
 
 /// Maximum number of pilot morsels scanned serially in Phase A before escaping
 /// to parallel grouping when fewer than `LIMIT K` distinct groups are found.
@@ -307,6 +318,11 @@ struct PhaseBStats {
     pilot_morsels_scanned: AtomicUsize,
     /// `1` if Phase A escaped to parallel grouping after hitting its pilot budget.
     pilot_escaped: AtomicUsize,
+    /// `1` if Phase B pushed a locked primary-key `IN (...)` / `IS NULL` predicate
+    /// down into `VortexSource`.
+    phase_b_predicate_pushed: AtomicUsize,
+    /// Total rows received by Phase B workers from `VortexSource` streams.
+    phase_b_rows_received: AtomicUsize,
 }
 
 /// RAII guard tracking simultaneous in-flight Phase B workers in tests.
@@ -1988,59 +2004,67 @@ fn consume_arrow_batch_fixed_first(
     let has_null = filter.has_null();
     let single_col = matcher.secondary_positions.is_empty();
 
-    for row in 0..rb.num_rows() {
-        if (row & CANCEL_POLL_ROW_MASK) == 0 {
-            check_cancelled(cancel)?;
-        }
-        let cands: &[usize] = if prim_col.is_null(row) {
-            if !has_null {
+    let mut run_rows = || -> DataFusionResult<()> {
+        for row in 0..rb.num_rows() {
+            if (row & CANCEL_POLL_ROW_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            let cands: &[usize] = if prim_col.is_null(row) {
+                if !has_null {
+                    continue;
+                }
+                filter.null_groups()
+            } else {
+                match filter {
+                    PrimaryFixedFilter::Signed { dt, .. } => {
+                        let v = read_arrow_i64(prim_col, dt, row)?;
+                        if !filter.contains_i64(v) {
+                            continue;
+                        }
+                        filter.groups_for_i64(v)
+                    }
+                    PrimaryFixedFilter::Unsigned { dt, .. } => {
+                        let v = read_arrow_u64(prim_col, dt, row)?;
+                        if !filter.contains_u64(v) {
+                            continue;
+                        }
+                        filter.groups_for_u64(v)
+                    }
+                }
+            };
+            if cands.is_empty() {
                 continue;
             }
-            filter.null_groups()
-        } else {
-            match filter {
-                PrimaryFixedFilter::Signed { dt, .. } => {
-                    let v = read_arrow_i64(prim_col, dt, row)?;
-                    if !filter.contains_i64(v) {
-                        continue;
-                    }
-                    filter.groups_for_i64(v)
-                }
-                PrimaryFixedFilter::Unsigned { dt, .. } => {
-                    let v = read_arrow_u64(prim_col, dt, row)?;
-                    if !filter.contains_u64(v) {
-                        continue;
-                    }
-                    filter.groups_for_u64(v)
-                }
+            if single_col {
+                let slot = cands[0];
+                local_counts[slot] = local_counts[slot].saturating_add(1);
+                continue;
             }
-        };
-        if cands.is_empty() {
-            continue;
-        }
-        if single_col {
-            let slot = cands[0];
-            local_counts[slot] = local_counts[slot].saturating_add(1);
-            continue;
-        }
-        #[cfg(test)]
-        matcher
-            .stats
-            .secondary_probes
-            .fetch_add(1, AtomicOrdering::Relaxed);
-        'cand: for &g in cands {
-            let key = &matcher.locked_keys[g];
-            for &pos in &matcher.secondary_positions {
-                let (scan_col, ref dt) = matcher.group_scan_cols[pos];
-                if !arrow_col_row_eq_key_val(rb.column(scan_col).as_ref(), dt, row, &key[pos])? {
-                    continue 'cand;
+            #[cfg(test)]
+            matcher
+                .stats
+                .secondary_probes
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            'cand: for &g in cands {
+                let key = &matcher.locked_keys[g];
+                for &pos in &matcher.secondary_positions {
+                    let (scan_col, ref dt) = matcher.group_scan_cols[pos];
+                    if !arrow_col_row_eq_key_val(rb.column(scan_col).as_ref(), dt, row, &key[pos])?
+                    {
+                        continue 'cand;
+                    }
                 }
+                local_counts[g] = local_counts[g].saturating_add(1);
+                break;
             }
-            local_counts[g] = local_counts[g].saturating_add(1);
-            break;
         }
+        Ok(())
+    };
+    #[cfg(test)]
+    if rb.num_rows() > 0 {
+        return super::test_support::run_in_worker_hot_loop_scope(run_rows);
     }
-    Ok(())
+    run_rows()
 }
 
 /// Drains every batch from `stream` into `local_counts` while honoring
@@ -2083,6 +2107,14 @@ async fn drain_phase_b_stream(
         let batch = item?;
         #[cfg(test)]
         let _active_guard = ActiveWorkerGuard::enter(&matcher.stats);
+        #[cfg(test)]
+        matcher.stats.phase_b_rows_received.fetch_add(
+            match &batch {
+                VortexScanBatch::Vortex(arr) => arr.len(),
+                VortexScanBatch::Arrow(rb) => rb.num_rows(),
+            },
+            AtomicOrdering::Relaxed,
+        );
         consume_phase_b_batch(
             batch,
             raw_schema,
@@ -2098,6 +2130,149 @@ async fn drain_phase_b_stream(
         worker_res.sync(base_bytes)?;
     }
     Ok(())
+}
+
+/// Converts a locked signed integer/temporal value `v` to a DataFusion
+/// [`ScalarValue`] matching `dt`, returning `None` for unsupported types or
+/// out-of-range casts.
+fn signed_key_to_scalar(dt: &DataType, v: i64) -> Option<ScalarValue> {
+    match dt {
+        DataType::Int8 => Some(ScalarValue::Int8(Some(i8::try_from(v).ok()?))),
+        DataType::Int16 => Some(ScalarValue::Int16(Some(i16::try_from(v).ok()?))),
+        DataType::Int32 => Some(ScalarValue::Int32(Some(i32::try_from(v).ok()?))),
+        DataType::Int64 => Some(ScalarValue::Int64(Some(v))),
+        DataType::Date32 => Some(ScalarValue::Date32(Some(i32::try_from(v).ok()?))),
+        DataType::Date64 => Some(ScalarValue::Date64(Some(v))),
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            Some(ScalarValue::TimestampSecond(Some(v), tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            Some(ScalarValue::TimestampMillisecond(Some(v), tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            Some(ScalarValue::TimestampMicrosecond(Some(v), tz.clone()))
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            Some(ScalarValue::TimestampNanosecond(Some(v), tz.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Converts a locked unsigned integer value `v` to a DataFusion [`ScalarValue`]
+/// matching `dt`, returning `None` for unsupported types or out-of-range casts.
+fn unsigned_key_to_scalar(dt: &DataType, v: u64) -> Option<ScalarValue> {
+    match dt {
+        DataType::UInt8 => Some(ScalarValue::UInt8(Some(u8::try_from(v).ok()?))),
+        DataType::UInt16 => Some(ScalarValue::UInt16(Some(u16::try_from(v).ok()?))),
+        DataType::UInt32 => Some(ScalarValue::UInt32(Some(u32::try_from(v).ok()?))),
+        DataType::UInt64 => Some(ScalarValue::UInt64(Some(v))),
+        _ => None,
+    }
+}
+
+/// Builds a Phase B `(VortexSource, FileScanConfig)` with a pushed-down
+/// primary-key `IN (locked_keys)` (and `OR primary_col IS NULL` whenever a
+/// locked candidate has a `NULL` primary key) predicate conjuncted onto any
+/// existing scan predicate.
+///
+/// Returns `None` when the locked primary-key count exceeds
+/// [`PHASE_B_PUSHDOWN_MAX_KEYS`], the type is unsupported, or [`VortexSource`]
+/// declines pushdown, allowing callers to fall back cleanly to the original
+/// scan config while retaining the exact downstream matcher.
+fn build_phase_b_primary_pushdown(
+    spec: &FusedUnorderedLimitSpec,
+    filter: &PrimaryFixedFilter,
+    worker_cancel: &CancellationToken,
+    pool: &Arc<dyn MemoryPool>,
+) -> Option<(Arc<VortexSource>, FileScanConfig)> {
+    let (scan_col, literals, has_nulls) = match filter {
+        PrimaryFixedFilter::Signed {
+            scan_col,
+            dt,
+            values,
+            null_groups,
+            ..
+        } => {
+            if values.len() > PHASE_B_PUSHDOWN_MAX_KEYS {
+                return None;
+            }
+            let mut lits: Vec<Arc<dyn PhysicalExpr>> = Vec::with_capacity(values.len());
+            for &v in values {
+                let sv = signed_key_to_scalar(dt, v)?;
+                lits.push(Arc::new(Literal::new(sv)));
+            }
+            (*scan_col, lits, !null_groups.is_empty())
+        }
+        PrimaryFixedFilter::Unsigned {
+            scan_col,
+            dt,
+            values,
+            null_groups,
+            ..
+        } => {
+            if values.len() > PHASE_B_PUSHDOWN_MAX_KEYS {
+                return None;
+            }
+            let mut lits: Vec<Arc<dyn PhysicalExpr>> = Vec::with_capacity(values.len());
+            for &v in values {
+                let sv = unsigned_key_to_scalar(dt, v)?;
+                lits.push(Arc::new(Literal::new(sv)));
+            }
+            (*scan_col, lits, !null_groups.is_empty())
+        }
+    };
+
+    if literals.is_empty() && !has_nulls {
+        return None;
+    }
+
+    let field = spec.raw_schema.fields().get(scan_col)?;
+    let col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), scan_col));
+    let non_null_expr: Option<Arc<dyn PhysicalExpr>> = if literals.is_empty() {
+        None
+    } else if literals.len() == 1 {
+        let single = literals.into_iter().next().expect("checked len == 1");
+        Some(Arc::new(BinaryExpr::new(
+            Arc::clone(&col_expr),
+            Operator::Eq,
+            single,
+        )))
+    } else {
+        Some(in_list(Arc::clone(&col_expr), literals, &false, &spec.raw_schema).ok()?)
+    };
+
+    let pred: Arc<dyn PhysicalExpr> = match (non_null_expr, has_nulls) {
+        (Some(expr), false) => expr,
+        (None, true) => Arc::new(IsNullExpr::new(col_expr)),
+        (Some(expr), true) => Arc::new(BinaryExpr::new(
+            expr,
+            Operator::Or,
+            Arc::new(IsNullExpr::new(col_expr)),
+        )),
+        (None, false) => return None,
+    };
+
+    let prop = spec
+        .file_scan_config
+        .try_pushdown_filters(vec![pred], &ConfigOptions::default())
+        .ok()?;
+    if !prop.filters.iter().all(|p| matches!(p, PushedDown::Yes)) {
+        return None;
+    }
+    let updated_fsc = prop.updated_node?.downcast_ref::<FileScanConfig>()?.clone();
+    let updated_vs = Arc::new(
+        updated_fsc
+            .file_source()
+            .downcast_ref::<VortexSource>()?
+            .clone(),
+    );
+    crate::oracle::vortex_scan::bind_source_attempt_context(
+        &updated_vs,
+        Some(worker_cancel.clone()),
+        Some(Arc::clone(pool)),
+    );
+    Some((updated_vs, updated_fsc))
 }
 
 /// Runs one Phase B parallel worker draining its seeded `initial_stream` /
@@ -2120,6 +2295,8 @@ async fn run_phase_b_worker(
     mut initial_morsel: Option<Morsel>,
     scheduler: Arc<MorselScheduler>,
     spec: Arc<FusedUnorderedLimitSpec>,
+    phase_b_source: Arc<VortexSource>,
+    phase_b_config: Arc<FileScanConfig>,
     matcher: Arc<LockedGroupMatcher>,
     object_store: Arc<dyn ObjectStore>,
     shared_dicts: Arc<SharedProbeDictCache>,
@@ -2138,7 +2315,7 @@ async fn run_phase_b_worker(
     let mut local_counts = vec![0_i64; matcher.num_groups()];
     let mut tile_scratch = PrimaryTileScratch::for_filter(matcher.primary_fixed.as_ref());
 
-    let vx_session = spec.vortex_source.vortex_session().clone();
+    let vx_session = phase_b_source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
     let mut resolver = SpanProbeDictResolver::new(
         shared_dicts,
@@ -2169,9 +2346,9 @@ async fn run_phase_b_worker(
         .or_else(|| scheduler.next_for_worker(worker_idx))
     {
         check_cancelled(attempt_cancel.as_ref())?;
-        let open_fut = spec.vortex_source.open_scan_batches(
+        let open_fut = phase_b_source.open_scan_batches(
             Arc::clone(&object_store),
-            &spec.file_scan_config,
+            phase_b_config.as_ref(),
             morsel.group_idx,
             morsel.file,
         )?;
@@ -3134,11 +3311,33 @@ async fn execute_unordered_limit_inner(
         spec.group_scan_cols.clone(),
         locked_keys,
     ));
+    let (phase_b_source, phase_b_config, pushed_primary_pred) = matcher
+        .primary_fixed
+        .as_ref()
+        .and_then(|filter| build_phase_b_primary_pushdown(&spec, filter, &worker_cancel, &pool))
+        .map_or_else(
+            || {
+                (
+                    Arc::clone(&spec.vortex_source),
+                    Arc::new(spec.file_scan_config.clone()),
+                    false,
+                )
+            },
+            |(vs, fsc)| (vs, Arc::new(fsc), true),
+        );
     #[cfg(test)]
-    matcher
-        .stats
-        .pilot_morsels_scanned
-        .store(pilot_morsels_scanned, AtomicOrdering::Relaxed);
+    {
+        matcher
+            .stats
+            .pilot_morsels_scanned
+            .store(pilot_morsels_scanned, AtomicOrdering::Relaxed);
+        matcher
+            .stats
+            .phase_b_predicate_pushed
+            .store(usize::from(pushed_primary_pred), AtomicOrdering::Relaxed);
+    }
+    #[cfg(not(test))]
+    let _ = pushed_primary_pred;
     let shared_dicts = Arc::new(SharedProbeDictCache::new(
         &pool,
         decoded_onpair_cache,
@@ -3149,6 +3348,8 @@ async fn execute_unordered_limit_inner(
     for (worker_idx, initial_stream, initial_morsel) in seeds {
         let scheduler = Arc::clone(&scheduler);
         let spec = Arc::clone(&spec);
+        let phase_b_source = Arc::clone(&phase_b_source);
+        let phase_b_config = Arc::clone(&phase_b_config);
         let matcher = Arc::clone(&matcher);
         let object_store = Arc::clone(&object_store);
         let shared_dicts = Arc::clone(&shared_dicts);
@@ -3160,6 +3361,8 @@ async fn execute_unordered_limit_inner(
             initial_morsel,
             scheduler,
             spec,
+            phase_b_source,
+            phase_b_config,
             matcher,
             object_store,
             shared_dicts,
@@ -3232,6 +3435,18 @@ async fn execute_unordered_limit_inner(
                 .load(AtomicOrdering::Relaxed),
         ),
         pilot_escaped: AtomicUsize::new(0),
+        phase_b_predicate_pushed: AtomicUsize::new(
+            matcher
+                .stats
+                .phase_b_predicate_pushed
+                .load(AtomicOrdering::Relaxed),
+        ),
+        phase_b_rows_received: AtomicUsize::new(
+            matcher
+                .stats
+                .phase_b_rows_received
+                .load(AtomicOrdering::Relaxed),
+        ),
     });
 
     // All Phase B workers have joined, so refcount is 1: move `locked_keys`
@@ -3538,20 +3753,23 @@ mod tests {
             }
 
             let tiles = stats.prepared_tiles.load(AtomicOrdering::Relaxed);
-            let rejected = stats
-                .rows_rejected_on_fixed_key
-                .load(AtomicOrdering::Relaxed);
+            let pushed = stats.phase_b_predicate_pushed.load(AtomicOrdering::Relaxed);
+            let received = stats.phase_b_rows_received.load(AtomicOrdering::Relaxed);
             let sec_probes = stats.secondary_probes.load(AtomicOrdering::Relaxed);
             let in_flight = stats.in_flight_workers.load(AtomicOrdering::Relaxed);
             let peak_concurrent = stats.peak_concurrent_workers.load(AtomicOrdering::Relaxed);
             assert_eq!(in_flight, 0, "all workers must drain before completion");
+            assert_eq!(
+                pushed, 1,
+                "width={width}: Phase B must push locked primary-key IN (...) predicate into VortexSource"
+            );
             assert!(
                 tiles > 0,
                 "width={width}: Phase B must scan UserID via PreparedPrimitive<i64> tiles"
             );
             assert!(
-                rejected > 40_000,
-                "width={width}: fixed-key-first rejection must reject >40,000 rows before touching SearchPhrase, got {rejected}"
+                received < 256,
+                "width={width}: Phase B pushdown must eliminate >99.5% of non-matching rows in VortexSource before decoding, got {received} rows"
             );
             assert!(
                 sec_probes <= 64,
@@ -4866,5 +5084,173 @@ mod tests {
             assert_eq!(res.reserved(), actual_bytes);
         }
         assert_eq!(gen_pool.reserved(), 0, "control pool must settle to 0");
+    }
+
+    /// Verifies Q17 Phase-B primary-key `IN (...)` pushdown skips non-matching
+    /// files/granules in `VortexSource` while preserving exact counts, AND
+    /// preserves `NULL` primary keys via `IS NULL OR col IN (...)`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unordered_limit_phase_b_pushdown_skips_non_matching_files_and_preserves_null_keys() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Int64, true),
+            Field::new("search_phrase", DataType::Utf8, false),
+        ]));
+
+        // Part 0 locks 2 candidate groups: `(NULL, "null_phrase")` and `(42, "hit_phrase")`.
+        // Parts 1..4 contain mostly non-matching users (100_000..110_000), plus a few
+        // `(NULL, "null_phrase")` and `(42, "hit_phrase")` hits in parts 1 and 3, and
+        // ZERO matching users in parts 2 and 4.
+        let mut expected_null = 0_i64;
+        let mut expected_42 = 0_i64;
+        for part in 0..5_i64 {
+            let mut users: Vec<Option<i64>> = Vec::with_capacity(2048);
+            let mut phrases: Vec<String> = Vec::with_capacity(2048);
+            if part == 0 || part == 1 || part == 3 {
+                for _ in 0..3 {
+                    users.push(None);
+                    phrases.push("null_phrase".to_owned());
+                    expected_null += 1;
+                }
+                for _ in 0..4 {
+                    users.push(Some(42));
+                    phrases.push("hit_phrase".to_owned());
+                    expected_42 += 1;
+                }
+                // Same user_id=42 with a different secondary phrase (must NOT be counted).
+                users.push(Some(42));
+                phrases.push("other_phrase".to_owned());
+            }
+            while users.len() < 2048 {
+                let idx = i64::try_from(users.len()).expect("fits i64");
+                users.push(Some(100_000 + part * 10_000 + idx));
+                phrases.push(format!("miss_{part}_{idx}"));
+            }
+
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(users)),
+                    Arc::new(StringArray::from(phrases)),
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from(format!("q17_null_pushdown/part-{part}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("open writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown");
+        }
+
+        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
+        runtime.register_object_store(
+            &Url::parse("memory://q17-null/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session.clone()));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table = ListingTable::try_new(
+            ListingTableConfig::new(
+                ListingTableUrl::parse("memory://q17-null/q17_null_pushdown/").expect("url"),
+            )
+            .with_listing_options(opts)
+            .with_schema(Arc::clone(&schema)),
+        )
+        .expect("table");
+        ctx.register_table("hits", Arc::new(table))
+            .expect("register");
+
+        let plan = ctx
+            .sql("SELECT user_id, search_phrase, COUNT(*) AS c FROM hits GROUP BY user_id, search_phrase LIMIT 2")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = super::super::planner::fuse_vortex_plans(plan);
+        let exec = fused
+            .downcast_ref::<FusedUnorderedLimitExec>()
+            .or_else(|| {
+                fused
+                    .children()
+                    .into_iter()
+                    .find_map(|c| c.downcast_ref::<FusedUnorderedLimitExec>())
+            })
+            .expect("expected FusedUnorderedLimitExec");
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let (batch, res, stats) =
+            execute_unordered_limit_inner(Arc::clone(&exec.spec), ctx.task_ctx(), &metrics, 0)
+                .await
+                .expect("execute");
+        let stats = stats.expect("Phase B stats");
+
+        assert_eq!(
+            stats.phase_b_predicate_pushed.load(AtomicOrdering::Relaxed),
+            1,
+            "Phase B must push `col = 42 OR col IS NULL` into VortexSource"
+        );
+        let received = stats.phase_b_rows_received.load(AtomicOrdering::Relaxed);
+        assert!(
+            received < 128,
+            "Phase B pushdown must skip non-matching files/rows even with NULL key locked, got {received} rows"
+        );
+
+        assert_eq!(batch.num_rows(), 2);
+        let uids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("user_id");
+        let phrases = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("search_phrase");
+        let cnts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count");
+
+        let mut got: Vec<(Option<i64>, String, i64)> = (0..batch.num_rows())
+            .map(|r| {
+                (
+                    uids.is_valid(r).then(|| uids.value(r)),
+                    phrases.value(r).to_owned(),
+                    cnts.value(r),
+                )
+            })
+            .collect();
+        got.sort();
+        let mut expected = vec![
+            (None, "null_phrase".to_owned(), expected_null),
+            (Some(42), "hit_phrase".to_owned(), expected_42),
+        ];
+        expected.sort();
+        assert_eq!(
+            got, expected,
+            "NULL and non-NULL locked keys must match exact counts"
+        );
+
+        drop(res);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
     }
 }

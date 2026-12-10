@@ -1556,6 +1556,38 @@ fn try_fuse_ordered_top_k_scan(
         }
     }
 
+    // Narrow-output guard: two-phase late materialization only saves column I/O
+    // when the output carries wide payload columns (`output_col_count > sort_col_count + 1`,
+    // e.g. Q23 `SELECT *`) or at least one genuinely deferred payload column that
+    // is neither a sort key nor already read by the pushed filter predicate.
+    // Narrow queries whose output columns are already read in Phase 1 (e.g. Q24
+    // `SELECT SearchPhrase WHERE SearchPhrase <> '' ORDER BY EventTime`, Q25, Q26)
+    // stay on DataFusion's vectorized `SortExec(fetch=K)`.
+    if raw_out_indices.len() <= raw_lex_ordering.len() + 1 {
+        let pred_col_names: std::collections::HashSet<String> = leaf
+            .vortex_source
+            .predicate()
+            .map(|pred| {
+                datafusion::physical_expr::utils::collect_columns(pred)
+                    .into_iter()
+                    .map(|c| c.name().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_deferred_payload = raw_out_indices.iter().any(|&raw_idx| {
+            let is_sort_col = raw_lex_ordering.iter().any(|se| {
+                (se.expr.as_ref() as &dyn Any)
+                    .downcast_ref::<Column>()
+                    .is_some_and(|c| c.index() == raw_idx)
+            });
+            let is_pred_col = pred_col_names.contains(leaf.raw_schema.field(raw_idx).name());
+            !is_sort_col && !is_pred_col
+        });
+        if !has_deferred_payload {
+            return None;
+        }
+    }
+
     let exec = VortexTopKScanExec::try_new(
         raw_lex_ordering,
         skip,

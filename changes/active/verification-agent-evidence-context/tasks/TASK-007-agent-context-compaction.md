@@ -153,3 +153,39 @@ focused affected selections, reuse unchanged passing proof, and avoid routine
 baselines or overlapping suites. Run Rust format/lints/check:deps/codegen:check
 and changed Python/TS export/type checks.
 No live provider spend is needed for this task's protocol proof.
+
+## Recorded implementation evidence
+
+- **Pinned implementation commit range:** `1d2cf29768..93ea968046` (20 commits).
+- **Scenario 1 (Apply one policy to the outgoing request):**
+  - `crates/wyrd-spec/src/card/agent.rs` (`ContextOverflow`, `AgentRunConfigSpec`, `DEFAULT_MAX_CONTEXT_TOKENS = 300_000`, `DEFAULT_COMPACT_AT_PERCENT = 90`, validation tests).
+  - `crates/skald/skald-agent/src/context.rs` (`ContextPolicy`, `ContextAccounting`, pure shared-policy unit tests verifying identical decisions for equal `ContextUsage` across adapters and impossible-reserve rejection).
+  - `sdks/wyrd-sdk-rust/src/lib.rs`, `sdks/wyrd-sdk-python/tests/unit/cards/test_authoring.py` (18/18 passed), `sdks/wyrd-sdk-ts/wyrd/tests/unit/authoring.test.ts` (10/10 passed).
+  - `crates/skald/skald-agent/tests/integration/context_compaction.rs` (`small_request_applies_defaults_and_skips_compaction`, `impossible_reserves_rejected_before_dispatch`), `crates/vala/vala-verify/tests/integration/blocks_agent.rs` (`hosted_agent_executor_applies_run_config_and_fails_on_stop_without_summary`), `crates/wyrd/wyrd-server/tests/integration/pg_hosted_compaction.rs` (`scenario_1_and_4_real_governed_gateway_summary_fallback_and_stop`).
+- **Scenario 2 (Calculate the request actually sent):**
+  - `crates/skald/skald-spec/src/context.rs` (`calculate_request_input_tokens`, `extract_reserved_output_tokens`, `calculate_request_context_usage`, multimodal image bounds, unsupported-dialect/media rejection across OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini GenerateContent, and unsupported shapes).
+  - `crates/skald/skald-providers/src/clients/openai.rs` and `crates/skald/skald-runtime/src/mock.rs` (202/202 tests in `wyrd-skald-spec`, `wyrd-skald-providers`, `wyrd-skald-runtime`).
+- **Scenario 3 (Continue native state safely):**
+  - `crates/skald/skald-spec/src/wire/{openai_responses,anthropic_messages}.rs` (`OpenAiResponseItem::Compaction`, `OpenAiResponsesCompactRequest`/`Response`, `AnthropicContentBlock::Compaction`), `OpenAiClient::compact_responses` (`POST /responses/compact`).
+  - `crates/skald/skald-agent/tests/integration/context_compaction.rs` (native compaction + recount + opaque item replay + before/after `JournalEvent::ContextCompacted` + charged usage), `crates/vala/vala-verify/tests/integration/blocks_agent.rs` (`hosted_agent_executor_compacts_natively_and_journals_events`), `crates/wyrd/wyrd-server/tests/integration/pg_hosted_compaction.rs` (`scenario_6_inspect_a_compact_recover_reread_a_native_and_summary`).
+- **Scenario 4 (Summarize and continue without native support):**
+  - `crates/skald/skald-agent/src/compaction.rs` and `crates/skald/skald-agent/src/loop_runtime.rs` (bounded same-model summary with tools disabled, complete exchange boundaries preserving tool-call/result groups, Artifact content treated as data, validate & recount before commit).
+  - `crates/skald/skald-agent/tests/integration/context_compaction.rs`, `crates/vala/vala-verify/tests/integration/blocks_agent.rs` (`hosted_agent_executor_falls_back_to_summary_compaction_with_tools_disabled`), `crates/wyrd/wyrd-server/tests/integration/pg_hosted_compaction.rs` (`scenario_1_and_4_real_governed_gateway_summary_fallback_and_stop`, `scenario_6_inspect_a_compact_recover_reread_a_native_and_summary`).
+- **Scenario 5 (Stop, failure safety, and REQ-010 authority boundaries):**
+  - `crates/skald/skald-agent/tests/integration/context_compaction.rs` (stop without summary, immutable oversized input, unsupported accounting, failed/ineffective compaction preserving history, bounded transient retry, at-most-one successful compaction per pending call, charged compaction usage on failure, non-resetting timeout/allowances).
+  - `crates/vala/vala-verify/src/blocks/agent.rs` (`context_errors_are_terminal_with_stable_codes`).
+  - `crates/wyrd/wyrd-server/tests/integration/pg_hosted_compaction.rs` (`scenario_5_authority_boundaries_grant_revocation_and_external_source_revocation`).
+- **Scenario 6 (Inspect A, compact, recover, reread A):**
+  - `crates/wyrd/wyrd-server/tests/integration/pg_hosted_compaction.rs` (`scenario_6_inspect_a_compact_recover_reread_a_native_and_summary` exercising TASK-005 real tracking/storage query/download/open and TASK-009 `wyrd_search_tools`/`wyrd_describe_tool`/`wyrd_tool` controls in both native and summary compaction modes, finishing Run B during recovery, rediscovering compacted schema, rereading Run A's image & next table page without replaying completed side-effecting calls or retargeting to B, and fresh search selecting B).
+- **Focused verification commands executed on `93ea968046` (all PASS):**
+  - `mise run codegen:check && mise run check:deps && mise run py:typecheck && mise run py:format:check && mise run py:lints && mise run ts:format:check && mise run ts:lints`
+  - `mise exec -- cargo fmt --check -p wyrd-spec -p wyrd-skald-spec -p wyrd-skald-providers -p wyrd-skald-runtime -p wyrd-skald-agent -p wyrd-skald-prompt -p vala-verify -p wyrd-server -p wyrd-ai -p wyrd-sdk-python`
+  - `mise exec -- cargo clippy --locked -p wyrd-spec -p wyrd-skald-spec -p wyrd-skald-providers -p wyrd-skald-runtime -p wyrd-skald-agent -p vala-verify -p wyrd-server --all-targets -- -D warnings`
+  - `mise exec -- cargo nextest run --locked -p wyrd-spec -p wyrd-skald-spec -p wyrd-skald-providers -p wyrd-skald-runtime -p wyrd-skald-agent -p wyrd-ai --lib`
+  - `mise exec -- cargo nextest run --locked -p wyrd-skald-agent --test integration -E 'test(/context_compaction::/)'`
+  - `mise exec -- cargo nextest run --locked -p vala-verify --lib -E 'test(=blocks::agent::tests::context_errors_are_terminal_with_stable_codes)'`
+  - `mise exec -- cargo nextest run --locked -p vala-verify --test integration -E 'test(/hosted_agent_executor_/)'`
+  - `scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise exec -- cargo test --locked -p wyrd-server --test integration pg_hosted_compaction:: -- --test-threads=1'` (3/3 passed)
+  - `mise run ts:build && (cd sdks/wyrd-sdk-ts/wyrd && pnpm exec tsc --noEmit -p tsconfig.build.json && pnpm exec tsc --noEmit -p tsconfig.browser.json && pnpm exec vitest run tests/unit/authoring.test.ts)` (10/10 passed)
+  - `(cd sdks/wyrd-sdk-python && uv run maturin develop && uv run pytest tests/unit/cards/test_authoring.py)` (18/18 passed)
+- **Known limitation:** `GatewayOperation` in `wyrd-spec`/`wyrd-gateway` does not currently define a dedicated `/responses/compact` gateway operation, so `ServerWyrdGatewayCaller` inherits `WyrdGatewayCaller::compact`'s default `Ok(None)` and falls back cleanly to governed same-model summarization through `GatewayInvocation::run`, while native-capable `OpenAiClient` and `WyrdGatewayCaller` routes compact natively via `/responses/compact`.

@@ -315,7 +315,8 @@ impl<'a> IngestBudget<'a> {
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
-/// cannot admit the buffer growth or if arena offsets exceed `u32::MAX`.
+/// cannot admit the buffer growth, if the full arena extent overflows `u64::MAX`,
+/// or if a single slice length exceeds `u32::MAX`.
 #[inline]
 fn try_intern_bytes(
     arena: &mut ByteArena,
@@ -919,12 +920,23 @@ impl<K: MergeGroupKey> LocalGroupCounts<K> {
             .saturating_add(self.counts.capacity().saturating_mul(size_of::<u64>()))
     }
 
-    /// Emits all accumulated `(key, count)` pairs into `on_unique_count`.
+    /// Emits all accumulated `(key, count)` pairs into `on_unique_count`,
+    /// polling `cancel` every 4,096 groups so sibling cancellation interrupts
+    /// large emission phases promptly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation or propagates
+    /// any error from `on_unique_count`.
     fn emit_into(
         self,
+        cancel: Option<&CancellationToken>,
         mut on_unique_count: impl FnMut(K, u64) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
-        for (k, c) in self.keys.into_iter().zip(self.counts) {
+        for (i, (k, c)) in self.keys.into_iter().zip(self.counts).enumerate() {
+            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             on_unique_count(k, c)?;
         }
         Ok(())
@@ -1393,7 +1405,7 @@ fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
                 p1.release(freed);
             }
         }
-        local_counts.emit_into(on_unique_count)?;
+        local_counts.emit_into(cancel, on_unique_count)?;
         tracked.sync_exact(0)?;
         return Ok(());
     }
@@ -1424,7 +1436,7 @@ fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
             LocalGroupCounts::allocated_bytes,
         )?;
         for (local_counts, mut w_tracked) in results {
-            local_counts.emit_into(&mut on_unique_count)?;
+            local_counts.emit_into(cancel, &mut on_unique_count)?;
             w_tracked.sync_exact(0)?;
         }
         return Ok(());
@@ -1469,7 +1481,7 @@ fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
                 .saturating_add(local_counts.allocated_bytes()),
         )?;
     }
-    local_counts.emit_into(on_unique_count)?;
+    local_counts.emit_into(cancel, on_unique_count)?;
     tracked.sync_exact(0)?;
     Ok(())
 }
@@ -2055,8 +2067,8 @@ impl DictCodeCache {
     /// # Errors
     ///
     /// Returns [`DataFusionError::Internal`] if `code` is out of bounds, or
-    /// [`DataFusionError::ResourcesExhausted`] if `budget` refuses arena growth
-    /// or `arena` overflows `u32::MAX`.
+    /// [`DataFusionError::ResourcesExhausted`] if `budget` refuses arena growth,
+    /// `arena` extent overflows `u64::MAX`, or a single slice exceeds `u32::MAX`.
     #[inline]
     fn resolve_or_intern(
         &mut self,
@@ -5145,9 +5157,29 @@ fn downcast<T: Array + 'static>(array: &dyn Array) -> DataFusionResult<&T> {
     })
 }
 
+/// Returns a conservative upper bound on Arrow `GenericBytesViewBuilder` data
+/// block allocations for `out_of_line` bytes (strings/binary `> 12` bytes).
+///
+/// Arrow's `GenericBytesViewBuilder` starts at 8 KiB and doubles geometrically
+/// (`16 KiB`, `32 KiB`, ...) on each new block, so total block capacity is
+/// bounded by `2 * next_power_of_two(out_of_line).max(16 KiB)`.
+#[inline]
+fn estimate_view_data_block_bytes(out_of_line: usize) -> usize {
+    if out_of_line == 0 {
+        return 0;
+    }
+    let min_block = 16 * 1024;
+    let rounded = out_of_line
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
+        .max(min_block);
+    rounded.saturating_mul(2)
+}
+
 /// Estimates output Arrow builder memory required by [`emit_merged_batch`] so
 /// output construction overlap with live `groups` and `arena` is strictly
-/// pre-admitted against `memory_pool` before allocating Arrow buffers.
+/// pre-admitted against `memory_pool` before allocating pre-sized Arrow
+/// builders.
 fn estimate_merged_batch_bytes(
     spec: &FusedDistinctSpec,
     mode: AggregateOutputMode,
@@ -5167,12 +5199,7 @@ fn estimate_merged_batch_bytes(
             other => other,
         };
         let key_bytes = match logical_dt {
-            DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Binary
-            | DataType::LargeBinary
-            | DataType::BinaryView => {
+            DataType::Utf8 | DataType::Binary => {
                 let payload: usize = groups
                     .iter()
                     .map(|g| match g.key {
@@ -5180,8 +5207,33 @@ fn estimate_merged_batch_bytes(
                         _ => 0,
                     })
                     .sum();
-                let meta = n.saturating_add(1).saturating_mul(size_of::<i64>());
-                payload.saturating_add(meta).saturating_add(bitmap_bytes)
+                let offsets = n.saturating_add(1).saturating_mul(size_of::<i32>());
+                payload.saturating_add(offsets).saturating_add(bitmap_bytes)
+            }
+            DataType::LargeUtf8 | DataType::LargeBinary => {
+                let payload: usize = groups
+                    .iter()
+                    .map(|g| match g.key {
+                        FusedGroupKey::Str(Some(s)) => arena.as_bytes(s).len(),
+                        _ => 0,
+                    })
+                    .sum();
+                let offsets = n.saturating_add(1).saturating_mul(size_of::<i64>());
+                payload.saturating_add(offsets).saturating_add(bitmap_bytes)
+            }
+            DataType::Utf8View | DataType::BinaryView => {
+                let mut out_of_line = 0usize;
+                for g in groups {
+                    if let FusedGroupKey::Str(Some(s)) = g.key {
+                        let len = arena.as_bytes(s).len();
+                        if len > 12 {
+                            out_of_line = out_of_line.saturating_add(len);
+                        }
+                    }
+                }
+                let views = n.saturating_mul(size_of::<u128>());
+                let data_bufs = estimate_view_data_block_bytes(out_of_line);
+                views.saturating_add(data_bufs).saturating_add(bitmap_bytes)
             }
             _ => n
                 .saturating_mul(size_of::<i64>())
@@ -5190,17 +5242,56 @@ fn estimate_merged_batch_bytes(
         total = total.saturating_add(key_bytes);
     }
 
-    for (d_idx, _d_spec) in spec.distincts.iter().enumerate() {
+    for (d_idx, d_spec) in spec.distincts.iter().enumerate() {
         if mode.is_partial() {
+            let item_dt = match &d_spec.data_type {
+                DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
+                other => other,
+            };
             let list_offsets = n.saturating_add(1).saturating_mul(size_of::<i32>());
-            let mut item_bytes = 0usize;
-            for g in groups {
-                let vals = &g.distinct_values[d_idx];
-                item_bytes = item_bytes.saturating_add(vals.len().saturating_mul(size_of::<u64>()));
-                for s in vals {
-                    item_bytes = item_bytes.saturating_add(s.extra_heap_bytes());
+            let total_items: usize = groups.iter().map(|g| g.distinct_values[d_idx].len()).sum();
+            let item_bitmap = total_items.div_ceil(8);
+            let item_bytes = match item_dt {
+                DataType::Utf8 | DataType::Binary => {
+                    let payload: usize = groups
+                        .iter()
+                        .flat_map(|g| g.distinct_values[d_idx].iter())
+                        .map(DistinctScalar::extra_heap_bytes)
+                        .sum();
+                    let offsets = total_items
+                        .saturating_add(1)
+                        .saturating_mul(size_of::<i32>());
+                    payload.saturating_add(offsets).saturating_add(item_bitmap)
                 }
-            }
+                DataType::LargeUtf8 | DataType::LargeBinary => {
+                    let payload: usize = groups
+                        .iter()
+                        .flat_map(|g| g.distinct_values[d_idx].iter())
+                        .map(DistinctScalar::extra_heap_bytes)
+                        .sum();
+                    let offsets = total_items
+                        .saturating_add(1)
+                        .saturating_mul(size_of::<i64>());
+                    payload.saturating_add(offsets).saturating_add(item_bitmap)
+                }
+                DataType::Utf8View | DataType::BinaryView => {
+                    let mut out_of_line = 0usize;
+                    for g in groups {
+                        for s in &g.distinct_values[d_idx] {
+                            let len = s.extra_heap_bytes();
+                            if len > 12 {
+                                out_of_line = out_of_line.saturating_add(len);
+                            }
+                        }
+                    }
+                    let views = total_items.saturating_mul(size_of::<u128>());
+                    let data_bufs = estimate_view_data_block_bytes(out_of_line);
+                    views.saturating_add(data_bufs).saturating_add(item_bitmap)
+                }
+                _ => total_items
+                    .saturating_mul(size_of::<u64>())
+                    .saturating_add(item_bitmap),
+            };
             total = total
                 .saturating_add(list_offsets)
                 .saturating_add(bitmap_bytes)
@@ -5299,15 +5390,26 @@ fn emit_merged_batch(
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
 
-/// Emits the group key column for `groups`.
+/// Emits the group key column for `groups` using pre-sized Arrow builders
+/// matching [`estimate_merged_batch_bytes`].
 fn emit_group_key_column(
     dt: &DataType,
     arena: &ByteArena,
     groups: &[MergedGroup<FusedGroupKey>],
 ) -> DataFusionResult<ArrayRef> {
+    let n = groups.len();
+    let str_payload_bytes = || -> usize {
+        groups
+            .iter()
+            .map(|g| match g.key {
+                FusedGroupKey::Str(Some(s)) => arena.as_bytes(s).len(),
+                _ => 0,
+            })
+            .sum()
+    };
     match dt {
         DataType::Utf8 => {
-            let mut builder = StringBuilder::new();
+            let mut builder = StringBuilder::with_capacity(n, str_payload_bytes());
             for g in groups {
                 match g.key {
                     FusedGroupKey::Str(Some(s)) => {
@@ -5327,7 +5429,7 @@ fn emit_group_key_column(
             Ok(Arc::new(builder.finish()))
         }
         DataType::LargeUtf8 => {
-            let mut builder = LargeStringBuilder::new();
+            let mut builder = LargeStringBuilder::with_capacity(n, str_payload_bytes());
             for g in groups {
                 match g.key {
                     FusedGroupKey::Str(Some(s)) => {
@@ -5347,7 +5449,7 @@ fn emit_group_key_column(
             Ok(Arc::new(builder.finish()))
         }
         DataType::Utf8View => {
-            let mut builder = StringViewBuilder::new();
+            let mut builder = StringViewBuilder::with_capacity(n);
             for g in groups {
                 match g.key {
                     FusedGroupKey::Str(Some(s)) => {
@@ -5385,9 +5487,13 @@ fn emit_group_key_column(
                 }};
             }
             match dt {
-                DataType::Binary => build_binary_keys!(BinaryBuilder::new()),
-                DataType::LargeBinary => build_binary_keys!(LargeBinaryBuilder::new()),
-                DataType::BinaryView => build_binary_keys!(BinaryViewBuilder::new()),
+                DataType::Binary => {
+                    build_binary_keys!(BinaryBuilder::with_capacity(n, str_payload_bytes()))
+                }
+                DataType::LargeBinary => {
+                    build_binary_keys!(LargeBinaryBuilder::with_capacity(n, str_payload_bytes()))
+                }
+                DataType::BinaryView => build_binary_keys!(BinaryViewBuilder::with_capacity(n)),
                 _ => unreachable!("matched binary group key variants"),
             }
         }
@@ -5441,9 +5547,25 @@ fn emit_partial_distinct_list(
     distinct_idx: usize,
     groups: &[MergedGroup<FusedGroupKey>],
 ) -> DataFusionResult<ArrayRef> {
+    let num_groups = groups.len();
+    let total_items: usize = groups
+        .iter()
+        .map(|g| g.distinct_values[distinct_idx].len())
+        .sum();
+    let total_payload_bytes = || -> usize {
+        groups
+            .iter()
+            .flat_map(|g| g.distinct_values[distinct_idx].iter())
+            .map(DistinctScalar::extra_heap_bytes)
+            .sum()
+    };
+
     macro_rules! build_prim_list {
         ($arrow_ty:ty, $scalar_pat:ident, $convert:expr) => {{
-            let mut builder = ListBuilder::new(PrimitiveArray::<$arrow_ty>::builder(0));
+            let mut builder = ListBuilder::with_capacity(
+                PrimitiveArray::<$arrow_ty>::builder(total_items),
+                num_groups,
+            );
             for g in groups {
                 for val in &g.distinct_values[distinct_idx] {
                     let DistinctScalar::$scalar_pat(v) = val else {
@@ -5464,12 +5586,9 @@ fn emit_partial_distinct_list(
     macro_rules! build_ts_list {
         ($arrow_ty:ty) => {{
             let val_builder =
-                PrimitiveArray::<$arrow_ty>::builder(0).with_data_type(item_dt.clone());
-            let mut builder = ListBuilder::new(val_builder).with_field(Arc::new(Field::new(
-                "item",
-                item_dt.clone(),
-                true,
-            )));
+                PrimitiveArray::<$arrow_ty>::builder(total_items).with_data_type(item_dt.clone());
+            let mut builder = ListBuilder::with_capacity(val_builder, num_groups)
+                .with_field(Arc::new(Field::new("item", item_dt.clone(), true)));
             for g in groups {
                 for val in &g.distinct_values[distinct_idx] {
                     let DistinctScalar::I64(v) = val else {
@@ -5487,7 +5606,7 @@ fn emit_partial_distinct_list(
 
     macro_rules! build_str_list {
         ($builder:expr) => {{
-            let mut builder = ListBuilder::new($builder);
+            let mut builder = ListBuilder::with_capacity($builder, num_groups);
             for g in groups {
                 for val in &g.distinct_values[distinct_idx] {
                     let DistinctScalar::Bytes(b) = val else {
@@ -5508,7 +5627,7 @@ fn emit_partial_distinct_list(
 
     macro_rules! build_bin_list {
         ($builder:expr) => {{
-            let mut builder = ListBuilder::new($builder);
+            let mut builder = ListBuilder::with_capacity($builder, num_groups);
             for g in groups {
                 for val in &g.distinct_values[distinct_idx] {
                     let DistinctScalar::Bytes(b) = val else {
@@ -5525,12 +5644,32 @@ fn emit_partial_distinct_list(
     }
 
     match item_dt {
-        DataType::Utf8 => build_str_list!(StringBuilder::new()),
-        DataType::LargeUtf8 => build_str_list!(LargeStringBuilder::new()),
-        DataType::Utf8View => build_str_list!(StringViewBuilder::new()),
-        DataType::Binary => build_bin_list!(BinaryBuilder::new()),
-        DataType::LargeBinary => build_bin_list!(LargeBinaryBuilder::new()),
-        DataType::BinaryView => build_bin_list!(BinaryViewBuilder::new()),
+        DataType::Utf8 => {
+            build_str_list!(StringBuilder::with_capacity(
+                total_items,
+                total_payload_bytes()
+            ))
+        }
+        DataType::LargeUtf8 => {
+            build_str_list!(LargeStringBuilder::with_capacity(
+                total_items,
+                total_payload_bytes()
+            ))
+        }
+        DataType::Utf8View => build_str_list!(StringViewBuilder::with_capacity(total_items)),
+        DataType::Binary => {
+            build_bin_list!(BinaryBuilder::with_capacity(
+                total_items,
+                total_payload_bytes()
+            ))
+        }
+        DataType::LargeBinary => {
+            build_bin_list!(LargeBinaryBuilder::with_capacity(
+                total_items,
+                total_payload_bytes()
+            ))
+        }
+        DataType::BinaryView => build_bin_list!(BinaryViewBuilder::with_capacity(total_items)),
         DataType::Int8 => build_prim_list!(Int8Type, I32, |v: i32| {
             i8::try_from(v)
                 .map_err(|_| DataFusionError::Internal("i8 distinct overflow".to_owned()))
@@ -7890,11 +8029,20 @@ mod tests {
 
         use crate::oracle::fused::test_support::PeakTrackingPool;
 
-        /// Pool wrapper whose byte cap can be tightened *after* ingestion completes.
+        /// Pool wrapper that lets ingest and rider handoff succeed, records
+        /// live parallel merge-partition allocations, and injects
+        /// `ResourcesExhausted` once multiple merge workers are actively
+        /// holding live reservations.
         #[derive(Debug)]
         struct ArmableCapPool {
+            /// Underlying peak-tracking memory pool.
             inner: Arc<PeakTrackingPool>,
-            cap: AtomicUsize,
+            /// Count of parallel merge-partition `try_grow` requests observed
+            /// after ingest and rider handoff complete.
+            merge_grows_seen: AtomicUsize,
+            /// Inject OOM on this 1-based merge-partition `try_grow` ordinal
+            /// (`usize::MAX` disables injection).
+            fail_on_merge_grow: AtomicUsize,
         }
 
         impl std::fmt::Display for ArmableCapPool {
@@ -7918,12 +8066,19 @@ mod tests {
                 reservation: &MemoryReservation,
                 additional: usize,
             ) -> DataFusionResult<()> {
-                let limit = self.cap.load(Ordering::SeqCst);
-                let cur = self.inner.reserved();
-                if cur.saturating_add(additional) > limit {
-                    return Err(DataFusionError::ResourcesExhausted(format!(
-                        "injected post-ingest merge OOM: cur={cur} + add={additional} > cap={limit}"
-                    )));
+                let fail_at = self.fail_on_merge_grow.load(Ordering::SeqCst);
+                if fail_at < usize::MAX
+                    && reservation
+                        .consumer()
+                        .name()
+                        .starts_with("FusedDistinct::merge_partition")
+                {
+                    let seen = self.merge_grows_seen.fetch_add(1, Ordering::SeqCst) + 1;
+                    if seen >= fail_at {
+                        return Err(DataFusionError::ResourcesExhausted(format!(
+                            "injected live parallel merge OOM on merge_partition grow #{seen}"
+                        )));
+                    }
                 }
                 self.inner.try_grow(reservation, additional)
             }
@@ -7943,7 +8098,8 @@ mod tests {
         ))));
         let armable = Arc::new(ArmableCapPool {
             inner: Arc::clone(&peak),
-            cap: AtomicUsize::new(usize::MAX),
+            merge_grows_seen: AtomicUsize::new(0),
+            fail_on_merge_grow: AtomicUsize::new(usize::MAX),
         });
         let pool: Arc<dyn MemoryPool> = Arc::clone(&armable) as Arc<dyn MemoryPool>;
 
@@ -8012,11 +8168,10 @@ mod tests {
             post_ingest_reserved > 0,
             "workers must hold live ingest reservations before merge"
         );
-        // Arm a tight cap just above post-ingest retained bytes so parallel
-        // merge workers start, allocate merge tables, and hit OOM mid-merge.
-        armable
-            .cap
-            .store(post_ingest_reserved.saturating_add(4_096), Ordering::SeqCst);
+        // Arm OOM injection inside the parallel merge stage (after rider
+        // handoff completes) so multiple merge workers start, hold live
+        // reservations, then hit OOM mid-merge and drain cleanly.
+        armable.fail_on_merge_grow.store(4, Ordering::SeqCst);
 
         let err = merge_workers_parallel(
             spec,
@@ -8027,17 +8182,22 @@ mod tests {
             None,
         )
         .await
-        .expect_err("armed post-ingest cap must trigger ResourcesExhausted during parallel merge");
+        .expect_err("armed merge trigger must inject ResourcesExhausted during parallel merge");
         assert!(
             matches!(err, DataFusionError::ResourcesExhausted(_)),
             "expected ResourcesExhausted, got {err:?}"
         );
+        assert!(
+            armable.merge_grows_seen.load(Ordering::SeqCst) >= 4,
+            "parallel merge workers must have started and allocated before OOM fired (seen={})",
+            armable.merge_grows_seen.load(Ordering::SeqCst)
+        );
         assert_eq!(
             pool.reserved(),
             0,
-            "all ingest and sibling merge reservations must settle to 0 after merge OOM"
+            "all ingest, handoff, and sibling merge reservations must settle to 0 after merge OOM"
         );
-        assert!(peak.peak_reserved() >= post_ingest_reserved);
+        assert!(peak.peak_reserved() > post_ingest_reserved);
     }
 
     /// Proves Arrow dictionary `COUNT(col)` riders resolve logical dictionary

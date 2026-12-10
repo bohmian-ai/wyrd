@@ -423,14 +423,47 @@ impl<K: MergeGroupKey> MergeTable<K> {
         Ok(())
     }
 
-    /// Drains all merged groups from `self` while retaining table capacity for
-    /// subsequent radix sub-buckets.
-    pub(crate) fn drain_groups(&mut self) -> Vec<MergedGroup<K>> {
+    /// Pre-admits output vector and per-group rider/count allocations against
+    /// `tracked` BEFORE allocating while `self` remains live, drains all
+    /// merged groups from `self` (polling `cancel` every 4,096 groups), and
+    /// clears `self` while retaining table capacity for subsequent radix
+    /// sub-buckets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving the
+    /// output groups exceeds the query memory pool or
+    /// [`DataFusionError::Execution`] on cancellation.
+    pub(crate) fn try_drain_groups(
+        &mut self,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<Vec<MergedGroup<K>>> {
         let n = self.keys.len();
-        let mut out = Vec::with_capacity(n);
         let num_riders = self.num_riders;
         let num_distincts = self.num_distincts;
+        let per_group_copy = size_of::<MergedGroup<K>>()
+            .saturating_add(num_riders.saturating_mul(size_of::<RiderState>()))
+            .saturating_add(num_distincts.saturating_mul(size_of::<u64>()))
+            .saturating_add(if self.collect_distinct_values {
+                num_distincts.saturating_mul(size_of::<Vec<DistinctScalar>>())
+            } else {
+                0
+            });
+        let drain_peak = n.saturating_mul(per_group_copy);
+        if drain_peak > 0 {
+            tracked.try_grow_to(
+                base_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(drain_peak),
+            )?;
+        }
+        let mut out = Vec::with_capacity(n);
         for slot in 0..n {
+            if slot.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
             let r_start = slot * num_riders;
             let riders = self.riders[r_start..r_start + num_riders].to_vec();
             let d_start = slot * num_distincts;
@@ -451,6 +484,6 @@ impl<K: MergeGroupKey> MergeTable<K> {
             });
         }
         self.clear();
-        out
+        Ok(out)
     }
 }

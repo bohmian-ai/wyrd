@@ -857,6 +857,47 @@ enum PreparedDistinctCol {
 }
 
 impl PreparedDistinctCol {
+    /// Estimates an upper bound on Arrow fallback buffer bytes for one
+    /// `<= FL_CHUNK_SIZE` tile so callers can pre-admit fallback memory BEFORE
+    /// invoking `execute_arrow`, returning `0` for prepared primitive/dict
+    /// columns.
+    fn estimate_fallback_tile_bytes(&self, tile_len: usize) -> usize {
+        let Self::ArrowFallback {
+            array,
+            target_field,
+            ..
+        } = self
+        else {
+            return 0;
+        };
+        let encoded_bytes = usize::try_from(array.nbytes()).unwrap_or(usize::MAX);
+        let bitmap_bytes = tile_len.div_ceil(8);
+        let logical_dt = match target_field.data_type() {
+            DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
+            other => other,
+        };
+        match logical_dt {
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView => {
+                // Account for up to 8x FSST expansion plus 16 B/row views/offsets.
+                let slice_share = if array.is_empty() {
+                    0
+                } else {
+                    encoded_bytes.saturating_mul(tile_len).div_ceil(array.len())
+                };
+                slice_share
+                    .saturating_mul(8)
+                    .saturating_add(tile_len.saturating_mul(16))
+                    .saturating_add(bitmap_bytes)
+            }
+            _ => tile_len.saturating_mul(16).saturating_add(bitmap_bytes),
+        }
+    }
+
     /// Decodes `tile_start..tile_start + tile_len` into a borrowed
     /// [`TileColumn`] using `scratch` (tiling Arrow fallbacks to `<= FL_CHUNK_SIZE`
     /// rows inside `scratch.fallback_arrow`).
@@ -1385,6 +1426,19 @@ fn consume_distinct_scan_batch(
                         .iter()
                         .map(ColTileScratch::allocated_bytes)
                         .sum();
+                    if any_arrow_fallback {
+                        let est_fallback_bytes: usize = prepared_cols
+                            .iter()
+                            .map(|(_, prep)| prep.estimate_fallback_tile_bytes(tile_len))
+                            .sum();
+                        let pre_admit_bytes = pre_tile_scratch
+                            .saturating_add(est_fallback_bytes)
+                            .saturating_add(ancestor_mask_bytes)
+                            .max(MIN_SCRATCH_RESERVATION_BYTES);
+                        if pre_admit_bytes > scratch_res.reserved() {
+                            scratch_res.sync_exact(pre_admit_bytes)?;
+                        }
+                    }
                     {
                         let mut tile_cols: Vec<Option<TileColumn<'_>>> =
                             (0..num_raw_cols).map(|_| None).collect();

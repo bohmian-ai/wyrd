@@ -1585,36 +1585,59 @@ pub(crate) struct PyAgentRunConfig {
 
 #[pymethods]
 impl PyAgentRunConfig {
+    /// Default maximum active context budget in tokens (`300_000`).
+    #[classattr]
+    #[pyo3(name = "DEFAULT_MAX_CONTEXT_TOKENS")]
+    const DEFAULT_MAX_CONTEXT_TOKENS: u64 = wyrd_spec::DEFAULT_MAX_CONTEXT_TOKENS;
+
+    /// Default overflow policy (`"compact"`).
+    #[classattr]
+    #[pyo3(name = "DEFAULT_CONTEXT_OVERFLOW")]
+    const DEFAULT_CONTEXT_OVERFLOW: &'static str = "compact";
+
+    /// Default compaction trigger percentage (`90`).
+    #[classattr]
+    #[pyo3(name = "DEFAULT_COMPACT_AT_PERCENT")]
+    const DEFAULT_COMPACT_AT_PERCENT: u8 = wyrd_spec::DEFAULT_COMPACT_AT_PERCENT;
+
     /// The configuration with only the given fields set, each converted as
     /// the canonical `run_config` mapping is.
     ///
     /// # Errors
-    /// Raises `WYRD_SPEC_400_VALIDATION` naming `run_config` for a value
-    /// that is not a non-negative integer in its field's range.
+    /// Raises `TypeError` for an unknown keyword argument, or
+    /// `WYRD_SPEC_400_VALIDATION` naming `run_config` for an invalid field
+    /// type, an unknown `context_overflow` mode, a zero `max_context_tokens`,
+    /// or a `compact_at_percent` outside `1..=100`.
     #[new]
-    #[pyo3(signature = (*, max_iterations = None, tool_concurrency_cap = None, session_recent_limit = None, timeout_ms = None))]
-    fn __new__(
-        py: Python<'_>,
-        max_iterations: Option<&Bound<'_, PyAny>>,
-        tool_concurrency_cap: Option<&Bound<'_, PyAny>>,
-        session_recent_limit: Option<&Bound<'_, PyAny>>,
-        timeout_ms: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let mut fields = serde_json::Map::new();
-        for (name, value) in [
-            ("max_iterations", max_iterations),
-            ("tool_concurrency_cap", tool_concurrency_cap),
-            ("session_recent_limit", session_recent_limit),
-            ("timeout_ms", timeout_ms),
-        ] {
-            if let Some(value) = value {
-                fields.insert(name.to_owned(), json_value(py, name, value)?);
+    #[pyo3(signature = (**fields))]
+    fn __new__(py: Python<'_>, fields: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        const ALLOWED: [&str; 7] = [
+            "max_iterations",
+            "tool_concurrency_cap",
+            "session_recent_limit",
+            "timeout_ms",
+            "max_context_tokens",
+            "context_overflow",
+            "compact_at_percent",
+        ];
+        let mut map = serde_json::Map::new();
+        for (key, value) in fields.into_iter().flatten() {
+            let name = key.extract::<&str>()?;
+            if !ALLOWED.contains(&name) {
+                return Err(PyTypeError::new_err(format!(
+                    "AgentRunConfig() got an unexpected keyword argument '{name}'"
+                )));
+            }
+            if !value.is_none() {
+                map.insert(name.to_owned(), json_value(py, name, &value)?);
             }
         }
-        Ok(Self {
-            inner: serde_json::from_value(Value::Object(fields))
-                .map_err(|error| invalid_argument("run_config", error))?,
-        })
+        let inner: AgentRunConfigSpec = serde_json::from_value(Value::Object(map))
+            .map_err(|error| invalid_argument("run_config", error))?;
+        inner
+            .validate()
+            .map_err(|error| invalid_argument("run_config", error))?;
+        Ok(Self { inner })
     }
 
     /// The canonical wire form, as `repr`.

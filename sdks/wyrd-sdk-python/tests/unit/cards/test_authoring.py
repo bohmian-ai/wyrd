@@ -898,6 +898,73 @@ def test_run_config_integers_convert_as_the_canonical_mapping_does() -> None:
         assert refused.value.details["field"] == "run_config", refused.value.details
 
 
+def test_run_config_context_budget_defaults_overrides_and_rejection() -> None:
+    assert AgentRunConfig.DEFAULT_MAX_CONTEXT_TOKENS == 300_000
+    assert AgentRunConfig.DEFAULT_CONTEXT_OVERFLOW == "compact"
+    assert AgentRunConfig.DEFAULT_COMPACT_AT_PERCENT == 90
+
+    prompt = Prompt.openai_chat("gpt-4o-mini", messages="Review {{item}}")
+    default_agent = Agent(
+        "default-ctx",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+    )
+    assert "run_config" not in default_agent.spec()
+    default_agent.validate()
+
+    overridden = Agent(
+        "stop-ctx",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+        run_config=AgentRunConfig(
+            max_context_tokens=64_000,
+            context_overflow="stop",
+            compact_at_percent=80,
+        ),
+    )
+    assert overridden.spec()["run_config"] == {
+        "max_context_tokens": 64_000,
+        "context_overflow": "stop",
+        "compact_at_percent": 80,
+    }
+    overridden.validate()
+
+    mapping_agent = Agent(
+        "dict-ctx",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+        run_config={
+            "max_context_tokens": 64_000,
+            "context_overflow": "stop",
+            "compact_at_percent": 80,
+        },
+    )
+    assert mapping_agent.spec()["run_config"] == overridden.spec()["run_config"]
+    mapping_agent.validate()
+
+    for kwargs in (
+        {"max_context_tokens": 0},
+        {"compact_at_percent": 0},
+        {"compact_at_percent": 101},
+        {"context_overflow": "truncate"},
+    ):
+        with pytest.raises(WyrdError) as refused:
+            AgentRunConfig(**kwargs)  # ty: ignore[invalid-argument-type]
+        assert refused.value.code == "WYRD_SPEC_400_VALIDATION", kwargs
+        assert refused.value.details["field"] == "run_config", refused.value.details
+
+        with pytest.raises(WyrdError):
+            Agent(
+                "invalid-dict-ctx",
+                prompt=prompt,
+                execution_route=ExecutionRoute.Native,
+                run_config=kwargs,  # ty: ignore[invalid-argument-type]
+            ).validate()
+
+    with pytest.raises(TypeError):
+        AgentRunConfig(unknown_field=1)  # ty: ignore[unknown-argument]
+
+
 def test_local_artifacts_take_an_omitted_version() -> None:
     for omitted in (
         Artifact.from_path("company-sharing-policy", SHARING_POLICY),

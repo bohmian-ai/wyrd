@@ -194,6 +194,9 @@ class AgentRunConfigWire(TypedDict, total=False):
     tool_concurrency_cap: int
     session_recent_limit: int
     timeout_ms: int
+    max_context_tokens: int
+    context_overflow: Literal["compact", "stop"]
+    compact_at_percent: int
 
 class AgentProvenance(TypedDict):
     """An Agent call; ``agent`` and ``prompt`` are absent when declared inline."""
@@ -4205,7 +4208,15 @@ class ToolSource:
 
 class AgentRunConfig:
     """An Agent's canonical run configuration; unset fields stay absent and keep the
-    runtime's defaults."""
+    runtime's defaults (``max_context_tokens=300_000``, ``context_overflow="compact"``,
+    ``compact_at_percent=90``)."""
+
+    DEFAULT_MAX_CONTEXT_TOKENS: ClassVar[int]
+    """Default maximum active context budget in tokens (``300_000``)."""
+    DEFAULT_CONTEXT_OVERFLOW: ClassVar[Literal["compact"]]
+    """Default overflow policy (``"compact"``)."""
+    DEFAULT_COMPACT_AT_PERCENT: ClassVar[int]
+    """Default compaction trigger percentage (``90``)."""
 
     def __init__(
         self,
@@ -4214,6 +4225,9 @@ class AgentRunConfig:
         tool_concurrency_cap: int | None = None,
         session_recent_limit: int | None = None,
         timeout_ms: int | None = None,
+        max_context_tokens: int | None = None,
+        context_overflow: Literal["compact", "stop"] | None = None,
+        compact_at_percent: int | None = None,
     ) -> None:
         """Set the run limits to apply; omitted ones keep the runtime's defaults.
 
@@ -4222,6 +4236,15 @@ class AgentRunConfig:
             tool_concurrency_cap: The most tool calls running at once.
             session_recent_limit: The most recent session messages carried into a run.
             timeout_ms: The run's time limit, in milliseconds.
+            max_context_tokens: Maximum active context budget in tokens (default ``300_000``).
+            context_overflow: Overflow policy: ``"compact"`` (default) or ``"stop"``.
+            compact_at_percent: Percentage of ``max_context_tokens`` (``1..=100``, default ``90``)
+                at which compaction triggers.
+
+        Raises:
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` for invalid limits, a zero
+                ``max_context_tokens``, an unknown ``context_overflow`` mode, or
+                ``compact_at_percent`` outside ``1..=100``.
         """
         ...
 

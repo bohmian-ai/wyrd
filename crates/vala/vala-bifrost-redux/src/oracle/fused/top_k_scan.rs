@@ -1696,15 +1696,8 @@ impl VortexTopKScanExec {
 
         // Pre-admit scheduling morsel vectors and deduplication tables against
         // `FusedReservation` BEFORE allocating or populating them.
-        let mut total_raw_files = 0usize;
-        let mut total_loc_bytes = 0usize;
-        for group in &spec.file_scan_config.file_groups {
-            for file in group.iter() {
-                total_raw_files = total_raw_files.saturating_add(1);
-                total_loc_bytes =
-                    total_loc_bytes.saturating_add(file.object_meta.location.as_ref().len());
-            }
-        }
+        let (total_raw_files, raw_sched_bytes) =
+            estimate_raw_schedule_bytes(&spec.file_scan_config);
         if total_raw_files == 0 {
             return Ok((
                 RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
@@ -1712,16 +1705,6 @@ impl VortexTopKScanExec {
             ));
         }
         let mut sched_res = FusedReservation::new("VortexTopKScanExec[morsel_schedule]", pool);
-        let raw_sched_bytes = total_raw_files
-            .saturating_mul(
-                size_of::<TopKMorsel>()
-                    .saturating_add(size_of::<PartitionedFile>())
-                    .saturating_add(size_of::<vortex::layout::scan::v2::ScanCache>())
-                    .saturating_add(size_of::<String>())
-                    .saturating_add(size_of::<u32>())
-                    .saturating_add(16),
-            )
-            .saturating_add(total_loc_bytes);
         sched_res.sync_exact(raw_sched_bytes)?;
 
         // Deduplicate physical files across file_groups/ranges for Phase 2 and share one
@@ -1881,7 +1864,15 @@ impl VortexTopKScanExec {
             }
             expanded
         } else {
-            let scheduler = MorselScheduler::new(&spec.file_scan_config, target_partitions);
+            let scheduler = MorselScheduler::try_new_reserved(
+                &spec.file_scan_config,
+                target_partitions,
+                0,
+                &mut sched_res,
+            )?;
+            let scheduler_bytes =
+                MorselScheduler::estimated_bytes(&spec.file_scan_config, target_partitions);
+            let live_base_bytes = raw_sched_bytes.saturating_add(scheduler_bytes);
             let mut split_morsels: Vec<TopKMorsel> = Vec::new();
             while let Some(m) = scheduler.pop_pilot() {
                 let loc = m.file.object_meta.location.to_string();
@@ -1893,7 +1884,7 @@ impl VortexTopKScanExec {
                 if split_morsels.len() == split_morsels.capacity() {
                     let next_cap = split_morsels.capacity().saturating_mul(2).max(16);
                     sched_res.sync_exact(
-                        raw_sched_bytes
+                        live_base_bytes
                             .saturating_add(next_cap.saturating_mul(size_of::<TopKMorsel>())),
                     )?;
                 }
@@ -1905,6 +1896,7 @@ impl VortexTopKScanExec {
                     ordered_prunable: false,
                 });
             }
+            drop(scheduler);
             split_morsels
         };
         drop(raw_morsels);
@@ -2678,20 +2670,73 @@ fn merge_worker_entries_into_global_heap(
     Ok(())
 }
 
-/// Estimates the Arrow payload byte footprint of materializing `row_count`
-/// projected rows in Phase 2 so tight memory pools refuse before Vortex opens
-/// the file or materializes the projected batch.
+/// Estimates the SwissTable (`hashbrown`) backing allocation in bytes for a
+/// [`HashMap`] sized to hold `len` entries without reallocation:
+/// `max(8, ceil(len * 8 / 7).next_power_of_two()) * (size_of::<(K, V)>() + 1) + 16`.
+#[inline]
+const fn swiss_table_backing_bytes<K, V>(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let min_slots = len.saturating_mul(8).div_ceil(7);
+    let pow2 = match min_slots.checked_next_power_of_two() {
+        Some(v) => v,
+        None => usize::MAX,
+    };
+    let buckets = if pow2 < 8 { 8 } else { pow2 };
+    buckets
+        .saturating_mul(size_of::<(K, V)>().saturating_add(1))
+        .saturating_add(16)
+}
+
+/// Counts physical input files in `file_scan_config` and computes the initial
+/// pre-admission byte footprint for `unique_files`, `file_caches`,
+/// `raw_morsels`, and the `path_to_idx` SwissTable + location strings.
+fn estimate_raw_schedule_bytes(file_scan_config: &FileScanConfig) -> (usize, usize) {
+    let mut total_raw_files = 0usize;
+    let mut total_loc_bytes = 0usize;
+    for group in &file_scan_config.file_groups {
+        for file in group.iter() {
+            total_raw_files = total_raw_files.saturating_add(1);
+            total_loc_bytes =
+                total_loc_bytes.saturating_add(file.object_meta.location.as_ref().len());
+        }
+    }
+    let raw_sched_bytes = total_raw_files
+        .saturating_mul(
+            size_of::<TopKMorsel>()
+                .saturating_add(size_of::<PartitionedFile>())
+                .saturating_add(size_of::<vortex::layout::scan::v2::ScanCache>()),
+        )
+        .saturating_add(swiss_table_backing_bytes::<String, u32>(total_raw_files))
+        .saturating_add(total_loc_bytes);
+    (total_raw_files, raw_sched_bytes)
+}
+
+/// Computes a conservative pre-materialization byte upper bound for Phase-2
+/// projected columns from one physical file before `FileOpener::open` or
+/// `stream.next()` reads or materializes payload batches.
+///
+/// Fixed-width columns are bounded by their exact per-row Arrow buffer widths
+/// plus null validity bitmaps. Variable-length and nested columns reserve their
+/// exact per-row structural buffers (offsets, views, validity) plus a
+/// file-size-derived upper bound (`file_size_bytes`, floored by a minimum
+/// per-row allowance for compressed repeated values) so wide variable-length
+/// payloads cannot materialize past the memory pool ceiling before returning
+/// `ResourcesExhausted`.
 fn estimate_phase2_payload_bytes(
     output_schema: &SchemaRef,
     phase2_col_remap: Option<&[usize]>,
     row_count: usize,
+    file_size_bytes: usize,
 ) -> usize {
     if row_count == 0 {
         return 0;
     }
     let validity_bytes = row_count.div_ceil(8);
     let mut seen_p2_cols: Vec<usize> = Vec::new();
-    let mut total = 0usize;
+    let mut fixed_and_overhead_bytes = 0usize;
+    let mut varlen_or_nested_cols = 0usize;
     for (out_idx, field) in output_schema.fields().iter().enumerate() {
         if let Some(remap) = phase2_col_remap {
             let p2_idx = remap[out_idx];
@@ -2705,35 +2750,53 @@ fn estimate_phase2_payload_bytes(
         } else {
             0
         };
-        let col_bytes = match field.data_type() {
-            DataType::Utf8 | DataType::Binary => row_count
-                .saturating_add(1)
-                .saturating_mul(size_of::<i32>())
-                .saturating_add(row_count.saturating_mul(64))
-                .saturating_add(field_validity),
-            DataType::LargeUtf8 | DataType::LargeBinary => row_count
-                .saturating_add(1)
-                .saturating_mul(size_of::<i64>())
-                .saturating_add(row_count.saturating_mul(64))
-                .saturating_add(field_validity),
-            DataType::Utf8View | DataType::BinaryView => row_count
-                .saturating_mul(16)
-                .saturating_add(row_count.saturating_mul(64))
-                .saturating_add(field_validity),
+        let col_overhead = match field.data_type() {
+            DataType::Utf8 | DataType::Binary => {
+                varlen_or_nested_cols = varlen_or_nested_cols.saturating_add(1);
+                row_count
+                    .saturating_add(1)
+                    .saturating_mul(size_of::<i32>())
+                    .saturating_add(field_validity)
+            }
+            DataType::LargeUtf8 | DataType::LargeBinary => {
+                varlen_or_nested_cols = varlen_or_nested_cols.saturating_add(1);
+                row_count
+                    .saturating_add(1)
+                    .saturating_mul(size_of::<i64>())
+                    .saturating_add(field_validity)
+            }
+            DataType::Utf8View | DataType::BinaryView => {
+                varlen_or_nested_cols = varlen_or_nested_cols.saturating_add(1);
+                row_count.saturating_mul(16).saturating_add(field_validity)
+            }
             DataType::Boolean => row_count.div_ceil(8).saturating_add(field_validity),
             DataType::FixedSizeBinary(w) => row_count
                 .saturating_mul(usize::try_from(*w).unwrap_or(0))
                 .saturating_add(field_validity),
             other => {
-                let width = other.primitive_width().unwrap_or(64);
-                row_count
-                    .saturating_mul(width)
-                    .saturating_add(field_validity)
+                if let Some(width) = other.primitive_width() {
+                    row_count
+                        .saturating_mul(width)
+                        .saturating_add(field_validity)
+                } else {
+                    varlen_or_nested_cols = varlen_or_nested_cols.saturating_add(1);
+                    row_count
+                        .saturating_mul(size_of::<i64>())
+                        .saturating_add(field_validity)
+                }
             }
         };
-        total = total.saturating_add(col_bytes);
+        fixed_and_overhead_bytes = fixed_and_overhead_bytes.saturating_add(col_overhead);
     }
-    total
+    let varlen_payload_bound = if varlen_or_nested_cols > 0 {
+        let compressed_floor = varlen_or_nested_cols
+            .saturating_mul(row_count)
+            .saturating_mul(64);
+        file_size_bytes.max(compressed_floor)
+    } else {
+        0
+    };
+    fixed_and_overhead_bytes.saturating_add(varlen_payload_bound)
 }
 
 /// Fetches the strictly ascending `row_ranks` rows from one touched physical
@@ -2765,8 +2828,13 @@ async fn fetch_phase2_file(
 ) -> DataFusionResult<(RecordBatch, Vec<(u64, usize)>)> {
     check_cancelled(Some(cancel))?;
     let sel_bytes = row_ranks.len().saturating_mul(size_of::<u64>());
-    let est_payload_bytes =
-        estimate_phase2_payload_bytes(output_schema, phase2_col_remap, row_ranks.len());
+    let file_size_bytes = usize::try_from(base_file.object_meta.size).unwrap_or(usize::MAX);
+    let est_payload_bytes = estimate_phase2_payload_bytes(
+        output_schema,
+        phase2_col_remap,
+        row_ranks.len(),
+        file_size_bytes,
+    );
     let with_sel_base = base_retained_bytes.saturating_add(sel_bytes);
     // Pre-admit both selection buffer AND estimated projected payload bytes
     // BEFORE `opener.open(file)` / `stream.next()` materializes the batch.
@@ -8134,6 +8202,408 @@ mod tests {
             pool.reserved(),
             0,
             "MemoryPool must settle to 0 after Phase-2 pre-materialization OOM"
+        );
+    }
+
+    /// Verifies that the non-ZoneWalk scheduling path in `VortexTopKScanExec`
+    /// pre-admits [`MorselScheduler`] via `try_new_reserved` and accounts for
+    /// `path_to_idx` SwissTable bucket overhead against
+    /// `VortexTopKScanExec[morsel_schedule]`, refusing BEFORE allocating
+    /// `MorselScheduler` or issuing any object-store reads and settling to 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn top_k_scan_non_zone_walk_scheduling_pre_admission_oom_settles_to_zero() {
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("payload_a", DataType::Utf8, false),
+            Field::new("payload_b", DataType::Utf8, false),
+            Field::new("payload_c", DataType::Utf8, false),
+            Field::new("payload_d", DataType::Utf8, false),
+        ]));
+        let inner_store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        for idx in 0..4_i64 {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![idx * 10, idx * 10 + 1])),
+                    Arc::new(StringArray::from(vec!["a", "b"])),
+                    Arc::new(StringArray::from(vec!["c", "d"])),
+                    Arc::new(StringArray::from(vec!["e", "f"])),
+                    Arc::new(StringArray::from(vec!["g", "h"])),
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = object_store::path::Path::from(format!("topk_sched_oom/part-{idx}.vortex"));
+            let mut writer =
+                vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(&inner_store), &path)
+                    .await
+                    .expect("open writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown");
+        }
+
+        let plan_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .build_arc()
+            .expect("plan runtime");
+        plan_runtime.register_object_store(
+            &url::Url::parse("memory://topk-sched-oom/").expect("url"),
+            Arc::clone(&inner_store),
+        );
+        let plan_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+            plan_runtime,
+        );
+        let format = Arc::new(vortex_datafusion::VortexFormat::new(session));
+        let opts = datafusion::datasource::listing::ListingOptions::new(format)
+            .with_file_extension(".vortex");
+        let table_url = datafusion::datasource::listing::ListingTableUrl::parse(
+            "memory://topk-sched-oom/topk_sched_oom/",
+        )
+        .expect("url");
+        let table = Arc::new(
+            datafusion::datasource::listing::ListingTable::try_new(
+                datafusion::datasource::listing::ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        plan_ctx.register_table("t", table).expect("register");
+
+        let plan = plan_ctx
+            .sql("SELECT event_time, payload_a, payload_b, payload_c, payload_d FROM t ORDER BY event_time ASC LIMIT 2")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = super::super::planner::fuse_vortex_plans(plan);
+        let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+        let cfg = topk_exec.file_scan_config();
+        let (_, raw_sched_bytes) = estimate_raw_schedule_bytes(cfg);
+        // Set pool ceiling to exactly `raw_sched_bytes` so initial file
+        // deduplication succeeds while `MorselScheduler::try_new_reserved` on
+        // the non-ZoneWalk path refuses before opening any file.
+        let pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(raw_sched_bytes),
+        );
+        let controlled = Arc::new(
+            crate::oracle::fused::test_support::ControlledObjectStore::with_overlap_barrier(
+                Arc::clone(&inner_store),
+                0,
+            ),
+        );
+        let exec_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("exec runtime");
+        exec_runtime.register_object_store(
+            &url::Url::parse("memory://topk-sched-oom/").expect("url"),
+            Arc::clone(&controlled) as Arc<dyn object_store::ObjectStore>,
+        );
+        let exec_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+            exec_runtime,
+        );
+
+        let res = collect(Arc::clone(&fused), exec_ctx.task_ctx()).await;
+        assert!(
+            matches!(res, Err(DataFusionError::ResourcesExhausted(_))),
+            "expected ResourcesExhausted on non-ZoneWalk scheduling pre-admission, got {res:?}"
+        );
+        assert_eq!(
+            controlled.peak_active(),
+            0,
+            "non-ZoneWalk scheduling pre-admission OOM must refuse before opening any file"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "MemoryPool must settle to 0 after non-ZoneWalk scheduling pre-admission OOM"
+        );
+    }
+
+    /// Verifies that Phase-2 pre-admission bounds wide variable-length payloads
+    /// (8 KiB strings where a naive 64 B/value estimate would have fit) from
+    /// physical file size BEFORE `FileOpener::open` / `stream.next()` reads or
+    /// materializes payload data, returning `ResourcesExhausted` with
+    /// `phase2_reads == 0`, `topk_phase2_selected_rows == Some(0)`, and
+    /// `pool.reserved() == 0`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn top_k_scan_phase2_wide_payload_oom_refuses_before_materialization() {
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+
+        /// Counting object-store wrapper that records every read issued after
+        /// `phase2_started` flips to `true`.
+        #[derive(Debug)]
+        struct WidePhase2CountingStore {
+            inner: Arc<dyn object_store::ObjectStore>,
+            phase2_started: Arc<AtomicBool>,
+            phase2_reads: Arc<AtomicUsize>,
+        }
+
+        impl std::fmt::Display for WidePhase2CountingStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("WidePhase2CountingStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl object_store::ObjectStore for WidePhase2CountingStore {
+            async fn put_opts(
+                &self,
+                location: &object_store::path::Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &object_store::path::Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &object_store::path::Path,
+                options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                if self.phase2_started.load(AtomicOrdering::Acquire) {
+                    self.phase2_reads.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                self.inner.get_opts(location, options).await
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &object_store::path::Path,
+                ranges: &[std::ops::Range<u64>],
+            ) -> object_store::Result<Vec<bytes::Bytes>> {
+                if self.phase2_started.load(AtomicOrdering::Acquire) {
+                    self.phase2_reads.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                self.inner.get_ranges(location, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures_util::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures_util::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            > {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures_util::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::ObjectMeta>,
+            > {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("wide_a", DataType::Utf8, false),
+            Field::new("pad_b", DataType::Int64, false),
+            Field::new("pad_c", DataType::Int64, false),
+            Field::new("pad_d", DataType::Int64, false),
+        ]));
+        let inner_store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+
+        // Generate 64 rows of distinct incompressible 8 KiB ASCII strings so
+        // physical file size is ~512 KiB (~8 KiB/row) while a naive 64 B/value
+        // estimate for LIMIT 16 would only reserve ~2 KiB.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut wide_vals = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let mut s = String::with_capacity(8192);
+            for _ in 0..8192 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let ch = b'!' + (state % 90) as u8;
+                s.push(ch as char);
+            }
+            wide_vals.push(s);
+        }
+        let times: Vec<i64> = (0..64_i64).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(times.clone())),
+                Arc::new(StringArray::from(wide_vals)),
+                Arc::new(Int64Array::from(times.clone())),
+                Arc::new(Int64Array::from(times.clone())),
+                Arc::new(Int64Array::from(times)),
+            ],
+        )
+        .expect("batch");
+        let arr = session
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &batch.schema())
+            .expect("arrow to vortex");
+        let path = object_store::path::Path::from("topk_p2_wide_oom/part-0.vortex");
+        let mut writer =
+            vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(&inner_store), &path)
+                .await
+                .expect("open writer");
+        session
+            .write_options()
+            .write(&mut writer, arr.to_array_stream())
+            .await
+            .expect("write vortex");
+        vortex::io::VortexWrite::shutdown(&mut writer)
+            .await
+            .expect("shutdown");
+
+        let plan_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .build_arc()
+            .expect("plan runtime");
+        plan_runtime.register_object_store(
+            &url::Url::parse("memory://topk-p2-wide-oom/").expect("url"),
+            Arc::clone(&inner_store),
+        );
+        let plan_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(1),
+            plan_runtime,
+        );
+        let format = Arc::new(vortex_datafusion::VortexFormat::new(session));
+        let opts = datafusion::datasource::listing::ListingOptions::new(format)
+            .with_file_extension(".vortex");
+        let table_url = datafusion::datasource::listing::ListingTableUrl::parse(
+            "memory://topk-p2-wide-oom/topk_p2_wide_oom/",
+        )
+        .expect("url");
+        let table = Arc::new(
+            datafusion::datasource::listing::ListingTable::try_new(
+                datafusion::datasource::listing::ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        plan_ctx.register_table("t", table).expect("register");
+
+        // LIMIT 16 over 64 rows of 8 KiB strings:
+        // - Phase 1 scans only `event_time` (Int64) + row_idx (< 64 KiB peak).
+        // - Actual 16-row Phase 2 payload is > 128 KiB (`16 * 8 KiB`), whereas
+        //   a naive 64 B/value estimate would have reserved < 2 KiB and allowed
+        //   `stream.next()` to materialize > 128 KiB past the pool ceiling.
+        // - A 128 KiB pool completes Phase 1, then refuses BEFORE Phase-2 open.
+        let plan = plan_ctx
+            .sql("SELECT event_time, wide_a, pad_b, pad_c, pad_d FROM t ORDER BY event_time ASC LIMIT 16")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = super::super::planner::fuse_vortex_plans(plan);
+        let topk_exec = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+        let phase2_signal = topk_exec.phase2_started_signal();
+        let phase2_reads = Arc::new(AtomicUsize::new(0));
+        let counting_store = Arc::new(WidePhase2CountingStore {
+            inner: Arc::clone(&inner_store),
+            phase2_started: Arc::clone(&phase2_signal),
+            phase2_reads: Arc::clone(&phase2_reads),
+        });
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(128 * 1024),
+        );
+        let exec_runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("exec runtime");
+        exec_runtime.register_object_store(
+            &url::Url::parse("memory://topk-p2-wide-oom/").expect("url"),
+            counting_store as Arc<dyn object_store::ObjectStore>,
+        );
+        let exec_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(1),
+            exec_runtime,
+        );
+
+        let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let res = collect(Arc::clone(&fused), exec_ctx.task_ctx()).await;
+        assert!(
+            matches!(
+                res,
+                Err(DataFusionError::ResourcesExhausted(ref msg))
+                    if msg.contains("VortexTopKScanExec[phase2_fetch]")
+            ),
+            "expected ResourcesExhausted from VortexTopKScanExec[phase2_fetch], got {res:?}"
+        );
+        assert!(
+            phase2_signal.load(AtomicOrdering::Acquire),
+            "Phase 1 must complete and enter Phase 2 before wide-payload OOM refusal"
+        );
+        assert_eq!(
+            phase2_reads.load(AtomicOrdering::SeqCst),
+            0,
+            "wide-payload Phase-2 pre-admission OOM must refuse BEFORE any Phase-2 object-store read"
+        );
+        let topk = find_top_k_exec(&fused).expect("top-k exec");
+        assert_eq!(
+            metric_count(topk, TOPK_PHASE2_SELECTED_ROWS_METRIC),
+            Some(0),
+            "no Phase-2 Selection::IncludeByIndex open may occur after wide-payload OOM"
+        );
+        assert_eq!(
+            metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC),
+            Some(0),
+            "zero Phase-2 payload rows may be materialized after wide-payload OOM"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "MemoryPool must settle to 0 after wide-payload Phase-2 OOM"
         );
     }
 }

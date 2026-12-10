@@ -34,7 +34,6 @@ pub(crate) mod planner;
 #[cfg(test)]
 mod tests;
 pub(crate) mod top_k;
-pub(crate) mod top_k_scan;
 pub(crate) mod unordered_limit;
 pub(crate) mod vector;
 
@@ -82,7 +81,6 @@ use self::top_k::TopKSpec;
 use self::unordered_limit::{PilotContext, run_unordered_limit_pilot};
 use self::vector::{DictValuesCache, WorkerScratch, peel_scan_batch};
 
-pub(crate) use self::top_k_scan::VortexTopKScanExec;
 #[cfg(test)]
 pub(crate) use super::fused::fuse_vortex_plans;
 

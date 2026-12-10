@@ -1287,6 +1287,11 @@ pub(crate) struct MergeSplitDiagnostics {
     /// Maximum leaf [`MergeTable`] allocated key capacity observed across all
     /// leaf merges in this partition.
     pub(crate) max_leaf_table_cap: usize,
+    /// `true` when the parallel sub-bucket merge worker pool ran.
+    pub(crate) used_parallel: bool,
+    /// Minimum `base_bytes` passed to leaf admission across all radix leaf
+    /// merges (`None` when no radix leaf merge ran).
+    pub(crate) min_leaf_base_bytes: Option<usize>,
 }
 
 #[cfg(test)]
@@ -1296,6 +1301,13 @@ impl MergeSplitDiagnostics {
         self.radix_splits = self.radix_splits.saturating_add(other.radix_splits);
         self.max_split_depth = self.max_split_depth.max(other.max_split_depth);
         self.max_leaf_table_cap = self.max_leaf_table_cap.max(other.max_leaf_table_cap);
+        self.used_parallel |= other.used_parallel;
+        self.min_leaf_base_bytes = match (self.min_leaf_base_bytes, other.min_leaf_base_bytes) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
     }
 }
 
@@ -1870,6 +1882,54 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
     ctx: &PartitionMergeContext<'_>,
     direct_threshold: usize,
 ) -> DataFusionResult<MergedPartition<K>> {
+    merge_partition_impl(
+        rider_chunks,
+        distinct_chunks,
+        ctx,
+        direct_threshold,
+        DISTINCT_PARALLEL_THRESHOLD,
+    )
+}
+
+/// Test-only entry point allowing unit tests to override both
+/// `direct_threshold` and `parallel_threshold` so the parallel radix sub-bucket
+/// merge path can be exercised deterministically without allocating 512K pairs.
+///
+/// # Errors
+///
+/// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if any
+/// table, scatter bucket, or dedup allocation exceeds `ctx.memory_pool`.
+#[cfg(test)]
+pub(crate) fn merge_partition_with_thresholds<K: MergeGroupKey>(
+    rider_chunks: Vec<RiderChunk<K>>,
+    distinct_chunks: Vec<(usize, DistinctPartitionChunks<K>)>,
+    ctx: &PartitionMergeContext<'_>,
+    direct_threshold: usize,
+    parallel_threshold: usize,
+) -> DataFusionResult<MergedPartition<K>> {
+    merge_partition_impl(
+        rider_chunks,
+        distinct_chunks,
+        ctx,
+        direct_threshold,
+        parallel_threshold,
+    )
+}
+
+/// Shared partition merge implementation parameterized by `direct_threshold`
+/// and `parallel_threshold`.
+///
+/// # Errors
+///
+/// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if any
+/// table, scatter bucket, or dedup allocation exceeds `ctx.memory_pool`.
+fn merge_partition_impl<K: MergeGroupKey>(
+    rider_chunks: Vec<RiderChunk<K>>,
+    distinct_chunks: Vec<(usize, DistinctPartitionChunks<K>)>,
+    ctx: &PartitionMergeContext<'_>,
+    direct_threshold: usize,
+    parallel_threshold: usize,
+) -> DataFusionResult<MergedPartition<K>> {
     if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
@@ -1947,6 +2007,8 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             radix_splits: 0,
             max_split_depth: 0,
             max_leaf_table_cap: table.keys_capacity(),
+            used_parallel: false,
+            min_leaf_base_bytes: None,
         };
         let out = table.try_drain_groups(&mut tracked, 0, ctx.cancel)?;
         drop(table);
@@ -2014,12 +2076,18 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         radix_splits: 1,
         max_split_depth: 1,
         max_leaf_table_cap: 0,
+        used_parallel: false,
+        min_leaf_base_bytes: None,
     };
 
     if buckets.len() > 1
         && ctx.max_dedup_threads > 1
-        && total_rows.saturating_add(total_pairs) >= DISTINCT_PARALLEL_THRESHOLD
+        && total_rows.saturating_add(total_pairs) >= parallel_threshold
     {
+        #[cfg(test)]
+        {
+            split_diag.used_parallel = true;
+        }
         let num_threads = ctx.max_dedup_threads.min(buckets.len());
         let bucket_slots: Vec<Mutex<Option<radix::RadixBucket<K>>>> =
             buckets.into_iter().map(|b| Mutex::new(Some(b))).collect();
@@ -2172,17 +2240,41 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         tracked.sync_exact(0)?;
 
         let mut completed = Vec::with_capacity(worker_results.len());
+        let mut first_err: Option<DataFusionError> = None;
+        let parent_cancelled = ctx.cancel.is_some_and(CancellationToken::is_cancelled);
         for res in worker_results {
-            #[cfg(test)]
-            {
-                let (groups, w_res, w_diag) = res?;
-                split_diag.merge_from(w_diag);
-                completed.push((groups, w_res));
+            match res {
+                Ok(out) => {
+                    #[cfg(test)]
+                    {
+                        let (groups, w_res, w_diag) = out;
+                        split_diag.merge_from(w_diag);
+                        completed.push((groups, w_res));
+                    }
+                    #[cfg(not(test))]
+                    {
+                        completed.push(out);
+                    }
+                }
+                Err(err) => {
+                    // Prefer the root-cause error (e.g. `ResourcesExhausted`)
+                    // over a sibling worker's synthetic `"query cancelled"`
+                    // triggered by `local_cancel.cancel()`.
+                    let is_synthetic_cancel = !parent_cancelled
+                        && matches!(&err, DataFusionError::Execution(msg) if msg == "query cancelled");
+                    let prev_is_synthetic_cancel = !parent_cancelled
+                        && matches!(
+                            &first_err,
+                            Some(DataFusionError::Execution(msg)) if msg == "query cancelled"
+                        );
+                    if first_err.is_none() || (!is_synthetic_cancel && prev_is_synthetic_cancel) {
+                        first_err = Some(err);
+                    }
+                }
             }
-            #[cfg(not(test))]
-            {
-                completed.push(res?);
-            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         if let Some(tk) = effective_top_k {
@@ -2488,6 +2580,11 @@ fn merge_radix_bucket_recursive<'arena, K: MergeGroupKey>(
             .split_diag
             .max_leaf_table_cap
             .max(sink.table.keys_capacity());
+        sink.split_diag.min_leaf_base_bytes = Some(
+            sink.split_diag
+                .min_leaf_base_bytes
+                .map_or(base_bytes, |prev| prev.min(base_bytes)),
+        );
     }
     let drained = sink
         .table
@@ -2607,7 +2704,7 @@ mod tests {
 
     use super::{
         BYTE_HASHER_SEED, ByteArena, Int64GroupKey, MergeGroupKey, PartitionMergeContext,
-        TrackedReservation, merge_partition_with_threshold,
+        TrackedReservation, merge_partition_with_threshold, merge_partition_with_thresholds,
     };
 
     /// Proves [`TrackedReservation::sync`] admits any positive growth delta
@@ -2936,12 +3033,24 @@ mod tests {
                 cancel: None,
                 top_k: Some(top_k),
             };
-            let merged = merge_partition_with_threshold(Vec::new(), distinct_chunks, &ctx, 32)
+            let merged = merge_partition_with_thresholds(Vec::new(), distinct_chunks, &ctx, 32, 32)
                 .expect("radix split + Top-K merge must succeed on generous pool");
             let diag = merged.split_diagnostics();
             assert!(
                 diag.radix_splits > 0,
                 "threads={threads}: expected radix_splits > 0, got {diag:?}"
+            );
+            assert_eq!(
+                diag.used_parallel,
+                threads > 1,
+                "threads={threads}: expected used_parallel={}, got {diag:?}",
+                threads > 1
+            );
+            assert!(
+                diag.min_leaf_base_bytes
+                    .is_some_and(|b| b >= heap_init_bytes),
+                "threads={threads}: every leaf admission must include live Top-K heap bytes ({heap_init_bytes}), got {:?}",
+                diag.min_leaf_base_bytes
             );
             let (groups, reservations) = merged.into_parts();
             assert_eq!(groups.len(), top_k.limit);
@@ -2982,7 +3091,7 @@ mod tests {
                 cancel: None,
                 top_k: Some(top_k),
             };
-            let err = merge_partition_with_threshold(Vec::new(), distinct_chunks, &ctx, 32)
+            let err = merge_partition_with_thresholds(Vec::new(), distinct_chunks, &ctx, 32, 32)
                 .expect_err(
                     "tight pool below heap + leaf merge peak must return ResourcesExhausted",
                 );

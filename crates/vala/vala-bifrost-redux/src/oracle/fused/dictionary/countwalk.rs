@@ -281,6 +281,25 @@ impl DictRegistry {
     /// plus 1-byte SIMD control tag).
     const INDEX_ENTRY_BYTES: usize = size_of::<((u8, usize, usize), u32)>() + 1;
 
+    /// Conservative physical SwissTable bucket allocation for [`Self::index`]
+    /// at logical capacity `cap` (`max(16, ceil(8 * cap / 7)).next_power_of_two()
+    /// * (entry_size + 1) + 16`, or `0` when `cap == 0`).
+    #[inline]
+    #[must_use]
+    fn estimate_index_bytes(cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        let buckets = cap
+            .saturating_mul(8)
+            .div_ceil(7)
+            .max(16)
+            .next_power_of_two();
+        buckets
+            .saturating_mul(Self::INDEX_ENTRY_BYTES)
+            .saturating_add(16)
+    }
+
     /// Estimates total heap bytes (`dicts` + `index`) for a [`DictRegistry`]
     /// holding up to `num_dicts` distinct pinned slices.
     #[inline]
@@ -290,14 +309,9 @@ impl DictRegistry {
             return 0;
         }
         let vec_cap = num_dicts.max(4).next_power_of_two();
-        let map_buckets = num_dicts
-            .saturating_mul(8)
-            .div_ceil(7)
-            .max(4)
-            .next_power_of_two();
         vec_cap
             .saturating_mul(size_of::<DictValuesSlice>())
-            .saturating_add(map_buckets.saturating_mul(Self::INDEX_ENTRY_BYTES))
+            .saturating_add(Self::estimate_index_bytes(num_dicts))
     }
 
     /// Registers `dict` and returns its stable `dict_slot` in `O(1)` amortized
@@ -375,14 +389,8 @@ impl DictRegistry {
             0
         };
         let map_growth = if new_len > self.index.capacity() {
-            let next_buckets = new_len
-                .saturating_mul(8)
-                .div_ceil(7)
-                .max(self.index.capacity().saturating_mul(2))
-                .max(4)
-                .next_power_of_two();
             // During HashMap rehash both old and new tables briefly coexist.
-            next_buckets.saturating_mul(Self::INDEX_ENTRY_BYTES)
+            Self::estimate_index_bytes(new_len.max(self.index.capacity().saturating_mul(2)))
         } else {
             0
         };
@@ -402,11 +410,7 @@ impl DictRegistry {
         self.dicts
             .capacity()
             .saturating_mul(size_of::<DictValuesSlice>())
-            .saturating_add(
-                self.index
-                    .capacity()
-                    .saturating_mul(Self::INDEX_ENTRY_BYTES),
-            )
+            .saturating_add(Self::estimate_index_bytes(self.index.capacity()))
     }
 }
 
@@ -1069,7 +1073,11 @@ impl DictGroupAccumulator {
             oversized_bytes,
             oversized_count,
         );
-        let arena_bytes = self.keys.arena().allocated_bytes().max(fresh_arena_bytes);
+        let arena_bytes = self
+            .keys
+            .arena()
+            .chunks_header_bytes()
+            .saturating_add(self.keys.arena().slab_bytes().max(fresh_arena_bytes));
 
         let table_bytes = self
             .keys
@@ -1296,7 +1304,16 @@ impl DictGroupAccumulator {
                                     )?;
                                 }
                             } else {
-                                for &c in &valid_touched[run_start..next_idx] {
+                                for (ext_idx, &c) in
+                                    valid_touched[run_start..next_idx].iter().enumerate()
+                                {
+                                    if (ext_idx & RADIX_CANCEL_POLL_MASK) == 0
+                                        && cancel.is_some_and(CancellationToken::is_cancelled)
+                                    {
+                                        return Err(DataFusionError::Execution(
+                                            "query cancelled".to_owned(),
+                                        ));
+                                    }
                                     self.update_extremums_from_dict_code(group_id, dict_slot, c)?;
                                 }
                             }
@@ -1841,24 +1858,22 @@ impl DictGroupAccumulator {
 
     /// Selects the exact `<= spec.limit` winning groups from `self` and copies
     /// ONLY those winners (and any dictionaries referenced by their deferred
-    /// extremums) into a tiny compact [`DictGroupAccumulator`].
-    ///
-    /// Pre-admits the simultaneous peak (`self.allocated_bytes() + compact_est
-    /// + winners_scratch`) on `reservation` BEFORE allocating the compact
-    /// destination while `self` is still live. The caller drops `self` and then
-    /// reconciles `reservation` down to `compact.allocated_bytes()`.
+    /// extremums or zero-copy dictionary keys) into a tiny compact
+    /// [`DictGroupAccumulator`], admitting and reconciling `compact`'s memory
+    /// exclusively on `compact_res` (zero uncharged gap and zero 2x
+    /// double-charge against the caller's reservation for `self`).
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` or
-    /// `reservation` rejects the Top-K selection heap or simultaneous compact
-    /// destination pre-admission, or [`DataFusionError::Internal`] if
-    /// `spec.count_agg_idx` is not a `COUNT` aggregate.
+    /// `compact_res` rejects the Top-K selection heap or compact destination
+    /// pre-admission, or [`DataFusionError::Internal`] if `spec.count_agg_idx`
+    /// is not a `COUNT` aggregate.
     pub(crate) fn compact_to_top_k(
         &self,
         spec: DictTopKSpec,
         pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
-        reservation: &mut crate::oracle::fused::memory::FusedReservation,
+        compact_res: &mut crate::oracle::fused::memory::FusedReservation,
     ) -> DataFusionResult<Self> {
         if !self.supports_top_k(spec) {
             return Err(DataFusionError::Internal(format!(
@@ -1935,11 +1950,7 @@ impl DictGroupAccumulator {
             .saturating_add(arena_est)
             .saturating_add(lane_bytes)
             .saturating_add(registry_bytes);
-        reservation.sync_exact(
-            self.allocated_bytes()
-                .saturating_add(compact_est)
-                .saturating_add(winners_scratch),
-        )?;
+        compact_res.sync_exact(compact_est.saturating_add(winners_scratch))?;
 
         let mut compact = Self::with_capacity_and_arena(&self.aggs, w, payload_bytes);
         let mut lazy_remap: Vec<Option<u32>> = if has_dicts {
@@ -2002,6 +2013,9 @@ impl DictGroupAccumulator {
                 }
             }
         }
+        drop(winners);
+        drop(lazy_remap);
+        compact_res.sync_exact(compact.allocated_bytes())?;
         Ok(compact)
     }
 

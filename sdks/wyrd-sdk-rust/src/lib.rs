@@ -373,7 +373,7 @@ mod tests {
     /// # Panics
     ///
     /// Panics when defaults, round-trip spec values, or invalid rejections
-    /// disagree with REQ-018.
+    /// disagree with the Agent context-budget contract.
     #[test]
     fn sdk_root_exposes_agent_context_budget_config_and_validation() {
         use super::verify::{Agent, OpenAiChatOptions, openai_chat};

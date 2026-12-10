@@ -400,7 +400,11 @@ async fn structured_output_correction_is_bounded() {
         ],
     );
     let journal = RecordingJournal::new();
-    let agent = agent(chat_prompt(schema), 3, &journal);
+    let agent = agent(chat_prompt(schema), 3, &journal).with_run_config(RunConfig {
+        max_iterations: 3,
+        max_context_tokens: 1_000_000,
+        ..Default::default()
+    });
 
     agent
         .run_prompt(&registry(&provider), &agent.prompt, &[])

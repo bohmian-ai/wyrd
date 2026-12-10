@@ -17,6 +17,7 @@
 pub mod agent;
 pub mod callbacks;
 pub mod card_error;
+mod compaction;
 pub mod context;
 pub mod conversation;
 pub mod delegate;

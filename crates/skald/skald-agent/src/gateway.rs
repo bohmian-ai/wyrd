@@ -116,7 +116,7 @@ pub fn agent_error_retryable(error: &AgentError) -> bool {
 }
 
 /// Return whether a provider-layer failure is retryable.
-fn provider_error_retryable(error: &ProviderError) -> bool {
+pub(crate) fn provider_error_retryable(error: &ProviderError) -> bool {
     match error {
         ProviderError::Connect { .. }
         | ProviderError::Timeout { .. }

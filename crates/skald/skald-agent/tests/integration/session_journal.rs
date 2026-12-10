@@ -359,16 +359,20 @@ async fn provider_error_journals_synthetic_model_result_then_agent_error() {
     let events = journal.events();
     assert!(matches!(events[0], JournalEvent::AgentStart { .. }));
     assert!(matches!(events[1], JournalEvent::Iteration { index: 0 }));
-    assert!(matches!(events[2], JournalEvent::ModelCall { .. }));
     assert!(matches!(
-        events[3],
+        events[2],
+        JournalEvent::ContextAccounted { iteration: 0, .. }
+    ));
+    assert!(matches!(events[3], JournalEvent::ModelCall { .. }));
+    assert!(matches!(
+        events[4],
         JournalEvent::ModelResult {
             synthetic: true,
             ..
         }
     ));
     assert!(matches!(
-        events[4],
+        events[5],
         JournalEvent::AgentError { ref code, .. } if code == "SKALD_AGENT_502_PROVIDER"
     ));
 }

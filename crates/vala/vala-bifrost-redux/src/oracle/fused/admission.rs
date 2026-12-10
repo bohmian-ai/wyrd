@@ -412,20 +412,37 @@ pub(crate) fn select_profitable_scalar_key_with_cost(
         };
         let other_cols_weight = total_width_cost.saturating_sub(column_work_weight(col));
 
-        // Memory-budget check when grant/budget is known: verify at least the
-        // Pass-1 retention set and Pass-2 Top-K winners fit comfortably.
+        // Memory-budget check when grant/budget is known: verify Pass-1 full
+        // working state (estimated repeated keys + retention singletons +
+        // hash table) fits comfortably within the budget.
         if let Some(budget) = input.memory_budget_bytes {
             let per_admitted_key = if is_varlen {
                 size_of::<HashedStringKey>() + col.avg_byte_width + 8
             } else {
                 size_of::<u64>() + 8
             };
-            let min_pass1_keys = col
+            let est_repeated_keys = match (input.estimated_rows, col.distinct_count) {
+                (Some(est_rows), Some(ndv)) => {
+                    let non_null =
+                        est_rows.saturating_sub(col.null_count.unwrap_or(0).min(est_rows));
+                    let max_singles = if non_null <= ndv {
+                        non_null
+                    } else {
+                        ndv.saturating_mul(2).saturating_sub(non_null)
+                    };
+                    ndv.saturating_sub(max_singles)
+                }
+                (Some(est_rows), None) => est_rows / 4,
+                (None, Some(ndv)) => ndv / 2,
+                (None, None) => 0,
+            };
+            let retained_singletons = col
                 .distinct_count
                 .map_or(input.retention_bound, |ndv| ndv.min(input.retention_bound));
-            let min_state_bytes = min_pass1_keys
+            let est_admitted_keys = est_repeated_keys.saturating_add(retained_singletons);
+            let min_state_bytes = est_admitted_keys
                 .saturating_mul(per_admitted_key)
-                .saturating_add(estimate_flat_tag_table_bytes(min_pass1_keys));
+                .saturating_add(estimate_flat_tag_table_bytes(est_admitted_keys));
             if min_state_bytes.saturating_mul(2) > budget {
                 return None;
             }
@@ -477,6 +494,13 @@ pub(crate) fn select_profitable_scalar_key_with_cost(
                 // candidates compare on the same unit scale.
                 let per_row_milli = two_pass_cost.saturating_mul(1_000) / rows_u.max(1);
                 return Some(per_row_milli);
+            }
+
+            // When row count is known but NDV is absent, require `retention_bound`
+            // to be strictly small relative to `est_rows` (`< 10%`) so large
+            // retention fractions decline conservatively.
+            if input.retention_bound.saturating_mul(10) >= est_rows {
+                return None;
             }
         }
 
@@ -1390,6 +1414,9 @@ mod tests {
         assert_eq!(tight.reserved(), 0);
     }
 
+    /// Verifies [`estimate_flat_tag_table_bytes`] matches DataFusion's exact
+    /// `FlatTagTable::allocation_size()` across empty, small, boundary, and
+    /// large capacities.
     #[test]
     fn estimate_flat_tag_table_bytes_matches_actual_allocation_size() {
         for cap in [0, 1, 11, 12, 13, 24, 25, 100, 1024, 4096] {
@@ -1402,6 +1429,9 @@ mod tests {
         }
     }
 
+    /// Verifies [`estimate_string_arena_growth`] avoids phantom doubling when
+    /// remaining arena capacity already fits the appended bytes and accounts
+    /// for coexistence peak only on actual reallocation.
     #[test]
     fn estimate_string_arena_growth_avoids_phantom_doubling() {
         // When remaining capacity holds the new string, no growth is charged.
@@ -1415,6 +1445,9 @@ mod tests {
         assert_eq!(estimate_string_arena_growth(0, 0, 64), 64);
     }
 
+    /// Verifies [`select_profitable_scalar_key_with_cost`] uses cardinality,
+    /// null counts, retention bounds, and memory budgets to admit profitable
+    /// shapes and conservatively decline unprofitable or over-budget shapes.
     #[test]
     fn profitability_cost_model_uses_cardinality_nulls_retention_and_budget() {
         let base_cols = [

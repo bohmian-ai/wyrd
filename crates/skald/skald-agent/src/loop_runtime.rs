@@ -120,10 +120,12 @@ impl Agent {
                         media: Vec::new(),
                         failed: false,
                         exchange: None,
+                        compaction: None,
                     },
                 )
                 .await?;
-                let ctx = self.agent_context_with_session(session_id.as_ref(), 0, &conversation);
+                let ctx =
+                    self.agent_context_with_session(session_id.as_ref(), 0, &conversation, None);
                 match apply_before_agent_chain_with_panic_catch(
                     &self.callbacks.before_agent,
                     &ctx,
@@ -140,6 +142,8 @@ impl Agent {
                             error: Some(error),
                             errors: Vec::new(),
                             structured_output: None,
+                            context_usage: None,
+                            compaction_usage: None,
                         });
                     }
                     ChainResult::Replaced(input) => {
@@ -344,6 +348,8 @@ impl Agent {
             error: None,
             errors: Vec::new(),
             structured_output: None,
+            context_usage: None,
+            compaction_usage: None,
         })
     }
 
@@ -435,7 +441,7 @@ impl Agent {
                 .await
                 .map_err(|source| AgentError::JournalAppendFailed { source })?;
 
-            let ctx = self.agent_context_with_session(session_id, iteration, &conversation);
+            let ctx = self.agent_context_with_session(session_id, iteration, &conversation, None);
             request_from_conversation(&self.id, &mut template, &seed_messages, &conversation)?;
 
             // A hook may replace the request, so only a hooked run copies it.
@@ -464,6 +470,8 @@ impl Agent {
                             error: Some(error),
                             errors: Vec::new(),
                             structured_output: None,
+                            context_usage: None,
+                            compaction_usage: None,
                         });
                     }
                     ChainResult::Replaced(replacement) => replacement,
@@ -510,6 +518,8 @@ impl Agent {
                         error: Some(error),
                         errors: Vec::new(),
                         structured_output: None,
+                        context_usage: None,
+                        compaction_usage: None,
                     });
                 }
                 ChainResult::Replaced(replacement) => replacement,
@@ -527,6 +537,7 @@ impl Agent {
                 media: Vec::new(),
                 failed: false,
                 exchange: None,
+                compaction: None,
             };
             if tool_calls.is_empty() {
                 conversation.append_assistant(assistant);
@@ -585,6 +596,7 @@ impl Agent {
                                 media: Vec::new(),
                                 failed: false,
                                 exchange: None,
+                                compaction: None,
                             },
                         )
                         .await?;
@@ -754,6 +766,7 @@ impl Agent {
                         media: media.clone(),
                         failed: !ok,
                         exchange: None,
+                        compaction: None,
                     });
                 }
                 conversation.push(turn);
@@ -766,8 +779,12 @@ impl Agent {
         // tool calls is still the run's answer.
         match held {
             Some(answer) => {
-                let ctx =
-                    self.agent_context_with_session(session_id, max_iterations - 1, &conversation);
+                let ctx = self.agent_context_with_session(
+                    session_id,
+                    max_iterations - 1,
+                    &conversation,
+                    None,
+                );
                 self.finish(&ctx, answer, max_iterations, conversation)
             }
             None => Err(AgentError::max_iterations(&self.id, max_iterations)),
@@ -797,6 +814,8 @@ impl Agent {
             error: None,
             errors: Vec::new(),
             structured_output,
+            context_usage: ctx.context_usage,
+            compaction_usage: None,
         };
         match apply_chain_with_panic_catch(&self.callbacks.after_agent, ctx, run, "after_agent")? {
             ChainResult::Abort(error, held) => Ok(AgentRun {
@@ -826,7 +845,7 @@ impl Agent {
         conversation: &mut Conversation,
     ) -> AgentResult<()> {
         let limit = self.run_config.session_recent_limit.unwrap_or(50);
-        let recent = self
+        let mut recent = self
             .session
             .recent(session_id, limit)
             .await
@@ -835,7 +854,17 @@ impl Agent {
                 source,
             })?;
         let request = &self.prompt.native().request;
-        for mut turn in recent {
+        let start = if let Some(idx) = recent.iter().rposition(|turn| turn.compaction.is_some()) {
+            if let Some(compaction) = recent[idx].compaction.take() {
+                for turn in compaction.turns {
+                    conversation.push(turn);
+                }
+            }
+            idx + 1
+        } else {
+            0
+        };
+        for mut turn in recent.drain(start..) {
             // ponytail: an exchange replays as stored; a session continued
             // under another provider fails the dialect check instead of
             // translating its calls.
@@ -1008,18 +1037,21 @@ impl Agent {
     }
 
     /// Build the callback context for `iteration`, carrying the Agent ID,
-    /// optional session ID, and a snapshot of `conversation`.
+    /// optional session ID, a snapshot of `conversation`, and current preflight
+    /// context usage.
     fn agent_context_with_session(
         &self,
         session_id: Option<&SessionId>,
         iteration: u32,
         conversation: &Conversation,
+        context_usage: Option<skald_spec::ContextUsage>,
     ) -> AgentContext {
         AgentContext {
             agent_id: self.id.clone(),
             session_id: session_id.map(|id| id.as_str().to_owned()),
             iteration,
             conversation: Arc::new(conversation.clone()),
+            context_usage,
         }
     }
 }

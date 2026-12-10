@@ -263,8 +263,7 @@ pub struct ContextAccounting {
     policy: ContextPolicy,
     current_usage: Option<ContextUsage>,
     compaction_count: u32,
-    compaction_usage: TokenUsage,
-    has_compaction_usage: bool,
+    compaction_usage: Option<TokenUsage>,
 }
 
 impl ContextAccounting {
@@ -278,8 +277,7 @@ impl ContextAccounting {
             policy: ContextPolicy::from_run_config(config)?,
             current_usage: None,
             compaction_count: 0,
-            compaction_usage: TokenUsage::default(),
-            has_compaction_usage: false,
+            compaction_usage: None,
         })
     }
 
@@ -305,32 +303,22 @@ impl ContextAccounting {
     /// when any compaction call reported usage.
     #[must_use]
     pub fn compaction_usage(&self) -> Option<TokenUsage> {
-        self.has_compaction_usage
-            .then(|| self.compaction_usage.clone())
+        self.compaction_usage.clone()
     }
 
     /// Accumulates actual provider-reported token usage from a compaction call
     /// (native or summary), even if the compaction ultimately fails or is rejected.
     pub fn record_compaction_usage(&mut self, usage: &TokenUsage) {
-        self.has_compaction_usage = true;
-        self.compaction_usage.input_tokens = self
-            .compaction_usage
-            .input_tokens
-            .saturating_add(usage.input_tokens);
-        self.compaction_usage.output_tokens = self
-            .compaction_usage
-            .output_tokens
-            .saturating_add(usage.output_tokens);
-        self.compaction_usage.cache_creation_input_tokens = self
-            .compaction_usage
+        let totals = self.compaction_usage.get_or_insert_with(TokenUsage::default);
+        totals.input_tokens = totals.input_tokens.saturating_add(usage.input_tokens);
+        totals.output_tokens = totals.output_tokens.saturating_add(usage.output_tokens);
+        totals.cache_creation_input_tokens = totals
             .cache_creation_input_tokens
             .saturating_add(usage.cache_creation_input_tokens);
-        self.compaction_usage.cache_read_input_tokens = self
-            .compaction_usage
+        totals.cache_read_input_tokens = totals
             .cache_read_input_tokens
             .saturating_add(usage.cache_read_input_tokens);
-        self.compaction_usage.reasoning_tokens = self
-            .compaction_usage
+        totals.reasoning_tokens = totals
             .reasoning_tokens
             .saturating_add(usage.reasoning_tokens);
     }

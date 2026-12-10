@@ -113,6 +113,7 @@ fn agent_context_clone_is_cheap_arc() {
         session_id: Some("session".to_owned()),
         iteration: 1,
         conversation: Arc::new(conversation),
+        context_usage: None,
     };
 
     let cloned = context.clone();
@@ -140,6 +141,7 @@ fn session_turn_round_trip_all_roles() {
             media: Vec::new(),
             failed: false,
             exchange: None,
+            compaction: None,
         },
         SessionTurn {
             role: Role::User,
@@ -148,6 +150,7 @@ fn session_turn_round_trip_all_roles() {
             media: Vec::new(),
             failed: false,
             exchange: None,
+            compaction: None,
         },
         SessionTurn {
             role: Role::Assistant,
@@ -156,6 +159,7 @@ fn session_turn_round_trip_all_roles() {
             media: Vec::new(),
             failed: false,
             exchange: None,
+            compaction: None,
         },
         SessionTurn {
             role: Role::Tool,
@@ -164,6 +168,7 @@ fn session_turn_round_trip_all_roles() {
             media: Vec::new(),
             failed: false,
             exchange: None,
+            compaction: None,
         },
         SessionTurn {
             role: Role::Tool,
@@ -172,6 +177,7 @@ fn session_turn_round_trip_all_roles() {
             media: Vec::new(),
             failed: false,
             exchange: None,
+            compaction: None,
         },
         SessionTurn {
             role: Role::Assistant,
@@ -198,8 +204,10 @@ fn session_turn_round_trip_all_roles() {
                     media: Vec::new(),
                     failed: true,
                     exchange: None,
+                    compaction: None,
                 }],
             }),
+            compaction: None,
         },
     ];
 
@@ -238,6 +246,7 @@ async fn no_session_append_returns_ok() {
         media: Vec::new(),
         failed: false,
         exchange: None,
+        compaction: None,
     };
 
     assert!(NoSession.append(&SessionId::new("x"), turn).await.is_ok());
@@ -314,6 +323,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         media: Vec::new(),
         failed: false,
         exchange: None,
+        compaction: None,
     });
     assert_eq!(
         user,
@@ -329,6 +339,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         media: Vec::new(),
         failed: false,
         exchange: None,
+        compaction: None,
     });
     assert_eq!(
         system,
@@ -344,6 +355,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         media: Vec::new(),
         failed: false,
         exchange: None,
+        compaction: None,
     });
     assert_eq!(
         tool,
@@ -362,6 +374,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
         media: Vec::new(),
         failed: false,
         exchange: None,
+        compaction: None,
     });
     assert!(matches!(assistant, ConversationTurn::Assistant { .. }));
 }
@@ -414,6 +427,7 @@ fn session_turn_tool_role_none_call_id_produces_empty_string() {
         media: Vec::new(),
         failed: false,
         exchange: None,
+        compaction: None,
     });
     match turn {
         ConversationTurn::ToolResult { call_id, .. } => {

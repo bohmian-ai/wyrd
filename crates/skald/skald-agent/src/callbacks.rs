@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use skald_spec::{ProviderRequest, ProviderResponse};
+use skald_spec::{ContextUsage, ProviderRequest, ProviderResponse};
 use skald_tool::{AgentTool, ToolError};
 use wyrd_spec::error::WyrdError;
 
@@ -47,6 +47,8 @@ pub struct AgentContext {
     pub iteration: u32,
     /// Read-only conversation snapshot for the callback fire point.
     pub conversation: Arc<Conversation>,
+    /// Most recent preflight context usage accounted in this invocation, when available.
+    pub context_usage: Option<ContextUsage>,
 }
 
 /// Callback fired before the agent run begins.

@@ -289,6 +289,59 @@ pub fn rebuild_request_messages(
     Ok(())
 }
 
+/// Prepare a cloned conversational [`ProviderRequest`] for a bounded same-model
+/// summary call by stripping all tool definitions, tool-choice constraints, and
+/// structured response schemas, and bounding the maximum output tokens.
+pub(crate) fn prepare_summary_request(
+    request: &mut ProviderRequest,
+    max_summary_output_tokens: u32,
+) {
+    let cap = max_summary_output_tokens.max(1);
+    match request {
+        ProviderRequest::OpenAiChatCompletion(req) => {
+            req.tools = None;
+            req.tool_choice = None;
+            req.response_format = None;
+            let bound = req
+                .settings
+                .max_completion_tokens
+                .or(req.settings.max_tokens)
+                .map_or(cap, |existing| existing.min(cap));
+            req.settings.max_completion_tokens = Some(bound);
+            req.settings.max_tokens = None;
+        }
+        ProviderRequest::OpenAiResponses(req) => {
+            req.tools = None;
+            req.tool_choice = None;
+            req.text = None;
+            let bound = req
+                .settings
+                .max_output_tokens
+                .map_or(cap, |existing| existing.min(cap));
+            req.settings.max_output_tokens = Some(bound);
+        }
+        ProviderRequest::AnthropicMessage(req) => {
+            req.tools = None;
+            req.tool_choice = None;
+            req.output_config = None;
+            req.settings.max_tokens = req.settings.max_tokens.min(cap).max(1);
+        }
+        ProviderRequest::GeminiGenerateContent(req) => {
+            req.tools = None;
+            req.tool_config = None;
+            if let Some(cfg) = req.settings.generation_config.as_mut() {
+                cfg.response_schema = None;
+                cfg.response_mime_type = None;
+                let bound = cfg
+                    .max_output_tokens
+                    .map_or(cap, |existing| existing.min(cap));
+                cfg.max_output_tokens = Some(bound);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn append_turn_message(
     agent: &str,
     provider: PromptLoopSupport,

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use skald_spec::ProviderResponse;
+use skald_spec::{ContextUsage, ProviderResponse, TokenUsage};
 use wyrd_spec::{
     ContextOverflow, DEFAULT_COMPACT_AT_PERCENT, DEFAULT_CONTEXT_OVERFLOW,
     DEFAULT_MAX_CONTEXT_TOKENS, error::WyrdError,
@@ -141,6 +141,13 @@ pub struct AgentRun {
     /// Parsed JSON object for prompts that declared a structured output schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_output: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Most recent preflight context usage accounted for this run, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsage>,
+    /// Cumulative actual provider-reported token usage spent on compaction calls,
+    /// when any compaction call reported usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_usage: Option<TokenUsage>,
 }
 
 #[cfg(test)]

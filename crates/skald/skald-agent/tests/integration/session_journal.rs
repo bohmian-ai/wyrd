@@ -114,6 +114,7 @@ async fn recent_turns_seed_conversation_before_new_user_input() {
             media: Vec::new(),
             failed: false,
             exchange: None,
+            compaction: None,
         },
         SessionTurn {
             role: Role::Assistant,
@@ -122,6 +123,7 @@ async fn recent_turns_seed_conversation_before_new_user_input() {
             media: Vec::new(),
             failed: false,
             exchange: None,
+            compaction: None,
         },
     ]));
     let providers = registry(RecordingProvider::new(vec![openai_text_response(

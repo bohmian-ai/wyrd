@@ -9,6 +9,7 @@ use skald_spec::{
     OpenAiChatMessage, ProviderName, ProviderRequest,
 };
 
+use crate::context::CompactionMethod;
 use crate::conversation::ConversationTurn;
 
 /// Durable identifier for a session memory stream.
@@ -65,6 +66,24 @@ pub struct SessionTurn {
     /// `None` for a text-only turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange: Option<SessionExchange>,
+    /// Compacted continuation checkpoint replacing earlier turns when this
+    /// session is resumed. `None` for ordinary turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<SessionCompaction>,
+}
+
+/// Persisted compacted continuation checkpoint stored inside a [`SessionTurn`].
+///
+/// When a session-bound run resumes and encounters one or more compaction
+/// checkpoints in its recent session turns, it restores the latest checkpoint's
+/// `turns` and replays only turns appended after it, preventing replay of
+/// superseded history or completed side-effecting tool calls.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionCompaction {
+    /// Compaction strategy that produced this checkpoint (`native` or `summary`).
+    pub method: CompactionMethod,
+    /// Replacement conversation turns active immediately after compaction.
+    pub turns: Vec<ConversationTurn>,
 }
 
 /// One assistant turn's tool calls and the result of each.

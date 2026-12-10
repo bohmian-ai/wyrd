@@ -2,6 +2,9 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use skald_spec::{ContextUsage, TokenUsage};
+
+use crate::context::CompactionMethod;
 
 /// Event emitted by the agent run journal.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -63,6 +66,31 @@ pub enum JournalEvent {
         /// Media the tool returned with the output.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         media: Vec<skald_spec::MediaRef>,
+    },
+    /// Preflight context accounting evaluated for a prepared outgoing request.
+    ContextAccounted {
+        /// Loop iteration for this preflight check.
+        iteration: u32,
+        /// Normalized preflight context usage.
+        usage: ContextUsage,
+        /// Configured active context budget.
+        max_context_tokens: u64,
+        /// Effective trigger threshold in tokens.
+        effective_trigger_tokens: u64,
+    },
+    /// Active context was compacted and validated against the budget.
+    ContextCompacted {
+        /// Loop iteration where compaction occurred.
+        iteration: u32,
+        /// Compaction method used (`native` or `summary`).
+        method: CompactionMethod,
+        /// Preflight context usage before compaction.
+        before: ContextUsage,
+        /// Recounted preflight context usage after compaction.
+        after: ContextUsage,
+        /// Actual provider-reported token usage of the compaction call, when present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction_usage: Option<TokenUsage>,
     },
     /// Agent run finished.
     AgentFinish {

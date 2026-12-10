@@ -194,6 +194,7 @@ impl SessionMemory for PriorTurnSession {
             media: Vec::new(),
             failed: false,
             exchange: None,
+            compaction: None,
         }])
     }
 

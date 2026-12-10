@@ -373,11 +373,13 @@ fn openai_image_tokens(
     }
     if model_matches_family(normalized, "gpt-4.1-mini")
         || model_matches_family(normalized, "gpt-5-mini")
+        || model_matches_family(normalized, "gpt-6-mini")
     {
         return Ok(OPENAI_GPT41_MINI_IMAGE_CONSERVATIVE_TOKENS);
     }
     if model_matches_family(normalized, "gpt-4.1-nano")
         || model_matches_family(normalized, "gpt-5-nano")
+        || model_matches_family(normalized, "gpt-6-nano")
     {
         return Ok(OPENAI_GPT41_NANO_IMAGE_CONSERVATIVE_TOKENS);
     }
@@ -388,6 +390,7 @@ fn openai_image_tokens(
         || model_matches_family(normalized, "chatgpt-4o")
         || model_matches_family(normalized, "gpt-4.1")
         || model_matches_family(normalized, "gpt-5")
+        || model_matches_family(normalized, "gpt-6")
         || model_matches_family(normalized, "o1")
         || model_matches_family(normalized, "o3")
         || model_matches_family(normalized, "gpt-4-turbo")
@@ -1802,6 +1805,9 @@ mod tests {
         for (model, expected_min) in [
             ("gpt-4.1-mini", OPENAI_GPT41_MINI_IMAGE_CONSERVATIVE_TOKENS),
             ("gpt-4.1-nano", OPENAI_GPT41_NANO_IMAGE_CONSERVATIVE_TOKENS),
+            ("gpt-6-mini", OPENAI_GPT41_MINI_IMAGE_CONSERVATIVE_TOKENS),
+            ("gpt-6-nano", OPENAI_GPT41_NANO_IMAGE_CONSERVATIVE_TOKENS),
+            ("gpt-6-luna", OPENAI_IMAGE_LOW_DETAIL_TOKENS),
             (
                 "o4-mini-2025-04-16",
                 OPENAI_O4_MINI_IMAGE_CONSERVATIVE_TOKENS,

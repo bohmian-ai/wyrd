@@ -11,8 +11,8 @@ use crate::oracle::fused::distinct::DistinctScalar;
 
 use super::{
     ByteArena, MergeGroupKey, MergedGroup, PartitionMergeContext, RiderChunk, RiderKind,
-    RiderState, TrackedReservation, flat_tag_table_next_growth_peak, table_hash,
-    vec_growth_bytes_for,
+    RiderState, TrackedReservation, flat_tag_table_allocation_bytes,
+    flat_tag_table_next_growth_peak, table_hash, vec_growth_bytes_for,
 };
 
 /// Software prefetch lookahead distance for merge hash probes.
@@ -77,9 +77,7 @@ impl<K: MergeGroupKey> MergeTable<K> {
         num_distincts: usize,
         collect_distinct_values: bool,
     ) -> usize {
-        // Approximate FlatTagTable control+slot overhead (~8 bytes/slot) plus
-        // dense key, hash, rider, and distinct vectors.
-        let table_est = cap.saturating_mul(8);
+        let table_est = flat_tag_table_allocation_bytes(cap);
         let key_bytes = cap.saturating_mul(size_of::<K>());
         let hash_bytes = if K::STORES_HASH {
             cap.saturating_mul(size_of::<u64>())
@@ -147,6 +145,13 @@ impl<K: MergeGroupKey> MergeTable<K> {
         self.distinct_counts.clear();
         self.distinct_values.clear();
         self.distinct_val_bytes = 0;
+    }
+
+    /// Returns the allocated key-slot capacity of this table (tests only).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn keys_capacity(&self) -> usize {
+        self.keys.capacity()
     }
 
     /// Estimates heap bytes currently retained by this table and its key,

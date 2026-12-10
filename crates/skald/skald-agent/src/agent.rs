@@ -703,6 +703,7 @@ impl Agent {
             return Err(AgentCardError::MissingVersion.into());
         }
         card.spec = self.to_spec();
+        card.spec.validate()?;
         card.cascade_children = derive_cascade_children(&card.spec);
         Ok(card)
     }
@@ -728,6 +729,7 @@ impl Agent {
         tool_resolver: &dyn ToolResolver,
         prompt_resolver: &dyn PromptResolver,
     ) -> Result<Self, WyrdError> {
+        card.spec.validate()?;
         let mut tools = Vec::with_capacity(card.spec.tool_names.len());
         for name in &card.spec.tool_names {
             tools.push(tool_resolver.resolve(name).map_err(tool_resolution_error)?);
@@ -898,6 +900,21 @@ impl Agent {
                 current.session_recent_limit,
             ),
             timeout_ms: keep(authored.timeout_ms, loaded.timeout_ms, current.timeout_ms),
+            max_context_tokens: keep(
+                authored.max_context_tokens,
+                loaded.max_context_tokens,
+                current.max_context_tokens,
+            ),
+            context_overflow: keep(
+                authored.context_overflow,
+                loaded.context_overflow,
+                current.context_overflow,
+            ),
+            compact_at_percent: keep(
+                authored.compact_at_percent,
+                loaded.compact_at_percent,
+                current.compact_at_percent,
+            ),
         }
     }
 
@@ -936,6 +953,9 @@ pub fn agent_run_config_spec_from_run_config(run_config: &RunConfig) -> AgentRun
         tool_concurrency_cap: run_config.tool_concurrency_cap,
         session_recent_limit: run_config.session_recent_limit,
         timeout_ms: run_config.timeout.map(duration_to_millis),
+        max_context_tokens: Some(run_config.max_context_tokens),
+        context_overflow: Some(run_config.context_overflow),
+        compact_at_percent: Some(run_config.compact_at_percent),
     }
 }
 
@@ -954,6 +974,15 @@ pub fn run_config_from_agent_run_config_spec(spec: &AgentRunConfigSpec) -> RunCo
     }
     if let Some(timeout_ms) = spec.timeout_ms {
         run_config.timeout = Some(Duration::from_millis(timeout_ms));
+    }
+    if let Some(max_context_tokens) = spec.max_context_tokens {
+        run_config.max_context_tokens = max_context_tokens;
+    }
+    if let Some(context_overflow) = spec.context_overflow {
+        run_config.context_overflow = context_overflow;
+    }
+    if let Some(compact_at_percent) = spec.compact_at_percent {
+        run_config.compact_at_percent = compact_at_percent;
     }
     run_config
 }
@@ -1020,4 +1049,86 @@ fn duration_to_millis(duration: Duration) -> u64 {
 
 fn generate_agent_id() -> String {
     uuid::Uuid::now_v7().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use skald_tool::ToolRegistry;
+    use wyrd_spec::ContextOverflow;
+
+    use super::{Agent, default_prompt_resolver};
+
+    const BASE_AGENT_YAML: &str = r#"
+apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: context-budget-agent
+  version: 1.0.0
+spec:
+  prompt:
+    provider: openai
+    model: gpt-4o-mini
+    messages:
+      - role: user
+        content: "hello"
+  execution_route:
+    kind: native
+"#;
+
+    /// Loading an Agent YAML without context fields resolves runtime defaults
+    /// (`300_000` / `compact` / `90`) while keeping those fields omitted on
+    /// YAML round-trip; overriding one field exports only that override, and
+    /// invalid YAML values are rejected.
+    ///
+    /// # Panics
+    /// Panics if defaults, round-trip preservation, or invalid rejection fails.
+    #[test]
+    fn yaml_round_trip_preserves_omitted_context_defaults_and_rejects_invalid() {
+        let tools = ToolRegistry::new();
+        let agent = Agent::from_yaml_str(BASE_AGENT_YAML, &tools, default_prompt_resolver())
+            .expect("default YAML loads");
+
+        assert_eq!(agent.run_config.max_context_tokens, 300_000);
+        assert_eq!(agent.run_config.context_overflow, ContextOverflow::Compact);
+        assert_eq!(agent.run_config.compact_at_percent, 90);
+
+        let exported_spec = agent.to_spec();
+        assert_eq!(exported_spec.run_config.max_context_tokens, None);
+        assert_eq!(exported_spec.run_config.context_overflow, None);
+        assert_eq!(exported_spec.run_config.compact_at_percent, None);
+
+        let exported_yaml = agent.to_yaml_string().expect("round-trip yaml");
+        assert!(!exported_yaml.contains("max_context_tokens"));
+        assert!(!exported_yaml.contains("context_overflow"));
+        assert!(!exported_yaml.contains("compact_at_percent"));
+
+        let mut edited = agent.clone();
+        edited.run_config.context_overflow = ContextOverflow::Stop;
+        let edited_spec = edited.to_spec();
+        assert_eq!(edited_spec.run_config.max_context_tokens, None);
+        assert_eq!(
+            edited_spec.run_config.context_overflow,
+            Some(ContextOverflow::Stop)
+        );
+        assert_eq!(edited_spec.run_config.compact_at_percent, None);
+
+        let overridden_yaml = format!(
+            "{BASE_AGENT_YAML}  run_config:\n    max_context_tokens: 64000\n    context_overflow: stop\n    compact_at_percent: 80\n"
+        );
+        let overridden = Agent::from_yaml_str(&overridden_yaml, &tools, default_prompt_resolver())
+            .expect("overridden YAML loads");
+        assert_eq!(overridden.run_config.max_context_tokens, 64_000);
+        assert_eq!(
+            overridden.run_config.context_overflow,
+            ContextOverflow::Stop
+        );
+        assert_eq!(overridden.run_config.compact_at_percent, 80);
+
+        let invalid_yaml =
+            format!("{BASE_AGENT_YAML}  run_config:\n    max_context_tokens: 0\n");
+        assert!(
+            Agent::from_yaml_str(&invalid_yaml, &tools, default_prompt_resolver()).is_err(),
+            "zero max_context_tokens must be rejected on YAML load"
+        );
+    }
 }

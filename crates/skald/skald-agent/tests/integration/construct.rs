@@ -220,6 +220,7 @@ fn agent_with_chain_matches_locked_fixture() {
             tool_concurrency_cap: Some(2),
             session_recent_limit: Some(4),
             timeout: Some(std::time::Duration::from_millis(2_500)),
+            ..Default::default()
         });
     let path = temp_path("chain_parity");
     agent.save(&path).expect("agent saves");
@@ -245,6 +246,7 @@ fn agent_projects_locked_agent_envelope_shape() {
             tool_concurrency_cap: Some(2),
             session_recent_limit: Some(4),
             timeout: Some(std::time::Duration::from_millis(2_500)),
+            ..Default::default()
         });
 
     let yaml = agent.to_yaml_string().expect("agent serializes");

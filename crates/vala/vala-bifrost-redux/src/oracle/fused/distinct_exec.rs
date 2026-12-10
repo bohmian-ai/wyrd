@@ -36,22 +36,25 @@ use vortex::array::arrays::dict::DictArraySlotsExt as _;
 use vortex::array::arrays::extension::ExtensionArrayExt as _;
 use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
+use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
 use vortex::array::arrays::{
-    Chunked, Constant, Dict, Extension, Slice, Struct as VortexStruct,
-    StructArray as VortexStructArray,
+    Chunked, Constant, Dict, Extension, Primitive, Slice, Struct as VortexStruct,
+    StructArray as VortexStructArray, VarBin, VarBinView,
 };
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, VortexSessionExecute as _};
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::{DType, PType};
 use vortex::encodings::fastlanes::{
-    BitPacked, BitPackedArrayExt as _, FL_CHUNK_SIZE, FastLanesChunkUnpack, FoR, FoRArrayExt as _,
-    FoRArraySlotsExt as _, FoRReferences, PreparedPrimitive, PrimitiveTileScratch, RLE,
-    RLEArraySlotsExt as _,
+    BitPacked, BitPackedArrayExt as _, BitWidthsView, Delta, DeltaArraySlotsExt as _,
+    FL_CHUNK_SIZE, FastLanesChunkUnpack, FoR, FoRArrayExt as _, FoRArraySlotsExt as _,
+    FoRReferences, PreparedPrimitive, PrimitiveTileScratch, RLE, RLEArraySlotsExt as _,
 };
+use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt as _};
 use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex::mask::Mask;
 use vortex_datafusion::{VortexScanBatch, VortexSource};
+use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
 
 use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
 use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
@@ -502,6 +505,331 @@ fn arrow_fixed_byte_width(dt: &DataType) -> Option<usize> {
     }
 }
 
+/// Extracts a non-negative `usize` from a primitive Vortex [`vortex::scalar::Scalar`].
+fn scalar_as_usize(scalar: &vortex::scalar::Scalar) -> Option<usize> {
+    let prim = scalar.as_primitive_opt()?;
+    match prim.ptype() {
+        PType::U8 => prim.as_::<u8>().map(usize::from),
+        PType::U16 => prim.as_::<u16>().map(usize::from),
+        PType::U32 => prim.as_::<u32>().and_then(|v| usize::try_from(v).ok()),
+        PType::U64 => prim.as_::<u64>().and_then(|v| usize::try_from(v).ok()),
+        PType::I8 => prim.as_::<i8>().and_then(|v| usize::try_from(v).ok()),
+        PType::I16 => prim.as_::<i16>().and_then(|v| usize::try_from(v).ok()),
+        PType::I32 => prim.as_::<i32>().and_then(|v| usize::try_from(v).ok()),
+        PType::I64 => prim.as_::<i64>().and_then(|v| usize::try_from(v).ok()),
+        _ => None,
+    }
+}
+
+/// Computes an `O(len)` (or `O(1)` for `BitPacked`/`FoR`/`Constant`) upper
+/// bound on the maximum non-negative integer value stored in `arr`, without
+/// decoding the array.
+///
+/// Returns `None` when `arr` uses an unsupported encoding.
+fn max_vortex_uint_value(arr: &VortexArrayRef) -> Option<usize> {
+    if arr.is_empty() {
+        return Some(0);
+    }
+    let unwrapped = unwrap_shared(arr.clone());
+    if let Some(prim) = unwrapped.as_opt::<Primitive>() {
+        return match prim.ptype() {
+            PType::U8 => Some(
+                prim.as_slice::<u8>()
+                    .iter()
+                    .copied()
+                    .max()
+                    .map_or(0, usize::from),
+            ),
+            PType::U16 => Some(
+                prim.as_slice::<u16>()
+                    .iter()
+                    .copied()
+                    .max()
+                    .map_or(0, usize::from),
+            ),
+            PType::U32 => Some(
+                prim.as_slice::<u32>()
+                    .iter()
+                    .copied()
+                    .max()
+                    .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX)),
+            ),
+            PType::U64 => Some(
+                prim.as_slice::<u64>()
+                    .iter()
+                    .copied()
+                    .max()
+                    .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX)),
+            ),
+            PType::I8 => Some(
+                prim.as_slice::<i8>()
+                    .iter()
+                    .copied()
+                    .max()
+                    .map_or(0, |v| usize::try_from(v.max(0)).unwrap_or(0)),
+            ),
+            PType::I16 => Some(
+                prim.as_slice::<i16>()
+                    .iter()
+                    .copied()
+                    .max()
+                    .map_or(0, |v| usize::try_from(v.max(0)).unwrap_or(0)),
+            ),
+            PType::I32 => Some(
+                prim.as_slice::<i32>()
+                    .iter()
+                    .copied()
+                    .max()
+                    .map_or(0, |v| usize::try_from(v.max(0)).unwrap_or(0)),
+            ),
+            PType::I64 => Some(
+                prim.as_slice::<i64>()
+                    .iter()
+                    .copied()
+                    .max()
+                    .map_or(0, |v| usize::try_from(v.max(0)).unwrap_or(0)),
+            ),
+            _ => None,
+        };
+    }
+    if let Some(constant) = unwrapped.as_opt::<Constant>() {
+        return scalar_as_usize(constant.scalar());
+    }
+    if let Some(bp) = unwrapped.as_opt::<BitPacked>() {
+        let bw = match bp.bit_widths() {
+            BitWidthsView::Global(w) => usize::from(w),
+            BitWidthsView::Blocked(block_ends) => {
+                // Each 1,024-element block of bit width `w` occupies `w * 128` bytes.
+                let bytes_per_bit = FL_CHUNK_SIZE / 8;
+                let max_block_bytes = match unwrap_shared(block_ends.clone()).as_opt::<Primitive>()
+                {
+                    Some(prim) if prim.ptype() == PType::U32 => prim
+                        .as_slice::<u32>()
+                        .windows(2)
+                        .map(|w| usize::try_from(w[1].saturating_sub(w[0])).unwrap_or(usize::MAX))
+                        .max()
+                        .unwrap_or(0),
+                    Some(prim) if prim.ptype() == PType::U64 => prim
+                        .as_slice::<u64>()
+                        .windows(2)
+                        .map(|w| usize::try_from(w[1].saturating_sub(w[0])).unwrap_or(usize::MAX))
+                        .max()
+                        .unwrap_or(0),
+                    _ => return None,
+                };
+                max_block_bytes.div_ceil(bytes_per_bit)
+            }
+        };
+        let unpatched_max = if bw == 0 {
+            0
+        } else if bw >= usize::BITS as usize {
+            usize::MAX
+        } else {
+            (1usize << bw) - 1
+        };
+        if let Some(patches) = bp.patches() {
+            let patch_max = max_vortex_uint_value(patches.values())?;
+            return Some(unpatched_max.max(patch_max));
+        }
+        return Some(unpatched_max);
+    }
+    if let Some(for_arr) = unwrapped.as_opt::<FoR>() {
+        let ref_val = match for_arr.references() {
+            FoRReferences::Global(scalar) => scalar_as_usize(scalar)?,
+            FoRReferences::Blocked(refs_arr) => max_vortex_uint_value(refs_arr)?,
+        };
+        let enc_max = max_vortex_uint_value(for_arr.encoded())?;
+        return Some(ref_val.saturating_add(enc_max));
+    }
+    if let Some(rle) = unwrapped.as_opt::<RLE>() {
+        return max_vortex_uint_value(rle.values());
+    }
+    if let Some(dict) = unwrapped.as_opt::<Dict>() {
+        return max_vortex_uint_value(dict.values());
+    }
+    if let Some(slice) = unwrapped.as_opt::<Slice>() {
+        return max_vortex_uint_value(slice.child());
+    }
+    if let Some(ext) = unwrapped.as_opt::<Extension>() {
+        return max_vortex_uint_value(ext.storage_array());
+    }
+    if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
+        let mut max_val = 0usize;
+        for chunk in chunked.chunks() {
+            max_val = max_val.max(max_vortex_uint_value(&chunk)?);
+        }
+        return Some(max_val);
+    }
+    None
+}
+
+/// Computes a strict upper bound on the maximum consecutive difference
+/// `offsets[i + 1] - offsets[i]` of a monotonically non-decreasing integer
+/// offset array without decoding it.
+///
+/// Handles `Primitive`, global-reference `FoR`, `Constant`, `Slice`, and
+/// FastLanes `Delta` (combining `deltas()` for within-stripe steps and
+/// `max_vortex_offset_diff(bases())` for stripe/chunk boundaries).
+fn max_vortex_offset_diff(offsets: &VortexArrayRef) -> Option<usize> {
+    if offsets.len() < 2 {
+        return Some(0);
+    }
+    let unwrapped = unwrap_shared(offsets.clone());
+    if let Some(slice) = unwrapped.as_opt::<Slice>() {
+        return max_vortex_offset_diff(slice.child());
+    }
+    if let Some(for_arr) = unwrapped.as_opt::<FoR>()
+        && for_arr.references().is_global()
+    {
+        return max_vortex_offset_diff(for_arr.encoded());
+    }
+    if unwrapped.as_opt::<Constant>().is_some() {
+        return Some(0);
+    }
+    if let Some(prim) = unwrapped.as_opt::<Primitive>() {
+        return match prim.ptype() {
+            PType::U8 => Some(
+                prim.as_slice::<u8>()
+                    .windows(2)
+                    .map(|w| usize::from(w[1].saturating_sub(w[0])))
+                    .max()
+                    .unwrap_or(0),
+            ),
+            PType::U16 => Some(
+                prim.as_slice::<u16>()
+                    .windows(2)
+                    .map(|w| usize::from(w[1].saturating_sub(w[0])))
+                    .max()
+                    .unwrap_or(0),
+            ),
+            PType::U32 => Some(
+                prim.as_slice::<u32>()
+                    .windows(2)
+                    .map(|w| usize::try_from(w[1].saturating_sub(w[0])).unwrap_or(usize::MAX))
+                    .max()
+                    .unwrap_or(0),
+            ),
+            PType::U64 => Some(
+                prim.as_slice::<u64>()
+                    .windows(2)
+                    .map(|w| usize::try_from(w[1].saturating_sub(w[0])).unwrap_or(usize::MAX))
+                    .max()
+                    .unwrap_or(0),
+            ),
+            PType::I32 => Some(
+                prim.as_slice::<i32>()
+                    .windows(2)
+                    .map(|w| usize::try_from(w[1].saturating_sub(w[0]).max(0)).unwrap_or(0))
+                    .max()
+                    .unwrap_or(0),
+            ),
+            PType::I64 => Some(
+                prim.as_slice::<i64>()
+                    .windows(2)
+                    .map(|w| usize::try_from(w[1].saturating_sub(w[0]).max(0)).unwrap_or(0))
+                    .max()
+                    .unwrap_or(0),
+            ),
+            _ => None,
+        };
+    }
+    if let Some(delta) = unwrapped.as_opt::<Delta>() {
+        let max_delta = max_vortex_uint_value(delta.deltas())?;
+        let max_base_diff = max_vortex_offset_diff(delta.bases())?;
+        return Some(max_delta.max(max_base_diff));
+    }
+    None
+}
+
+/// Computes a strict `O(dict_len)` upper bound on the maximum single-element
+/// decoded payload width (in bytes) across `values`.
+///
+/// Used by [`estimate_vortex_decoded_array_bytes`] when expanding a Vortex
+/// `Dict` into a flat Arrow column so skewed dictionaries (for example,
+/// 65,536 rows selecting mostly one 4 KiB entry out of 256) never under-admit
+/// before `execute_arrow`.
+///
+/// For `VarBinView`, `VarBin`, `FSST`, `OnPair`, `Constant`, `Slice`,
+/// `Extension`, nested `Dict`, and `Chunked` value arrays this inspects
+/// per-entry lengths directly without decoding or allocating. For truly opaque
+/// value encodings where per-entry lengths cannot be read without decoding, it
+/// falls back to `vals_decoded`, which is a mathematical upper bound on any
+/// single entry.
+fn max_vortex_value_bytes(
+    values: &VortexArrayRef,
+    target_dt: &DataType,
+    vals_decoded: usize,
+) -> usize {
+    if values.is_empty() {
+        return 0;
+    }
+    if let Some(w) = arrow_fixed_byte_width(target_dt) {
+        return w;
+    }
+    if matches!(target_dt, DataType::Boolean) {
+        return 1;
+    }
+    let unwrapped = unwrap_shared(values.clone());
+    if let Some(slice) = unwrapped.as_opt::<Slice>() {
+        return max_vortex_value_bytes(slice.child(), target_dt, vals_decoded);
+    }
+    if let Some(ext) = unwrapped.as_opt::<Extension>() {
+        return max_vortex_value_bytes(ext.storage_array(), target_dt, vals_decoded);
+    }
+    if let Some(inner_dict) = unwrapped.as_opt::<Dict>() {
+        return max_vortex_value_bytes(inner_dict.values(), target_dt, vals_decoded);
+    }
+    if let Some(vbv) = unwrapped.as_opt::<VarBinView>() {
+        return vbv
+            .views()
+            .iter()
+            .map(|v| usize::try_from(v.len()).unwrap_or(usize::MAX))
+            .max()
+            .unwrap_or(0);
+    }
+    if let Some(fsst) = unwrapped.as_opt::<FSST>()
+        && let Some(max_len) = max_vortex_uint_value(fsst.uncompressed_lengths())
+    {
+        return max_len;
+    }
+    if let Some(onpair) = unwrapped.as_opt::<OnPair>()
+        && let Some(max_len) = max_vortex_uint_value(onpair.uncompressed_lengths())
+    {
+        return max_len;
+    }
+    if let Some(vb) = unwrapped.as_opt::<VarBin>()
+        && let Some(max_diff) = max_vortex_offset_diff(vb.offsets())
+    {
+        return max_diff;
+    }
+    if let Some(constant) = unwrapped.as_opt::<Constant>() {
+        let scalar = constant.scalar();
+        return match target_dt {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => scalar
+                .as_utf8_opt()
+                .and_then(|s| s.value())
+                .map_or(0, |v| v.len()),
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView => scalar
+                .as_binary_opt()
+                .and_then(|b| b.value())
+                .map_or(0, vortex::buffer::Buffer::len),
+            _ => vals_decoded,
+        };
+    }
+    if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
+        return chunked
+            .chunks()
+            .iter()
+            .map(|c| {
+                let c_decoded = estimate_vortex_decoded_array_bytes(c, target_dt, c.len());
+                max_vortex_value_bytes(c, target_dt, c_decoded)
+            })
+            .max()
+            .unwrap_or(0);
+    }
+    vals_decoded
+}
+
 /// Estimates a conservative decoded Arrow buffer upper bound in bytes for a
 /// single Vortex array converted to `target_dt` over `row_count` rows, BEFORE
 /// `execute_arrow` allocates.
@@ -581,15 +909,35 @@ fn estimate_vortex_decoded_array_bytes(
                 .max(encoded_bytes);
         }
         // Expanding a dictionary into a flat Arrow column can materialize up
-        // to `row_count * max_or_avg_value_bytes` plus offsets/views.
+        // to `row_count * max_value_bytes` payload bytes plus Arrow
+        // view/offset buffers and validity bitmap.
         let vals_decoded = estimate_vortex_decoded_array_bytes(values, target_dt, values.len());
-        let per_row_est = if values.is_empty() {
-            16
-        } else {
-            vals_decoded.div_ceil(values.len()).max(16)
-        };
+        if let Some(w) = arrow_fixed_byte_width(target_dt) {
+            return row_count
+                .saturating_mul(w)
+                .saturating_add(validity_bytes)
+                .max(vals_decoded)
+                .max(encoded_bytes);
+        }
+        if matches!(target_dt, DataType::Boolean) {
+            return row_count
+                .div_ceil(8)
+                .saturating_add(validity_bytes)
+                .max(vals_decoded)
+                .max(encoded_bytes);
+        }
+        // Arrow `Utf8View` / `BinaryView` shares `dict.values()` data buffers
+        // zero-copy via `take_varbinview` and only allocates 16 B/row views
+        // plus validity, never duplicating payload bytes per row.
+        if matches!(target_dt, DataType::Utf8View | DataType::BinaryView) {
+            return vals_decoded
+                .saturating_add(row_count.saturating_mul(16))
+                .saturating_add(validity_bytes)
+                .max(encoded_bytes);
+        }
+        let max_val_bytes = max_vortex_value_bytes(values, target_dt, vals_decoded);
         return row_count
-            .saturating_mul(per_row_est)
+            .saturating_mul(max_val_bytes)
             .saturating_add(row_count.saturating_mul(16))
             .saturating_add(validity_bytes)
             .max(vals_decoded)
@@ -4180,6 +4528,168 @@ mod tests {
         drop((gen_tile_cols, gen_col_scratches, gen_scratch_res));
         let out = gen_agg.finish_final().expect("finish");
         assert_eq!(out.num_rows(), 1);
+        assert_eq!(generous_pool.reserved(), 0);
+    }
+
+    /// Skewed-dictionary refusal test proving [`estimate_vortex_decoded_array_bytes`]
+    /// bounds `DictArray` expansion by `max_value_bytes * num_rows` rather than
+    /// average dictionary width: 16,384 rows selecting mostly one 4 KiB entry
+    /// among 256 dictionary values (255 x 1-byte entries + 1 x 4 KiB entry)
+    /// must refuse with `ResourcesExhausted` at `execute_arrow_entries() == 0`
+    /// under a pool larger than the average-width estimate, and succeed with
+    /// `execute_arrow_entries() > 0` on a generous pool.
+    #[test]
+    fn arrow_fallback_refuses_skewed_dictionary_expansion_before_execute_arrow() {
+        use datafusion::error::DataFusionError;
+        use vortex::array::arrays::VarBinViewArray;
+
+        let session = VortexSession::empty();
+        let mut ctx = session.create_execution_ctx();
+
+        // 256 dictionary entries: entry 0 is 4,096 bytes, entries 1..256 are
+        // distinct 2-byte hex strings. 16,384 rows: first 255 rows reference
+        // entries 1..=255, remaining 16,129 rows reference entry 0 (~63 MiB
+        // decoded Arrow string payload vs ~20 KiB encoded Vortex DictArray and
+        // ~800 KiB naive average-width estimate).
+        let n = 16_384usize;
+        let big_val = "X".repeat(4_096);
+        let mut dict_entries: Vec<String> = Vec::with_capacity(256);
+        dict_entries.push(big_val);
+        for i in 1..256usize {
+            dict_entries.push(format!("{i:02x}"));
+        }
+        let dict_values =
+            VarBinViewArray::from_iter_str(dict_entries.iter().map(String::as_str)).into_array();
+        let codes: Vec<u8> = (0..n)
+            .map(|i| {
+                if i < 255 {
+                    u8::try_from(i + 1).expect("fits")
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let codes_arr = PrimitiveArray::new(Buffer::from_iter(codes), Validity::NonNullable);
+        let skewed_dict = DictArray::try_new(codes_arr.into_array(), dict_values)
+            .expect("skewed dict")
+            .into_array();
+
+        let num_col = PrimitiveArray::new(
+            Buffer::from_iter((0..n).map(|i| i64::try_from(i % 8).expect("fits"))),
+            Validity::NonNullable,
+        )
+        .into_array();
+        let struct_arr = VortexStructArray::try_new(
+            FieldNames::from(["s", "v"]),
+            vec![skewed_dict, num_col],
+            n,
+            Validity::NonNullable,
+        )
+        .expect("vortex struct")
+        .into_array();
+
+        let raw_schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let spec = FusedDistinctSpec {
+            group_col: Some((0, DataType::Utf8)),
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                data_type: DataType::Int64,
+                val_kind: DistinctValKind::I64,
+            }],
+            riders: vec![RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            }],
+            output_mode: AggregateOutputMode::Single,
+        };
+        let needed_cols = collect_needed_columns(&spec);
+        let initial_scratch = estimate_tile_scratch_bytes(&needed_cols, &raw_schema);
+
+        // 1. Tight pool: 4 MiB above initial scratch — far larger than the
+        //    average-width estimate (~800 KiB), but strictly below the
+        //    ~64 MiB max_value_bytes * n upper bound -> MUST refuse with
+        //    ResourcesExhausted strictly BEFORE execute_arrow.
+        let tight_limit = initial_scratch + 4 * 1024 * 1024;
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+        let mut tight_scratch_res = FusedReservation::new("test_tight_skewed_dict", &tight_pool);
+        tight_scratch_res
+            .sync_exact(initial_scratch)
+            .expect("initial scratch fits");
+        let mut tight_col_scratches: Vec<ColTileScratch> = needed_cols
+            .iter()
+            .map(|_| ColTileScratch::default())
+            .collect();
+        let mut tight_tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
+        let mut tight_agg =
+            FusedDistinctAggregator::new(spec.clone(), Arc::clone(&tight_pool), None);
+
+        super::reset_execute_arrow_entries();
+        let err = consume_distinct_scan_batch(
+            VortexScanBatch::Vortex(struct_arr.clone()),
+            &raw_schema,
+            &needed_cols,
+            &mut tight_col_scratches,
+            &mut tight_tile_cols,
+            &mut tight_scratch_res,
+            &mut tight_agg,
+            &mut ctx,
+            None,
+        )
+        .expect_err("skewed dictionary exceeding tight pool must return ResourcesExhausted");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        assert_eq!(
+            super::execute_arrow_entries(),
+            0,
+            "ResourcesExhausted must fire strictly BEFORE execute_arrow allocates"
+        );
+        drop((
+            tight_agg,
+            tight_tile_cols,
+            tight_col_scratches,
+            tight_scratch_res,
+        ));
+        assert_eq!(tight_pool.reserved(), 0);
+
+        // 2. Generous pool control: succeeds, invokes execute_arrow (> 0),
+        //    produces exact group count (256), and settles to 0.
+        let generous_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024));
+        let mut gen_scratch_res = FusedReservation::new("test_gen_skewed_dict", &generous_pool);
+        gen_scratch_res
+            .sync_exact(initial_scratch)
+            .expect("initial scratch fits");
+        let mut gen_col_scratches: Vec<ColTileScratch> = needed_cols
+            .iter()
+            .map(|_| ColTileScratch::default())
+            .collect();
+        let mut gen_tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
+        let mut gen_agg = FusedDistinctAggregator::new(spec, Arc::clone(&generous_pool), None);
+
+        super::reset_execute_arrow_entries();
+        consume_distinct_scan_batch(
+            VortexScanBatch::Vortex(struct_arr),
+            &raw_schema,
+            &needed_cols,
+            &mut gen_col_scratches,
+            &mut gen_tile_cols,
+            &mut gen_scratch_res,
+            &mut gen_agg,
+            &mut ctx,
+            None,
+        )
+        .expect("generous pool skewed-dict consume succeeds");
+        assert!(
+            super::execute_arrow_entries() > 0,
+            "skewed dictionary fallback must enter execute_arrow on generous pool"
+        );
+        drop((gen_tile_cols, gen_col_scratches, gen_scratch_res));
+        let out = gen_agg.finish_final().expect("finish");
+        assert_eq!(out.num_rows(), 256);
         assert_eq!(generous_pool.reserved(), 0);
     }
 }

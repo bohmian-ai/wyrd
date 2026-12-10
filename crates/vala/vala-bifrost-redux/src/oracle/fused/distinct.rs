@@ -472,6 +472,10 @@ struct LocalDedupFront<K: MergeGroupKey, V: DistinctValue> {
     /// Number of non-adjacent duplicate pairs absorbed before SWWC scatter.
     #[cfg(test)]
     hits: usize,
+    /// Number of post-saturation misses (including bypassed probes) that skipped
+    /// insertion into this front.
+    #[cfg(test)]
+    bypass_misses: usize,
 }
 
 impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
@@ -488,6 +492,8 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
             miss_streak: 0,
             #[cfg(test)]
             hits: 0,
+            #[cfg(test)]
+            bypass_misses: 0,
         }
     }
 
@@ -516,6 +522,10 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
         pending_block_bytes: usize,
     ) -> DataFusionResult<bool> {
         if self.bypassed {
+            #[cfg(test)]
+            {
+                self.bypass_misses = self.bypass_misses.saturating_add(1);
+            }
             return Ok(false);
         }
         let (group_key, group_hash) = group;
@@ -542,6 +552,10 @@ impl<K: MergeGroupKey, V: DistinctValue> LocalDedupFront<K, V> {
             return Ok(true);
         }
         if self.saturated {
+            #[cfg(test)]
+            {
+                self.bypass_misses = self.bypass_misses.saturating_add(1);
+            }
             self.miss_streak = self.miss_streak.saturating_add(1);
             if self.miss_streak >= LOCAL_DEDUP_BYPASS_MISS_STREAK {
                 self.bypassed = true;
@@ -2292,6 +2306,39 @@ impl<K: MergeGroupKey> TypedDistinctStream<K> {
             Self::I64(s) => s.dedup_front.hits,
             Self::U64(s) => s.dedup_front.hits,
             Self::Bytes(s) => s.dedup_front.hits,
+        }
+    }
+
+    /// Returns total post-saturation misses (including bypassed probes) in [`LocalDedupFront`].
+    #[cfg(test)]
+    fn dedup_front_bypass_misses(&self) -> usize {
+        match self {
+            Self::I32(s) => s.dedup_front.bypass_misses,
+            Self::I64(s) => s.dedup_front.bypass_misses,
+            Self::U64(s) => s.dedup_front.bypass_misses,
+            Self::Bytes(s) => s.dedup_front.bypass_misses,
+        }
+    }
+
+    /// Returns the number of resident entries currently stored in [`LocalDedupFront`].
+    #[cfg(test)]
+    fn dedup_front_len(&self) -> usize {
+        match self {
+            Self::I32(s) => s.dedup_front.pairs.len(),
+            Self::I64(s) => s.dedup_front.pairs.len(),
+            Self::U64(s) => s.dedup_front.pairs.len(),
+            Self::Bytes(s) => s.dedup_front.pairs.len(),
+        }
+    }
+
+    /// Returns the resident pair capacity currently allocated in [`LocalDedupFront`].
+    #[cfg(test)]
+    fn dedup_front_capacity(&self) -> usize {
+        match self {
+            Self::I32(s) => s.dedup_front.pairs.capacity(),
+            Self::I64(s) => s.dedup_front.pairs.capacity(),
+            Self::U64(s) => s.dedup_front.pairs.capacity(),
+            Self::Bytes(s) => s.dedup_front.pairs.capacity(),
         }
     }
 
@@ -4108,6 +4155,75 @@ impl FusedDistinctAggregator {
                 .iter()
                 .map(TypedDistinctStream::dedup_front_hits)
                 .sum(),
+        }
+    }
+
+    /// Returns total post-saturation misses (including bypassed probes) across
+    /// all [`LocalDedupFront`] instances in this aggregator.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn total_dedup_front_bypass_misses(&self) -> usize {
+        match &self.stream_set {
+            DistinctStreamSet::Global { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_bypass_misses)
+                .sum(),
+            DistinctStreamSet::GroupedInt64 { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_bypass_misses)
+                .sum(),
+            DistinctStreamSet::Grouped { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_bypass_misses)
+                .sum(),
+        }
+    }
+
+    /// Returns the maximum resident entry count across all [`LocalDedupFront`]
+    /// instances in this aggregator.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn max_dedup_front_len(&self) -> usize {
+        match &self.stream_set {
+            DistinctStreamSet::Global { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_len)
+                .max()
+                .unwrap_or(0),
+            DistinctStreamSet::GroupedInt64 { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_len)
+                .max()
+                .unwrap_or(0),
+            DistinctStreamSet::Grouped { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_len)
+                .max()
+                .unwrap_or(0),
+        }
+    }
+
+    /// Returns the maximum resident pair capacity across all [`LocalDedupFront`]
+    /// instances in this aggregator.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn max_dedup_front_capacity(&self) -> usize {
+        match &self.stream_set {
+            DistinctStreamSet::Global { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_capacity)
+                .max()
+                .unwrap_or(0),
+            DistinctStreamSet::GroupedInt64 { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_capacity)
+                .max()
+                .unwrap_or(0),
+            DistinctStreamSet::Grouped { streams, .. } => streams
+                .iter()
+                .map(TypedDistinctStream::dedup_front_capacity)
+                .max()
+                .unwrap_or(0),
         }
     }
 
@@ -11046,6 +11162,27 @@ mod tests {
         .expect("big batch");
         let mut big_agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
         big_agg.ingest_batch(&big_batch).expect("ingest saturated");
+        assert!(
+            big_agg.max_dedup_front_len() <= super::LOCAL_DEDUP_FRONT_MAX_ENTRIES,
+            "dedup front len ({}) must remain bounded at <= {}",
+            big_agg.max_dedup_front_len(),
+            super::LOCAL_DEDUP_FRONT_MAX_ENTRIES
+        );
+        assert!(
+            big_agg.max_dedup_front_capacity() <= super::LOCAL_DEDUP_FRONT_MAX_ENTRIES,
+            "dedup front resident capacity ({}) must remain bounded at <= {}",
+            big_agg.max_dedup_front_capacity(),
+            super::LOCAL_DEDUP_FRONT_MAX_ENTRIES
+        );
+        assert!(
+            big_agg.total_dedup_front_bypass_misses() > 0,
+            "post-saturation misses must increment bypass_misses"
+        );
+        assert_eq!(
+            big_agg.total_dedup_front_bypass_misses(),
+            big_n - super::LOCAL_DEDUP_FRONT_MAX_ENTRIES,
+            "every unique pair beyond LOCAL_DEDUP_FRONT_MAX_ENTRIES must take the saturation/bypass path"
+        );
         assert_eq!(big_agg.total_scattered_pairs(), big_n);
         let big_out = big_agg.finish_final().expect("finish saturated");
         let big_d = big_out

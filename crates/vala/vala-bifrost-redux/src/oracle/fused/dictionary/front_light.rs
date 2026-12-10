@@ -209,6 +209,79 @@ impl SliceCodeCounter {
             .saturating_add(self.touched.capacity().saturating_mul(size_of::<u32>()))
     }
 
+    /// Maximum dictionary length for the tiny 4-lane stack accumulator
+    /// (`4 * 256 * 4 = 4 KiB` stack, L1-resident).
+    const SMALL_DICT_4LANE_TINY_MAX: usize = 256;
+
+    /// Minimum tile length to invoke the tiny 4-lane stack accumulator so zeroing
+    /// and merging overhead is amortized over repeated codes.
+    const SMALL_DICT_4LANE_TINY_MIN_TILE: usize = 32;
+
+    /// Maximum dictionary length for the medium 4-lane stack accumulator
+    /// (`4 * 2_048 * 4 = 32 KiB` stack, L1-resident).
+    const SMALL_DICT_4LANE_MAX: usize = 2_048;
+
+    /// Minimum tile length to invoke the medium 4-lane stack accumulator so zeroing
+    /// and merging overhead is amortized over repeated codes.
+    const SMALL_DICT_4LANE_MIN_TILE: usize = 128;
+
+    /// Accumulates an all-valid, bounds-verified, overflow-safe code tile into
+    /// `cnt[..active_len]` using four independent L1-resident stack counter lanes.
+    ///
+    /// Splitting every 4 consecutive rows across four separate `[u32; N]` arrays
+    /// breaks store-to-load forwarding stalls on skewed/repeated dictionary codes,
+    /// while masking with `N - 1` (exact when `max_code < active_len <= N` and `N`
+    /// is a power of two) elides per-element bounds checks in safe Rust.
+    fn accumulate_4lane<const N: usize, T: Copy + Into<u32>>(
+        values: &[T],
+        cnt: &mut [u32],
+        touched: &mut Vec<u32>,
+        live_code_count: &mut usize,
+        active_len: usize,
+    ) {
+        debug_assert!(N.is_power_of_two() && active_len <= N && active_len <= cnt.len());
+        let mask = N - 1;
+        let mut lane0 = [0_u32; N];
+        let mut lane1 = [0_u32; N];
+        let mut lane2 = [0_u32; N];
+        let mut lane3 = [0_u32; N];
+
+        let (chunks, remainder) = values.as_chunks::<4>();
+        for &[r0, r1, r2, r3] in chunks {
+            let c0 = (r0.into() as usize) & mask;
+            let c1 = (r1.into() as usize) & mask;
+            let c2 = (r2.into() as usize) & mask;
+            let c3 = (r3.into() as usize) & mask;
+            lane0[c0] = lane0[c0].wrapping_add(1);
+            lane1[c1] = lane1[c1].wrapping_add(1);
+            lane2[c2] = lane2[c2].wrapping_add(1);
+            lane3[c3] = lane3[c3].wrapping_add(1);
+        }
+        for &raw_code in remainder {
+            let c = (raw_code.into() as usize) & mask;
+            lane0[c] = lane0[c].wrapping_add(1);
+        }
+
+        let mut live = *live_code_count;
+        for i in 0..active_len {
+            let delta = lane0[i]
+                .wrapping_add(lane1[i])
+                .wrapping_add(lane2[i])
+                .wrapping_add(lane3[i]);
+            if delta != 0 {
+                let prev = cnt[i];
+                cnt[i] = prev.wrapping_add(delta);
+                if prev == 0 {
+                    live = live.saturating_add(1);
+                    if live.saturating_mul(DENSE_WALK_DENSITY_DENOM) < active_len {
+                        touched.push(u32::try_from(i).expect("L1 dict code fits in u32"));
+                    }
+                }
+            }
+        }
+        *live_code_count = live;
+    }
+
     /// Consumes one prepared unsigned code tile into this counter.
     ///
     /// # Errors
@@ -225,32 +298,142 @@ impl SliceCodeCounter {
         }
         let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
         self.selected_rows = self.selected_rows.saturating_add(len_u64);
+        let no_overflow = u32::try_from(self.selected_rows).is_ok();
         let active_len = self.active_dict_len;
+        let dense = self.is_dense();
         let cnt = &mut self.cnt[..active_len];
         match tile.validity {
             TileValidity::AllNull => {
                 self.null_count = self.null_count.saturating_add(len_u64);
             }
             TileValidity::AllValid => {
+                // Single upfront max-code scan vectorizes cleanly and proves
+                // every code is in `0..active_len` before entering the hot loop.
+                let mut max_code = 0_u32;
                 for &raw_code in tile.values {
-                    let code: u32 = raw_code.into();
-                    let slot = cnt.get_mut(code as usize).ok_or_else(|| {
-                        DataFusionError::Internal(format!(
-                            "dictionary code {code} out of bounds for dict_len={active_len}"
-                        ))
-                    })?;
-                    let prev = *slot;
-                    *slot = prev.checked_add(1).ok_or_else(|| {
-                        DataFusionError::Internal("u32 slice code counter overflow".to_owned())
-                    })?;
-                    if prev == 0 {
-                        self.live_code_count = self.live_code_count.saturating_add(1);
-                        if self
-                            .live_code_count
-                            .saturating_mul(DENSE_WALK_DENSITY_DENOM)
-                            < active_len
-                        {
-                            self.touched.push(code);
+                    max_code = max_code.max(raw_code.into());
+                }
+                if (max_code as usize) >= active_len {
+                    let bad_code = tile
+                        .values
+                        .iter()
+                        .map(|&raw_code| raw_code.into())
+                        .find(|&code| (code as usize) >= active_len)
+                        .unwrap_or(max_code);
+                    return Err(DataFusionError::Internal(format!(
+                        "dictionary code {bad_code} out of bounds for dict_len={active_len}"
+                    )));
+                }
+                if !no_overflow {
+                    for &raw_code in tile.values {
+                        let code: u32 = raw_code.into();
+                        let slot = &mut cnt[code as usize];
+                        let prev = *slot;
+                        *slot = prev.checked_add(1).ok_or_else(|| {
+                            DataFusionError::Internal("u32 slice code counter overflow".to_owned())
+                        })?;
+                        if prev == 0 {
+                            self.live_code_count = self.live_code_count.saturating_add(1);
+                            if self
+                                .live_code_count
+                                .saturating_mul(DENSE_WALK_DENSITY_DENOM)
+                                < active_len
+                            {
+                                self.touched.push(code);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+
+                if active_len <= Self::SMALL_DICT_4LANE_TINY_MAX
+                    && len >= Self::SMALL_DICT_4LANE_TINY_MIN_TILE
+                {
+                    Self::accumulate_4lane::<{ Self::SMALL_DICT_4LANE_TINY_MAX }, T>(
+                        tile.values,
+                        cnt,
+                        &mut self.touched,
+                        &mut self.live_code_count,
+                        active_len,
+                    );
+                } else if active_len <= Self::SMALL_DICT_4LANE_MAX
+                    && len >= Self::SMALL_DICT_4LANE_MIN_TILE
+                {
+                    Self::accumulate_4lane::<{ Self::SMALL_DICT_4LANE_MAX }, T>(
+                        tile.values,
+                        cnt,
+                        &mut self.touched,
+                        &mut self.live_code_count,
+                        active_len,
+                    );
+                } else if dense {
+                    let max_idx = active_len - 1;
+                    let mut newly_live = 0_usize;
+                    let (chunks, remainder) = tile.values.as_chunks::<4>();
+                    for &[r0, r1, r2, r3] in chunks {
+                        let c0 = (r0.into() as usize).min(max_idx);
+                        let c1 = (r1.into() as usize).min(max_idx);
+                        let c2 = (r2.into() as usize).min(max_idx);
+                        let c3 = (r3.into() as usize).min(max_idx);
+
+                        let p0 = cnt[c0];
+                        cnt[c0] = p0.wrapping_add(1);
+                        newly_live += usize::from(p0 == 0);
+
+                        let p1 = cnt[c1];
+                        cnt[c1] = p1.wrapping_add(1);
+                        newly_live += usize::from(p1 == 0);
+
+                        let p2 = cnt[c2];
+                        cnt[c2] = p2.wrapping_add(1);
+                        newly_live += usize::from(p2 == 0);
+
+                        let p3 = cnt[c3];
+                        cnt[c3] = p3.wrapping_add(1);
+                        newly_live += usize::from(p3 == 0);
+                    }
+                    for &raw_code in remainder {
+                        let c = (raw_code.into() as usize).min(max_idx);
+                        let p = cnt[c];
+                        cnt[c] = p.wrapping_add(1);
+                        newly_live += usize::from(p == 0);
+                    }
+                    self.live_code_count = self.live_code_count.saturating_add(newly_live);
+                } else {
+                    let max_idx = active_len - 1;
+                    let (chunks, remainder) = tile.values.as_chunks::<4>();
+                    for &[r0, r1, r2, r3] in chunks {
+                        let codes = [r0.into(), r1.into(), r2.into(), r3.into()];
+                        for code in codes {
+                            let idx = (code as usize).min(max_idx);
+                            let prev = cnt[idx];
+                            cnt[idx] = prev.wrapping_add(1);
+                            if prev == 0 {
+                                self.live_code_count = self.live_code_count.saturating_add(1);
+                                if self
+                                    .live_code_count
+                                    .saturating_mul(DENSE_WALK_DENSITY_DENOM)
+                                    < active_len
+                                {
+                                    self.touched.push(code);
+                                }
+                            }
+                        }
+                    }
+                    for &raw_code in remainder {
+                        let code: u32 = raw_code.into();
+                        let idx = (code as usize).min(max_idx);
+                        let prev = cnt[idx];
+                        cnt[idx] = prev.wrapping_add(1);
+                        if prev == 0 {
+                            self.live_code_count = self.live_code_count.saturating_add(1);
+                            if self
+                                .live_code_count
+                                .saturating_mul(DENSE_WALK_DENSITY_DENOM)
+                                < active_len
+                            {
+                                self.touched.push(code);
+                            }
                         }
                     }
                 }
@@ -456,4 +639,155 @@ fn count_prepared_typed<T: FastLanesChunkUnpack + Into<u32>>(
         row = end;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Reference scalar counter for asserting bit-for-bit parity against the
+    /// 4-lane and 4-way unrolled [`SliceCodeCounter::consume_tile`] paths.
+    fn scalar_reference_counts<T: Copy + Into<u32>>(dict_len: usize, tiles: &[&[T]]) -> Vec<u32> {
+        let mut expected = vec![0_u32; dict_len];
+        for tile in tiles {
+            for &raw in *tile {
+                expected[raw.into() as usize] += 1;
+            }
+        }
+        expected
+    }
+
+    fn assert_matches_scalar<T: Copy + Into<u32>>(dict_len: usize, tiles: &[&[T]]) {
+        let expected = scalar_reference_counts(dict_len, tiles);
+        let expected_live = expected.iter().filter(|&&c| c > 0).count();
+        let expected_rows: u64 = tiles.iter().map(|t| t.len() as u64).sum();
+
+        let mut counter = SliceCodeCounter::default();
+        counter.prepare_for_dict(dict_len);
+        for tile in tiles {
+            counter
+                .consume_tile(PrimitiveTile {
+                    values: tile,
+                    validity: TileValidity::AllValid,
+                })
+                .expect("valid tile must succeed");
+        }
+
+        assert_eq!(counter.counts(), expected.as_slice());
+        assert_eq!(counter.live_code_count(), expected_live);
+        assert_eq!(counter.selected_rows(), expected_rows);
+        assert_eq!(counter.null_count(), 0);
+
+        if !counter.is_dense() {
+            let touched_set: HashSet<u32> = counter.touched().iter().copied().collect();
+            assert_eq!(
+                touched_set.len(),
+                counter.touched().len(),
+                "sparse touched list must be duplicate-free"
+            );
+            assert_eq!(touched_set.len(), expected_live);
+            for (code, &cnt) in expected.iter().enumerate() {
+                let code_u32 = u32::try_from(code).expect("fits u32");
+                assert_eq!(touched_set.contains(&code_u32), cnt > 0);
+                assert_eq!(counter.count_of(code_u32), u64::from(cnt));
+            }
+        }
+
+        counter.clear_touched();
+        assert_eq!(counter.live_code_count(), 0);
+        assert!(counter.touched().is_empty());
+        assert!(counter.counts().iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn unrolled_and_4lane_code_count_matches_scalar_on_repeated_skewed_and_boundary_inputs() {
+        // 1. Tiny L1 4-lane path (dict_len <= 256, len >= 32): all-same code,
+        //    alternating boundary codes (0 and dict_len - 1), and non-multiple-of-4 tail.
+        let tiny_same = vec![7_u8; 515];
+        let tiny_skewed: Vec<u8> = (0..1023)
+            .map(|i| match i % 7 {
+                0..=3 => 0,
+                4..=5 => 255,
+                _ => u8::try_from(i % 256).expect("fits u8"),
+            })
+            .collect();
+        assert_matches_scalar(256, &[&tiny_same, &tiny_skewed]);
+
+        // Sparse tiny dict staying below 25% density across multiple tiles.
+        let tiny_sparse: Vec<u16> = (0..131)
+            .map(|i| u16::try_from((i % 5) * 3).unwrap())
+            .collect();
+        assert_matches_scalar(200, &[&tiny_sparse, &tiny_sparse[..33]]);
+
+        // 2. Medium L1 4-lane path (256 < dict_len <= 2_048, len >= 128):
+        //    skewed + boundary codes (0, 2047) + odd tail length.
+        let med_skewed: Vec<u16> = (0..1021)
+            .map(|i| {
+                if i % 4 == 0 {
+                    2047
+                } else if i % 4 == 1 {
+                    0
+                } else {
+                    u16::try_from((i * 17) % 2048).expect("fits u16")
+                }
+            })
+            .collect();
+        assert_matches_scalar(2_048, &[&med_skewed, &med_skewed[..129]]);
+
+        // 3. Large dictionary (> 2_048): exercises BOTH sparse 4-way unrolled
+        //    and dense 4-way unrolled paths as density crosses 25%.
+        let dict_len = 4_096_usize;
+        let sparse_tile: Vec<u32> = (0..515_u32)
+            .map(|i| {
+                if i % 3 == 0 {
+                    0
+                } else if i % 3 == 1 {
+                    4_095
+                } else {
+                    i % 64
+                }
+            })
+            .collect();
+        let make_dense_tile: Vec<u32> = (0..1_200_u32).collect();
+        let dense_skewed_tile: Vec<u32> = (0..1_023_u32)
+            .map(|i| match i % 5 {
+                0..=2 => 4_095,
+                3 => 0,
+                _ => (i * 31) % 4_096,
+            })
+            .collect();
+        assert_matches_scalar(
+            dict_len,
+            &[&sparse_tile, &make_dense_tile, &dense_skewed_tile],
+        );
+
+        // 4. Short tail-only tiles (len = 1, 2, 3, 5).
+        let short1 = [0_u32];
+        let short2 = [4_095_u32, 4_095];
+        let short3 = [0_u32, 1, 4_095];
+        let short5 = [7_u32, 7, 7, 7, 7];
+        assert_matches_scalar(dict_len, &[&short1, &short2, &short3, &short5]);
+    }
+
+    #[test]
+    fn consume_tile_rejects_out_of_bounds_codes_across_all_dict_sizes() {
+        for &(dict_len, bad_code) in &[(0_usize, 0_u32), (64, 64), (2_048, 2_048), (4_096, 5_000)] {
+            let mut counter = SliceCodeCounter::default();
+            counter.prepare_for_dict(dict_len);
+            let mut values = vec![0_u32; 130];
+            values[99] = bad_code;
+            let err = counter
+                .consume_tile(PrimitiveTile {
+                    values: &values,
+                    validity: TileValidity::AllValid,
+                })
+                .expect_err("out-of-bounds code must return error");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("dictionary code {bad_code} out of bounds")),
+                "unexpected error message: {msg}"
+            );
+        }
+    }
 }

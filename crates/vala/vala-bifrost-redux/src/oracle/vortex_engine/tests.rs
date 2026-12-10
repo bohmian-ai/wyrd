@@ -8298,3 +8298,401 @@ fn pending_dict_pre_agg_rejects_oversized_alloc_under_tight_pool_with_zero_reser
     drop(shared_dicts);
     assert_eq!(pool.reserved(), 0);
 }
+
+/// Verifies exact `COUNT`, `SUM`, `AVG`, and `MIN` parity across
+/// `fallback-compacted -> direct-compacted (multi-segment) -> raw -> direct-compacted`
+/// transitions in `PendingDictPreAgg` with overlapping compacted IDs,
+/// different length distributions, and NULL keys, proving no stale
+/// `active_cids` or `direct_active_flags` survive across mode switches.
+#[test]
+fn pending_dict_pre_agg_fallback_compacted_to_direct_compacted_exact_parity() {
+    use std::collections::BTreeMap;
+
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use uuid::Uuid;
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::dtype::{DType, Nullability};
+    use vortex::mask::Mask;
+    use vortex::session::VortexSession;
+    use wyrd_spec::DataTenantId;
+
+    use super::agg_state::{AccSlot, AggKind, ScatterSpec};
+    use super::dict_eval::{COMPACT_NULL_ID, CompactedDict};
+    use super::german_str::{
+        BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore,
+    };
+    use super::ingest::{PendingDictPreAgg, WorkerKeyState};
+    use super::vector::{DecodedSegment, DictCodes, DictValuesCache, VortexColumn, WorkerScratch};
+    use crate::storage::file_cache::{
+        CacheOutcome, FlatDict, FlatDictKey, ImmutableFileCache, ObjectIdentity, RetainedFlatDict,
+        varbin_array_from_retained_flat_dict,
+    };
+
+    type RefAgg = (u64, i64, f64, u64, String);
+
+    let cache = ImmutableFileCache::new(64 * 1024 * 1024, None);
+    let tenant_id = DataTenantId::new(Uuid::now_v7()).expect("valid tenant id");
+
+    let build_flat_arr = |path: &str, entries: &[String], is_sorted: bool| {
+        let mut offsets = Vec::with_capacity(entries.len() + 1);
+        let mut bytes = Vec::new();
+        offsets.push(0u32);
+        for s in entries {
+            bytes.extend_from_slice(s.as_bytes());
+            offsets.push(u32::try_from(bytes.len()).expect("offset fits in u32"));
+        }
+        let flat = FlatDict {
+            offsets: vortex::buffer::Buffer::from(offsets),
+            bytes,
+            is_sorted,
+            empty_code: None,
+            is_binary: false,
+        };
+        let est = flat.retained_bytes();
+        let CacheOutcome::Cached(entry) = cache
+            .get_or_insert_flat_dict(
+                FlatDictKey {
+                    tenant_id,
+                    object: ObjectIdentity::from_path(path, None),
+                    col_id: 0,
+                    dict_slice_id: 0,
+                },
+                est,
+                || Ok::<_, ()>(flat),
+            )
+            .expect("cache flat dict")
+        else {
+            panic!("expected cached flat dict");
+        };
+        varbin_array_from_retained_flat_dict(
+            RetainedFlatDict::Cached(entry),
+            DType::Utf8(Nullability::NonNullable),
+        )
+    };
+
+    // Helper to record reference aggregates per domain (Option<String> for NULL keys).
+    let mut expected: BTreeMap<Option<String>, RefAgg> = BTreeMap::new();
+    let mut record_expected = |dom: Option<String>, url: &str, len: i32| {
+        expected
+            .entry(dom)
+            .and_modify(|(cnt, sum_i64, avg_sum, avg_cnt, min_s)| {
+                *cnt += 1;
+                *sum_i64 += i64::from(len);
+                *avg_sum += f64::from(len);
+                *avg_cnt += 1;
+                if url < min_s.as_str() {
+                    min_s.clear();
+                    min_s.push_str(url);
+                }
+            })
+            .or_insert_with(|| (1, i64::from(len), f64::from(len), 1, url.to_owned()));
+    };
+
+    // Target 1 (fallback-compacted): unsorted FlatDict (`is_sorted = false`) forces
+    // `prepare_direct_compacted_sources` to return `None`, exercising `flush_compacted_into`.
+    // 6 domains (cids 0..6) + 1 COMPACT_NULL_ID raw entry, short URL lengths (~30..45 B).
+    let t1_domains: Vec<String> = (0..6).map(|d| format!("dom-{d:02}.example.com")).collect();
+    let mut t1_urls = Vec::new();
+    let mut t1_remap = Vec::new();
+    let mut t1_lens = Vec::new();
+    // Intentionally unsorted order across domains.
+    for d in (0..6).rev() {
+        for p in 0..4 {
+            let s = format!(
+                "https://dom-{d:02}.example.com/s/{p}/{}",
+                "a".repeat(p * 3 + 1)
+            );
+            t1_lens.push(i32::try_from(s.len()).expect("len fits"));
+            t1_urls.push(s);
+            t1_remap.push(u32::try_from(d).expect("cid fits"));
+        }
+    }
+    // Add one raw entry mapping to COMPACT_NULL_ID.
+    let null_url_1 = "https://null-1.example.com/z".to_owned();
+    t1_lens.push(i32::try_from(null_url_1.len()).expect("len fits"));
+    t1_urls.push(null_url_1);
+    t1_remap.push(COMPACT_NULL_ID);
+
+    let t1_raw_arr = build_flat_arr("test/wave_e_t1_raw.vortex", &t1_urls, false);
+    let t1_unique_arr = build_flat_arr("test/wave_e_t1_dom.vortex", &t1_domains, true);
+    let t1_compacted = CompactedDict {
+        remap: Arc::new(t1_remap.clone()),
+        unique_values: t1_unique_arr,
+    };
+    let t1_len_arr = PrimitiveArray::from_iter(t1_lens.clone()).into_array();
+    let t1_codes: Vec<u32> = (0..t1_urls.len() * 3)
+        .map(|i| u32::try_from(i % t1_urls.len()).expect("code fits"))
+        .collect();
+    for &c in &t1_codes {
+        let cu = c as usize;
+        let cid = t1_remap[cu];
+        let dom = (cid != COMPACT_NULL_ID).then(|| t1_domains[cid as usize].clone());
+        record_expected(dom, &t1_urls[cu], t1_lens[cu]);
+    }
+
+    // Target 2 (direct-compacted, 2 segments): sorted FlatDict (`is_sorted = true`) with
+    // overlapping compacted IDs (cids 0..6 matching `dom-00..dom-05`) and much longer URLs
+    // (~100..135 B) so any duplicate emission of stale `active_cids` immediately skews AVG.
+    let t2_domains: Vec<String> = (0..6).map(|d| format!("dom-{d:02}.example.com")).collect();
+    let mut t2_urls = Vec::new();
+    let mut t2_remap = Vec::new();
+    let mut t2_lens = Vec::new();
+    for d in 0..6 {
+        for p in 0..5 {
+            let s = format!(
+                "https://dom-{d:02}.example.com/long/{p:02}/{}",
+                "x".repeat(65 + d * 4 + p * 3)
+            );
+            t2_lens.push(i32::try_from(s.len()).expect("len fits"));
+            t2_urls.push(s);
+            t2_remap.push(u32::try_from(d).expect("cid fits"));
+        }
+    }
+    let null_url_2 = format!("https://z-null-2.example.com/{}", "n".repeat(80));
+    t2_lens.push(i32::try_from(null_url_2.len()).expect("len fits"));
+    t2_urls.push(null_url_2);
+    t2_remap.push(COMPACT_NULL_ID);
+
+    let t2_raw_arr = build_flat_arr("test/wave_e_t2_raw.vortex", &t2_urls, true);
+    let t2_unique_arr = build_flat_arr("test/wave_e_t2_dom.vortex", &t2_domains, true);
+    let t2_compacted = CompactedDict {
+        remap: Arc::new(t2_remap.clone()),
+        unique_values: t2_unique_arr,
+    };
+    let t2_len_arr = PrimitiveArray::from_iter(t2_lens.clone()).into_array();
+    let t2_codes_seg1: Vec<u32> = (0..60)
+        .map(|i| u32::try_from((i * 7) % t2_urls.len()).expect("code fits"))
+        .collect();
+    let t2_codes_seg2: Vec<u32> = (0..45)
+        .map(|i| u32::try_from((i * 11 + 3) % t2_urls.len()).expect("code fits"))
+        .collect();
+    for &c in t2_codes_seg1.iter().chain(t2_codes_seg2.iter()) {
+        let cu = c as usize;
+        let cid = t2_remap[cu];
+        let dom = (cid != COMPACT_NULL_ID).then(|| t2_domains[cid as usize].clone());
+        record_expected(dom, &t2_urls[cu], t2_lens[cu]);
+    }
+
+    // Target 3 (raw uncompacted): `compacted = None`, overlapping domain keys `dom-00..dom-03`.
+    let t3_domains: Vec<String> = (0..4).map(|d| format!("dom-{d:02}.example.com")).collect();
+    let t3_lens: Vec<i32> = vec![19, 23, 29, 31];
+    let t3_raw_arr = build_flat_arr("test/wave_e_t3_raw.vortex", &t3_domains, true);
+    let t3_len_arr = PrimitiveArray::from_iter(t3_lens.clone()).into_array();
+    let t3_codes: Vec<u32> = (0..20)
+        .map(|i| u32::try_from(i % 4).expect("code fits"))
+        .collect();
+    for &c in &t3_codes {
+        let cu = c as usize;
+        record_expected(Some(t3_domains[cu].clone()), &t3_domains[cu], t3_lens[cu]);
+    }
+
+    // Target 4 (direct-compacted with smaller `unique_len = 3`): verifies shrinking
+    // `unique_len` after raw and prior larger compacted targets leaves no stale flags.
+    let t4_domains: Vec<String> = (0..3).map(|d| format!("dom-{d:02}.example.com")).collect();
+    let mut t4_urls = Vec::new();
+    let mut t4_remap = Vec::new();
+    let mut t4_lens = Vec::new();
+    for d in 0..3 {
+        for p in 0..3 {
+            let s = format!(
+                "https://dom-{d:02}.example.com/t4/{p}/{}",
+                "q".repeat(15 + p * 5)
+            );
+            t4_lens.push(i32::try_from(s.len()).expect("len fits"));
+            t4_urls.push(s);
+            t4_remap.push(u32::try_from(d).expect("cid fits"));
+        }
+    }
+    let t4_raw_arr = build_flat_arr("test/wave_e_t4_raw.vortex", &t4_urls, true);
+    let t4_unique_arr = build_flat_arr("test/wave_e_t4_dom.vortex", &t4_domains, true);
+    let t4_compacted = CompactedDict {
+        remap: Arc::new(t4_remap.clone()),
+        unique_values: t4_unique_arr,
+    };
+    let t4_len_arr = PrimitiveArray::from_iter(t4_lens.clone()).into_array();
+    let t4_codes: Vec<u32> = (0..27)
+        .map(|i| u32::try_from((i * 5) % t4_urls.len()).expect("code fits"))
+        .collect();
+    for &c in &t4_codes {
+        let cu = c as usize;
+        let cid = t4_remap[cu];
+        record_expected(
+            Some(t4_domains[cid as usize].clone()),
+            &t4_urls[cu],
+            t4_lens[cu],
+        );
+    }
+
+    let make_seg = |codes_vec: Vec<u32>,
+                    raw_arr: vortex::array::ArrayRef,
+                    len_arr: vortex::array::ArrayRef,
+                    compacted: Option<CompactedDict>| {
+        let len = codes_vec.len();
+        let prim = PrimitiveArray::from_iter(codes_vec);
+        let shared_codes = DictCodes::Primitive(prim);
+        let mask = Mask::new_true(len);
+        DecodedSegment {
+            len,
+            columns: vec![
+                VortexColumn::Dict {
+                    codes: shared_codes.clone(),
+                    codes_validity: mask.clone(),
+                    values: raw_arr.clone(),
+                    compacted,
+                    offset: 0,
+                    len,
+                },
+                VortexColumn::Dict {
+                    codes: shared_codes.clone(),
+                    codes_validity: mask.clone(),
+                    values: len_arr,
+                    compacted: None,
+                    offset: 0,
+                    len,
+                },
+                VortexColumn::Dict {
+                    codes: shared_codes,
+                    codes_validity: mask,
+                    values: raw_arr,
+                    compacted: None,
+                    offset: 0,
+                    len,
+                },
+            ],
+        }
+    };
+
+    let seg_t1 = make_seg(t1_codes, t1_raw_arr, t1_len_arr, Some(t1_compacted));
+    let seg_t2_a = make_seg(
+        t2_codes_seg1,
+        t2_raw_arr.clone(),
+        t2_len_arr.clone(),
+        Some(t2_compacted.clone()),
+    );
+    let seg_t2_b = make_seg(t2_codes_seg2, t2_raw_arr, t2_len_arr, Some(t2_compacted));
+    let seg_t3 = make_seg(t3_codes, t3_raw_arr, t3_len_arr, None);
+    let seg_t4 = make_seg(t4_codes, t4_raw_arr, t4_len_arr, Some(t4_compacted));
+
+    let aggs = vec![
+        AggKind::CountStar,
+        AggKind::Sum {
+            proj_col: 1,
+            input_type: DataType::Int32,
+            output_type: DataType::Int64,
+            input_nullable: false,
+        },
+        AggKind::Avg {
+            proj_col: 1,
+            input_type: DataType::Int32,
+            input_nullable: false,
+        },
+        AggKind::MinBytes {
+            proj_col: 2,
+            data_type: DataType::Utf8View,
+        },
+    ];
+    let scatter_spec = ScatterSpec::build(&aggs);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = Vec::new();
+    let mut arena = StrArena::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let session = VortexSession::default();
+    let mut vx_ctx = session.create_execution_ctx();
+    let mut wks = WorkerKeyState::new(&aggs, &scatter_spec);
+    let mut pending = PendingDictPreAgg::default();
+
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        for (label, seg) in [
+            ("t1 fallback-compacted", &seg_t1),
+            ("t2a direct-compacted", &seg_t2_a),
+            ("t2b direct-compacted same-target", &seg_t2_b),
+            ("t3 raw uncompacted", &seg_t3),
+            ("t4 direct-compacted smaller", &seg_t4),
+        ] {
+            assert!(
+                pending
+                    .try_ingest_segment(&mut wks, 0, seg, &aggs, &mut scratch)
+                    .unwrap_or_else(|e| panic!("ingest {label} failed: {e}")),
+                "{label} must be admitted by PendingDictPreAgg"
+            );
+        }
+        pending
+            .flush_into(&mut wks, &aggs, &mut scratch)
+            .expect("final flush");
+    }
+    drop(pending);
+    let finished = wks.finish(0, &aggs);
+
+    let store = StrStore::single(&local_dicts, arena.as_slice());
+    let mut actual: BTreeMap<Option<String>, RefAgg> = BTreeMap::new();
+    for part in &finished.flushed {
+        for fp in part {
+            for (i, hk) in fp.keys.iter().enumerate() {
+                let mut key_opt = None;
+                store.with_bytes(hk.str, |opt| {
+                    key_opt = opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned());
+                });
+                let base = i * aggs.len();
+                let cnt = fp.accs[base].lo;
+                let sum_i64 = fp.accs[base + 1].lo.cast_signed();
+                let avg_slot: AccSlot = fp.accs[base + 2];
+                let avg_sum = f64::from_bits(avg_slot.lo);
+                let avg_cnt = avg_slot.hi;
+                let min_slot = fp.accs[base + 3];
+                let min_gs = GermanStr::from_u64_pair(min_slot.lo, min_slot.hi);
+                let mut min_str = String::new();
+                store.with_bytes(min_gs, |opt| {
+                    min_str = std::str::from_utf8(opt.expect("non-null min"))
+                        .expect("utf8")
+                        .to_owned();
+                });
+                let prev =
+                    actual.insert(key_opt.clone(), (cnt, sum_i64, avg_sum, avg_cnt, min_str));
+                assert!(prev.is_none(), "duplicate flushed key {key_opt:?}");
+            }
+        }
+    }
+
+    assert_eq!(actual.len(), expected.len());
+    for (dom, (exp_cnt, exp_sum, exp_avg_sum, exp_avg_cnt, exp_min)) in &expected {
+        let (act_cnt, act_sum, act_avg_sum, act_avg_cnt, act_min) = actual
+            .get(dom)
+            .unwrap_or_else(|| panic!("missing group {dom:?}"));
+        assert_eq!(act_cnt, exp_cnt, "COUNT(*) mismatch for {dom:?}");
+        assert_eq!(act_sum, exp_sum, "SUM mismatch for {dom:?}");
+        assert_eq!(act_avg_cnt, exp_avg_cnt, "AVG count mismatch for {dom:?}");
+        assert!(
+            (act_avg_sum - exp_avg_sum).abs() < 1e-9,
+            "AVG sum mismatch for {dom:?}: got {act_avg_sum}, expected {exp_avg_sum}"
+        );
+        let act_avg = act_avg_sum / (*act_avg_cnt as f64);
+        let exp_avg = exp_avg_sum / (*exp_avg_cnt as f64);
+        assert!(
+            (act_avg - exp_avg).abs() < 1e-12,
+            "AVG mismatch for {dom:?}: got {act_avg}, expected {exp_avg}"
+        );
+        assert_eq!(act_min, exp_min, "MIN mismatch for {dom:?}");
+    }
+
+    drop(shared_dicts);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "pool.reserved() must return to 0 after dropping pre-agg and registry"
+    );
+}

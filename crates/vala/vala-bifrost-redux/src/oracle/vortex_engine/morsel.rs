@@ -21,12 +21,15 @@
 //! Existing [`MorselScheduler::try_new_reserved`], [`MorselScheduler::pop_pilot`], and
 //! [`MorselScheduler::next_for_worker`] callers remain fully compatible.
 
+use std::any::{Any, TypeId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::error::Result as DataFusionResult;
+use datafusion::physical_expr::PhysicalSortExpr;
+use datafusion::scalar::ScalarValue;
 use vortex_datafusion::VortexAccessPlan;
 
 use crate::oracle::fused::memory::FusedReservation;
@@ -91,9 +94,10 @@ enum SegmentKind {
 struct ClaimSegment {
     /// Original `file_group` index for metrics attribution.
     group_idx: usize,
-    /// Base `PartitionedFile` carrying the file-shared `ScanCache` and any
-    /// original `VortexAccessPlan` selection.
-    base_file: PartitionedFile,
+    /// Shared base `PartitionedFile` carrying the file-shared `ScanCache` and
+    /// any original `VortexAccessPlan` selection so multi-segment files do not
+    /// duplicate owned paths, partition values, or extensions across segments.
+    base_file: Arc<PartitionedFile>,
     /// Inclusive first global unit index belonging to this segment.
     unit_start: u32,
     /// Exclusive upper global unit index (hard claim boundary).
@@ -109,7 +113,7 @@ impl ClaimSegment {
         debug_assert!(lo >= self.unit_start && lo < hi && hi <= self.unit_end);
         let rel_lo = u64::from(lo - self.unit_start);
         let rel_hi = u64::from(hi - self.unit_start);
-        let mut sub_file = self.base_file.clone();
+        let mut sub_file = self.base_file.as_ref().clone();
         match self.kind {
             SegmentKind::WholeFile => {}
             SegmentKind::ByteRange { start, end, step } => {
@@ -320,28 +324,32 @@ pub(crate) struct MorselScheduler {
 }
 
 impl MorselScheduler {
-    /// Estimates the exact scheduling-structure heap footprint (in bytes) for
-    /// [`MorselScheduler`] (`segments`, `slots`, and scheduler struct) without
-    /// allocating any vectors or cloning [`PartitionedFile`]s.
+    /// Estimates the retained scheduling-structure heap footprint (in bytes)
+    /// for [`MorselScheduler`] (`segments`, `slots`, shared per-file
+    /// [`Arc<PartitionedFile>`] clones with their owned path/partition/extension
+    /// heap bytes and `ScanCache`, and the scheduler struct) without allocating
+    /// any vectors or cloning [`PartitionedFile`]s.
     #[must_use]
     pub(crate) fn estimated_bytes(file_scan_config: &FileScanConfig, worker_count: usize) -> usize {
         let workers = worker_count.max(1);
-        let segment_count = count_segments(file_scan_config);
+        let (segment_count, owned_file_bytes) = count_segments_and_file_bytes(file_scan_config);
         size_of::<Self>()
             .saturating_add(segment_count.saturating_mul(size_of::<ClaimSegment>()))
             .saturating_add(workers.saturating_mul(size_of::<ActiveClaimSlot>()))
+            .saturating_add(owned_file_bytes)
     }
 
     /// Pre-admits the exact byte footprint of [`MorselScheduler`]'s scheduling
-    /// vectors (`segments` and `slots`) plus caller-owned `extra_seed_bytes`
-    /// against `reservation` BEFORE allocating or populating them, then builds
-    /// the scheduler with exact pre-sized capacity.
+    /// vectors (`segments` and `slots`), shared per-file [`Arc<PartitionedFile>`]
+    /// heap storage, plus caller-owned `extra_seed_bytes` against `reservation`
+    /// BEFORE allocating or populating them, then builds the scheduler with
+    /// exact pre-sized capacity.
     ///
     /// # Errors
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// `reservation`'s memory pool cannot admit the scheduling vectors and seed
-    /// storage before allocation.
+    /// `reservation`'s memory pool cannot admit the scheduling vectors, owned
+    /// file metadata, and seed storage before allocation.
     pub(crate) fn try_new_reserved(
         file_scan_config: &FileScanConfig,
         worker_count: usize,
@@ -349,11 +357,14 @@ impl MorselScheduler {
         reservation: &mut FusedReservation,
     ) -> DataFusionResult<Self> {
         let workers = worker_count.max(1);
-        let needed_bytes =
-            Self::estimated_bytes(file_scan_config, workers).saturating_add(extra_seed_bytes);
+        let (segment_count, owned_file_bytes) = count_segments_and_file_bytes(file_scan_config);
+        let scheduler_bytes = size_of::<Self>()
+            .saturating_add(segment_count.saturating_mul(size_of::<ClaimSegment>()))
+            .saturating_add(workers.saturating_mul(size_of::<ActiveClaimSlot>()))
+            .saturating_add(owned_file_bytes);
+        let needed_bytes = scheduler_bytes.saturating_add(extra_seed_bytes);
         let target_bytes = reservation.reserved().saturating_add(needed_bytes);
         reservation.sync_exact(target_bytes)?;
-        let segment_count = count_segments(file_scan_config);
         Ok(Self::build_with_capacity(
             file_scan_config,
             workers,
@@ -372,7 +383,7 @@ impl MorselScheduler {
     #[must_use]
     pub(crate) fn new(file_scan_config: &FileScanConfig, worker_count: usize) -> Self {
         let workers = worker_count.max(1);
-        let segment_count = count_segments(file_scan_config);
+        let (segment_count, _) = count_segments_and_file_bytes(file_scan_config);
         Self::build_with_capacity(file_scan_config, workers, segment_count)
     }
 
@@ -522,18 +533,70 @@ impl MorselScheduler {
     }
 }
 
-/// Counts the exact number of [`ClaimSegment`] entries that
-/// [`push_file_segments`] will emit for `file_scan_config` without allocating.
-fn count_segments(file_scan_config: &FileScanConfig) -> usize {
+/// Estimates the retained heap footprint (in bytes) of one shared
+/// [`Arc<PartitionedFile>`] clone created by [`push_file_segments`] without
+/// allocating.
+///
+/// Accounts for the `Arc` inner allocation (`PartitionedFile` plus strong/weak
+/// reference counts), owned `ObjectMeta` strings (`location`, `e_tag`,
+/// `version`), `partition_values` vector and scalar heap bytes, optional
+/// `ordering` vector backing bytes, the cloned `extensions` map backing table,
+/// and the per-file `Arc<ScanCache>` inserted into `extensions`.
+fn partitioned_file_heap_bytes(file: &PartitionedFile) -> usize {
+    const ARC_REFCOUNT_BYTES: usize = 2 * size_of::<usize>();
+    const EXT_ENTRY_BYTES: usize =
+        size_of::<(TypeId, Arc<dyn Any + Send + Sync>)>().saturating_add(1);
+    const SCAN_CACHE_ARC_BYTES: usize =
+        size_of::<vortex::layout::scan::v2::ScanCache>().saturating_add(ARC_REFCOUNT_BYTES);
+
+    let arc_file_bytes = size_of::<PartitionedFile>().saturating_add(ARC_REFCOUNT_BYTES);
+    let path_bytes = file.object_meta.location.as_ref().len();
+    let e_tag_bytes = file.object_meta.e_tag.as_ref().map_or(0, String::len);
+    let version_bytes = file.object_meta.version.as_ref().map_or(0, String::len);
+    let partition_bytes: usize = file
+        .partition_values
+        .iter()
+        .map(ScalarValue::size)
+        .fold(0_usize, usize::saturating_add);
+    let ordering_bytes = file
+        .ordering
+        .as_ref()
+        .map_or(0, |o| o.len().saturating_mul(size_of::<PhysicalSortExpr>()));
+    let ext_entries = file.extensions.len().saturating_add(1);
+    let ext_buckets = ext_entries
+        .checked_next_power_of_two()
+        .unwrap_or(ext_entries)
+        .max(4);
+    let ext_map_bytes = ext_buckets.saturating_mul(EXT_ENTRY_BYTES);
+
+    arc_file_bytes
+        .saturating_add(path_bytes)
+        .saturating_add(e_tag_bytes)
+        .saturating_add(version_bytes)
+        .saturating_add(partition_bytes)
+        .saturating_add(ordering_bytes)
+        .saturating_add(ext_map_bytes)
+        .saturating_add(SCAN_CACHE_ARC_BYTES)
+}
+
+/// Counts the exact number of [`ClaimSegment`] entries and total retained
+/// shared-file heap bytes that [`push_file_segments`] will allocate for
+/// `file_scan_config` without allocating.
+fn count_segments_and_file_bytes(file_scan_config: &FileScanConfig) -> (usize, usize) {
     let mut total_units = 0_u32;
     let mut segment_count = 0_usize;
+    let mut owned_file_bytes = 0_usize;
     for fg in &file_scan_config.file_groups {
         for file in fg.files() {
-            segment_count =
-                segment_count.saturating_add(count_file_segments(file, &mut total_units));
+            let file_segments = count_file_segments(file, &mut total_units);
+            if file_segments > 0 {
+                segment_count = segment_count.saturating_add(file_segments);
+                owned_file_bytes =
+                    owned_file_bytes.saturating_add(partitioned_file_heap_bytes(file));
+            }
         }
     }
-    segment_count
+    (segment_count, owned_file_bytes)
 }
 
 /// Counts the exact number of [`ClaimSegment`] entries for one `file`,
@@ -601,9 +664,15 @@ fn push_file_segments(
     segments: &mut Vec<ClaimSegment>,
     total_units: &mut u32,
 ) {
+    let mut probe_units = *total_units;
+    if count_file_segments(file, &mut probe_units) == 0 {
+        return;
+    }
+
     let scan_cache = vortex::layout::scan::v2::ScanCache::default();
     let mut base_file = file.clone();
     base_file.extensions.insert(scan_cache);
+    let base_file = Arc::new(base_file);
 
     if let Some(plan) = file.extensions.get::<VortexAccessPlan>() {
         if let Some(row_ranges) = plan.row_ranges() {
@@ -624,7 +693,7 @@ fn push_file_segments(
                 *total_units = unit_end;
                 segments.push(ClaimSegment {
                     group_idx,
-                    base_file: base_file.clone(),
+                    base_file: Arc::clone(&base_file),
                     unit_start,
                     unit_end,
                     kind: SegmentKind::RowRange {
@@ -943,30 +1012,141 @@ mod tests {
         );
     }
 
-    /// Verifies that [`MorselScheduler::try_new_reserved`] pre-admits the exact
-    /// scheduling-vector footprint (`segments`, `slots`, plus caller `seeds`)
-    /// against [`FusedReservation`] before allocating, rejects tight-pool OOM
-    /// cleanly with zero residual reservation, and settles to zero on drop.
+    /// Verifies that [`MorselScheduler::try_new_reserved`] pre-admits the full
+    /// scheduling footprint (`segments`, `slots`, shared per-file
+    /// [`Arc<PartitionedFile>`] owned path/partition/extension bytes, plus
+    /// caller `seeds`) against [`FusedReservation`] BEFORE performing any heap
+    /// allocation, shares one [`Arc<PartitionedFile>`] across multi-range
+    /// segments of the same file, rejects tight-pool OOM with zero allocations
+    /// and zero residual reservation, and settles to zero on drop.
     ///
     /// # Panics
     ///
-    /// Panics if tight-pool refusal fails, admitted bytes mismatch, or memory
-    /// does not settle to zero.
+    /// Panics if `estimated_bytes` under-counts owned allocations, if refused
+    /// pre-admission performs any heap allocation, if multi-range segments
+    /// duplicate `PartitionedFile`, or if memory does not settle to zero.
     #[test]
     fn try_new_reserved_pre_admits_scheduling_vectors_and_rejects_tight_pool() {
-        use datafusion::error::DataFusionError;
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use std::sync::atomic::AtomicUsize;
 
-        use crate::oracle::fused::test_support::PeakTrackingPool;
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{
+            GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
+        };
+
+        use crate::oracle::fused::test_support::{PeakTrackingPool, count_thread_allocations};
+
+        /// Test-only [`MemoryPool`] whose refusal path returns an empty
+        /// `ResourcesExhausted(String::new())` with zero heap allocations so
+        /// [`count_thread_allocations`] can verify that refused pre-admission
+        /// performs zero allocations in [`MorselScheduler::try_new_reserved`].
+        #[derive(Debug)]
+        struct ZeroAllocTightPool {
+            limit: usize,
+            used: AtomicUsize,
+        }
+
+        impl ZeroAllocTightPool {
+            const fn new(limit: usize) -> Self {
+                Self {
+                    limit,
+                    used: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl std::fmt::Display for ZeroAllocTightPool {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ZeroAllocTightPool")
+            }
+        }
+
+        impl MemoryPool for ZeroAllocTightPool {
+            fn name(&self) -> &'static str {
+                "ZeroAllocTightPool"
+            }
+
+            fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
+                self.used.fetch_add(additional, Ordering::Relaxed);
+            }
+
+            fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
+                self.used.fetch_sub(shrink, Ordering::Relaxed);
+            }
+
+            fn try_grow(
+                &self,
+                _reservation: &MemoryReservation,
+                additional: usize,
+            ) -> DataFusionResult<()> {
+                let mut current = self.used.load(Ordering::Relaxed);
+                loop {
+                    let Some(next) = current.checked_add(additional) else {
+                        return Err(DataFusionError::ResourcesExhausted(String::new()));
+                    };
+                    if next > self.limit {
+                        return Err(DataFusionError::ResourcesExhausted(String::new()));
+                    }
+                    match self.used.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(actual) => current = actual,
+                    }
+                }
+            }
+
+            fn reserved(&self) -> usize {
+                self.used.load(Ordering::Relaxed)
+            }
+
+            fn memory_limit(&self) -> MemoryLimit {
+                MemoryLimit::Finite(self.limit)
+            }
+        }
 
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let source = Arc::new(VortexSource::new(
             Arc::clone(&schema).into(),
             oracle_vortex_session(),
         ));
-        let files: Vec<PartitionedFile> = (0..128_usize)
-            .map(|i| PartitionedFile::new(format!("part_{i:03}.vortex"), 16 * 1024 * 1024))
+
+        let file_count = 64_usize;
+        let ranges_per_file = 3_usize;
+        let expected_segments = file_count * ranges_per_file;
+        let deep_prefix = "nested_segment/".repeat(36); // 540 bytes
+        let mut total_path_bytes = 0_usize;
+        let mut total_partition_bytes = 0_usize;
+
+        let files: Vec<PartitionedFile> = (0..file_count)
+            .map(|i| {
+                let path = format!("warehouse/{deep_prefix}part_{i:03}.vortex");
+                assert!(path.len() >= 512, "test path must exceed 512 bytes");
+                let region = format!("region_{i:03}_{}", "p".repeat(128));
+                let mut file = PartitionedFile::new(path, 16 * 1024 * 1024);
+                file.partition_values = vec![
+                    ScalarValue::Utf8(Some(region)),
+                    ScalarValue::Int64(Some(i64::try_from(i).expect("fits i64"))),
+                ];
+                file.extensions
+                    .insert(VortexAccessPlan::default().with_row_ranges(vec![
+                        0..512_000,
+                        1_024_000..1_536_000,
+                        2_048_000..2_560_000,
+                    ]));
+                total_path_bytes += file.object_meta.location.as_ref().len();
+                total_partition_bytes += file
+                    .partition_values
+                    .iter()
+                    .map(ScalarValue::size)
+                    .sum::<usize>();
+                file
+            })
             .collect();
+
         let cfg = FileScanConfigBuilder::new(
             ObjectStoreUrl::parse("memory://morsel-oom").expect("parse url"),
             source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
@@ -978,12 +1158,50 @@ mod tests {
         let seed_bytes = workers * size_of::<(usize, RunningClaim)>();
         let sched_bytes = MorselScheduler::estimated_bytes(&cfg, workers);
         let total_needed = sched_bytes + seed_bytes;
+
+        // Non-circular check: `estimated_bytes` must cover the real owned
+        // allocations (vector backings + per-file `PartitionedFile` structs +
+        // long object paths + partition values).
+        let independent_min_bytes = size_of::<MorselScheduler>()
+            + expected_segments * size_of::<ClaimSegment>()
+            + workers * size_of::<ActiveClaimSlot>()
+            + file_count * size_of::<PartitionedFile>()
+            + total_path_bytes
+            + total_partition_bytes;
         assert!(
-            total_needed > 4_096,
-            "128-file scheduler must require > 4 KiB, got {total_needed} B"
+            sched_bytes >= independent_min_bytes,
+            "estimated_bytes ({sched_bytes}) must cover owned path/partition/vector allocations ({independent_min_bytes})"
+        );
+        assert!(
+            total_path_bytes >= file_count * 512,
+            "expected >= 512 bytes per file path, got {total_path_bytes}"
         );
 
-        // Tight pool one byte below required scheduling bytes must refuse BEFORE allocating.
+        // Refused pre-admission boundary: zero heap allocations may occur when
+        // the pool rejects `try_new_reserved` one byte below `total_needed`.
+        let zero_alloc_pool: Arc<dyn MemoryPool> =
+            Arc::new(ZeroAllocTightPool::new(total_needed - 1));
+        let mut zero_alloc_res = FusedReservation::new("morsel-zero-alloc", &zero_alloc_pool);
+        let (zero_alloc_result, allocs) = count_thread_allocations(|| {
+            MorselScheduler::try_new_reserved(&cfg, workers, seed_bytes, &mut zero_alloc_res)
+        });
+        assert!(
+            matches!(
+                zero_alloc_result,
+                Err(DataFusionError::ResourcesExhausted(_))
+            ),
+            "zero-alloc tight pool must return ResourcesExhausted"
+        );
+        assert_eq!(
+            allocs, 0,
+            "refused try_new_reserved must perform zero heap allocations before reservation check"
+        );
+        assert_eq!(zero_alloc_res.reserved(), 0);
+        drop(zero_alloc_res);
+        assert_eq!(zero_alloc_pool.reserved(), 0);
+
+        // Standard GreedyMemoryPool one byte below required scheduling bytes
+        // must also refuse cleanly with zero residual reservation.
         let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(total_needed - 1));
         let mut tight_res = FusedReservation::new("morsel-tight", &tight_pool);
         let Err(err) = MorselScheduler::try_new_reserved(&cfg, workers, seed_bytes, &mut tight_res)
@@ -998,7 +1216,9 @@ mod tests {
         drop(tight_res);
         assert_eq!(tight_pool.reserved(), 0);
 
-        // Exact-fit pool must admit scheduling vectors + seeds and settle cleanly on drop.
+        // Exact-fit pool must admit scheduling vectors + owned file metadata +
+        // seeds, share one `Arc<PartitionedFile>` across each file's row ranges,
+        // and settle cleanly to zero on drop.
         let exact_inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(total_needed));
         let exact_pool = Arc::new(PeakTrackingPool::new(exact_inner));
         let exact_dyn: Arc<dyn MemoryPool> = exact_pool.clone();
@@ -1008,8 +1228,24 @@ mod tests {
                 .expect("exact-fit pool must admit scheduling vectors");
         assert_eq!(exact_res.reserved(), total_needed);
         assert_eq!(exact_pool.peak_reserved(), total_needed);
-        assert_eq!(scheduler.segments.capacity(), 128);
+        assert_eq!(scheduler.segments.len(), expected_segments);
+        assert_eq!(scheduler.segments.capacity(), expected_segments);
         assert_eq!(scheduler.slots.capacity(), workers);
+        for file_idx in 0..file_count {
+            let base = file_idx * ranges_per_file;
+            let first = &scheduler.segments[base].base_file;
+            assert_eq!(
+                Arc::strong_count(first),
+                ranges_per_file,
+                "all row-range segments of one file must share a single Arc<PartitionedFile>"
+            );
+            for offset in 1..ranges_per_file {
+                assert!(
+                    Arc::ptr_eq(first, &scheduler.segments[base + offset].base_file),
+                    "segments of the same file must not duplicate PartitionedFile"
+                );
+            }
+        }
         drop(scheduler);
         drop(exact_res);
         assert_eq!(exact_pool.reserved(), 0);

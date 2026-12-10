@@ -41,7 +41,11 @@ use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, VortexSessionExecute as _};
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::{DType, PType};
-use vortex::encodings::fastlanes::{FL_CHUNK_SIZE, PreparedPrimitive, PrimitiveTileScratch};
+use vortex::encodings::fastlanes::{
+    BitPacked, BitPackedArrayExt as _, FL_CHUNK_SIZE, FastLanesChunkUnpack, FoR, FoRArrayExt as _,
+    FoRArraySlotsExt as _, FoRReferences, PreparedPrimitive, PrimitiveTileScratch, RLE,
+    RLEArraySlotsExt as _,
+};
 use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex::mask::Mask;
 use vortex_datafusion::{VortexScanBatch, VortexSource};
@@ -50,11 +54,11 @@ use crate::oracle::vortex_engine::morsel::MorselScheduler;
 use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
 
 use super::distinct::{
-    CancelOnDropGuard, DistinctTopKSpec, FUSED_DISTINCT_RIDER_ROWS_METRIC, FusedDistinctAggregator,
-    FusedDistinctSpec, TileColumn, merge_workers_parallel,
+    DistinctTopKSpec, FUSED_DISTINCT_RIDER_ROWS_METRIC, FusedDistinctAggregator, FusedDistinctSpec,
+    TileColumn, merge_workers_parallel,
 };
-use super::memory::FusedReservation;
-use super::scan::MIN_SCRATCH_RESERVATION_BYTES;
+use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
+use super::scan::{MIN_SCRATCH_RESERVATION_BYTES, reserve_high_water};
 use super::spec::AggregateOutputMode;
 use super::work_diagnostics_enabled;
 
@@ -403,6 +407,22 @@ impl ExecutionPlan for FusedDistinctRidersExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
+        enum DistinctRidersStreamState {
+            Pending {
+                spec: Arc<FusedDistinctRidersSpec>,
+                top_k: Option<DistinctTopKSpec>,
+                context: Arc<TaskContext>,
+                partition_filter: Option<usize>,
+                baseline: BaselineMetrics,
+                diag_rider_rows: Option<datafusion::physical_plan::metrics::Count>,
+                #[cfg(test)]
+                scan_probe: Option<Arc<ParallelScanProbe>>,
+            },
+            Emitted {
+                _output_reservation: Option<FusedReservation>,
+            },
+        }
+
         let partition_count = self.properties.partitioning.partition_count();
         if partition >= partition_count {
             return Err(DataFusionError::Internal(format!(
@@ -426,26 +446,66 @@ impl ExecutionPlan for FusedDistinctRidersExec {
         #[cfg(test)]
         let scan_probe = self.scan_probe.clone();
 
-        let fut = async move {
-            let _timer = baseline.elapsed_compute().timer();
-            let batch = execute_distinct_riders_scan(
+        let stream = stream::unfold(
+            DistinctRidersStreamState::Pending {
                 spec,
                 top_k,
                 context,
                 partition_filter,
+                baseline,
                 diag_rider_rows,
                 #[cfg(test)]
                 scan_probe,
-            )
-            .await?;
-            baseline.record_output(batch.num_rows());
-            Ok(batch)
-        };
+            },
+            |state| async move {
+                match state {
+                    DistinctRidersStreamState::Pending {
+                        spec,
+                        top_k,
+                        context,
+                        partition_filter,
+                        baseline,
+                        diag_rider_rows,
+                        #[cfg(test)]
+                        scan_probe,
+                    } => {
+                        let _timer = baseline.elapsed_compute().timer();
+                        match execute_distinct_riders_scan(
+                            spec,
+                            top_k,
+                            context,
+                            partition_filter,
+                            diag_rider_rows,
+                            #[cfg(test)]
+                            scan_probe,
+                        )
+                        .await
+                        {
+                            Ok((batch, output_reservation)) => {
+                                baseline.record_output(batch.num_rows());
+                                Some((
+                                    Ok(batch),
+                                    DistinctRidersStreamState::Emitted {
+                                        _output_reservation: output_reservation,
+                                    },
+                                ))
+                            }
+                            Err(err) => Some((
+                                Err(err),
+                                DistinctRidersStreamState::Emitted {
+                                    _output_reservation: None,
+                                },
+                            )),
+                        }
+                    }
+                    DistinctRidersStreamState::Emitted {
+                        _output_reservation,
+                    } => None,
+                }
+            },
+        );
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            stream::once(fut),
-        )))
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 }
 
@@ -494,7 +554,9 @@ pub(super) fn scan_batch_to_record_batch(
 /// Executes the fused distinct+rider scan across all files (or only
 /// `partition_filter`'s file group in `Partial` mode) using bounded parallel
 /// `MorselScheduler` + `tokio::task::JoinSet` workers (`W = min(target_partitions, morsels)`)
-/// and emits a single [`RecordBatch`] matching `spec.output_schema`.
+/// and emits a single [`RecordBatch`] matching `spec.output_schema` paired with
+/// its live output [`FusedReservation`] to retain in stream state until
+/// emitted or dropped.
 ///
 /// # Errors
 ///
@@ -507,7 +569,7 @@ async fn execute_distinct_riders_scan(
     partition_filter: Option<usize>,
     diag_rider_rows: Option<datafusion::physical_plan::metrics::Count>,
     #[cfg(test)] scan_probe: Option<Arc<ParallelScanProbe>>,
-) -> DataFusionResult<RecordBatch> {
+) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
     let pool = Arc::clone(context.memory_pool());
     let attempt_cancel = crate::oracle::bindings::bindings_for_task(&context)
         .ok()
@@ -544,7 +606,10 @@ async fn execute_distinct_riders_scan(
     if let Some(tk) = effective_top_k
         && tk.limit == 0
     {
-        return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+            None,
+        ));
     }
 
     let scheduler = Arc::new(MorselScheduler::new(effective_fsc, target_partitions));
@@ -558,16 +623,16 @@ async fn execute_distinct_riders_scan(
         }
     }
 
-    let raw_batch = if total_files == 0 || seeded_workers.is_empty() {
+    let (raw_batch, mut output_res) = if total_files == 0 || seeded_workers.is_empty() {
         let empty_agg = FusedDistinctAggregator::new(
             spec.distinct_spec.clone(),
             Arc::clone(&pool),
             diag_rider_rows,
         );
         if merge_mode.is_partial() {
-            empty_agg.finish_partial_batch()?
+            empty_agg.finish_partial_batch_with_reservation()?
         } else {
-            empty_agg.finish_final()?
+            empty_agg.finish_final_with_reservation()?
         }
     } else {
         let needed_cols: Arc<Vec<usize>> = Arc::new(collect_needed_columns(&spec.distinct_spec));
@@ -624,6 +689,7 @@ async fn execute_distinct_riders_scan(
                 scratch_res.sync_exact(scratch_bytes)?;
                 let mut col_scratches: Vec<ColTileScratch> =
                     needed_w.iter().map(|_| ColTileScratch::default()).collect();
+                let mut tile_cols = TileColsScratch::with_capacity(spec_w.raw_schema.fields().len());
                 let mut ctx = sess_w.create_execution_ctx();
 
                 #[cfg(test)]
@@ -680,6 +746,7 @@ async fn execute_distinct_riders_scan(
                                 &spec_w.raw_schema,
                                 &needed_w,
                                 &mut col_scratches,
+                                &mut tile_cols,
                                 &mut scratch_res,
                                 &mut aggregator,
                                 &mut ctx,
@@ -697,6 +764,7 @@ async fn execute_distinct_riders_scan(
                     probe.leave();
                 }
 
+                drop(tile_cols);
                 drop(col_scratches);
                 drop(scratch_res);
                 scan_res?;
@@ -710,8 +778,7 @@ async fn execute_distinct_riders_scan(
                 biased;
                 () = token.cancelled() => {
                     invocation_cancel.cancel();
-                    join_set.abort_all();
-                    while join_set.join_next().await.is_some() {}
+                    abort_and_drain_join_set(&mut join_set).await;
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
                 res = join_set.join_next() => res,
@@ -722,14 +789,12 @@ async fn execute_distinct_riders_scan(
                 Ok(Ok(agg)) => workers.push(agg),
                 Ok(Err(err)) => {
                     invocation_cancel.cancel();
-                    join_set.abort_all();
-                    while join_set.join_next().await.is_some() {}
+                    abort_and_drain_join_set(&mut join_set).await;
                     return Err(err);
                 }
                 Err(join_err) => {
                     invocation_cancel.cancel();
-                    join_set.abort_all();
-                    while join_set.join_next().await.is_some() {}
+                    abort_and_drain_join_set(&mut join_set).await;
                     return Err(DataFusionError::Execution(format!(
                         "FusedDistinctRidersExec worker task failed: {join_err}"
                     )));
@@ -754,7 +819,9 @@ async fn execute_distinct_riders_scan(
         && !spec.distinct_spec.output_mode.is_partial()
         && !effective_top_k.is_some_and(|tk| tk.limit == 0 || tk.offset >= 1)
     {
-        return emit_empty_global_distinct_batch(&spec);
+        let batch = emit_empty_global_distinct_batch(&spec)?;
+        output_res.sync_exact(batch.get_array_memory_size())?;
+        return Ok((batch, Some(output_res)));
     }
 
     let mut ordered_cols: Vec<ArrayRef> = Vec::with_capacity(spec.output_col_remap.len());
@@ -768,8 +835,10 @@ async fn execute_distinct_riders_scan(
         ordered_cols.push(Arc::clone(col));
     }
 
-    RecordBatch::try_new(Arc::clone(&spec.output_schema), ordered_cols)
-        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    let out_batch = RecordBatch::try_new(Arc::clone(&spec.output_schema), ordered_cols)
+        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+    output_res.sync_exact(out_batch.get_array_memory_size())?;
+    Ok((out_batch, Some(output_res)))
 }
 
 /// Emits the SQL-standard single-row result for a global (zero-group-key)
@@ -871,6 +940,92 @@ impl ColTileScratch {
             bytes = bytes.saturating_add(arr.get_array_memory_size());
         }
         bytes
+    }
+}
+
+/// Reusable lane storage for `<= 1,024`-row decoded [`TileColumn`] slices,
+/// allocated once per worker outside the tile loop so every tile decodes
+/// with zero per-tile `Vec<Option<TileColumn>>` heap allocation.
+struct TileColsScratch {
+    /// Empty backing allocation recycled across tile lifetimes via
+    /// `std::vec::IntoIter` in-place collection.
+    storage: Vec<Option<TileColumn<'static>>>,
+    /// Number of tile iterations served (tests only).
+    #[cfg(test)]
+    reuses: usize,
+    /// Number of times the backing heap pointer changed after initial sizing
+    /// (tests only; must remain 0).
+    #[cfg(test)]
+    reallocs: usize,
+}
+
+impl TileColsScratch {
+    /// Allocates reusable tile-lane storage sized for `num_raw_cols` columns.
+    #[must_use]
+    fn with_capacity(num_raw_cols: usize) -> Self {
+        Self {
+            storage: Vec::with_capacity(num_raw_cols),
+            #[cfg(test)]
+            reuses: 0,
+            #[cfg(test)]
+            reallocs: 0,
+        }
+    }
+
+    /// Borrows a zero-allocation `num_raw_cols`-element lane slice initialized
+    /// to `None` for the duration of one tile, then clears and recycles the
+    /// backing allocation in place without freeing it.
+    fn with_lanes<'a, R>(
+        &mut self,
+        num_raw_cols: usize,
+        f: impl FnOnce(&mut [Option<TileColumn<'a>>]) -> R,
+    ) -> R {
+        #[cfg(test)]
+        let (ptr_before, cap_before) = (self.storage.as_ptr(), self.storage.capacity());
+
+        let empty = std::mem::take(&mut self.storage);
+        debug_assert!(empty.is_empty());
+        let mut lanes: Vec<Option<TileColumn<'a>>> = empty.into_iter().map(|_| None).collect();
+        lanes.resize_with(num_raw_cols, || None);
+
+        #[cfg(test)]
+        {
+            self.reuses = self.reuses.saturating_add(1);
+            if cap_before >= num_raw_cols
+                && (lanes.as_ptr().addr() != ptr_before.addr() || lanes.capacity() != cap_before)
+            {
+                self.reallocs = self.reallocs.saturating_add(1);
+            }
+        }
+
+        let res = f(&mut lanes);
+        lanes.clear();
+        self.storage = lanes.into_iter().map(|_| None).collect();
+        res
+    }
+
+    /// Returns the raw backing pointer of the recycled lane buffer (tests only).
+    #[cfg(test)]
+    fn as_ptr(&self) -> *const Option<TileColumn<'static>> {
+        self.storage.as_ptr()
+    }
+
+    /// Returns the retained capacity of the recycled lane buffer (tests only).
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.storage.capacity()
+    }
+
+    /// Returns the number of tile iterations served (tests only).
+    #[cfg(test)]
+    const fn reuses(&self) -> usize {
+        self.reuses
+    }
+
+    /// Returns the number of unexpected backing reallocations observed (tests only).
+    #[cfg(test)]
+    const fn reallocs(&self) -> usize {
+        self.reallocs
     }
 }
 
@@ -1232,16 +1387,180 @@ fn slice_validity(validity: &Validity, start: usize, len: usize) -> DataFusionRe
     }
 }
 
+/// Peels any outer [`Slice`] wrappers from `array`, returning a reference to
+/// the underlying encoded array.
+fn peel_slices(mut array: &VortexArrayRef) -> &VortexArrayRef {
+    while let Some(sliced) = array.as_opt::<Slice>() {
+        array = sliced.child();
+    }
+    array
+}
+
+/// Estimates auxiliary heap bytes materialized when preparing a [`BitPacked`]
+/// array (per-block bit-width metadata, transient decoded block offsets and
+/// widened `Buffer<u64>` held simultaneously during preparation, plus
+/// host-materialized patch indices and values when patches are present).
+fn estimate_bitpacked_aux_bytes<T: FastLanesChunkUnpack>(
+    bp: &vortex::array::ArrayView<'_, BitPacked>,
+) -> usize {
+    let num_chunks = bp.len().div_ceil(FL_CHUNK_SIZE);
+    let mut bytes = num_chunks
+        .saturating_add(1)
+        .saturating_mul(2 * size_of::<u64>())
+        .saturating_add(num_chunks);
+    if let Some(patches) = bp.patches() {
+        let idx_width = match patches.indices().dtype() {
+            DType::Primitive(ptype, _) => ptype.byte_width(),
+            _ => size_of::<u64>(),
+        };
+        let patch_indices_bytes = patches.indices().len().saturating_mul(idx_width);
+        let patch_values_bytes = patches.values().len().saturating_mul(size_of::<T>());
+        bytes = bytes
+            .saturating_add(patch_indices_bytes)
+            .saturating_add(patch_values_bytes);
+    }
+    bytes
+}
+
+/// Estimates the auxiliary heap bytes materialized by
+/// [`PreparedPrimitive::try_new`] for `array` and `ancestor` (descriptor
+/// struct, validity bitmasks including conjunction peak, per-block
+/// bit-width/offset metadata, materialized patch children, blocked FoR
+/// references, and RLE run values/offsets/indices) so they are pre-admitted
+/// against [`FusedReservation`] BEFORE preparation allocates them.
+fn prepared_aux_bytes<T: FastLanesChunkUnpack>(
+    array: &VortexArrayRef,
+    ancestor: &Validity,
+) -> usize {
+    let len = array.len();
+    let mask_bytes = len.div_ceil(8);
+    let ancestor_mixed = !matches!(ancestor, Validity::NonNullable | Validity::AllValid);
+    let array_nullable = array.dtype().is_nullable();
+    let mut bytes = size_of::<PreparedPrimitive<T>>();
+    if ancestor_mixed {
+        bytes = bytes.saturating_add(mask_bytes);
+    }
+    if array_nullable {
+        bytes = bytes.saturating_add(mask_bytes);
+    }
+    if ancestor_mixed && array_nullable {
+        bytes = bytes.saturating_add(mask_bytes);
+    }
+
+    let inner = peel_slices(array);
+    if let Some(bp) = inner.as_opt::<BitPacked>() {
+        bytes = bytes.saturating_add(estimate_bitpacked_aux_bytes::<T>(&bp));
+    } else if let Some(for_arr) = inner.as_opt::<FoR>() {
+        if let FoRReferences::Blocked(refs_arr) = for_arr.references() {
+            bytes = bytes.saturating_add(refs_arr.len().saturating_mul(size_of::<T>()));
+        }
+        let encoded = peel_slices(for_arr.encoded());
+        if let Some(bp) = encoded.as_opt::<BitPacked>() {
+            bytes = bytes.saturating_add(estimate_bitpacked_aux_bytes::<T>(&bp));
+        }
+    } else if let Some(rle) = inner.as_opt::<RLE>() {
+        let values_bytes = rle.values().len().saturating_mul(size_of::<T>());
+        let raw_offset_width = match rle.values_idx_offsets().dtype() {
+            DType::Primitive(ptype, _) => ptype.byte_width(),
+            _ => size_of::<u64>(),
+        };
+        let offsets_bytes = rle
+            .values_idx_offsets()
+            .len()
+            .saturating_mul(size_of::<u64>().saturating_add(raw_offset_width));
+        let indices_raw = peel_slices(rle.indices());
+        let indices_bytes = if let Some(bp) = indices_raw.as_opt::<BitPacked>()
+            && bp.offset() == 0
+            && bp.patches().is_none()
+            && bp.packed().is_on_host()
+            && matches!(bp.dtype().as_ptype(), PType::U8 | PType::U16)
+        {
+            let idx_chunks = bp.len().div_ceil(FL_CHUNK_SIZE);
+            idx_chunks
+                .saturating_add(1)
+                .saturating_mul(2 * size_of::<u64>())
+                .saturating_add(idx_chunks)
+        } else {
+            let idx_width = match indices_raw.dtype() {
+                DType::Primitive(ptype, _) => ptype.byte_width(),
+                _ => size_of::<u16>(),
+            };
+            indices_raw.len().saturating_mul(idx_width)
+        };
+        let indices_validity_bytes = if indices_raw.dtype().is_nullable() {
+            indices_raw.len().div_ceil(8)
+        } else {
+            0
+        };
+        bytes = bytes
+            .saturating_add(values_bytes)
+            .saturating_add(offsets_bytes)
+            .saturating_add(indices_bytes)
+            .saturating_add(indices_validity_bytes);
+    }
+    bytes
+}
+
+/// Pre-admits [`prepared_aux_bytes`] against `scratch_res` via
+/// [`reserve_high_water`] BEFORE calling [`PreparedPrimitive::try_new`], and
+/// accumulates retained auxiliary bytes into `prepared_aux_total` when
+/// preparation succeeds.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if admitting the auxiliary
+/// preparation buffers exceeds the query memory pool, or
+/// [`DataFusionError::External`] if Vortex preparation fails.
+fn try_prepare_primitive_admitted<T: FastLanesChunkUnpack>(
+    span: &VortexArrayRef,
+    ancestor: &Validity,
+    live_base_bytes: usize,
+    prepared_aux_total: &mut usize,
+    scratch_res: &mut FusedReservation,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<PreparedPrimitive<T>>> {
+    let aux = prepared_aux_bytes::<T>(span, ancestor);
+    let needed = live_base_bytes
+        .saturating_add(*prepared_aux_total)
+        .saturating_add(aux)
+        .max(MIN_SCRATCH_RESERVATION_BYTES);
+    reserve_high_water(scratch_res, needed)?;
+    let prepared =
+        PreparedPrimitive::<T>::try_new(span.clone(), std::slice::from_ref(ancestor), ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if prepared.is_some() {
+        *prepared_aux_total = prepared_aux_total.saturating_add(aux);
+    }
+    Ok(prepared)
+}
+
 /// Prepares one column span from `struct_arr` using [`PreparedPrimitive`] for
 /// integer/temporal columns, [`extract_retained_flat_dict`] +
 /// [`PreparedPrimitive`] codes for dictionary-encoded string/binary columns,
 /// and generic Arrow fallback only for unsupported encodings.
+///
+/// Pre-admits [`prepared_aux_bytes`] against `scratch_res` via
+/// [`reserve_high_water`] BEFORE [`PreparedPrimitive::try_new`] allocates any
+/// auxiliary buffers.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if pre-admitting
+/// preparation buffers exceeds the query memory pool, or
+/// [`DataFusionError::External`] if Vortex slicing or preparation fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal span preparation helper passing field array, slice bounds, ancestor validity, target field, live scratch accounting, reservation, and execution context"
+)]
 fn prepare_column_span(
     field_arr: &VortexArrayRef,
     base_off: usize,
     base_len: usize,
     ancestor: &Validity,
     target_field: &arrow::datatypes::Field,
+    live_base_bytes: usize,
+    prepared_aux_total: &mut usize,
+    scratch_res: &mut FusedReservation,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<PreparedDistinctCol> {
     let mut peeled = Vec::new();
@@ -1250,7 +1569,6 @@ fn prepare_column_span(
     if peeled.len() == 1 {
         let (leaf, leaf_off, leaf_len) = peeled.pop().expect("len checked to be 1");
         let unwrapped = unwrap_shared(leaf);
-        let ancestors = std::slice::from_ref(ancestor);
 
         // 1. Dictionary-encoded string/binary column via Journey 3 retained
         //    FlatDict + Journey 2 prepared code tiles.
@@ -1268,13 +1586,14 @@ fn prepare_column_span(
                 if let DType::Primitive(ptype, _) = codes_span.dtype() {
                     match ptype {
                         PType::U32 => {
-                            if let Some(codes) = PreparedPrimitive::<u32>::try_new(
-                                codes_span.clone(),
-                                ancestors,
+                            if let Some(codes) = try_prepare_primitive_admitted::<u32>(
+                                &codes_span,
+                                ancestor,
+                                live_base_bytes,
+                                prepared_aux_total,
+                                scratch_res,
                                 ctx,
-                            )
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?
-                            {
+                            )? {
                                 return Ok(PreparedDistinctCol::DictFlatU32 {
                                     dict: retained,
                                     codes,
@@ -1282,13 +1601,14 @@ fn prepare_column_span(
                             }
                         }
                         PType::U16 => {
-                            if let Some(codes) = PreparedPrimitive::<u16>::try_new(
-                                codes_span.clone(),
-                                ancestors,
+                            if let Some(codes) = try_prepare_primitive_admitted::<u16>(
+                                &codes_span,
+                                ancestor,
+                                live_base_bytes,
+                                prepared_aux_total,
+                                scratch_res,
                                 ctx,
-                            )
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?
-                            {
+                            )? {
                                 return Ok(PreparedDistinctCol::DictFlatU16 {
                                     dict: retained,
                                     codes,
@@ -1296,10 +1616,14 @@ fn prepare_column_span(
                             }
                         }
                         PType::U8 => {
-                            if let Some(codes) =
-                                PreparedPrimitive::<u8>::try_new(codes_span.clone(), ancestors, ctx)
-                                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-                            {
+                            if let Some(codes) = try_prepare_primitive_admitted::<u8>(
+                                &codes_span,
+                                ancestor,
+                                live_base_bytes,
+                                prepared_aux_total,
+                                scratch_res,
+                                ctx,
+                            )? {
                                 return Ok(PreparedDistinctCol::DictFlatU8 {
                                     dict: retained,
                                     codes,
@@ -1322,69 +1646,100 @@ fn prepare_column_span(
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
         };
         if let DType::Primitive(ptype, _) = prim_span.dtype() {
-            let map_err = |e: vortex::error::VortexError| DataFusionError::External(Box::new(e));
             match ptype {
                 PType::I8 => {
-                    if let Some(p) =
-                        PreparedPrimitive::<i8>::try_new(prim_span.clone(), ancestors, ctx)
-                            .map_err(map_err)?
-                    {
+                    if let Some(p) = try_prepare_primitive_admitted::<i8>(
+                        &prim_span,
+                        ancestor,
+                        live_base_bytes,
+                        prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                    )? {
                         return Ok(PreparedDistinctCol::I8(p));
                     }
                 }
                 PType::I16 => {
-                    if let Some(p) =
-                        PreparedPrimitive::<i16>::try_new(prim_span.clone(), ancestors, ctx)
-                            .map_err(map_err)?
-                    {
+                    if let Some(p) = try_prepare_primitive_admitted::<i16>(
+                        &prim_span,
+                        ancestor,
+                        live_base_bytes,
+                        prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                    )? {
                         return Ok(PreparedDistinctCol::I16(p));
                     }
                 }
                 PType::I32 => {
-                    if let Some(p) =
-                        PreparedPrimitive::<i32>::try_new(prim_span.clone(), ancestors, ctx)
-                            .map_err(map_err)?
-                    {
+                    if let Some(p) = try_prepare_primitive_admitted::<i32>(
+                        &prim_span,
+                        ancestor,
+                        live_base_bytes,
+                        prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                    )? {
                         return Ok(PreparedDistinctCol::I32(p));
                     }
                 }
                 PType::I64 => {
-                    if let Some(p) =
-                        PreparedPrimitive::<i64>::try_new(prim_span.clone(), ancestors, ctx)
-                            .map_err(map_err)?
-                    {
+                    if let Some(p) = try_prepare_primitive_admitted::<i64>(
+                        &prim_span,
+                        ancestor,
+                        live_base_bytes,
+                        prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                    )? {
                         return Ok(PreparedDistinctCol::I64(p));
                     }
                 }
                 PType::U8 => {
-                    if let Some(p) =
-                        PreparedPrimitive::<u8>::try_new(prim_span.clone(), ancestors, ctx)
-                            .map_err(map_err)?
-                    {
+                    if let Some(p) = try_prepare_primitive_admitted::<u8>(
+                        &prim_span,
+                        ancestor,
+                        live_base_bytes,
+                        prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                    )? {
                         return Ok(PreparedDistinctCol::U8(p));
                     }
                 }
                 PType::U16 => {
-                    if let Some(p) =
-                        PreparedPrimitive::<u16>::try_new(prim_span.clone(), ancestors, ctx)
-                            .map_err(map_err)?
-                    {
+                    if let Some(p) = try_prepare_primitive_admitted::<u16>(
+                        &prim_span,
+                        ancestor,
+                        live_base_bytes,
+                        prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                    )? {
                         return Ok(PreparedDistinctCol::U16(p));
                     }
                 }
                 PType::U32 => {
-                    if let Some(p) =
-                        PreparedPrimitive::<u32>::try_new(prim_span.clone(), ancestors, ctx)
-                            .map_err(map_err)?
-                    {
+                    if let Some(p) = try_prepare_primitive_admitted::<u32>(
+                        &prim_span,
+                        ancestor,
+                        live_base_bytes,
+                        prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                    )? {
                         return Ok(PreparedDistinctCol::U32(p));
                     }
                 }
                 PType::U64 => {
-                    if let Some(p) =
-                        PreparedPrimitive::<u64>::try_new(prim_span.clone(), ancestors, ctx)
-                            .map_err(map_err)?
-                    {
+                    if let Some(p) = try_prepare_primitive_admitted::<u64>(
+                        &prim_span,
+                        ancestor,
+                        live_base_bytes,
+                        prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                    )? {
                         return Ok(PreparedDistinctCol::U64(p));
                     }
                 }
@@ -1435,6 +1790,7 @@ fn consume_distinct_scan_batch(
     raw_schema: &SchemaRef,
     needed_cols: &[usize],
     col_scratches: &mut [ColTileScratch],
+    tile_cols: &mut TileColsScratch,
     scratch_res: &mut FusedReservation,
     aggregator: &mut FusedDistinctAggregator,
     ctx: &mut ExecutionCtx,
@@ -1455,6 +1811,7 @@ fn consume_distinct_scan_batch(
                 return Ok(());
             }
             let num_raw_cols = raw_schema.fields().len();
+            let initial_scratch_floor = estimate_tile_scratch_bytes(needed_cols, raw_schema);
             let mut outer_spans = Vec::new();
             peel_chunked_and_slice(&chunk, 0, chunk.len(), &mut outer_spans);
 
@@ -1478,6 +1835,12 @@ fn consume_distinct_scan_batch(
                     slice_validity(&struct_validity, base_off, base_len)?
                 };
 
+                let base_scratch = col_scratches
+                    .iter()
+                    .map(ColTileScratch::allocated_bytes)
+                    .sum::<usize>()
+                    .max(initial_scratch_floor);
+                let mut prepared_aux_total = 0usize;
                 let mut prepared_cols = Vec::with_capacity(needed_cols.len());
                 let mut any_arrow_fallback = false;
                 for &col_idx in needed_cols {
@@ -1487,6 +1850,9 @@ fn consume_distinct_scan_batch(
                         base_len,
                         &base_ancestor,
                         raw_schema.field(col_idx),
+                        base_scratch,
+                        &mut prepared_aux_total,
+                        scratch_res,
                         ctx,
                     )?;
                     if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
@@ -1502,12 +1868,10 @@ fn consume_distinct_scan_batch(
                         0
                     };
                 if ancestor_mask_bytes > 0 {
-                    let base_scratch: usize = col_scratches
-                        .iter()
-                        .map(ColTileScratch::allocated_bytes)
-                        .sum();
-                    scratch_res.sync_exact(
+                    reserve_high_water(
+                        scratch_res,
                         base_scratch
+                            .saturating_add(prepared_aux_total)
                             .saturating_add(ancestor_mask_bytes)
                             .max(MIN_SCRATCH_RESERVATION_BYTES),
                     )?;
@@ -1539,33 +1903,34 @@ fn consume_distinct_scan_batch(
                     };
                     let chunk_end = chunk_start + chunk_len;
                     if any_arrow_fallback {
-                        let pre_chunk_scratch: usize = col_scratches
+                        let pre_chunk_scratch = col_scratches
                             .iter()
                             .map(ColTileScratch::allocated_bytes)
-                            .sum();
+                            .sum::<usize>()
+                            .max(initial_scratch_floor);
                         let est_fallback_bytes: usize = prepared_cols
                             .iter()
                             .map(|(_, prep)| prep.estimate_fallback_tile_bytes(chunk_len))
                             .sum();
                         let pre_admit_bytes = pre_chunk_scratch
+                            .saturating_add(prepared_aux_total)
                             .saturating_add(est_fallback_bytes)
                             .saturating_add(ancestor_mask_bytes)
                             .max(MIN_SCRATCH_RESERVATION_BYTES);
-                        if pre_admit_bytes > scratch_res.reserved() {
-                            scratch_res.sync_exact(pre_admit_bytes)?;
-                        }
+                        reserve_high_water(scratch_res, pre_admit_bytes)?;
                         for ((_, prep), scratch) in
                             prepared_cols.iter().zip(col_scratches.iter_mut())
                         {
                             prep.materialize_fallback_chunk(chunk_start, chunk_len, scratch, ctx)?;
                         }
-                        let post_chunk_scratch: usize = col_scratches
+                        let post_chunk_scratch = col_scratches
                             .iter()
                             .map(ColTileScratch::allocated_bytes)
                             .sum::<usize>()
+                            .saturating_add(prepared_aux_total)
                             .saturating_add(ancestor_mask_bytes)
                             .max(MIN_SCRATCH_RESERVATION_BYTES);
-                        scratch_res.sync_exact(post_chunk_scratch)?;
+                        reserve_high_water(scratch_res, post_chunk_scratch)?;
                     }
 
                     let mut tile_start = chunk_start;
@@ -1574,9 +1939,7 @@ fn consume_distinct_scan_batch(
                             return Err(DataFusionError::Execution("query cancelled".to_owned()));
                         }
                         let tile_len = (chunk_end - tile_start).min(FL_CHUNK_SIZE);
-                        {
-                            let mut tile_cols: Vec<Option<TileColumn<'_>>> =
-                                (0..num_raw_cols).map(|_| None).collect();
+                        tile_cols.with_lanes(num_raw_cols, |lanes| -> DataFusionResult<()> {
                             for ((col_idx, prep), scratch) in
                                 prepared_cols.iter().zip(col_scratches.iter_mut())
                             {
@@ -1587,10 +1950,10 @@ fn consume_distinct_scan_batch(
                                     scratch,
                                     ancestor_mask.as_ref(),
                                 )?;
-                                tile_cols[*col_idx] = Some(tc);
+                                lanes[*col_idx] = Some(tc);
                             }
-                            aggregator.ingest_tile(tile_len, &tile_cols)?;
-                        }
+                            aggregator.ingest_tile(tile_len, lanes)
+                        })?;
                         tile_start += tile_len;
                     }
 
@@ -1601,13 +1964,6 @@ fn consume_distinct_scan_batch(
                     }
                     chunk_start = chunk_end;
                 }
-
-                let actual_scratch_bytes: usize = col_scratches
-                    .iter()
-                    .map(ColTileScratch::allocated_bytes)
-                    .sum::<usize>()
-                    .max(MIN_SCRATCH_RESERVATION_BYTES);
-                scratch_res.sync_exact(actual_scratch_bytes)?;
             }
             Ok(())
         }
@@ -1645,8 +2001,8 @@ mod tests {
 
     use super::{
         ColTileScratch, FusedDistinctRidersExec, ParallelScanProbe, PreparedDistinctCol,
-        collect_needed_columns, consume_distinct_scan_batch, estimate_tile_scratch_bytes,
-        prepare_column_span,
+        TileColsScratch, collect_needed_columns, consume_distinct_scan_batch,
+        estimate_tile_scratch_bytes, prepare_column_span,
     };
 
     #[test]
@@ -1711,12 +2067,17 @@ mod tests {
 
         // Confirm prepare_column_span uses DictFlatU32 and PreparedPrimitive<i64>/<i32>
         // (NOT Arrow fallback!).
+        let mut prep_res = FusedReservation::new("test_prep_check", &pool);
+        let mut prep_aux = 0usize;
         let p_grp = prepare_column_span(
             struct_arr.unmasked_field(0),
             0,
             n,
             &struct_validity,
             raw_schema.field(0),
+            0,
+            &mut prep_aux,
+            &mut prep_res,
             &mut ctx,
         )
         .expect("prepare grp");
@@ -1730,6 +2091,9 @@ mod tests {
             n,
             &struct_validity,
             raw_schema.field(1),
+            0,
+            &mut prep_aux,
+            &mut prep_res,
             &mut ctx,
         )
         .expect("prepare k");
@@ -1743,6 +2107,9 @@ mod tests {
             n,
             &struct_validity,
             raw_schema.field(2),
+            0,
+            &mut prep_aux,
+            &mut prep_res,
             &mut ctx,
         )
         .expect("prepare v");
@@ -1750,6 +2117,10 @@ mod tests {
             matches!(p_v, PreparedDistinctCol::I32(_)),
             "i32 column must use PreparedPrimitive<i32>"
         );
+        drop(p_grp);
+        drop(p_k);
+        drop(p_v);
+        drop(prep_res);
 
         let spec = FusedDistinctSpec {
             group_col: Some((0, DataType::Utf8)),
@@ -1784,6 +2155,7 @@ mod tests {
             .iter()
             .map(|_| ColTileScratch::default())
             .collect();
+        let mut tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
 
         let mut agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
         consume_distinct_scan_batch(
@@ -1791,12 +2163,14 @@ mod tests {
             &raw_schema,
             &needed_cols,
             &mut col_scratches,
+            &mut tile_cols,
             &mut scratch_res,
             &mut agg,
             &mut ctx,
             None,
         )
         .expect("consume vortex scan batch");
+        drop(tile_cols);
         drop(col_scratches);
         drop(scratch_res);
 
@@ -2933,6 +3307,410 @@ mod tests {
             tight_pool.reserved(),
             0,
             "live OOM must settle all reservations to 0"
+        );
+    }
+
+    /// Proves:
+    /// 1. [`TileColsScratch`] performs ZERO per-tile `Vec<Option<TileColumn>>`
+    ///    heap allocations across a multi-tile span (`reallocs() == 0` and
+    ///    identical backing pointer/capacity across all 1,024-row tiles).
+    /// 2. Compressed [`vortex::encodings::fastlanes::BitPacked`] preparation
+    ///    pre-admits `prepared_aux_bytes` BEFORE `PreparedPrimitive::try_new`
+    ///    allocates, failing cleanly with `ResourcesExhausted` at a tight
+    ///    preparation boundary and settling `pool.reserved() == 0`.
+    /// 3. High-water scratch reservation stays monotonically non-decreasing
+    ///    across repeated spans (zero per-span shrink+regrow thrash).
+    #[test]
+    fn zero_per_tile_alloc_and_compressed_preparation_boundary_oom() {
+        use datafusion::error::DataFusionError;
+        use vortex::encodings::fastlanes::bitpack_compress::bitpack_encode;
+
+        use crate::oracle::fused::test_support::PeakTrackingPool;
+
+        let vx_session = VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+
+        // 65,536 rows = 64 tiles of 1,024 rows, BitPacked compressed with mixed
+        // ancestor validity so `prepared_aux_bytes` is non-trivial (~25 KiB+).
+        let n = 65_536usize;
+        let grp_vals: Vec<i32> = (0..n)
+            .map(|i| i32::try_from(i % 8).expect("fits"))
+            .collect();
+        let uid_vals: Vec<i64> = (0..n)
+            .map(|i| i64::try_from(i % 32).expect("fits"))
+            .collect();
+        let grp_prim = PrimitiveArray::new(Buffer::from_iter(grp_vals), Validity::NonNullable);
+        let uid_prim = PrimitiveArray::new(Buffer::from_iter(uid_vals), Validity::NonNullable);
+        let grp_bp = bitpack_encode(&grp_prim, 4, None, &mut ctx)
+            .expect("bitpack grp")
+            .into_array();
+        let uid_bp = bitpack_encode(&uid_prim, 6, None, &mut ctx)
+            .expect("bitpack uid")
+            .into_array();
+
+        let struct_valid: Vec<bool> = (0..n).map(|i| i % 16 != 0).collect();
+        let struct_validity = Validity::from_iter(struct_valid);
+        let struct_arr = VortexStructArray::try_new(
+            FieldNames::from(["grp", "uid"]),
+            vec![grp_bp, uid_bp],
+            n,
+            struct_validity,
+        )
+        .expect("vortex struct")
+        .into_array();
+
+        let raw_schema = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Int32, true),
+            Field::new("uid", DataType::Int64, true),
+        ]));
+        let spec = FusedDistinctSpec {
+            group_col: Some((0, DataType::Int32)),
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                data_type: DataType::Int64,
+                val_kind: DistinctValKind::I64,
+            }],
+            riders: vec![RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            }],
+            output_mode: AggregateOutputMode::Single,
+        };
+        let needed_cols = collect_needed_columns(&spec);
+        let initial_scratch = estimate_tile_scratch_bytes(&needed_cols, &raw_schema);
+
+        // --- Part 1: Zero per-tile Vec<Option<TileColumn>> allocation + high-water ---
+        let tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            32 * 1024 * 1024,
+        ))));
+        let pool: Arc<dyn MemoryPool> = tracker.clone();
+        let mut scratch_res = FusedReservation::new("test_zero_alloc_scratch", &pool);
+        scratch_res
+            .sync_exact(initial_scratch)
+            .expect("initial scratch");
+        let mut col_scratches: Vec<ColTileScratch> = needed_cols
+            .iter()
+            .map(|_| ColTileScratch::default())
+            .collect();
+        let mut tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
+        let ptr_before = tile_cols.as_ptr();
+        let cap_before = tile_cols.capacity();
+
+        let mut agg = FusedDistinctAggregator::new(spec.clone(), Arc::clone(&pool), None);
+        consume_distinct_scan_batch(
+            VortexScanBatch::Vortex(struct_arr.clone()),
+            &raw_schema,
+            &needed_cols,
+            &mut col_scratches,
+            &mut tile_cols,
+            &mut scratch_res,
+            &mut agg,
+            &mut ctx,
+            None,
+        )
+        .expect("consume compressed span 1");
+
+        assert_eq!(tile_cols.reuses(), 64, "must serve all 64 1,024-row tiles");
+        assert_eq!(
+            tile_cols.reallocs(),
+            0,
+            "tile_cols must perform ZERO per-tile heap reallocations"
+        );
+        assert_eq!(tile_cols.as_ptr(), ptr_before);
+        assert_eq!(tile_cols.capacity(), cap_before);
+
+        // High-water reservation must exceed `initial_scratch` because
+        // `prepared_aux_bytes` was pre-admitted for the compressed BitPacked spans,
+        // and must NOT shrink after span 1 completes.
+        let high_water_after_span1 = scratch_res.reserved();
+        assert!(
+            high_water_after_span1 > initial_scratch,
+            "compressed preparation must pre-admit prepared_aux_bytes above initial_scratch ({high_water_after_span1} <= {initial_scratch})"
+        );
+
+        // Consuming a second identical span must preserve high-water without shrink+regrow.
+        consume_distinct_scan_batch(
+            VortexScanBatch::Vortex(struct_arr.clone()),
+            &raw_schema,
+            &needed_cols,
+            &mut col_scratches,
+            &mut tile_cols,
+            &mut scratch_res,
+            &mut agg,
+            &mut ctx,
+            None,
+        )
+        .expect("consume compressed span 2");
+        assert_eq!(tile_cols.reuses(), 128);
+        assert_eq!(tile_cols.reallocs(), 0);
+        assert_eq!(
+            scratch_res.reserved(),
+            high_water_after_span1,
+            "high-water scratch reservation must not shrink or thrash across spans"
+        );
+
+        drop(tile_cols);
+        drop(col_scratches);
+        drop(scratch_res);
+        let out = agg.finish_final().expect("finish");
+        assert_eq!(out.num_rows(), 9, "8 valid groups + 1 ancestor-NULL group");
+        assert_eq!(pool.reserved(), 0);
+
+        // --- Part 2: Compressed-preparation boundary-OOM ---
+        // Budget admits `initial_scratch + 64 B` (so worker startup succeeds) but
+        // rejects `initial_scratch + prepared_aux_bytes` BEFORE `PreparedPrimitive::try_new`.
+        let tight_limit = initial_scratch + 64;
+        assert!(
+            tight_limit < high_water_after_span1,
+            "tight_limit {tight_limit} must lie strictly below prepared high-water {high_water_after_span1}"
+        );
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_limit));
+        let mut tight_scratch_res = FusedReservation::new("test_tight_prep", &tight_pool);
+        tight_scratch_res
+            .sync_exact(initial_scratch)
+            .expect("initial scratch fits in tight pool");
+        let mut tight_col_scratches: Vec<ColTileScratch> = needed_cols
+            .iter()
+            .map(|_| ColTileScratch::default())
+            .collect();
+        let mut tight_tile_cols = TileColsScratch::with_capacity(raw_schema.fields().len());
+        let mut tight_agg = FusedDistinctAggregator::new(spec, Arc::clone(&tight_pool), None);
+
+        let err = consume_distinct_scan_batch(
+            VortexScanBatch::Vortex(struct_arr),
+            &raw_schema,
+            &needed_cols,
+            &mut tight_col_scratches,
+            &mut tight_tile_cols,
+            &mut tight_scratch_res,
+            &mut tight_agg,
+            &mut ctx,
+            None,
+        )
+        .expect_err("compressed preparation exceeding tight pool must return ResourcesExhausted");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted during preparation, got {err:?}"
+        );
+        assert_eq!(
+            tight_tile_cols.reuses(),
+            0,
+            "OOM must fire during preparation BEFORE decoding any tile"
+        );
+        drop(tight_agg);
+        drop(tight_tile_cols);
+        drop(tight_col_scratches);
+        drop(tight_scratch_res);
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "all reservations must settle to 0 after preparation boundary OOM"
+        );
+    }
+
+    /// Proves end-to-end SQL planning activates `try_push_distinct_top_k` for
+    /// `ORDER BY u DESC LIMIT 10`, `ORDER BY u DESC, grp ASC LIMIT 10 OFFSET 2`,
+    /// and a reordering/literal `ProjectionExec` between `AggregateExec` and
+    /// `SortExec`, matches unfused DataFusion identically, AND retains the
+    /// emitted output batch's [`FusedReservation`] in the stream state until
+    /// drained or dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_planned_distinct_top_k_projection_and_stream_output_reservation() {
+        use arrow::array::Int32Array;
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::{ExecutionPlan, collect};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use futures_util::StreamExt as _;
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use url::Url;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex_datafusion::VortexFormat;
+
+        use crate::oracle::fused::merge::DistinctTopKOrderBy;
+        use crate::oracle::fused::planner::fuse_vortex_plans;
+
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Int32, false),
+            Field::new("uid", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+
+        // Write 2 Vortex files covering 60 groups with varying distinct counts.
+        for file_idx in 0..2usize {
+            let mut grps = Vec::new();
+            let mut uids = Vec::new();
+            let mut vals = Vec::new();
+            for g in (file_idx * 30)..((file_idx + 1) * 30) {
+                let uniq = (g % 19) + 1;
+                for u in 0..uniq {
+                    grps.push(i32::try_from(g).expect("fits"));
+                    uids.push(i64::try_from(u).expect("fits"));
+                    vals.push(i64::try_from((g % 7) + 1).expect("fits"));
+                }
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(grps)) as ArrayRef,
+                    Arc::new(Int64Array::from(uids)) as ArrayRef,
+                    Arc::new(Int64Array::from(vals)) as ArrayRef,
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = ObjPath::from(format!("sql_topk/part-{file_idx}.vortex"));
+            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+                .await
+                .expect("writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown");
+        }
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("rt");
+        rt.register_object_store(
+            &Url::parse("memory://sql-topk/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx =
+            SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), rt);
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(
+                    ListingTableUrl::parse("memory://sql-topk/sql_topk/").expect("url"),
+                )
+                .with_listing_options(
+                    ListingOptions::new(Arc::new(VortexFormat::new(session)))
+                        .with_file_extension(".vortex"),
+                )
+                .with_schema(schema),
+            )
+            .expect("table"),
+        );
+        ctx.register_table("t", table).expect("register");
+
+        let cases: [(&str, usize, usize); 3] = [
+            (
+                "SELECT grp, COUNT(DISTINCT uid) AS u FROM t GROUP BY grp ORDER BY u DESC, grp ASC LIMIT 10",
+                10,
+                10,
+            ),
+            (
+                "SELECT grp, COUNT(DISTINCT uid) AS u FROM t GROUP BY grp ORDER BY u DESC, grp ASC LIMIT 10 OFFSET 2",
+                12,
+                10,
+            ),
+            (
+                "SELECT COUNT(DISTINCT uid) AS u, grp, 'tag' AS label FROM t GROUP BY grp ORDER BY u DESC, grp ASC LIMIT 10 OFFSET 2",
+                12,
+                10,
+            ),
+        ];
+
+        for (sql, expected_pushed_limit, expected_out_rows) in cases {
+            let base_plan = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("base plan");
+            let fused_plan = fuse_vortex_plans(Arc::clone(&base_plan));
+            let exec = find_fused_distinct(&fused_plan).unwrap_or_else(|| {
+                panic!(
+                    "expected FusedDistinctRidersExec for SQL: {sql}\nplan:\n{}",
+                    datafusion::physical_plan::displayable(fused_plan.as_ref()).indent(true)
+                )
+            });
+            let tk = exec.top_k().unwrap_or_else(|| {
+                panic!(
+                    "expected try_push_distinct_top_k to populate top_k for SQL: {sql}\nplan:\n{}",
+                    datafusion::physical_plan::displayable(fused_plan.as_ref()).indent(true)
+                )
+            });
+            assert_eq!(
+                tk.limit, expected_pushed_limit,
+                "unexpected pushed top_k limit for SQL: {sql}"
+            );
+            assert_eq!(tk.order_by, DistinctTopKOrderBy::DistinctCount(0));
+            assert!(tk.descending);
+
+            let expected = collect(base_plan, ctx.task_ctx())
+                .await
+                .expect("collect unfused");
+            let actual = collect(fused_plan, ctx.task_ctx())
+                .await
+                .expect("collect fused");
+            let actual_rows: usize = actual.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(actual_rows, expected_out_rows);
+            let exp_fmt = arrow::util::pretty::pretty_format_batches(&expected)
+                .expect("format expected")
+                .to_string();
+            let act_fmt = arrow::util::pretty::pretty_format_batches(&actual)
+                .expect("format actual")
+                .to_string();
+            assert_eq!(act_fmt, exp_fmt, "exact ordered output mismatch for: {sql}");
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // Verify FusedDistinctRidersExec::execute retains its emitted output
+        // batch FusedReservation in the stream state until the stream is
+        // drained/dropped.
+        let plan = ctx
+            .sql("SELECT grp, COUNT(DISTINCT uid) AS u FROM t GROUP BY grp ORDER BY u DESC, grp ASC LIMIT 10")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = fuse_vortex_plans(plan);
+        let exec = find_fused_distinct(&fused).expect("FusedDistinctRidersExec");
+        let mut stream = exec
+            .execute(0, ctx.task_ctx())
+            .expect("execute fused distinct stream");
+        let batch = stream
+            .next()
+            .await
+            .expect("stream yields one batch")
+            .expect("batch ok");
+        assert_eq!(batch.num_rows(), 10);
+        assert!(
+            batch.get_array_memory_size() > 0,
+            "emitted batch must have non-zero Arrow memory size"
+        );
+        assert!(
+            pool.reserved() >= batch.get_array_memory_size(),
+            "stream state must retain emitted output batch FusedReservation until drained/dropped (reserved={}, batch={})",
+            pool.reserved(),
+            batch.get_array_memory_size()
+        );
+        assert!(stream.next().await.is_none());
+        drop(stream);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "dropping/draining stream must settle output FusedReservation to 0"
         );
     }
 }

@@ -45,6 +45,7 @@ use vortex::mask::Mask;
 
 use crate::storage::file_cache::{FlatDict, RetainedFlatDict};
 
+use super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
 pub(crate) use super::merge::DistinctTopKSpec;
 use super::merge::{
     ArenaStr, BYTE_HASHER_SEED, BoundedTopKHeap, ByteArena, FusedGroupKey, IngestReservationPool,
@@ -4806,21 +4807,37 @@ impl FusedDistinctAggregator {
     ///
     /// Returns [`DataFusionError`] on OOM, UTF-8 validation failure, or Arrow
     /// batch construction error.
+    #[cfg(test)]
     pub(crate) fn finish_final(self) -> DataFusionResult<RecordBatch> {
-        self.finish_final_top_k(None)
+        let (batch, _res) = self.finish_final_top_k_with_reservation(None)?;
+        Ok(batch)
     }
 
-    /// Runs radix merge across all partitions with an optional pushed-down
-    /// [`DistinctTopKSpec`] and emits at most `limit` winning finalized rows.
+    /// Runs radix merge across all partitions and emits a finalized SQL
+    /// [`RecordBatch`] paired with its live output [`FusedReservation`].
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError`] on OOM, UTF-8 validation failure, or Arrow
     /// batch construction error.
-    pub(crate) fn finish_final_top_k(
+    pub(crate) fn finish_final_with_reservation(
+        self,
+    ) -> DataFusionResult<(RecordBatch, FusedReservation)> {
+        self.finish_final_top_k_with_reservation(None)
+    }
+
+    /// Runs radix merge across all partitions with an optional pushed-down
+    /// [`DistinctTopKSpec`] and emits at most `limit` winning finalized rows
+    /// paired with their live output [`FusedReservation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on OOM, UTF-8 validation failure, or Arrow
+    /// batch construction error.
+    pub(crate) fn finish_final_top_k_with_reservation(
         self,
         top_k: Option<DistinctTopKSpec>,
-    ) -> DataFusionResult<RecordBatch> {
+    ) -> DataFusionResult<(RecordBatch, FusedReservation)> {
         let spec = self.spec.clone();
         let memory_pool = Arc::clone(&self.memory_pool);
         let mode = match spec.output_mode {
@@ -4828,7 +4845,7 @@ impl FusedDistinctAggregator {
             other => other,
         };
         let output = self.run_merge(mode, top_k)?;
-        let batch = emit_merged_batch(
+        let (batch, output_res) = emit_merged_batch(
             &spec,
             mode,
             &output.arena,
@@ -4837,7 +4854,7 @@ impl FusedDistinctAggregator {
             None,
         )?;
         drop(output);
-        Ok(batch)
+        Ok((batch, output_res))
     }
 
     /// Runs radix merge across all partitions and emits a DataFusion-compatible
@@ -4849,11 +4866,27 @@ impl FusedDistinctAggregator {
     ///
     /// Returns [`DataFusionError`] on OOM, UTF-8 validation failure, or Arrow
     /// batch construction error.
+    #[cfg(test)]
     pub(crate) fn finish_partial_batch(self) -> DataFusionResult<RecordBatch> {
+        let (batch, _res) = self.finish_partial_batch_with_reservation()?;
+        Ok(batch)
+    }
+
+    /// Runs radix merge across all partitions and emits a DataFusion-compatible
+    /// `Partial` [`RecordBatch`] paired with its live output
+    /// [`FusedReservation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on OOM, UTF-8 validation failure, or Arrow
+    /// batch construction error.
+    pub(crate) fn finish_partial_batch_with_reservation(
+        self,
+    ) -> DataFusionResult<(RecordBatch, FusedReservation)> {
         let spec = self.spec.clone();
         let memory_pool = Arc::clone(&self.memory_pool);
         let output = self.run_merge(AggregateOutputMode::Partial, None)?;
-        let batch = emit_merged_batch(
+        let (batch, output_res) = emit_merged_batch(
             &spec,
             AggregateOutputMode::Partial,
             &output.arena,
@@ -4862,7 +4895,7 @@ impl FusedDistinctAggregator {
             None,
         )?;
         drop(output);
-        Ok(batch)
+        Ok((batch, output_res))
     }
 
     /// Synchronous single-aggregator merge driver used by unit tests and
@@ -5112,17 +5145,6 @@ fn into_fused_merged_group<K: MergeGroupKey + Into<FusedGroupKey>>(
         distinct_counts: g.distinct_counts,
         distinct_values: g.distinct_values,
         riders: g.riders,
-    }
-}
-
-/// RAII guard that cancels an execution-local [`CancellationToken`] on drop
-/// (including when a caller drops a streaming future early) so spawned async
-/// and `spawn_blocking` workers stop promptly and settle reservations to 0.
-pub(super) struct CancelOnDropGuard(pub(super) CancellationToken);
-
-impl Drop for CancelOnDropGuard {
-    fn drop(&mut self) {
-        self.0.cancel();
     }
 }
 
@@ -5617,8 +5639,7 @@ where
             biased;
             () = token.cancelled() => {
                 child_cancel.cancel();
-                join_set.abort_all();
-                while join_set.join_next().await.is_some() {}
+                abort_and_drain_join_set(&mut join_set).await;
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
             res = join_set.join_next() => res,
@@ -5629,14 +5650,12 @@ where
             Ok(Ok(out)) => outputs.push(out),
             Ok(Err(err)) => {
                 child_cancel.cancel();
-                join_set.abort_all();
-                while join_set.join_next().await.is_some() {}
+                abort_and_drain_join_set(&mut join_set).await;
                 return Err(err);
             }
             Err(join_err) => {
                 child_cancel.cancel();
-                join_set.abort_all();
-                while join_set.join_next().await.is_some() {}
+                abort_and_drain_join_set(&mut join_set).await;
                 return Err(DataFusionError::Execution(format!(
                     "{task_label} task failed: {join_err}"
                 )));
@@ -5793,11 +5812,14 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
 
 /// Merges `W` worker-local [`FusedDistinctAggregator`] states in parallel
 /// across bounded `tokio::task::JoinSet` workers (`W_merge <= target_partitions`)
-/// and emits the final or partial [`RecordBatch`].
+/// and emits the final or partial [`RecordBatch`] paired with its live output
+/// [`FusedReservation`].
 ///
 /// - Combines worker [`ByteArena`]s in `O(W)` with zero byte copies.
 /// - Retains arena reservation ownership continuously through batch emission
-///   with zero release/reacquire gap.
+///   with zero release/reacquire gap, and returns the output batch
+///   [`FusedReservation`] so the caller's stream retains it until emitted or
+///   dropped.
 /// - When `top_k` is `Some` (in `Single`/`Final` mode only), feeds each
 ///   completed hash partition's folded groups straight into a bounded
 ///   per-partition Top-K heap (`limit + offset`), drops the full partition
@@ -5816,7 +5838,7 @@ pub(crate) async fn merge_workers_parallel(
     target_partitions: usize,
     cancel: Option<&CancellationToken>,
     top_k: Option<DistinctTopKSpec>,
-) -> DataFusionResult<RecordBatch> {
+) -> DataFusionResult<(RecordBatch, FusedReservation)> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
@@ -5848,18 +5870,20 @@ pub(crate) async fn merge_workers_parallel(
     if total_consumed_rows == 0 || effective_top_k.is_some_and(|tk| tk.limit == 0) {
         drop(worker_sets);
         ingest_pool.shrink_to(arena.allocated_bytes());
-        let batch = emit_merged_batch(&spec, mode, &arena, &[], &memory_pool, cancel)?;
+        let (batch, output_res) =
+            emit_merged_batch(&spec, mode, &arena, &[], &memory_pool, cancel)?;
         drop(ingest_pool);
-        return Ok(batch);
+        return Ok((batch, output_res));
     }
 
     if spec.group_col.is_none() {
         if effective_top_k.is_some_and(|tk| tk.offset >= 1) {
             drop(worker_sets);
             ingest_pool.shrink_to(arena.allocated_bytes());
-            let batch = emit_merged_batch(&spec, mode, &arena, &[], &memory_pool, cancel)?;
+            let (batch, output_res) =
+                emit_merged_batch(&spec, mode, &arena, &[], &memory_pool, cancel)?;
             drop(ingest_pool);
-            return Ok(batch);
+            return Ok((batch, output_res));
         }
         let mut global_riders: Vec<RiderState> =
             rider_kinds.iter().map(RiderState::for_kind).collect();
@@ -6015,11 +6039,12 @@ pub(crate) async fn merge_workers_parallel(
         global_res.sync_exact(remaining_group_bytes)?;
         // Retain arena + partial-value reservations continuously through batch emission.
         ingest_pool.shrink_to(arena.allocated_bytes());
-        let batch = emit_merged_batch(&spec, mode, &arena, &groups, &memory_pool, cancel)?;
+        let (batch, output_res) =
+            emit_merged_batch(&spec, mode, &arena, &groups, &memory_pool, cancel)?;
         drop(global_res);
         drop(global_val_reservations);
         drop(ingest_pool);
-        return Ok(batch);
+        return Ok((batch, output_res));
     }
 
     let is_int64_grouped = spec
@@ -6133,10 +6158,11 @@ pub(crate) async fn merge_workers_parallel(
 
     // Retain arena reservation on `ingest_pool` continuously through emission.
     ingest_pool.shrink_to(arena.allocated_bytes());
-    let batch = emit_merged_batch(&spec, mode, &arena, &all_groups, &memory_pool, cancel)?;
+    let (batch, output_res) =
+        emit_merged_batch(&spec, mode, &arena, &all_groups, &memory_pool, cancel)?;
     drop(group_reservations);
     drop(ingest_pool);
-    Ok(batch)
+    Ok((batch, output_res))
 }
 
 /// Extracts `num_rows` specialized [`Int64GroupKey`]s and 64-bit hashes from
@@ -7253,7 +7279,9 @@ fn estimate_merged_batch_bytes(
 
 /// Emits one Arrow [`RecordBatch`] from merged groups in either `Single`/`Final`
 /// or `Partial` mode, pre-admitting output Arrow builder buffers against
-/// `memory_pool` before allocating while `groups` and `arena` remain live.
+/// `memory_pool` before allocating while `groups` and `arena` remain live, and
+/// returning the live output [`FusedReservation`] reconciled to
+/// `batch.get_array_memory_size()`.
 ///
 /// # Errors
 ///
@@ -7266,13 +7294,13 @@ fn emit_merged_batch(
     groups: &[MergedGroup<FusedGroupKey>],
     memory_pool: &Arc<dyn MemoryPool>,
     cancel: Option<&CancellationToken>,
-) -> DataFusionResult<RecordBatch> {
+) -> DataFusionResult<(RecordBatch, FusedReservation)> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
-    let mut output_res = TrackedReservation::new("FusedDistinct::emit_output", memory_pool);
+    let mut output_res = FusedReservation::new("FusedDistinct::emit_output", memory_pool);
     let est_bytes = estimate_merged_batch_bytes(spec, mode, arena, groups, cancel)?;
-    output_res.try_grow_to(est_bytes)?;
+    output_res.sync_exact(est_bytes)?;
 
     let mut fields: Vec<Field> = Vec::new();
     let mut columns: Vec<ArrayRef> = Vec::new();
@@ -7335,8 +7363,10 @@ fn emit_merged_batch(
     }
 
     let schema: SchemaRef = Arc::new(Schema::new(fields));
-    RecordBatch::try_new(schema, columns)
-        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    let batch = RecordBatch::try_new(schema, columns)
+        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+    output_res.sync_exact(batch.get_array_memory_size())?;
+    Ok((batch, output_res))
 }
 
 /// Emits the group key column for `groups` using pre-sized Arrow builders
@@ -9834,7 +9864,7 @@ mod tests {
                 agg.ingest_batch(&slice).expect("ingest slice");
                 workers.push(agg);
             }
-            let out = merge_workers_parallel(
+            let (out, out_res) = merge_workers_parallel(
                 spec.clone(),
                 workers,
                 AggregateOutputMode::Single,
@@ -9845,6 +9875,9 @@ mod tests {
             )
             .await
             .expect("parallel merge");
+            assert_eq!(out_res.reserved(), out.get_array_memory_size());
+            assert_eq!(pool.reserved(), out.get_array_memory_size());
+            drop(out_res);
             assert_eq!(pool.reserved(), 0);
 
             let g_arr = out
@@ -10057,40 +10090,56 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
     }
 
-    /// Proves that OOM injected *after* parallel ingestion succeeds (inside
-    /// `merge_workers_parallel`) cancels and drains all sibling workers and
-    /// settles memory reservations back to 0.
+    /// Proves with a real [`std::sync::Barrier`] rendezvous that `>= 2`
+    /// parallel merge workers overlap concurrently inside
+    /// `merge_workers_parallel` (both on the happy path and on live post-ingest
+    /// OOM), and that OOM injected *while* sibling merge workers are live
+    /// cancels and drains all siblings and settles memory reservations to 0.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn large_parallel_merge_post_ingest_oom_aborts_siblings_and_settles_zero() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+
         use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 
         use crate::oracle::fused::test_support::PeakTrackingPool;
 
-        /// Pool wrapper that lets ingest and rider handoff succeed, records
-        /// live parallel merge-partition allocations, and injects
-        /// `ResourcesExhausted` once multiple merge workers are actively
-        /// holding live reservations.
+        /// Pool wrapper that lets ingest and rider handoff succeed, enforces a
+        /// real 2-worker [`Barrier`] rendezvous when `FusedDistinct::merge_partition`
+        /// workers enter `try_grow` (recording peak concurrent merge workers),
+        /// and optionally injects `ResourcesExhausted` on the barrier leader
+        /// while the sibling merge worker is actively live.
         #[derive(Debug)]
-        struct ArmableCapPool {
+        struct BarrierMergeCapPool {
             /// Underlying peak-tracking memory pool.
             inner: Arc<PeakTrackingPool>,
-            /// Count of parallel merge-partition `try_grow` requests observed
-            /// after ingest and rider handoff complete.
-            merge_grows_seen: AtomicUsize,
-            /// Inject OOM on this 1-based merge-partition `try_grow` ordinal
-            /// (`usize::MAX` disables injection).
-            fail_on_merge_grow: AtomicUsize,
+            /// Whether the merge-stage rendezvous probe is armed.
+            armed: AtomicBool,
+            /// Whether the barrier leader should inject `ResourcesExhausted`
+            /// after proving `>= 2` merge workers overlapped.
+            fail_on_leader: AtomicBool,
+            /// Two-thread barrier proving genuine concurrent merge-worker overlap.
+            barrier: Arc<Barrier>,
+            /// Number of merge-worker threads that have claimed a slot on `barrier`.
+            rendezvous_claimed: AtomicUsize,
+            /// Number of merge-worker threads currently inside the rendezvous window.
+            in_flight_merge_workers: AtomicUsize,
+            /// Peak simultaneous merge-worker threads observed inside the rendezvous window.
+            peak_concurrent_merge_workers: AtomicUsize,
+            /// Count of merge-partition `try_grow` allocations admitted by sibling
+            /// workers during parallel merge.
+            merge_grows_admitted: AtomicUsize,
         }
 
-        impl std::fmt::Display for ArmableCapPool {
+        impl std::fmt::Display for BarrierMergeCapPool {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "ArmableCapPool")
+                write!(f, "BarrierMergeCapPool")
             }
         }
 
-        impl MemoryPool for ArmableCapPool {
+        impl MemoryPool for BarrierMergeCapPool {
             fn name(&self) -> &'static str {
-                "ArmableCapPool"
+                "BarrierMergeCapPool"
             }
             fn grow(&self, reservation: &MemoryReservation, additional: usize) {
                 self.inner.grow(reservation, additional);
@@ -10103,19 +10152,29 @@ mod tests {
                 reservation: &MemoryReservation,
                 additional: usize,
             ) -> DataFusionResult<()> {
-                let fail_at = self.fail_on_merge_grow.load(Ordering::SeqCst);
-                if fail_at < usize::MAX
+                if self.armed.load(Ordering::SeqCst)
                     && reservation
                         .consumer()
                         .name()
                         .starts_with("FusedDistinct::merge_partition")
                 {
-                    let seen = self.merge_grows_seen.fetch_add(1, Ordering::SeqCst) + 1;
-                    if seen >= fail_at {
-                        return Err(DataFusionError::ResourcesExhausted(format!(
-                            "injected live parallel merge OOM on merge_partition grow #{seen}"
-                        )));
+                    let slot = self.rendezvous_claimed.fetch_add(1, Ordering::SeqCst);
+                    if slot < 2 {
+                        let cur = self.in_flight_merge_workers.fetch_add(1, Ordering::SeqCst) + 1;
+                        self.peak_concurrent_merge_workers
+                            .fetch_max(cur, Ordering::SeqCst);
+                        let wait_res = self.barrier.wait();
+                        self.in_flight_merge_workers.fetch_sub(1, Ordering::SeqCst);
+                        if wait_res.is_leader() && self.fail_on_leader.load(Ordering::SeqCst) {
+                            return Err(DataFusionError::ResourcesExhausted(
+                                "injected live parallel merge OOM after 2-worker barrier rendezvous"
+                                    .to_owned(),
+                            ));
+                        }
                     }
+                    self.inner.try_grow(reservation, additional)?;
+                    self.merge_grows_admitted.fetch_add(1, Ordering::SeqCst);
+                    return Ok(());
                 }
                 self.inner.try_grow(reservation, additional)
             }
@@ -10129,16 +10188,6 @@ mod tests {
                 self.inner.unregister(consumer);
             }
         }
-
-        let peak = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-            256 * 1024 * 1024,
-        ))));
-        let armable = Arc::new(ArmableCapPool {
-            inner: Arc::clone(&peak),
-            merge_grows_seen: AtomicUsize::new(0),
-            fail_on_merge_grow: AtomicUsize::new(usize::MAX),
-        });
-        let pool: Arc<dyn MemoryPool> = Arc::clone(&armable) as Arc<dyn MemoryPool>;
 
         let spec = FusedDistinctSpec {
             group_col: Some((0, DataType::Int64)),
@@ -10163,79 +10212,149 @@ mod tests {
             output_mode: AggregateOutputMode::Single,
         };
 
-        // Ingest 4 workers with high-cardinality groups & distinct values
-        // so ingest succeeds completely before arming the merge-stage OOM cap.
         let schema = Arc::new(Schema::new(vec![
             Field::new("grp", DataType::Int64, false),
             Field::new("uid", DataType::Int64, false),
             Field::new("val", DataType::Int64, false),
         ]));
-        let mut workers = Vec::with_capacity(4);
-        for w in 0..4usize {
-            let n = 20_000usize;
-            let grps: Vec<i64> = (0..n)
-                .map(|i| i64::try_from(w * 20_000 + i).expect("fits"))
-                .collect();
-            let uids: Vec<i64> = (0..n)
-                .map(|i| i64::try_from(w * 100_000 + i * 3).expect("fits"))
-                .collect();
-            let vals: Vec<i64> = vec![7_i64; n];
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(grps)),
-                    Arc::new(Int64Array::from(uids)),
-                    Arc::new(Int64Array::from(vals)),
-                ],
-            )
-            .expect("batch");
-            let mut agg = FusedDistinctAggregator::new_for_worker(
-                spec.clone(),
-                Arc::clone(&pool),
-                None,
-                u32::try_from(w).expect("fits"),
-            );
-            agg.ingest_batch(&batch)
-                .expect("ingest must succeed before merge OOM cap is armed");
-            workers.push(agg);
-        }
 
-        let post_ingest_reserved = pool.reserved();
-        assert!(
-            post_ingest_reserved > 0,
-            "workers must hold live ingest reservations before merge"
-        );
-        // Arm OOM injection inside the parallel merge stage (after rider
-        // handoff completes) so multiple merge workers start, hold live
-        // reservations, then hit OOM mid-merge and drain cleanly.
-        armable.fail_on_merge_grow.store(4, Ordering::SeqCst);
+        let build_workers = |pool: &Arc<dyn MemoryPool>| -> Vec<FusedDistinctAggregator> {
+            let mut workers = Vec::with_capacity(4);
+            for w in 0..4usize {
+                let n = 4_000usize;
+                let grps: Vec<i64> = (0..n)
+                    .map(|i| i64::try_from(w * 4_000 + i).expect("fits"))
+                    .collect();
+                let uids: Vec<i64> = (0..n)
+                    .map(|i| i64::try_from(w * 20_000 + i * 3).expect("fits"))
+                    .collect();
+                let vals: Vec<i64> = vec![7_i64; n];
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(grps)),
+                        Arc::new(Int64Array::from(uids)),
+                        Arc::new(Int64Array::from(vals)),
+                    ],
+                )
+                .expect("batch");
+                let mut agg = FusedDistinctAggregator::new_for_worker(
+                    spec.clone(),
+                    Arc::clone(pool),
+                    None,
+                    u32::try_from(w).expect("fits"),
+                );
+                agg.ingest_batch(&batch)
+                    .expect("ingest must succeed before merge rendezvous is armed");
+                workers.push(agg);
+            }
+            workers
+        };
 
-        let err = merge_workers_parallel(
-            spec,
-            workers,
+        // --- Part 1: Happy-path merge-worker concurrency probe (>= 2 workers overlap via Barrier) ---
+        let ok_peak = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            256 * 1024 * 1024,
+        ))));
+        let ok_probe = Arc::new(BarrierMergeCapPool {
+            inner: Arc::clone(&ok_peak),
+            armed: AtomicBool::new(false),
+            fail_on_leader: AtomicBool::new(false),
+            barrier: Arc::new(Barrier::new(2)),
+            rendezvous_claimed: AtomicUsize::new(0),
+            in_flight_merge_workers: AtomicUsize::new(0),
+            peak_concurrent_merge_workers: AtomicUsize::new(0),
+            merge_grows_admitted: AtomicUsize::new(0),
+        });
+        let ok_pool: Arc<dyn MemoryPool> = Arc::clone(&ok_probe) as Arc<dyn MemoryPool>;
+        let ok_workers = build_workers(&ok_pool);
+        ok_probe.armed.store(true, Ordering::SeqCst);
+
+        let (ok_batch, ok_res) = merge_workers_parallel(
+            spec.clone(),
+            ok_workers,
             AggregateOutputMode::Single,
-            Arc::clone(&pool),
+            Arc::clone(&ok_pool),
             4,
             None,
             None,
         )
         .await
-        .expect_err("armed merge trigger must inject ResourcesExhausted during parallel merge");
+        .expect("happy-path concurrent merge must succeed");
+        assert!(
+            ok_probe
+                .peak_concurrent_merge_workers
+                .load(Ordering::SeqCst)
+                >= 2,
+            "parallel merge must prove >= 2 merge workers overlap concurrently (peak={})",
+            ok_probe
+                .peak_concurrent_merge_workers
+                .load(Ordering::SeqCst)
+        );
+        assert_eq!(ok_batch.num_rows(), 16_000);
+        assert_eq!(ok_res.reserved(), ok_batch.get_array_memory_size());
+        assert_eq!(ok_pool.reserved(), ok_batch.get_array_memory_size());
+        drop(ok_res);
+        assert_eq!(ok_pool.reserved(), 0);
+
+        // --- Part 2: Live post-ingest OOM injected at the 2-worker Barrier rendezvous ---
+        let oom_peak = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            256 * 1024 * 1024,
+        ))));
+        let oom_probe = Arc::new(BarrierMergeCapPool {
+            inner: Arc::clone(&oom_peak),
+            armed: AtomicBool::new(false),
+            fail_on_leader: AtomicBool::new(true),
+            barrier: Arc::new(Barrier::new(2)),
+            rendezvous_claimed: AtomicUsize::new(0),
+            in_flight_merge_workers: AtomicUsize::new(0),
+            peak_concurrent_merge_workers: AtomicUsize::new(0),
+            merge_grows_admitted: AtomicUsize::new(0),
+        });
+        let oom_pool: Arc<dyn MemoryPool> = Arc::clone(&oom_probe) as Arc<dyn MemoryPool>;
+        let oom_workers = build_workers(&oom_pool);
+        let post_ingest_reserved = oom_pool.reserved();
+        assert!(
+            post_ingest_reserved > 0,
+            "workers must hold live ingest reservations before merge"
+        );
+        oom_probe.armed.store(true, Ordering::SeqCst);
+
+        let err = merge_workers_parallel(
+            spec,
+            oom_workers,
+            AggregateOutputMode::Single,
+            Arc::clone(&oom_pool),
+            4,
+            None,
+            None,
+        )
+        .await
+        .map(|(b, _)| b)
+        .expect_err("armed barrier leader must inject ResourcesExhausted during parallel merge");
         assert!(
             matches!(err, DataFusionError::ResourcesExhausted(_)),
             "expected ResourcesExhausted, got {err:?}"
         );
         assert!(
-            armable.merge_grows_seen.load(Ordering::SeqCst) >= 4,
-            "parallel merge workers must have started and allocated before OOM fired (seen={})",
-            armable.merge_grows_seen.load(Ordering::SeqCst)
+            oom_probe
+                .peak_concurrent_merge_workers
+                .load(Ordering::SeqCst)
+                >= 2,
+            "OOM must fire only after >= 2 merge workers genuinely overlapped via Barrier (peak={})",
+            oom_probe
+                .peak_concurrent_merge_workers
+                .load(Ordering::SeqCst)
         );
         assert_eq!(
-            pool.reserved(),
+            oom_pool.reserved(),
             0,
             "all ingest, handoff, and sibling merge reservations must settle to 0 after merge OOM"
         );
-        assert!(peak.peak_reserved() > post_ingest_reserved);
+        assert!(
+            oom_probe.merge_grows_admitted.load(Ordering::SeqCst) >= 1,
+            "sibling merge worker must have admitted a live merge reservation before unwinding"
+        );
+        assert!(oom_peak.peak_reserved() >= post_ingest_reserved);
     }
 
     /// Proves Arrow dictionary `COUNT(col)` riders resolve logical dictionary
@@ -10455,7 +10574,7 @@ mod tests {
                     }
                     workers.push(agg);
                 }
-                let out = merge_workers_parallel(
+                let (out, out_res) = merge_workers_parallel(
                     spec,
                     workers,
                     mode,
@@ -10471,6 +10590,12 @@ mod tests {
                     0,
                     "all ingest reservations must settle to 0"
                 );
+                assert_eq!(
+                    out_res.reserved(),
+                    out.get_array_memory_size(),
+                    "emitted output batch reservation must stay retained until drop"
+                );
+                drop(out_res);
                 assert_eq!(
                     merge_pool.reserved(),
                     0,

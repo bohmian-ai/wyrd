@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use vortex::array::VortexSessionExecute as _;
 use vortex_datafusion::VortexSource;
 
-use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
+use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, RunningClaim};
 
 use super::aggregate::output::emit_scalar_batch;
 use super::aggregate::{ScalarAggAccumulator, ScalarAggState};
@@ -462,14 +462,14 @@ async fn scan_morsel(
     Ok(())
 }
 
-/// Runs one independently spawned work-stealing scalar aggregate worker.
+/// Runs one independently spawned adaptive-claim scalar aggregate worker.
 ///
 /// Pre-admits worker-local scratch and accumulator bytes against a query-owned
-/// [`FusedReservation`] before allocating, drains `first_morsel` followed by
-/// stealable morsels from `shared.scheduler`, retains high-water headroom
-/// across all morsels, and releases scratch headroom once on teardown before
-/// handing the local accumulator and its retained reservation back to the
-/// coordinator.
+/// [`FusedReservation`] before allocating, drains `first_claim` followed by
+/// atomic-CAS claims (or split tails of busy peer claims) from
+/// `shared.scheduler`, retains high-water headroom across all morsels, and
+/// releases scratch headroom once on teardown before handing the local
+/// accumulator and its retained reservation back to the coordinator.
 ///
 /// # Errors
 ///
@@ -478,7 +478,7 @@ async fn scan_morsel(
 /// underlying object-store / Vortex decoding error.
 async fn run_scalar_worker(
     worker_idx: usize,
-    first_morsel: Morsel,
+    first_claim: RunningClaim,
     shared: Arc<ScalarWorkerShared>,
 ) -> DataFusionResult<(ScalarAggAccumulator, FusedReservation)> {
     if shared.cancel.is_cancelled() {
@@ -517,16 +517,13 @@ async fn run_scalar_worker(
         work_diag: shared.work_diag.as_ref(),
     };
 
-    scan_morsel(
-        first_morsel,
-        &shared.spec,
-        &shared.object_store,
-        &mut scan_ctx,
-    )
-    .await?;
-
-    while let Some(morsel) = shared.scheduler.next_for_worker(worker_idx) {
-        scan_morsel(morsel, &shared.spec, &shared.object_store, &mut scan_ctx).await?;
+    let mut current_claim = Some(first_claim);
+    while let Some(claim) = current_claim {
+        while let Some(morsel) = claim.next_morsel() {
+            scan_morsel(morsel, &shared.spec, &shared.object_store, &mut scan_ctx).await?;
+        }
+        drop(claim);
+        current_claim = MorselScheduler::claim_for_worker(&shared.scheduler, worker_idx);
     }
 
     drop(scratch);
@@ -620,15 +617,15 @@ async fn execute_scalar_scan(
 
     let scheduler = Arc::new(MorselScheduler::new(scoped_config.as_ref(), worker_budget));
 
-    // Collect all bounded seed morsels (`W = worker_budget.min(morsels.len())`)
-    // BEFORE spawning any worker so fast workers cannot steal seeds and reduce
+    // Collect all bounded seed claims (`W = worker_budget.min(claims)`) BEFORE
+    // spawning any worker so fast workers cannot drain seeds and reduce
     // effective parallelism below `W`.
-    let mut seed_morsels = Vec::with_capacity(worker_budget);
+    let mut seed_claims = Vec::with_capacity(worker_budget);
     for worker_idx in 0..worker_budget {
-        let Some(first_morsel) = scheduler.next_for_worker(worker_idx) else {
+        let Some(first_claim) = MorselScheduler::claim_for_worker(&scheduler, worker_idx) else {
             break;
         };
-        seed_morsels.push((worker_idx, first_morsel));
+        seed_claims.push((worker_idx, first_claim));
     }
 
     let shared = Arc::new(ScalarWorkerShared {
@@ -641,10 +638,10 @@ async fn execute_scalar_scan(
     });
 
     let mut join_set = tokio::task::JoinSet::new();
-    for (worker_idx, first_morsel) in seed_morsels {
+    for (worker_idx, first_claim) in seed_claims {
         join_set.spawn(run_scalar_worker(
             worker_idx,
-            first_morsel,
+            first_claim,
             Arc::clone(&shared),
         ));
     }

@@ -221,16 +221,326 @@ fn sum_f64_unrolled_masked_checked<T: Copy>(
     Ok(((acc[0] + acc[2]) + (acc[1] + acc[3]), valid_count))
 }
 
-/// Infallible wrapper around [`sum_f64_unrolled_masked_checked`] for bounded
-/// `<= 1,024`-row prepared tiles (cancellation is checked at tile boundaries).
+/// Number of rows represented by one 64-bit validity bitmask word.
+const VALIDITY_WORD_BITS: usize = 64;
+
+/// Maximum number of 64-bit validity words held on the stack for a single
+/// `<= 1,024`-row prepared tile (`16 * 64 = 1,024` rows).
+pub(crate) const TILE_MAX_WORDS: usize = 16;
+
+/// Maximum rows packed into one stack `[u64; TILE_MAX_WORDS]` block.
+const TILE_WORD_ROWS: usize = VALIDITY_WORD_BITS * TILE_MAX_WORDS;
+
+/// Packs up to 64 validity booleans into a 64-bit bitmask word where bit `i`
+/// is set iff `chunk[i]` is `true`. Upper bits `>= chunk.len()` are always `0`.
 #[inline]
-fn sum_f64_unrolled_masked<T: Copy>(
+fn pack_bool_word(chunk: &[bool]) -> u64 {
+    debug_assert!(chunk.len() <= VALIDITY_WORD_BITS);
+    let mut word = 0_u64;
+    let (octets, rem) = chunk.as_chunks::<8>();
+    for (octet_idx, &[b0, b1, b2, b3, b4, b5, b6, b7]) in octets.iter().enumerate() {
+        let byte = u64::from(b0)
+            | (u64::from(b1) << 1)
+            | (u64::from(b2) << 2)
+            | (u64::from(b3) << 3)
+            | (u64::from(b4) << 4)
+            | (u64::from(b5) << 5)
+            | (u64::from(b6) << 6)
+            | (u64::from(b7) << 7);
+        word |= byte << (octet_idx * 8);
+    }
+    let rem_base = octets.len() * 8;
+    for (offset, &valid) in rem.iter().enumerate() {
+        word |= u64::from(valid) << (rem_base + offset);
+    }
+    word
+}
+
+/// Packs `mask` (`<= 1,024` rows) into 64-bit validity words in `out`,
+/// returning the number of words written (`mask.len().div_ceil(64)`).
+#[inline]
+fn pack_bool_words(mask: &[bool], out: &mut [u64; TILE_MAX_WORDS]) -> usize {
+    debug_assert!(mask.len() <= TILE_WORD_ROWS);
+    let mut count = 0_usize;
+    for chunk in mask.chunks(VALIDITY_WORD_BITS) {
+        out[count] = pack_bool_word(chunk);
+        count += 1;
+    }
+    count
+}
+
+/// Accumulates valid elements of `values` selected by 64-bit validity `words`
+/// converted to `f64` across 4 independent lanes using Arrow's exact 4-lane
+/// tree reduction (`(acc[0] + acc[2]) + (acc[1] + acc[3])`), traversing set
+/// bits with `trailing_zeros()` (CTZ) and counting valid rows with
+/// `count_ones()` (popcount) without touching null payloads.
+#[inline]
+fn sum_f64_from_words<T: Copy>(
     values: &[T],
-    is_valid: impl Fn(usize) -> bool,
+    words: &[u64],
     to_f64: impl Fn(T) -> f64,
 ) -> (f64, u64) {
-    sum_f64_unrolled_masked_checked(values, None, is_valid, to_f64)
-        .expect("None cancellation token cannot fail")
+    let mut acc = [0.0_f64; 4];
+    let mut valid_count = 0_u64;
+    for (word_idx, &word) in words.iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let base = word_idx * VALIDITY_WORD_BITS;
+        valid_count += u64::from(word.count_ones());
+        let mut w = word;
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            acc[tz & 3] += to_f64(values[base + tz]);
+            w &= w - 1;
+        }
+    }
+    ((acc[0] + acc[2]) + (acc[1] + acc[3]), valid_count)
+}
+
+/// Counts total valid rows across 64-bit validity `words` via `u64::count_ones`
+/// (popcount).
+#[inline]
+fn count_from_words(words: &[u64]) -> i64 {
+    let mut valid_count = 0_i64;
+    for &word in words {
+        valid_count += i64::from(word.count_ones());
+    }
+    valid_count
+}
+
+/// Accumulates an integer sum over `values` selected by 64-bit validity `words`
+/// using `u64::trailing_zeros` (CTZ) bit-clearing loops, skipping all-null
+/// 64-row words in O(1).
+#[inline]
+fn sum_int_from_words<T: Copy, A: Copy>(
+    values: &[T],
+    words: &[u64],
+    mut acc: A,
+    mut any: bool,
+    convert: impl Fn(T) -> A,
+    add: impl Fn(A, A) -> A,
+) -> (A, bool) {
+    for (word_idx, &word) in words.iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        any = true;
+        let base = word_idx * VALIDITY_WORD_BITS;
+        let mut w = word;
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            acc = add(acc, convert(values[base + tz]));
+            w &= w - 1;
+        }
+    }
+    (acc, any)
+}
+
+/// Accumulates a `MIN` or `MAX` extremum over `values` selected by 64-bit
+/// validity `words` using `u64::trailing_zeros` (CTZ) bit-clearing loops,
+/// initializing from the first set bit so the inner CTZ loop has no `!any`
+/// check.
+#[inline]
+fn extremum_from_words<T: Copy, V: Copy>(
+    values: &[T],
+    words: &[u64],
+    mut cur: V,
+    mut any: bool,
+    convert: impl Fn(T) -> V,
+    is_better: impl Fn(V, V) -> bool,
+) -> (V, bool) {
+    for (word_idx, &word) in words.iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let base = word_idx * VALIDITY_WORD_BITS;
+        let mut w = word;
+        if !any {
+            let tz = w.trailing_zeros() as usize;
+            cur = convert(values[base + tz]);
+            any = true;
+            w &= w - 1;
+        }
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            let x = convert(values[base + tz]);
+            if is_better(x, cur) {
+                cur = x;
+            }
+            w &= w - 1;
+        }
+    }
+    (cur, any)
+}
+
+/// Packs `mask` into stack-resident `[u64; TILE_MAX_WORDS]` chunks of up to
+/// [`TILE_WORD_ROWS`] rows and invokes `f(val_chunk, packed_words)` once per
+/// chunk so every aggregate in `agg_indices` shares the packed bitmask.
+#[inline]
+fn for_each_packed_word_chunk<T>(values: &[T], mask: &[bool], mut f: impl FnMut(&[T], &[u64])) {
+    let mut words = [0_u64; TILE_MAX_WORDS];
+    for (val_chunk, mask_chunk) in values
+        .chunks(TILE_WORD_ROWS)
+        .zip(mask.chunks(TILE_WORD_ROWS))
+    {
+        let word_count = pack_bool_words(mask_chunk, &mut words);
+        f(val_chunk, &words[..word_count]);
+    }
+}
+
+/// Updates every aggregate in `agg_indices` from a signed integer slice
+/// `values` and pre-packed 64-bit validity `words` (bit `i` of `words[w]`
+/// corresponds to `values[w * 64 + i]`; bits at or beyond `values.len()` must
+/// be `0`).
+///
+/// Uses `u64::count_ones` (popcount) for `COUNT` and `u64::trailing_zeros`
+/// (CTZ) bit-clearing loops for `SUM`, `AVG`, `MIN`, and `MAX`, skipping
+/// all-null 64-row words in O(1).
+pub(crate) fn update_tile_signed_words<T: SignedTileInt>(
+    states: &mut [ScalarAggState],
+    agg_indices: &[usize],
+    values: &[T],
+    words: &[u64],
+) {
+    if values.is_empty() || words.is_empty() {
+        return;
+    }
+    debug_assert_eq!(words.len(), values.len().div_ceil(VALIDITY_WORD_BITS));
+    for &agg_idx in agg_indices {
+        match &mut states[agg_idx] {
+            ScalarAggState::Count(cnt) => {
+                *cnt = cnt.wrapping_add(count_from_words(words));
+            }
+            ScalarAggState::SumI64 { sum, has_value } => {
+                (*sum, *has_value) = sum_int_from_words(
+                    values,
+                    words,
+                    *sum,
+                    *has_value,
+                    SignedTileInt::into_i64,
+                    i64::wrapping_add,
+                );
+            }
+            ScalarAggState::SumF64 { sum, has_value } => {
+                let (tile_sum, valid) = sum_f64_from_words(values, words, |v| v.into_i64() as f64);
+                if valid > 0 {
+                    *sum += tile_sum;
+                    *has_value = true;
+                }
+            }
+            ScalarAggState::Avg { sum, count } => {
+                let (tile_sum, valid) = sum_f64_from_words(values, words, |v| v.into_i64() as f64);
+                if valid > 0 {
+                    *sum += tile_sum;
+                    *count = count.saturating_add(valid);
+                }
+            }
+            ScalarAggState::MinI64 { value, has_value } => {
+                (*value, *has_value) = extremum_from_words(
+                    values,
+                    words,
+                    *value,
+                    *has_value,
+                    SignedTileInt::into_i64,
+                    |x, cur| x < cur,
+                );
+            }
+            ScalarAggState::MaxI64 { value, has_value } => {
+                (*value, *has_value) = extremum_from_words(
+                    values,
+                    words,
+                    *value,
+                    *has_value,
+                    SignedTileInt::into_i64,
+                    |x, cur| x > cur,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Updates every aggregate in `agg_indices` from an unsigned integer slice
+/// `values` and pre-packed 64-bit validity `words` (bit `i` of `words[w]`
+/// corresponds to `values[w * 64 + i]`; bits at or beyond `values.len()` must
+/// be `0`).
+///
+/// Uses `u64::count_ones` (popcount) for `COUNT` and `u64::trailing_zeros`
+/// (CTZ) bit-clearing loops for `SUM`, `AVG`, `MIN`, and `MAX`, skipping
+/// all-null 64-row words in O(1).
+pub(crate) fn update_tile_unsigned_words<T: UnsignedTileInt>(
+    states: &mut [ScalarAggState],
+    agg_indices: &[usize],
+    values: &[T],
+    words: &[u64],
+) {
+    if values.is_empty() || words.is_empty() {
+        return;
+    }
+    debug_assert_eq!(words.len(), values.len().div_ceil(VALIDITY_WORD_BITS));
+    for &agg_idx in agg_indices {
+        match &mut states[agg_idx] {
+            ScalarAggState::Count(cnt) => {
+                *cnt = cnt.wrapping_add(count_from_words(words));
+            }
+            ScalarAggState::SumU64 { sum, has_value } => {
+                (*sum, *has_value) = sum_int_from_words(
+                    values,
+                    words,
+                    *sum,
+                    *has_value,
+                    UnsignedTileInt::into_u64,
+                    u64::wrapping_add,
+                );
+            }
+            ScalarAggState::SumI64 { sum, has_value } => {
+                (*sum, *has_value) = sum_int_from_words(
+                    values,
+                    words,
+                    *sum,
+                    *has_value,
+                    |v| v.into_u64().cast_signed(),
+                    i64::wrapping_add,
+                );
+            }
+            ScalarAggState::SumF64 { sum, has_value } => {
+                let (tile_sum, valid) = sum_f64_from_words(values, words, |v| v.into_u64() as f64);
+                if valid > 0 {
+                    *sum += tile_sum;
+                    *has_value = true;
+                }
+            }
+            ScalarAggState::Avg { sum, count } => {
+                let (tile_sum, valid) = sum_f64_from_words(values, words, |v| v.into_u64() as f64);
+                if valid > 0 {
+                    *sum += tile_sum;
+                    *count = count.saturating_add(valid);
+                }
+            }
+            ScalarAggState::MinU64 { value, has_value } => {
+                (*value, *has_value) = extremum_from_words(
+                    values,
+                    words,
+                    *value,
+                    *has_value,
+                    UnsignedTileInt::into_u64,
+                    |x, cur| x < cur,
+                );
+            }
+            ScalarAggState::MaxU64 { value, has_value } => {
+                (*value, *has_value) = extremum_from_words(
+                    values,
+                    words,
+                    *value,
+                    *has_value,
+                    UnsignedTileInt::into_u64,
+                    |x, cur| x > cur,
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Updates every aggregate in `agg_indices` from one prepared signed integer
@@ -304,77 +614,9 @@ pub(crate) fn update_tile_signed<T: SignedTileInt>(
             }
         }
         TileValidity::Mask(mask) => {
-            let values = tile.values;
-            for &agg_idx in agg_indices {
-                match &mut states[agg_idx] {
-                    ScalarAggState::Count(cnt) => {
-                        let mut valid_count = 0_i64;
-                        for &is_valid in mask {
-                            valid_count += i64::from(is_valid);
-                        }
-                        *cnt = cnt.wrapping_add(valid_count);
-                    }
-                    ScalarAggState::SumI64 { sum, has_value } => {
-                        let mut acc = *sum;
-                        let mut any = *has_value;
-                        for (&v, &is_valid) in values.iter().zip(mask.iter()) {
-                            if is_valid {
-                                acc = acc.wrapping_add(v.into_i64());
-                                any = true;
-                            }
-                        }
-                        *sum = acc;
-                        *has_value = any;
-                    }
-                    ScalarAggState::SumF64 { sum, has_value } => {
-                        let (tile_sum, valid) =
-                            sum_f64_unrolled_masked(values, |i| mask[i], |v| v.into_i64() as f64);
-                        if valid > 0 {
-                            *sum += tile_sum;
-                            *has_value = true;
-                        }
-                    }
-                    ScalarAggState::Avg { sum, count } => {
-                        let (tile_sum, valid) =
-                            sum_f64_unrolled_masked(values, |i| mask[i], |v| v.into_i64() as f64);
-                        if valid > 0 {
-                            *sum += tile_sum;
-                            *count = count.saturating_add(valid);
-                        }
-                    }
-                    ScalarAggState::MinI64 { value, has_value } => {
-                        let mut cur = *value;
-                        let mut any = *has_value;
-                        for (&v, &is_valid) in values.iter().zip(mask.iter()) {
-                            if is_valid {
-                                let x = v.into_i64();
-                                if !any || x < cur {
-                                    cur = x;
-                                    any = true;
-                                }
-                            }
-                        }
-                        *value = cur;
-                        *has_value = any;
-                    }
-                    ScalarAggState::MaxI64 { value, has_value } => {
-                        let mut cur = *value;
-                        let mut any = *has_value;
-                        for (&v, &is_valid) in values.iter().zip(mask.iter()) {
-                            if is_valid {
-                                let x = v.into_i64();
-                                if !any || x > cur {
-                                    cur = x;
-                                    any = true;
-                                }
-                            }
-                        }
-                        *value = cur;
-                        *has_value = any;
-                    }
-                    _ => {}
-                }
-            }
+            for_each_packed_word_chunk(tile.values, mask, |val_chunk, words| {
+                update_tile_signed_words(states, agg_indices, val_chunk, words);
+            });
         }
     }
 }
@@ -458,89 +700,9 @@ pub(crate) fn update_tile_unsigned<T: UnsignedTileInt>(
             }
         }
         TileValidity::Mask(mask) => {
-            let values = tile.values;
-            for &agg_idx in agg_indices {
-                match &mut states[agg_idx] {
-                    ScalarAggState::Count(cnt) => {
-                        let mut valid_count = 0_i64;
-                        for &is_valid in mask {
-                            valid_count += i64::from(is_valid);
-                        }
-                        *cnt = cnt.wrapping_add(valid_count);
-                    }
-                    ScalarAggState::SumU64 { sum, has_value } => {
-                        let mut acc = *sum;
-                        let mut any = *has_value;
-                        for (&v, &is_valid) in values.iter().zip(mask.iter()) {
-                            if is_valid {
-                                acc = acc.wrapping_add(v.into_u64());
-                                any = true;
-                            }
-                        }
-                        *sum = acc;
-                        *has_value = any;
-                    }
-                    ScalarAggState::SumI64 { sum, has_value } => {
-                        let mut acc = *sum;
-                        let mut any = *has_value;
-                        for (&v, &is_valid) in values.iter().zip(mask.iter()) {
-                            if is_valid {
-                                acc = acc.wrapping_add(v.into_u64().cast_signed());
-                                any = true;
-                            }
-                        }
-                        *sum = acc;
-                        *has_value = any;
-                    }
-                    ScalarAggState::SumF64 { sum, has_value } => {
-                        let (tile_sum, valid) =
-                            sum_f64_unrolled_masked(values, |i| mask[i], |v| v.into_u64() as f64);
-                        if valid > 0 {
-                            *sum += tile_sum;
-                            *has_value = true;
-                        }
-                    }
-                    ScalarAggState::Avg { sum, count } => {
-                        let (tile_sum, valid) =
-                            sum_f64_unrolled_masked(values, |i| mask[i], |v| v.into_u64() as f64);
-                        if valid > 0 {
-                            *sum += tile_sum;
-                            *count = count.saturating_add(valid);
-                        }
-                    }
-                    ScalarAggState::MinU64 { value, has_value } => {
-                        let mut cur = *value;
-                        let mut any = *has_value;
-                        for (&v, &is_valid) in values.iter().zip(mask.iter()) {
-                            if is_valid {
-                                let x = v.into_u64();
-                                if !any || x < cur {
-                                    cur = x;
-                                    any = true;
-                                }
-                            }
-                        }
-                        *value = cur;
-                        *has_value = any;
-                    }
-                    ScalarAggState::MaxU64 { value, has_value } => {
-                        let mut cur = *value;
-                        let mut any = *has_value;
-                        for (&v, &is_valid) in values.iter().zip(mask.iter()) {
-                            if is_valid {
-                                let x = v.into_u64();
-                                if !any || x > cur {
-                                    cur = x;
-                                    any = true;
-                                }
-                            }
-                        }
-                        *value = cur;
-                        *has_value = any;
-                    }
-                    _ => {}
-                }
-            }
+            for_each_packed_word_chunk(tile.values, mask, |val_chunk, words| {
+                update_tile_unsigned_words(states, agg_indices, val_chunk, words);
+            });
         }
     }
 }
@@ -753,6 +915,21 @@ fn count_valid_rows(ctx: ArrowFallbackCtx<'_>) -> DataFusionResult<usize> {
         Some(Mask::Values(vals)) => {
             if ctx.array.null_count() == 0 {
                 Ok(vals.true_count())
+            } else if let Some(nulls) = ctx.array.nulls() {
+                const CANCEL_WORD_MASK: usize =
+                    (ARROW_FALLBACK_CANCEL_CHUNK / VALIDITY_WORD_BITS) - 1;
+                let arr_chunks = nulls.inner().bit_chunks();
+                let anc_chunks = vals.bit_buffer().chunks();
+                let mut valid = 0_usize;
+                for (word_idx, (a, b)) in arr_chunks.iter().zip(anc_chunks.iter()).enumerate() {
+                    if (word_idx & CANCEL_WORD_MASK) == 0 {
+                        check_cancelled(ctx.cancel)?;
+                    }
+                    valid += (a & b).count_ones() as usize;
+                }
+                valid += (arr_chunks.remainder_bits() & anc_chunks.remainder_bits()).count_ones()
+                    as usize;
+                Ok(valid)
             } else {
                 let mut valid = 0_usize;
                 for start in (0..ctx.array.len()).step_by(ARROW_FALLBACK_CANCEL_CHUNK) {
@@ -1767,5 +1944,218 @@ mod tests {
             err2.to_string().contains("query cancelled"),
             "unexpected error: {err2}"
         );
+    }
+
+    /// Verifies 64-bit word popcount (`COUNT`) and CTZ (`SUM`/`AVG`/`MIN`/`MAX`)
+    /// parity across sparse, dense, alternating, single-bit, all-null, and
+    /// all-valid mixed-validity tiles over boundary lengths
+    /// (`0, 1, 2, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025` rows) for both
+    /// signed and unsigned integer types, plus 64-bit word conjunction in Arrow
+    /// fallback `count_valid_rows`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any aggregate state disagrees with the naive scalar reference.
+    #[test]
+    fn mixed_validity_word_popcount_and_ctz_parity_across_boundary_lengths_and_densities() {
+        type MaskPattern = (&'static str, fn(usize, usize) -> bool);
+        let lengths = [0_usize, 1, 2, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025];
+        let patterns: &[MaskPattern] = &[
+            ("all_false", |_, _| false),
+            ("all_true", |_, _| true),
+            ("first_only", |i, _| i == 0),
+            ("last_only", |i, len| len > 0 && i == len - 1),
+            ("sparse_37", |i, _| i.is_multiple_of(37)),
+            ("dense_19", |i, _| !i.is_multiple_of(19)),
+            ("alternating", |i, _| i.is_multiple_of(2)),
+        ];
+
+        for &len in &lengths {
+            let signed_vals: Vec<i64> = (0..len)
+                .map(|i| {
+                    let v = i64::try_from(i).expect("idx fits i64");
+                    if i.is_multiple_of(3) {
+                        -v * 17 - 5
+                    } else {
+                        v * 13 + 7
+                    }
+                })
+                .collect();
+            let unsigned_vals: Vec<u64> = (0..len).map(|i| (i as u64) * 29 + 11).collect();
+
+            for &(pat_name, pred) in patterns {
+                let mask: Vec<bool> = (0..len).map(|i| pred(i, len)).collect();
+
+                // Naive signed reference.
+                let mut ref_cnt = 0_i64;
+                let mut ref_sum_i64 = 0_i64;
+                let mut ref_has = false;
+                let mut ref_min_i64 = i64::MAX;
+                let mut ref_max_i64 = i64::MIN;
+                let mut ref_f64_vals = Vec::new();
+                for (i, &v) in signed_vals.iter().enumerate() {
+                    if mask[i] {
+                        ref_cnt += 1;
+                        ref_sum_i64 = ref_sum_i64.wrapping_add(v);
+                        ref_min_i64 = if ref_has { ref_min_i64.min(v) } else { v };
+                        ref_max_i64 = if ref_has { ref_max_i64.max(v) } else { v };
+                        ref_has = true;
+                        ref_f64_vals.push(Some(v as f64));
+                    } else {
+                        ref_f64_vals.push(None);
+                    }
+                }
+                let ref_f64_sum =
+                    arrow::compute::sum(&Float64Array::from(ref_f64_vals)).unwrap_or(0.0);
+
+                let mut s_states = [
+                    ScalarAggState::Count(0),
+                    ScalarAggState::SumI64 {
+                        sum: 0,
+                        has_value: false,
+                    },
+                    ScalarAggState::SumF64 {
+                        sum: 0.0,
+                        has_value: false,
+                    },
+                    ScalarAggState::Avg { sum: 0.0, count: 0 },
+                    ScalarAggState::MinI64 {
+                        value: i64::MAX,
+                        has_value: false,
+                    },
+                    ScalarAggState::MaxI64 {
+                        value: i64::MIN,
+                        has_value: false,
+                    },
+                ];
+                update_tile_signed(
+                    &mut s_states,
+                    &[0, 1, 2, 3, 4, 5],
+                    PrimitiveTile {
+                        values: &signed_vals,
+                        validity: TileValidity::Mask(&mask),
+                    },
+                );
+                assert!(
+                    matches!(s_states[0], ScalarAggState::Count(c) if c == ref_cnt),
+                    "signed Count mismatch len={len} pat={pat_name}: {:?} vs {ref_cnt}",
+                    s_states[0]
+                );
+                assert!(
+                    matches!(s_states[1], ScalarAggState::SumI64 { sum, has_value } if sum == ref_sum_i64 && has_value == ref_has),
+                    "signed SumI64 mismatch len={len} pat={pat_name}: {:?} vs ({ref_sum_i64}, {ref_has})",
+                    s_states[1]
+                );
+                assert!(
+                    matches!(s_states[2], ScalarAggState::SumF64 { sum, has_value } if has_value == ref_has && (sum - ref_f64_sum).abs() <= 1e-6),
+                    "signed SumF64 mismatch len={len} pat={pat_name}: {:?} vs ({ref_f64_sum}, {ref_has})",
+                    s_states[2]
+                );
+                assert!(
+                    matches!(s_states[3], ScalarAggState::Avg { sum, count } if count == u64::try_from(ref_cnt).expect("non-neg") && (sum - ref_f64_sum).abs() <= 1e-6),
+                    "signed Avg mismatch len={len} pat={pat_name}: {:?} vs ({ref_f64_sum}, {ref_cnt})",
+                    s_states[3]
+                );
+                assert!(
+                    matches!(s_states[4], ScalarAggState::MinI64 { value, has_value } if has_value == ref_has && (!ref_has || value == ref_min_i64)),
+                    "signed MinI64 mismatch len={len} pat={pat_name}: {:?} vs ({ref_min_i64}, {ref_has})",
+                    s_states[4]
+                );
+                assert!(
+                    matches!(s_states[5], ScalarAggState::MaxI64 { value, has_value } if has_value == ref_has && (!ref_has || value == ref_max_i64)),
+                    "signed MaxI64 mismatch len={len} pat={pat_name}: {:?} vs ({ref_max_i64}, {ref_has})",
+                    s_states[5]
+                );
+
+                // Naive unsigned reference.
+                let mut u_sum = 0_u64;
+                let mut u_min = u64::MAX;
+                let mut u_max = 0_u64;
+                let mut u_has = false;
+                let mut u_f64 = 0.0_f64;
+                for (i, &v) in unsigned_vals.iter().enumerate() {
+                    if mask[i] {
+                        u_sum = u_sum.wrapping_add(v);
+                        u_min = if u_has { u_min.min(v) } else { v };
+                        u_max = if u_has { u_max.max(v) } else { v };
+                        u_has = true;
+                        u_f64 += v as f64;
+                    }
+                }
+                let mut u_states = [
+                    ScalarAggState::Count(0),
+                    ScalarAggState::SumU64 {
+                        sum: 0,
+                        has_value: false,
+                    },
+                    ScalarAggState::SumF64 {
+                        sum: 0.0,
+                        has_value: false,
+                    },
+                    ScalarAggState::Avg { sum: 0.0, count: 0 },
+                    ScalarAggState::MinU64 {
+                        value: u64::MAX,
+                        has_value: false,
+                    },
+                    ScalarAggState::MaxU64 {
+                        value: 0,
+                        has_value: false,
+                    },
+                ];
+                update_tile_unsigned(
+                    &mut u_states,
+                    &[0, 1, 2, 3, 4, 5],
+                    PrimitiveTile {
+                        values: &unsigned_vals,
+                        validity: TileValidity::Mask(&mask),
+                    },
+                );
+                assert!(
+                    matches!(u_states[0], ScalarAggState::Count(c) if c == ref_cnt),
+                    "unsigned Count mismatch len={len} pat={pat_name}"
+                );
+                assert!(
+                    matches!(u_states[1], ScalarAggState::SumU64 { sum, has_value } if sum == u_sum && has_value == u_has),
+                    "unsigned SumU64 mismatch len={len} pat={pat_name}"
+                );
+                assert!(
+                    matches!(u_states[2], ScalarAggState::SumF64 { sum, has_value } if has_value == u_has && (sum - u_f64).abs() <= 1e-6),
+                    "unsigned SumF64 mismatch len={len} pat={pat_name}"
+                );
+                assert!(
+                    matches!(u_states[3], ScalarAggState::Avg { sum, count } if count == u64::try_from(ref_cnt).expect("non-neg") && (sum - u_f64).abs() <= 1e-6),
+                    "unsigned Avg mismatch len={len} pat={pat_name}"
+                );
+                assert!(
+                    matches!(u_states[4], ScalarAggState::MinU64 { value, has_value } if has_value == u_has && (!u_has || value == u_min)),
+                    "unsigned MinU64 mismatch len={len} pat={pat_name}"
+                );
+                assert!(
+                    matches!(u_states[5], ScalarAggState::MaxU64 { value, has_value } if has_value == u_has && (!u_has || value == u_max)),
+                    "unsigned MaxU64 mismatch len={len} pat={pat_name}"
+                );
+            }
+        }
+
+        // Verify 64-bit word conjunction popcount in Arrow fallback `count_valid_rows`.
+        for len in [0_usize, 1, 63, 64, 65, 1024, 4160] {
+            let arr_opts: Vec<Option<i64>> = (0..len)
+                .map(|i| (!i.is_multiple_of(5)).then_some(i64::try_from(i).expect("idx")))
+                .collect();
+            let anc_bits: Vec<bool> = (0..len).map(|i| !i.is_multiple_of(7)).collect();
+            let expected = (0..len)
+                .filter(|i| !i.is_multiple_of(5) && !i.is_multiple_of(7))
+                .count();
+            let arr: ArrayRef = Arc::new(Int64Array::from(arr_opts));
+            let anc = Mask::from_iter(anc_bits);
+            let mut st = [ScalarAggState::Count(0)];
+            update_from_arrow_array(&mut st, &[0], &arr, Some(&anc), None, |_| Ok(()))
+                .expect("arrow count_valid_rows word conjunction");
+            assert!(
+                matches!(st[0], ScalarAggState::Count(c) if c == i64::try_from(expected).expect("fits")),
+                "Arrow count_valid_rows mismatch for len={len}: {:?} vs {expected}",
+                st[0]
+            );
+        }
     }
 }

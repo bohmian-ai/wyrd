@@ -1475,7 +1475,9 @@ impl Control {
     const fn shape(self) -> &'static str {
         match self {
             Self::Search => "optional query, source, limit (1 to 20), and cursor",
-            Self::Describe => "{\"tool\": <selected tool ID>}",
+            Self::Describe => {
+                "{\"tools\": [<1 to 10 selected tool IDs>]} or {\"tool\": <selected tool ID>}"
+            }
             Self::Invoke => {
                 "{\"tool\": <selected tool ID>, \"arguments\": <object>} and no other fields"
             }
@@ -1589,7 +1591,9 @@ impl ControlTool {
                         authorization: Authorization::EvaluatedOnCall,
                     })
                 };
-                match (request.tool, request.tools) {
+                let tool_opt = request.tool.filter(|s| !s.trim().is_empty());
+                let tools_opt = request.tools;
+                match (tool_opt, tools_opt) {
                     (Some(tool_id), None) => {
                         let definition = build_definition(&tool_id)?;
                         found(dispatch.limits.max_result_bytes, &definition)

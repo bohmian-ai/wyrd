@@ -206,12 +206,12 @@ pub struct SearchToolsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DescribeToolRequest {
+    /// Up to 10 selected tool IDs to describe in one call; preferred over `tool`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
     /// One selected tool ID, as search returns it; mutually exclusive with `tools`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
-    /// Up to 10 selected tool IDs to describe in one call; mutually exclusive with `tool`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<String>>,
 }
 
 /// Multiple selected tool contracts returned by a batched `wyrd.describe_tool`

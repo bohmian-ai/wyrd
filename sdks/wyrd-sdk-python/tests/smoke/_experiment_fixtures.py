@@ -159,7 +159,7 @@ class ExperimentReviewConfig:
 
     live: bool
     model: str
-    api_key: str
+    api_key: str = field(repr=False)
 
 
 def resolve_experiment_review_config(
@@ -981,7 +981,7 @@ def _build_review_service(model_name: str) -> Service:
         ),
         tool_names=list(REQUIRED_REVIEW_TOOLS),
         execution_route=ExecutionRoute.wyrd_gateway(deployment="openai"),
-        run_config=AgentRunConfig(max_iterations=12, timeout_ms=120_000),
+        run_config=AgentRunConfig(max_iterations=20, timeout_ms=120_000),
     )
     verifier = Verifier(
         "experiment-review",

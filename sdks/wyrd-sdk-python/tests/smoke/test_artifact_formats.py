@@ -23,7 +23,7 @@ import secrets
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -90,7 +90,7 @@ ARTIFACT_TOOLS: tuple[str, ...] = (
 
 # Bounded output and call limits shared by offline and live runs.
 MAX_OUTPUT_TOKENS = 1024
-MAX_ITERATIONS = 8
+MAX_ITERATIONS = 12
 AGENT_TIMEOUT_MS = 60_000
 WAIT_TIMEOUT_SECONDS = 120.0
 
@@ -109,7 +109,7 @@ class LiveConfig:
     """Validated mode and credential configuration for the Artifact format matrix."""
 
     live: bool
-    keys: dict[ArtifactProvider, str]
+    keys: dict[ArtifactProvider, str] = field(repr=False)
     models: dict[ArtifactProvider, str]
     dialects: tuple[Dialect, ...]
 

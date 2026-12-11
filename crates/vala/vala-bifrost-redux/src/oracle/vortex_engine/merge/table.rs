@@ -57,40 +57,42 @@ impl<K: GroupKey> MergeScratch<K> {
         }
     }
 
-    /// Clears and sizes `sb_flushed`, `sb_flushed_hashes`, `sb_scattered`, and
-    /// `sb_scattered_hashes` to `num_buckets` while preserving all inner vector
-    /// capacities across partitions.
+    /// Clears and sizes `sb_flushed` and `sb_scattered` (plus `sb_flushed_hashes`
+    /// and `sb_scattered_hashes` when `!K::CHEAP_REHASH`) to `num_buckets` while
+    /// preserving all inner vector capacities across partitions.
     pub(crate) fn prepare_sb_buffers(&mut self, num_buckets: usize, scatter_spec: &ScatterSpec) {
         for fl in &mut self.sb_flushed {
             fl.clear();
         }
-        for fh in &mut self.sb_flushed_hashes {
-            fh.clear();
-        }
         for sp in &mut self.sb_scattered {
             sp.clear();
         }
-        for sh in &mut self.sb_scattered_hashes {
-            sh.clear();
-        }
         self.sb_flushed.truncate(num_buckets);
-        self.sb_flushed_hashes.truncate(num_buckets);
         self.sb_scattered.truncate(num_buckets);
-        self.sb_scattered_hashes.truncate(num_buckets);
         while self.sb_flushed.len() < num_buckets {
             self.sb_flushed.push(FlushedPart {
                 keys: Vec::new(),
                 accs: Vec::new(),
             });
         }
-        while self.sb_flushed_hashes.len() < num_buckets {
-            self.sb_flushed_hashes.push(Vec::new());
-        }
         while self.sb_scattered.len() < num_buckets {
             self.sb_scattered.push(PartitionScatter::new(scatter_spec));
         }
-        while self.sb_scattered_hashes.len() < num_buckets {
-            self.sb_scattered_hashes.push(Vec::new());
+        if !K::CHEAP_REHASH {
+            for fh in &mut self.sb_flushed_hashes {
+                fh.clear();
+            }
+            for sh in &mut self.sb_scattered_hashes {
+                sh.clear();
+            }
+            self.sb_flushed_hashes.truncate(num_buckets);
+            self.sb_scattered_hashes.truncate(num_buckets);
+            while self.sb_flushed_hashes.len() < num_buckets {
+                self.sb_flushed_hashes.push(Vec::new());
+            }
+            while self.sb_scattered_hashes.len() < num_buckets {
+                self.sb_scattered_hashes.push(Vec::new());
+            }
         }
     }
 
@@ -122,8 +124,11 @@ pub(crate) struct MergeTable<K: GroupKey> {
     pub(crate) table: FlatTagTable<u32>,
     /// Dense group keys indexed by group slot.
     pub(crate) keys: Vec<K>,
-    /// Cached canonical 64-bit hashes indexed by group slot so table growth
-    /// and rehash never recompute key hashes.
+    /// Cached canonical 64-bit hashes indexed by group slot when
+    /// `!K::CHEAP_REHASH` so table growth and rehash never recompute key hashes.
+    /// Kept empty (`capacity() == 0`) when `K::CHEAP_REHASH` is `true`, where
+    /// rehash recomputes hashes in registers instead of paying hash-array DRAM
+    /// bandwidth.
     pub(crate) hashes: Vec<u64>,
     /// Compact word-packed accumulators (`keys.len() * word_layout.stride`).
     pub(crate) acc_words: Vec<u64>,
@@ -164,10 +169,12 @@ impl<K: GroupKey> MergeTable<K> {
             .capacity()
             .checked_div(self.word_layout.stride)
             .unwrap_or(usize::MAX);
-        table_limit
-            .min(self.keys.capacity())
-            .min(self.hashes.capacity())
-            .min(acc_limit)
+        let base_limit = table_limit.min(self.keys.capacity()).min(acc_limit);
+        if K::CHEAP_REHASH {
+            base_limit
+        } else {
+            base_limit.min(self.hashes.capacity())
+        }
     }
 
     /// Estimates heap bytes required by [`Self::try_with_capacity`] so callers
@@ -177,7 +184,11 @@ impl<K: GroupKey> MergeTable<K> {
         let word_layout = AccWordLayout::new(aggs);
         let table_est = estimate_flat_tag_table_bytes(cap);
         let key_bytes = cap.saturating_mul(size_of::<K>());
-        let hash_bytes = cap.saturating_mul(size_of::<u64>());
+        let hash_bytes = if K::CHEAP_REHASH {
+            0
+        } else {
+            cap.saturating_mul(size_of::<u64>())
+        };
         let acc_bytes = cap
             .saturating_mul(word_layout.stride)
             .saturating_mul(size_of::<u64>());
@@ -208,7 +219,11 @@ impl<K: GroupKey> MergeTable<K> {
         let mut table = Self {
             table: FlatTagTable::with_capacity(cap),
             keys: Vec::with_capacity(cap),
-            hashes: Vec::with_capacity(cap),
+            hashes: if K::CHEAP_REHASH {
+                Vec::new()
+            } else {
+                Vec::with_capacity(cap)
+            },
             acc_words: Vec::with_capacity(cap.saturating_mul(stride)),
             word_layout,
             fast_insert_limit: 0,
@@ -243,7 +258,7 @@ impl<K: GroupKey> MergeTable<K> {
         if self.keys.capacity() < cap {
             self.keys.reserve_exact(cap);
         }
-        if self.hashes.capacity() < cap {
+        if !K::CHEAP_REHASH && self.hashes.capacity() < cap {
             self.hashes.reserve_exact(cap);
         }
         let acc_needed = cap.saturating_mul(self.word_layout.stride);
@@ -280,7 +295,9 @@ impl<K: GroupKey> MergeTable<K> {
     fn next_insert_peak_growth_bytes(&self) -> (usize, usize) {
         let table_peak = flat_tag_table_next_growth_peak(&self.table);
         let mut vec_growth = vec_growth_bytes_for(&self.keys, 1);
-        vec_growth = vec_growth.saturating_add(vec_growth_bytes_for(&self.hashes, 1));
+        if !K::CHEAP_REHASH {
+            vec_growth = vec_growth.saturating_add(vec_growth_bytes_for(&self.hashes, 1));
+        }
         vec_growth = vec_growth.saturating_add(vec_growth_bytes_for(
             &self.acc_words,
             self.word_layout.stride,
@@ -293,8 +310,9 @@ impl<K: GroupKey> MergeTable<K> {
     /// `tracked` BEFORE mutating state (and probing first at capacity
     /// boundaries so duplicate keys never trigger false OOM).
     ///
-    /// Reuses cached canonical hashes from [`Self::hashes`] on every
-    /// `FlatTagTable` rehash rather than recomputing key hashes.
+    /// When `K::CHEAP_REHASH` is `true`, skips storing [`Self::hashes`] and
+    /// recomputes hashes in registers on `FlatTagTable` rehash. Otherwise reuses
+    /// cached canonical hashes from [`Self::hashes`].
     ///
     /// # Errors
     ///
@@ -317,7 +335,7 @@ impl<K: GroupKey> MergeTable<K> {
         hash: u64,
         aggs: &[AggKind],
         store: &StrStore<'_>,
-        _hasher: &LocalByteHasher,
+        hasher: &LocalByteHasher,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<(usize, bool)> {
@@ -332,7 +350,7 @@ impl<K: GroupKey> MergeTable<K> {
             if total_peak > 0 {
                 let keys_ref: &[K] = &self.keys;
                 let hashes_ref: &[u64] = &self.hashes;
-                let found = if K::STORES_HASH {
+                let found = if !K::CHEAP_REHASH && K::STORES_HASH {
                     self.table.find(th, |&slot| {
                         let s = slot as usize;
                         hashes_ref[s] == hash && keys_ref[s].eq_key(key, store)
@@ -356,7 +374,14 @@ impl<K: GroupKey> MergeTable<K> {
         let next_idx = u32::try_from(self.keys.len()).expect("partition groups fit in u32");
         let keys_ref: &[K] = &self.keys;
         let hashes_ref: &[u64] = &self.hashes;
-        let (&mut idx, inserted) = if K::STORES_HASH {
+        let (&mut idx, inserted) = if K::CHEAP_REHASH {
+            self.table.get_or_insert_with(
+                th,
+                |&slot| keys_ref[slot as usize].eq_key(key, store),
+                |&slot| table_hash(keys_ref[slot as usize].hash_key(store, hasher)),
+                || next_idx,
+            )
+        } else if K::STORES_HASH {
             self.table.get_or_insert_with(
                 th,
                 |&slot| {
@@ -376,7 +401,9 @@ impl<K: GroupKey> MergeTable<K> {
         };
         if inserted {
             self.keys.push(key);
-            self.hashes.push(hash);
+            if !K::CHEAP_REHASH {
+                self.hashes.push(hash);
+            }
             if at_growth_boundary && self.word_layout.stride > 0 {
                 self.acc_words.reserve(self.word_layout.stride);
             }
@@ -419,7 +446,7 @@ impl<K: GroupKey> MergeTable<K> {
         } = *ctx;
         let len = keys.len();
         let prime = len.min(PREFETCH_DIST);
-        if hashes.is_empty() {
+        if K::CHEAP_REHASH || hashes.is_empty() {
             let mut ring = [0u64; PREFETCH_DIST];
             for (slot_i, &k) in keys[..prime].iter().enumerate() {
                 let h = k.mask_key(key_mask).hash_key(store, hasher);
@@ -1066,12 +1093,35 @@ mod tests {
         assert_eq!(exact_pool.reserved(), 0);
     }
 
-    /// Verifies that [`MergeTable`] caches canonical 64-bit hashes for fixed-width
-    /// `u128` keys across multiple `FlatTagTable` growth/rehash cycles, pre-sizes
-    /// via [`MergeTable::try_reserve_initial`] (and falls back cleanly under tight
-    /// pools), and releases all memory reservations on drop.
+    /// Synthetic non-cheap [`GroupKey`] (`CHEAP_REHASH = false`) used to verify
+    /// that carried-hash paths still allocate and reuse `MergeTable::hashes`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct NonCheapTestKey(u64);
+
+    impl GroupKey for NonCheapTestKey {
+        const STORES_HASH: bool = true;
+        const CHEAP_REHASH: bool = false;
+        const ZERO: Self = Self(0);
+
+        fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+            crate::oracle::vortex_engine::german_str::mix_u64(self.0)
+        }
+
+        fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
+            self.0 == other.0
+        }
+
+        fn tag_arena_id(self, _worker_idx: u16) -> Self {
+            self
+        }
+    }
+
+    /// Verifies that [`MergeTable<u128>`] (`CHEAP_REHASH == true`) keeps
+    /// `hashes.capacity() == 0` across growth/rehash and `try_reserve_initial`,
+    /// while non-cheap keys (`CHEAP_REHASH == false`) still populate and reuse
+    /// `MergeTable::hashes`, and all memory reservations release cleanly on drop.
     #[test]
-    fn merge_table_reuses_cached_hashes_across_growth_and_rehash() {
+    fn merge_table_skips_hashes_for_cheap_keys_and_caches_for_non_cheap_keys() {
         let aggs = [AggKind::CountStar];
         let store = StrStore::new(&[], &[]);
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
@@ -1080,7 +1130,7 @@ mod tests {
         let mut tracked = TrackedReservation::new("merge_table_u128_rehash", &pool);
 
         // 1. Incremental growth from empty triggers multiple FlatTagTable rehashes
-        //    and populates `hashes` for every inserted `u128` key.
+        //    for `u128` (`CHEAP_REHASH == true`) while keeping `hashes` at 0 capacity.
         let mut table = MergeTable::<u128>::new(&aggs);
         for k in 0_u128..512 {
             let h = k.hash_key(&store, &hasher);
@@ -1091,12 +1141,11 @@ mod tests {
             assert_eq!(slot, usize::try_from(k).expect("fits usize"));
         }
         assert_eq!(table.keys.len(), 512);
-        assert_eq!(table.hashes.len(), 512);
+        assert_eq!(table.hashes.capacity(), 0);
+        assert!(table.hashes.is_empty());
         for i in 0..512usize {
             let k = table.keys[i];
-            let stored_h = table.hashes[i];
             let expected_h = k.hash_key(&store, &hasher);
-            assert_eq!(stored_h, expected_h);
             let (slot, inserted) = table
                 .try_probe_or_insert(k, expected_h, &aggs, &store, &hasher, &mut tracked, 0)
                 .expect("duplicate probe u128");
@@ -1107,13 +1156,51 @@ mod tests {
         drop(tracked);
         assert_eq!(pool.reserved(), 0);
 
-        // 2. `try_reserve_initial` pre-sizes cleanly when budget allows and falls
-        //    back gracefully without mutating state under a tight pool.
+        // 2. Non-cheap key (`CHEAP_REHASH == false`) still populates and reuses
+        //    `table.hashes` across FlatTagTable growth/rehash.
+        let mut nc_tracked = TrackedReservation::new("merge_table_non_cheap", &pool);
+        let mut nc_table = MergeTable::<NonCheapTestKey>::new(&aggs);
+        for k in 0_u64..512 {
+            let key = NonCheapTestKey(k);
+            let h = key.hash_key(&store, &hasher);
+            let (slot, inserted) = nc_table
+                .try_probe_or_insert(key, h, &aggs, &store, &hasher, &mut nc_tracked, 0)
+                .expect("insert non-cheap");
+            assert!(inserted);
+            assert_eq!(slot, usize::try_from(k).expect("fits usize"));
+        }
+        assert_eq!(nc_table.keys.len(), 512);
+        assert_eq!(nc_table.hashes.len(), 512);
+        for i in 0..512usize {
+            let k = nc_table.keys[i];
+            assert_eq!(nc_table.hashes[i], k.hash_key(&store, &hasher));
+            let (slot, inserted) = nc_table
+                .try_probe_or_insert(
+                    k,
+                    nc_table.hashes[i],
+                    &aggs,
+                    &store,
+                    &hasher,
+                    &mut nc_tracked,
+                    0,
+                )
+                .expect("duplicate probe non-cheap");
+            assert!(!inserted);
+            assert_eq!(slot, i);
+        }
+        drop(nc_table);
+        drop(nc_tracked);
+        assert_eq!(pool.reserved(), 0);
+
+        // 3. `try_reserve_initial` pre-sizes cleanly when budget allows (keeping
+        //    `hashes.capacity() == 0` for `u128`) and falls back gracefully
+        //    without mutating state under a tight pool.
         let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
         let mut tiny_res = TrackedReservation::new("merge_table_init_tight", &tiny_pool);
         let mut tight_table = MergeTable::<u128>::new(&aggs);
         assert!(!tight_table.try_reserve_initial(4096, &aggs, &mut tiny_res, 0));
         assert_eq!(tight_table.table.allocation_size(), 0);
+        assert_eq!(tight_table.hashes.capacity(), 0);
         drop(tight_table);
         drop(tiny_res);
         assert_eq!(tiny_pool.reserved(), 0);
@@ -1121,6 +1208,7 @@ mod tests {
         let mut ok_res = TrackedReservation::new("merge_table_init_ok", &pool);
         let mut pre_table = MergeTable::<u128>::new(&aggs);
         assert!(pre_table.try_reserve_initial(256, &aggs, &mut ok_res, 0));
+        assert_eq!(pre_table.hashes.capacity(), 0);
         assert!(pre_table.fast_insert_limit >= 256);
         let alloc_before = pre_table.table.allocation_size();
         for k in 0_u128..256 {
@@ -1130,6 +1218,7 @@ mod tests {
                 .expect("pre-sized insert");
             assert!(inserted);
         }
+        assert_eq!(pre_table.hashes.capacity(), 0);
         assert_eq!(
             pre_table.table.allocation_size(),
             alloc_before,

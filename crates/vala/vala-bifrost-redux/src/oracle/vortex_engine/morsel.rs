@@ -300,13 +300,22 @@ impl RunningClaim {
     /// Atomically advances this running claim and returns the next contiguous
     /// [`Morsel`], or `None` once all units in this claim have been consumed
     /// (or split away by an idle peer).
+    #[cfg(test)]
     pub(crate) fn next_morsel(&self) -> Option<Morsel> {
-        let step = if self.scheduler.worker_count <= 1 {
+        let step = if self.scheduler.slots.len() <= 1 {
             u32::MAX
         } else {
             1
         };
         let (lo, hi) = self.scheduler.slots[self.slot_idx].advance(step)?;
+        Some(self.scheduler.segments[self.seg_idx].materialize(lo, hi))
+    }
+
+    /// Atomically consumes all remaining unstarted units of this running claim
+    /// as a single contiguous [`Morsel`] so the worker opens the file and
+    /// builds one scan per claim rather than once per atomic unit.
+    pub(crate) fn take_coalesced_morsel(&self) -> Option<Morsel> {
+        let (lo, hi) = self.scheduler.slots[self.slot_idx].advance(u32::MAX)?;
         Some(self.scheduler.segments[self.seg_idx].materialize(lo, hi))
     }
 
@@ -332,7 +341,6 @@ pub(crate) struct MorselScheduler {
     next_unit: AtomicU32,
     startup_units: u32,
     slots: Vec<ActiveClaimSlot>,
-    worker_count: usize,
 }
 
 impl MorselScheduler {
@@ -432,7 +440,6 @@ impl MorselScheduler {
             next_unit: AtomicU32::new(0),
             startup_units,
             slots,
-            worker_count: workers,
         }
     }
 

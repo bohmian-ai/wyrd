@@ -479,6 +479,7 @@ pub(crate) async fn cancel_running_query(
 /// recorded once by [`QueryTiming`].
 pub(crate) async fn sync_query(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     edge_timer: Option<Extension<EdgeTimer>>,
     arrival: Option<Extension<RequestArrival>>,
     caller: Caller,
@@ -486,14 +487,22 @@ pub(crate) async fn sync_query(
 ) -> Response {
     let mut timing = QueryTiming::new(arrival.map(|Extension(arrival)| arrival));
     let edge_timer = edge_timer.map(|Extension(timer)| timer);
-    let result =
-        match service::stream_query_http(state.clone(), caller, body, edge_timer.as_ref()).await {
-            Ok(result) => result,
-            Err(error) => {
-                timing.outcome = "rejected";
-                return query_error_response(error);
-            }
-        };
+    let inbound_trace_id = wyrd_telemetry::inbound_context(&headers).map(|ctx| ctx.trace_id);
+    let result = match service::stream_query_http(
+        state.clone(),
+        caller,
+        body,
+        edge_timer.as_ref(),
+        inbound_trace_id,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            timing.outcome = "rejected";
+            return query_error_response(error);
+        }
+    };
     #[cfg(feature = "test-support")]
     let fault = state
         .test_hooks
@@ -993,6 +1002,7 @@ mod tests {
         wyrd_runtime::runtime().block_on(async {
             let response = sync_query(
                 State(state_without_oracle().await),
+                axum::http::HeaderMap::new(),
                 None,
                 None,
                 query_caller(),

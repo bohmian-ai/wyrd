@@ -25,7 +25,9 @@ use super::super::vector::{
     DecodedSegment, DictCodes, VortexColumn, WorkerScratch, visit_dict_codes,
 };
 use super::worker::WorkerKeyState;
-use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
+use crate::storage::file_cache::{
+    RetainedFlatDict, extract_retained_flat_dict, extract_retained_flat_dict_any,
+};
 
 /// Returns the canonical heap address of the underlying
 /// [`crate::storage::file_cache::FlatDict`] when `arr` wraps a
@@ -33,7 +35,7 @@ use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
 /// outer `ArrayRef` wrappers sharing the same flat dictionary.
 #[inline]
 fn extract_flat_dict_ptr(arr: &vortex::array::ArrayRef) -> Option<usize> {
-    extract_retained_flat_dict(arr).map(|r| std::ptr::from_ref(r.flat()) as usize)
+    extract_retained_flat_dict_any(arr).map(|r| std::ptr::from_ref(r.flat()) as usize)
 }
 
 /// Returns `true` when `candidate` shares the exact same underlying dictionary
@@ -340,8 +342,9 @@ fn prepare_direct_compacted_sources(
                 let VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] else {
                     return Ok(None);
                 };
-                if extract_retained_flat_dict(values).is_some() {
-                    sources.push(DirectAggSource::Count { validity: None });
+                if let Some(retained) = extract_retained_flat_dict_any(values) {
+                    let validity = retained.has_nulls().then(|| retained.validity_mask());
+                    sources.push(DirectAggSource::Count { validity });
                 } else if values.dtype().is_primitive() {
                     let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
                     let validity = (!cached.validity.all_true()).then(|| cached.validity.clone());

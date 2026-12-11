@@ -1822,7 +1822,7 @@ impl SharedBorrowedDictRegistry {
                     self.cancellation.as_ref(),
                 )
             } else if let Some(retained) =
-                crate::storage::file_cache::extract_retained_flat_dict(source_values)
+                crate::storage::file_cache::extract_retained_flat_dict_any(source_values)
             {
                 Ok(Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(
                     retained,

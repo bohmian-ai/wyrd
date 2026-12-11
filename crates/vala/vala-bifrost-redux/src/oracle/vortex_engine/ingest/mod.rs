@@ -31,8 +31,8 @@ use super::agg_state::{
     AccSlot, AggKind, ResolvedScatterCol, ResolvedSegment, RowSelection, ScatterSpec,
 };
 use super::german_str::{
-    BorrowedDict, GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes,
-    mix_u128,
+    BorrowedDict, GermanStr, HashedGermanStr, STR_NULL_HASH, StrArena, StrOutputDecoder, StrStore,
+    hash_opt_bytes, mix_u128,
 };
 use super::key_layout::{
     FixedKeySchema, FixedPlusStrSchema, GroupKey, KeyLayout, RowBytesKeySchema, StrKeySchema,
@@ -42,6 +42,7 @@ use super::unordered_limit::LockedKeys;
 use super::vector::{
     DecodedSegment, DictCodes, VortexColumn, WorkerScratch, resolve_str_segment, visit_dict_codes,
 };
+use crate::storage::file_cache::extract_retained_flat_dict_any;
 
 pub(crate) use self::dense_u32::{DenseU32Mode, DenseU32Table};
 pub(crate) use self::dictionary::PendingDictPreAgg;
@@ -861,7 +862,47 @@ impl WorkerState {
                     }
                     bufs.str_keys.clear();
                     bufs.str_keys.reserve(seg.len);
+                    if let Some(retained) = extract_retained_flat_dict_any(values)
+                        && let Some(entry_hashes) = retained.entry_hashes()
                     {
+                        let (dict_slot, _) = scratch
+                            .shared_dicts
+                            .get_or_decode_varbinview(values, scratch.ctx)?;
+                        if (dict_slot as usize) >= scratch.local_dicts.len() {
+                            *scratch.local_dicts = scratch.shared_dicts.snapshot();
+                        }
+                        if codes_validity.all_true() {
+                            visit_dict_codes(codes, off, seg.len, scratch.ctx, |_, code| {
+                                let c32 = u32::try_from(code).expect("dict code fits in u32");
+                                match retained.get_bytes(c32) {
+                                    Some(b"") => bufs.str_keys.push((GermanStr::EMPTY, 0)),
+                                    Some(bytes) => bufs.str_keys.push((
+                                        GermanStr::from_dict_entry(bytes, dict_slot, c32),
+                                        entry_hashes[code],
+                                    )),
+                                    None => bufs.str_keys.push((GermanStr::NULL, STR_NULL_HASH)),
+                                }
+                            })?;
+                        } else {
+                            visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
+                                if codes_validity.value(off + r) {
+                                    let c32 = u32::try_from(code).expect("dict code fits in u32");
+                                    match retained.get_bytes(c32) {
+                                        Some(b"") => bufs.str_keys.push((GermanStr::EMPTY, 0)),
+                                        Some(bytes) => bufs.str_keys.push((
+                                            GermanStr::from_dict_entry(bytes, dict_slot, c32),
+                                            entry_hashes[code],
+                                        )),
+                                        None => {
+                                            bufs.str_keys.push((GermanStr::NULL, STR_NULL_HASH));
+                                        }
+                                    }
+                                } else {
+                                    bufs.str_keys.push((GermanStr::NULL, STR_NULL_HASH));
+                                }
+                            })?;
+                        }
+                    } else {
                         let (cached, ctx, hasher) = scratch.get_or_decode_str_with_ctx(values)?;
                         let null_hash = hash_opt_bytes(hasher, None);
                         let fast_empty = cached.fast_empty_str_code();
@@ -1404,6 +1445,19 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
     scratch: &mut WorkerScratch<'_>,
     fixed_keys: &[u128],
 ) -> DataFusionResult<()> {
+    if let Some(retained) = extract_retained_flat_dict_any(dict.values)
+        && let Some(entry_hashes) = retained.entry_hashes()
+    {
+        return ingest_fixed_plus_str_flat_dict_count_only(
+            main,
+            es,
+            dict,
+            (&retained, entry_hashes),
+            aggs,
+            scratch,
+            fixed_keys,
+        );
+    }
     let (cached, was_hit) =
         scratch
             .dict_cache
@@ -1559,6 +1613,194 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
                 let h = mix_u128(fixed) ^ null_hash.rotate_left(17);
                 main.ingest_count_only_row(
                     (fixed, HashedGermanStr::new(GermanStr::NULL, null_hash)),
+                    h,
+                    aggs,
+                    local_dicts,
+                    arena,
+                );
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Fused single-pass `FixedPlusStr` `COUNT(*)` ingestion directly over a
+/// cache-resident [`crate::storage::file_cache::RetainedFlatDict`] (all-valid
+/// or nullable), reusing its cached per-code `entry_hashes` without per-row
+/// hashing or worker-local lazy hash tables.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if registering the
+/// dictionary or unpacking FastLanes codes fails.
+fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
+    main: &mut WorkerKeyState<(u128, HashedGermanStr)>,
+    es: &mut WorkerKeyState<E>,
+    dict: DictSlice<'_>,
+    flat_dict: (&crate::storage::file_cache::RetainedFlatDict, &[u64]),
+    aggs: &[AggKind],
+    scratch: &mut WorkerScratch<'_>,
+    fixed_keys: &[u128],
+) -> DataFusionResult<()> {
+    let (retained, entry_hashes) = flat_dict;
+    let (dict_slot, _) = scratch
+        .shared_dicts
+        .get_or_decode_varbinview(dict.values, scratch.ctx)?;
+    if (dict_slot as usize) >= scratch.local_dicts.len() {
+        *scratch.local_dicts = scratch.shared_dicts.snapshot();
+    }
+    let local_dicts: &[BorrowedDict] = scratch.local_dicts.as_slice();
+    let arena: &StrArena = scratch.arena;
+    let off = dict.offset;
+
+    if main.is_scattered() && es.is_scattered() {
+        let store = StrStore::single(local_dicts, arena.as_slice());
+        let mut main_stage = IngestSwwcRunStage::<(u128, HashedGermanStr)>::new();
+        let mut es_stage = IngestSwwcRunStage::<E>::new();
+        let mut main_prev: Option<((u128, HashedGermanStr), u64)> = None;
+        let mut main_run: u16 = 0;
+        let mut es_prev: Option<E> = None;
+        let mut es_run: u16 = 0;
+
+        let mut push_es = |ek: E| {
+            if es_prev == Some(ek) && es_run < u16::MAX {
+                es_run += 1;
+            } else {
+                if let Some(prev_ek) = es_prev {
+                    es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
+                }
+                es_prev = Some(ek);
+                es_run = 1;
+            }
+        };
+        let mut push_main = |fixed: u128, gs: GermanStr, sh: u64| {
+            let key = (fixed, HashedGermanStr::new(gs, sh));
+            if let Some((prev_k, _)) = main_prev
+                && prev_k.eq_key(key, &store)
+                && main_run < u16::MAX
+            {
+                main_run += 1;
+            } else {
+                if let Some((prev_k, prev_h)) = main_prev {
+                    main_stage.push_run(prev_k, prev_h, main_run, main);
+                }
+                let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                main_prev = Some((key, h));
+                main_run = 1;
+            }
+        };
+
+        if dict.codes_validity.all_true() {
+            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                let fixed = fixed_keys[r];
+                let c32 = u32::try_from(code).expect("dict code fits in u32");
+                match retained.get_bytes(c32) {
+                    Some(b"") => push_es(E::from_u128_word(fixed)),
+                    Some(bytes) => push_main(
+                        fixed,
+                        GermanStr::from_dict_entry(bytes, dict_slot, c32),
+                        entry_hashes[code],
+                    ),
+                    None => push_main(fixed, GermanStr::NULL, STR_NULL_HASH),
+                }
+            })?;
+        } else {
+            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                let fixed = fixed_keys[r];
+                if dict.codes_validity.value(off + r) {
+                    let c32 = u32::try_from(code).expect("dict code fits in u32");
+                    match retained.get_bytes(c32) {
+                        Some(b"") => push_es(E::from_u128_word(fixed)),
+                        Some(bytes) => push_main(
+                            fixed,
+                            GermanStr::from_dict_entry(bytes, dict_slot, c32),
+                            entry_hashes[code],
+                        ),
+                        None => push_main(fixed, GermanStr::NULL, STR_NULL_HASH),
+                    }
+                } else {
+                    push_main(fixed, GermanStr::NULL, STR_NULL_HASH);
+                }
+            })?;
+        }
+        if let Some((prev_k, prev_h)) = main_prev {
+            main_stage.push_run(prev_k, prev_h, main_run, main);
+        }
+        if let Some(prev_ek) = es_prev {
+            es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
+        }
+        main_stage.flush(main);
+        es_stage.flush(es);
+    } else if dict.codes_validity.all_true() {
+        visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+            let fixed = fixed_keys[r];
+            let c32 = u32::try_from(code).expect("dict code fits in u32");
+            match retained.get_bytes(c32) {
+                Some(b"") => {
+                    let ek = E::from_u128_word(fixed);
+                    es.ingest_count_only_row(ek, ek.hash_fixed(), aggs, local_dicts, arena);
+                }
+                Some(bytes) => {
+                    let gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
+                    let sh = entry_hashes[code];
+                    let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                    main.ingest_count_only_row(
+                        (fixed, HashedGermanStr::new(gs, sh)),
+                        h,
+                        aggs,
+                        local_dicts,
+                        arena,
+                    );
+                }
+                None => {
+                    let h = mix_u128(fixed) ^ STR_NULL_HASH.rotate_left(17);
+                    main.ingest_count_only_row(
+                        (fixed, HashedGermanStr::new(GermanStr::NULL, STR_NULL_HASH)),
+                        h,
+                        aggs,
+                        local_dicts,
+                        arena,
+                    );
+                }
+            }
+        })?;
+    } else {
+        visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+            let fixed = fixed_keys[r];
+            if dict.codes_validity.value(off + r) {
+                let c32 = u32::try_from(code).expect("dict code fits in u32");
+                match retained.get_bytes(c32) {
+                    Some(b"") => {
+                        let ek = E::from_u128_word(fixed);
+                        es.ingest_count_only_row(ek, ek.hash_fixed(), aggs, local_dicts, arena);
+                    }
+                    Some(bytes) => {
+                        let gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
+                        let sh = entry_hashes[code];
+                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                        main.ingest_count_only_row(
+                            (fixed, HashedGermanStr::new(gs, sh)),
+                            h,
+                            aggs,
+                            local_dicts,
+                            arena,
+                        );
+                    }
+                    None => {
+                        let h = mix_u128(fixed) ^ STR_NULL_HASH.rotate_left(17);
+                        main.ingest_count_only_row(
+                            (fixed, HashedGermanStr::new(GermanStr::NULL, STR_NULL_HASH)),
+                            h,
+                            aggs,
+                            local_dicts,
+                            arena,
+                        );
+                    }
+                }
+            } else {
+                let h = mix_u128(fixed) ^ STR_NULL_HASH.rotate_left(17);
+                main.ingest_count_only_row(
+                    (fixed, HashedGermanStr::new(GermanStr::NULL, STR_NULL_HASH)),
                     h,
                     aggs,
                     local_dicts,

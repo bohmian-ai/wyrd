@@ -170,11 +170,29 @@ impl<'a> QueryAuthority<'a> {
 /// Returns the tenant invariant error if the principal and extractor tenant
 /// disagree.
 pub(crate) fn oracle_context(caller: &Caller) -> Result<AuthorizedQueryContext, WyrdError> {
+    oracle_context_with_trace(caller, None)
+}
+
+/// Converts the authenticated server caller into Oracle's exact context,
+/// preferring the active continued span's `trace_id` and falling back to an
+/// explicit inbound `traceparent` `trace_id` when supplied.
+///
+/// # Errors
+///
+/// Returns the tenant invariant error if the principal and extractor tenant
+/// disagree.
+fn oracle_context_with_trace(
+    caller: &Caller,
+    fallback_trace_id: Option<String>,
+) -> Result<AuthorizedQueryContext, WyrdError> {
+    let trace_id = wyrd_telemetry::continued_context()
+        .map(|context| context.trace_id)
+        .or(fallback_trace_id);
     AuthorizedQueryContext::try_new(
         caller.principal.clone(),
         caller.data_tenant_id,
         caller.request_id.clone(),
-        wyrd_telemetry::continued_context().map(|context| context.trace_id),
+        trace_id,
         AuthMethod::Jwt,
         Permission::bifrost_query_read(),
     )
@@ -232,7 +250,7 @@ pub async fn stream_query(
     request: BifrostQueryRequest,
     edge_timer: Option<&EdgeTimer>,
 ) -> Result<OracleQueryStream, WyrdError> {
-    let stream = dispatch_query(&state, &caller, request, edge_timer).await?;
+    let stream = dispatch_query(&state, &caller, request, edge_timer, None).await?;
     revalidated(&state, caller, stream).await
 }
 
@@ -252,8 +270,9 @@ pub(crate) async fn stream_query_http(
     caller: Caller,
     request: BifrostQueryRequest,
     edge_timer: Option<&EdgeTimer>,
+    fallback_trace_id: Option<String>,
 ) -> Result<HttpQueryStream, WyrdError> {
-    let stream = dispatch_query(&state, &caller, request, edge_timer).await?;
+    let stream = dispatch_query(&state, &caller, request, edge_timer, fallback_trace_id).await?;
     revalidated_http(&state, caller, stream).await
 }
 
@@ -269,10 +288,11 @@ async fn dispatch_query(
     caller: &Caller,
     request: BifrostQueryRequest,
     edge_timer: Option<&EdgeTimer>,
+    fallback_trace_id: Option<String>,
 ) -> Result<OracleQueryStream, WyrdError> {
     let authority = QueryAuthority::new(state, caller, "vala.query.sync", "vala.query");
     authority.admit_capability()?;
-    let context = oracle_context(caller)?;
+    let context = oracle_context_with_trace(caller, fallback_trace_id)?;
     if let Some(edge_timer) = edge_timer {
         edge_timer.hand_off();
     }

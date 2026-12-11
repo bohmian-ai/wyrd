@@ -46,8 +46,9 @@ use crate::resources::{MetadataReservation, OracleMetadataResources};
 use crate::storage::file_cache::{
     CacheAdmissionError, CacheOutcome, ChargedEntry, DictSliceCoordEntry, DictSliceCoords,
     DictSliceSegmentKey, FlatDict, FlatDictBytesOwner, FlatDictKey, ImmutableFileCache,
-    ObjectIdentity, RetainedFlatDict, UncachedFlatDictReservation, UnwrappedSegment,
-    extract_retained_flat_dict, varbin_array_from_retained_flat_dict,
+    NullableFlatDict, ObjectIdentity, RetainedFlatDict, UncachedFlatDictReservation,
+    UncachedNullableFlatDictReservation, UnwrappedSegment, extract_retained_flat_dict_any,
+    varbin_array_from_retained_flat_dict,
 };
 use wyrd_spec::DataTenantId;
 
@@ -1392,11 +1393,11 @@ impl CachedDecodedVarBinView {
     }
 
     /// Constructs a [`CachedDecodedVarBinView`] directly over a
-    /// [`RetainedFlatDict`] (cached or refused) without rebuilding
-    /// `VarBinViewArray`.
+    /// [`RetainedFlatDict`] (cached or refused, all-valid or nullable) without
+    /// rebuilding `VarBinViewArray`.
     #[must_use]
     pub(crate) fn from_retained_flat_dict(flat: RetainedFlatDict) -> Self {
-        let retained_bytes = flat.flat().retained_bytes();
+        let retained_bytes = flat.retained_bytes();
         Self {
             backing: DecodedDictBacking::Flat {
                 flat,
@@ -1420,7 +1421,8 @@ impl CachedDecodedVarBinView {
     }
 
     /// Returns the raw UTF-8/binary bytes for dictionary entry `idx` without
-    /// allocating or copying.
+    /// allocating or copying. NULL entries return an empty slice without
+    /// dereferencing payload bytes.
     ///
     /// # Panics
     ///
@@ -1433,10 +1435,13 @@ impl CachedDecodedVarBinView {
                 crate::oracle::vortex_engine::german_str::varbinview_bytes_at(arr, idx)
             }
             DecodedDictBacking::Flat { flat, .. } => {
+                assert!(
+                    idx < flat.flat().len(),
+                    "dictionary index {idx} out of FlatDict bounds ({})",
+                    flat.flat().len()
+                );
                 let code = u32::try_from(idx).expect("dictionary index fits in u32");
-                flat.flat()
-                    .get_bytes(code)
-                    .expect("dictionary index within FlatDict bounds")
+                flat.get_bytes(code).unwrap_or(&[])
             }
         }
     }
@@ -1453,7 +1458,7 @@ impl CachedDecodedVarBinView {
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
                 .execute_mask(arr.len(), ctx)
                 .map_err(|e| DataFusionError::External(Box::new(e))),
-            DecodedDictBacking::Flat { flat, .. } => Ok(Mask::AllTrue(flat.flat().len())),
+            DecodedDictBacking::Flat { flat, .. } => Ok(flat.validity_mask()),
         }
     }
 
@@ -1521,18 +1526,27 @@ impl CachedDecodedVarBinView {
                     let values_buf = arrow::buffer::Buffer::from(Bytes::from_owner(
                         FlatDictBytesOwner(flat.clone()),
                     ));
+                    let nulls = flat.validity().map(|bits| {
+                        let raw =
+                            arrow::buffer::Buffer::from(Bytes::from_owner(bits.inner().clone()));
+                        arrow::buffer::NullBuffer::new(arrow::buffer::BooleanBuffer::new(
+                            raw,
+                            bits.offset(),
+                            bits.len(),
+                        ))
+                    });
                     let arr: ArrowArrayRef = match expected_dt {
                         DataType::Utf8 => {
-                            Arc::new(arrow::array::StringArray::new(offsets, values_buf, None))
+                            Arc::new(arrow::array::StringArray::new(offsets, values_buf, nulls))
                         }
                         DataType::Binary => {
-                            Arc::new(arrow::array::BinaryArray::new(offsets, values_buf, None))
+                            Arc::new(arrow::array::BinaryArray::new(offsets, values_buf, nulls))
                         }
                         _ => unreachable!(),
                     };
                     return Ok((arr, false));
                 }
-                let nullability = if expected_field.is_nullable() {
+                let nullability = if expected_field.is_nullable() || flat.has_nulls() {
                     Nullability::Nullable
                 } else {
                     Nullability::NonNullable
@@ -1590,10 +1604,15 @@ impl CachedDecodedVarBinView {
         match &self.backing {
             DecodedDictBacking::VarBinView(arr) => arr,
             DecodedDictBacking::Flat { flat, lazy_vbv } => lazy_vbv.get_or_init(|| {
-                let vx_dtype = if flat.flat().is_binary {
-                    DType::Binary(Nullability::NonNullable)
+                let nullability = if flat.has_nulls() {
+                    Nullability::Nullable
                 } else {
-                    DType::Utf8(Nullability::NonNullable)
+                    Nullability::NonNullable
+                };
+                let vx_dtype = if flat.flat().is_binary {
+                    DType::Binary(nullability)
+                } else {
+                    DType::Utf8(nullability)
                 };
                 let vx_arr = varbin_array_from_retained_flat_dict(flat.clone(), vx_dtype);
                 let session = vortex::session::VortexSession::empty();
@@ -1641,9 +1660,7 @@ impl CachedDecodedVarBinView {
     #[must_use]
     pub(crate) fn entry_hashes_bytes(&self) -> usize {
         match &self.backing {
-            DecodedDictBacking::Flat { flat, .. } => {
-                flat.as_cached().map_or(0, |e| e.entry_hashes_bytes())
-            }
+            DecodedDictBacking::Flat { flat, .. } => flat.entry_hashes_bytes(),
             DecodedDictBacking::VarBinView(_) => self
                 .vbv_entry_hashes
                 .get()
@@ -2262,7 +2279,7 @@ impl DecodedOnPairCache {
         col_id: Option<u32>,
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> DataFusionResult<Arc<CachedDecodedVarBinView>> {
-        if let Some(retained) = extract_retained_flat_dict(source) {
+        if let Some(retained) = extract_retained_flat_dict_any(source) {
             self.decoded_hits.fetch_add(1, AtomicOrdering::Relaxed);
             return Ok(Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(
                 retained,
@@ -2315,12 +2332,12 @@ impl DecodedOnPairCache {
                     .unwrap_or(identity.segment_id),
                 dict_slice_id: mapped.map_or(identity.segment_id, |(_, s)| s),
             };
-            if let Some(entry) = file_cache.get_flat_dict(&flat_key) {
+            if let Some(retained) = file_cache.get_flat_dict_any(&flat_key) {
                 self.decoded_hits.fetch_add(1, AtomicOrdering::Relaxed);
                 metrics::counter!("bifrost_decoded_dict_cache_hits_total", "repr" => "decoded")
                     .increment(1);
-                return Ok(Arc::new(CachedDecodedVarBinView::from_charged_flat_dict(
-                    entry,
+                return Ok(Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(
+                    retained,
                 )));
             }
             let estimated_bytes = std::mem::size_of::<FlatDict>()
@@ -2343,9 +2360,12 @@ impl DecodedOnPairCache {
                             FlatDictBuildErr::Error(DataFusionError::External(Box::new(e)))
                         })?;
                     match build_flat_dict_from_varbinview(&decoded, ctx) {
-                        Ok(Some(flat)) => {
+                        Ok(Some(BuiltVarBinFlatDict::AllValid(flat))) => {
                             file_cache.record_flat_dict_build();
                             Ok(flat)
+                        }
+                        Ok(Some(BuiltVarBinFlatDict::Nullable(nullable))) => {
+                            Err(FlatDictBuildErr::Nullable(nullable))
                         }
                         Ok(None) => Err(FlatDictBuildErr::Fallback(decoded)),
                         Err(err) => Err(FlatDictBuildErr::Error(err)),
@@ -2359,6 +2379,50 @@ impl DecodedOnPairCache {
                     ));
                 }
                 Err(CacheAdmissionError::Build(FlatDictBuildErr::Error(err))) => return Err(err),
+                Err(CacheAdmissionError::Build(FlatDictBuildErr::Nullable(nullable))) => {
+                    let est = nullable.retained_bytes();
+                    let mut nullable_opt = Some(nullable);
+                    let null_outcome = file_cache
+                        .get_or_insert_nullable_flat_dict_cancellable(
+                            flat_key,
+                            est,
+                            cancel,
+                            || -> Result<NullableFlatDict, std::convert::Infallible> {
+                                file_cache.record_flat_dict_build();
+                                Ok(nullable_opt.take().expect("nullable flat dict moved once"))
+                            },
+                        )
+                        .map_err(|err| match err {
+                            CacheAdmissionError::Cancelled => DataFusionError::Execution(
+                                "dictionary preparation cancelled".to_owned(),
+                            ),
+                            CacheAdmissionError::Build(never) => match never {},
+                        })?;
+                    return match null_outcome {
+                        CacheOutcome::Cached(entry) => {
+                            self.decoded_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                            metrics::counter!(
+                                "bifrost_decoded_dict_cache_hits_total",
+                                "repr" => "decoded"
+                            )
+                            .increment(1);
+                            Ok(Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(
+                                RetainedFlatDict::CachedNullable(entry),
+                            )))
+                        }
+                        CacheOutcome::Uncached(dict) => {
+                            self.decoded_misses.fetch_add(1, AtomicOrdering::Relaxed);
+                            Ok(Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(
+                                RetainedFlatDict::UncachedNullable(Arc::new(
+                                    UncachedNullableFlatDictReservation {
+                                        dict,
+                                        reservation: None,
+                                    },
+                                )),
+                            )))
+                        }
+                    };
+                }
                 Err(CacheAdmissionError::Build(FlatDictBuildErr::Fallback(decoded))) => {
                     file_cache.record_legacy_dict_fallback();
                     self.decoded_misses.fetch_add(1, AtomicOrdering::Relaxed);
@@ -3122,22 +3186,33 @@ fn extract_onpair_digest(
     Some(*hasher.finalize().as_bytes())
 }
 
+/// Built flat dictionary classification from a decoded [`VarBinViewArray`].
+enum BuiltVarBinFlatDict {
+    /// All dictionary entries are non-null.
+    AllValid(FlatDict),
+    /// At least one dictionary entry is NULL; carries compact validity bitmask.
+    Nullable(NullableFlatDict),
+}
+
 /// Internal outcome for building a [`FlatDict`] from a decoded
-/// [`VarBinViewArray`], distinguishing recoverable NULL / `u32::MAX` overflow
-/// fallbacks from fatal decode errors.
+/// [`VarBinViewArray`], distinguishing nullable dictionaries and `u32::MAX`
+/// overflow fallbacks from fatal decode errors.
 enum FlatDictBuildErr {
-    /// Dictionary contains NULL entries or exceeds `u32::MAX` byte offsets;
-    /// caller falls back cleanly to `DecodedDictBacking::VarBinView`.
+    /// Dictionary contains NULL entries and was built as a [`NullableFlatDict`].
+    Nullable(NullableFlatDict),
+    /// Dictionary exceeds `u32::MAX` byte offsets; caller falls back cleanly to
+    /// `DecodedDictBacking::VarBinView`.
     Fallback(VarBinViewArray),
     /// Fatal decoding error.
     Error(DataFusionError),
 }
 
-/// Builds a contiguous [`FlatDict`] from a decoded [`VarBinViewArray`] when
-/// all entries are non-null and total byte length fits in `u32`.
+/// Builds a contiguous [`FlatDict`] (or [`NullableFlatDict`] when NULLs are
+/// present) from a decoded [`VarBinViewArray`] when total byte length fits in
+/// `u32`.
 ///
-/// Returns `Ok(None)` if any entry is NULL or total byte length exceeds
-/// `u32::MAX` so callers fall back cleanly to `DecodedDictBacking::VarBinView`.
+/// Returns `Ok(None)` if total byte length exceeds `u32::MAX` so callers fall
+/// back cleanly to `DecodedDictBacking::VarBinView`.
 ///
 /// # Errors
 ///
@@ -3145,24 +3220,32 @@ enum FlatDictBuildErr {
 fn build_flat_dict_from_varbinview(
     array: &VarBinViewArray,
     ctx: &mut ExecutionCtx,
-) -> DataFusionResult<Option<FlatDict>> {
+) -> DataFusionResult<Option<BuiltVarBinFlatDict>> {
     let n = array.len();
     let mask = array
         .validity()
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .execute_mask(n, ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    if !mask.all_true() {
-        return Ok(None);
-    }
+    let all_valid = mask.all_true();
     let mut offsets = Vec::with_capacity(n.saturating_add(1));
     offsets.push(0_u32);
     let mut bytes = Vec::new();
-    let mut is_sorted = true;
+    let mut is_sorted = all_valid;
     let mut empty_code = None;
     let mut prev_start = 0_usize;
     let mut prev_end = 0_usize;
     for idx in 0..n {
+        if !all_valid && !mask.value(idx) {
+            let cur_end = bytes.len();
+            let Ok(offset) = u32::try_from(cur_end) else {
+                return Ok(None);
+            };
+            offsets.push(offset);
+            prev_start = cur_end;
+            prev_end = cur_end;
+            continue;
+        }
         let slice = array.bytes_at(idx);
         if idx > 0 && is_sorted && bytes[prev_start..prev_end] >= *slice.as_slice() {
             is_sorted = false;
@@ -3178,13 +3261,21 @@ fn build_flat_dict_from_varbinview(
         };
         offsets.push(offset);
     }
-    Ok(Some(FlatDict {
+    let flat = FlatDict {
         offsets: vortex::buffer::Buffer::<u32>::from(offsets),
         bytes,
         is_sorted,
         empty_code,
         is_binary: matches!(array.dtype(), DType::Binary(_)),
-    }))
+    };
+    if all_valid {
+        Ok(Some(BuiltVarBinFlatDict::AllValid(flat)))
+    } else {
+        Ok(Some(BuiltVarBinFlatDict::Nullable(NullableFlatDict {
+            flat,
+            validity: Some(mask.to_bit_buffer()),
+        })))
+    }
 }
 
 /// Collects stable `(DataTenantId, ObjectIdentity, SegmentId, rel_offset, len)`

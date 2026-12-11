@@ -2942,16 +2942,11 @@ async fn execute_compact_fingerprint_top_k(
     let compact_cancel = ctx.exec_cancel.child_token();
     let _compact_cancel_guard = CancelOnDropGuard(compact_cancel.clone());
 
-    let hash_only_col_id = spec
-        .source_field
-        .metadata()
-        .get("PARQUET:field_id")
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or_else(|| u32::try_from(spec.source_scan_col).unwrap_or(0));
-    let _hash_only_guard = crate::oracle::vortex_scan::bind_source_hash_only_cols(
-        &spec.vortex_source,
-        [hash_only_col_id],
-    );
+    // Do NOT bind `hash_only_cols` here: pushed-down Vortex predicates on the
+    // grouped column (e.g. `col <> ''`) evaluate against the dictionary values
+    // array, and high-cardinality Top-K relies on `CompactFingerprintCollector`
+    // + bounded `CompactHashBucketTable` (dense per-code counting + 64-way
+    // parallel radix partitioning) rather than per-row `HashMap` accumulation.
 
     let mut scheduler_reservation = FusedReservation::new("FusedDictGroupExec[scheduler]", pool);
     let seed_bytes = target_partitions.saturating_mul(size_of::<(usize, Morsel)>());

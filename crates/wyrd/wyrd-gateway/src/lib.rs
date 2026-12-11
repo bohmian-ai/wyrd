@@ -38,6 +38,7 @@ pub use health::DeploymentHealth;
 pub use managed::ManagedSecretBinding;
 pub use pricing::{
     GatewayCost, PRICE_CATALOG_SOURCE, PriceBook, PriceCatalog, PriceCatalogError, PricedModel,
+    PricingContext,
 };
 pub use request::RequestJson;
 pub use routing::{CallPlan, PlannedCandidate};

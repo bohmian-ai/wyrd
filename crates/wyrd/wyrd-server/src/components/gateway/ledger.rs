@@ -40,7 +40,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use wyrd_gateway::{
     AttemptRecord, CallExecution, CallPlan, GatewayCost, GatewayTenantSnapshot, PriceBook,
-    PriceCatalog,
+    PriceCatalog, PricingContext,
 };
 use wyrd_runtime::Principal;
 use wyrd_spec::DataTenantId;
@@ -77,6 +77,9 @@ pub(crate) struct LedgerCall<'s> {
     pub catalog: Option<&'s PriceCatalog>,
     /// Largest usage the call can incur, or `None` when it is unbounded.
     pub usage_bound: Option<&'s [GatewayUsageAmount]>,
+    /// Billing-relevant request properties (hosted search tools, service tier)
+    /// gating catalog entries with optional surcharges or price variants.
+    pub pricing_context: PricingContext,
     /// Admission time fixing pricing, limit windows, and budget periods.
     pub admitted_at: DateTime<Utc>,
 }
@@ -196,11 +199,12 @@ fn valuation<'a>(
     attempts: impl IntoIterator<Item = &'a AttemptRecord>,
     at: DateTime<Utc>,
     required: Option<&CurrencyCode>,
+    context: PricingContext,
 ) -> Option<(GatewayCost, CurrencyCode, BTreeSet<String>)> {
     let mut total: Option<(GatewayCost, CurrencyCode)> = None;
     let mut versions = BTreeSet::new();
     for attempt in attempts.into_iter().filter(|attempt| attempt.billable) {
-        let priced = book.select(&attempt.model, at)?;
+        let priced = book.select_for(&attempt.model, at, context)?;
         let cost = priced.cost(attempt.usage.normalized.as_ref()?)?;
         if required.is_some_and(|currency| currency != priced.currency())
             || total
@@ -264,7 +268,8 @@ impl Accounted {
         let mut billed = false;
         let analytics = call.analytics();
         for attempt in &execution.attempts {
-            let priced = analytics.select(&attempt.model, call.admitted_at);
+            let priced =
+                analytics.select_for(&attempt.model, call.admitted_at, call.pricing_context);
             let normalized = attempt
                 .billable
                 .then_some(())
@@ -357,11 +362,19 @@ impl Accounted {
             &execution.attempts,
             call.admitted_at,
             call.budget_currency(),
+            call.pricing_context,
         );
         let budget = enforced
             .as_ref()
             .filter(|enforced| {
-                valuation(&analytics, &execution.attempts, call.admitted_at, None).as_ref()
+                valuation(
+                    &analytics,
+                    &execution.attempts,
+                    call.admitted_at,
+                    None,
+                    call.pricing_context,
+                )
+                .as_ref()
                     != Some(*enforced)
             })
             .map(|(total, currency, applied)| BudgetValuation {
@@ -386,6 +399,7 @@ impl Accounted {
                         covered(),
                         call.admitted_at,
                         call.budget_currency(),
+                        call.pricing_context,
                     );
                     Settled {
                         reservation: reservation.id.as_uuid(),
@@ -403,6 +417,7 @@ impl Accounted {
                                         [attempt],
                                         call.admitted_at,
                                         call.budget_currency(),
+                                        call.pricing_context,
                                     )
                                 })
                                 .map(|(cost, ..)| cost)
@@ -509,7 +524,7 @@ impl<'u> GatewayLedger<'u> {
         let enforcement = call.enforcement();
         let currency = call.budget_currency();
         let bound = |model: &ModelRef| {
-            let priced = enforcement.select(model, now)?;
+            let priced = enforcement.select_for(model, now, call.pricing_context)?;
             if currency.is_some_and(|currency| currency != priced.currency()) {
                 return None;
             }

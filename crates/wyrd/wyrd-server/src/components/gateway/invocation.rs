@@ -323,6 +323,10 @@ impl AdmittedCall {
             snapshot: &self.snapshot,
             catalog: self.catalog.as_deref(),
             usage_bound: self.usage_bound.as_deref(),
+            pricing_context: wyrd_gateway::PricingContext::from_request(
+                self.batch.is_some(),
+                &self.body,
+            ),
             admitted_at: self.admitted_at,
         }
     }

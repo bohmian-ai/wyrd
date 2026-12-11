@@ -59,7 +59,9 @@ type Answer = (
 struct ToolCall {
     id: String,
     name: String,
-    args: serde_json::Value,
+    /// Parsed JSON arguments, or the `serde_json` parse error when the model
+    /// emitted malformed JSON for this call.
+    args: Result<serde_json::Value, String>,
 }
 
 impl Agent {
@@ -699,7 +701,7 @@ impl Agent {
                 ChainResult::Replaced(replacement) => replacement,
             };
             let assistant = assistant_message(&self.id, &response)?;
-            let tool_calls = tool_calls_from_response(&response)?;
+            let tool_calls = tool_calls_from_response(&response);
             let mut assistant_turn = SessionTurn {
                 role: Role::Assistant,
                 content: response
@@ -816,12 +818,57 @@ impl Agent {
                             .ok_or_else(|| AgentError::ToolNotInAgent {
                                 name: call.name.clone(),
                             })?;
+                        let raw_args = match call.args {
+                            Ok(args) => args,
+                            Err(detail) => {
+                                let invalid_error = AgentError::InvalidToolArgs {
+                                    tool: call.name.clone(),
+                                    detail,
+                                };
+                                let code = invalid_error.code();
+                                record_error(&tool_span, code);
+                                let content = serde_json::json!({
+                                    "code": code,
+                                    "error": format!(
+                                        "{invalid_error}. Emit valid compact JSON arguments matching the tool schema."
+                                    ),
+                                });
+                                journal
+                                    .append(JournalEvent::ToolCall {
+                                        iteration,
+                                        call_id: call.id.clone(),
+                                        tool_name: call.name.clone(),
+                                        args: serde_json::json!({ "_invalid_json": true }),
+                                    })
+                                    .await
+                                    .map_err(|source| AgentError::JournalAppendFailed { source })?;
+                                journal
+                                    .append(JournalEvent::ToolResult {
+                                        iteration,
+                                        call_id: call.id.clone(),
+                                        ok: false,
+                                        output: content.clone(),
+                                        media: Vec::new(),
+                                    })
+                                    .await
+                                    .map_err(|source| AgentError::JournalAppendFailed { source })?;
+                                return Ok((
+                                    idx,
+                                    ConversationTurn::ToolResult {
+                                        call_id: call.id,
+                                        ok: false,
+                                        content,
+                                        media: Vec::new(),
+                                    },
+                                ));
+                            }
+                        };
                         journal
                             .append(JournalEvent::ToolCall {
                                 iteration,
                                 call_id: call.id.clone(),
                                 tool_name: call.name.clone(),
-                                args: redact_tool_args(call.args.clone()),
+                                args: redact_tool_args(raw_args.clone()),
                             })
                             .await
                             .map_err(|source| AgentError::JournalAppendFailed { source })?;
@@ -829,7 +876,7 @@ impl Agent {
                             &before_tool,
                             &ctx,
                             tool.as_ref(),
-                            call.args,
+                            raw_args,
                             "before_tool",
                         )? {
                             ChainResult::Abort(error, _) => {
@@ -1609,23 +1656,15 @@ fn tool_descriptors(tools: &[Arc<dyn AgentTool>]) -> Vec<ToolDescriptor> {
         .collect()
 }
 
-fn tool_calls_from_response(response: &skald_spec::ProviderResponse) -> AgentResult<Vec<ToolCall>> {
+fn tool_calls_from_response(response: &skald_spec::ProviderResponse) -> Vec<ToolCall> {
     response
         .adapter()
         .tool_calls()
         .into_iter()
-        .map(|call| {
-            let args = serde_json::from_str(&call.arguments).map_err(|error| {
-                AgentError::InvalidToolArgs {
-                    tool: call.name.clone().into_owned(),
-                    detail: error.to_string(),
-                }
-            })?;
-            Ok(ToolCall {
-                id: call.id.into_owned(),
-                name: call.name.into_owned(),
-                args,
-            })
+        .map(|call| ToolCall {
+            id: call.id.into_owned(),
+            name: call.name.into_owned(),
+            args: serde_json::from_str(&call.arguments).map_err(|error| error.to_string()),
         })
         .collect()
 }

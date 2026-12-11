@@ -3237,10 +3237,10 @@ pub struct GatewayPriceCatalogConfig {
 }
 
 impl GatewayPriceCatalogConfig {
-    /// The public genai-prices catalog.
+    /// The public genai-prices v2 catalog.
     fn default_url() -> Url {
         Url::parse(
-            "https://raw.githubusercontent.com/pydantic/genai-prices/main/prices/data_slim.json",
+            "https://raw.githubusercontent.com/pydantic/genai-prices/main/prices/new_data/v2/data_slim.json",
         )
         .expect("the default price catalog URL parses")
     }

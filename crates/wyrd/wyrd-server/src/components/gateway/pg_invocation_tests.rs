@@ -2400,6 +2400,7 @@ async fn gateway_token_limits_hold_exposure_in_the_admission_window() {
         snapshot: &snapshot,
         catalog: None,
         usage_bound: Some(&usage_bound),
+        pricing_context: wyrd_gateway::PricingContext::default(),
         admitted_at,
     };
     let mut plan = CallPlan::new(
@@ -2550,6 +2551,7 @@ async fn gateway_targeted_token_limits_settle_covered_attempts_only() {
             snapshot: &snapshot,
             catalog: None,
             usage_bound: Some(&usage_bound),
+            pricing_context: wyrd_gateway::PricingContext::default(),
             admitted_at,
         };
         let mut plan = CallPlan::new(

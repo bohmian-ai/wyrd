@@ -20,6 +20,8 @@ use wyrd_spec::gateway::{
     ProviderDeployment,
 };
 
+use crate::request::RequestJson;
+
 /// Fractional digits kept in computed costs; longer fractions truncate.
 const COST_SCALE: i64 = 12;
 
@@ -288,6 +290,52 @@ fn subset_parent(dimension: &str) -> Option<&'static str> {
         .map(|(_, parent)| *parent)
 }
 
+/// Billing-relevant properties of one request that determine whether a
+/// catalog entry with optional server-side surcharges or price variants
+/// can price it exactly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PricingContext {
+    /// Whether the request may incur provider-hosted search surcharges
+    /// (such as OpenAI `web_search` or `file_search` tools), or cannot be
+    /// proven free of them.
+    pub hosted_search_tools: bool,
+    /// Whether the request selects a non-default service tier or processing
+    /// variant (such as `flex`, `priority`, `fast`, or `batch`).
+    pub non_default_variant: bool,
+}
+
+impl PricingContext {
+    /// Extracts pricing eligibility facts from `is_batch` and `body`.
+    ///
+    /// Inspects only the `tools` and `service_tier` members of `body` so
+    /// canonical bodies stay undecoded when neither is present. Any
+    /// non-function tool (or malformed `tools` value) conservatively sets
+    /// `hosted_search_tools`; any batch call or explicit `service_tier`
+    /// other than `"default"` conservatively sets `non_default_variant`.
+    #[must_use]
+    pub fn from_request(is_batch: bool, body: &RequestJson) -> Self {
+        let hosted_search_tools = match body.member("tools") {
+            None => false,
+            Some(value) if value.is_null() => false,
+            Some(value) => value.as_array().is_none_or(|tools| {
+                tools.iter().any(|tool| {
+                    tool.get("type").and_then(serde_json::Value::as_str) != Some("function")
+                })
+            }),
+        };
+        let non_default_variant = is_batch
+            || match body.member("service_tier") {
+                None => false,
+                Some(value) if value.is_null() => false,
+                Some(value) => value.as_str() != Some("default"),
+            };
+        Self {
+            hosted_search_tools,
+            non_default_variant,
+        }
+    }
+}
+
 /// The prices one valuation consults: the tenant's own versions first, then
 /// a catalog revision for models the tenant does not price.
 #[derive(Debug, Clone, Copy)]
@@ -316,11 +364,25 @@ impl<'a> PriceBook<'a> {
         }
     }
 
-    /// The price of `model` at `admitted_at`: the tenant's version in force,
-    /// else the catalog entry for its deployment's adapter, else `None`
-    /// (unpriced).
+    /// The price of `model` at `admitted_at` under standard request context:
+    /// the tenant's version in force, else the catalog entry for its
+    /// deployment's adapter, else `None` (unpriced).
     #[must_use]
     pub fn select(&self, model: &ModelRef, admitted_at: DateTime<Utc>) -> Option<PricedModel<'a>> {
+        self.select_for(model, admitted_at, PricingContext::default())
+    }
+
+    /// The price of `model` at `admitted_at` for a request described by
+    /// `context`: the tenant's version in force, else the catalog entry for
+    /// its deployment's adapter when `context` does not invoke an unbilled
+    /// surcharge or unresolved price variant, else `None` (unpriced).
+    #[must_use]
+    pub fn select_for(
+        &self,
+        model: &ModelRef,
+        admitted_at: DateTime<Utc>,
+        context: PricingContext,
+    ) -> Option<PricedModel<'a>> {
         PricedModel::select(self.governance, model, admitted_at).or_else(|| {
             let adapter = &self
                 .deployments
@@ -328,7 +390,7 @@ impl<'a> PriceBook<'a> {
                 .find(|deployment| deployment.name == model.deployment)?
                 .adapter;
             self.catalog?
-                .price(adapter, model.model.as_str(), admitted_at)
+                .price_for(adapter, model.model.as_str(), admitted_at, context)
         })
     }
 }
@@ -367,9 +429,21 @@ pub struct PriceCatalog {
     providers: Vec<(String, Vec<CatalogModel>)>,
 }
 
+/// One parsed genai-prices rate set and whether it carries optional
+/// hosted-search surcharges that apply only to requests using hosted search
+/// tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogRateSet {
+    /// Supported per-million-token rates.
+    rates: Vec<GatewayPriceRate>,
+    /// True when the catalog entry declares optional hosted-search surcharges
+    /// (`web_searches_kcount` / `storage_searches_kcount`).
+    has_hosted_search_surcharges: bool,
+}
+
 /// A model's catalog rates, each with the start date it applies from, or
 /// `None` for rates with no start date.
-type DatedRates = Vec<(Option<DateTime<Utc>>, Vec<GatewayPriceRate>)>;
+type DatedRates = Vec<(Option<DateTime<Utc>>, CatalogRateSet)>;
 
 /// One catalog model entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,6 +453,10 @@ struct CatalogModel {
     /// Supported rates, or `None` when any price condition or kind is
     /// unsupported.
     prices: Option<DatedRates>,
+    /// True when the model declares non-empty `price_variants` (such as
+    /// `flex`, `priority`, `fast`, or `batch`), so non-default request
+    /// variants stay unpriced until variant selection is wired.
+    has_price_variants: bool,
 }
 
 /// A genai-prices model-name predicate.
@@ -449,6 +527,15 @@ const CATALOG_DIMENSIONS: [(&str, &str); 6] = [
     ("output_audio_mtok", "audio_output_tokens"),
 ];
 
+/// Optional server-side search surcharge keys declared in genai-prices v2.
+///
+/// Unlike mandatory per-request fees such as `requests_kcount`, these apply
+/// only when a request invokes provider-hosted search tools. Calls proven free
+/// of hosted search tools remain exact-priced on token rates; calls that may
+/// invoke hosted search stay unpriced (`None`).
+const OPTIONAL_SEARCH_SURCHARGE_KEYS: [&str; 2] =
+    ["web_searches_kcount", "storage_searches_kcount"];
+
 impl PriceCatalog {
     /// Validates and parses one fetched genai-prices `document` as
     /// `revision`, fetched at `fetched_at`.
@@ -490,9 +577,14 @@ impl PriceCatalog {
                     .map(|model| {
                         let matcher = model.get("match").ok_or(PriceCatalogError::Shape)?;
                         let prices = model.get("prices").ok_or(PriceCatalogError::Shape)?;
+                        let has_price_variants = model
+                            .get("price_variants")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|variants| !variants.is_empty());
                         Ok(CatalogModel {
                             matcher: Clause::parse(matcher),
                             prices: catalog_prices(prices),
+                            has_price_variants,
                         })
                     })
                     .collect::<Result<Vec<_>, PriceCatalogError>>()?;
@@ -527,9 +619,10 @@ impl PriceCatalog {
         self.fetched_at
     }
 
-    /// The catalog price of `model` served by `adapter` at `admitted_at`,
-    /// or `None` when the adapter has no catalog provider, no entry matches,
-    /// or the matching entry is unsupported.
+    /// The catalog price of `model` served by `adapter` at `admitted_at`
+    /// under standard request context, or `None` when the adapter has no
+    /// catalog provider, no entry matches, or the matching entry is
+    /// unsupported.
     ///
     /// The first matching entry of the adapter's provider applies; of its
     /// prices, the last whose start date has passed, as genai-prices
@@ -541,6 +634,21 @@ impl PriceCatalog {
         model: &str,
         admitted_at: DateTime<Utc>,
     ) -> Option<PricedModel<'_>> {
+        self.price_for(adapter, model, admitted_at, PricingContext::default())
+    }
+
+    /// The catalog price of `model` served by `adapter` at `admitted_at` for
+    /// `context`, or `None` when the adapter has no catalog provider, no entry
+    /// matches, the matching entry is unsupported, or `context` triggers an
+    /// optional hosted-search surcharge or unresolved price variant.
+    #[must_use]
+    pub fn price_for(
+        &self,
+        adapter: &ProviderAdapter,
+        model: &str,
+        admitted_at: DateTime<Utc>,
+        context: PricingContext,
+    ) -> Option<PricedModel<'_>> {
         let provider = match adapter {
             ProviderAdapter::OpenAi => "openai",
             ProviderAdapter::Anthropic => "anthropic",
@@ -550,17 +658,23 @@ impl PriceCatalog {
         let name = model.to_ascii_lowercase();
         let (_, models) = self.providers.iter().find(|(id, _)| id == provider)?;
         let entry = models.iter().find(|entry| entry.matcher.matches(&name))?;
-        let rates = entry
+        if entry.has_price_variants && context.non_default_variant {
+            return None;
+        }
+        let rate_set = entry
             .prices
             .as_ref()?
             .iter()
             .rev()
             .find(|(from, _)| from.is_none_or(|from| from <= admitted_at))
-            .map(|(_, rates)| rates)?;
+            .map(|(_, rate_set)| rate_set)?;
+        if rate_set.has_hosted_search_surcharges && context.hosted_search_tools {
+            return None;
+        }
         Some(PricedModel {
             version: &self.version,
             currency: &self.currency,
-            rates,
+            rates: &rate_set.rates,
             catalog: true,
         })
     }
@@ -596,9 +710,9 @@ fn catalog_prices(prices: &serde_json::Value) -> Option<DatedRates> {
 }
 
 /// Rates of one genai-prices price set, or `None` when it names an
-/// unsupported key or a malformed price. A tier starting at `start` applies
-/// to calls whose input exceeds `start` tokens.
-fn catalog_rates(set: &serde_json::Value) -> Option<Vec<GatewayPriceRate>> {
+/// unsupported mandatory key or a malformed price. A tier starting at `start`
+/// applies to calls whose input exceeds `start` tokens.
+fn catalog_rates(set: &serde_json::Value) -> Option<CatalogRateSet> {
     let rate = |dimension: &str, price: &serde_json::Value, min| {
         Some(GatewayPriceRate {
             dimension: dimension.to_owned(),
@@ -608,7 +722,18 @@ fn catalog_rates(set: &serde_json::Value) -> Option<Vec<GatewayPriceRate>> {
         })
     };
     let mut rates = Vec::new();
+    let mut has_hosted_search_surcharges = false;
     for (key, price) in set.as_object()? {
+        if OPTIONAL_SEARCH_SURCHARGE_KEYS.contains(&key.as_str()) {
+            // Validate the surcharge shape so malformed documents are still rejected.
+            if price.is_number() {
+                catalog_decimal(price)?;
+            } else {
+                catalog_decimal(price.get("base")?)?;
+            }
+            has_hosted_search_surcharges = true;
+            continue;
+        }
         let (_, dimension) = CATALOG_DIMENSIONS.iter().find(|(name, _)| name == key)?;
         if price.is_number() {
             rates.push(rate(dimension, price, None)?);
@@ -624,7 +749,10 @@ fn catalog_rates(set: &serde_json::Value) -> Option<Vec<GatewayPriceRate>> {
             )?);
         }
     }
-    (!rates.is_empty()).then_some(rates)
+    (!rates.is_empty()).then_some(CatalogRateSet {
+        rates,
+        has_hosted_search_surcharges,
+    })
 }
 
 /// The exact non-negative decimal of a JSON number price.
@@ -949,6 +1077,120 @@ mod tests {
         assert_eq!(
             PriceCatalog::parse(br#"[{"id":"openai","models":[]}]"#, "abc", fetched),
             Err(PriceCatalogError::Empty)
+        );
+    }
+
+    /// Representative genai-prices v2 entries with optional search surcharges
+    /// and price variants price ordinary function-tool calls exactly while
+    /// keeping hosted-search, non-default service_tier, batch, and mandatory
+    /// per-request fee entries unpriced.
+    #[test]
+    fn v2_catalog_prices_ordinary_requests_and_gates_search_and_variants() {
+        let fetched = Utc::now();
+        let document = json!([
+            {"id": "openai", "models": [
+                {"id": "gpt-6-luna",
+                 "match": {"or": [{"equals": "gpt-6-luna"}, {"regex": r"^gpt-6-luna-\d{4}-\d{2}-\d{2}$"}]},
+                 "prices": {
+                     "input_mtok": {"base": 0.1, "tiers": [{"start": 272_000, "price": 0.2}]},
+                     "cache_write_mtok": {"base": 0.125, "tiers": [{"start": 272_000, "price": 0.25}]},
+                     "cache_read_mtok": {"base": 0.01, "tiers": [{"start": 272_000, "price": 0.02}]},
+                     "output_mtok": {"base": 0.5, "tiers": [{"start": 272_000, "price": 0.75}]},
+                     "web_searches_kcount": 10,
+                     "storage_searches_kcount": 2.5
+                 },
+                 "price_variants": [
+                     {"when": {"service_tier": "default"}, "prices": {}},
+                     {"when": {"service_tier": "priority"}, "prices": {"input_mtok": 0.2, "output_mtok": 1.0}}
+                 ]},
+                {"id": "o-requests",
+                 "match": {"equals": "o-requests"},
+                 "prices": {"input_mtok": 1, "requests_kcount": 3}}
+            ]}
+        ]);
+        let catalog =
+            PriceCatalog::parse(document.to_string().as_bytes(), "v2rev", fetched).expect("v2");
+
+        // Ordinary function-tool request: priced exactly.
+        let ordinary_body = RequestJson::from(json!({
+            "model": "gpt-6-luna",
+            "tools": [{"type": "function", "name": "wyrd_tool", "parameters": {}}]
+        }));
+        let ordinary_ctx = PricingContext::from_request(false, &ordinary_body);
+        assert_eq!(ordinary_ctx, PricingContext::default());
+        let priced = catalog
+            .price_for(
+                &ProviderAdapter::OpenAi,
+                "gpt-6-luna",
+                fetched,
+                ordinary_ctx,
+            )
+            .expect("gpt-6-luna ordinary price");
+        // 6,826 uncached in @ 0.1/M = 0.0006826; 26,565 cached @ 0.01/M = 0.00026565;
+        // 641 out @ 0.5/M = 0.0003205; total = 0.00126875 USD.
+        let cost = priced
+            .cost(&usage(&[
+                ("input_tokens", "tokens", "33391"),
+                ("cache_read_input_tokens", "tokens", "26565"),
+                ("output_tokens", "tokens", "641"),
+            ]))
+            .expect("exact cost");
+        assert_eq!(cost.to_decimal().as_str(), "0.00126875");
+
+        // Hosted web_search tool: unpriced (never under-bill).
+        let search_body = RequestJson::from(json!({
+            "model": "gpt-6-luna",
+            "tools": [{"type": "web_search_preview"}]
+        }));
+        let search_ctx = PricingContext::from_request(false, &search_body);
+        assert!(search_ctx.hosted_search_tools);
+        assert_eq!(
+            catalog.price_for(&ProviderAdapter::OpenAi, "gpt-6-luna", fetched, search_ctx),
+            None
+        );
+
+        // Non-default service_tier and batch calls: unpriced until variant pricing is wired.
+        let priority_body = RequestJson::from(json!({
+            "model": "gpt-6-luna",
+            "service_tier": "priority"
+        }));
+        let priority_ctx = PricingContext::from_request(false, &priority_body);
+        assert!(priority_ctx.non_default_variant);
+        assert_eq!(
+            catalog.price_for(
+                &ProviderAdapter::OpenAi,
+                "gpt-6-luna",
+                fetched,
+                priority_ctx
+            ),
+            None
+        );
+        let batch_ctx = PricingContext::from_request(true, &ordinary_body);
+        assert!(batch_ctx.non_default_variant);
+        assert_eq!(
+            catalog.price_for(&ProviderAdapter::OpenAi, "gpt-6-luna", fetched, batch_ctx),
+            None
+        );
+
+        // Mandatory per-request fee stays rejected even for ordinary requests.
+        assert_eq!(
+            catalog.price_for(
+                &ProviderAdapter::OpenAi,
+                "o-requests",
+                fetched,
+                ordinary_ctx
+            ),
+            None
+        );
+        // Dated regex alias stays conservatively unpriced.
+        assert_eq!(
+            catalog.price_for(
+                &ProviderAdapter::OpenAi,
+                "gpt-6-luna-2026-10-01",
+                fetched,
+                ordinary_ctx
+            ),
+            None
         );
     }
 }

@@ -43,9 +43,9 @@ use vortex_datafusion::VortexSource;
 
 use super::dictionary::countwalk::{
     CompactConfirmedWinner, CompactEmitOpts, CompactFingerprintCollector, CompactHashBucketTable,
-    CompactHashRecord, CompactWorkerRegistry, DictGroupAccumulator, DictGroupAggKind, DictTopKSpec,
-    EmitBatchOpts, MergeSlotRemapScratch, compact_winners_allocated_bytes,
-    merge_and_emit_compact_top_k,
+    CompactHashRecord, CompactWorkerRegistry, DerivedDictKeyCache, DictGroupAccumulator,
+    DictGroupAggKind, DictTopKSpec, EmitBatchOpts, MergeSlotRemapScratch,
+    compact_winners_allocated_bytes, merge_and_emit_compact_top_k,
 };
 use super::dictionary::front_light::CodeTileScratch;
 use super::dictionary::{
@@ -66,6 +66,7 @@ use crate::oracle::profile::{
     BYTES_READ_METRIC, FILES_OPENED_METRIC, GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC,
     SEGMENTS_SCANNED_METRIC,
 };
+use crate::oracle::vortex_engine::dict_eval::{NativeKernel, detect_native_kernel};
 use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
 
 /// Minimum total cross-worker group count required to trigger parallel
@@ -455,6 +456,10 @@ struct MorselWorkerShared {
     substrate: DictGroupSubstrateMetrics,
     /// Query memory pool for worker-local [`FusedReservation`].
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    /// Optional query-scoped native derived-key cache shared across workers so
+    /// each dictionary's native `PrefixDelimExtract` host extraction is
+    /// computed once per dictionary across all worker flushes.
+    derived_key_cache: Option<Arc<DerivedDictKeyCache>>,
     /// Optional execution-local barrier for overlap and cancellation tests.
     #[cfg(test)]
     worker_barrier: Option<Arc<tokio::sync::Barrier>>,
@@ -477,6 +482,7 @@ async fn run_morsel_worker(
     shared: Arc<MorselWorkerShared>,
 ) -> DataFusionResult<(DictGroupAccumulator, FusedReservation)> {
     let mut acc = DictGroupAccumulator::new(&shared.spec.aggs);
+    acc.set_derived_key_cache(shared.derived_key_cache.clone());
     let mut reservation =
         FusedReservation::new(format!("FusedDictGroupExec[w:{worker_idx}]"), &shared.pool);
     let required_scratch =
@@ -593,6 +599,7 @@ async fn run_morsel_worker(
     dict_state.unbind();
     drop(dict_state);
     drop(scratch);
+    acc.clear_derived_key_cache();
     reservation.sync_exact(acc.allocated_bytes())?;
     Ok((acc, reservation))
 }
@@ -1895,7 +1902,7 @@ async fn execute_compact_fingerprint_top_k(
         let cancel_w = merge_cancel.clone();
 
         merge_join.spawn(async move {
-            let mut table = CompactHashBucketTable::with_top_k_limit(Some(top_k.limit));
+            let mut table = CompactHashBucketTable::new();
             let mut table_res = FusedReservation::new(
                 format!("FusedDictGroupExec[compact_merge:{merge_idx}]"),
                 &pool_w,
@@ -2182,6 +2189,17 @@ async fn execute_dict_group_scan(
         hooks.spawned_workers.store(seeds.len(), Ordering::Relaxed);
     }
 
+    let derived_key_cache = spec.key_expr.as_ref().and_then(|expr| {
+        let input_schema = Arc::new(arrow::datatypes::Schema::new(vec![Arc::clone(
+            &spec.source_field,
+        )]));
+        matches!(
+            detect_native_kernel(expr, &input_schema),
+            Some(NativeKernel::PrefixDelimExtract(_))
+        )
+        .then(|| Arc::new(DerivedDictKeyCache::new(Arc::clone(&pool))))
+    });
+
     let worker_count = seeds.len();
     let shared_worker = Arc::new(MorselWorkerShared {
         scheduler: Arc::clone(&scheduler),
@@ -2191,6 +2209,7 @@ async fn execute_dict_group_scan(
         work_diag: work_diag.clone(),
         substrate,
         pool: Arc::clone(&pool),
+        derived_key_cache,
         #[cfg(test)]
         worker_barrier: test_hooks.as_ref().and_then(|h| h.worker_barrier.clone()),
     });
@@ -4189,6 +4208,258 @@ mod tests {
         q13_expected.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         q13_expected.truncate(5);
         assert_eq!(q13_actual, q13_expected);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// End-to-end SQL parity test for the Q28 query shape
+    /// (`REGEXP_REPLACE(referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')` +
+    /// `AVG(LENGTH(referer))` + `COUNT(*)` + `MIN(referer)` with `WHERE referer <> ''`)
+    /// over multi-file dictionary-encoded Vortex files, verifying exact parity
+    /// against vanilla DataFusion SQL and `pool.reserved() == 0`.
+    #[tokio::test]
+    async fn q28_native_regexp_replace_host_and_avg_length_sql_parity() {
+        use std::collections::HashMap;
+
+        use arrow::array::{Array, Float64Array, Int64Array, StringArray, StringViewArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::memory::MemTable;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::functions::regex::regexp_replace;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+        use datafusion::physical_plan::{ExecutionPlan, collect};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use datafusion::scalar::ScalarValue;
+        use object_store::ObjectStoreExt as _;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use vortex::VortexSessionDefault as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::session::VortexSession;
+
+        use crate::oracle::fused::dictionary::countwalk::LengthMetric;
+
+        let store = Arc::new(InMemory::new());
+        let vx_session = VortexSession::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "referer",
+            DataType::Utf8View,
+            true,
+        )]));
+
+        let referer_samples: &[Option<&str>] = &[
+            Some(""),
+            Some("http://www.alpha.example/p/1"),
+            Some("https://alpha.example/p/22"),
+            Some("https://www.beta.test/caf\u{00e9}/item"),
+            Some("http://beta.test/x"),
+            Some("http://www./edge"),
+            Some("https://gamma.io/a/b/c"),
+            Some("plain-non-url"),
+            Some("http://newline.org/a\nb"),
+            None,
+        ];
+
+        let mut all_batches: Vec<RecordBatch> = Vec::new();
+        let mut file_groups: Vec<FileGroup> = Vec::new();
+        for file_idx in 0..4_usize {
+            let mut vals: Vec<Option<&str>> = Vec::with_capacity(2_000);
+            for row in 0..2_000_usize {
+                vals.push(referer_samples[(row * 7 + file_idx * 3) % referer_samples.len()]);
+            }
+            let arr = Arc::new(StringViewArray::from(vals));
+            let rb = RecordBatch::try_new(Arc::clone(&schema), vec![arr]).expect("rb");
+            all_batches.push(rb.clone());
+
+            let vx_arr = vx_session
+                .arrow()
+                .from_arrow_record_batch(rb, &schema)
+                .expect("from_arrow");
+            let mut buf = Vec::new();
+            vx_session
+                .write_options()
+                .write(&mut buf, vx_arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            let path = ObjPath::from(format!("q28_part_{file_idx}.vortex"));
+            let len = buf.len() as u64;
+            store.put(&path, buf.into()).await.expect("put");
+            file_groups.push(FileGroup::new(vec![PartitionedFile::new(
+                path.to_string(),
+                len,
+            )]));
+        }
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("runtime");
+        runtime.register_object_store(
+            ObjectStoreUrl::parse("memory://q28/")
+                .expect("url")
+                .as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(4),
+            runtime,
+        );
+
+        // Baseline via vanilla DataFusion SQL.
+        let mem_table = MemTable::try_new(Arc::clone(&schema), vec![all_batches]).expect("mem");
+        ctx.register_table("hits", Arc::new(mem_table))
+            .expect("register");
+        let df_batches = ctx
+            .sql(
+                "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                        AVG(LENGTH(referer)) AS l, \
+                        COUNT(*) AS c, \
+                        MIN(referer) AS mn \
+                 FROM hits \
+                 WHERE referer <> '' \
+                 GROUP BY 1",
+            )
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("collect sql");
+
+        // FusedDictGroupExec with pushed `referer <> ''` + native `REGEXP_REPLACE` key_expr.
+        let not_empty_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("referer", 0)),
+            Operator::NotEq,
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
+        ));
+        let base_source = VortexSource::new(Arc::clone(&schema).into(), vx_session.clone());
+        let pushed = datafusion::datasource::physical_plan::FileSource::try_pushdown_filters(
+            &base_source,
+            vec![not_empty_pred],
+            &datafusion::config::ConfigOptions::default(),
+        )
+        .expect("pushdown");
+        let vortex_source = Arc::new(
+            pushed
+                .updated_node
+                .expect("pushed node")
+                .downcast_ref::<VortexSource>()
+                .expect("VortexSource")
+                .clone(),
+        );
+        let file_scan_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://q28/").expect("url"),
+            Arc::clone(&vortex_source)
+                as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        )
+        .with_file_groups(file_groups)
+        .build();
+
+        let source_field = Arc::new(schema.field(0).clone());
+        let regex_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "regexp_replace",
+            regexp_replace(),
+            vec![
+                Arc::new(Column::new("referer", 0)),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                    r"^https?://(?:www\.)?([^/]+)/.*$".to_owned(),
+                )))),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
+            ],
+            Arc::new(Field::new("k", DataType::Utf8View, true)),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("l", DataType::Float64, true),
+            Field::new("c", DataType::Int64, false),
+            Field::new("mn", DataType::Utf8, true),
+        ]));
+        let exec: Arc<dyn ExecutionPlan> =
+            Arc::new(FusedDictGroupExec::from_spec(FusedDictGroupSpec {
+                file_scan_config,
+                vortex_source,
+                source_scan_col: 0,
+                source_field,
+                key_expr: Some(regex_expr),
+                key_output_type: DataType::Utf8,
+                aggs: vec![
+                    DictGroupAggKind::AvgLengthSameCol {
+                        metric: LengthMetric::CharLength,
+                    },
+                    DictGroupAggKind::CountStar,
+                    DictGroupAggKind::MinSameCol {
+                        data_type: DataType::Utf8,
+                    },
+                ],
+                output_mode: AggregateOutputMode::Single,
+                output_schema: out_schema,
+                has_filter: true,
+            }));
+        let fused_batches = collect(exec, ctx.task_ctx()).await.expect("collect fused");
+
+        let collect_map = |batches: &[RecordBatch]| {
+            let mut out: HashMap<String, (f64, i64, String)> = HashMap::new();
+            for b in batches {
+                let k_col = b.column(0);
+                let l_col = b
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("f64");
+                let c_col = b
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("i64");
+                let mn_col = b.column(3);
+                for i in 0..b.num_rows() {
+                    let k = if let Some(s) = k_col.as_any().downcast_ref::<StringArray>() {
+                        s.value(i).to_owned()
+                    } else {
+                        k_col
+                            .as_any()
+                            .downcast_ref::<StringViewArray>()
+                            .expect("str view")
+                            .value(i)
+                            .to_owned()
+                    };
+                    let mn = if let Some(s) = mn_col.as_any().downcast_ref::<StringArray>() {
+                        s.value(i).to_owned()
+                    } else {
+                        mn_col
+                            .as_any()
+                            .downcast_ref::<StringViewArray>()
+                            .expect("mn view")
+                            .value(i)
+                            .to_owned()
+                    };
+                    out.insert(k, (l_col.value(i), c_col.value(i), mn));
+                }
+            }
+            out
+        };
+
+        let expected = collect_map(&df_batches);
+        let actual = collect_map(&fused_batches);
+        assert_eq!(actual.len(), expected.len());
+        for (k, (exp_l, exp_c, exp_mn)) in &expected {
+            let (act_l, act_c, act_mn) = actual
+                .get(k)
+                .unwrap_or_else(|| panic!("missing key {k:?} in fused output"));
+            assert_eq!(act_c, exp_c, "count mismatch for key {k:?}");
+            assert_eq!(act_mn, exp_mn, "min mismatch for key {k:?}");
+            assert!(
+                (act_l - exp_l).abs() < 1e-12,
+                "avg length mismatch for key {k:?}: actual={act_l} expected={exp_l}"
+            );
+        }
         assert_eq!(pool.reserved(), 0);
     }
 }

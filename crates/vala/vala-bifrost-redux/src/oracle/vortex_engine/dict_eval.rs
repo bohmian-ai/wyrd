@@ -3915,18 +3915,42 @@ fn try_eval_native_byte_length(
     let Some(out_elem_bytes) = length_output_elem_bytes(output_dt) else {
         return Ok(None);
     };
-    if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
+    if let Some(fc_lens) = crate::oracle::vortex_scan::extract_front_coded_lengths(values) {
+        let lens = fc_lens.byte_lengths();
+        let n = lens.len();
+        let out_bytes = n.saturating_mul(out_elem_bytes);
+        reservation.try_grow(out_bytes)?;
+        let validity = values
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let out = build_length_prim_from_iter(
+            n,
+            lens.iter()
+                .map(|&byte_len| u64::from(byte_len).checked_mul(mul)),
+            validity,
+            output_dt,
+        )
+        .map(vortex::array::IntoArray::into_array);
+        if out.is_none() {
+            reservation.shrink(out_bytes.min(reservation.size()));
+        }
+        return Ok(out);
+    }
+    if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict_any(values) {
         let flat = retained.flat();
         let n = flat.len();
         let out_bytes = n.saturating_mul(out_elem_bytes);
         reservation.try_grow(out_bytes)?;
+        let validity = values
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let out = build_length_prim_from_iter(
             n,
             flat.offsets.windows(2).map(|w| {
                 let byte_len = w[1].checked_sub(w[0])?;
                 u64::from(byte_len).checked_mul(mul)
             }),
-            vortex::array::validity::Validity::NonNullable,
+            validity,
             output_dt,
         )
         .map(vortex::array::IntoArray::into_array);

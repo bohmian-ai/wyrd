@@ -482,6 +482,129 @@ impl RegionDepot {
         drop(evicted_typed);
     }
 
+    /// Clears and parks a batch of `Vec<T>` buffers whose byte capacities match
+    /// exact size classes in `[REGION_MIN, self.max_bytes]`, acquiring the
+    /// internal depot lock **once** for the entire batch.
+    ///
+    /// Buffers that do not match an exact size class, exceed `self.max_bytes`,
+    /// or would push the batch itself above `self.max_bytes` are dropped outside
+    /// the lock without contention. Evicted previously-parked buffers are also
+    /// dropped after releasing the lock.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internal type-id or peeked-iterator invariant is
+    /// violated (unreachable under valid Rust type identity).
+    pub(crate) fn put_vecs<T: Send + 'static>(&self, vecs: impl IntoIterator<Item = Vec<T>>) {
+        let elem_size = size_of::<T>();
+        if elem_size == 0 || self.max_bytes < REGION_MIN {
+            return;
+        }
+        if TypeId::of::<T>() == TypeId::of::<u8>() {
+            let mut staged: Vec<(usize, Vec<u8>)> = Vec::new();
+            let mut accepted_bytes = 0usize;
+            for vec in vecs {
+                let any: Box<dyn Any> = Box::new(vec);
+                let mut buf = *any.downcast::<Vec<u8>>().expect("TypeId matched u8");
+                let cap = buf.capacity();
+                if cap < REGION_MIN || cap > self.max_bytes {
+                    continue;
+                }
+                let Some(class) = Self::park_class_of(cap) else {
+                    continue;
+                };
+                if accepted_bytes.saturating_add(cap) > self.max_bytes {
+                    continue;
+                }
+                buf.clear();
+                accepted_bytes = accepted_bytes.saturating_add(cap);
+                staged.push((class, buf));
+            }
+            if staged.is_empty() {
+                return;
+            }
+            let mut evicted_bytes = Vec::new();
+            let mut evicted_typed = Vec::new();
+            if let Ok(mut state) = self.state.lock() {
+                self.evict_to_fit_locked(
+                    &mut state,
+                    accepted_bytes,
+                    &mut evicted_bytes,
+                    &mut evicted_typed,
+                );
+                for (class, buf) in staged {
+                    state.clock = state.clock.wrapping_add(1);
+                    let stamp = state.clock;
+                    state.buckets[class].push_back((stamp, buf));
+                }
+                self.parked_bytes
+                    .fetch_add(accepted_bytes, AtomicOrdering::Relaxed);
+            }
+            drop(evicted_bytes);
+            drop(evicted_typed);
+            return;
+        }
+
+        let mut staged: Vec<(usize, TypedParkedBuf)> = Vec::new();
+        let mut accepted_bytes = 0usize;
+        for mut vec in vecs {
+            let cap_bytes = vec.capacity().saturating_mul(elem_size);
+            if cap_bytes < REGION_MIN || cap_bytes > self.max_bytes {
+                continue;
+            }
+            let Some(class) = Self::park_typed_class_of::<T>(cap_bytes) else {
+                continue;
+            };
+            if accepted_bytes.saturating_add(cap_bytes) > self.max_bytes {
+                continue;
+            }
+            vec.clear();
+            accepted_bytes = accepted_bytes.saturating_add(cap_bytes);
+            staged.push((
+                class,
+                TypedParkedBuf {
+                    bytes: cap_bytes,
+                    buf: Box::new(vec),
+                },
+            ));
+        }
+        if staged.is_empty() {
+            return;
+        }
+
+        let type_id = TypeId::of::<T>();
+        let mut evicted_bytes = Vec::new();
+        let mut evicted_typed = Vec::new();
+        if let Ok(mut state) = self.state.lock() {
+            self.evict_to_fit_locked(
+                &mut state,
+                accepted_bytes,
+                &mut evicted_bytes,
+                &mut evicted_typed,
+            );
+            let mut clock = state.clock;
+            let mut iter = staged.into_iter().peekable();
+            while let Some((class, first_entry)) = iter.next() {
+                let queue = state.typed_buckets.entry((type_id, class)).or_default();
+                clock = clock.wrapping_add(1);
+                queue.push_back((clock, first_entry));
+                while let Some(&(next_class, _)) = iter.peek() {
+                    if next_class != class {
+                        break;
+                    }
+                    let (_, entry) = iter.next().expect("peeked Some");
+                    clock = clock.wrapping_add(1);
+                    queue.push_back((clock, entry));
+                }
+            }
+            state.clock = clock;
+            self.parked_bytes
+                .fetch_add(accepted_bytes, AtomicOrdering::Relaxed);
+        }
+        drop(evicted_bytes);
+        drop(evicted_typed);
+    }
+
     /// Evicts oldest parked entries across all byte and typed size classes
     /// until `parked_bytes + incoming_bytes <= self.max_bytes`, collecting
     /// evicted buffers so callers drop them outside the lock.

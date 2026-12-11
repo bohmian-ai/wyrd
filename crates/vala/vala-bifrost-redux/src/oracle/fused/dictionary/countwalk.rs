@@ -26,11 +26,12 @@ use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, BinaryViewBuilder, BooleanArray,
     Date32Array, Date64Array, Float32Array, Float64Array, Float64Builder, Int8Array, Int16Array,
     Int32Array, Int32Builder, Int64Array, Int64Builder, LargeBinaryArray, LargeBinaryBuilder,
-    LargeStringArray, LargeStringBuilder, StringArray, StringBuilder, StringViewArray,
-    StringViewBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
+    LargeStringArray, LargeStringBuilder, NullBufferBuilder, StringArray, StringBuilder,
+    StringViewArray, StringViewBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt32Builder, UInt64Array, UInt64Builder, new_null_array,
 };
+use arrow::buffer::{Buffer, OffsetBuffer};
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use datafusion::common::hash_utils::LocalByteHasher;
@@ -57,6 +58,7 @@ use crate::oracle::fused::spec::AggregateOutputMode;
 use crate::oracle::memory::{RegionDepot, oracle_region_depot};
 use crate::oracle::vortex_engine::dict_eval::{
     NativeKernel, PrefixDelimPattern, detect_native_kernel, extract_prefix_delim_bytes,
+    utf8_char_len,
 };
 use crate::storage::file_cache::RetainedFlatDict;
 
@@ -128,8 +130,30 @@ pub(crate) struct EmitBatchOpts<'a> {
     pub(crate) output_mode: AggregateOutputMode,
     /// Optional count-descending Top-K contract.
     pub(crate) top_k: Option<DictTopKSpec>,
+    /// Optional `HAVING COUNT(*) >= min_count` lower bound applied before
+    /// materializing output key strings and deferred `MIN`/`MAX` extrema.
+    pub(crate) having_count_floor: Option<DictHavingCountFloor>,
     /// Optional REQ-011 work-diagnostic counters.
     pub(crate) work_diag: Option<&'a DictWorkDiagnosticCounts>,
+}
+
+/// Typed `HAVING COUNT(*) >= min_count` (or `> N`, encoded as `>= N + 1`)
+/// predicate pushed from an enclosing `FilterExec` above
+/// [`crate::oracle::fused::FusedDictGroupExec`].
+///
+/// Filters out non-qualifying groups after final cross-worker count merging
+/// and before materializing output key strings, deferred `MIN`/`MAX`
+/// dictionary locators, or Top-K heaps. Never applied in
+/// [`AggregateOutputMode::Partial`], where partial counts can still increase
+/// across workers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DictHavingCountFloor {
+    /// Index into `FusedDictGroupSpec::aggs` of the `COUNT(*)` / `COUNT(col)`
+    /// aggregate checked against [`Self::min_count`].
+    pub(crate) count_agg_idx: usize,
+    /// Inclusive lower bound (`count >= min_count`). A strict SQL predicate
+    /// `COUNT(*) > N` is encoded as `min_count = N.saturating_add(1)`.
+    pub(crate) min_count: u64,
 }
 
 /// Typed count-descending Top-K contract pushed from an enclosing
@@ -899,21 +923,28 @@ impl DeferredStringExtremum {
         }
     }
 
-    /// Resolves this extremum to its final byte slice (returning `true` in the
-    /// second tuple element when a deferred [`Self::DictRef`] was materialized).
-    pub(crate) fn resolve<'a>(
+    /// Resolves this extremum directly to its borrowed byte slice without
+    /// [`Cow`] wrapping (returning `true` in the second tuple element when a
+    /// deferred [`Self::DictRef`] was materialized).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if a deferred dictionary code is
+    /// out of bounds.
+    #[inline]
+    pub(crate) fn resolve_bytes<'a>(
         &'a self,
         registry: &'a DictRegistry,
-    ) -> DataFusionResult<(Option<Cow<'a, [u8]>>, bool)> {
+    ) -> DataFusionResult<(Option<&'a [u8]>, bool)> {
         match self {
             Self::Empty => Ok((None, false)),
             Self::DictRef { dict_slot, code } => {
                 let dict = registry.get(*dict_slot);
-                let opt_bytes = dict.get_opt_bytes(*code)?.map(Cow::Borrowed);
+                let opt_bytes = dict.get_opt_bytes(*code)?;
                 let was_deferred = opt_bytes.is_some();
                 Ok((opt_bytes, was_deferred))
             }
-            Self::Owned(bytes) => Ok((Some(Cow::Borrowed(bytes.as_slice())), false)),
+            Self::Owned(bytes) => Ok((Some(bytes.as_slice()), false)),
         }
     }
 
@@ -2012,6 +2043,17 @@ impl DictGroupAccumulator {
         )
     }
 
+    /// Validates that `floor.count_agg_idx` names a `COUNT(*)` or `COUNT(col)`
+    /// aggregate in `self.aggs`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn supports_having_count_floor(&self, floor: DictHavingCountFloor) -> bool {
+        matches!(
+            self.agg_slots.get(floor.count_agg_idx),
+            Some(AggLaneSlot::Count(_))
+        )
+    }
+
     /// Computes a conservative upper bound on heap bytes required by a
     /// destination [`DictGroupAccumulator`] constructed via
     /// [`Self::with_capacity_and_arena`] and populated via
@@ -3082,6 +3124,10 @@ impl DictGroupAccumulator {
             let chunk_codes = &valid_touched[offset..offset + chunk_len];
 
             let mut run_start = 0_usize;
+            // Carry `(orig, derived)` across run boundaries when the uncached
+            // inner lookahead already fetched and extracted the boundary code,
+            // avoiding duplicate dictionary lookups and regex/delimiter scans.
+            let mut pending_next: Option<(u32, &[u8], &[u8])> = None;
             while run_start < chunk_len {
                 if (run_start & RADIX_CANCEL_POLL_MASK) == 0
                     && cancel.is_some_and(CancellationToken::is_cancelled)
@@ -3089,25 +3135,33 @@ impl DictGroupAccumulator {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
                 let first_code = chunk_codes[run_start];
-                let Some(first_orig) = dict_slice.get_opt_bytes(first_code)? else {
-                    run_start += 1;
-                    continue;
-                };
-                let (first_derived, first_hash): (&[u8], u64) = if let Some(ref cdict) = cached {
-                    let entry = cdict.entries[first_code as usize];
-                    if entry.start == CACHED_PREFIX_DELIM_UNMAPPED {
-                        let (out, _) = extract_prefix_delim_bytes(first_orig, pattern, true);
-                        (out, hasher.hash_bytes(out))
+                let (first_orig, first_derived, first_hash): (&[u8], &[u8], u64) =
+                    if let Some((p_code, p_orig, p_derived)) = pending_next.take()
+                        && p_code == first_code
+                    {
+                        (p_orig, p_derived, hasher.hash_bytes(p_derived))
                     } else {
-                        let s = entry.start as usize;
-                        let e = s + entry.len as usize;
-                        (&first_orig[s..e], entry.hash)
-                    }
-                } else {
-                    let (out, _) =
-                        extract_prefix_delim_bytes(first_orig, pattern, check_tail_newline);
-                    (out, hasher.hash_bytes(out))
-                };
+                        let Some(orig) = dict_slice.get_opt_bytes(first_code)? else {
+                            run_start += 1;
+                            continue;
+                        };
+                        let (derived, hash) = if let Some(ref cdict) = cached {
+                            let entry = cdict.entries[first_code as usize];
+                            if entry.start == CACHED_PREFIX_DELIM_UNMAPPED {
+                                let (out, _) = extract_prefix_delim_bytes(orig, pattern, true);
+                                (out, hasher.hash_bytes(out))
+                            } else {
+                                let s = entry.start as usize;
+                                let e = s + entry.len as usize;
+                                (&orig[s..e], entry.hash)
+                            }
+                        } else {
+                            let (out, _) =
+                                extract_prefix_delim_bytes(orig, pattern, check_tail_newline);
+                            (out, hasher.hash_bytes(out))
+                        };
+                        (orig, derived, hash)
+                    };
 
                 let first_freq = counter.count_of(first_code);
                 let mut run_count = first_freq;
@@ -3120,17 +3174,15 @@ impl DictGroupAccumulator {
                 let mut run_char_min = LEN_MINMAX_EMPTY;
                 let mut run_char_max = 0_u64;
                 if needs_len {
-                    if self.has_byte_len_agg
-                        && let Some(blen) = dict_slice.byte_len(first_code)?
-                    {
+                    if self.has_byte_len_agg {
+                        let blen = u64::try_from(first_orig.len()).unwrap_or(u64::MAX);
                         run_byte_sum =
                             run_byte_sum.saturating_add(u128::from(blen) * u128::from(first_freq));
                         run_byte_min = blen;
                         run_byte_max = blen;
                     }
-                    if self.has_char_len_agg
-                        && let Some(clen) = dict_slice.char_len(first_code)?
-                    {
+                    if self.has_char_len_agg {
+                        let clen = u64::try_from(utf8_char_len(first_orig)).unwrap_or(u64::MAX);
                         run_char_sum =
                             run_char_sum.saturating_add(u128::from(clen) * u128::from(first_freq));
                         run_char_min = clen;
@@ -3146,28 +3198,33 @@ impl DictGroupAccumulator {
                         return Err(DataFusionError::Execution("query cancelled".to_owned()));
                     }
                     if next_idx + PREFETCH_AHEAD < chunk_len {
-                        prefetch_slice_element(chunk_codes, next_idx + PREFETCH_AHEAD);
+                        dict_slice.prefetch_code(chunk_codes[next_idx + PREFETCH_AHEAD]);
                     }
                     let c = chunk_codes[next_idx];
-                    let same_key = if let Some(ref cdict) = cached {
+                    let matched_orig: Option<&[u8]> = if let Some(ref cdict) = cached {
                         let entry = cdict.entries[c as usize];
                         if entry.start == CACHED_PREFIX_DELIM_UNMAPPED {
                             let Some(orig) = dict_slice.get_opt_bytes(c)? else {
                                 break;
                             };
                             let (out, _) = extract_prefix_delim_bytes(orig, pattern, true);
-                            out == first_derived
+                            if out == first_derived {
+                                Some(orig)
+                            } else {
+                                pending_next = Some((c, orig, out));
+                                None
+                            }
                         } else if entry.hash != first_hash
                             || entry.len as usize != first_derived.len()
                         {
-                            false
+                            None
                         } else {
                             let Some(orig) = dict_slice.get_opt_bytes(c)? else {
                                 break;
                             };
                             let s = entry.start as usize;
                             let e = s + entry.len as usize;
-                            &orig[s..e] == first_derived
+                            (&orig[s..e] == first_derived).then_some(orig)
                         }
                     } else {
                         let Some(orig) = dict_slice.get_opt_bytes(c)? else {
@@ -3175,11 +3232,16 @@ impl DictGroupAccumulator {
                         };
                         let (out, _) =
                             extract_prefix_delim_bytes(orig, pattern, check_tail_newline);
-                        out == first_derived
+                        if out == first_derived {
+                            Some(orig)
+                        } else {
+                            pending_next = Some((c, orig, out));
+                            None
+                        }
                     };
-                    if !same_key {
+                    let Some(orig) = matched_orig else {
                         break;
-                    }
+                    };
                     let freq = counter.count_of(c);
                     run_count = run_count.saturating_add(freq);
                     if needs_registry && is_sorted {
@@ -3187,17 +3249,15 @@ impl DictGroupAccumulator {
                         run_max_code = run_max_code.max(c);
                     }
                     if needs_len {
-                        if self.has_byte_len_agg
-                            && let Some(blen) = dict_slice.byte_len(c)?
-                        {
+                        if self.has_byte_len_agg {
+                            let blen = u64::try_from(orig.len()).unwrap_or(u64::MAX);
                             run_byte_sum =
                                 run_byte_sum.saturating_add(u128::from(blen) * u128::from(freq));
                             run_byte_min = run_byte_min.min(blen);
                             run_byte_max = run_byte_max.max(blen);
                         }
-                        if self.has_char_len_agg
-                            && let Some(clen) = dict_slice.char_len(c)?
-                        {
+                        if self.has_char_len_agg {
+                            let clen = u64::try_from(utf8_char_len(orig)).unwrap_or(u64::MAX);
                             run_char_sum =
                                 run_char_sum.saturating_add(u128::from(clen) * u128::from(freq));
                             run_char_min = run_char_min.min(clen);
@@ -4339,6 +4399,7 @@ impl DictGroupAccumulator {
     pub(crate) fn compact_to_top_k(
         &self,
         spec: DictTopKSpec,
+        having_count_floor: Option<DictHavingCountFloor>,
         pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
         compact_res: &mut crate::oracle::fused::memory::FusedReservation,
     ) -> DataFusionResult<Self> {
@@ -4349,7 +4410,7 @@ impl DictGroupAccumulator {
             )));
         }
         let single = std::slice::from_ref(self);
-        let winners = Self::select_top_k_from_partitions(single, spec, pool)?;
+        let winners = Self::select_top_k_from_partitions(single, spec, having_count_floor, pool)?;
         if winners.is_empty() {
             return Ok(Self::new(&self.aggs));
         }
@@ -4524,6 +4585,7 @@ impl DictGroupAccumulator {
     fn select_top_k_from_partitions(
         parts: &[Self],
         spec: DictTopKSpec,
+        having_count_floor: Option<DictHavingCountFloor>,
         pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> DataFusionResult<Vec<(usize, usize)>> {
         let limit = spec.limit;
@@ -4563,7 +4625,20 @@ impl DictGroupAccumulator {
                 Some(AggLaneSlot::Count(lane_idx)) => &part.count_lanes[*lane_idx],
                 _ => continue,
             };
+            let floor_check = having_count_floor.and_then(|floor| {
+                match part.agg_slots.get(floor.count_agg_idx) {
+                    Some(AggLaneSlot::Count(lane_idx)) => {
+                        Some((&part.count_lanes[*lane_idx], floor.min_count))
+                    }
+                    _ => None,
+                }
+            });
             for (group_idx, &count) in count_lane.iter().enumerate() {
+                if let Some((floor_lane, min_count)) = floor_check
+                    && floor_lane[group_idx] < min_count
+                {
+                    continue;
+                }
                 if heap.len() == limit && count < threshold_count {
                     continue;
                 }
@@ -4882,6 +4957,7 @@ impl DictGroupAccumulator {
                 key_output_type,
                 output_mode,
                 top_k,
+                having_count_floor: None,
                 work_diag,
             },
             None,
@@ -4890,8 +4966,14 @@ impl DictGroupAccumulator {
     }
 
     /// Variant of [`Self::emit_batch`] that pre-admits any Top-K selection
-    /// heap against `pool` and pre-admits/retains the emitted [`RecordBatch`]
-    /// bytes on `output_res`.
+    /// heap or `HAVING` survivor index buffer against `pool` and pre-admits /
+    /// retains the emitted [`RecordBatch`] bytes on `output_res`.
+    ///
+    /// When `opts.output_mode != AggregateOutputMode::Partial`, applies
+    /// `opts.having_count_floor` (and `opts.top_k`, when present) BEFORE
+    /// materializing output key strings and deferred `MIN`/`MAX` dictionary
+    /// locators so pruned groups pay zero UTF-8 validation or Arrow builder
+    /// overhead.
     ///
     /// # Errors
     ///
@@ -4909,6 +4991,13 @@ impl DictGroupAccumulator {
         }
 
         let single = std::slice::from_ref(self);
+        let active_floor = if opts.output_mode == AggregateOutputMode::Partial {
+            None
+        } else {
+            opts.having_count_floor
+                .filter(|&floor| self.supports_having_count_floor(floor))
+        };
+
         if opts.output_mode != AggregateOutputMode::Partial
             && let Some(spec) = opts.top_k
             && self.supports_top_k(spec)
@@ -4916,8 +5005,8 @@ impl DictGroupAccumulator {
             if spec.limit == 0 {
                 return Ok(RecordBatch::new_empty(Arc::clone(opts.output_schema)));
             }
-            if num_groups > spec.limit {
-                let winners = Self::select_top_k_from_partitions(single, spec, pool)?;
+            if num_groups > spec.limit || active_floor.is_some() {
+                let winners = Self::select_top_k_from_partitions(single, spec, active_floor, pool)?;
                 return Self::emit_rows_from_partitions(
                     single,
                     winners.iter().copied(),
@@ -4927,6 +5016,50 @@ impl DictGroupAccumulator {
                     opts.work_diag,
                     output_res,
                 );
+            }
+        }
+
+        if let Some(floor) = active_floor
+            && let Some(AggLaneSlot::Count(lane_idx)) = self.agg_slots.get(floor.count_agg_idx)
+        {
+            let count_lane = &self.count_lanes[*lane_idx];
+            let surviving = count_lane.iter().filter(|&&c| c >= floor.min_count).count();
+            if surviving == 0 {
+                return Ok(RecordBatch::new_empty(Arc::clone(opts.output_schema)));
+            }
+            if surviving < num_groups {
+                let mut survivors_res = pool.map(|p| {
+                    crate::oracle::fused::memory::FusedReservation::new(
+                        "FusedDictGroupExec::having_survivors",
+                        p,
+                    )
+                });
+                if let Some(ref mut res) = survivors_res {
+                    res.sync_exact(surviving.saturating_mul(size_of::<(usize, usize)>()))?;
+                }
+                let mut survivors: Vec<(usize, usize)> = Vec::new();
+                survivors.try_reserve_exact(surviving).map_err(|e| {
+                    DataFusionError::ResourcesExhausted(format!(
+                        "HAVING survivor index allocation failed: {e}"
+                    ))
+                })?;
+                for (group_idx, &count) in count_lane.iter().enumerate() {
+                    if count >= floor.min_count {
+                        survivors.push((0, group_idx));
+                    }
+                }
+                let batch = Self::emit_rows_from_partitions(
+                    single,
+                    survivors.iter().copied(),
+                    opts.output_schema,
+                    opts.key_output_type,
+                    opts.output_mode,
+                    opts.work_diag,
+                    output_res,
+                )?;
+                drop(survivors);
+                drop(survivors_res);
+                return Ok(batch);
             }
         }
 
@@ -4941,31 +5074,34 @@ impl DictGroupAccumulator {
         )
     }
 
-    /// Selects the global Top-`spec.limit` groups across key-disjoint
-    /// radix-merged `parts` in exact `(count DESC, key_tie_break)` order and
+    /// Selects the global Top-`opts.top_k.limit` groups across key-disjoint
+    /// radix-merged `parts` in exact `(count DESC, key_tie_break)` order
+    /// (filtering out groups below `opts.having_count_floor` when supplied) and
     /// materializes ONLY the winning `<= spec.limit` output strings into one
     /// [`RecordBatch`], pre-admitting and retaining the emitted batch bytes on
     /// `output_res` when provided.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if `spec.count_agg_idx` does not reference a
-    /// `COUNT` aggregate, memory pre-admission fails, or UTF-8 validation /
-    /// `RecordBatch::try_new` fails.
+    /// Returns [`DataFusionError`] if `opts.top_k` is `None`,
+    /// `spec.count_agg_idx` does not reference a `COUNT` aggregate, memory
+    /// pre-admission fails, or UTF-8 validation / `RecordBatch::try_new` fails.
     pub(crate) fn emit_top_k_from_partitions(
         parts: &[Self],
-        output_schema: &SchemaRef,
-        key_output_type: &DataType,
-        spec: DictTopKSpec,
-        work_diag: Option<&DictWorkDiagnosticCounts>,
+        opts: &EmitBatchOpts<'_>,
         pool: Option<&Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
         output_res: Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<RecordBatch> {
+        let Some(spec) = opts.top_k else {
+            return Err(DataFusionError::Internal(
+                "emit_top_k_from_partitions requires opts.top_k".to_owned(),
+            ));
+        };
         if spec.limit == 0 || parts.is_empty() {
-            return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
+            return Ok(RecordBatch::new_empty(Arc::clone(opts.output_schema)));
         }
         let Some(first_non_empty) = parts.iter().find(|p| !p.is_empty()) else {
-            return Ok(RecordBatch::new_empty(Arc::clone(output_schema)));
+            return Ok(RecordBatch::new_empty(Arc::clone(opts.output_schema)));
         };
         if !first_non_empty.supports_top_k(spec) {
             return Err(DataFusionError::Internal(format!(
@@ -4973,14 +5109,15 @@ impl DictGroupAccumulator {
                 spec.count_agg_idx
             )));
         }
-        let winners = Self::select_top_k_from_partitions(parts, spec, pool)?;
+        let winners =
+            Self::select_top_k_from_partitions(parts, spec, opts.having_count_floor, pool)?;
         Self::emit_rows_from_partitions(
             parts,
             winners.iter().copied(),
-            output_schema,
-            key_output_type,
+            opts.output_schema,
+            opts.key_output_type,
             AggregateOutputMode::Final,
-            work_diag,
+            opts.work_diag,
             output_res,
         )
     }
@@ -5461,35 +5598,47 @@ where
     let mut deferred_count = 0_usize;
     let array: ArrayRef = match data_type {
         DataType::Utf8 => {
-            let mut builder = StringBuilder::with_capacity(len, len.saturating_mul(8));
+            let mut offsets: Vec<i32> = Vec::with_capacity(len.saturating_add(1));
+            offsets.push(0);
+            let mut values: Vec<u8> = Vec::with_capacity(len.saturating_mul(16));
+            let mut nulls = NullBufferBuilder::new(len);
             for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve(registry)?;
+                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
                 }
                 match opt_bytes {
-                    None => builder.append_null(),
+                    None => {
+                        nulls.append_null();
+                        offsets.push(i32::try_from(values.len()).map_err(|_| {
+                            DataFusionError::Internal("Utf8 extremum offset overflow".to_owned())
+                        })?);
+                    }
                     Some(bytes) => {
-                        let text = std::str::from_utf8(bytes.as_ref()).map_err(|e| {
-                            DataFusionError::Internal(format!("invalid UTF-8 extremum: {e}"))
-                        })?;
-                        builder.append_value(text);
+                        nulls.append_non_null();
+                        values.extend_from_slice(bytes);
+                        offsets.push(i32::try_from(values.len()).map_err(|_| {
+                            DataFusionError::Internal("Utf8 extremum offset overflow".to_owned())
+                        })?);
                     }
                 }
             }
-            Arc::new(builder.finish())
+            let offset_buf = OffsetBuffer::new(offsets.into());
+            let arr = StringArray::try_new(offset_buf, Buffer::from_vec(values), nulls.finish())
+                .map_err(|e| DataFusionError::Internal(format!("invalid UTF-8 extremum: {e}")))?;
+            Arc::new(arr)
         }
         DataType::Utf8View => {
             let mut builder = StringViewBuilder::with_capacity(len);
             for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve(registry)?;
+                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
                 }
                 match opt_bytes {
                     None => builder.append_null(),
                     Some(bytes) => {
-                        let text = std::str::from_utf8(bytes.as_ref()).map_err(|e| {
+                        let text = std::str::from_utf8(bytes).map_err(|e| {
                             DataFusionError::Internal(format!("invalid UTF-8 extremum: {e}"))
                         })?;
                         builder.append_value(text);
@@ -5499,34 +5648,53 @@ where
             Arc::new(builder.finish())
         }
         DataType::LargeUtf8 => {
-            let mut builder = LargeStringBuilder::with_capacity(len, len.saturating_mul(8));
+            let mut offsets: Vec<i64> = Vec::with_capacity(len.saturating_add(1));
+            offsets.push(0);
+            let mut values: Vec<u8> = Vec::with_capacity(len.saturating_mul(16));
+            let mut nulls = NullBufferBuilder::new(len);
             for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve(registry)?;
+                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
                 }
                 match opt_bytes {
-                    None => builder.append_null(),
+                    None => {
+                        nulls.append_null();
+                        offsets.push(i64::try_from(values.len()).map_err(|_| {
+                            DataFusionError::Internal(
+                                "LargeUtf8 extremum offset overflow".to_owned(),
+                            )
+                        })?);
+                    }
                     Some(bytes) => {
-                        let text = std::str::from_utf8(bytes.as_ref()).map_err(|e| {
-                            DataFusionError::Internal(format!("invalid UTF-8 extremum: {e}"))
-                        })?;
-                        builder.append_value(text);
+                        nulls.append_non_null();
+                        values.extend_from_slice(bytes);
+                        offsets.push(i64::try_from(values.len()).map_err(|_| {
+                            DataFusionError::Internal(
+                                "LargeUtf8 extremum offset overflow".to_owned(),
+                            )
+                        })?);
                     }
                 }
             }
-            Arc::new(builder.finish())
+            let offset_buf = OffsetBuffer::new(offsets.into());
+            let arr =
+                LargeStringArray::try_new(offset_buf, Buffer::from_vec(values), nulls.finish())
+                    .map_err(|e| {
+                        DataFusionError::Internal(format!("invalid UTF-8 extremum: {e}"))
+                    })?;
+            Arc::new(arr)
         }
         DataType::Binary => {
             let mut builder = BinaryBuilder::with_capacity(len, len.saturating_mul(8));
             for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve(registry)?;
+                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
                 }
                 match opt_bytes {
                     None => builder.append_null(),
-                    Some(bytes) => builder.append_value(bytes.as_ref()),
+                    Some(bytes) => builder.append_value(bytes),
                 }
             }
             Arc::new(builder.finish())
@@ -5534,13 +5702,13 @@ where
         DataType::BinaryView => {
             let mut builder = BinaryViewBuilder::with_capacity(len);
             for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve(registry)?;
+                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
                 }
                 match opt_bytes {
                     None => builder.append_null(),
-                    Some(bytes) => builder.append_value(bytes.as_ref()),
+                    Some(bytes) => builder.append_value(bytes),
                 }
             }
             Arc::new(builder.finish())
@@ -5548,13 +5716,13 @@ where
         DataType::LargeBinary => {
             let mut builder = LargeBinaryBuilder::with_capacity(len, len.saturating_mul(8));
             for (ext, registry) in items {
-                let (opt_bytes, was_deferred) = ext.resolve(registry)?;
+                let (opt_bytes, was_deferred) = ext.resolve_bytes(registry)?;
                 if was_deferred {
                     deferred_count = deferred_count.saturating_add(1);
                 }
                 match opt_bytes {
                     None => builder.append_null(),
-                    Some(bytes) => builder.append_value(bytes.as_ref()),
+                    Some(bytes) => builder.append_value(bytes),
                 }
             }
             Arc::new(builder.finish())
@@ -6955,11 +7123,12 @@ impl CompactHashBucketTable {
         reservation.sync_exact(peak_bytes)?;
 
         let mut new_slots: Vec<CompactHashBucket> = Vec::new();
-        new_slots.try_reserve_exact(new_cap).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!(
+        if let Err(e) = new_slots.try_reserve_exact(new_cap) {
+            let _ = reservation.sync_exact(external_bytes.saturating_add(self.allocated_bytes()));
+            return Err(DataFusionError::ResourcesExhausted(format!(
                 "CompactHashBucketTable allocation failed for {new_cap} slots: {e}"
-            ))
-        })?;
+            )));
+        }
         new_slots.resize(new_cap, CompactHashBucket::default());
 
         let new_slice = new_slots.as_mut_slice();
@@ -6987,27 +7156,82 @@ impl CompactHashBucketTable {
         Ok(())
     }
 
-    /// Cold path that initializes or doubles the open-addressed slot table when
+    /// Cold path that initializes or grows the open-addressed slot table when
     /// `self.occupied >= self.growth_limit`.
+    ///
+    /// Uses two-stage demand-driven sizing to eliminate repeated intermediate
+    /// `grow_to` rehashes on high-cardinality partitions without ever
+    /// over-allocating on low-cardinality or tight-pool inputs:
+    /// - Initial allocation (`cap == 0`): `1_024` slots (32 KiB) so
+    ///   low-cardinality duplicate partitions and tight 48 KiB pools stay
+    ///   compact.
+    /// - First growth (`cap < 16_384`, after `>= 716` distinct hashes are
+    ///   proven): jumps directly to the estimated 70%-load capacity clamped to
+    ///   `[cap * 2, 16_384]` (at most 512 KiB L2-resident).
+    /// - Subsequent growth (`cap >= 16_384`, after `>= 11_468` distinct hashes
+    ///   are proven): jumps directly to the observed-distinct-rate final
+    ///   capacity bounded by `total_records`, falling back to `cap * 2` if the
+    ///   query memory pool rejects the larger jump.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if memory admission or
-    /// allocation fails.
+    /// allocation fails even at the minimum `cap * 2` (or `1_024`) size.
     #[cold]
     #[inline(never)]
     fn grow_for_insert(
         &mut self,
+        seen_records: usize,
+        total_records: usize,
         reservation: &mut FusedReservation,
         external_bytes: usize,
     ) -> DataFusionResult<()> {
+        /// Initial slot count (32 KiB) preserving tight-pool and low-cardinality
+        /// bounds before distinct cardinality is proven.
+        const COMPACT_INITIAL_SLOTS: usize = 1_024;
+        /// Bounded L2-resident slot ceiling (512 KiB) for the first growth jump
+        /// once `>= 716` distinct hashes have been observed.
+        const COMPACT_FIRST_JUMP_MAX_SLOTS: usize = 16_384;
+
         let cap = self.slots.len();
-        let new_cap = if cap == 0 {
-            1_024
+        if cap == 0 {
+            return self.grow_to(COMPACT_INITIAL_SLOTS, reservation, external_bytes);
+        }
+
+        let min_cap = cap.saturating_mul(2);
+        let seen = seen_records.max(self.occupied).max(1);
+        let est_distinct = if total_records > seen {
+            let est =
+                (self.occupied as u128).saturating_mul(total_records as u128) / (seen as u128);
+            usize::try_from(est)
+                .unwrap_or(total_records)
+                .min(total_records)
         } else {
-            cap.saturating_mul(2)
+            self.occupied.saturating_add(1)
         };
-        self.grow_to(new_cap, reservation, external_bytes)
+        let est_slots = est_distinct
+            .saturating_mul(10)
+            .div_ceil(7)
+            .next_power_of_two();
+        let max_cap = if cap < COMPACT_FIRST_JUMP_MAX_SLOTS {
+            COMPACT_FIRST_JUMP_MAX_SLOTS
+        } else {
+            total_records
+                .saturating_mul(10)
+                .div_ceil(7)
+                .next_power_of_two()
+                .max(min_cap)
+        };
+        let target_cap = est_slots.clamp(min_cap, max_cap);
+
+        if target_cap > min_cap {
+            match self.grow_to(target_cap, reservation, external_bytes) {
+                Ok(()) => return Ok(()),
+                Err(DataFusionError::ResourcesExhausted(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.grow_to(min_cap, reservation, external_bytes)
     }
 
     /// Inserts non-zero `rec` into the already-sized slot array (`self.occupied
@@ -7071,6 +7295,11 @@ impl CompactHashBucketTable {
         const INGEST_PREFETCH_DIST: usize = 8;
 
         self.clear_retain_capacity();
+        let total_records: usize = part_chunks.iter().map(|(_, blocks)| blocks.len).sum();
+        if total_records == 0 {
+            return Ok(());
+        }
+        let mut completed_records = 0_usize;
         let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
         for &(worker_idx, ref part_blocks) in part_chunks {
             for block in part_blocks.blocks() {
@@ -7087,11 +7316,17 @@ impl CompactHashBucketTable {
                             if rec.count == 0 {
                                 continue;
                             }
-                            self.grow_for_insert(reservation, external_bytes)?;
+                            self.grow_for_insert(
+                                completed_records.saturating_add(i),
+                                total_records,
+                                reservation,
+                                external_bytes,
+                            )?;
                             self.insert_no_grow(rec, worker_idx);
                             break;
                         }
                         if i >= chunk_len {
+                            completed_records = completed_records.saturating_add(chunk_len);
                             continue;
                         }
                     }
@@ -7151,10 +7386,16 @@ impl CompactHashBucketTable {
 
                         self.occupied = occupied;
                         if let Some(rec) = need_grow_rec {
-                            self.grow_for_insert(reservation, external_bytes)?;
+                            self.grow_for_insert(
+                                completed_records.saturating_add(i),
+                                total_records,
+                                reservation,
+                                external_bytes,
+                            )?;
                             self.insert_no_grow(rec, worker_idx);
                         }
                     }
+                    completed_records = completed_records.saturating_add(chunk_len);
                 }
             }
         }
@@ -8680,10 +8921,14 @@ mod tests {
         }
         let part_top = DictGroupAccumulator::emit_top_k_from_partitions(
             &parts,
-            &schema,
-            &DataType::Utf8,
-            asc_spec,
-            None,
+            &super::EmitBatchOpts {
+                output_schema: &schema,
+                key_output_type: &DataType::Utf8,
+                output_mode: AggregateOutputMode::Final,
+                top_k: Some(asc_spec),
+                having_count_floor: None,
+                work_diag: None,
+            },
             None,
             None,
         )
@@ -8837,7 +9082,7 @@ mod tests {
             key_tie_break: Some((false, false)),
         };
         let compact = merged
-            .compact_to_top_k(tk, Some(&pool_dyn), &mut res)
+            .compact_to_top_k(tk, None, Some(&pool_dyn), &mut res)
             .expect("compact_to_top_k");
         assert_eq!(compact.len(), 5);
         assert_eq!(
@@ -12546,5 +12791,366 @@ mod tests {
             0,
             "main pool must settle to 0 on drop after success"
         );
+    }
+
+    /// Deterministic realistic-scale test covering:
+    /// 1. Derived-key (`REGEXP_REPLACE` host extraction) + `AVG(LENGTH)` +
+    ///    `COUNT(*)` + `MIN(str)` with [`DictHavingCountFloor`] and
+    ///    [`DictTopKSpec`]: verifies exact parity of surviving groups,
+    ///    proves deferred extremum materialization runs ONLY for surviving
+    ///    groups (not pruned low-count groups), verifies `Partial` mode does
+    ///    not prune groups, and checks `pool.reserved() == 0`.
+    /// 2. [`CompactHashBucketTable`] two-stage demand-driven growth on a
+    ///    50,000-distinct-key partition (`grow_count <= 3` instead of 8+
+    ///    repeated 2x rehashes, 0 additional grows when reused on a second
+    ///    partition), while keeping low-cardinality high-duplication partitions
+    ///    at 1,024 slots under a tight 48 KiB pool with `pool.reserved() == 0`.
+    #[test]
+    fn dict_group_having_top_k_defers_extremum_materialization_and_compact_table_avoids_early_grows()
+     {
+        use std::collections::HashMap;
+
+        use super::{
+            CompactHashBucketTable, CompactHashRecord, CompactPartitionBlocks,
+            CompactWorkerRegistry, DictGroupAccumulator, DictGroupAggKind, DictHavingCountFloor,
+            DictRegistry, DictTopKSpec, DictValuesSlice, EmitBatchOpts, LengthMetric,
+        };
+        use crate::oracle::fused::dictionary::DictWorkDiagnosticCounts;
+        use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+        use crate::oracle::fused::memory::FusedReservation;
+        use arrow::array::{Float64Array, Int64Array, StringArray};
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::functions::regex::regexp_replace;
+        use datafusion::physical_expr::expressions::{Column, Literal};
+        use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+        use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
+        use datafusion::scalar::ScalarValue;
+        use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+
+        // --- Part 1: Derived-key + AVG(LENGTH) + COUNT(*) + MIN(referer) with HAVING floor ---
+        // Build 500 distinct hosts:
+        // - 10 hot hosts with 200 rows each across 2 URLs per host (count = 200)
+        // - 490 cold hosts with 5 rows each across 1 URL per host (count = 5)
+        let num_hot = 10_usize;
+        let num_cold = 490_usize;
+        let mut dict_strings: Vec<String> = Vec::with_capacity(num_hot * 2 + num_cold);
+        let mut row_codes: Vec<u32> = Vec::new();
+        let mut expected: HashMap<String, (i64, u64, String)> = HashMap::new();
+
+        for h in 0..num_hot {
+            let host = format!("hot{h:03}.example");
+            let u1 = format!("http://www.{host}/a/path_{h:03}");
+            let u2 = format!("https://{host}/z/longer_path_{h:03}_extra");
+            let c1 = u32::try_from(dict_strings.len()).expect("fits u32");
+            dict_strings.push(u1.clone());
+            let c2 = u32::try_from(dict_strings.len()).expect("fits u32");
+            dict_strings.push(u2.clone());
+            for _ in 0..100_usize {
+                row_codes.push(c1);
+                row_codes.push(c2);
+            }
+            let len_sum = (u1.chars().count() as u64) * 100 + (u2.chars().count() as u64) * 100;
+            let min_ref = if u1 < u2 { u1 } else { u2 };
+            expected.insert(host, (200, len_sum, min_ref));
+        }
+        for c_idx in 0..num_cold {
+            let host = format!("cold{c_idx:04}.test");
+            let u = format!("https://{host}/item/{c_idx:04}");
+            let code = u32::try_from(dict_strings.len()).expect("fits u32");
+            dict_strings.push(u.clone());
+            for _ in 0..5_usize {
+                row_codes.push(code);
+            }
+            expected.insert(host, (5, (u.chars().count() as u64) * 5, u));
+        }
+
+        let dict_refs: Vec<Option<&str>> = dict_strings.iter().map(|s| Some(s.as_str())).collect();
+        let vbv = VarBinViewArray::from_iter_nullable_str(dict_refs);
+        let validity = vbv
+            .validity()
+            .and_then(|v| v.execute_mask(vbv.len(), &mut ctx))
+            .expect("mask");
+        let dict_slice = DictValuesSlice::VarBinView {
+            values: vbv,
+            validity,
+        };
+
+        let mut counter = SliceCodeCounter::default();
+        counter.prepare_for_dict(dict_strings.len());
+        counter
+            .consume_tile(PrimitiveTile {
+                values: &row_codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("consume tile");
+
+        let source_field = Arc::new(arrow::datatypes::Field::new(
+            "referer",
+            DataType::Utf8,
+            true,
+        ));
+        let key_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "regexp_replace",
+            regexp_replace(),
+            vec![
+                Arc::new(Column::new("referer", 0)),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                    "^https?://(?:www\\.)?([^/]+)/.*$".to_owned(),
+                )))),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some("\\1".to_owned())))),
+            ],
+            Arc::new(arrow::datatypes::Field::new("k", DataType::Utf8, true)),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+
+        let aggs = vec![
+            DictGroupAggKind::AvgLengthSameCol {
+                metric: LengthMetric::CharLength,
+            },
+            DictGroupAggKind::CountStar,
+            DictGroupAggKind::MinSameCol {
+                data_type: DataType::Utf8,
+            },
+        ];
+        let out_schema = Arc::new(Schema::new(vec![
+            arrow::datatypes::Field::new("k", DataType::Utf8, true),
+            arrow::datatypes::Field::new("avg_len", DataType::Float64, true),
+            arrow::datatypes::Field::new("cnt", DataType::Int64, false),
+            arrow::datatypes::Field::new("min_ref", DataType::Utf8, true),
+        ]));
+
+        let mut acc = DictGroupAccumulator::new(&aggs);
+        acc.consume_live_codes(
+            dict_slice,
+            &counter,
+            &source_field,
+            Some(&key_expr),
+            None,
+            None,
+        )
+        .expect("consume_live_codes");
+        assert_eq!(acc.len(), num_hot + num_cold);
+
+        // Emit with HAVING COUNT(*) >= 100: only the 10 hot groups survive,
+        // and deferred extremum materializations must equal exactly 10 (not 500).
+        let metrics_having = ExecutionPlanMetricsSet::new();
+        let diag_having = DictWorkDiagnosticCounts {
+            code_domain_rows: MetricBuilder::new(&metrics_having).counter("cd", 0),
+            deferred_materializations: MetricBuilder::new(&metrics_having).counter("dm", 0),
+            full_string_fallback_rows: MetricBuilder::new(&metrics_having).counter("fs", 0),
+        };
+        let mut out_res = FusedReservation::new("having_out", &pool);
+        let batch_having = acc
+            .emit_batch_with_reservation(
+                &EmitBatchOpts {
+                    output_schema: &out_schema,
+                    key_output_type: &DataType::Utf8,
+                    output_mode: AggregateOutputMode::Single,
+                    top_k: None,
+                    having_count_floor: Some(DictHavingCountFloor {
+                        count_agg_idx: 1,
+                        min_count: 100,
+                    }),
+                    work_diag: Some(&diag_having),
+                },
+                Some(&pool),
+                Some((&mut out_res, 0)),
+            )
+            .expect("emit with HAVING floor");
+        assert_eq!(batch_having.num_rows(), num_hot);
+        assert_eq!(
+            diag_having.deferred_materializations.value(),
+            num_hot,
+            "HAVING floor must defer and skip extremum materialization for all 490 pruned groups"
+        );
+        let keys = batch_having
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("keys");
+        let avgs = batch_having
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("avgs");
+        let cnts = batch_having
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnts");
+        let mins = batch_having
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("mins");
+        for row in 0..batch_having.num_rows() {
+            let k = keys.value(row);
+            let (exp_cnt, exp_len_sum, exp_min) = expected.get(k).expect("expected host");
+            assert_eq!(cnts.value(row), *exp_cnt);
+            let exp_avg = (*exp_len_sum as f64) / (*exp_cnt as f64);
+            assert!((avgs.value(row) - exp_avg).abs() < 1e-9);
+            assert_eq!(mins.value(row), exp_min.as_str());
+        }
+        drop(batch_having);
+        drop(out_res);
+
+        // Emit with HAVING COUNT(*) >= 100 AND Top-K limit = 4: only 4 extrema resolved.
+        let metrics_tk = ExecutionPlanMetricsSet::new();
+        let diag_tk = DictWorkDiagnosticCounts {
+            code_domain_rows: MetricBuilder::new(&metrics_tk).counter("cd", 0),
+            deferred_materializations: MetricBuilder::new(&metrics_tk).counter("dm", 0),
+            full_string_fallback_rows: MetricBuilder::new(&metrics_tk).counter("fs", 0),
+        };
+        let mut tk_res = FusedReservation::new("having_topk_out", &pool);
+        let batch_tk = acc
+            .emit_batch_with_reservation(
+                &EmitBatchOpts {
+                    output_schema: &out_schema,
+                    key_output_type: &DataType::Utf8,
+                    output_mode: AggregateOutputMode::Final,
+                    top_k: Some(DictTopKSpec {
+                        limit: 4,
+                        count_agg_idx: 1,
+                        key_tie_break: Some((false, false)),
+                    }),
+                    having_count_floor: Some(DictHavingCountFloor {
+                        count_agg_idx: 1,
+                        min_count: 100,
+                    }),
+                    work_diag: Some(&diag_tk),
+                },
+                Some(&pool),
+                Some((&mut tk_res, 0)),
+            )
+            .expect("emit with HAVING + Top-K");
+        assert_eq!(batch_tk.num_rows(), 4);
+        assert_eq!(diag_tk.deferred_materializations.value(), 4);
+        drop(batch_tk);
+        drop(tk_res);
+
+        // Partial mode must ignore HAVING floor and emit all 500 groups.
+        let partial_schema = Arc::new(Schema::new(vec![
+            arrow::datatypes::Field::new("k", DataType::Utf8, true),
+            arrow::datatypes::Field::new("avg_cnt", DataType::UInt64, true),
+            arrow::datatypes::Field::new("avg_sum", DataType::Float64, true),
+            arrow::datatypes::Field::new("cnt", DataType::Int64, false),
+            arrow::datatypes::Field::new("min_ref", DataType::Utf8, true),
+        ]));
+        let batch_partial = acc
+            .emit_batch_with_reservation(
+                &EmitBatchOpts {
+                    output_schema: &partial_schema,
+                    key_output_type: &DataType::Utf8,
+                    output_mode: AggregateOutputMode::Partial,
+                    top_k: None,
+                    having_count_floor: Some(DictHavingCountFloor {
+                        count_agg_idx: 1,
+                        min_count: 100,
+                    }),
+                    work_diag: None,
+                },
+                Some(&pool),
+                None,
+            )
+            .expect("partial emit");
+        assert_eq!(batch_partial.num_rows(), num_hot + num_cold);
+        drop(batch_partial);
+        drop(acc);
+
+        // --- Part 2: CompactHashBucketTable avoids repeated early grows ---
+        let high_card = 50_000_usize;
+        let hc_vals: Vec<String> = (0..high_card)
+            .map(|i| format!("https://u.test/{i:06}"))
+            .collect();
+        let hc_refs: Vec<Option<&str>> = hc_vals.iter().map(|s| Some(s.as_str())).collect();
+        let hc_vbv = VarBinViewArray::from_iter_nullable_str(hc_refs);
+        let hc_val = hc_vbv
+            .validity()
+            .and_then(|v| v.execute_mask(hc_vbv.len(), &mut ctx))
+            .expect("mask");
+        let mut hc_reg = DictRegistry::default();
+        let hc_slot = hc_reg.register(DictValuesSlice::VarBinView {
+            values: hc_vbv,
+            validity: hc_val,
+        });
+        let hc_workers = vec![CompactWorkerRegistry::from_registry_for_test(hc_reg)];
+
+        let hc_records: Vec<CompactHashRecord> = (0..u32::try_from(high_card).expect("fits u32"))
+            .map(|i| CompactHashRecord {
+                hash: 0x5500_0000_0000_0000_u64
+                    .wrapping_add(u64::from(i).wrapping_mul(0x9E37_79B9)),
+                count: u64::from(i) + 1,
+                dict_slot: hc_slot,
+                code: i,
+            })
+            .collect();
+        let hc_chunks = vec![(0_u32, CompactPartitionBlocks::from(hc_records))];
+
+        let mut hc_table = CompactHashBucketTable::new();
+        let mut hc_res = FusedReservation::new("hc_table", &pool);
+        hc_table
+            .ingest_partition(&hc_chunks, &mut hc_res, 0, None)
+            .expect("ingest high-cardinality partition");
+        assert_eq!(hc_table.occupied, high_card);
+        assert!(
+            hc_table.grow_count <= 3,
+            "expected <= 3 grows (1024 -> 16384 -> 131072) on 50k distinct keys, got {}",
+            hc_table.grow_count
+        );
+        let grows_after_first = hc_table.grow_count;
+        let (hc_winners, hc_w_res) = hc_table
+            .resolve_exact_top_k(
+                &hc_chunks,
+                &hc_workers,
+                DictTopKSpec {
+                    limit: 5,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((false, false)),
+                },
+                None,
+                &pool,
+            )
+            .expect("resolve hc top-k");
+        assert_eq!(hc_winners.len(), 5);
+        assert_eq!(hc_winners[0].count, high_card as u64);
+        drop(hc_winners);
+        drop(hc_w_res);
+
+        // Reuse on a second 50,000-key partition retains capacity with ZERO additional grows.
+        hc_table
+            .ingest_partition(&hc_chunks, &mut hc_res, 0, None)
+            .expect("ingest second high-cardinality partition");
+        assert_eq!(hc_table.grow_count, grows_after_first);
+        assert_eq!(hc_table.occupied, high_card);
+        drop(hc_table);
+        drop(hc_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // Low-cardinality high-duplication partition under a tight 48 KiB pool
+        // stays at 1,024 slots (32 KiB) and settles `tight_pool.reserved() == 0`.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(48 * 1024));
+        let dup_records: Vec<CompactHashRecord> = (0..5_000_u32)
+            .map(|i| CompactHashRecord {
+                hash: 0xDD00 + u64::from(i % 6),
+                count: 1,
+                dict_slot: hc_slot,
+                code: i % 6,
+            })
+            .collect();
+        let dup_chunks = vec![(0_u32, CompactPartitionBlocks::from(dup_records))];
+        let mut tight_table = CompactHashBucketTable::new();
+        let mut tight_res = FusedReservation::new("tight_dup", &tight_pool);
+        tight_table
+            .ingest_partition(&dup_chunks, &mut tight_res, 0, None)
+            .expect("low-cardinality duplicate partition must succeed under 48 KiB pool");
+        assert_eq!(tight_table.occupied, 6);
+        assert_eq!(tight_table.slots.len(), 1_024);
+        drop(tight_table);
+        drop(tight_res);
+        assert_eq!(tight_pool.reserved(), 0);
     }
 }

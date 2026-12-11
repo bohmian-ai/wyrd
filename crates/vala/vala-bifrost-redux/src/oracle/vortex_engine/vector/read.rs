@@ -880,6 +880,79 @@ trait ScalarSegmentCodec: Copy {
 
     /// Extracts a typed value from an Arrow fallback array.
     fn read_arrow(array: &dyn arrow::array::Array, idx: usize) -> Option<Self>;
+
+    /// Resolves a contiguous slice of a canonical Vortex [`PrimitiveArray`]
+    /// into `out_vals` (and `out_valid` when nulls are present), hoisting
+    /// `PType` dispatch outside the row loop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `off + len` exceeds `array.len()` or `validity.len()`.
+    fn resolve_prim_slice(
+        array: &PrimitiveArray,
+        validity: &Mask,
+        off: usize,
+        len: usize,
+        out_vals: &mut Vec<Self>,
+        out_valid: &mut Vec<u8>,
+    ) -> bool {
+        if validity.all_true() {
+            for r in 0..len {
+                out_vals.push(Self::read_prim(array, off + r).unwrap_or(Self::ZERO));
+            }
+            false
+        } else {
+            out_valid.reserve(len);
+            let mut any_null = false;
+            for r in 0..len {
+                if validity.value(off + r) {
+                    out_vals.push(Self::read_prim(array, off + r).unwrap_or(Self::ZERO));
+                    out_valid.push(1);
+                } else {
+                    out_vals.push(Self::ZERO);
+                    out_valid.push(0);
+                    any_null = true;
+                }
+            }
+            any_null
+        }
+    }
+
+    /// Resolves a contiguous slice of an Arrow fallback array into `out_vals`
+    /// (and `out_valid` when nulls are present), hoisting type downcast
+    /// outside the row loop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `off + len` exceeds `array.len()`.
+    fn resolve_arrow_slice(
+        array: &dyn arrow::array::Array,
+        off: usize,
+        len: usize,
+        out_vals: &mut Vec<Self>,
+        out_valid: &mut Vec<u8>,
+    ) -> bool {
+        if array.null_count() == 0 {
+            for r in 0..len {
+                out_vals.push(Self::read_arrow(array, off + r).unwrap_or(Self::ZERO));
+            }
+            false
+        } else {
+            out_valid.reserve(len);
+            let mut any_null = false;
+            for r in 0..len {
+                if let Some(v) = Self::read_arrow(array, off + r) {
+                    out_vals.push(v);
+                    out_valid.push(1);
+                } else {
+                    out_vals.push(Self::ZERO);
+                    out_valid.push(0);
+                    any_null = true;
+                }
+            }
+            any_null
+        }
+    }
 }
 
 impl ScalarSegmentCodec for i64 {
@@ -928,6 +1001,149 @@ impl ScalarSegmentCodec for u64 {
     fn read_arrow(array: &dyn arrow::array::Array, idx: usize) -> Option<Self> {
         read_arrow_u64(array, idx)
     }
+
+    fn resolve_prim_slice(
+        array: &PrimitiveArray,
+        validity: &Mask,
+        off: usize,
+        len: usize,
+        out_vals: &mut Vec<Self>,
+        out_valid: &mut Vec<u8>,
+    ) -> bool {
+        macro_rules! resolve_slice {
+            ($slice:expr, $conv:expr) => {{
+                let vals = &$slice[off..off + len];
+                if validity.all_true() {
+                    out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
+                    false
+                } else {
+                    out_valid.reserve(len);
+                    let mut any_null = false;
+                    for (r, &v) in vals.iter().enumerate() {
+                        if validity.value(off + r) {
+                            out_vals.push(($conv)(v));
+                            out_valid.push(1);
+                        } else {
+                            out_vals.push(0);
+                            out_valid.push(0);
+                            any_null = true;
+                        }
+                    }
+                    any_null
+                }
+            }};
+        }
+        match array.ptype() {
+            PType::U8 => resolve_slice!(array.as_slice::<u8>(), u64::from),
+            PType::U16 => resolve_slice!(array.as_slice::<u16>(), u64::from),
+            PType::U32 => resolve_slice!(array.as_slice::<u32>(), u64::from),
+            PType::U64 => {
+                let vals = &array.as_slice::<u64>()[off..off + len];
+                if validity.all_true() {
+                    out_vals.extend_from_slice(vals);
+                    false
+                } else {
+                    resolve_slice!(array.as_slice::<u64>(), |v: u64| v)
+                }
+            }
+            PType::I8 => {
+                resolve_slice!(array.as_slice::<i8>(), |v: i8| i64::from(v).cast_unsigned())
+            }
+            PType::I16 => resolve_slice!(array.as_slice::<i16>(), |v: i16| i64::from(v)
+                .cast_unsigned()),
+            PType::I32 => resolve_slice!(array.as_slice::<i32>(), |v: i32| i64::from(v)
+                .cast_unsigned()),
+            PType::I64 => resolve_slice!(array.as_slice::<i64>(), i64::cast_unsigned),
+            _ => {
+                out_vals.resize(out_vals.len() + len, 0);
+                if validity.all_true() {
+                    false
+                } else {
+                    out_valid.reserve(len);
+                    let mut any_null = false;
+                    for r in 0..len {
+                        let valid = validity.value(off + r);
+                        out_valid.push(u8::from(valid));
+                        any_null |= !valid;
+                    }
+                    any_null
+                }
+            }
+        }
+    }
+
+    fn resolve_arrow_slice(
+        array: &dyn arrow::array::Array,
+        off: usize,
+        len: usize,
+        out_vals: &mut Vec<Self>,
+        out_valid: &mut Vec<u8>,
+    ) -> bool {
+        let no_nulls = array.null_count() == 0;
+        macro_rules! resolve_arrow {
+            ($arr_ty:ty, $conv:expr) => {{
+                if let Some(typed) = array.as_any().downcast_ref::<$arr_ty>() {
+                    let vals = &typed.values()[off..off + len];
+                    if no_nulls {
+                        out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
+                        return false;
+                    }
+                    out_valid.reserve(len);
+                    let mut any_null = false;
+                    for (r, &v) in vals.iter().enumerate() {
+                        if typed.is_valid(off + r) {
+                            out_vals.push(($conv)(v));
+                            out_valid.push(1);
+                        } else {
+                            out_vals.push(0);
+                            out_valid.push(0);
+                            any_null = true;
+                        }
+                    }
+                    return any_null;
+                }
+            }};
+        }
+        match array.data_type() {
+            DataType::UInt8 => resolve_arrow!(UInt8Array, u64::from),
+            DataType::UInt16 => resolve_arrow!(UInt16Array, u64::from),
+            DataType::UInt32 => resolve_arrow!(UInt32Array, u64::from),
+            DataType::UInt64 => {
+                if let Some(typed) = array.as_any().downcast_ref::<UInt64Array>()
+                    && no_nulls
+                {
+                    out_vals.extend_from_slice(&typed.values()[off..off + len]);
+                    return false;
+                }
+                resolve_arrow!(UInt64Array, |v: u64| v);
+            }
+            DataType::Int8 => resolve_arrow!(Int8Array, |v: i8| i64::from(v).cast_unsigned()),
+            DataType::Int16 => resolve_arrow!(Int16Array, |v: i16| i64::from(v).cast_unsigned()),
+            DataType::Int32 => resolve_arrow!(Int32Array, |v: i32| i64::from(v).cast_unsigned()),
+            DataType::Int64 => resolve_arrow!(Int64Array, i64::cast_unsigned),
+            _ => {}
+        }
+        if no_nulls {
+            for r in 0..len {
+                out_vals.push(read_arrow_u64(array, off + r).unwrap_or(0));
+            }
+            false
+        } else {
+            out_valid.reserve(len);
+            let mut any_null = false;
+            for r in 0..len {
+                if let Some(v) = read_arrow_u64(array, off + r) {
+                    out_vals.push(v);
+                    out_valid.push(1);
+                } else {
+                    out_vals.push(0);
+                    out_valid.push(0);
+                    any_null = true;
+                }
+            }
+            any_null
+        }
+    }
 }
 
 impl ScalarSegmentCodec for f64 {
@@ -951,6 +1167,156 @@ impl ScalarSegmentCodec for f64 {
     #[inline]
     fn read_arrow(array: &dyn arrow::array::Array, idx: usize) -> Option<Self> {
         read_arrow_f64(array, idx)
+    }
+
+    fn resolve_prim_slice(
+        array: &PrimitiveArray,
+        validity: &Mask,
+        off: usize,
+        len: usize,
+        out_vals: &mut Vec<Self>,
+        out_valid: &mut Vec<u8>,
+    ) -> bool {
+        macro_rules! resolve_slice {
+            ($slice:expr, $conv:expr) => {{
+                let vals = &$slice[off..off + len];
+                if validity.all_true() {
+                    out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
+                    false
+                } else {
+                    out_valid.reserve(len);
+                    let mut any_null = false;
+                    for (r, &v) in vals.iter().enumerate() {
+                        if validity.value(off + r) {
+                            out_vals.push(($conv)(v));
+                            out_valid.push(1);
+                        } else {
+                            out_vals.push(0.0);
+                            out_valid.push(0);
+                            any_null = true;
+                        }
+                    }
+                    any_null
+                }
+            }};
+        }
+        match array.ptype() {
+            PType::F64 => {
+                let vals = &array.as_slice::<f64>()[off..off + len];
+                if validity.all_true() {
+                    out_vals.extend_from_slice(vals);
+                    false
+                } else {
+                    resolve_slice!(array.as_slice::<f64>(), |v: f64| v)
+                }
+            }
+            PType::F32 => resolve_slice!(array.as_slice::<f32>(), f64::from),
+            PType::I8 => resolve_slice!(array.as_slice::<i8>(), f64::from),
+            PType::I16 => resolve_slice!(array.as_slice::<i16>(), f64::from),
+            PType::I32 => resolve_slice!(array.as_slice::<i32>(), f64::from),
+            PType::I64 => resolve_slice!(array.as_slice::<i64>(), |v: i64| v as f64),
+            PType::U8 => resolve_slice!(array.as_slice::<u8>(), f64::from),
+            PType::U16 => resolve_slice!(array.as_slice::<u16>(), f64::from),
+            PType::U32 => resolve_slice!(array.as_slice::<u32>(), f64::from),
+            PType::U64 => resolve_slice!(array.as_slice::<u64>(), |v: u64| v as f64),
+            PType::F16 => {
+                if validity.all_true() {
+                    for r in 0..len {
+                        out_vals.push(read_prim_f64(array, off + r).unwrap_or(0.0));
+                    }
+                    false
+                } else {
+                    out_valid.reserve(len);
+                    let mut any_null = false;
+                    for r in 0..len {
+                        if validity.value(off + r) {
+                            out_vals.push(read_prim_f64(array, off + r).unwrap_or(0.0));
+                            out_valid.push(1);
+                        } else {
+                            out_vals.push(0.0);
+                            out_valid.push(0);
+                            any_null = true;
+                        }
+                    }
+                    any_null
+                }
+            }
+        }
+    }
+
+    fn resolve_arrow_slice(
+        array: &dyn arrow::array::Array,
+        off: usize,
+        len: usize,
+        out_vals: &mut Vec<Self>,
+        out_valid: &mut Vec<u8>,
+    ) -> bool {
+        let no_nulls = array.null_count() == 0;
+        macro_rules! resolve_arrow {
+            ($arr_ty:ty, $conv:expr) => {{
+                if let Some(typed) = array.as_any().downcast_ref::<$arr_ty>() {
+                    let vals = &typed.values()[off..off + len];
+                    if no_nulls {
+                        out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
+                        return false;
+                    }
+                    out_valid.reserve(len);
+                    let mut any_null = false;
+                    for (r, &v) in vals.iter().enumerate() {
+                        if typed.is_valid(off + r) {
+                            out_vals.push(($conv)(v));
+                            out_valid.push(1);
+                        } else {
+                            out_vals.push(0.0);
+                            out_valid.push(0);
+                            any_null = true;
+                        }
+                    }
+                    return any_null;
+                }
+            }};
+        }
+        match array.data_type() {
+            DataType::Float64 => {
+                if let Some(typed) = array.as_any().downcast_ref::<Float64Array>()
+                    && no_nulls
+                {
+                    out_vals.extend_from_slice(&typed.values()[off..off + len]);
+                    return false;
+                }
+                resolve_arrow!(Float64Array, |v: f64| v);
+            }
+            DataType::Float32 => resolve_arrow!(Float32Array, f64::from),
+            DataType::Int8 => resolve_arrow!(Int8Array, f64::from),
+            DataType::Int16 => resolve_arrow!(Int16Array, f64::from),
+            DataType::Int32 => resolve_arrow!(Int32Array, f64::from),
+            DataType::Int64 => resolve_arrow!(Int64Array, |v: i64| v as f64),
+            DataType::UInt8 => resolve_arrow!(UInt8Array, f64::from),
+            DataType::UInt16 => resolve_arrow!(UInt16Array, f64::from),
+            DataType::UInt32 => resolve_arrow!(UInt32Array, f64::from),
+            DataType::UInt64 => resolve_arrow!(UInt64Array, |v: u64| v as f64),
+            _ => {}
+        }
+        if no_nulls {
+            for r in 0..len {
+                out_vals.push(read_arrow_f64(array, off + r).unwrap_or(0.0));
+            }
+            false
+        } else {
+            out_valid.reserve(len);
+            let mut any_null = false;
+            for r in 0..len {
+                if let Some(v) = read_arrow_f64(array, off + r) {
+                    out_vals.push(v);
+                    out_valid.push(1);
+                } else {
+                    out_vals.push(0.0);
+                    out_valid.push(0);
+                    any_null = true;
+                }
+            }
+            any_null
+        }
     }
 }
 
@@ -1123,9 +1489,7 @@ pub(crate) fn resolve_i64_segment(
                 ($slice:expr, $conv:expr) => {{
                     let vals = &$slice[off..off + len];
                     if validity.all_true() {
-                        for &v in vals {
-                            out_vals.push(($conv)(v));
-                        }
+                        out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
                         Ok(false)
                     } else {
                         out_valid.reserve(len);
@@ -1148,7 +1512,14 @@ pub(crate) fn resolve_i64_segment(
                 PType::I8 => resolve_prim_i64!(array.as_slice::<i8>(), i64::from),
                 PType::I16 => resolve_prim_i64!(array.as_slice::<i16>(), i64::from),
                 PType::I32 => resolve_prim_i64!(array.as_slice::<i32>(), i64::from),
-                PType::I64 => resolve_prim_i64!(array.as_slice::<i64>(), |v: i64| v),
+                PType::I64 => {
+                    if validity.all_true() {
+                        out_vals.extend_from_slice(&array.as_slice::<i64>()[off..off + len]);
+                        Ok(false)
+                    } else {
+                        resolve_prim_i64!(array.as_slice::<i64>(), |v: i64| v)
+                    }
+                }
                 PType::U8 => resolve_prim_i64!(array.as_slice::<u8>(), i64::from),
                 PType::U16 => resolve_prim_i64!(array.as_slice::<u16>(), i64::from),
                 PType::U32 => resolve_prim_i64!(array.as_slice::<u32>(), i64::from),
@@ -1368,16 +1739,75 @@ pub(crate) fn resolve_i64_segment(
         }
         VortexColumn::ArrowFallback { array, offset, .. } => {
             let off = *offset;
-            if array.null_count() == 0 {
+            let arr = array.as_ref();
+            let no_nulls = arr.null_count() == 0;
+            macro_rules! resolve_arrow_i64 {
+                ($arr_ty:ty, $conv:expr) => {{
+                    if let Some(typed) = arr.as_any().downcast_ref::<$arr_ty>() {
+                        let vals = &typed.values()[off..off + len];
+                        if no_nulls {
+                            out_vals.extend(vals.iter().map(|&v| ($conv)(v)));
+                            return Ok(false);
+                        }
+                        out_valid.reserve(len);
+                        let mut any_null = false;
+                        for (r, &v) in vals.iter().enumerate() {
+                            if typed.is_valid(off + r) {
+                                out_vals.push(($conv)(v));
+                                out_valid.push(1);
+                            } else {
+                                out_vals.push(0);
+                                out_valid.push(0);
+                                any_null = true;
+                            }
+                        }
+                        return Ok(any_null);
+                    }
+                }};
+            }
+            match arr.data_type() {
+                DataType::Int8 => resolve_arrow_i64!(Int8Array, i64::from),
+                DataType::Int16 => resolve_arrow_i64!(Int16Array, i64::from),
+                DataType::Int32 => resolve_arrow_i64!(Int32Array, i64::from),
+                DataType::Int64 => {
+                    if let Some(typed) = arr.as_any().downcast_ref::<Int64Array>()
+                        && no_nulls
+                    {
+                        out_vals.extend_from_slice(&typed.values()[off..off + len]);
+                        return Ok(false);
+                    }
+                    resolve_arrow_i64!(Int64Array, |v: i64| v);
+                }
+                DataType::UInt8 => resolve_arrow_i64!(UInt8Array, i64::from),
+                DataType::UInt16 => resolve_arrow_i64!(UInt16Array, i64::from),
+                DataType::UInt32 => resolve_arrow_i64!(UInt32Array, i64::from),
+                DataType::UInt64 => resolve_arrow_i64!(UInt64Array, u64::cast_signed),
+                DataType::Date32 => resolve_arrow_i64!(Date32Array, i64::from),
+                DataType::Date64 => resolve_arrow_i64!(Date64Array, |v: i64| v),
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Second, _) => {
+                    resolve_arrow_i64!(TimestampSecondArray, |v: i64| v);
+                }
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, _) => {
+                    resolve_arrow_i64!(TimestampMillisecondArray, |v: i64| v);
+                }
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, _) => {
+                    resolve_arrow_i64!(TimestampMicrosecondArray, |v: i64| v);
+                }
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, _) => {
+                    resolve_arrow_i64!(TimestampNanosecondArray, |v: i64| v);
+                }
+                _ => {}
+            }
+            if no_nulls {
                 for r in 0..len {
-                    out_vals.push(read_arrow_i64(array.as_ref(), off + r).unwrap_or(0));
+                    out_vals.push(read_arrow_i64(arr, off + r).unwrap_or(0));
                 }
                 Ok(false)
             } else {
                 out_valid.reserve(len);
                 let mut any_null = false;
                 for r in 0..len {
-                    if let Some(v) = read_arrow_i64(array.as_ref(), off + r) {
+                    if let Some(v) = read_arrow_i64(arr, off + r) {
                         out_vals.push(v);
                         out_valid.push(1);
                     } else {
@@ -1416,29 +1846,9 @@ fn resolve_typed_prim_segment<T: ScalarSegmentCodec>(
             validity,
             offset,
             ..
-        } => {
-            let off = *offset;
-            if validity.all_true() {
-                for r in 0..len {
-                    out_vals.push(T::read_prim(array, off + r).unwrap_or(T::ZERO));
-                }
-                Ok(false)
-            } else {
-                out_valid.reserve(len);
-                let mut any_null = false;
-                for r in 0..len {
-                    if validity.value(off + r) {
-                        out_vals.push(T::read_prim(array, off + r).unwrap_or(T::ZERO));
-                        out_valid.push(1);
-                    } else {
-                        out_vals.push(T::ZERO);
-                        out_valid.push(0);
-                        any_null = true;
-                    }
-                }
-                Ok(any_null)
-            }
-        }
+        } => Ok(T::resolve_prim_slice(
+            array, validity, *offset, len, out_vals, out_valid,
+        )),
         VortexColumn::PackedPrimitive {
             array,
             validity,
@@ -1555,29 +1965,13 @@ fn resolve_typed_prim_segment<T: ScalarSegmentCodec>(
             out_valid.resize(len, 0);
             Ok(len > 0)
         }
-        VortexColumn::ArrowFallback { array, offset, .. } => {
-            let off = *offset;
-            if array.null_count() == 0 {
-                for r in 0..len {
-                    out_vals.push(T::read_arrow(array.as_ref(), off + r).unwrap_or(T::ZERO));
-                }
-                Ok(false)
-            } else {
-                out_valid.reserve(len);
-                let mut any_null = false;
-                for r in 0..len {
-                    if let Some(v) = T::read_arrow(array.as_ref(), off + r) {
-                        out_vals.push(v);
-                        out_valid.push(1);
-                    } else {
-                        out_vals.push(T::ZERO);
-                        out_valid.push(0);
-                        any_null = true;
-                    }
-                }
-                Ok(any_null)
-            }
-        }
+        VortexColumn::ArrowFallback { array, offset, .. } => Ok(T::resolve_arrow_slice(
+            array.as_ref(),
+            *offset,
+            len,
+            out_vals,
+            out_valid,
+        )),
     }
 }
 

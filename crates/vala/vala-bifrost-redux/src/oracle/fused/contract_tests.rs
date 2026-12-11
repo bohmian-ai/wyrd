@@ -898,8 +898,9 @@ async fn fused_operator_contract_work_budgets() {
             scans_built: num_files..=num_files,
             segments_scanned: num_files..=num_files,
             bytes_read: total_fixture_bytes..=total_fixture_bytes,
-            // 1 non-dict string interner hash/row + 1 primitive distinct-value hash/row.
-            hashes_computed: (total_rows * 2)..=(total_rows * 2),
+            // 16 unique dict entries x 4 files (64) on zero-copy DictVarBinView
+            // + 1 primitive distinct-value hash/row (zero per-row string interning).
+            hashes_computed: (total_rows + 64)..=(total_rows + 64),
             dict_slices: 0..=num_files,
             require_full_string_fallback_producer: true,
             topk_payload_rows: None,

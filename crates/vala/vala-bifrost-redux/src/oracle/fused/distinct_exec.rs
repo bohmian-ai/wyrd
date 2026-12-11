@@ -36,16 +36,17 @@ use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::chunked::ChunkedArrayExt as _;
 use vortex::array::arrays::dict::{DictArrayExt as _, DictArraySlotsExt as _};
 use vortex::array::arrays::extension::ExtensionArrayExt as _;
+use vortex::array::arrays::filter::FilterArraySlotsExt as _;
 use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
 use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
 use vortex::array::arrays::{
-    Chunked, Constant, Dict, Extension, Primitive, Slice, Struct as VortexStruct,
-    StructArray as VortexStructArray, VarBin, VarBinView, VarBinViewArray,
+    Chunked, Constant, Dict, Extension, Filter, Primitive, PrimitiveArray, Slice,
+    Struct as VortexStruct, StructArray as VortexStructArray, VarBin, VarBinView, VarBinViewArray,
 };
 use vortex::array::validity::Validity;
 use vortex::array::{
-    ArrayRef as VortexArrayRef, ExecutionCtx, MaskFuture, VortexSessionExecute as _,
+    ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _, MaskFuture, VortexSessionExecute as _,
 };
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::{DType, PType};
@@ -77,6 +78,7 @@ use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned
 use crate::oracle::vortex_engine::vector::{
     peel_chunked_and_slice, slice_validity, unwrap_prim_extension, unwrap_shared,
 };
+use crate::storage::CachedDecodedVarBinView;
 use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
 
 use super::distinct::{
@@ -1473,7 +1475,8 @@ async fn execute_distinct_riders_scan(
                                 &mut aggregator,
                                 &mut ctx,
                                 cancel_w.as_ref(),
-                                !spec_w.has_filter,
+                                !spec_w.has_filter && spec_w.vortex_source.predicate().is_none(),
+                                !spec_w.has_filter && spec_w.vortex_source.predicate().is_none(),
                             )?;
                         }
                     }
@@ -1503,6 +1506,8 @@ async fn execute_distinct_riders_scan(
                         w_scans_built = w_scans_built.saturating_add(1);
                         w_bytes_read =
                             w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
+                        let morsel_is_whole_file = morsel.file.range.is_none()
+                            && morsel.file.extensions.get::<VortexAccessPlan>().is_none();
                         let actual_group_idx = partition_filter.unwrap_or(morsel.group_idx);
                         let open_fut = spec_w.vortex_source.open_scan_batches(
                             Arc::clone(&store_w),
@@ -1546,7 +1551,10 @@ async fn execute_distinct_riders_scan(
                                 &mut aggregator,
                                 &mut ctx,
                                 cancel_w.as_ref(),
-                                !spec_w.has_filter,
+                                !spec_w.has_filter && spec_w.vortex_source.predicate().is_none(),
+                                !spec_w.has_filter
+                                    && spec_w.vortex_source.predicate().is_none()
+                                    && morsel_is_whole_file,
                             )?;
                         }
                         next_morsel = sched
@@ -1946,6 +1954,36 @@ enum PreparedDistinctCol {
         /// Prepared `u8` codes with ancestor validity conjoined.
         codes: PreparedPrimitive<u8>,
     },
+    /// Dictionary-encoded string/binary column backed by a shared
+    /// [`CachedDecodedVarBinView`] and prepared `u32` codes.
+    DictVarBinViewU32 {
+        /// Shared decoded `VarBinView` dictionary owner.
+        dict: Arc<CachedDecodedVarBinView>,
+        /// Pre-executed validity mask for dictionary entries.
+        validity: Mask,
+        /// Prepared `u32` codes with ancestor validity conjoined.
+        codes: PreparedPrimitive<u32>,
+    },
+    /// Dictionary-encoded string/binary column backed by a shared
+    /// [`CachedDecodedVarBinView`] and prepared `u16` codes.
+    DictVarBinViewU16 {
+        /// Shared decoded `VarBinView` dictionary owner.
+        dict: Arc<CachedDecodedVarBinView>,
+        /// Pre-executed validity mask for dictionary entries.
+        validity: Mask,
+        /// Prepared `u16` codes with ancestor validity conjoined.
+        codes: PreparedPrimitive<u16>,
+    },
+    /// Dictionary-encoded string/binary column backed by a shared
+    /// [`CachedDecodedVarBinView`] and prepared `u8` codes.
+    DictVarBinViewU8 {
+        /// Shared decoded `VarBinView` dictionary owner.
+        dict: Arc<CachedDecodedVarBinView>,
+        /// Pre-executed validity mask for dictionary entries.
+        validity: Mask,
+        /// Prepared `u8` codes with ancestor validity conjoined.
+        codes: PreparedPrimitive<u8>,
+    },
     /// Generic Arrow fallback for unsupported encodings or floating-point
     /// columns, tiled into `<= FL_CHUNK_SIZE`-row Arrow slices so fallback
     /// conversion never materializes a whole span outside scratch accounting.
@@ -1994,13 +2032,13 @@ impl PreparedDistinctCol {
             Self::I64(_) => {
                 let _ = scratch.i64.get_or_insert_with(Box::default);
             }
-            Self::U8(_) | Self::DictFlatU8 { .. } => {
+            Self::U8(_) | Self::DictFlatU8 { .. } | Self::DictVarBinViewU8 { .. } => {
                 let _ = scratch.u8.get_or_insert_with(Box::default);
             }
-            Self::U16(_) | Self::DictFlatU16 { .. } => {
+            Self::U16(_) | Self::DictFlatU16 { .. } | Self::DictVarBinViewU16 { .. } => {
                 let _ = scratch.u16.get_or_insert_with(Box::default);
             }
-            Self::U32(_) | Self::DictFlatU32 { .. } => {
+            Self::U32(_) | Self::DictFlatU32 { .. } | Self::DictVarBinViewU32 { .. } => {
                 let _ = scratch.u32.get_or_insert_with(Box::default);
             }
             Self::U64(_) => {
@@ -2083,6 +2121,45 @@ impl PreparedDistinctCol {
                 let buf = scratch.u8.get_or_insert_with(Box::default);
                 Ok(TileColumn::DictFlatU8 {
                     dict,
+                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
+                })
+            }
+            Self::DictVarBinViewU32 {
+                dict,
+                validity,
+                codes,
+            } => {
+                let buf = scratch.u32.get_or_insert_with(Box::default);
+                Ok(TileColumn::DictVarBinViewU32 {
+                    dict,
+                    validity,
+                    entry_hashes: None,
+                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
+                })
+            }
+            Self::DictVarBinViewU16 {
+                dict,
+                validity,
+                codes,
+            } => {
+                let buf = scratch.u16.get_or_insert_with(Box::default);
+                Ok(TileColumn::DictVarBinViewU16 {
+                    dict,
+                    validity,
+                    entry_hashes: None,
+                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
+                })
+            }
+            Self::DictVarBinViewU8 {
+                dict,
+                validity,
+                codes,
+            } => {
+                let buf = scratch.u8.get_or_insert_with(Box::default);
+                Ok(TileColumn::DictVarBinViewU8 {
+                    dict,
+                    validity,
+                    entry_hashes: None,
                     codes: codes.decode_tile(range, buf).map_err(map_err)?,
                 })
             }
@@ -2364,10 +2441,201 @@ fn try_prepare_primitive_admitted<T: FastLanesChunkUnpack>(
     Ok(prepared)
 }
 
+/// Resolved dictionary value backing for [`prepare_column_span_with_cancel`].
+enum ResolvedDictBacking {
+    /// Retained flat dictionary (`RetainedFlatDict`).
+    Flat(RetainedFlatDict),
+    /// Shared cached or uncached decoded `VarBinViewArray` dictionary + validity.
+    VarBinView {
+        /// Shared decoded `VarBinView` dictionary owner.
+        dict: Arc<CachedDecodedVarBinView>,
+        /// Pre-executed validity mask for dictionary entries.
+        validity: Mask,
+    },
+}
+
+/// Resolves a Vortex `Dict` array's string/binary `values` table into either a
+/// [`RetainedFlatDict`] or a shared [`CachedDecodedVarBinView`] once per span,
+/// pre-admitting any uncached decode bytes against `scratch_res`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on memory pool OOM,
+/// [`DataFusionError::Execution`] on cancellation, or
+/// [`DataFusionError::External`] on Vortex decode failure.
+fn resolve_dict_values_backing(
+    values: &VortexArrayRef,
+    target_field: &arrow::datatypes::Field,
+    live_base_bytes: usize,
+    prepared_aux_total: &mut usize,
+    scratch_res: &mut FusedReservation,
+    ctx: &mut ExecutionCtx,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Option<ResolvedDictBacking>> {
+    if let Some(retained) = extract_retained_flat_dict(values)
+        && !retained.has_nulls()
+    {
+        return Ok(Some(ResolvedDictBacking::Flat(retained)));
+    }
+    if !matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+        return Ok(None);
+    }
+    let values_len = values.len();
+    if let Some(onpair_cache) =
+        crate::oracle::vortex_scan::session_decoded_onpair_cache(ctx.session())
+    {
+        let est = estimate_vortex_decoded_array_bytes(values, target_field.data_type(), values_len);
+        let needed = live_base_bytes
+            .saturating_add(*prepared_aux_total)
+            .saturating_add(est)
+            .max(MIN_SCRATCH_RESERVATION_BYTES);
+        reserve_high_water(scratch_res, needed)?;
+        let cached =
+            onpair_cache.get_or_decode_varbinview_with_context(values, ctx, None, cancel)?;
+        if let Some(retained) = cached.retained_flat_dict()
+            && !retained.has_nulls()
+        {
+            return Ok(Some(ResolvedDictBacking::Flat(retained.clone())));
+        }
+        let validity = cached.validity_mask(ctx)?;
+        if !cached.is_cache_charged() {
+            let actual = cached.retained_bytes().max(est);
+            *prepared_aux_total = prepared_aux_total.saturating_add(actual);
+            let post_needed = live_base_bytes
+                .saturating_add(*prepared_aux_total)
+                .max(MIN_SCRATCH_RESERVATION_BYTES);
+            reserve_high_water(scratch_res, post_needed)?;
+        }
+        return Ok(Some(ResolvedDictBacking::VarBinView {
+            dict: cached,
+            validity,
+        }));
+    }
+    let est = estimate_vortex_decoded_array_bytes(values, target_field.data_type(), values_len);
+    let needed = live_base_bytes
+        .saturating_add(*prepared_aux_total)
+        .saturating_add(est)
+        .max(MIN_SCRATCH_RESERVATION_BYTES);
+    reserve_high_water(scratch_res, needed)?;
+    let vbv = values
+        .clone()
+        .execute::<VarBinViewArray>(ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let validity = vbv
+        .validity()
+        .and_then(|v| v.execute_mask(vbv.len(), ctx))
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let cached = Arc::new(CachedDecodedVarBinView::new_uncached(vbv));
+    let actual = cached.retained_bytes().max(est);
+    *prepared_aux_total = prepared_aux_total.saturating_add(actual);
+    let post_needed = live_base_bytes
+        .saturating_add(*prepared_aux_total)
+        .max(MIN_SCRATCH_RESERVATION_BYTES);
+    reserve_high_water(scratch_res, post_needed)?;
+    Ok(Some(ResolvedDictBacking::VarBinView {
+        dict: cached,
+        validity,
+    }))
+}
+
+/// Prepares `codes_span` as a [`PreparedPrimitive<T>`], materializing
+/// unsupported code encodings (such as `Filter`, `Chunked`, `Pco`, or `Sparse`)
+/// into a compact canonical `PrimitiveArray` (1–4 bytes/row) instead of falling
+/// back to full string expansion.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on memory pool OOM or
+/// [`DataFusionError::External`] if Vortex execution fails.
+fn prepare_dict_codes_admitted<T: FastLanesChunkUnpack>(
+    codes_span: &VortexArrayRef,
+    ancestor: &Validity,
+    live_base_bytes: usize,
+    prepared_aux_total: &mut usize,
+    scratch_res: &mut FusedReservation,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<PreparedPrimitive<T>>> {
+    if let Some(codes) = try_prepare_primitive_admitted::<T>(
+        codes_span,
+        ancestor,
+        live_base_bytes,
+        prepared_aux_total,
+        scratch_res,
+        ctx,
+    )? {
+        return Ok(Some(codes));
+    }
+    // Walk any outer `Filter` / `Slice` / `Shared` wrappers to capture the
+    // transient peak row count before `execute::<PrimitiveArray>` allocates
+    // an unfiltered intermediate buffer, then reconcile back down to the
+    // retained filtered output size after execution completes.
+    let mut peak_rows = codes_span.len();
+    let mut cur = unwrap_shared(codes_span.clone());
+    loop {
+        if let Some(filtered) = cur.as_opt::<Filter>() {
+            let child = unwrap_shared(filtered.child().clone());
+            peak_rows = peak_rows.max(child.len());
+            cur = child;
+            continue;
+        }
+        if let Some(sliced) = cur.as_opt::<Slice>() {
+            let child = unwrap_shared(sliced.child().clone());
+            peak_rows = peak_rows.max(child.len());
+            cur = child;
+            continue;
+        }
+        break;
+    }
+    let peak_bytes = peak_rows
+        .saturating_mul(size_of::<T>())
+        .saturating_add(peak_rows.div_ceil(8));
+    let prim_bytes = codes_span
+        .len()
+        .saturating_mul(size_of::<T>())
+        .saturating_add(codes_span.len().div_ceil(8));
+    // When filtering/slicing a larger child, both the decoded unfiltered child
+    // (`peak_bytes`) and the filtered output (`prim_bytes`) are live
+    // simultaneously during execution.
+    let transient_peak_bytes = if peak_rows > codes_span.len() {
+        peak_bytes.saturating_add(prim_bytes)
+    } else {
+        prim_bytes
+    };
+    let prior_reserved = scratch_res.reserved();
+    let peak_needed = live_base_bytes
+        .saturating_add(*prepared_aux_total)
+        .saturating_add(transient_peak_bytes)
+        .max(MIN_SCRATCH_RESERVATION_BYTES);
+    reserve_high_water(scratch_res, peak_needed)?;
+    let materialized = codes_span
+        .clone()
+        .execute::<PrimitiveArray>(ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .into_array();
+    *prepared_aux_total = prepared_aux_total.saturating_add(prim_bytes);
+    let settled_needed = prior_reserved.max(
+        live_base_bytes
+            .saturating_add(*prepared_aux_total)
+            .max(MIN_SCRATCH_RESERVATION_BYTES),
+    );
+    if scratch_res.reserved() > settled_needed {
+        scratch_res.sync_exact(settled_needed)?;
+    }
+    try_prepare_primitive_admitted::<T>(
+        &materialized,
+        ancestor,
+        live_base_bytes,
+        prepared_aux_total,
+        scratch_res,
+        ctx,
+    )
+}
+
 /// Prepares one column span from `struct_arr` using [`PreparedPrimitive`] for
-/// integer/temporal columns, [`extract_retained_flat_dict`] +
-/// [`PreparedPrimitive`] codes for dictionary-encoded string/binary columns,
-/// and generic Arrow fallback only for unsupported encodings.
+/// integer/temporal columns, [`extract_retained_flat_dict`] /
+/// [`CachedDecodedVarBinView`] + [`PreparedPrimitive`] codes for
+/// dictionary-encoded string/binary columns (including `Filter(Dict)`), and
+/// generic Arrow fallback only for unsupported encodings.
 ///
 /// Pre-admits [`prepared_aux_bytes`] against `scratch_res` via
 /// [`reserve_high_water`] BEFORE [`PreparedPrimitive::try_new`] allocates any
@@ -2378,6 +2646,7 @@ fn try_prepare_primitive_admitted<T: FastLanesChunkUnpack>(
 /// Returns [`DataFusionError::ResourcesExhausted`] if pre-admitting
 /// preparation buffers exceeds the query memory pool, or
 /// [`DataFusionError::External`] if Vortex slicing or preparation fails.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal span preparation helper passing field array, slice bounds, ancestor validity, target field, live scratch accounting, reservation, and execution context"
@@ -2393,6 +2662,43 @@ fn prepare_column_span(
     scratch_res: &mut FusedReservation,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<PreparedDistinctCol> {
+    prepare_column_span_with_cancel(
+        field_arr,
+        base_off,
+        base_len,
+        ancestor,
+        target_field,
+        live_base_bytes,
+        prepared_aux_total,
+        scratch_res,
+        ctx,
+        None,
+    )
+}
+
+/// Cancellation-aware implementation of [`prepare_column_span`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on OOM,
+/// [`DataFusionError::Execution`] on cancellation, or
+/// [`DataFusionError::External`] if Vortex slicing or preparation fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal span preparation helper passing field array, slice bounds, ancestor validity, target field, live scratch accounting, reservation, execution context, and cancel token"
+)]
+fn prepare_column_span_with_cancel(
+    field_arr: &VortexArrayRef,
+    base_off: usize,
+    base_len: usize,
+    ancestor: &Validity,
+    target_field: &arrow::datatypes::Field,
+    live_base_bytes: usize,
+    prepared_aux_total: &mut usize,
+    scratch_res: &mut FusedReservation,
+    ctx: &mut ExecutionCtx,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<PreparedDistinctCol> {
     let mut peeled = Vec::new();
     peel_chunked_and_slice(field_arr, base_off, base_len, 0, &mut peeled);
 
@@ -2400,11 +2706,12 @@ fn prepare_column_span(
         let (leaf, leaf_off, leaf_len, _) = peeled.pop().expect("len checked to be 1");
         let unwrapped = unwrap_shared(leaf);
 
-        // 1. Dictionary-encoded string/binary column via Journey 3 retained
-        //    FlatDict + Journey 2 prepared code tiles.
-        if let Some(dict) = unwrapped.as_opt::<Dict>() {
-            let values = unwrap_shared(dict.values().clone());
-            if let Some(retained) = extract_retained_flat_dict(&values) {
+        // 1. Dictionary-encoded string/binary column (direct `Dict` or
+        //    `Filter(Dict)` where filtering only the compact codes preserves
+        //    zero-copy dictionary identity without string expansion).
+        let dict_with_codes: Option<(VortexArrayRef, VortexArrayRef)> =
+            if let Some(dict) = unwrapped.as_opt::<Dict>() {
+                let values = unwrap_shared(dict.values().clone());
                 let codes_raw = unwrap_shared(dict.codes().clone());
                 let codes_span = if leaf_off == 0 && leaf_len == codes_raw.len() {
                     codes_raw
@@ -2413,56 +2720,114 @@ fn prepare_column_span(
                         .slice(leaf_off..leaf_off + leaf_len)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?
                 };
-                if let DType::Primitive(ptype, _) = codes_span.dtype() {
-                    match ptype {
-                        PType::U32 => {
-                            if let Some(codes) = try_prepare_primitive_admitted::<u32>(
-                                &codes_span,
-                                ancestor,
-                                live_base_bytes,
-                                prepared_aux_total,
-                                scratch_res,
-                                ctx,
-                            )? {
-                                return Ok(PreparedDistinctCol::DictFlatU32 {
-                                    dict: retained,
-                                    codes,
-                                });
+                Some((values, codes_span))
+            } else if let Some(filtered) = unwrapped.as_opt::<Filter>() {
+                let child = unwrap_shared(filtered.child().clone());
+                if let Some(dict) = child.as_opt::<Dict>() {
+                    let values = unwrap_shared(dict.values().clone());
+                    let filtered_codes = dict
+                        .codes()
+                        .filter(filtered.filter_mask().clone())
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let codes_span = if leaf_off == 0 && leaf_len == filtered_codes.len() {
+                        filtered_codes
+                    } else {
+                        filtered_codes
+                            .slice(leaf_off..leaf_off + leaf_len)
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    };
+                    Some((values, codes_span))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        if let Some((values, codes_span)) = dict_with_codes
+            && let DType::Primitive(ptype @ (PType::U32 | PType::U16 | PType::U8), _) =
+                codes_span.dtype()
+            && let Some(backing) = resolve_dict_values_backing(
+                &values,
+                target_field,
+                live_base_bytes,
+                prepared_aux_total,
+                scratch_res,
+                ctx,
+                cancel,
+            )?
+        {
+            match ptype {
+                PType::U32 => {
+                    if let Some(codes) = prepare_dict_codes_admitted::<u32>(
+                        &codes_span,
+                        ancestor,
+                        live_base_bytes,
+                        prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                    )? {
+                        return Ok(match backing {
+                            ResolvedDictBacking::Flat(dict) => {
+                                PreparedDistinctCol::DictFlatU32 { dict, codes }
                             }
-                        }
-                        PType::U16 => {
-                            if let Some(codes) = try_prepare_primitive_admitted::<u16>(
-                                &codes_span,
-                                ancestor,
-                                live_base_bytes,
-                                prepared_aux_total,
-                                scratch_res,
-                                ctx,
-                            )? {
-                                return Ok(PreparedDistinctCol::DictFlatU16 {
-                                    dict: retained,
+                            ResolvedDictBacking::VarBinView { dict, validity } => {
+                                PreparedDistinctCol::DictVarBinViewU32 {
+                                    dict,
+                                    validity,
                                     codes,
-                                });
+                                }
                             }
-                        }
-                        PType::U8 => {
-                            if let Some(codes) = try_prepare_primitive_admitted::<u8>(
-                                &codes_span,
-                                ancestor,
-                                live_base_bytes,
-                                prepared_aux_total,
-                                scratch_res,
-                                ctx,
-                            )? {
-                                return Ok(PreparedDistinctCol::DictFlatU8 {
-                                    dict: retained,
-                                    codes,
-                                });
-                            }
-                        }
-                        _ => {}
+                        });
                     }
                 }
+                PType::U16 => {
+                    if let Some(codes) = prepare_dict_codes_admitted::<u16>(
+                        &codes_span,
+                        ancestor,
+                        live_base_bytes,
+                        prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                    )? {
+                        return Ok(match backing {
+                            ResolvedDictBacking::Flat(dict) => {
+                                PreparedDistinctCol::DictFlatU16 { dict, codes }
+                            }
+                            ResolvedDictBacking::VarBinView { dict, validity } => {
+                                PreparedDistinctCol::DictVarBinViewU16 {
+                                    dict,
+                                    validity,
+                                    codes,
+                                }
+                            }
+                        });
+                    }
+                }
+                PType::U8 => {
+                    if let Some(codes) = prepare_dict_codes_admitted::<u8>(
+                        &codes_span,
+                        ancestor,
+                        live_base_bytes,
+                        prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                    )? {
+                        return Ok(match backing {
+                            ResolvedDictBacking::Flat(dict) => {
+                                PreparedDistinctCol::DictFlatU8 { dict, codes }
+                            }
+                            ResolvedDictBacking::VarBinView { dict, validity } => {
+                                PreparedDistinctCol::DictVarBinViewU8 {
+                                    dict,
+                                    validity,
+                                    codes,
+                                }
+                            }
+                        });
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -2786,6 +3151,18 @@ async fn try_ingest_file_full_dict_domain(
     if !collect_column_full_dict_slices(opened.footer().layout(), col_field.name(), &mut slices) {
         return Ok((false, true, 0));
     }
+    // `open_session_vortex_file` opens without `CachedSegments` / `SegmentIdentity`
+    // provenance, so calling `FrontCodedDictSession::decode_front_coded_async` on
+    // front-coded slices here would miss `ImmutableFileCache` and fall back to
+    // uncached `decode_front_coded_default_charged` on every query. Hand front-coded
+    // files back to `vortex_source.open_scan_batches`, which attaches `CachedSegments`
+    // and hits the warm `RetainedFlatDict` (with precomputed `entry_hashes`) in O(1),
+    // then ingests each slice once via `try_extract_full_referenced_flat_dict`.
+    if slices.iter().any(|s| s.is_front_coded)
+        && session.get_opt::<FrontCodedDictSession>().is_some()
+    {
+        return Ok((false, true, 0));
+    }
     let slice_count = slices.len();
 
     let reader_ctx = LayoutReaderContext::default();
@@ -2947,15 +3324,17 @@ async fn try_ingest_file_full_dict_domain(
 
 /// Attempts to extract a full, unmasked, non-null [`RetainedFlatDict`] whose
 /// Vortex [`Dict`] layout guarantees every dictionary entry is referenced by at
-/// least one row in `base_off..base_off + base_len`.
+/// least one row in `base_off..base_off + base_len` (or across the whole
+/// unfiltered file when `whole_unfiltered_file` is `true`).
 ///
-/// Returns `None` if the column is sliced, chunked across multiple leaves,
-/// nullable in either codes or values, or does not carry
-/// `dict.has_all_values_referenced() == true`.
+/// Returns `None` if the column is chunked across multiple leaves, sliced
+/// without `whole_unfiltered_file`, nullable in either codes or values, or does
+/// not carry `dict.has_all_values_referenced() == true`.
 fn try_extract_full_referenced_flat_dict(
     field_arr: &VortexArrayRef,
     base_off: usize,
     base_len: usize,
+    whole_unfiltered_file: bool,
 ) -> Option<RetainedFlatDict> {
     let mut peeled = Vec::new();
     peel_chunked_and_slice(field_arr, base_off, base_len, 0, &mut peeled);
@@ -2969,7 +3348,7 @@ fn try_extract_full_referenced_flat_dict(
         return None;
     }
     let codes_raw = unwrap_shared(dict.codes().clone());
-    if leaf_off != 0 || leaf_len != codes_raw.len() {
+    if !whole_unfiltered_file && (leaf_off != 0 || leaf_len != codes_raw.len()) {
         return None;
     }
     if !matches!(
@@ -3021,6 +3400,7 @@ fn consume_distinct_scan_batch(
         ctx,
         cancel,
         true,
+        false,
     )
 }
 
@@ -3028,13 +3408,17 @@ fn consume_distinct_scan_batch(
 /// value-set fast path when `allow_full_dict_fast_path` is `true` and the
 /// underlying Vortex `Dict` guarantees all values are referenced without nulls.
 ///
+/// When `whole_unfiltered_file` is `true`, sliced batches emitted from a whole
+/// unfiltered file with `dict.has_all_values_referenced() == true` can also
+/// ingest each dictionary slice once without decoding per-row codes.
+///
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] on cancellation, Vortex decoding failure,
 /// Arrow fallback failure, or memory pool exhaustion.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal scan driver passing borrowed scratch, reservation, aggregator, Vortex execution context, and filter flag"
+    reason = "internal scan driver passing borrowed scratch, reservation, aggregator, Vortex execution context, and filter/file flags"
 )]
 fn consume_distinct_scan_batch_inner(
     batch: VortexScanBatch,
@@ -3047,6 +3431,7 @@ fn consume_distinct_scan_batch_inner(
     ctx: &mut ExecutionCtx,
     cancel: Option<&CancellationToken>,
     allow_full_dict_fast_path: bool,
+    whole_unfiltered_file: bool,
 ) -> DataFusionResult<()> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -3099,139 +3484,226 @@ fn consume_distinct_scan_batch_inner(
                         struct_arr.unmasked_field(d_col_idx),
                         base_off,
                         base_len,
+                        whole_unfiltered_file,
                     )
                 {
                     aggregator.ingest_global_full_dict(0, &retained, base_len)?;
                     continue;
                 }
 
-                let base_scratch = col_scratches
-                    .iter()
-                    .map(ColTileScratch::allocated_bytes)
-                    .sum::<usize>()
-                    .max(initial_scratch_floor);
-                let mut prepared_aux_total = 0usize;
-                let mut prepared_cols = Vec::with_capacity(needed_cols.len());
-                let mut any_arrow_fallback = false;
+                // If any needed columns are multi-chunk `Dict` / `Filter(Dict)`
+                // inside this `StructArray` leaf, collect the sorted,
+                // deduplicated union of chunk boundaries across ALL such
+                // columns so every sub-span peels to a single `Dict` leaf and
+                // stays on the zero-copy dictionary path instead of
+                // materializing `ArrowFallback` string views.
+                let mut boundaries: Vec<usize> = Vec::new();
                 for &col_idx in needed_cols {
-                    let prep = prepare_column_span(
+                    let mut col_peeled = Vec::new();
+                    peel_chunked_and_slice(
                         struct_arr.unmasked_field(col_idx),
                         base_off,
                         base_len,
-                        &base_ancestor,
-                        raw_schema.field(col_idx),
-                        base_scratch,
-                        &mut prepared_aux_total,
-                        scratch_res,
-                        ctx,
-                    )?;
-                    if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
-                        any_arrow_fallback = true;
+                        0,
+                        &mut col_peeled,
+                    );
+                    if col_peeled.len() > 1
+                        && col_peeled.iter().any(|(leaf, _, _, _)| {
+                            let u = unwrap_shared(leaf.clone());
+                            u.as_opt::<Dict>().is_some()
+                                || u.as_opt::<Filter>().is_some_and(|f| {
+                                    unwrap_shared(f.child().clone()).as_opt::<Dict>().is_some()
+                                })
+                        })
+                    {
+                        if boundaries.is_empty() {
+                            boundaries.push(0);
+                            boundaries.push(base_len);
+                        }
+                        for (_, _, slen, local_start) in col_peeled {
+                            if slen > 0 {
+                                boundaries.push(local_start);
+                                boundaries.push(local_start.saturating_add(slen).min(base_len));
+                            }
+                        }
                     }
-                    prepared_cols.push((col_idx, prep));
                 }
-
-                let ancestor_mask_bytes =
-                    if any_arrow_fallback && matches!(base_ancestor, Validity::Array(_)) {
-                        base_len.div_ceil(8)
-                    } else {
-                        0
-                    };
-                if ancestor_mask_bytes > 0 {
-                    reserve_high_water(
-                        scratch_res,
-                        base_scratch
-                            .saturating_add(prepared_aux_total)
-                            .saturating_add(ancestor_mask_bytes)
-                            .max(MIN_SCRATCH_RESERVATION_BYTES),
-                    )?;
-                }
-
-                let ancestor_mask: Option<Mask> = if any_arrow_fallback {
-                    match &base_ancestor {
-                        Validity::NonNullable | Validity::AllValid => None,
-                        Validity::AllInvalid => Some(Mask::new_false(base_len)),
-                        Validity::Array(_) => Some(
-                            base_ancestor
-                                .execute_mask(base_len, ctx)
-                                .map_err(|e| DataFusionError::External(Box::new(e)))?,
-                        ),
-                    }
+                let sub_spans: Vec<(usize, usize, usize)> = if boundaries.is_empty() {
+                    vec![(base_off, base_len, 0)]
                 } else {
-                    None
+                    boundaries.sort_unstable();
+                    boundaries.dedup();
+                    boundaries
+                        .windows(2)
+                        .filter_map(|w| {
+                            let len = w[1].saturating_sub(w[0]);
+                            (len > 0).then_some((base_off + w[0], len, w[0]))
+                        })
+                        .collect()
                 };
 
-                let mut chunk_start = 0usize;
-                while chunk_start < base_len {
-                    if cancel.is_some_and(CancellationToken::is_cancelled) {
-                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                    }
-                    let chunk_len = if any_arrow_fallback {
-                        (base_len - chunk_start).min(FALLBACK_CHUNK_ROWS)
+                for (span_off, span_len, local_start) in sub_spans {
+                    let span_ancestor = if local_start == 0 && span_len == base_len {
+                        base_ancestor.clone()
                     } else {
-                        base_len - chunk_start
+                        slice_validity(&base_ancestor, local_start, span_len)?
                     };
-                    let chunk_end = chunk_start + chunk_len;
-                    if any_arrow_fallback {
-                        let pre_chunk_scratch = col_scratches
-                            .iter()
-                            .map(ColTileScratch::allocated_bytes)
-                            .sum::<usize>()
-                            .max(initial_scratch_floor);
-                        let est_fallback_bytes: usize = prepared_cols
-                            .iter()
-                            .map(|(_, prep)| prep.estimate_fallback_tile_bytes(chunk_len))
-                            .sum();
-                        let pre_admit_bytes = pre_chunk_scratch
-                            .saturating_add(prepared_aux_total)
-                            .saturating_add(est_fallback_bytes)
-                            .saturating_add(ancestor_mask_bytes)
-                            .max(MIN_SCRATCH_RESERVATION_BYTES);
-                        reserve_high_water(scratch_res, pre_admit_bytes)?;
-                        for ((_, prep), scratch) in
-                            prepared_cols.iter().zip(col_scratches.iter_mut())
-                        {
-                            prep.materialize_fallback_chunk(chunk_start, chunk_len, scratch, ctx)?;
+                    let base_scratch = col_scratches
+                        .iter()
+                        .map(ColTileScratch::allocated_bytes)
+                        .sum::<usize>()
+                        .max(initial_scratch_floor);
+                    let mut prepared_aux_total = 0usize;
+                    let mut prepared_cols = Vec::with_capacity(needed_cols.len());
+                    let mut any_arrow_fallback = false;
+                    for &col_idx in needed_cols {
+                        let prep = prepare_column_span_with_cancel(
+                            struct_arr.unmasked_field(col_idx),
+                            span_off,
+                            span_len,
+                            &span_ancestor,
+                            raw_schema.field(col_idx),
+                            base_scratch,
+                            &mut prepared_aux_total,
+                            scratch_res,
+                            ctx,
+                            cancel,
+                        )?;
+                        if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
+                            any_arrow_fallback = true;
                         }
-                        let post_chunk_scratch = col_scratches
-                            .iter()
-                            .map(ColTileScratch::allocated_bytes)
-                            .sum::<usize>()
-                            .saturating_add(prepared_aux_total)
-                            .saturating_add(ancestor_mask_bytes)
-                            .max(MIN_SCRATCH_RESERVATION_BYTES);
-                        reserve_high_water(scratch_res, post_chunk_scratch)?;
+                        prepared_cols.push((col_idx, prep));
                     }
 
-                    for ((_, prep), scratch) in prepared_cols.iter().zip(col_scratches.iter_mut()) {
-                        prep.ensure_scratch(scratch);
+                    let ancestor_mask_bytes =
+                        if any_arrow_fallback && matches!(span_ancestor, Validity::Array(_)) {
+                            span_len.div_ceil(8)
+                        } else {
+                            0
+                        };
+                    if ancestor_mask_bytes > 0 {
+                        reserve_high_water(
+                            scratch_res,
+                            base_scratch
+                                .saturating_add(prepared_aux_total)
+                                .saturating_add(ancestor_mask_bytes)
+                                .max(MIN_SCRATCH_RESERVATION_BYTES),
+                        )?;
                     }
 
-                    let mut tile_start = chunk_start;
-                    while tile_start < chunk_end {
+                    let ancestor_mask: Option<Mask> = if any_arrow_fallback {
+                        match &span_ancestor {
+                            Validity::NonNullable | Validity::AllValid => None,
+                            Validity::AllInvalid => Some(Mask::new_false(span_len)),
+                            Validity::Array(_) => Some(
+                                span_ancestor
+                                    .execute_mask(span_len, ctx)
+                                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                            ),
+                        }
+                    } else {
+                        None
+                    };
+
+                    let mut chunk_start = 0usize;
+                    while chunk_start < span_len {
                         if cancel.is_some_and(CancellationToken::is_cancelled) {
                             return Err(DataFusionError::Execution("query cancelled".to_owned()));
                         }
-                        let tile_len = (chunk_end - tile_start).min(FL_CHUNK_SIZE);
-                        tile_cols.with_lanes(num_raw_cols, |lanes| -> DataFusionResult<()> {
-                            for ((col_idx, prep), scratch) in
+                        let chunk_len = if any_arrow_fallback {
+                            (span_len - chunk_start).min(FALLBACK_CHUNK_ROWS)
+                        } else {
+                            span_len - chunk_start
+                        };
+                        let chunk_end = chunk_start + chunk_len;
+                        if any_arrow_fallback {
+                            let pre_chunk_scratch = col_scratches
+                                .iter()
+                                .map(ColTileScratch::allocated_bytes)
+                                .sum::<usize>()
+                                .max(initial_scratch_floor);
+                            let est_fallback_bytes: usize = prepared_cols
+                                .iter()
+                                .map(|(_, prep)| prep.estimate_fallback_tile_bytes(chunk_len))
+                                .sum();
+                            let pre_admit_bytes = pre_chunk_scratch
+                                .saturating_add(prepared_aux_total)
+                                .saturating_add(est_fallback_bytes)
+                                .saturating_add(ancestor_mask_bytes)
+                                .max(MIN_SCRATCH_RESERVATION_BYTES);
+                            reserve_high_water(scratch_res, pre_admit_bytes)?;
+                            for ((_, prep), scratch) in
                                 prepared_cols.iter().zip(col_scratches.iter_mut())
                             {
-                                #[cfg(test)]
-                                if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
-                                    let tc = prep.decode_tile(
-                                        tile_start,
-                                        tile_len,
-                                        chunk_start,
-                                        scratch,
-                                        ancestor_mask.as_ref(),
-                                    )?;
-                                    super::test_support::run_in_worker_hot_loop_scope(|| {
-                                        lanes[*col_idx] = Some(tc);
-                                    });
-                                } else {
-                                    super::test_support::run_in_worker_hot_loop_scope(
-                                        || -> DataFusionResult<()> {
+                                prep.materialize_fallback_chunk(
+                                    chunk_start,
+                                    chunk_len,
+                                    scratch,
+                                    ctx,
+                                )?;
+                            }
+                            let post_chunk_scratch = col_scratches
+                                .iter()
+                                .map(ColTileScratch::allocated_bytes)
+                                .sum::<usize>()
+                                .saturating_add(prepared_aux_total)
+                                .saturating_add(ancestor_mask_bytes)
+                                .max(MIN_SCRATCH_RESERVATION_BYTES);
+                            reserve_high_water(scratch_res, post_chunk_scratch)?;
+                        }
+
+                        for ((_, prep), scratch) in
+                            prepared_cols.iter().zip(col_scratches.iter_mut())
+                        {
+                            prep.ensure_scratch(scratch);
+                        }
+
+                        let mut tile_start = chunk_start;
+                        while tile_start < chunk_end {
+                            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                                return Err(DataFusionError::Execution(
+                                    "query cancelled".to_owned(),
+                                ));
+                            }
+                            let tile_len = (chunk_end - tile_start).min(FL_CHUNK_SIZE);
+                            tile_cols.with_lanes(
+                                num_raw_cols,
+                                |lanes| -> DataFusionResult<()> {
+                                    for ((col_idx, prep), scratch) in
+                                        prepared_cols.iter().zip(col_scratches.iter_mut())
+                                    {
+                                        #[cfg(test)]
+                                        if matches!(prep, PreparedDistinctCol::ArrowFallback { .. })
+                                        {
+                                            let tc = prep.decode_tile(
+                                                tile_start,
+                                                tile_len,
+                                                chunk_start,
+                                                scratch,
+                                                ancestor_mask.as_ref(),
+                                            )?;
+                                            super::test_support::run_in_worker_hot_loop_scope(
+                                                || {
+                                                    lanes[*col_idx] = Some(tc);
+                                                },
+                                            );
+                                        } else {
+                                            super::test_support::run_in_worker_hot_loop_scope(
+                                                || -> DataFusionResult<()> {
+                                                    let tc = prep.decode_tile(
+                                                        tile_start,
+                                                        tile_len,
+                                                        chunk_start,
+                                                        scratch,
+                                                        ancestor_mask.as_ref(),
+                                                    )?;
+                                                    lanes[*col_idx] = Some(tc);
+                                                    Ok(())
+                                                },
+                                            )?;
+                                        }
+                                        #[cfg(not(test))]
+                                        {
                                             let tc = prep.decode_tile(
                                                 tile_start,
                                                 tile_len,
@@ -3240,33 +3712,21 @@ fn consume_distinct_scan_batch_inner(
                                                 ancestor_mask.as_ref(),
                                             )?;
                                             lanes[*col_idx] = Some(tc);
-                                            Ok(())
-                                        },
-                                    )?;
-                                }
-                                #[cfg(not(test))]
-                                {
-                                    let tc = prep.decode_tile(
-                                        tile_start,
-                                        tile_len,
-                                        chunk_start,
-                                        scratch,
-                                        ancestor_mask.as_ref(),
-                                    )?;
-                                    lanes[*col_idx] = Some(tc);
-                                }
-                            }
-                            aggregator.ingest_tile(tile_len, lanes)
-                        })?;
-                        tile_start += tile_len;
-                    }
-
-                    if any_arrow_fallback {
-                        for s in col_scratches.iter_mut() {
-                            s.fallback_arrow = None;
+                                        }
+                                    }
+                                    aggregator.ingest_tile(tile_len, lanes)
+                                },
+                            )?;
+                            tile_start += tile_len;
                         }
+
+                        if any_arrow_fallback {
+                            for s in col_scratches.iter_mut() {
+                                s.fallback_arrow = None;
+                            }
+                        }
+                        chunk_start = chunk_end;
                     }
-                    chunk_start = chunk_end;
                 }
             }
             Ok(())
@@ -5264,10 +5724,13 @@ mod tests {
         }
         let dict_values =
             VarBinViewArray::from_iter_str(dict_entries.iter().map(String::as_str)).into_array();
-        let codes: Vec<u8> = (0..n)
+        // Use `u64` codes so this test exercises the `ArrowFallback` skewed-dict
+        // pre-admission guard (`u8`/`u16`/`u32` string dicts stay on the native
+        // zero-copy `DictVarBinView*` path without calling `execute_arrow`).
+        let codes: Vec<u64> = (0..n)
             .map(|i| {
                 if i < 255 {
-                    u8::try_from(i + 1).expect("fits")
+                    u64::try_from(i + 1).expect("fits")
                 } else {
                     0
                 }
@@ -6563,6 +7026,94 @@ mod tests {
             "single 4-unit VortexAccessPlan file under target_partitions=4 must spawn 4 workers"
         );
         drop(batches_row);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Regression test proving [`resolve_dict_values_backing`] preserves SQL
+    /// `NULL` dictionary entries when a cached or uncached [`RetainedFlatDict`]
+    /// carries nulls (`has_nulls() == true`) by routing to
+    /// [`ResolvedDictBacking::VarBinView`] instead of all-valid `Flat`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction, backing resolution, nullability checks,
+    /// or memory pool settlement assertions fail.
+    #[test]
+    fn resolve_dict_values_backing_preserves_nulls_for_nullable_flat_dict() {
+        use vortex::array::arrays::VarBin;
+        use vortex::buffer::{BitBuffer, Buffer};
+        use vortex::dtype::Nullability;
+
+        use super::{ResolvedDictBacking, resolve_dict_values_backing};
+        use crate::oracle::vortex_scan::{
+            oracle_vortex_session, with_session_decoded_onpair_cache,
+        };
+        use crate::storage::DecodedOnPairCache;
+        use crate::storage::file_cache::{
+            FlatDict, NullableFlatDict, RetainedFlatDict, UncachedNullableFlatDictReservation,
+            varbin_array_from_retained_flat_dict,
+        };
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+        let onpair_cache = Arc::new(DecodedOnPairCache::new(4 * 1024 * 1024, None));
+        let session = with_session_decoded_onpair_cache(oracle_vortex_session(), onpair_cache);
+        let mut ctx = session.create_execution_ctx();
+
+        // Build a nullable RetainedFlatDict where entry 0 is NULL and entries
+        // 1..3 are "alpha", "beta".
+        let flat = FlatDict {
+            offsets: Buffer::from_iter([0u32, 0, 5, 9]),
+            bytes: b"alphabeta".to_vec(),
+            is_sorted: false,
+            empty_code: None,
+            is_binary: false,
+        };
+        let validity = BitBuffer::from_iter([false, true, true]);
+        let nullable_retained =
+            RetainedFlatDict::UncachedNullable(Arc::new(UncachedNullableFlatDictReservation {
+                dict: NullableFlatDict {
+                    flat,
+                    validity: Some(validity),
+                },
+                reservation: None,
+            }));
+        assert!(nullable_retained.has_nulls());
+
+        let values_arr = varbin_array_from_retained_flat_dict(
+            nullable_retained,
+            DType::Utf8(Nullability::Nullable),
+        );
+        assert!(values_arr.as_opt::<VarBin>().is_some());
+        let target_field = Field::new("phrase", DataType::Utf8, true);
+
+        let mut scratch_res = FusedReservation::new("test_nullable_flat_dict_resolver", &pool);
+        let mut prepared_aux = 0usize;
+        let backing = resolve_dict_values_backing(
+            &values_arr,
+            &target_field,
+            0,
+            &mut prepared_aux,
+            &mut scratch_res,
+            &mut ctx,
+            None,
+        )
+        .expect("resolve nullable dict backing")
+        .expect("utf8 dict values must resolve");
+
+        match backing {
+            ResolvedDictBacking::VarBinView { dict, validity } => {
+                assert_eq!(dict.len(), 3);
+                assert!(!validity.value(0), "entry 0 must remain NULL");
+                assert!(validity.value(1), "entry 1 must remain valid");
+                assert!(validity.value(2), "entry 2 must remain valid");
+                assert_eq!(dict.bytes_at(1), b"alpha");
+                assert_eq!(dict.bytes_at(2), b"beta");
+            }
+            ResolvedDictBacking::Flat(_) => {
+                panic!("nullable RetainedFlatDict must not select all-valid Flat backing");
+            }
+        }
+        drop(scratch_res);
         assert_eq!(pool.reserved(), 0);
     }
 }

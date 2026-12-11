@@ -25,7 +25,8 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::datasource::physical_plan::FileScanConfig;
-use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
@@ -36,6 +37,7 @@ use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::scalar::ScalarValue;
 use datafusion_distributed::{DistributedExec, NetworkBoundaryExt as _};
 
 use super::admission::{
@@ -43,7 +45,9 @@ use super::admission::{
     SecondaryScalarOrder, TwoPassAdmissionSpec, TwoPassEligibilityInput,
 };
 use super::aggregate_exec::FusedScalarAggregateExec;
-use super::dictionary::countwalk::{DictGroupAggKind, DictTopKSpec, LengthMetric};
+use super::dictionary::countwalk::{
+    DictGroupAggKind, DictHavingCountFloor, DictTopKSpec, LengthMetric,
+};
 use super::distinct::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec};
 use super::distinct_exec::{FusedDistinctRidersExec, FusedDistinctRidersSpec};
 use super::grouped_exec::{FusedDictGroupExec, FusedDictGroupSpec};
@@ -118,6 +122,13 @@ fn rewrite_fused_plans(
         // over a fused dictionary-group aggregate materializes only `<= N`
         // winning output strings while keeping the outer `SortExec` intact.
         if let Some(rewritten) = try_push_dict_group_top_k(&node) {
+            return rewritten;
+        }
+        // Journey 3.3 HAVING count-floor pushdown: `FilterExec(COUNT(*) > N)`
+        // over a completed dictionary-group aggregate prunes non-qualifying
+        // groups before materializing keys or deferred extrema while keeping
+        // the outer `FilterExec` intact.
+        if let Some(rewritten) = try_push_dict_group_having(&node) {
             return rewritten;
         }
         // Journey 3.4 Top-K pushdown: `SortExec(ORDER BY distinct_or_rider, fetch=N)`
@@ -587,6 +598,137 @@ fn try_push_dict_group_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Ex
     node.clone()
         .replace_children(
             vec![new_sort_child],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .ok()
+}
+
+/// Converts an integer literal [`ScalarValue`] from a `COUNT` comparison
+/// (`strict_gt = true` for `count > lit` / `lit < count`, `false` for
+/// `count >= lit` / `lit <= count`) into an inclusive positive `min_count`
+/// floor, returning `None` for non-positive, non-integer, or overflowing
+/// literals.
+fn scalar_to_having_min_count(val: &ScalarValue, strict_gt: bool) -> Option<u64> {
+    let signed: Option<i64> = match val {
+        ScalarValue::Int8(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int16(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int32(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int64(Some(v)) => Some(*v),
+        _ => None,
+    };
+    if let Some(v) = signed {
+        if strict_gt {
+            if v < 0 {
+                return None;
+            }
+            return u64::try_from(v).ok()?.checked_add(1);
+        }
+        if v <= 0 {
+            return None;
+        }
+        return u64::try_from(v).ok();
+    }
+    let unsigned: Option<u64> = match val {
+        ScalarValue::UInt8(Some(v)) => Some(u64::from(*v)),
+        ScalarValue::UInt16(Some(v)) => Some(u64::from(*v)),
+        ScalarValue::UInt32(Some(v)) => Some(u64::from(*v)),
+        ScalarValue::UInt64(Some(v)) => Some(*v),
+        _ => None,
+    };
+    let u = unsigned?;
+    if strict_gt {
+        u.checked_add(1)
+    } else if u == 0 {
+        None
+    } else {
+        Some(u)
+    }
+}
+
+/// Walks top-level `AND` conjuncts of `expr` and extracts the strongest
+/// inclusive `COUNT` lower bound (`DictHavingCountFloor`) referencing a
+/// `CountStar` / `CountSameCol` aggregate in `aggs`.
+fn extract_having_count_floor(
+    expr: &Arc<dyn PhysicalExpr>,
+    aggs: &[DictGroupAggKind],
+) -> Option<DictHavingCountFloor> {
+    let bin = (expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>()?;
+    if *bin.op() == Operator::And {
+        let lhs = extract_having_count_floor(bin.left(), aggs);
+        let rhs = extract_having_count_floor(bin.right(), aggs);
+        return match (lhs, rhs) {
+            (Some(a), Some(b)) => Some(if a.min_count >= b.min_count { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+    }
+
+    let left_any = bin.left().as_ref() as &dyn Any;
+    let right_any = bin.right().as_ref() as &dyn Any;
+
+    let (col_idx, lit_val, strict_gt) = match (
+        left_any.downcast_ref::<Column>(),
+        bin.op(),
+        right_any.downcast_ref::<Literal>(),
+    ) {
+        (Some(col), Operator::Gt, Some(lit)) => (col.index(), lit.value(), true),
+        (Some(col), Operator::GtEq, Some(lit)) => (col.index(), lit.value(), false),
+        _ => match (
+            left_any.downcast_ref::<Literal>(),
+            bin.op(),
+            right_any.downcast_ref::<Column>(),
+        ) {
+            (Some(lit), Operator::Lt, Some(col)) => (col.index(), lit.value(), true),
+            (Some(lit), Operator::LtEq, Some(col)) => (col.index(), lit.value(), false),
+            _ => return None,
+        },
+    };
+
+    if col_idx == 0 {
+        return None;
+    }
+    let count_agg_idx = col_idx - 1;
+    let agg_kind = aggs.get(count_agg_idx)?;
+    if !matches!(
+        agg_kind,
+        DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
+    ) {
+        return None;
+    }
+    let min_count = scalar_to_having_min_count(lit_val, strict_gt)?;
+    Some(DictHavingCountFloor {
+        count_agg_idx,
+        min_count,
+    })
+}
+
+/// Pushes a `HAVING COUNT(*) > N` / `>= N` lower bound from a `FilterExec`
+/// into a local completed (`Single` or `Final`, never `Partial`)
+/// [`FusedDictGroupExec`] sitting directly beneath it (peeling optional
+/// pass-through exchanges), while keeping the outer `FilterExec` intact so any
+/// additional conjuncts and boundary semantics remain exact.
+fn try_push_dict_group_having(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    let filter = node.downcast_ref::<FilterExec>()?;
+    let agg_candidate = peel_exchange(filter.input());
+    let agg = agg_candidate.downcast_ref::<AggregateExec>()?;
+    let fused = try_fuse_dict_group_aggregate(agg, false)?;
+    let dict_exec = fused.downcast_ref::<FusedDictGroupExec>()?;
+    if !matches!(
+        dict_exec.spec().output_mode,
+        AggregateOutputMode::Single | AggregateOutputMode::Final
+    ) {
+        return None;
+    }
+    let floor = extract_having_count_floor(filter.predicate(), &dict_exec.spec().aggs)?;
+    let bounded: Arc<dyn ExecutionPlan> = Arc::new(
+        FusedDictGroupExec::from_spec((**dict_exec.spec()).clone())
+            .with_top_k(dict_exec.top_k())
+            .with_having_count_floor(Some(floor)),
+    );
+    node.clone()
+        .replace_children(
+            vec![bounded],
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )
         .ok()
@@ -3665,5 +3807,262 @@ mod tests {
             None,
             "narrowing LargeUtf8 -> Utf8 cast must not be peeled"
         );
+    }
+
+    /// Verifies that `HAVING COUNT(*) > N` / `>= N` (including reversed
+    /// literal order and `AND` conjuncts) pushes [`DictHavingCountFloor`] into
+    /// [`FusedDictGroupExec`] through `fuse_vortex_plans` while preserving the
+    /// outer `FilterExec`, declines `OR` / negative / overflowing bounds, and
+    /// matches vanilla DataFusion SQL parity end-to-end.
+    #[tokio::test]
+    async fn dict_group_having_count_floor_pushed_from_sql_filter_with_parity() {
+        use std::collections::HashMap;
+
+        use arrow::array::{Float64Array, Int64Array, StringViewArray};
+        use arrow::datatypes::{Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use datafusion::datasource::memory::MemTable;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::{collect, displayable};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::ObjectStoreExt as _;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use vortex::VortexSessionDefault as _;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::session::VortexSession;
+        use vortex_datafusion::VortexFormat;
+
+        /// Recursively finds the first [`FusedDictGroupExec`] node in `plan`.
+        fn find_dict_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<&FusedDictGroupExec> {
+            if let Some(d) = plan.downcast_ref::<FusedDictGroupExec>() {
+                return Some(d);
+            }
+            for child in plan.children() {
+                if let Some(found) = find_dict_exec(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+
+        /// Returns `true` if `plan` contains any [`FilterExec`] node.
+        fn has_filter_exec(plan: &Arc<dyn ExecutionPlan>) -> bool {
+            if plan.downcast_ref::<FilterExec>().is_some() {
+                return true;
+            }
+            plan.children().into_iter().any(has_filter_exec)
+        }
+
+        let store = Arc::new(InMemory::new());
+        let vx_session = VortexSession::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "referer",
+            DataType::Utf8View,
+            true,
+        )]));
+
+        // Build 3 hot hosts (count = 80 each) + 40 cold hosts (count = 3 each)
+        // across 2 Vortex files.
+        let mut all_batches: Vec<RecordBatch> = Vec::new();
+        for file_idx in 0..2_usize {
+            let mut vals: Vec<Option<String>> = Vec::new();
+            for h in 0..3_usize {
+                for rep in 0..40_usize {
+                    if rep % 2 == 0 {
+                        vals.push(Some(format!(
+                            "http://www.hot{h}.example/a/{file_idx}_{rep}"
+                        )));
+                    } else {
+                        vals.push(Some(format!(
+                            "https://hot{h}.example/z/longer_path_{file_idx}_{rep}"
+                        )));
+                    }
+                }
+            }
+            for c in 0..40_usize {
+                vals.push(Some(format!("https://cold{c:02}.test/item/{file_idx}")));
+                if file_idx == 0 {
+                    vals.push(Some(format!("https://cold{c:02}.test/extra/{file_idx}")));
+                }
+            }
+            vals.push(Some(String::new()));
+            let arr = Arc::new(StringViewArray::from(vals));
+            let rb = RecordBatch::try_new(Arc::clone(&schema), vec![arr]).expect("rb");
+            all_batches.push(rb.clone());
+
+            let vx_arr = vx_session
+                .arrow()
+                .from_arrow_record_batch(rb, &schema)
+                .expect("from_arrow");
+            let mut buf = Vec::new();
+            vx_session
+                .write_options()
+                .write(&mut buf, vx_arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            let path = ObjPath::from(format!("hits/part_{file_idx}.vortex"));
+            store.put(&path, buf.into()).await.expect("put");
+        }
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()
+            .expect("runtime");
+        runtime.register_object_store(
+            &url::Url::parse("memory://having/").expect("url"),
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime,
+        );
+
+        let table_url = ListingTableUrl::parse("memory://having/hits/").expect("table url");
+        let format = Arc::new(VortexFormat::new(vx_session));
+        let listing = ListingTable::try_new(
+            ListingTableConfig::new(table_url)
+                .with_listing_options(ListingOptions::new(format).with_file_extension(".vortex"))
+                .with_schema(Arc::clone(&schema)),
+        )
+        .expect("listing");
+        ctx.register_table("vx_hits", Arc::new(listing))
+            .expect("register vx_hits");
+        ctx.register_table(
+            "mem_hits",
+            Arc::new(MemTable::try_new(Arc::clone(&schema), vec![all_batches]).expect("mem")),
+        )
+        .expect("register mem_hits");
+
+        let sql_vx = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                             AVG(LENGTH(referer)) AS l, \
+                             COUNT(*) AS c, \
+                             MIN(referer) AS mn \
+                      FROM vx_hits \
+                      WHERE referer <> '' \
+                      GROUP BY 1 \
+                      HAVING COUNT(*) > 50 \
+                      ORDER BY l DESC \
+                      LIMIT 10";
+        let sql_mem = sql_vx.replace("vx_hits", "mem_hits");
+
+        let physical = ctx
+            .sql(sql_vx)
+            .await
+            .expect("sql vx")
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let fused = fuse_vortex_plans(physical);
+        let plan_text = format!("{}", displayable(fused.as_ref()).indent(true));
+        let dict_exec = find_dict_exec(&fused)
+            .unwrap_or_else(|| panic!("expected FusedDictGroupExec in plan:\n{plan_text}"));
+        let floor = dict_exec.having_count_floor().unwrap_or_else(|| {
+            panic!("expected having_count_floor on FusedDictGroupExec:\n{plan_text}")
+        });
+        assert_eq!(
+            floor.min_count, 51,
+            "COUNT(*) > 50 must encode min_count=51"
+        );
+        assert!(
+            has_filter_exec(&fused),
+            "outer FilterExec must remain intact:\n{plan_text}"
+        );
+
+        let fused_batches = collect(fused, ctx.task_ctx()).await.expect("collect fused");
+        let ref_batches = ctx
+            .sql(&sql_mem)
+            .await
+            .expect("sql mem")
+            .collect()
+            .await
+            .expect("collect mem");
+
+        let collect_map = |batches: &[RecordBatch]| -> HashMap<String, (f64, i64, String)> {
+            let mut out = HashMap::new();
+            for b in batches {
+                let ks = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .expect("k");
+                let ls = b
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("l");
+                let cs = b
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("c");
+                let mns = b
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .expect("mn");
+                for r in 0..b.num_rows() {
+                    out.insert(
+                        ks.value(r).to_owned(),
+                        (ls.value(r), cs.value(r), mns.value(r).to_owned()),
+                    );
+                }
+            }
+            out
+        };
+
+        let got = collect_map(&fused_batches);
+        let exp = collect_map(&ref_batches);
+        assert_eq!(got.len(), 3, "only the 3 hot hosts have count > 50");
+        assert_eq!(got.len(), exp.len());
+        for (k, (el, ec, emn)) in &exp {
+            let (gl, gc, gmn) = got.get(k).expect("matching host");
+            assert_eq!(gc, ec);
+            assert_eq!(gmn, emn);
+            assert!((gl - el).abs() < 1e-9);
+        }
+
+        // Unit checks on `extract_having_count_floor` for OR, negative, and reversed bounds.
+        let aggs = vec![
+            DictGroupAggKind::AvgLengthSameCol {
+                metric: LengthMetric::CharLength,
+            },
+            DictGroupAggKind::CountStar,
+        ];
+        let reversed: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Literal::new(ScalarValue::Int64(Some(50)))),
+            Operator::LtEq,
+            Arc::new(Column::new("c", 2)),
+        ));
+        assert_eq!(
+            extract_having_count_floor(&reversed, &aggs),
+            Some(DictHavingCountFloor {
+                count_agg_idx: 1,
+                min_count: 50,
+            })
+        );
+        let or_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&reversed),
+            Operator::Or,
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("c", 2)),
+                Operator::Gt,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(10)))),
+            )),
+        ));
+        assert_eq!(extract_having_count_floor(&or_expr, &aggs), None);
+        let neg_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("c", 2)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(-5)))),
+        ));
+        assert_eq!(extract_having_count_floor(&neg_expr, &aggs), None);
+        assert_eq!(pool.reserved(), 0);
     }
 }

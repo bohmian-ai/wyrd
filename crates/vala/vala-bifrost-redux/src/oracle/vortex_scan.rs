@@ -3836,6 +3836,718 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
     }
 }
 
+#[cfg(test)]
+static DICT_LENGTH_KERNEL_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns the cumulative number of times [`DictByteLengthKernel`] or
+/// [`DictCharLengthKernel`] executed a pushed `byte_length` / `char_length`
+/// directly over a dictionary without `VarBinView` expansion.
+#[cfg(test)]
+pub(crate) fn dict_length_kernel_hits() -> u64 {
+    DICT_LENGTH_KERNEL_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// External owner retaining a query [`MemoryReservation`] for the exact
+/// lifetime of a `u64` length output buffer returned by
+/// [`DictByteLengthKernel`], [`DictCharLengthKernel`], or
+/// [`VarBinByteLengthKernel`].
+struct ReservedLengthBufferOwner {
+    /// Backing aligned byte buffer of `u64` lengths.
+    bytes: ByteBuffer,
+    /// Query memory-pool reservation released when the last buffer handle drops.
+    _reservation: MemoryReservation,
+}
+
+impl AsRef<[u8]> for ReservedLengthBufferOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+/// Wraps `out` into a Vortex [`vortex::buffer::Buffer<u64>`], attaching
+/// `reservation` (when `Some`) to its external buffer owner so the query memory
+/// pool stays charged until the last reference to the output buffer drops.
+fn wrap_reserved_u64_buffer(
+    out: Vec<u64>,
+    reservation: Option<MemoryReservation>,
+) -> vortex::buffer::Buffer<u64> {
+    let buf = vortex::buffer::Buffer::from(out);
+    let Some(res) = reservation else {
+        return buf;
+    };
+    let bytes = buf.into_byte_buffer();
+    let align = bytes.alignment();
+    let owned = ByteBuffer::from_external_owner(
+        ReservedLengthBufferOwner {
+            bytes,
+            _reservation: res,
+        },
+        align,
+    );
+    vortex::buffer::Buffer::<u64>::from_byte_buffer(owned)
+}
+
+/// Extracts the active [`VortexAttemptContext`] bound to `ctx`'s session, if any.
+fn attempt_context_from_exec_ctx(
+    ctx: &vortex::array::ExecutionCtx,
+) -> Option<Arc<VortexAttemptContext>> {
+    use vortex::session::SessionExt as _;
+
+    ctx.session()
+        .get_opt::<VortexAttemptSession>()
+        .map(|var| Arc::clone(&var.0))
+}
+
+/// Counts Unicode scalar values in valid UTF-8 `bytes` with an ASCII fast path.
+#[inline]
+fn count_utf8_chars_u64(bytes: &[u8]) -> u64 {
+    if bytes.is_ascii() {
+        bytes.len() as u64
+    } else {
+        bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count() as u64
+    }
+}
+
+/// Metric evaluated by the dictionary length parent-execution kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DictLengthKind {
+    /// UTF-8 / binary byte length (`vortex.byte_length`).
+    Byte,
+    /// UTF-8 Unicode scalar value count (`vortex.char_length`).
+    Char,
+}
+
+/// Unwraps any outer `vortex.shared` wrappers from `array`.
+fn unwrap_shared_array(mut array: vortex::array::ArrayRef) -> vortex::array::ArrayRef {
+    use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
+
+    while let Some(shared) = array.as_opt::<Shared>() {
+        array = shared.current_array_ref().clone();
+    }
+    array
+}
+
+/// Dictionary value backing recognized by [`eval_dict_length_kernel`] for
+/// direct code-indexed length gathering without `VarBinView` row expansion.
+enum DictLengthValues {
+    /// Precomputed per-entry `u32` lengths from [`CachedFrontCodedLengths`].
+    FrontCoded {
+        /// Exact byte or char length per dictionary code.
+        lengths: Arc<[u32]>,
+        /// Optional validity mask (`None` = all valid).
+        validity: Option<vortex::mask::Mask>,
+    },
+    /// Cached [`crate::storage::file_cache::RetainedFlatDict`] offsets/bytes.
+    FlatDict {
+        /// Retained flat dictionary owning contiguous offsets and UTF-8 bytes.
+        retained: crate::storage::file_cache::RetainedFlatDict,
+        /// Optional validity mask (`None` = all valid).
+        validity: Option<vortex::mask::Mask>,
+    },
+    /// Direct `VarBinView` dictionary values.
+    VarBinView {
+        /// Canonical `VarBinView` values array.
+        array: vortex::array::arrays::VarBinViewArray,
+        /// Optional validity mask (`None` = all valid).
+        validity: Option<vortex::mask::Mask>,
+    },
+}
+
+impl DictLengthValues {
+    /// Number of entries in the dictionary.
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::FrontCoded { lengths, .. } => lengths.len(),
+            Self::FlatDict { retained, .. } => retained.flat().len(),
+            Self::VarBinView { array, .. } => array.len(),
+        }
+    }
+
+    /// Optional validity mask of dictionary entries (`None` means all valid).
+    #[inline]
+    fn validity(&self) -> Option<&vortex::mask::Mask> {
+        match self {
+            Self::FrontCoded { validity, .. }
+            | Self::FlatDict { validity, .. }
+            | Self::VarBinView { validity, .. } => validity.as_ref(),
+        }
+    }
+
+    /// Reads the length of dictionary entry `code` for `kind`.
+    #[inline]
+    fn length_at(&self, code: usize, kind: DictLengthKind) -> Option<u64> {
+        match self {
+            Self::FrontCoded { lengths, .. } => lengths.get(code).map(|&v| u64::from(v)),
+            Self::FlatDict { retained, .. } => {
+                let flat = retained.flat();
+                let start = *flat.offsets.get(code)? as usize;
+                let end = *flat.offsets.get(code + 1)? as usize;
+                let byte_len = end.checked_sub(start)?;
+                match kind {
+                    DictLengthKind::Byte => Some(byte_len as u64),
+                    DictLengthKind::Char => {
+                        let slice = flat.bytes.get(start..end)?;
+                        Some(count_utf8_chars_u64(slice))
+                    }
+                }
+            }
+            Self::VarBinView { array, .. } => match kind {
+                DictLengthKind::Byte => array.views().get(code).map(|v| u64::from(v.len())),
+                DictLengthKind::Char => {
+                    if code >= array.len() {
+                        return None;
+                    }
+                    Some(count_utf8_chars_u64(array.bytes_at(code).as_slice()))
+                }
+            },
+        }
+    }
+}
+
+/// Evaluates `vortex.byte_length` or `vortex.char_length` over a dictionary
+/// array by gathering lengths directly from the dictionary's length table or
+/// offsets for the `codes.len()` rows, avoiding `VarBinView` row expansion.
+///
+/// # Errors
+///
+/// Returns a Vortex error if validity execution, FastLanes code unpacking, or
+/// fallback code canonicalization fails.
+fn eval_dict_length_kernel(
+    array: vortex::array::ArrayView<'_, vortex::array::arrays::Dict>,
+    out_nullability: vortex::array::dtype::Nullability,
+    kind: DictLengthKind,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> VortexResult<Option<vortex::array::ArrayRef>> {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::dict::DictArraySlotsExt as _;
+    use vortex::array::arrays::{Primitive, PrimitiveArray, VarBinView};
+    use vortex::array::dtype::{DType, PType};
+    use vortex::array::validity::Validity;
+    use vortex::buffer::{BitBufferMut, Buffer};
+    use vortex::encodings::fastlanes::{FL_CHUNK_SIZE, unpack_primitive_chunks};
+
+    let dtype_ok = match kind {
+        DictLengthKind::Byte => matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_)),
+        DictLengthKind::Char => matches!(array.dtype(), DType::Utf8(_)),
+    };
+    if !dtype_ok {
+        return Ok(None);
+    }
+
+    let codes = array.codes();
+    let len = codes.len();
+    if len == 0 {
+        let out_validity = if out_nullability.is_nullable() {
+            Validity::AllValid
+        } else {
+            Validity::NonNullable
+        };
+        return Ok(Some(
+            PrimitiveArray::new(Buffer::<u64>::empty(), out_validity).into_array(),
+        ));
+    }
+
+    let attempt = attempt_context_from_exec_ctx(ctx);
+    let values = unwrap_shared_array(array.values().clone());
+    let mask_scratch_res = if let Some(ref att) = attempt {
+        let mask_bytes = len.div_ceil(8).saturating_add(values.len().div_ceil(8));
+        reserve_execution_before_alloc(
+            att,
+            "bifrost-vortex-dict-length-mask-scratch",
+            mask_bytes,
+            "materializing dictionary length validity masks",
+        )?
+    } else {
+        None
+    };
+    let dict_vals = if let Some(fc_lens) = extract_front_coded_lengths(&values) {
+        let lengths = match kind {
+            DictLengthKind::Byte => Arc::clone(fc_lens.byte_lengths()),
+            DictLengthKind::Char => Arc::clone(fc_lens.char_lengths()),
+        };
+        DictLengthValues::FrontCoded {
+            lengths,
+            validity: fc_lens.validity().cloned(),
+        }
+    } else if let Some(retained) =
+        crate::storage::file_cache::extract_retained_flat_dict_any(&values)
+    {
+        let mask = values.validity()?.execute_mask(values.len(), ctx)?;
+        let validity = (!mask.all_true()).then_some(mask);
+        DictLengthValues::FlatDict { retained, validity }
+    } else if let Some(vbv) = values.as_opt::<VarBinView>() {
+        let mask = vbv.validity()?.execute_mask(vbv.len(), ctx)?;
+        let validity = (!mask.all_true()).then_some(mask);
+        DictLengthValues::VarBinView {
+            array: vbv.into_owned(),
+            validity,
+        }
+    } else {
+        return Ok(None);
+    };
+
+    let codes_mask = codes.validity()?.execute_mask(len, ctx)?;
+    let codes_all_valid = codes_mask.all_true();
+    let values_all_valid = dict_vals.validity().is_none();
+    let values_mask = dict_vals.validity();
+    let dict_len = dict_vals.len();
+
+    let out_bytes = len.saturating_mul(std::mem::size_of::<u64>());
+    let valid_bytes = if codes_all_valid && values_all_valid {
+        0
+    } else {
+        len.div_ceil(8)
+    };
+    let mut reservation = if let Some(ref att) = attempt {
+        reserve_execution_before_alloc(
+            att,
+            "bifrost-vortex-dict-length-kernel",
+            out_bytes.saturating_add(valid_bytes),
+            "allocating dictionary length kernel output",
+        )?
+    } else {
+        None
+    };
+
+    let mut out = Vec::<u64>::with_capacity(len);
+    let mut any_null = false;
+    let mut valid_bits = if codes_all_valid && values_all_valid {
+        None
+    } else {
+        Some(BitBufferMut::with_capacity(len))
+    };
+    let mut out_of_bounds = false;
+
+    macro_rules! gather_slice {
+        ($slice:expr, $row_base:expr, $to_usize:expr) => {{
+            if codes_all_valid && values_all_valid {
+                for &raw in $slice {
+                    let Some(code) = ($to_usize)(raw) else {
+                        out_of_bounds = true;
+                        break;
+                    };
+                    if let Some(v) = dict_vals.length_at(code, kind) {
+                        out.push(v);
+                    } else {
+                        out_of_bounds = true;
+                        break;
+                    }
+                }
+            } else if let Some(bits) = valid_bits.as_mut() {
+                for (i, &raw) in $slice.iter().enumerate() {
+                    let r = $row_base + i;
+                    if !codes_all_valid && !codes_mask.value(r) {
+                        out.push(0);
+                        bits.append(false);
+                        any_null = true;
+                        continue;
+                    }
+                    let Some(code) = ($to_usize)(raw) else {
+                        out_of_bounds = true;
+                        break;
+                    };
+                    if code >= dict_len {
+                        out_of_bounds = true;
+                        break;
+                    }
+                    if let Some(vm) = values_mask
+                        && !vm.value(code)
+                    {
+                        out.push(0);
+                        bits.append(false);
+                        any_null = true;
+                        continue;
+                    }
+                    if let Some(v) = dict_vals.length_at(code, kind) {
+                        out.push(v);
+                        bits.append(true);
+                    } else {
+                        out_of_bounds = true;
+                        break;
+                    }
+                }
+            }
+        }};
+    }
+
+    macro_rules! gather_prim {
+        ($prim:expr) => {{
+            match $prim.ptype() {
+                PType::U8 => gather_slice!($prim.as_slice::<u8>(), 0, |v: u8| Some(usize::from(v))),
+                PType::U16 => {
+                    gather_slice!($prim.as_slice::<u16>(), 0, |v: u16| Some(usize::from(v)))
+                }
+                PType::U32 => {
+                    gather_slice!($prim.as_slice::<u32>(), 0, |v: u32| usize::try_from(v).ok())
+                }
+                PType::U64 => {
+                    gather_slice!($prim.as_slice::<u64>(), 0, |v: u64| usize::try_from(v).ok())
+                }
+                PType::I8 => {
+                    gather_slice!($prim.as_slice::<i8>(), 0, |v: i8| usize::try_from(v).ok())
+                }
+                PType::I16 => {
+                    gather_slice!($prim.as_slice::<i16>(), 0, |v: i16| usize::try_from(v).ok())
+                }
+                PType::I32 => {
+                    gather_slice!($prim.as_slice::<i32>(), 0, |v: i32| usize::try_from(v).ok())
+                }
+                PType::I64 => {
+                    gather_slice!($prim.as_slice::<i64>(), 0, |v: i64| usize::try_from(v).ok())
+                }
+                _ => return Ok(None),
+            }
+        }};
+    }
+
+    if let Some(prim) = codes.as_opt::<Primitive>() {
+        gather_prim!(prim);
+    } else {
+        let unpack_scratch_res = if let Some(ref att) = attempt {
+            let elem_bytes = match codes.dtype() {
+                DType::Primitive(pt, _) => pt.byte_width(),
+                _ => std::mem::size_of::<u64>(),
+            };
+            let unpack_scratch_bytes = len
+                .saturating_mul(std::mem::size_of::<u64>().saturating_add(2 * elem_bytes))
+                .saturating_add(FL_CHUNK_SIZE.saturating_mul(elem_bytes));
+            reserve_execution_before_alloc(
+                att,
+                "bifrost-vortex-dict-length-unpack-scratch",
+                unpack_scratch_bytes,
+                "unpacking FastLanes dictionary codes for length kernel",
+            )?
+        } else {
+            None
+        };
+        macro_rules! unpack_codes {
+            ($ty:ty, $to_usize:expr) => {{
+                let mut scratch = [<$ty>::default(); FL_CHUNK_SIZE];
+                let mut row_base = 0usize;
+                unpack_primitive_chunks(codes, &mut scratch, ctx, |chunk| {
+                    if !out_of_bounds {
+                        gather_slice!(chunk, row_base, $to_usize);
+                    }
+                    row_base += chunk.len();
+                })?
+            }};
+        }
+        let unpacked = match codes.dtype() {
+            DType::Primitive(PType::U8, _) => unpack_codes!(u8, |v: u8| Some(usize::from(v))),
+            DType::Primitive(PType::U16, _) => unpack_codes!(u16, |v: u16| Some(usize::from(v))),
+            DType::Primitive(PType::U32, _) => {
+                unpack_codes!(u32, |v: u32| usize::try_from(v).ok())
+            }
+            DType::Primitive(PType::U64, _) => {
+                unpack_codes!(u64, |v: u64| usize::try_from(v).ok())
+            }
+            DType::Primitive(PType::I8, _) => unpack_codes!(i8, |v: i8| usize::try_from(v).ok()),
+            DType::Primitive(PType::I16, _) => {
+                unpack_codes!(i16, |v: i16| usize::try_from(v).ok())
+            }
+            DType::Primitive(PType::I32, _) => {
+                unpack_codes!(i32, |v: i32| usize::try_from(v).ok())
+            }
+            DType::Primitive(PType::I64, _) => {
+                unpack_codes!(i64, |v: i64| usize::try_from(v).ok())
+            }
+            _ => false,
+        };
+        drop(unpack_scratch_res);
+        if !unpacked {
+            out.clear();
+            any_null = false;
+            out_of_bounds = false;
+            if let Some(bits) = valid_bits.as_mut() {
+                *bits = BitBufferMut::with_capacity(len);
+            }
+            let codes_scratch_res = if let Some(ref att) = attempt {
+                let elem_bytes = match codes.dtype() {
+                    DType::Primitive(pt, _) => pt.byte_width(),
+                    _ => std::mem::size_of::<u64>(),
+                };
+                reserve_execution_before_alloc(
+                    att,
+                    "bifrost-vortex-dict-length-codes-scratch",
+                    len.saturating_mul(elem_bytes),
+                    "canonicalizing dictionary codes for length kernel",
+                )?
+            } else {
+                None
+            };
+            let prim = codes.clone().execute::<PrimitiveArray>(ctx)?;
+            gather_prim!(prim);
+            drop(prim);
+            drop(codes_scratch_res);
+        }
+    }
+    drop(codes_mask);
+    drop(dict_vals);
+    drop(mask_scratch_res);
+
+    if out_of_bounds || out.len() != len {
+        return Ok(None);
+    }
+
+    #[cfg(test)]
+    DICT_LENGTH_KERNEL_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    if !any_null
+        && valid_bytes > 0
+        && let Some(ref mut res) = reservation
+    {
+        res.shrink(valid_bytes.min(res.size()));
+    }
+
+    let out_validity = if any_null {
+        let Some(bits) = valid_bits else {
+            return Ok(None);
+        };
+        Validity::from(bits.freeze())
+    } else if out_nullability.is_nullable() {
+        Validity::AllValid
+    } else {
+        Validity::NonNullable
+    };
+    Ok(Some(
+        PrimitiveArray::new(wrap_reserved_u64_buffer(out, reservation), out_validity).into_array(),
+    ))
+}
+
+/// Parent-execution kernel evaluating `vortex.byte_length` directly over
+/// dictionary-encoded string/binary arrays without `VarBinView` row expansion.
+#[derive(Default, Debug)]
+struct DictByteLengthKernel;
+
+impl vortex::array::kernel::ExecuteParentKernel<vortex::array::arrays::Dict>
+    for DictByteLengthKernel
+{
+    type Parent =
+        vortex::array::arrays::scalar_fn::ExactScalarFn<vortex::functions::byte_length::ByteLength>;
+
+    /// Evaluates `vortex.byte_length` over a dictionary array directly from
+    /// dictionary length metadata or offsets without expanding rows to `VarBinView`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if query memory admission fails, validity
+    /// execution fails, or dictionary code unpacking fails.
+    fn execute_parent(
+        &self,
+        array: vortex::array::ArrayView<'_, vortex::array::arrays::Dict>,
+        parent: vortex::array::arrays::scalar_fn::ScalarFnArrayView<
+            '_,
+            vortex::functions::byte_length::ByteLength,
+        >,
+        child_idx: usize,
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<Option<vortex::array::ArrayRef>> {
+        if child_idx != 0 {
+            return Ok(None);
+        }
+        eval_dict_length_kernel(
+            array,
+            parent.dtype().nullability(),
+            DictLengthKind::Byte,
+            ctx,
+        )
+    }
+}
+
+/// Parent-execution kernel evaluating `vortex.char_length` directly over
+/// dictionary-encoded UTF-8 arrays without `VarBinView` row expansion.
+#[derive(Default, Debug)]
+struct DictCharLengthKernel;
+
+impl vortex::array::kernel::ExecuteParentKernel<vortex::array::arrays::Dict>
+    for DictCharLengthKernel
+{
+    type Parent =
+        vortex::array::arrays::scalar_fn::ExactScalarFn<vortex::functions::char_length::CharLength>;
+
+    /// Evaluates `vortex.char_length` over a UTF-8 dictionary array directly
+    /// from dictionary character-length metadata or UTF-8 bytes without
+    /// expanding rows to `VarBinView`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if query memory admission fails, validity
+    /// execution fails, or dictionary code unpacking fails.
+    fn execute_parent(
+        &self,
+        array: vortex::array::ArrayView<'_, vortex::array::arrays::Dict>,
+        parent: vortex::array::arrays::scalar_fn::ScalarFnArrayView<
+            '_,
+            vortex::functions::char_length::CharLength,
+        >,
+        child_idx: usize,
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<Option<vortex::array::ArrayRef>> {
+        if child_idx != 0 {
+            return Ok(None);
+        }
+        eval_dict_length_kernel(
+            array,
+            parent.dtype().nullability(),
+            DictLengthKind::Char,
+            ctx,
+        )
+    }
+}
+
+/// Parent-execution kernel evaluating `vortex.byte_length` directly from
+/// [`vortex::array::arrays::VarBin`] offsets without converting to `VarBinView`.
+#[derive(Default, Debug)]
+struct VarBinByteLengthKernel;
+
+impl vortex::array::kernel::ExecuteParentKernel<vortex::array::arrays::VarBin>
+    for VarBinByteLengthKernel
+{
+    type Parent =
+        vortex::array::arrays::scalar_fn::ExactScalarFn<vortex::functions::byte_length::ByteLength>;
+
+    /// Evaluates `vortex.byte_length` directly from adjacent `VarBin` offsets
+    /// without converting to `VarBinView`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if query memory admission fails, validity
+    /// extraction fails, or offset canonicalization fails.
+    fn execute_parent(
+        &self,
+        array: vortex::array::ArrayView<'_, vortex::array::arrays::VarBin>,
+        parent: vortex::array::arrays::scalar_fn::ScalarFnArrayView<
+            '_,
+            vortex::functions::byte_length::ByteLength,
+        >,
+        child_idx: usize,
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<Option<vortex::array::ArrayRef>> {
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
+        use vortex::array::arrays::{Primitive, PrimitiveArray};
+        use vortex::array::dtype::{DType, PType};
+        use vortex::buffer::Buffer;
+
+        if child_idx != 0 || !matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+            return Ok(None);
+        }
+        let len = array.len();
+        let validity = array
+            .validity()?
+            .union_nullability(parent.dtype().nullability());
+        if len == 0 {
+            return Ok(Some(
+                PrimitiveArray::new(Buffer::<u64>::empty(), validity).into_array(),
+            ));
+        }
+        let attempt = attempt_context_from_exec_ctx(ctx);
+        let out_bytes = len.saturating_mul(std::mem::size_of::<u64>());
+        let reservation = if let Some(ref att) = attempt {
+            reserve_execution_before_alloc(
+                att,
+                "bifrost-vortex-varbin-length-kernel",
+                out_bytes,
+                "allocating VarBin byte_length kernel output",
+            )?
+        } else {
+            None
+        };
+        let (offsets_prim, _offsets_scratch_res) =
+            if let Some(prim) = array.offsets().as_opt::<Primitive>() {
+                (prim.into_owned(), None)
+            } else {
+                let scratch_res = if let Some(ref att) = attempt {
+                    let elem_bytes = match array.offsets().dtype() {
+                        DType::Primitive(pt, _) => pt.byte_width(),
+                        _ => std::mem::size_of::<u64>(),
+                    };
+                    reserve_execution_before_alloc(
+                        att,
+                        "bifrost-vortex-varbin-length-offsets-scratch",
+                        len.saturating_add(1).saturating_mul(elem_bytes),
+                        "canonicalizing VarBin offsets for byte_length kernel",
+                    )?
+                } else {
+                    None
+                };
+                (
+                    array.offsets().clone().execute::<PrimitiveArray>(ctx)?,
+                    scratch_res,
+                )
+            };
+        if offsets_prim.len() != len + 1 {
+            return Ok(None);
+        }
+        let mut out = Vec::<u64>::with_capacity(len);
+        let ok = match offsets_prim.ptype() {
+            PType::U32 => {
+                let s = offsets_prim.as_slice::<u32>();
+                s.windows(2).all(|w| {
+                    let Some(d) = w[1].checked_sub(w[0]) else {
+                        return false;
+                    };
+                    out.push(u64::from(d));
+                    true
+                })
+            }
+            PType::U64 => {
+                let s = offsets_prim.as_slice::<u64>();
+                s.windows(2).all(|w| {
+                    let Some(d) = w[1].checked_sub(w[0]) else {
+                        return false;
+                    };
+                    out.push(d);
+                    true
+                })
+            }
+            PType::I32 => {
+                let s = offsets_prim.as_slice::<i32>();
+                s.windows(2).all(|w| {
+                    let Some(d) = w[1].checked_sub(w[0]).and_then(|v| u64::try_from(v).ok()) else {
+                        return false;
+                    };
+                    out.push(d);
+                    true
+                })
+            }
+            PType::I64 => {
+                let s = offsets_prim.as_slice::<i64>();
+                s.windows(2).all(|w| {
+                    let Some(d) = w[1].checked_sub(w[0]).and_then(|v| u64::try_from(v).ok()) else {
+                        return false;
+                    };
+                    out.push(d);
+                    true
+                })
+            }
+            _ => false,
+        };
+        if !ok {
+            return Ok(None);
+        }
+        Ok(Some(
+            PrimitiveArray::new(wrap_reserved_u64_buffer(out, reservation), validity).into_array(),
+        ))
+    }
+}
+
+/// Registers zero-expansion `byte_length` and `char_length` parent-execution
+/// kernels for `Dict` and `VarBin` arrays on `session`.
+fn register_dict_length_kernels(session: &VortexSession) {
+    use vortex::array::arrays::{Dict, VarBin};
+    use vortex::array::optimizer::kernels::ArrayKernelsExt as _;
+    use vortex::array::scalar_fn::ScalarFnVTable as _;
+    use vortex::functions::byte_length::ByteLength;
+    use vortex::functions::char_length::CharLength;
+
+    let kernels = session.kernels();
+    kernels.register_execute_parent_kernel(ByteLength.id(), Dict, DictByteLengthKernel);
+    kernels.register_execute_parent_kernel(CharLength.id(), Dict, DictCharLengthKernel);
+    kernels.register_execute_parent_kernel(ByteLength.id(), VarBin, VarBinByteLengthKernel);
+}
+
 /// Process-wide Oracle [`VortexSession`] bound to [`laned_vortex_runtime`]
 /// with [`vortex::scan::plan::partition::PartitionSession`] already registered
 /// on the parent Bifrost session.
@@ -3843,8 +4555,11 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
 /// Cloning this session is an O(1) `Arc` bump with zero `ArcSwap` writes;
 /// per-query tenant isolation lives on [`TenantVortexReaderFactory`] and
 /// [`OpenedFileMetadataCache`], never on the session.
-static ORACLE_VORTEX_SESSION: LazyLock<VortexSession> =
-    LazyLock::new(|| bifrost_session(laned_vortex_runtime()));
+static ORACLE_VORTEX_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = bifrost_session(laned_vortex_runtime());
+    register_dict_length_kernels(&session);
+    session
+});
 
 /// Process-wide Oracle [`vortex_datafusion::convert::ExpressionConverter`]
 /// bound to [`ORACLE_VORTEX_SESSION`], avoiding per-scan converter and UDF-map
@@ -13278,5 +13993,635 @@ pub(crate) mod tests {
             0,
             "mixed Unicode length + bit_length query must settle pool.reserved() == 0"
         );
+    }
+
+    /// Deterministic realistic-scale Q27 test verifying that:
+    /// 1. `SELECT counter_id, AVG(OCTET_LENGTH(url)), COUNT(*) FROM t WHERE url <> ''
+    ///    GROUP BY counter_id HAVING COUNT(*) > 10 ORDER BY ... LIMIT 25` (and its
+    ///    `LENGTH(url)` Unicode variant) matches DataFusion SQL exactly on a
+    ///    front-coded dictionary `url` column with wide sparse `counter_id`,
+    ///    empty strings, and `NULL`s;
+    /// 2. `DictByteLengthKernel` / `DictCharLengthKernel` fire directly on
+    ///    `Dict(codes, values)` even when `values.len() > codes.len()` (where
+    ///    Vortex's built-in scalar-fn pushdown declines), with zero full
+    ///    `FlatDict` string expansion (`flat_dict_builds == 0`) and
+    ///    `pool.reserved() == 0`;
+    /// 3. `pack_fixed_col_into_u128` and `resolve_{i64,u64,f64}_segment`
+    ///    hoisted `ArrowFallback` slice fast paths match expected values for
+    ///    both non-null and nullable primitive Arrow arrays.
+    #[tokio::test]
+    async fn q27_dict_length_lane_avoids_varbinview_expansion_and_u128_packing() {
+        use arrow::array::{Float64Array, Int32Array, Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::compressor::BtrBlocksCompressorBuilder;
+        use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
+        use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+
+        use crate::oracle::vortex_engine::key_layout::FixedKeyCol;
+        use crate::oracle::vortex_engine::vector::{
+            DecodedSegment, DictValuesCache, PackColMode, VortexColumn, pack_fixed_col_into_u128,
+            resolve_f64_segment, resolve_i64_segment, resolve_u64_segment,
+        };
+        use crate::vortex::storage_schema;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("counter_id", DataType::Int32, false),
+            Field::new("url", DataType::Utf8, true),
+        ]));
+
+        // 2,400 distinct URLs (including ASCII, multi-byte UTF-8, and empty
+        // string) so dictionary cardinality exceeds a 2,048-row batch slice
+        // while still compressing cleanly as a front-coded dictionary.
+        let mut dict_pool: Vec<Option<String>> = Vec::with_capacity(2_402);
+        dict_pool.push(Some(String::new()));
+        dict_pool.push(None);
+        for d in 0..2_400usize {
+            let url = if d.is_multiple_of(5) {
+                format!("https://shop.example.com/caf\u{00e9}/item/{d:05}/slug-\u{2603}")
+            } else {
+                format!(
+                    "https://news.example.com/2026/article/{d:05}/page-{}",
+                    d % 17
+                )
+            };
+            dict_pool.push(Some(url));
+        }
+
+        // 20 batches x 2,048 rows = 40,960 rows across 400 wide sparse
+        // CounterIDs (spanning > 10M, well beyond dense u32 range).
+        let mut batches = Vec::with_capacity(20);
+        for b in 0..20usize {
+            let mut cids = Vec::with_capacity(2_048);
+            let mut urls = Vec::with_capacity(2_048);
+            for r in 0..2_048usize {
+                let g = b * 2_048 + r;
+                let group = i32::try_from(g % 400).expect("group fits");
+                cids.push(100_000 + group * 25_013);
+                let url_idx = if g.is_multiple_of(13) {
+                    0 // empty string ""
+                } else if g.is_multiple_of(19) {
+                    1 // NULL
+                } else {
+                    2 + ((g * 37 + b * 13) % 2_400)
+                };
+                urls.push(dict_pool[url_idx].as_deref());
+            }
+            batches.push(
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(cids)),
+                        Arc::new(StringArray::from(urls)),
+                    ],
+                )
+                .expect("q27 batch"),
+            );
+        }
+
+        let vx_session = oracle_vortex_session();
+        let storage = storage_schema(&schema);
+        let strategy = WriteStrategyBuilder::from_session(&vx_session)
+            .with_row_block_size(2_048)
+            .with_data_block_target_bytes(None)
+            .with_segment_row_multiple(2_048)
+            .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+            .with_dict_options(DictLayoutOptions {
+                constraints: DictLayoutConstraints {
+                    max_bytes: 64 << 20,
+                    max_len: 8_192,
+                },
+                probe_len: 8_192,
+                strings_only: true,
+                max_ndv_ratio: Some(0.65),
+                max_rows: Some(40_960),
+                sort_values: true,
+            })
+            .with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(&vx_session)
+                    .with_compact()
+                    .exclude_zstd(),
+            )
+            .build();
+        let mut dtype_opt = None;
+        let mut v_batches = Vec::with_capacity(batches.len());
+        for b in &batches {
+            let arr = vx_session
+                .arrow()
+                .from_arrow_record_batch(b.clone(), &storage)
+                .expect("arrow to vortex");
+            if dtype_opt.is_none() {
+                dtype_opt = Some(arr.dtype().clone());
+            }
+            v_batches.push(arr);
+        }
+        let mut sink = Vec::new();
+        let mut writer = vx_session
+            .write_options()
+            .include_nested_statistics()
+            .with_strategy(strategy)
+            .writer(&mut sink, dtype_opt.expect("dtype"));
+        for arr in v_batches {
+            writer.push(arr).await.expect("push batch");
+        }
+        let seal = crate::vortex::VortexSeal::new(
+            &schema,
+            "test-q27-dict-length-lane".to_owned(),
+            *FIXTURE_TENANT,
+            None,
+        );
+        let _ = writer
+            .finish_with_metadata(seal.segments().expect("seal segments"))
+            .await
+            .expect("finish");
+        let file_bytes = Bytes::from(sink);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let path_str = "warehouse/q27-dict-length-lane.vortex".to_owned();
+        warehouse
+            .storage()
+            .objects()
+            .put(
+                &object_store::path::Path::from(path_str.as_str()),
+                file_bytes.clone().into(),
+            )
+            .await
+            .expect("put vortex file");
+        let wh_file_cache = warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable_file_cache enabled");
+
+        let ref_ctx = datafusion::prelude::SessionContext::new();
+        ref_ctx
+            .register_table(
+                "t",
+                Arc::new(
+                    datafusion::datasource::MemTable::try_new(Arc::clone(&schema), vec![batches])
+                        .expect("memtable"),
+                ),
+            )
+            .expect("register ref table");
+
+        let queries = [
+            "SELECT counter_id, AVG(OCTET_LENGTH(url)) AS l, COUNT(*) AS c \
+             FROM t WHERE url <> '' GROUP BY counter_id HAVING COUNT(*) > 10 \
+             ORDER BY l DESC, counter_id ASC LIMIT 25",
+            "SELECT counter_id, AVG(LENGTH(url)) AS l, COUNT(*) AS c \
+             FROM t WHERE url <> '' GROUP BY counter_id HAVING COUNT(*) > 10 \
+             ORDER BY l DESC, counter_id ASC LIMIT 25",
+        ];
+
+        for (q_idx, sql) in queries.iter().enumerate() {
+            let expected = ref_ctx
+                .sql(sql)
+                .await
+                .expect("ref sql")
+                .collect()
+                .await
+                .expect("ref collect");
+            let expected_str = arrow::util::pretty::pretty_format_batches(&expected)
+                .expect("format expected")
+                .to_string();
+
+            let q_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+            let actual = run_front_coded_test_sql(
+                Arc::clone(&warehouse),
+                Arc::clone(&schema),
+                path_str.clone(),
+                file_bytes.len(),
+                (*sql).to_owned(),
+                Arc::clone(&q_pool),
+            )
+            .await;
+            let actual_str = arrow::util::pretty::pretty_format_batches(&actual)
+                .expect("format actual")
+                .to_string();
+            assert_eq!(
+                actual_str, expected_str,
+                "Q27 query {q_idx} must match DataFusion SQL exactly"
+            );
+            assert_eq!(
+                q_pool.reserved(),
+                0,
+                "Q27 query {q_idx} must settle pool.reserved() == 0"
+            );
+            let stats = wh_file_cache.dict_hot_path_stats();
+            assert_eq!(
+                stats.flat_dict_builds, 0,
+                "Q27 query {q_idx} must perform ZERO full FlatDict string expansions"
+            );
+            assert_eq!(
+                stats.legacy_dict_fallbacks, 0,
+                "Q27 query {q_idx} must have 0 legacy dictionary fallbacks"
+            );
+        }
+
+        // Verify DictByteLengthKernel and DictCharLengthKernel fire directly
+        // on `oracle_vortex_session()` when `values.len() > codes.len()`
+        // (the ClickBench Q27 regime where Vortex's built-in scalar-fn
+        // dictionary pushdown declines).
+        {
+            use vortex::array::IntoArray as _;
+            use vortex::array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
+            use vortex::array::validity::Validity;
+            use vortex::expr::{ArrayExprExt as _, byte_length, char_length, root};
+
+            let mut exec_ctx = vx_session.create_execution_ctx();
+            let values_vec: Vec<Option<&str>> = dict_pool.iter().map(Option::as_deref).collect();
+            let values_arr = VarBinViewArray::from_iter_nullable_str(values_vec).into_array();
+            // 512 codes < 2,402 dictionary values -> values.len() > codes.len().
+            let codes_vec: Vec<u32> = (0..512u32)
+                .map(|r| (r * 17) % u32::try_from(dict_pool.len()).expect("fits"))
+                .collect();
+            let codes_arr = PrimitiveArray::new(
+                vortex::buffer::Buffer::from(codes_vec.clone()),
+                Validity::from_iter((0..512usize).map(|r| !r.is_multiple_of(31))),
+            )
+            .into_array();
+            let dict_arr = DictArray::try_new(codes_arr, values_arr)
+                .expect("dict array")
+                .into_array();
+
+            let hits_before = dict_length_kernel_hits();
+            let bl_prim = dict_arr
+                .clone()
+                .apply(&byte_length(root()))
+                .expect("apply byte_length")
+                .execute::<PrimitiveArray>(&mut exec_ctx)
+                .expect("execute byte_length");
+            let cl_prim = dict_arr
+                .clone()
+                .apply(&char_length(root()))
+                .expect("apply char_length")
+                .execute::<PrimitiveArray>(&mut exec_ctx)
+                .expect("execute char_length");
+            let hits_after = dict_length_kernel_hits();
+            assert!(
+                hits_after >= hits_before + 2,
+                "DictByteLengthKernel and DictCharLengthKernel must both fire when values.len() > codes.len()"
+            );
+
+            let bl_mask = bl_prim
+                .validity()
+                .expect("bl validity")
+                .execute_mask(512, &mut exec_ctx)
+                .expect("bl mask");
+            let cl_mask = cl_prim
+                .validity()
+                .expect("cl validity")
+                .execute_mask(512, &mut exec_ctx)
+                .expect("cl mask");
+            let bl_slice = bl_prim.as_slice::<u64>();
+            let cl_slice = cl_prim.as_slice::<u64>();
+            for (r, &code) in codes_vec.iter().enumerate() {
+                let code_valid = !r.is_multiple_of(31);
+                let expected = if code_valid {
+                    dict_pool[code as usize].as_deref()
+                } else {
+                    None
+                };
+                match expected {
+                    None => {
+                        assert!(!bl_mask.value(r), "row {r} byte_length must be NULL");
+                        assert!(!cl_mask.value(r), "row {r} char_length must be NULL");
+                    }
+                    Some(s) => {
+                        assert!(bl_mask.value(r), "row {r} byte_length must be valid");
+                        assert!(cl_mask.value(r), "row {r} char_length must be valid");
+                        assert_eq!(bl_slice[r], s.len() as u64, "row {r} byte_length mismatch");
+                        assert_eq!(
+                            cl_slice[r],
+                            s.chars().count() as u64,
+                            "row {r} char_length mismatch"
+                        );
+                    }
+                }
+            }
+
+            // Verify memory-pool admission, lifetime binding, and OOM rejection
+            // for DictByteLengthKernel, DictCharLengthKernel, and VarBinByteLengthKernel.
+            {
+                use vortex::array::arrays::VarBinArray;
+
+                let charged_pool = RecordingMemoryPool::new(1024 * 1024);
+                let charged_attempt = Arc::new(VortexAttemptContext::new());
+                charged_attempt.bind(
+                    None,
+                    Some(Arc::clone(&charged_pool)
+                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+                );
+                let charged_session = vx_session
+                    .fork()
+                    .with_some(VortexAttemptSession(Arc::clone(&charged_attempt)));
+                let mut charged_ctx = charged_session.create_execution_ctx();
+
+                let charged_bl = dict_arr
+                    .clone()
+                    .apply(&byte_length(root()))
+                    .expect("apply charged dict byte_length")
+                    .execute::<PrimitiveArray>(&mut charged_ctx)
+                    .expect("execute charged dict byte_length");
+                assert!(
+                    charged_pool.reserved() >= 512 * std::mem::size_of::<u64>(),
+                    "DictByteLengthKernel must retain reservation until output buffer drops"
+                );
+                let charged_bl_clone = charged_bl.clone();
+                drop(charged_bl);
+                assert!(
+                    charged_pool.reserved() >= 512 * std::mem::size_of::<u64>(),
+                    "cloned DictByteLengthKernel output must keep reservation alive"
+                );
+                drop(charged_bl_clone);
+                assert_eq!(
+                    charged_pool.reserved(),
+                    0,
+                    "dropping last DictByteLengthKernel output must release reservation"
+                );
+
+                let charged_cl = dict_arr
+                    .clone()
+                    .apply(&char_length(root()))
+                    .expect("apply charged dict char_length")
+                    .execute::<PrimitiveArray>(&mut charged_ctx)
+                    .expect("execute charged dict char_length");
+                assert!(
+                    charged_pool.reserved() >= 512 * std::mem::size_of::<u64>(),
+                    "DictCharLengthKernel must retain reservation until output buffer drops"
+                );
+                let charged_cl_clone = charged_cl.clone();
+                drop(charged_cl);
+                assert!(
+                    charged_pool.reserved() >= 512 * std::mem::size_of::<u64>(),
+                    "cloned DictCharLengthKernel output must keep reservation alive"
+                );
+                drop(charged_cl_clone);
+                assert_eq!(
+                    charged_pool.reserved(),
+                    0,
+                    "dropping last DictCharLengthKernel output must release reservation"
+                );
+
+                let vb_vals: Vec<Option<String>> = (0..256usize)
+                    .map(|i| (!i.is_multiple_of(11)).then(|| format!("val-{i:04}")))
+                    .collect();
+                let vb_arr = VarBinArray::from_nullable_strs(
+                    vb_vals.iter().map(Option::as_deref).collect::<Vec<_>>(),
+                )
+                .into_array();
+                let charged_vb = vb_arr
+                    .clone()
+                    .apply(&byte_length(root()))
+                    .expect("apply charged varbin byte_length")
+                    .execute::<PrimitiveArray>(&mut charged_ctx)
+                    .expect("execute charged varbin byte_length");
+                assert!(
+                    charged_pool.reserved() >= 256 * std::mem::size_of::<u64>(),
+                    "VarBinByteLengthKernel must retain reservation until output buffer drops"
+                );
+                drop(charged_vb);
+                assert_eq!(
+                    charged_pool.reserved(),
+                    0,
+                    "dropping VarBinByteLengthKernel output must release reservation"
+                );
+
+                // Tight rejecting pool must fail both kernels cleanly with 0 leaked bytes.
+                let tiny_pool = RecordingMemoryPool::new(128);
+                let tiny_attempt = Arc::new(VortexAttemptContext::new());
+                tiny_attempt.bind(
+                    None,
+                    Some(Arc::clone(&tiny_pool)
+                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+                );
+                let tiny_session = vx_session
+                    .fork()
+                    .with_some(VortexAttemptSession(Arc::clone(&tiny_attempt)));
+                let mut tiny_ctx = tiny_session.create_execution_ctx();
+
+                let dict_bl_oom = dict_arr
+                    .clone()
+                    .apply(&byte_length(root()))
+                    .expect("apply oom dict byte_length")
+                    .execute::<PrimitiveArray>(&mut tiny_ctx);
+                assert!(
+                    dict_bl_oom.is_err(),
+                    "DictByteLengthKernel must reject allocation exceeding query memory pool"
+                );
+                assert_eq!(
+                    tiny_pool.reserved(),
+                    0,
+                    "DictByteLengthKernel OOM must leave pool.reserved() == 0"
+                );
+
+                let dict_cl_oom = dict_arr
+                    .apply(&char_length(root()))
+                    .expect("apply oom dict char_length")
+                    .execute::<PrimitiveArray>(&mut tiny_ctx);
+                assert!(
+                    dict_cl_oom.is_err(),
+                    "DictCharLengthKernel must reject allocation exceeding query memory pool"
+                );
+                assert_eq!(
+                    tiny_pool.reserved(),
+                    0,
+                    "DictCharLengthKernel OOM must leave pool.reserved() == 0"
+                );
+
+                let vb_oom = vb_arr
+                    .apply(&byte_length(root()))
+                    .expect("apply oom varbin byte_length")
+                    .execute::<PrimitiveArray>(&mut tiny_ctx);
+                assert!(
+                    vb_oom.is_err(),
+                    "VarBinByteLengthKernel must reject allocation exceeding query memory pool"
+                );
+                assert_eq!(
+                    tiny_pool.reserved(),
+                    0,
+                    "VarBinByteLengthKernel OOM must leave pool.reserved() == 0"
+                );
+
+                // FastLanes BitPacked dictionary codes on a pool large enough
+                // for mask + output (8 * 512 + mask_bytes) but NOT large enough
+                // for the FastLanes unpack scratch reservation must fail cleanly
+                // with 0 leaked bytes, and succeed with exact parity on a
+                // sufficient pool.
+                let prim_codes = PrimitiveArray::new(
+                    vortex::buffer::Buffer::from(codes_vec.clone()),
+                    Validity::NonNullable,
+                );
+                let packed_codes = vortex::encodings::fastlanes::BitPackedData::encode(
+                    &prim_codes.into_array(),
+                    12,
+                    &mut exec_ctx,
+                )
+                .expect("bitpack codes")
+                .into_array();
+                let packed_dict = DictArray::try_new(
+                    packed_codes,
+                    VarBinViewArray::from_iter_nullable_str(
+                        dict_pool.iter().map(Option::as_deref).collect::<Vec<_>>(),
+                    )
+                    .into_array(),
+                )
+                .expect("packed dict")
+                .into_array();
+
+                // Budget fits mask + 8 * 512 output (~4.5 KiB) but not the
+                // >= 4 KiB FastLanes unpack scratch reservation on top.
+                let tight_unpack_pool = RecordingMemoryPool::new(512 * 8 + 1024);
+                let tight_unpack_attempt = Arc::new(VortexAttemptContext::new());
+                tight_unpack_attempt.bind(
+                    None,
+                    Some(Arc::clone(&tight_unpack_pool)
+                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+                );
+                let tight_unpack_session = vx_session
+                    .fork()
+                    .with_some(VortexAttemptSession(Arc::clone(&tight_unpack_attempt)));
+                let mut tight_unpack_ctx = tight_unpack_session.create_execution_ctx();
+                let packed_oom = packed_dict
+                    .clone()
+                    .apply(&byte_length(root()))
+                    .expect("apply packed dict byte_length")
+                    .execute::<PrimitiveArray>(&mut tight_unpack_ctx);
+                assert!(
+                    packed_oom.is_err(),
+                    "DictByteLengthKernel must reject FastLanes unpack scratch exceeding pool"
+                );
+                assert_eq!(
+                    tight_unpack_pool.reserved(),
+                    0,
+                    "FastLanes unpack scratch OOM must leave pool.reserved() == 0"
+                );
+
+                let packed_ok = packed_dict
+                    .apply(&byte_length(root()))
+                    .expect("apply packed dict byte_length charged")
+                    .execute::<PrimitiveArray>(&mut charged_ctx)
+                    .expect("execute packed dict byte_length charged");
+                assert!(
+                    charged_pool.reserved() >= 512 * std::mem::size_of::<u64>(),
+                    "packed DictByteLengthKernel must retain output reservation"
+                );
+                drop(packed_ok);
+                assert_eq!(
+                    charged_pool.reserved(),
+                    0,
+                    "dropping packed DictByteLengthKernel output must settle pool.reserved() == 0"
+                );
+            }
+        }
+
+        // Direct parity check for hoisted ArrowFallback fast paths in
+        // `pack_fixed_col_into_u128` and `resolve_{i64,u64,f64}_segment`.
+        let mut exec_ctx = vx_session.create_execution_ctx();
+        let mut dict_cache = DictValuesCache::default();
+        let i32_arr: arrow::array::ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(-7),
+            None,
+            Some(42),
+            Some(1_000_003),
+        ]));
+        let i64_arr: arrow::array::ArrayRef = Arc::new(Int64Array::from(vec![10, 20, 30, 40]));
+        let f64_arr: arrow::array::ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(1.5),
+            None,
+            Some(3.25),
+            Some(4.0),
+        ]));
+        let seg = DecodedSegment {
+            len: 3,
+            columns: vec![
+                VortexColumn::ArrowFallback {
+                    array: Arc::clone(&i32_arr),
+                    offset: 1,
+                    len: 3,
+                },
+                VortexColumn::ArrowFallback {
+                    array: Arc::clone(&i64_arr),
+                    offset: 1,
+                    len: 3,
+                },
+                VortexColumn::ArrowFallback {
+                    array: Arc::clone(&f64_arr),
+                    offset: 1,
+                    len: 3,
+                },
+            ],
+        };
+        let key_col = FixedKeyCol {
+            proj_col: 0,
+            data_type: DataType::Int32,
+            nullable: true,
+            bit_offset: 0,
+            bit_width: 32,
+            null_bit: None,
+        };
+        let mut packed = Vec::new();
+        let mut valid = Vec::new();
+        let has_nulls = pack_fixed_col_into_u128(
+            &seg,
+            &key_col,
+            PackColMode {
+                is_first: true,
+                canonicalize_floats: true,
+            },
+            &mut dict_cache,
+            &mut exec_ctx,
+            &mut packed,
+            Some(&mut valid),
+        )
+        .expect("pack arrow i32");
+        assert!(has_nulls);
+        assert_eq!(packed, vec![0u128, 42u128, 1_000_003u128]);
+        assert_eq!(valid, vec![0u8, 1, 1]);
+
+        let mut i64_vals = Vec::new();
+        let i64_nulls = resolve_i64_segment(
+            &seg.columns[0],
+            3,
+            &mut dict_cache,
+            &mut exec_ctx,
+            &mut i64_vals,
+            &mut valid,
+        )
+        .expect("resolve arrow i32");
+        assert!(i64_nulls);
+        assert_eq!(i64_vals, vec![0, 42, 1_000_003]);
+        assert_eq!(valid, vec![0, 1, 1]);
+
+        let mut u64_vals = Vec::new();
+        let u64_nulls = resolve_u64_segment(
+            &seg.columns[1],
+            3,
+            &mut dict_cache,
+            &mut exec_ctx,
+            &mut u64_vals,
+            &mut valid,
+        )
+        .expect("resolve arrow i64 as u64");
+        assert!(!u64_nulls);
+        assert_eq!(u64_vals, vec![20, 30, 40]);
+
+        let mut f64_vals = Vec::new();
+        let f64_nulls = resolve_f64_segment(
+            &seg.columns[2],
+            3,
+            &mut dict_cache,
+            &mut exec_ctx,
+            &mut f64_vals,
+            &mut valid,
+        )
+        .expect("resolve arrow f64");
+        assert!(f64_nulls);
+        assert_eq!(f64_vals, vec![0.0, 3.25, 4.0]);
+        assert_eq!(valid, vec![0, 1, 1]);
     }
 }

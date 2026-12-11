@@ -2142,8 +2142,10 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
 
 /// Fused single-pass `FixedPlusStr` `COUNT(*)` ingestion directly over a
 /// cache-resident [`crate::storage::file_cache::RetainedFlatDict`] (all-valid
-/// or nullable), reusing its cached per-code `entry_hashes` without per-row
-/// hashing or worker-local lazy hash tables.
+/// or nullable), compacting consecutive `(fixed_key, dict_code)` pairs in
+/// registers and caching the last resolved dictionary entry + precomputed hash
+/// so repeated codes skip dictionary lookup, `GermanStr` construction, and
+/// hashing completely.
 ///
 /// # Errors
 ///
@@ -2158,6 +2160,8 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
     scratch: &mut WorkerScratch<'_>,
     fixed_keys: &[u128],
 ) -> DataFusionResult<()> {
+    const NULL_CODE_SENTINEL: u64 = u64::MAX;
+
     let (retained, entry_hashes) = flat_dict;
     let (dict_slot, _) = scratch
         .shared_dicts
@@ -2169,161 +2173,201 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
     let arena: &StrArena = scratch.arena;
     let off = dict.offset;
 
+    let mut cached_code: u64 = NULL_CODE_SENTINEL;
+    let mut cached_is_empty = false;
+    let mut cached_gs = GermanStr::NULL;
+    let mut cached_sh = STR_NULL_HASH;
+
     if main.is_scattered() && es.is_scattered() {
-        let store = StrStore::single(local_dicts, arena.as_slice());
         let mut main_stage = IngestSwwcRunStage::<(u128, HashedGermanStr)>::new();
         let mut es_stage = IngestSwwcRunStage::<E>::new();
-        let mut main_prev: Option<((u128, HashedGermanStr), u64)> = None;
-        let mut main_run: u16 = 0;
-        let mut es_prev: Option<E> = None;
-        let mut es_run: u16 = 0;
+        let mut has_prev = false;
+        let mut prev_fixed: u128 = 0;
+        let mut prev_code: u64 = NULL_CODE_SENTINEL;
+        let mut run_len: u16 = 0;
 
-        let mut push_es = |ek: E| {
-            if es_prev == Some(ek) && es_run < u16::MAX {
-                es_run += 1;
-            } else {
-                if let Some(prev_ek) = es_prev {
-                    es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
-                }
-                es_prev = Some(ek);
-                es_run = 1;
+        let mut flush_run = |fixed: u128, code_tag: u64, count: u16| {
+            if code_tag == NULL_CODE_SENTINEL {
+                let h = mix_u128(fixed) ^ STR_NULL_HASH.rotate_left(17);
+                main_stage.push_run(
+                    (fixed, HashedGermanStr::new(GermanStr::NULL, STR_NULL_HASH)),
+                    h,
+                    count,
+                    main,
+                );
+                return;
             }
-        };
-        let mut push_main = |fixed: u128, gs: GermanStr, sh: u64| {
-            let key = (fixed, HashedGermanStr::new(gs, sh));
-            if let Some((prev_k, _)) = main_prev
-                && prev_k.eq_key(key, &store)
-                && main_run < u16::MAX
-            {
-                main_run += 1;
-            } else {
-                if let Some((prev_k, prev_h)) = main_prev {
-                    main_stage.push_run(prev_k, prev_h, main_run, main);
+            if code_tag != cached_code {
+                let c32 = u32::try_from(code_tag).expect("dict code fits in u32");
+                let code_idx = usize::try_from(c32).expect("dict code fits in usize");
+                match retained.get_bytes(c32) {
+                    Some(b"") => {
+                        cached_is_empty = true;
+                    }
+                    Some(bytes) => {
+                        cached_is_empty = false;
+                        cached_gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
+                        cached_sh = entry_hashes[code_idx];
+                    }
+                    None => {
+                        cached_is_empty = false;
+                        cached_gs = GermanStr::NULL;
+                        cached_sh = STR_NULL_HASH;
+                    }
                 }
-                let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                main_prev = Some((key, h));
-                main_run = 1;
+                cached_code = code_tag;
+            }
+            if cached_is_empty {
+                let ek = E::from_u128_word(fixed);
+                es_stage.push_run(ek, ek.hash_fixed(), count, es);
+            } else {
+                let h = mix_u128(fixed) ^ cached_sh.rotate_left(17);
+                main_stage.push_run(
+                    (fixed, HashedGermanStr::new(cached_gs, cached_sh)),
+                    h,
+                    count,
+                    main,
+                );
             }
         };
 
         if dict.codes_validity.all_true() {
             visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
                 let fixed = fixed_keys[r];
-                let c32 = u32::try_from(code).expect("dict code fits in u32");
-                match retained.get_bytes(c32) {
-                    Some(b"") => push_es(E::from_u128_word(fixed)),
-                    Some(bytes) => push_main(
-                        fixed,
-                        GermanStr::from_dict_entry(bytes, dict_slot, c32),
-                        entry_hashes[code],
-                    ),
-                    None => push_main(fixed, GermanStr::NULL, STR_NULL_HASH),
+                let code_tag = u64::from(u32::try_from(code).expect("dict code fits in u32"));
+                if has_prev && fixed == prev_fixed && code_tag == prev_code && run_len < u16::MAX {
+                    run_len += 1;
+                } else {
+                    if has_prev {
+                        flush_run(prev_fixed, prev_code, run_len);
+                    }
+                    has_prev = true;
+                    prev_fixed = fixed;
+                    prev_code = code_tag;
+                    run_len = 1;
                 }
             })?;
         } else {
             visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
                 let fixed = fixed_keys[r];
-                if dict.codes_validity.value(off + r) {
-                    let c32 = u32::try_from(code).expect("dict code fits in u32");
-                    match retained.get_bytes(c32) {
-                        Some(b"") => push_es(E::from_u128_word(fixed)),
-                        Some(bytes) => push_main(
-                            fixed,
-                            GermanStr::from_dict_entry(bytes, dict_slot, c32),
-                            entry_hashes[code],
-                        ),
-                        None => push_main(fixed, GermanStr::NULL, STR_NULL_HASH),
-                    }
+                let code_tag = if dict.codes_validity.value(off + r) {
+                    u64::from(u32::try_from(code).expect("dict code fits in u32"))
                 } else {
-                    push_main(fixed, GermanStr::NULL, STR_NULL_HASH);
+                    NULL_CODE_SENTINEL
+                };
+                if has_prev && fixed == prev_fixed && code_tag == prev_code && run_len < u16::MAX {
+                    run_len += 1;
+                } else {
+                    if has_prev {
+                        flush_run(prev_fixed, prev_code, run_len);
+                    }
+                    has_prev = true;
+                    prev_fixed = fixed;
+                    prev_code = code_tag;
+                    run_len = 1;
                 }
             })?;
         }
-        if let Some((prev_k, prev_h)) = main_prev {
-            main_stage.push_run(prev_k, prev_h, main_run, main);
-        }
-        if let Some(prev_ek) = es_prev {
-            es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
+        if has_prev {
+            flush_run(prev_fixed, prev_code, run_len);
         }
         main_stage.flush(main);
         es_stage.flush(es);
-    } else if dict.codes_validity.all_true() {
-        visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-            let fixed = fixed_keys[r];
-            let c32 = u32::try_from(code).expect("dict code fits in u32");
-            match retained.get_bytes(c32) {
-                Some(b"") => {
-                    let ek = E::from_u128_word(fixed);
-                    es.ingest_count_only_row(ek, ek.hash_fixed(), aggs, local_dicts, arena);
-                }
-                Some(bytes) => {
-                    let gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
-                    let sh = entry_hashes[code];
-                    let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                    main.ingest_count_only_row(
-                        (fixed, HashedGermanStr::new(gs, sh)),
-                        h,
-                        aggs,
-                        local_dicts,
-                        arena,
-                    );
-                }
-                None => {
-                    let h = mix_u128(fixed) ^ STR_NULL_HASH.rotate_left(17);
-                    main.ingest_count_only_row(
-                        (fixed, HashedGermanStr::new(GermanStr::NULL, STR_NULL_HASH)),
-                        h,
-                        aggs,
-                        local_dicts,
-                        arena,
-                    );
-                }
-            }
-        })?;
     } else {
-        visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-            let fixed = fixed_keys[r];
-            if dict.codes_validity.value(off + r) {
-                let c32 = u32::try_from(code).expect("dict code fits in u32");
-                match retained.get_bytes(c32) {
-                    Some(b"") => {
-                        let ek = E::from_u128_word(fixed);
-                        es.ingest_count_only_row(ek, ek.hash_fixed(), aggs, local_dicts, arena);
-                    }
-                    Some(bytes) => {
-                        let gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
-                        let sh = entry_hashes[code];
-                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                        main.ingest_count_only_row(
-                            (fixed, HashedGermanStr::new(gs, sh)),
-                            h,
-                            aggs,
-                            local_dicts,
-                            arena,
-                        );
-                    }
-                    None => {
-                        let h = mix_u128(fixed) ^ STR_NULL_HASH.rotate_left(17);
-                        main.ingest_count_only_row(
-                            (fixed, HashedGermanStr::new(GermanStr::NULL, STR_NULL_HASH)),
-                            h,
-                            aggs,
-                            local_dicts,
-                            arena,
-                        );
-                    }
-                }
-            } else {
+        let mut has_prev = false;
+        let mut prev_fixed: u128 = 0;
+        let mut prev_code: u64 = NULL_CODE_SENTINEL;
+        let mut run_len: u64 = 0;
+
+        let mut flush_run = |fixed: u128, code_tag: u64, count: u64| {
+            if code_tag == NULL_CODE_SENTINEL {
                 let h = mix_u128(fixed) ^ STR_NULL_HASH.rotate_left(17);
-                main.ingest_count_only_row(
+                main.ingest_count_only_run(
                     (fixed, HashedGermanStr::new(GermanStr::NULL, STR_NULL_HASH)),
                     h,
+                    count,
+                    aggs,
+                    local_dicts,
+                    arena,
+                );
+                return;
+            }
+            if code_tag != cached_code {
+                let c32 = u32::try_from(code_tag).expect("dict code fits in u32");
+                let code_idx = usize::try_from(c32).expect("dict code fits in usize");
+                match retained.get_bytes(c32) {
+                    Some(b"") => {
+                        cached_is_empty = true;
+                    }
+                    Some(bytes) => {
+                        cached_is_empty = false;
+                        cached_gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
+                        cached_sh = entry_hashes[code_idx];
+                    }
+                    None => {
+                        cached_is_empty = false;
+                        cached_gs = GermanStr::NULL;
+                        cached_sh = STR_NULL_HASH;
+                    }
+                }
+                cached_code = code_tag;
+            }
+            if cached_is_empty {
+                let ek = E::from_u128_word(fixed);
+                es.ingest_count_only_run(ek, ek.hash_fixed(), count, aggs, local_dicts, arena);
+            } else {
+                let h = mix_u128(fixed) ^ cached_sh.rotate_left(17);
+                main.ingest_count_only_run(
+                    (fixed, HashedGermanStr::new(cached_gs, cached_sh)),
+                    h,
+                    count,
                     aggs,
                     local_dicts,
                     arena,
                 );
             }
-        })?;
+        };
+
+        if dict.codes_validity.all_true() {
+            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                let fixed = fixed_keys[r];
+                let code_tag = u64::from(u32::try_from(code).expect("dict code fits in u32"));
+                if has_prev && fixed == prev_fixed && code_tag == prev_code {
+                    run_len += 1;
+                } else {
+                    if has_prev {
+                        flush_run(prev_fixed, prev_code, run_len);
+                    }
+                    has_prev = true;
+                    prev_fixed = fixed;
+                    prev_code = code_tag;
+                    run_len = 1;
+                }
+            })?;
+        } else {
+            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                let fixed = fixed_keys[r];
+                let code_tag = if dict.codes_validity.value(off + r) {
+                    u64::from(u32::try_from(code).expect("dict code fits in u32"))
+                } else {
+                    NULL_CODE_SENTINEL
+                };
+                if has_prev && fixed == prev_fixed && code_tag == prev_code {
+                    run_len += 1;
+                } else {
+                    if has_prev {
+                        flush_run(prev_fixed, prev_code, run_len);
+                    }
+                    has_prev = true;
+                    prev_fixed = fixed;
+                    prev_code = code_tag;
+                    run_len = 1;
+                }
+            })?;
+        }
+        if has_prev {
+            flush_run(prev_fixed, prev_code, run_len);
+        }
     }
     Ok(())
 }
@@ -2659,6 +2703,327 @@ mod tests {
         //    release all reservations back to 0.
         let oom_ctx = setup_vortex_table(&[b0, b1], 1, Some(64 * 1024)).await;
         let df = oom_ctx.sql(q27_sql).await.expect("oom sql");
+        let plan = fuse_vortex_plans(df.create_physical_plan().await.expect("oom plan"));
+        let err = collect(plan, oom_ctx.task_ctx())
+            .await
+            .expect_err("64 KiB pool must trigger ResourcesExhausted");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_))
+                || err.to_string().contains("Resources exhausted"),
+            "expected ResourcesExhausted, got: {err}"
+        );
+        assert_eq!(
+            oom_ctx.runtime_env().memory_pool.reserved(),
+            0,
+            "memory pool must return to 0 after OOM"
+        );
+    }
+
+    /// Deterministic realistic-scale test verifying:
+    /// 1. [`crate::oracle::memory::RegionDepot::put_vecs`] batched return,
+    ///    non-exact-class filtering, LRU eviction cap enforcement (including
+    ///    batches larger than `max_bytes`), and multi-threaded reuse hits
+    ///    across 16 concurrent threads;
+    /// 2. [`super::worker::WorkerKeyState::ingest_count_only_run`] L2-to-scatter
+    ///    transition (`is_scattered() == true`), RLE scatter coalescing, and
+    ///    deferred scatter OOM (`ResourcesExhausted` + `pool.reserved() == 0`);
+    /// 3. Composite `(fixed_key, dict_code)` flat-dictionary `COUNT(*)` run
+    ///    compaction in `ingest_fixed_plus_str_flat_dict_count_only` across
+    ///    consecutive runs, repeated-code / varying-fixed rows, `NULL`s, empty
+    ///    strings, and L2-to-scatter overflow where BOTH `main` (28,000 non-empty
+    ///    groups) and `es` (18,000 empty-string groups) strictly exceed
+    ///    `INGEST_L2_MAX_ENTRIES` (`16,384`), verifying exact DataFusion parity
+    ///    and `pool.reserved() == 0` on normal completion and tight-pool OOM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any depot cap, reuse, scatter-transition, OOM, DataFusion
+    /// parity, or post-drop `pool.reserved() == 0` assertion fails.
+    #[tokio::test]
+    async fn region_depot_batch_put_vecs_and_composite_flat_dict_run_compaction_parity() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        use super::super::agg_state::{AggKind, ScatterSpec};
+        use super::super::german_str::StrArena;
+        use super::worker::WorkerKeyState;
+        use crate::oracle::memory::{REGION_MIN, RegionDepot};
+
+        // --- Part 1: RegionDepot::put_vecs batching, LRU cap, and 16-thread reuse ---
+        let block_elems = REGION_MIN / std::mem::size_of::<u64>();
+        let cap_bytes = 16 * REGION_MIN;
+        let depot = RegionDepot::with_max_bytes(cap_bytes);
+
+        let mut initial_batch: Vec<Vec<u64>> = (0..8)
+            .map(|i| {
+                let mut v = depot.take_vec::<u64>(block_elems);
+                v.push(i);
+                v
+            })
+            .collect();
+        // Mix in non-exact-class and empty buffers that must be dropped outside lock.
+        initial_batch.push(Vec::with_capacity(10));
+        initial_batch.push(Vec::new());
+
+        depot.put_vecs(initial_batch);
+        assert_eq!(
+            depot.parked_bytes(),
+            8 * REGION_MIN,
+            "put_vecs must park only exact-class buffers"
+        );
+
+        let leased: Vec<Vec<u64>> = (0..8).map(|_| depot.take_vec::<u64>(block_elems)).collect();
+        assert_eq!(depot.takes(), 8, "all 8 parked blocks must be reused");
+        assert_eq!(depot.parked_bytes(), 0);
+        for v in &leased {
+            assert!(v.is_empty(), "reused blocks must be cleared");
+            assert_eq!(v.capacity(), block_elems);
+        }
+
+        // Fill depot to capacity, then return an oversized batch (24 > 16 blocks).
+        let mut fill_batch: Vec<Vec<u64>> = (0..16)
+            .map(|_| depot.take_vec::<u64>(block_elems))
+            .collect();
+        depot.put_vecs(fill_batch.drain(..));
+        assert_eq!(depot.parked_bytes(), cap_bytes);
+
+        let oversize_batch: Vec<Vec<u64>> = (0..24)
+            .map(|_| depot.take_vec::<u64>(block_elems))
+            .collect();
+        // Re-park 16 blocks first so oversize_batch triggers eviction of existing entries.
+        depot.put_vecs(leased);
+        let parked_before = depot.parked_bytes();
+        assert_eq!(parked_before, 8 * REGION_MIN);
+        depot.put_vecs(oversize_batch);
+        assert!(
+            depot.parked_bytes() <= depot.max_bytes(),
+            "oversize put_vecs must never exceed max_bytes (parked={}, max={})",
+            depot.parked_bytes(),
+            depot.max_bytes()
+        );
+        assert_eq!(depot.parked_bytes(), cap_bytes);
+        assert!(
+            depot.evictions() >= 8,
+            "oversize batch must evict previously parked entries (evictions={})",
+            depot.evictions()
+        );
+
+        // Verify byte-buffer (`Vec<u8>`) batch path too.
+        let byte_depot = RegionDepot::with_max_bytes(4 * REGION_MIN);
+        let byte_batch: Vec<Vec<u8>> = vec![
+            byte_depot.take(REGION_MIN),
+            byte_depot.take(REGION_MIN),
+            Vec::with_capacity(123),
+            byte_depot.take(REGION_MIN),
+        ];
+        byte_depot.put_vecs(byte_batch);
+        assert_eq!(byte_depot.parked_bytes(), 3 * REGION_MIN);
+        let reused_bytes = byte_depot.take(REGION_MIN);
+        assert_eq!(reused_bytes.capacity(), REGION_MIN);
+        assert_eq!(byte_depot.takes(), 1);
+
+        // 16-thread concurrent batch lease + return stress test.
+        let concurrent_depot = Arc::new(RegionDepot::with_max_bytes(64 * REGION_MIN));
+        std::thread::scope(|scope| {
+            for tid in 0..16u64 {
+                let d = Arc::clone(&concurrent_depot);
+                scope.spawn(move || {
+                    for round in 0..64u64 {
+                        let mut batch = Vec::with_capacity(16);
+                        for idx in 0..16u64 {
+                            let mut v = d.take_vec::<u64>(block_elems);
+                            assert!(v.is_empty());
+                            v.push(tid.wrapping_mul(1024).wrapping_add(round * 16 + idx));
+                            batch.push(v);
+                        }
+                        d.put_vecs(batch);
+                        assert!(d.parked_bytes() <= d.max_bytes());
+                    }
+                });
+            }
+        });
+        assert!(
+            concurrent_depot.parked_bytes() <= concurrent_depot.max_bytes(),
+            "concurrent depot must respect max_bytes cap"
+        );
+        assert!(
+            concurrent_depot.takes() > 0,
+            "16 concurrent threads must achieve depot reuse hits"
+        );
+
+        // --- Part 2: WorkerKeyState::ingest_count_only_run L2->scatter & deferred OOM ---
+        {
+            let aggs = [AggKind::CountStar];
+            let arena = StrArena::new();
+            let scatter_spec = ScatterSpec::build(&aggs);
+            let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+            let mut ws =
+                WorkerKeyState::<u64>::new_with_pool(&aggs, &scatter_spec, Some(&tiny_pool))
+                    .with_l2_max_entries(32);
+            assert!(!ws.is_scattered());
+            for k in 0..32u64 {
+                ws.ingest_count_only_run(
+                    k,
+                    k.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                    3,
+                    &aggs,
+                    &[],
+                    &arena,
+                );
+            }
+            assert!(
+                ws.is_scattered(),
+                "ingest_count_only_run must transition to scattered_mode at l2_max_entries"
+            );
+            // Trigger deferred scatter block OOM against the 1 KiB pool.
+            ws.ingest_count_only_run(
+                999,
+                999_u64.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                5,
+                &aggs,
+                &[],
+                &arena,
+            );
+            let err = ws
+                .take_oom_err()
+                .expect_err("1 KiB scatter pool must record deferred ResourcesExhausted");
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got: {err}"
+            );
+            drop(ws);
+            assert_eq!(
+                tiny_pool.reserved(),
+                0,
+                "tiny scatter pool must settle to 0 after dropping WorkerKeyState"
+            );
+        }
+
+        // --- Part 3: Composite flat-dict COUNT(*) run compaction & L2->scatter parity ---
+        const { assert!(28_000 > INGEST_L2_MAX_ENTRIES) };
+        const { assert!(18_000 > INGEST_L2_MAX_ENTRIES) };
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("counter_id", DataType::Int32, false),
+            Field::new("phrase", DataType::Utf8, true),
+            Field::new("phrase_non_null", DataType::Utf8, false),
+        ]));
+
+        let non_empty_phrases: [&str; 6] = [
+            "wyrd verification engine",
+            "bifrost olap query",
+            "clickbench composite key",
+            "short",
+            "another repeated search phrase for flat dict",
+            "second repeated flat dict entry",
+        ];
+
+        let build_batch = |batch_idx: i64| -> RecordBatch {
+            let mut user_id = Vec::with_capacity(55_000);
+            let mut counter_id = Vec::with_capacity(55_000);
+            let mut phrase = Vec::with_capacity(55_000);
+            let mut phrase_non_null = Vec::with_capacity(55_000);
+
+            // Long consecutive runs of identical (fixed, dict_code) pairs:
+            // non-empty strings, empty strings, and NULLs.
+            for h in 0..16i64 {
+                let uid = 9_000_000_000_i64 + h * 1_009;
+                let cid = 500_000_i32 + i32::try_from(h).expect("fits") * 17;
+                let p_opt = match h % 4 {
+                    0 => Some(""),
+                    1 => None,
+                    _ => Some(
+                        non_empty_phrases
+                            [usize::try_from(h).expect("pos") % non_empty_phrases.len()],
+                    ),
+                };
+                let p_nn = if h % 4 == 0 {
+                    ""
+                } else {
+                    non_empty_phrases[usize::try_from(h).expect("pos") % non_empty_phrases.len()]
+                };
+                for _ in 0..150 {
+                    user_id.push(uid);
+                    counter_id.push(cid);
+                    phrase.push(p_opt);
+                    phrase_non_null.push(p_nn);
+                }
+            }
+
+            // 14,000 distinct non-empty (user_id, phrase) groups per batch
+            // (28,000 total > INGEST_L2_MAX_ENTRIES = 16,384) so `main` strictly
+            // overflows L2 into scattered_mode, mixing runs of 1..=3 and NULLs.
+            for g in 0..14_000i64 {
+                let global_g = batch_idx * 14_000 + g;
+                let uid = 1_000_000_i64 + global_g * 997;
+                let cid = 1_000_i32 + i32::try_from(global_g % 4_000).expect("fits");
+                let run_len = 1 + (usize::try_from(g).expect("pos") % 3);
+                let p_str =
+                    non_empty_phrases[usize::try_from(g).expect("pos") % non_empty_phrases.len()];
+                let p_opt = if g % 23 == 0 { None } else { Some(p_str) };
+                for _ in 0..run_len {
+                    user_id.push(uid);
+                    counter_id.push(cid);
+                    phrase.push(p_opt);
+                    phrase_non_null.push(p_str);
+                }
+            }
+
+            // 9,000 distinct empty-string (user_id, "") groups per batch
+            // (18,000 total > INGEST_L2_MAX_ENTRIES = 16,384) so `es` ALSO
+            // strictly overflows L2 into scattered_mode, exercising repeated-code
+            // / varying-fixed rows as well as consecutive runs.
+            for g in 0..9_000i64 {
+                let global_g = batch_idx * 9_000 + g;
+                let uid = 500_000_000_i64 + global_g * 1_013;
+                let cid = 10_000_i32 + i32::try_from(global_g % 4_000).expect("fits");
+                let run_len = 1 + (usize::try_from(g).expect("pos") % 2);
+                for _ in 0..run_len {
+                    user_id.push(uid);
+                    counter_id.push(cid);
+                    phrase.push(Some(""));
+                    phrase_non_null.push("");
+                }
+            }
+
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(user_id)),
+                    Arc::new(Int32Array::from(counter_id)),
+                    Arc::new(StringArray::from(phrase)),
+                    Arc::new(StringArray::from(phrase_non_null)),
+                ],
+            )
+            .expect("composite flat dict batch")
+        };
+
+        let b0 = build_batch(0);
+        let b1 = build_batch(1);
+
+        // Single-partition 64 MiB pool so one worker sees all 28,000 non-empty
+        // + 18,000 empty-string groups and overflows both `main` and `es` L2 -> scatter.
+        let ctx = setup_vortex_table(&[b0.clone(), b1.clone()], 1, Some(64 * 1024 * 1024)).await;
+
+        let q16_nullable_sql = "SELECT user_id, phrase, COUNT(*) AS c \
+                                FROM t GROUP BY user_id, phrase \
+                                ORDER BY c DESC, user_id ASC, phrase ASC NULLS FIRST LIMIT 50";
+        assert_fused_parity(&ctx, q16_nullable_sql, "layout=FixedPlusStr").await;
+
+        let q16_non_null_sql = "SELECT user_id, phrase_non_null, COUNT(*) AS c \
+                                FROM t GROUP BY user_id, phrase_non_null \
+                                ORDER BY c DESC, user_id ASC, phrase_non_null ASC LIMIT 50";
+        assert_fused_parity(&ctx, q16_non_null_sql, "layout=FixedPlusStr").await;
+
+        let q_counter_sql = "SELECT counter_id, phrase, COUNT(*) AS c \
+                             FROM t GROUP BY counter_id, phrase \
+                             ORDER BY c DESC, counter_id ASC, phrase ASC NULLS FIRST LIMIT 50";
+        assert_fused_parity(&ctx, q_counter_sql, "layout=FixedPlusStr").await;
+
+        // OOM under tight 64 KiB pool: must fail with ResourcesExhausted and
+        // release all reservations back to 0.
+        let oom_ctx = setup_vortex_table(&[b0, b1], 1, Some(64 * 1024)).await;
+        let df = oom_ctx.sql(q16_nullable_sql).await.expect("oom sql");
         let plan = fuse_vortex_plans(df.create_physical_plan().await.expect("oom plan"));
         let err = collect(plan, oom_ctx.task_ctx())
             .await

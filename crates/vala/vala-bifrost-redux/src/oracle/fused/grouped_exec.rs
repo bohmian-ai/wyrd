@@ -44,7 +44,7 @@ use vortex_datafusion::VortexSource;
 use super::dictionary::countwalk::{
     CompactConfirmedWinner, CompactEmitOpts, CompactFingerprintCollector, CompactHashBucketTable,
     CompactPartitionBlocks, CompactWorkerRegistry, DerivedDictKeyCache, DictGroupAccumulator,
-    DictGroupAggKind, DictTopKSpec, EmitBatchOpts, MergeSlotRemapScratch,
+    DictGroupAggKind, DictHavingCountFloor, DictTopKSpec, EmitBatchOpts, MergeSlotRemapScratch,
     compact_winners_allocated_bytes, merge_and_emit_compact_top_k,
 };
 use super::dictionary::front_light::CodeTileScratch;
@@ -134,6 +134,10 @@ pub(crate) struct FusedDictGroupExec {
     /// `SortExec(ORDER BY count DESC, fetch = limit + offset)`. Applied ONLY
     /// when `output_mode != Partial`.
     top_k: Option<DictTopKSpec>,
+    /// Optional `HAVING COUNT(*) >= min_count` lower bound pushed from an
+    /// enclosing `FilterExec`. Applied ONLY when `output_mode != Partial` so
+    /// pruned groups never materialize output keys or deferred extrema.
+    having_count_floor: Option<DictHavingCountFloor>,
     /// DataFusion physical plan properties.
     properties: Arc<PlanProperties>,
     /// Per-execution metrics registry.
@@ -164,6 +168,7 @@ impl FusedDictGroupExec {
         Self {
             spec: Arc::new(spec),
             top_k: None,
+            having_count_floor: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: None,
@@ -183,11 +188,32 @@ impl FusedDictGroupExec {
         self
     }
 
+    /// Configures an optional `HAVING COUNT(*) >= min_count` lower bound so
+    /// [`Self`] filters out non-qualifying groups after final merging and
+    /// before materializing output keys or deferred `MIN`/`MAX` extrema.
+    ///
+    /// Ignored when `output_mode == AggregateOutputMode::Partial`.
+    #[must_use]
+    pub(crate) fn with_having_count_floor(
+        mut self,
+        having_count_floor: Option<DictHavingCountFloor>,
+    ) -> Self {
+        self.having_count_floor = having_count_floor;
+        self
+    }
+
     /// Returns the configured optional count-descending Top-K contract.
     #[inline]
     #[must_use]
     pub(crate) const fn top_k(&self) -> Option<DictTopKSpec> {
         self.top_k
+    }
+
+    /// Returns the configured optional `HAVING COUNT(*) >= min_count` floor.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn having_count_floor(&self) -> Option<DictHavingCountFloor> {
+        self.having_count_floor
     }
 
     /// Returns a reference to the immutable specification of this operator.
@@ -204,6 +230,7 @@ impl FusedDictGroupExec {
         Self {
             spec: Arc::clone(&self.spec),
             top_k,
+            having_count_floor: self.having_count_floor,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
@@ -256,13 +283,17 @@ impl FusedDictGroupExec {
         let exec = Self {
             spec: Arc::new(spec),
             top_k: None,
+            having_count_floor: None,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
             #[cfg(test)]
             test_hooks: self.test_hooks.clone(),
         };
-        Arc::new(exec.with_top_k(self.top_k()))
+        Arc::new(
+            exec.with_top_k(self.top_k())
+                .with_having_count_floor(self.having_count_floor()),
+        )
     }
 }
 
@@ -275,6 +306,7 @@ impl Debug for FusedDictGroupExec {
             .field("aggs", &self.spec.aggs.len())
             .field("has_filter", &self.spec.has_filter)
             .field("top_k", &self.top_k)
+            .field("having_count_floor", &self.having_count_floor)
             .finish_non_exhaustive()
     }
 }
@@ -292,6 +324,9 @@ impl DisplayAs for FusedDictGroupExec {
         )?;
         if let Some(top_k) = self.top_k {
             write!(f, ", top_k_limit={}", top_k.limit)?;
+        }
+        if let Some(floor) = self.having_count_floor {
+            write!(f, ", having_min_count={}", floor.min_count)?;
         }
         Ok(())
     }
@@ -337,6 +372,7 @@ impl ExecutionPlan for FusedDictGroupExec {
         Ok(Arc::new(Self {
             spec: Arc::clone(&self.spec),
             top_k: self.top_k,
+            having_count_floor: self.having_count_floor,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child,
@@ -349,6 +385,7 @@ impl ExecutionPlan for FusedDictGroupExec {
         Ok(Arc::new(Self {
             spec: Arc::clone(&self.spec),
             top_k: self.top_k,
+            having_count_floor: self.having_count_floor,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
@@ -375,6 +412,7 @@ impl ExecutionPlan for FusedDictGroupExec {
 
         let spec = Arc::clone(&self.spec);
         let top_k = self.top_k;
+        let having_count_floor = self.having_count_floor;
         #[cfg(test)]
         let test_hooks = self.test_hooks.clone();
         let schema = Arc::clone(&spec.output_schema);
@@ -407,16 +445,17 @@ impl ExecutionPlan for FusedDictGroupExec {
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
-            let retained = execute_dict_group_scan(
+            let retained = execute_dict_group_scan(DictGroupScanCtx {
                 spec,
                 context,
                 partition_filter,
                 top_k,
+                having_count_floor,
                 work_diag,
                 substrate,
                 #[cfg(test)]
                 test_hooks,
-            )
+            })
             .await?;
             let total_rows = retained.total_rows();
             baseline.record_output(total_rows);
@@ -656,6 +695,8 @@ struct RadixMergeCtx<'a> {
     target_partitions: usize,
     /// Optional count-descending Top-K contract.
     top_k: Option<DictTopKSpec>,
+    /// Optional `HAVING COUNT(*) >= min_count` lower bound.
+    having_count_floor: Option<DictHavingCountFloor>,
     /// Optional REQ-011 work-diagnostic counters.
     work_diag: Option<&'a DictWorkDiagnosticCounts>,
     /// Optional cooperative cancellation token.
@@ -807,6 +848,9 @@ struct MergeWorkerState<'a> {
     spec: &'a FusedDictGroupSpec,
     /// Optional per-partition Top-K spec (`None` in full-output / `Partial` mode).
     per_part_top_k: Option<DictTopKSpec>,
+    /// Optional per-partition `HAVING COUNT(*) >= min_count` lower bound
+    /// (`None` in `Partial` mode).
+    per_part_having_floor: Option<DictHavingCountFloor>,
     /// Optional REQ-011 work-diagnostic counters.
     work_diag: Option<&'a DictWorkDiagnosticCounts>,
     /// Optional cooperative cancellation token.
@@ -1023,48 +1067,58 @@ fn merge_partition_bounded(
         if !state.dest_acc.is_empty() {
             let mut compact_res =
                 FusedReservation::new("FusedDictGroupExec[merge_winners]", state.pool);
-            let compact =
-                state
-                    .dest_acc
-                    .compact_to_top_k(tk, Some(state.pool), &mut compact_res)?;
+            let compact = state.dest_acc.compact_to_top_k(
+                tk,
+                state.per_part_having_floor,
+                Some(state.pool),
+                &mut compact_res,
+            )?;
             state.dest_acc.clear_retain_capacity();
             state.sync_dest_res()?;
 
-            match state.worker_winners.as_mut() {
-                None => {
-                    // Hand off `compact` and its dedicated `compact_res`
-                    // directly: zero uncharged gap and zero 2x double-charge.
-                    state.worker_winners = Some((compact, compact_res));
-                }
-                Some((winners_acc, winners_res)) => {
-                    let compact_bytes = compact.allocated_bytes();
-                    let reg_growth = winners_acc
-                        .registry_growth_bytes(compact.registry().dicts().len())
-                        .saturating_add(compact.registry().varbinview_bytes());
-                    let ext_hint = if winners_acc.has_extremum() {
-                        compact_bytes
-                    } else {
-                        0
-                    };
-                    let merge_budget = winners_acc
-                        .allocated_bytes()
-                        .saturating_add(winners_acc.worst_case_growth_bytes_for_lengths(
-                            compact.len(),
-                            compact.keys().keys().iter().map(|k| k.out_of_line_bytes()),
-                        ))
-                        .saturating_add(reg_growth)
-                        .saturating_add(ext_hint);
-                    winners_res.sync_exact(merge_budget)?;
-                    winners_acc.merge_from(compact)?;
-                    drop(compact_res);
-                    winners_res.sync_exact(winners_acc.allocated_bytes())?;
-                    if winners_acc.len() > tk.limit.saturating_mul(2) {
-                        let mut pruned_res =
-                            FusedReservation::new("FusedDictGroupExec[merge_winners]", state.pool);
-                        let pruned =
-                            winners_acc.compact_to_top_k(tk, Some(state.pool), &mut pruned_res)?;
-                        *winners_acc = pruned;
-                        *winners_res = pruned_res;
+            if !compact.is_empty() {
+                match state.worker_winners.as_mut() {
+                    None => {
+                        // Hand off `compact` and its dedicated `compact_res`
+                        // directly: zero uncharged gap and zero 2x double-charge.
+                        state.worker_winners = Some((compact, compact_res));
+                    }
+                    Some((winners_acc, winners_res)) => {
+                        let compact_bytes = compact.allocated_bytes();
+                        let reg_growth = winners_acc
+                            .registry_growth_bytes(compact.registry().dicts().len())
+                            .saturating_add(compact.registry().varbinview_bytes());
+                        let ext_hint = if winners_acc.has_extremum() {
+                            compact_bytes
+                        } else {
+                            0
+                        };
+                        let merge_budget = winners_acc
+                            .allocated_bytes()
+                            .saturating_add(winners_acc.worst_case_growth_bytes_for_lengths(
+                                compact.len(),
+                                compact.keys().keys().iter().map(|k| k.out_of_line_bytes()),
+                            ))
+                            .saturating_add(reg_growth)
+                            .saturating_add(ext_hint);
+                        winners_res.sync_exact(merge_budget)?;
+                        winners_acc.merge_from(compact)?;
+                        drop(compact_res);
+                        winners_res.sync_exact(winners_acc.allocated_bytes())?;
+                        if winners_acc.len() > tk.limit.saturating_mul(2) {
+                            let mut pruned_res = FusedReservation::new(
+                                "FusedDictGroupExec[merge_winners]",
+                                state.pool,
+                            );
+                            let pruned = winners_acc.compact_to_top_k(
+                                tk,
+                                state.per_part_having_floor,
+                                Some(state.pool),
+                                &mut pruned_res,
+                            )?;
+                            *winners_acc = pruned;
+                            *winners_res = pruned_res;
+                        }
                     }
                 }
             }
@@ -1077,16 +1131,19 @@ fn merge_partition_bounded(
                     key_output_type: &state.spec.key_output_type,
                     output_mode: state.spec.output_mode,
                     top_k: None,
+                    having_count_floor: state.per_part_having_floor,
                     work_diag: state.work_diag,
                 },
                 Some(state.pool),
                 Some((&mut state.local_batches_res, state.local_batches_bytes)),
             ) {
                 Ok(batch) => {
-                    state.local_batches_bytes = state
-                        .local_batches_bytes
-                        .saturating_add(batch.get_array_memory_size());
-                    state.local_batches.push(batch);
+                    if batch.num_rows() > 0 {
+                        state.local_batches_bytes = state
+                            .local_batches_bytes
+                            .saturating_add(batch.get_array_memory_size());
+                        state.local_batches.push(batch);
+                    }
                 }
                 Err(err) if matches!(err, DataFusionError::ResourcesExhausted(_)) => {
                     // Release this oversized destination table and subdivide
@@ -1148,6 +1205,7 @@ async fn merge_partials_parallel_radix(
     let spec = ctx.spec;
     let target_partitions = ctx.target_partitions;
     let top_k = ctx.top_k;
+    let having_count_floor = ctx.having_count_floor;
     let work_diag = ctx.work_diag;
     let cancel = ctx.cancel;
     let pool = ctx.pool;
@@ -1168,6 +1226,19 @@ async fn merge_partials_parallel_radix(
             })
         })
     };
+    let per_part_having_floor: Option<DictHavingCountFloor> =
+        if spec.output_mode == AggregateOutputMode::Partial {
+            None
+        } else {
+            having_count_floor.filter(|floor| {
+                spec.aggs.get(floor.count_agg_idx).is_some_and(|a| {
+                    matches!(
+                        a,
+                        DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
+                    )
+                })
+            })
+        };
     if per_part_top_k.is_some_and(|tk| tk.limit == 0) {
         return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
@@ -1303,6 +1374,7 @@ async fn merge_partials_parallel_radix(
                 sources: &sources_w,
                 spec: &spec_w,
                 per_part_top_k,
+                per_part_having_floor,
                 work_diag: work_diag_w.as_ref(),
                 cancel: cancel_w.as_ref(),
                 pool: &pool_w,
@@ -1460,10 +1532,14 @@ async fn merge_partials_parallel_radix(
         let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", pool);
         let batch = DictGroupAccumulator::emit_top_k_from_partitions(
             &merged_winners,
-            &spec.output_schema,
-            &spec.key_output_type,
-            top_k_spec,
-            work_diag,
+            &EmitBatchOpts {
+                output_schema: &spec.output_schema,
+                key_output_type: &spec.key_output_type,
+                output_mode: AggregateOutputMode::Final,
+                top_k: Some(top_k_spec),
+                having_count_floor: per_part_having_floor,
+                work_diag,
+            },
             Some(pool),
             Some((&mut output_res, 0)),
         )?;
@@ -1487,8 +1563,12 @@ async fn merge_partials_parallel_radix(
 fn is_compact_fingerprint_top_k_eligible(
     spec: &FusedDictGroupSpec,
     top_k: Option<DictTopKSpec>,
+    having_count_floor: Option<DictHavingCountFloor>,
 ) -> Option<DictTopKSpec> {
-    if spec.output_mode == AggregateOutputMode::Partial || spec.key_expr.is_some() {
+    if spec.output_mode == AggregateOutputMode::Partial
+        || spec.key_expr.is_some()
+        || having_count_floor.is_some()
+    {
         return None;
     }
     let tk = top_k?;
@@ -2145,6 +2225,27 @@ async fn execute_compact_fingerprint_top_k(
     Ok(RetainedBatches::single(batch, output_res))
 }
 
+/// Owned execution inputs for [`execute_dict_group_scan`].
+struct DictGroupScanCtx {
+    /// Immutable grouped-scan specification.
+    spec: Arc<FusedDictGroupSpec>,
+    /// DataFusion task context supplying memory pool, object store, and config.
+    context: Arc<TaskContext>,
+    /// Optional single-partition index in `AggregateOutputMode::Partial`.
+    partition_filter: Option<usize>,
+    /// Optional count-descending Top-K contract.
+    top_k: Option<DictTopKSpec>,
+    /// Optional `HAVING COUNT(*) >= min_count` lower bound.
+    having_count_floor: Option<DictHavingCountFloor>,
+    /// Optional REQ-011 work-diagnostic counters.
+    work_diag: Option<DictWorkDiagnosticCounts>,
+    /// Substrate diagnostic counter handles.
+    substrate: DictGroupSubstrateMetrics,
+    /// Optional execution-local test hooks.
+    #[cfg(test)]
+    test_hooks: Option<DictExecTestHooks>,
+}
+
 /// Runs the dictionary-domain grouped scan across bounded parallel
 /// `MorselScheduler` + `JoinSet` workers (`W = min(target_partitions, actual_morsels)`,
 /// restricted to `partition_filter`'s file group in `Partial` mode) and emits
@@ -2161,15 +2262,18 @@ async fn execute_compact_fingerprint_top_k(
 ///
 /// Panics if the single-partial branch invariant (`partials.len() == 1`) is
 /// violated (unreachable).
-async fn execute_dict_group_scan(
-    spec: Arc<FusedDictGroupSpec>,
-    context: Arc<TaskContext>,
-    partition_filter: Option<usize>,
-    top_k: Option<DictTopKSpec>,
-    work_diag: Option<DictWorkDiagnosticCounts>,
-    substrate: DictGroupSubstrateMetrics,
-    #[cfg(test)] test_hooks: Option<DictExecTestHooks>,
-) -> DataFusionResult<RetainedBatches> {
+async fn execute_dict_group_scan(ctx: DictGroupScanCtx) -> DataFusionResult<RetainedBatches> {
+    let DictGroupScanCtx {
+        spec,
+        context,
+        partition_filter,
+        top_k,
+        having_count_floor,
+        work_diag,
+        substrate,
+        #[cfg(test)]
+        test_hooks,
+    } = ctx;
     let pool = Arc::clone(context.memory_pool());
     #[cfg(test)]
     let cancel_override = test_hooks.as_ref().and_then(|h| h.cancel_override.clone());
@@ -2224,7 +2328,9 @@ async fn execute_dict_group_scan(
         return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
 
-    if let Some(compact_top_k) = is_compact_fingerprint_top_k_eligible(&spec, top_k) {
+    if let Some(compact_top_k) =
+        is_compact_fingerprint_top_k_eligible(&spec, top_k, having_count_floor)
+    {
         match execute_compact_fingerprint_top_k(CompactTopKExecCtx {
             spec: &spec,
             filtered_config: &filtered_config,
@@ -2362,6 +2468,7 @@ async fn execute_dict_group_scan(
                 key_output_type: &spec.key_output_type,
                 output_mode: spec.output_mode,
                 top_k,
+                having_count_floor,
                 work_diag: work_diag.as_ref(),
             },
             Some(&pool),
@@ -2380,6 +2487,7 @@ async fn execute_dict_group_scan(
                 spec: &spec,
                 target_partitions,
                 top_k,
+                having_count_floor,
                 work_diag: work_diag.as_ref(),
                 cancel: Some(&exec_cancel),
                 pool: &pool,
@@ -2431,6 +2539,7 @@ async fn execute_dict_group_scan(
             key_output_type: &spec.key_output_type,
             output_mode: spec.output_mode,
             top_k,
+            having_count_floor,
             work_diag: work_diag.as_ref(),
         },
         Some(&pool),
@@ -2903,6 +3012,7 @@ mod tests {
                 spec: &spec_topk,
                 target_partitions: 1,
                 top_k: None,
+                having_count_floor: None,
                 work_diag: None,
                 cancel: None,
                 pool: &full_pool_dyn,
@@ -2936,6 +3046,7 @@ mod tests {
                     count_agg_idx: 0,
                     key_tie_break: Some((false, false)),
                 }),
+                having_count_floor: None,
                 work_diag: None,
                 cancel: None,
                 pool: &topk_pool_dyn,
@@ -3025,6 +3136,7 @@ mod tests {
                 spec: &spec,
                 target_partitions: 2,
                 top_k: None,
+                having_count_floor: None,
                 work_diag: None,
                 cancel: None,
                 pool: &oom_pool,
@@ -3065,6 +3177,7 @@ mod tests {
                     spec: &spec_rc,
                     target_partitions: 2,
                     top_k: None,
+                    having_count_floor: None,
                     work_diag: None,
                     cancel: Some(&token_rc),
                     pool: &pool_rc,
@@ -3305,6 +3418,7 @@ mod tests {
                 spec: &spec,
                 target_partitions: 2,
                 top_k: None,
+                having_count_floor: None,
                 work_diag: None,
                 cancel: None,
                 pool: &pool_dyn,
@@ -3572,6 +3686,7 @@ mod tests {
                     spec: &spec,
                     target_partitions: 2,
                     top_k: None,
+                    having_count_floor: None,
                     work_diag: None,
                     cancel: None,
                     pool: &pool,

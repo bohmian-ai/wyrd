@@ -526,6 +526,82 @@ impl<K: GroupKey> WorkerKeyState<K> {
         self.scatter_count_only_row(key, hash, &store);
     }
 
+    /// Ingests a compacted run of `run_len` identical count-only rows
+    /// (`scatter_spec.cols.is_empty()`, no `COUNT(DISTINCT)`) into L2 or the
+    /// `NUM_PARTITIONS`-way RLE scatter buffers.
+    ///
+    /// In L2 mode this performs a single probe/insert and adds `run_len` to
+    /// each count slot (transitioning to scatter mode via
+    /// [`Self::enter_scatter_mode`] if `l2_max_entries` is reached). In scatter
+    /// mode it coalesces into the partition's active RLE tail entry when
+    /// possible and otherwise emits `u16::MAX`-bounded RLE entries while
+    /// preserving [`Self::scatter_res`] pre-admission accounting.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internal partition-index, `u16` clamping, or
+    /// non-empty `run_lens` invariant is violated (unreachable for valid
+    /// [`WorkerKeyState`] instances).
+    #[inline]
+    pub(crate) fn ingest_count_only_run(
+        &mut self,
+        key: K,
+        hash: u64,
+        mut run_len: u64,
+        aggs: &[AggKind],
+        local_dicts: &[BorrowedDict],
+        arena: &StrArena,
+    ) {
+        if run_len == 0 {
+            return;
+        }
+        if !self.scattered_mode {
+            let slot_idx = self.l2_get_or_insert(key, hash, aggs, local_dicts, arena);
+            if self.num_aggs > 0 {
+                let base = slot_idx * self.num_aggs;
+                for ai in 0..self.num_aggs {
+                    self.l2_accs[base + ai].add_count(run_len);
+                }
+            }
+            if self.l2_keys.len() >= self.l2_max_entries {
+                self.enter_scatter_mode();
+            }
+            return;
+        }
+        let store = StrStore::single(local_dicts, arena.as_slice());
+        let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
+            .expect("partition index fits in usize");
+        if let Some(&last_k) = self.scatter_parts[p].keys.last()
+            && !self.scatter_parts[p].run_lens.is_empty()
+            && last_k.eq_key(key, &store)
+        {
+            let last_rl = self.scatter_parts[p]
+                .run_lens
+                .last_mut()
+                .expect("non-empty run_lens");
+            let room = u64::from(u16::MAX - *last_rl);
+            let absorb = run_len.min(room);
+            if absorb > 0 {
+                *last_rl += u16::try_from(absorb).expect("clamped to u16");
+                run_len -= absorb;
+            }
+        }
+        while run_len > 0 {
+            let chunk = u16::try_from(run_len.min(u64::from(u16::MAX))).expect("clamped to u16");
+            let part = &self.scatter_parts[p];
+            if (part.keys.len() == part.keys.capacity()
+                || (!part.keys.is_empty() && part.run_lens.is_empty()))
+                && !self.roll_scatter_block(p, 1, true)
+            {
+                return;
+            }
+            let part = &mut self.scatter_parts[p];
+            part.keys.push(key);
+            part.run_lens.push(chunk);
+            run_len -= u64::from(chunk);
+        }
+    }
+
     /// Ensures partition `p`'s active scatter block has room for at least `needed`
     /// additional rows without reallocating and matches `with_rle` mode, archiving
     /// the previous block into `completed_scatter_parts[p]` when full or switching

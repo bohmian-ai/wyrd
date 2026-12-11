@@ -1571,7 +1571,7 @@ const PASS1_SCATTER_BLOCK_ELEMS: usize = 512;
 /// fills to [`PASS1_SCATTER_BLOCK_ELEMS`] (`4 KiB`), at which point the filled
 /// block moves into [`Self::full`] and a fresh `4 KiB` resident block is leased
 /// from [`oracle_region_depot`]. Dropping returns any remaining blocks back to
-/// [`oracle_region_depot`] via [`RegionDepot::put_vec`].
+/// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`] call.
 #[derive(Default)]
 struct Pass1PrimShard {
     /// Active tail block currently accepting `push` calls (capacity `0` or `512`).
@@ -1600,46 +1600,47 @@ impl Pass1PrimShard {
     }
 
     /// Moves all non-empty blocks from this shard into `bucket` and returns any
-    /// empty allocated tail block back to [`oracle_region_depot`].
+    /// empty allocated blocks back to [`oracle_region_depot`] in one batch.
     fn drain_into_bucket(&mut self, bucket: &mut Pass1PrimBucket) {
         let full = std::mem::take(&mut self.full);
+        let cur = std::mem::take(&mut self.cur);
+        let mut empty_blocks = Vec::new();
         for block in full {
             if block.is_empty() {
                 if block.capacity() > 0 {
-                    oracle_region_depot().put_vec(block);
+                    empty_blocks.push(block);
                 }
             } else {
                 bucket.push_chunk(block);
             }
         }
-        let cur = std::mem::take(&mut self.cur);
         if !cur.is_empty() {
             bucket.push_chunk(cur);
         } else if cur.capacity() > 0 {
-            oracle_region_depot().put_vec(cur);
+            empty_blocks.push(cur);
+        }
+        if !empty_blocks.is_empty() {
+            oracle_region_depot().put_vecs(empty_blocks);
         }
     }
 }
 
 impl Drop for Pass1PrimShard {
     /// Returns the active tail block and all retired `4 KiB` blocks back to
-    /// [`oracle_region_depot`] via [`RegionDepot::put_vec`] on drop.
+    /// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`]
+    /// call on drop.
     ///
     /// Callers must ensure the owning [`FusedReservation`] outlives this shard
     /// (for example by declaring `shards` before `reservation` in
     /// [`Pass1PrimScatter`]) so leased pages are parked before memory-pool
     /// accounting settles.
     fn drop(&mut self) {
-        let depot = oracle_region_depot();
         let cur = std::mem::take(&mut self.cur);
-        if cur.capacity() > 0 {
-            depot.put_vec(cur);
+        let full = std::mem::take(&mut self.full);
+        if cur.capacity() == 0 && full.is_empty() {
+            return;
         }
-        for block in self.full.drain(..) {
-            if block.capacity() > 0 {
-                depot.put_vec(block);
-            }
-        }
+        oracle_region_depot().put_vecs(full.into_iter().chain(std::iter::once(cur)));
     }
 }
 
@@ -1755,6 +1756,15 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
             self.insert_floor(val)?;
         }
         let part = partition_for_raw_key(raw, self.part_mask);
+        let needed = 1 + usize::from(is_dup);
+        let cur = &mut self.shards[part].cur;
+        if cur.capacity() - cur.len() >= needed {
+            cur.push(raw);
+            if is_dup {
+                cur.push(raw);
+            }
+            return Ok(());
+        }
         self.push_raw(part, raw)?;
         if is_dup {
             self.push_raw(part, raw)?;
@@ -1874,7 +1884,7 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
 /// across all Pass-1 scan workers (plus any injected global floor keys).
 ///
 /// Dropping returns any remaining depot-sized `4 KiB` blocks back to
-/// [`oracle_region_depot`] via [`RegionDepot::put_vec`].
+/// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`] call.
 #[derive(Default)]
 struct Pass1PrimBucket {
     /// Non-empty raw 8-byte key vectors routed to this partition.
@@ -1885,19 +1895,20 @@ struct Pass1PrimBucket {
 
 impl Drop for Pass1PrimBucket {
     /// Returns any remaining depot-sized `4 KiB` blocks in [`Self::chunks`]
-    /// back to [`oracle_region_depot`] via [`RegionDepot::put_vec`] on drop
-    /// (smaller non-depot floor chunks are dropped normally by `put_vec`).
+    /// back to [`oracle_region_depot`] via a single batched
+    /// [`RegionDepot::put_vecs`] call on drop (smaller non-depot floor chunks
+    /// are dropped normally outside the depot lock).
     ///
     /// Callers must ensure the governing scan and floor [`FusedReservation`]s
-    /// outlive this bucket on both normal completion and early error/cancel
-    /// paths so parked pages are never released after their reservation drops.
+    /// drop strictly **before** this bucket parks blocks in
+    /// [`oracle_region_depot`] (for example via [`Pass1MergeShared`]'s forward
+    /// struct-field drop order) so no buffer is parked in the depot while still
+    /// charged to an active reservation.
     fn drop(&mut self) {
-        let depot = oracle_region_depot();
-        for chunk in self.chunks.drain(..) {
-            if chunk.capacity() > 0 {
-                depot.put_vec(chunk);
-            }
+        if self.chunks.is_empty() {
+            return;
         }
+        oracle_region_depot().put_vecs(std::mem::take(&mut self.chunks));
     }
 }
 
@@ -2025,12 +2036,13 @@ impl ReusableU64DupSet {
             };
         }
         let mask = self.mask;
+        let keys = &mut self.keys[..=mask];
         let mask_u64 = u64::try_from(mask).unwrap_or(u64::MAX);
         let mut slot = usize::try_from(hash_fn(key) & mask_u64).unwrap_or(0);
         loop {
-            let cur = self.keys[slot];
+            let cur = keys[slot];
             if cur == 0 {
-                self.keys[slot] = key;
+                keys[slot] = key;
                 self.distinct_count += 1;
                 return false;
             }
@@ -2070,23 +2082,59 @@ struct Pass1MergeWorkerOut {
     reservation: FusedReservation,
 }
 
+/// Cold growth helper for [`merge_pass1_u64_buckets`] that pre-admits the
+/// old + new overlap peak of `admitted` against `merge_res` before doubling
+/// its capacity and reconciling exact live bytes.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if growing `admitted`
+/// exceeds the query memory pool.
+#[cold]
+#[inline(never)]
+fn grow_pass1_admitted(
+    admitted: &mut Vec<u64>,
+    table_bytes: usize,
+    merge_res: &mut FusedReservation,
+) -> DataFusionResult<()> {
+    let old_cap = admitted.capacity();
+    let new_cap = if old_cap == 0 {
+        16
+    } else {
+        old_cap.saturating_mul(2)
+    };
+    let peak = table_bytes.saturating_add(
+        old_cap
+            .saturating_add(new_cap)
+            .saturating_mul(size_of::<u64>()),
+    );
+    merge_res.sync(peak)?;
+    admitted.reserve_exact(new_cap.saturating_sub(admitted.len()));
+    merge_res.sync_exact(
+        table_bytes.saturating_add(admitted.capacity().saturating_mul(size_of::<u64>())),
+    )
+}
+
 /// Streams one merge worker's assigned L2-sized radix partitions through a
 /// single pre-sized [`ReusableU64DupSet`], emitting only keys seen `>= 2`
 /// times into a compact `Vec<u64>` while polling `cancel` every 4,096 keys.
+///
+/// Callers retain ownership of `buckets` so they can release scan/floor
+/// [`FusedReservation`]s **before** returning consumed blocks to
+/// [`oracle_region_depot`] via [`RegionDepot::put_vecs`].
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] on memory exhaustion or
 /// [`DataFusionError::Execution`] on cancellation.
 fn merge_pass1_u64_buckets(
-    buckets: Vec<Pass1PrimBucket>,
+    buckets: &[Pass1PrimBucket],
     pool: &Arc<dyn MemoryPool>,
     hash_fn: impl Fn(u64) -> u64,
     cancel: &CancellationToken,
 ) -> DataFusionResult<Pass1MergeWorkerOut> {
     let max_part_len = buckets.iter().map(|b| b.total_len).max().unwrap_or(0);
     if max_part_len == 0 {
-        drop(buckets);
         return Ok(Pass1MergeWorkerOut {
             admitted: Vec::new(),
             eliminated_rows: 0,
@@ -2110,43 +2158,30 @@ fn merge_pass1_u64_buckets(
 
     let mut admitted: Vec<u64> = Vec::new();
     let mut eliminated_rows = 0u64;
-    let mut seen_keys = 0usize;
+    let mut keys_since_cancel_poll = 0usize;
 
-    for mut bucket in buckets {
+    for bucket in buckets {
         check_cancelled(Some(cancel))?;
         if bucket.total_len == 0 {
             continue;
         }
         dup_set.reset_for_partition(bucket.total_len);
-        while let Some(chunk) = bucket.chunks.pop() {
-            for &key in &chunk {
-                if (seen_keys & CANCEL_POLL_MASK) == 0 {
+        for chunk in &bucket.chunks {
+            for sub in chunk.chunks(CANCEL_POLL_MASK + 1) {
+                if keys_since_cancel_poll > CANCEL_POLL_MASK {
                     check_cancelled(Some(cancel))?;
+                    keys_since_cancel_poll = 0;
                 }
-                seen_keys += 1;
-                if dup_set.insert_with_hash(key, &hash_fn) {
-                    if admitted.len() == admitted.capacity() {
-                        let old_cap = admitted.capacity();
-                        let new_cap = if old_cap == 0 {
-                            16
-                        } else {
-                            old_cap.saturating_mul(2)
-                        };
-                        let peak = table_bytes.saturating_add(
-                            old_cap
-                                .saturating_add(new_cap)
-                                .saturating_mul(size_of::<u64>()),
-                        );
-                        merge_res.sync(peak)?;
-                        admitted.reserve_exact(new_cap.saturating_sub(admitted.len()));
-                        merge_res.sync_exact(table_bytes.saturating_add(
-                            admitted.capacity().saturating_mul(size_of::<u64>()),
-                        ))?;
+                for &key in sub {
+                    if dup_set.insert_with_hash(key, &hash_fn) {
+                        if admitted.len() == admitted.capacity() {
+                            grow_pass1_admitted(&mut admitted, table_bytes, &mut merge_res)?;
+                        }
+                        admitted.push(key);
                     }
-                    admitted.push(key);
                 }
+                keys_since_cancel_poll = keys_since_cancel_poll.saturating_add(sub.len());
             }
-            oracle_region_depot().put_vec(chunk);
         }
         eliminated_rows = eliminated_rows.saturating_add(dup_set.eliminated_singletons());
     }
@@ -2967,6 +3002,18 @@ struct Pass1WorkerConfig {
     substrate: TwoPassSubstrateMetrics,
 }
 
+/// Shared Pass-1 merge state tying scan/floor/meta reservations to the
+/// worker bucket batches in one `Arc` so Rust's guaranteed forward struct
+/// field drop order releases reservations (field 0) strictly before any
+/// bucket blocks park in [`oracle_region_depot`] (field 1), even on early
+/// cancellation, error, or unstarted-closure drop.
+struct Pass1MergeShared {
+    /// Reservations drop FIRST (field 0) before any bucket blocks park in `RegionDepot`.
+    retained_reservations: (Vec<FusedReservation>, FusedReservation, FusedReservation),
+    /// Consumed Pass-1 buckets drop SECOND (field 1).
+    worker_batches: Vec<Vec<Pass1PrimBucket>>,
+}
+
 /// Finalizes all Pass-1 primitive worker scatter buffers (`i64` or `u64`):
 /// merges per-worker top-`K` singleton floors into one global top-`K` floor,
 /// injects those `<= K` floor keys TWICE into their radix partitions, distributes
@@ -2975,8 +3022,9 @@ struct Pass1WorkerConfig {
 /// disjoint admitted outputs into [`FlatU64AdmitSet`].
 ///
 /// Retains all scan-worker reservations, floor-chunk reservations, and merge
-/// metadata reservations continuously until `run_parallel_owner_tasks`
-/// completes and all scattered buffers have been dropped.
+/// metadata reservations continuously while `run_parallel_owner_tasks` reads
+/// scattered chunks, and releases those reservations strictly before parking
+/// consumed chunks back into [`oracle_region_depot`] (via [`Pass1MergeShared`]).
 ///
 /// # Errors
 ///
@@ -3024,11 +3072,10 @@ async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
         .saturating_add(global_floor_cap.saturating_mul(size_of::<T>()));
     meta_res.sync_exact(counts_bytes.saturating_add(buckets_meta_bytes))?;
 
-    // Declare `scan_reservations` and `floor_res` BEFORE `buckets` so on any
-    // early return (OOM or cancellation), `buckets` drops first (returning all
-    // leased 4 KiB blocks to `oracle_region_depot`) while reservations are live.
-    let mut scan_reservations: Vec<FusedReservation> = Vec::with_capacity(scatters.len());
-    let mut floor_res = FusedReservation::new("FusedTwoPassTopK::pass1_floor", pool);
+    // Declare `buckets` BEFORE `scan_reservations` and `floor_res` so on any
+    // pre-merge early return (OOM or cancellation), `floor_res` and
+    // `scan_reservations` drop FIRST (releasing charges) and `buckets` drops
+    // SECOND (parking blocks in `oracle_region_depot`).
     let mut buckets: Vec<Pass1PrimBucket> = part_chunk_counts
         .into_iter()
         .map(|cnt| Pass1PrimBucket {
@@ -3036,6 +3083,8 @@ async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
             total_len: 0,
         })
         .collect();
+    let mut scan_reservations: Vec<FusedReservation> = Vec::with_capacity(scatters.len());
+    let mut floor_res = FusedReservation::new("FusedTwoPassTopK::pass1_floor", pool);
     meta_res.sync_exact(buckets_meta_bytes)?;
     let mut admit_null = false;
     let mut global_floor = Pass1TopKFloor::with_capacity(retention_bound, global_floor_cap, order);
@@ -3183,26 +3232,42 @@ async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
         floor_res.sync_exact(floor_live_bytes)?;
     }
 
-    // Retain scan, floor, and merge-metadata reservations via `Arc` captured in
-    // each merge-worker closure so that even if the outer future is dropped
-    // while `spawn_blocking` workers are winding down, all scatter/floor/meta
-    // reservations stay live until the last worker drops its chunks.
-    let retained_reservations = Arc::new((scan_reservations, floor_res, meta_res));
-    let owner_tasks: Vec<_> = worker_batches
-        .into_iter()
-        .map(|my_buckets| {
+    let shared = Arc::new(Pass1MergeShared {
+        retained_reservations: (scan_reservations, floor_res, meta_res),
+        worker_batches,
+    });
+    let owner_tasks: Vec<_> = (0..num_merge_workers)
+        .map(|worker_idx| {
             let pool_clone = Arc::clone(pool);
-            let retained = Arc::clone(&retained_reservations);
+            let shared = Arc::clone(&shared);
             move |tok: CancellationToken| {
-                let res = merge_pass1_u64_buckets(my_buckets, &pool_clone, mix_u64, &tok);
-                drop(retained);
-                res
+                merge_pass1_u64_buckets(
+                    &shared.worker_batches[worker_idx],
+                    &pool_clone,
+                    mix_u64,
+                    &tok,
+                )
             }
         })
         .collect();
-    drop(retained_reservations);
 
     let merge_outputs = run_parallel_owner_tasks(owner_tasks, num_merge_workers, cancel).await?;
+    // All worker `shared` clones have dropped above; unwrap `shared`, drop
+    // reservations first, and park all consumed blocks in one batched depot
+    // lock acquisition strictly after reservations settle.
+    if let Ok(Pass1MergeShared {
+        retained_reservations,
+        worker_batches,
+    }) = Arc::try_unwrap(shared)
+    {
+        drop(retained_reservations);
+        oracle_region_depot().put_vecs(
+            worker_batches
+                .into_iter()
+                .flatten()
+                .flat_map(|mut b| std::mem::take(&mut b.chunks)),
+        );
+    }
     combine_pass1_u64_merge_outputs(merge_outputs, admit_null, pool, cancel)
 }
 
@@ -12921,7 +12986,7 @@ mod tests {
         let non_empty: Vec<Pass1PrimBucket> =
             buckets.into_iter().filter(|b| b.total_len > 0).collect();
         let out = merge_pass1_u64_buckets(
-            non_empty,
+            &non_empty,
             &pool,
             |v: u64| {
                 actual_hash_invocations.fetch_add(1, AtomicOrdering::Relaxed);
@@ -12931,6 +12996,11 @@ mod tests {
         )
         .expect("merge worker");
         drop(scan_reservations);
+        oracle_region_depot().put_vecs(
+            non_empty
+                .into_iter()
+                .flat_map(|mut b| std::mem::take(&mut b.chunks)),
+        );
         // Key `0` is tracked out-of-band without hashing, so `mix_u64` is
         // invoked once per non-zero scattered entry (zero resize recomputation).
         assert!(

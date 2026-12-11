@@ -8,9 +8,10 @@
 //! 3. [`KeyLayout::FixedU64`] — packed fixed-width keys fitting in `33..=64` bits.
 //! 4. [`KeyLayout::FixedU128`] — packed fixed-width keys fitting in `65..=128` bits.
 //! 5. [`KeyLayout::GermanStr`] — single UTF-8/binary key as 16-byte [`GermanStr`].
-//! 6. [`KeyLayout::FixedPlusStr`] — fixed-width key(s) fitting in `u64` plus one
-//!    [`GermanStr`] key, with column-order normalization and structural separation
-//!    of `NULL` vs `""`.
+//! 6. [`KeyLayout::FixedPlusStr`] — fixed-width key(s) fitting in `u64`
+//!    (24-byte [`CompactFixed64StrKey`]) or `u128` (48-byte
+//!    `(u128, HashedGermanStr)`) plus one [`GermanStr`] key, with column-order
+//!    normalization and structural separation of `NULL` vs `""`.
 //! 7. [`KeyLayout::RowBytes`] — arbitrary multi-column or wide fallback encoded
 //!    via Arrow [`RowConverter`] into [`GermanStr`].
 
@@ -249,6 +250,84 @@ impl GroupKey for HashedGermanStr {
         let (new_v, changed) =
             redecode_hashed_german_str(self, store, decoder, arena, arena_id, hasher)?;
         Ok((new_v, new_v.hash, changed))
+    }
+}
+
+/// Compact 24-byte `FixedPlusStr` scatter/merge key for fixed-width key(s)
+/// fitting in `<= 64` bits (such as `CounterID` or non-null `UserID`) paired
+/// with a 16-byte [`GermanStr`] handle.
+///
+/// Halves scatter and radix-merge key bandwidth relative to the 48-byte
+/// `(u128, HashedGermanStr)` wide fallback while preserving exact hash and
+/// equality semantics across inline, dictionary-borrowed, arena-backed, and
+/// compressed string handles.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompactFixed64StrKey {
+    /// Packed fixed-width key bits (`total_bits <= 64`).
+    pub(crate) fixed: u64,
+    /// Compact 16-byte string handle (inline, dict-borrowed, or arena-backed).
+    pub(crate) str: GermanStr,
+}
+
+const _: () = assert!(size_of::<CompactFixed64StrKey>() <= 24);
+const _: () = assert!(size_of::<CompactFixed64StrKey>() < size_of::<(u128, HashedGermanStr)>());
+
+impl CompactFixed64StrKey {
+    /// Creates a new [`CompactFixed64StrKey`] from packed 64-bit `fixed` bits
+    /// and a 16-byte [`GermanStr`] handle.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(fixed: u64, str: GermanStr) -> Self {
+        Self { fixed, str }
+    }
+}
+
+impl GroupKey for CompactFixed64StrKey {
+    const STORES_HASH: bool = true;
+    const CHEAP_REHASH: bool = false;
+    const ZERO: Self = Self {
+        fixed: 0,
+        str: GermanStr::NULL,
+    };
+
+    #[inline]
+    fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64 {
+        mix_u64(self.fixed) ^ store.hash_with(self.str, hasher).rotate_left(17)
+    }
+
+    #[inline]
+    fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
+        self.fixed == other.fixed && store.eq(self.str, other.str)
+    }
+
+    #[inline]
+    fn tag_arena_id(self, worker_idx: u16) -> Self {
+        Self {
+            fixed: self.fixed,
+            str: self.str.with_arena_id(worker_idx),
+        }
+    }
+
+    #[inline]
+    fn redecode_compressed(
+        self,
+        store: &StrStore<'_>,
+        decoder: &mut StrOutputDecoder,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<(Self, u64, bool)> {
+        if !self.str.is_compressed_ref() {
+            return Ok((self, 0, false));
+        }
+        let (new_gs, new_str_hash) = decoder.with_decoded_bytes(store, self.str, |opt| {
+            let gs = GermanStr::from_opt_bytes_in_arena(opt, arena).with_arena_id(arena_id);
+            let h = hash_opt_bytes(hasher, opt);
+            (gs, h)
+        })?;
+        let h = mix_u64(self.fixed) ^ new_str_hash.rotate_left(17);
+        Ok((Self::new(self.fixed, new_gs), h, true))
     }
 }
 
@@ -529,6 +608,15 @@ pub(crate) struct FixedPlusStrSchema {
 }
 
 impl FixedPlusStrSchema {
+    /// Returns `true` when the packed fixed-width key(s) fit in `<= 64` bits
+    /// and therefore execute on the compact 24-byte [`CompactFixed64StrKey`]
+    /// scatter/merge lane.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_narrow_fixed(&self) -> bool {
+        self.fixed_schema.total_bits <= 64
+    }
+
     /// Decodes `(fixed_u128, GermanStr)` keys back into Arrow arrays in original
     /// SQL `GROUP BY` column order.
     ///

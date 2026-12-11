@@ -12977,6 +12977,16 @@ pub(crate) struct FusedDistinctAggregator {
     /// Local per-worker count of non-dictionary key/distinct hashes computed
     /// across ingested tiles and full-dictionary fast paths (zero per-row atomics).
     hashes_computed: usize,
+    /// Local per-worker count of proven full-dictionary domains admitted onto
+    /// cached [`DictOwnerRuns`] handles without visiting per-row codes.
+    full_dict_owner_run_hits: usize,
+    /// Local per-worker count of rows whose dictionary codes or raw byte values
+    /// were visited on the per-row global bytes distinct fallback path.
+    row_code_visits: usize,
+    /// Local per-worker count of global bytes distinct tiles/batches that fell
+    /// back to per-row code or raw byte ingestion instead of full-dictionary
+    /// owner-run admission.
+    fallback_hits: usize,
     /// Optional shared cache of prepared bucket-ordered dictionary-owner runs
     /// reused across warm global `COUNT(DISTINCT bytes)` executions.
     owner_run_cache: Option<Arc<DictOwnerRunCache>>,
@@ -13088,6 +13098,9 @@ impl FusedDistinctAggregator {
             diag_rider_rows,
             consumed_rows: 0,
             hashes_computed: 0,
+            full_dict_owner_run_hits: 0,
+            row_code_visits: 0,
+            fallback_hits: 0,
             owner_run_cache: None,
         }
     }
@@ -13097,6 +13110,38 @@ impl FusedDistinctAggregator {
     /// global `COUNT(DISTINCT bytes)` executions.
     pub(crate) fn set_owner_run_cache(&mut self, cache: Arc<DictOwnerRunCache>) {
         self.owner_run_cache = Some(cache);
+    }
+
+    /// Returns the number of proven full-dictionary domains admitted onto
+    /// cached [`DictOwnerRuns`] handles by this worker.
+    #[inline]
+    #[must_use]
+    pub(crate) fn full_dict_owner_run_hits(&self) -> usize {
+        self.full_dict_owner_run_hits
+    }
+
+    /// Returns the number of rows whose codes or raw bytes were visited on the
+    /// global bytes distinct fallback path by this worker.
+    #[inline]
+    #[must_use]
+    pub(crate) fn row_code_visits(&self) -> usize {
+        self.row_code_visits
+    }
+
+    /// Returns the number of bytes allocated/copied into this worker's query
+    /// [`ByteArena`] (zero when all inputs use dictionary owner runs).
+    #[inline]
+    #[must_use]
+    pub(crate) fn arena_copied_bytes(&self) -> usize {
+        self.arena.allocated_bytes()
+    }
+
+    /// Returns the number of global bytes distinct tiles/batches that fell
+    /// back to per-row code or raw byte ingestion on this worker.
+    #[inline]
+    #[must_use]
+    pub(crate) fn fallback_hits(&self) -> usize {
+        self.fallback_hits
     }
 
     /// Returns total key/value hashes computed by this worker across direct
@@ -13498,6 +13543,7 @@ impl FusedDistinctAggregator {
                 .and_then(|c| c.get_or_build_flat(dict))
             {
                 dict_stream.try_push_owner_run(dict_id, run, &mut budget)?;
+                self.full_dict_owner_run_hits = self.full_dict_owner_run_hits.saturating_add(1);
                 dict_cache.mark_full_dict_emitted(dict);
                 #[cfg(test)]
                 {
@@ -13507,6 +13553,7 @@ impl FusedDistinctAggregator {
                 }
             } else {
                 let entry_hashes = dict.entry_hashes();
+                let has_nulls = dict.has_nulls();
                 let mut stage = GlobalDictSwwcStage::new();
                 let mut batch_hashes = 0usize;
                 for idx in 0..flat_len {
@@ -13514,6 +13561,9 @@ impl FusedDistinctAggregator {
                         continue;
                     }
                     let code = u32::try_from(idx).expect("flat dict entry index fits in u32");
+                    if has_nulls && !dict.is_valid(code) {
+                        continue;
+                    }
                     let val_hash = if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied())
                     {
                         h
@@ -13622,6 +13672,7 @@ impl FusedDistinctAggregator {
                     .and_then(|c| c.get_or_build_varbinview(cached, validity, entry_hashes))
                 {
                     dict_stream.try_push_owner_run(dict_id, run, &mut budget)?;
+                    self.full_dict_owner_run_hits = self.full_dict_owner_run_hits.saturating_add(1);
                     self.hashes_computed = self.hashes_computed.saturating_add(precomputed_hashes);
                     dict_cache.mark_full_dict_emitted_vbv(cached);
                     #[cfg(test)]
@@ -14461,7 +14512,7 @@ impl FusedDistinctAggregator {
                         }
                         TypedDistinctStream::Bytes(stream) => {
                             let dict_cache = &mut self.distinct_dict_caches[d_idx];
-                            ingest_global_bytes_distinct(
+                            let visited_rows = ingest_global_bytes_distinct(
                                 col,
                                 num_rows,
                                 dict_cache,
@@ -14471,6 +14522,11 @@ impl FusedDistinctAggregator {
                                 stream,
                                 &mut budget,
                             )?;
+                            if visited_rows > 0 {
+                                self.row_code_visits =
+                                    self.row_code_visits.saturating_add(visited_rows);
+                                self.fallback_hits = self.fallback_hits.saturating_add(1);
+                            }
                         }
                     }
                 }
@@ -19934,7 +19990,7 @@ fn ingest_global_bytes_distinct(
     hasher: &LocalByteHasher,
     stream: &mut DistinctWorkerStream<(), ArenaStr>,
     budget: &mut IngestBudget<'_>,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<usize> {
     macro_rules! ingest_dict_codes {
         ($dict_ref:expr, $codes:expr) => {{
             let dict_ref: DictTileRef<'_> = $dict_ref;
@@ -19948,7 +20004,7 @@ fn ingest_global_bytes_distinct(
                     };
                     dict_cache.dedup_skips = dict_cache.dedup_skips.saturating_add(valid_rows);
                 }
-                return Ok(());
+                return Ok(0);
             }
             let dict_len = dict_ref.len();
             let all_values_valid = dict_ref.all_values_valid();
@@ -20080,7 +20136,7 @@ fn ingest_global_bytes_distinct(
                 }
             }
             stage.try_flush(stream, budget)?;
-            return Ok(());
+            return Ok(num_rows);
         }};
     }
 
@@ -20149,7 +20205,7 @@ fn ingest_global_bytes_distinct(
                 }
             }
             stage.try_flush(stream, budget)?;
-            Ok(())
+            Ok(num_rows)
         }
     }
 }

@@ -127,16 +127,27 @@ impl OwnerRunKey {
     }
 
     /// Derives the key for a cache-resident [`CachedDecodedVarBinView`] using
-    /// its tenant-qualified `DecodedOnPairCache` digest, returning `None` for
-    /// uncached or origin-free dictionaries.
+    /// its tenant-qualified `DecodedOnPairCache` digest (or its pinned
+    /// cache-resident [`RetainedFlatDict`] identity when backed directly by
+    /// `ImmutableFileCache`), returning `None` for uncached or origin-free
+    /// dictionaries.
     #[must_use]
     fn for_varbinview(cached: &CachedDecodedVarBinView) -> Option<Self> {
-        let digest = cached.cache_key_digest()?;
+        if let Some(digest) = cached.cache_key_digest() {
+            return Some(Self {
+                dict_id: OwnerRunDictId::VarBinViewDigest(digest),
+                layout: OwnerRunLayout::VarBinViewBytes,
+                partitions: u16::try_from(OWNER_RUN_PARTITIONS).ok()?,
+                sub_buckets: u16::try_from(OWNER_RUN_SUB_BUCKETS).ok()?,
+            });
+        }
+        let flat = cached.retained_flat_dict()?;
+        let flat_key = Self::for_flat(flat)?;
         Some(Self {
-            dict_id: OwnerRunDictId::VarBinViewDigest(digest),
+            dict_id: flat_key.dict_id,
             layout: OwnerRunLayout::VarBinViewBytes,
-            partitions: u16::try_from(OWNER_RUN_PARTITIONS).ok()?,
-            sub_buckets: u16::try_from(OWNER_RUN_SUB_BUCKETS).ok()?,
+            partitions: flat_key.partitions,
+            sub_buckets: flat_key.sub_buckets,
         })
     }
 }
@@ -923,6 +934,7 @@ impl DictOwnerRunCache {
     /// `LruCache` so its retained hashbrown table is freed immediately,
     /// returning every [`MetadataReservation`] to [`OracleMetadataResources`]
     /// once active borrowers drop.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn clear(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.lru = LruCache::unbounded();

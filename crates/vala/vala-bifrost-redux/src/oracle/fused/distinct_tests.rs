@@ -8731,3 +8731,835 @@ async fn distinct_owner_runs_100m_rows_exact_once_per_dictionary_and_group() {
         );
     }
 }
+
+/// End-to-end real persisted compressed Vortex file test proving that
+/// global `COUNT(DISTINCT s)` reaches `DictOwnerRunCache` through the real
+/// SQL/DataFusion planner (`fuse_vortex_plans` + production
+/// `BifrostStorage` / `ImmutableFileCache` / `DecodedOnPairCache` /
+/// `FrontCodedDictSession`) with zero row-code visits and zero query-arena
+/// byte copies on both cold and warm runs, while filtered, partial, and
+/// unreferenced queries retain exact counted fallback and zero-leak OOM
+/// settlement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_compressed_vortex_global_distinct_reaches_owner_runs_with_zero_row_visits() {
+    use std::any::Any;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use arrow::record_batch::RecordBatch;
+    use datafusion::catalog::Session;
+    use datafusion::datasource::{TableProvider, TableType};
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+    use datafusion::physical_plan::{ExecutionPlan, collect};
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use object_store::ObjectStoreExt as _;
+    use object_store::path::Path as ObjPath;
+    use vortex_datafusion::VortexAccessPlan;
+    use wyrd_spec::DataTenantId;
+
+    use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
+    use crate::oracle::BifrostIcebergStorage;
+    use crate::oracle::exec::{HotFileSource, HotObjects, hot_file_scan};
+    use crate::oracle::fused::distinct_exec::{
+        ARENA_COPIED_BYTES_METRIC, FALLBACK_HITS_METRIC, FULL_DICT_OWNER_RUN_HITS_METRIC,
+        FusedDistinctRidersExec, ROW_CODE_VISITS_METRIC,
+    };
+    use crate::oracle::fused::planner::fuse_vortex_plans;
+    use crate::oracle::vortex_scan::{bind_plan_attempt_context, vortex_source_with_options};
+    use crate::resources::{OracleResources, OracleSessionShape};
+    use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
+    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+
+    /// Recursively sums `metric_name` across every [`FusedDistinctRidersExec`]
+    /// node in `plan`.
+    fn sum_distinct_metric(plan: &Arc<dyn ExecutionPlan>, metric_name: &str) -> usize {
+        let mut total = 0usize;
+        if (plan.as_ref() as &dyn Any).is::<FusedDistinctRidersExec>()
+            && let Some(metrics) = plan.metrics()
+        {
+            total =
+                total.saturating_add(metrics.sum_by_name(metric_name).map_or(0, |v| v.as_usize()));
+        }
+        for child in plan.children() {
+            total = total.saturating_add(sum_distinct_metric(child, metric_name));
+        }
+        total
+    }
+
+    /// Returns `true` if `plan` or any descendant is a
+    /// [`FusedDistinctRidersExec`].
+    fn has_fused_distinct_exec(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        if (plan.as_ref() as &dyn Any).is::<FusedDistinctRidersExec>() {
+            return true;
+        }
+        plan.children().iter().any(|c| has_fused_distinct_exec(c))
+    }
+
+    /// Minimal [`TableProvider`] serving persisted warehouse Vortex files
+    /// through the production [`vortex_source_with_options`] and
+    /// [`hot_file_scan`] seam.
+    #[derive(Debug)]
+    struct PersistedWarehouseTable {
+        /// Logical Arrow schema of the persisted files.
+        schema: SchemaRef,
+        /// Production warehouse owning the object store and caches.
+        warehouse: Arc<BifrostIcebergStorage>,
+        /// Tenant identity used for cache keying and seal validation.
+        tenant: DataTenantId,
+        /// Ordered `(location, size_bytes)` descriptors of persisted files.
+        files: Vec<(String, usize)>,
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for PersistedWarehouseTable {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.schema)
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        /// Reports inexact filter pushdown so DataFusion retains an exact
+        /// post-scan filter while forwarding predicates to the Vortex source.
+        ///
+        /// # Errors
+        ///
+        /// Never returns an error.
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> {
+            Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+        }
+
+        /// Builds a production [`hot_file_scan`] plan (wrapped in a projection
+        /// when `projection` is `Some`) over [`Self::files`].
+        ///
+        /// # Errors
+        ///
+        /// Returns a DataFusion error if constructing the file scan or
+        /// projection plan fails.
+        async fn scan(
+            &self,
+            _state: &dyn Session,
+            projection: Option<&[usize]>,
+            _filters: &[Expr],
+            _limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            let source = vortex_source_with_options(
+                &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
+                self.tenant,
+                &self.schema,
+                true,
+                None,
+            );
+            let hot_files = self
+                .files
+                .iter()
+                .map(|(location, size_bytes)| HotFileSource {
+                    location: location.clone(),
+                    size_bytes: *size_bytes,
+                    row_count: None,
+                    event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
+                })
+                .collect();
+            let plan = hot_file_scan(
+                source,
+                hot_files,
+                &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
+                &self.schema,
+                None,
+                &Arc::new(OracleSessionShape::for_test().config_options()),
+                Some(2),
+            )?;
+            if let Some(indices) = projection {
+                let exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> =
+                    indices
+                        .iter()
+                        .map(|&idx| {
+                            let field = self.schema.field(idx);
+                            (
+                                Arc::new(datafusion::physical_expr::expressions::Column::new(
+                                    field.name(),
+                                    idx,
+                                ))
+                                    as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                                field.name().clone(),
+                            )
+                        })
+                        .collect();
+                return Ok(Arc::new(
+                    datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
+                ));
+            }
+            Ok(plan)
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let oracle = OracleResources::for_test();
+    let managed_bytes = oracle
+        .snapshot()
+        .expect("oracle resource snapshot")
+        .plan
+        .managed_memory_bytes as u64;
+    let policy =
+        BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), managed_bytes, true)
+            .expect("resolve storage policy");
+    let storage = BifrostStorage::new(
+        &wyrd_storage::BackendConfig::Local {
+            root: dir.path().to_path_buf(),
+        },
+        policy,
+    )
+    .expect("create local BifrostStorage")
+    .with_oracle_caches(&oracle.metadata())
+    .expect("wire oracle caches");
+    let warehouse = Arc::new(BifrostIcebergStorage::new(
+        Arc::new(storage),
+        &format!("file://{}", dir.path().display()),
+    ));
+    let tenant = DataTenantId::new(uuid::Uuid::now_v7()).expect("tenant id");
+    let store = Arc::clone(warehouse.storage().objects());
+    let onpair_cache = warehouse
+        .storage()
+        .decoded_onpair_cache()
+        .expect("decoded_onpair_cache must be enabled")
+        .clone();
+    let owner_run_cache = Arc::clone(onpair_cache.owner_run_cache());
+
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+
+    // Write 2 real compressed two-layer Vortex files using the production
+    // `BifrostVortexWriter` (`two_layer_compact: true`) of 80,000 rows each
+    // (160,000 total rows > 65,536-row scan split boundary) with repeated
+    // codes, empty strings "", NULLs, and overlapping vocabularies.
+    let mut expected_all: HashSet<String> = HashSet::new();
+    let mut expected_non_empty: HashSet<String> = HashSet::new();
+    let mut persisted_files: Vec<(String, usize)> = Vec::new();
+    let vocab_a: Vec<String> = std::iter::once(String::new())
+        .chain((0..250).map(|i| format!("search-phrase-shared-{i:04}")))
+        .chain((0..250).map(|i| format!("search-phrase-file0-only-{i:04}")))
+        .collect();
+    let vocab_b: Vec<String> = std::iter::once(String::new())
+        .chain((0..250).map(|i| format!("search-phrase-shared-{i:04}")))
+        .chain((0..250).map(|i| format!("search-phrase-file1-only-{i:04}")))
+        .collect();
+
+    for (file_idx, vocab) in [&vocab_a, &vocab_b].into_iter().enumerate() {
+        let n = 80_000usize;
+        let mut vals: Vec<Option<&str>> = Vec::with_capacity(n);
+        for i in 0..n {
+            if i % 17 == 0 {
+                vals.push(None);
+            } else {
+                // First 5 rows in file 0 reference only vocab[1] so a
+                // partial VortexAccessPlan 0..5 omits 500 unreferenced entries.
+                let s = if file_idx == 0 && i < 5 {
+                    vocab[1].as_str()
+                } else {
+                    vocab[i % vocab.len()].as_str()
+                };
+                expected_all.insert(s.to_owned());
+                if !s.is_empty() {
+                    expected_non_empty.insert(s.to_owned());
+                }
+                vals.push(Some(s));
+            }
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(vals)) as ArrayRef],
+        )
+        .expect("record batch");
+        let loc = format!("{tenant}/hits_distinct_part_{file_idx}.vortex");
+        let mut writer = BifrostVortexWriter::try_new_with_options(
+            Vec::new(),
+            batch.schema_ref(),
+            &loc,
+            VortexWriterOptions {
+                two_layer_compact: true,
+                ..VortexWriterOptions::default()
+            },
+        )
+        .expect("open two-layer BifrostVortexWriter");
+        writer.write(&batch).expect("write batch");
+        let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish vortex file");
+        let size_bytes = raw_bytes.len();
+        let obj_path = ObjPath::from(loc.clone());
+        store
+            .put(&obj_path, bytes::Bytes::from(raw_bytes).into())
+            .await
+            .expect("put compressed vortex");
+        persisted_files.push((loc, size_bytes));
+    }
+
+    let run_sql = |sql: &str, pool_bytes: usize, fuse: bool| {
+        let warehouse = Arc::clone(&warehouse);
+        let schema = Arc::clone(&schema);
+        let files = persisted_files.clone();
+        let sql = sql.to_owned();
+        async move {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build_arc()
+                .expect("runtime");
+            let ctx = SessionContext::new_with_config_rt(
+                SessionConfig::new().with_target_partitions(2),
+                runtime,
+            );
+            ctx.register_table(
+                "t",
+                Arc::new(PersistedWarehouseTable {
+                    schema,
+                    warehouse,
+                    tenant,
+                    files,
+                }),
+            )
+            .expect("register table");
+            let raw_plan = ctx
+                .sql(&sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("physical plan");
+            let plan = if fuse {
+                fuse_vortex_plans(raw_plan)
+            } else {
+                raw_plan
+            };
+            bind_plan_attempt_context(plan.as_ref(), None, Some(Arc::clone(&pool)));
+            let res = collect(Arc::clone(&plan), ctx.task_ctx()).await;
+            (plan, res, pool)
+        }
+    };
+
+    // Reference un-fused DataFusion COUNT(DISTINCT s) for exact parity.
+    let (_, df_all_res, df_pool) =
+        run_sql("SELECT COUNT(DISTINCT s) FROM t", 128 << 20, false).await;
+    let df_all = df_all_res.expect("df unfiltered")[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("i64")
+        .value(0);
+    assert_eq!(df_all, i64::try_from(expected_all.len()).expect("fits"));
+    assert_eq!(df_pool.reserved(), 0);
+
+    // 1. Cold execution through fuse_vortex_plans + shared DecodedOnPairCache.
+    let builds_before_cold = owner_run_cache.owner_run_builds();
+    let (cold_plan, cold_res, cold_pool) =
+        run_sql("SELECT COUNT(DISTINCT s) FROM t", 128 << 20, true).await;
+    assert!(
+        has_fused_distinct_exec(&cold_plan),
+        "query must fuse into FusedDistinctRidersExec"
+    );
+    let cold_batches = cold_res.expect("cold fused execution");
+    let cold_cnt = cold_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("i64")
+        .value(0);
+    assert_eq!(
+        cold_cnt, df_all,
+        "cold COUNT(DISTINCT) parity vs DataFusion"
+    );
+    let cold_owner_hits = sum_distinct_metric(&cold_plan, FULL_DICT_OWNER_RUN_HITS_METRIC);
+    let cold_row_visits = sum_distinct_metric(&cold_plan, ROW_CODE_VISITS_METRIC);
+    let cold_arena_bytes = sum_distinct_metric(&cold_plan, ARENA_COPIED_BYTES_METRIC);
+    let cold_fallbacks = sum_distinct_metric(&cold_plan, FALLBACK_HITS_METRIC);
+    assert!(
+        cold_owner_hits > 0,
+        "cold real compressed Vortex scan must admit full-dict owner runs \
+             (hits={cold_owner_hits}, row_visits={cold_row_visits}, arena_bytes={cold_arena_bytes}, \
+             fallbacks={cold_fallbacks}, builds={}, onpair_stats={:?}, file_cache_stats={:?})",
+        owner_run_cache.owner_run_builds(),
+        onpair_cache.stats(),
+        warehouse
+            .storage()
+            .immutable_file_cache()
+            .map(|c| c.dict_hot_path_stats()),
+    );
+    assert_eq!(
+        cold_row_visits, 0,
+        "cold proven full-dict owner-run scan must visit zero row codes"
+    );
+    assert_eq!(
+        cold_arena_bytes, 0,
+        "cold proven full-dict owner-run scan must copy zero bytes into query arena"
+    );
+    assert_eq!(
+        cold_fallbacks, 0,
+        "cold proven full-dict scan must have zero fallbacks"
+    );
+    assert!(
+        owner_run_cache.owner_run_builds() > builds_before_cold,
+        "cold execution must build cached owner runs"
+    );
+    drop(cold_batches);
+    assert_eq!(cold_pool.reserved(), 0);
+
+    // 2. Second warm execution: owner_run_builds delta == 0, evictions delta == 0,
+    //    row_code_visits == 0, arena_copied_bytes == 0.
+    let builds_before_warm = owner_run_cache.owner_run_builds();
+    let evictions_before_warm = owner_run_cache.owner_run_evictions();
+    let (warm_plan, warm_res, warm_pool) =
+        run_sql("SELECT COUNT(DISTINCT s) FROM t", 128 << 20, true).await;
+    let warm_batches = warm_res.expect("warm fused execution");
+    let warm_cnt = warm_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("i64")
+        .value(0);
+    assert_eq!(
+        warm_cnt, df_all,
+        "warm COUNT(DISTINCT) parity vs DataFusion"
+    );
+    assert_eq!(
+        owner_run_cache.owner_run_builds() - builds_before_warm,
+        0,
+        "warm execution must reuse cached owner runs with zero rebuilds"
+    );
+    assert_eq!(
+        owner_run_cache.owner_run_evictions() - evictions_before_warm,
+        0,
+        "warm execution within capacity must incur zero evictions"
+    );
+    assert!(
+        sum_distinct_metric(&warm_plan, FULL_DICT_OWNER_RUN_HITS_METRIC) > 0,
+        "warm execution must hit full-dict owner runs"
+    );
+    assert_eq!(
+        sum_distinct_metric(&warm_plan, ROW_CODE_VISITS_METRIC),
+        0,
+        "warm execution must visit zero row codes"
+    );
+    assert_eq!(
+        sum_distinct_metric(&warm_plan, ARENA_COPIED_BYTES_METRIC),
+        0,
+        "warm execution must copy zero bytes into query arena"
+    );
+    assert_eq!(
+        sum_distinct_metric(&warm_plan, FALLBACK_HITS_METRIC),
+        0,
+        "warm execution must have zero fallbacks"
+    );
+    drop(warm_batches);
+    assert_eq!(warm_pool.reserved(), 0);
+
+    // 3. Filtered query: must take exact counted fallback with exact parity.
+    let (_, df_filt_res, df_filt_pool) = run_sql(
+        "SELECT COUNT(DISTINCT s) FROM t WHERE s <> ''",
+        128 << 20,
+        false,
+    )
+    .await;
+    let df_filt = df_filt_res.expect("df filtered")[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("i64")
+        .value(0);
+    assert_eq!(
+        df_filt,
+        i64::try_from(expected_non_empty.len()).expect("fits")
+    );
+    assert_eq!(df_filt_pool.reserved(), 0);
+
+    let (filt_plan, filt_res, filt_pool) = run_sql(
+        "SELECT COUNT(DISTINCT s) FROM t WHERE s <> ''",
+        128 << 20,
+        true,
+    )
+    .await;
+    let filt_batches = filt_res.expect("fused filtered execution");
+    let filt_cnt = filt_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("i64")
+        .value(0);
+    assert_eq!(filt_cnt, df_filt, "filtered COUNT(DISTINCT) parity");
+    assert!(
+        sum_distinct_metric(&filt_plan, FALLBACK_HITS_METRIC) > 0,
+        "filtered query must take counted fallback"
+    );
+    assert!(
+        sum_distinct_metric(&filt_plan, ROW_CODE_VISITS_METRIC) > 0,
+        "filtered query must visit row codes on fallback"
+    );
+    assert_eq!(
+        sum_distinct_metric(&filt_plan, FULL_DICT_OWNER_RUN_HITS_METRIC),
+        0,
+        "filtered query must not attach unfiltered full-dict owner runs"
+    );
+    drop(filt_batches);
+    assert_eq!(filt_pool.reserved(), 0);
+
+    // 4. Partial VortexAccessPlan (rows 0..5 of file 0) must deny full-dict
+    //    admission, take counted fallback, and count only the 1 referenced
+    //    non-null value (never the 500 unreferenced dictionary entries).
+    {
+        use datafusion::common::tree_node::{Transformed, TreeNode as _};
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::FileGroup;
+
+        let partial_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 << 20));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&partial_pool))
+            .build_arc()
+            .expect("runtime");
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(2),
+            runtime,
+        );
+        ctx.register_table(
+            "t",
+            Arc::new(PersistedWarehouseTable {
+                schema: Arc::clone(&schema),
+                warehouse: Arc::clone(&warehouse),
+                tenant,
+                files: vec![persisted_files[0].clone()],
+            }),
+        )
+        .expect("register");
+        let raw_plan = ctx
+            .sql("SELECT COUNT(DISTINCT s) FROM t")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = fuse_vortex_plans(raw_plan);
+        let meta0 = store
+            .head(&ObjPath::from(persisted_files[0].0.clone()))
+            .await
+            .expect("head file 0");
+        let mut pf_partial = PartitionedFile::from(meta0);
+        pf_partial
+            .extensions
+            .insert(VortexAccessPlan::default().with_row_range(0..5));
+        let partial_plan = fused
+            .transform_down(|node| {
+                if let Some(exec) =
+                    (node.as_ref() as &dyn Any).downcast_ref::<FusedDistinctRidersExec>()
+                {
+                    let mut spec = (**exec.spec()).clone();
+                    spec.file_scan_config.file_groups =
+                        vec![FileGroup::new(vec![pf_partial.clone()])];
+                    let rebuilt = FusedDistinctRidersExec::from_spec(spec);
+                    return Ok(Transformed::yes(Arc::new(rebuilt)));
+                }
+                Ok(Transformed::no(node))
+            })
+            .expect("rewrite partial plan")
+            .data;
+        bind_plan_attempt_context(partial_plan.as_ref(), None, Some(Arc::clone(&partial_pool)));
+        let partial_batches = collect(Arc::clone(&partial_plan), ctx.task_ctx())
+            .await
+            .expect("execute partial access plan");
+        let partial_cnt = partial_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64")
+            .value(0);
+        assert_eq!(
+            partial_cnt, 1,
+            "partial VortexAccessPlan 0..5 must count only referenced entry, never unreferenced dict entries"
+        );
+        assert!(
+            sum_distinct_metric(&partial_plan, FALLBACK_HITS_METRIC) > 0,
+            "partial VortexAccessPlan must take counted fallback"
+        );
+        assert_eq!(
+            sum_distinct_metric(&partial_plan, FULL_DICT_OWNER_RUN_HITS_METRIC),
+            0,
+            "partial VortexAccessPlan must never admit full-dict owner runs"
+        );
+        drop(partial_batches);
+        assert_eq!(partial_pool.reserved(), 0);
+    }
+
+    // 5. Explicit persisted Vortex denial cases:
+    //    (a) all-NULL codes over a non-empty dictionary value table,
+    //    (b) non-null dictionary value referenced only by invalid/NULL codes,
+    //    (c) dictionary with `all_values_referenced == false` (unreferenced value).
+    //    Each must decline full-dict owner runs, take counted fallback, match
+    //    exact SQL COUNT(DISTINCT), and settle `pool.reserved() == 0`.
+    {
+        use datafusion::datasource::listing::{
+            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+        };
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use url::Url;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::dict::{DictArrayExt as _, DictArraySlotsExt as _};
+        use vortex::array::arrays::{
+            Dict, DictArray, PrimitiveArray, StructArray as VortexStructArray, VarBinArray,
+        };
+        use vortex::array::dtype::{DType, FieldNames, Nullability};
+        use vortex::array::validity::Validity;
+        use vortex::buffer::Buffer;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::io::object_store::ObjectStoreWrite;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex_datafusion::VortexFormat;
+
+        let deny_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let deny_session = crate::oracle::vortex_scan::with_session_decoded_onpair_cache(
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current()),
+            Arc::clone(&onpair_cache),
+        );
+        // Use `FlatLayoutStrategy::default()` directly (no `ConstantStrategy` or
+        // `DictStrategy` re-encoding) so all-NULL codes, null-only-referenced
+        // values, and `all_values_referenced == false` `DictArray`s persist
+        // verbatim on disk.
+        let flat_strategy: Arc<dyn vortex::layout::LayoutStrategy> =
+            Arc::new(FlatLayoutStrategy::default());
+
+        let write_dict_vortex =
+            |prefix: &'static str, dict_arr: vortex::array::ArrayRef, len: usize| {
+                let store = Arc::clone(&deny_store);
+                let session = deny_session.clone();
+                let strategy = Arc::clone(&flat_strategy);
+                async move {
+                    let struct_arr = VortexStructArray::try_new(
+                        FieldNames::from(["s"]),
+                        vec![dict_arr],
+                        len,
+                        Validity::NonNullable,
+                    )
+                    .expect("struct")
+                    .into_array();
+                    let path = ObjPath::from(format!("{prefix}/part-0.vortex"));
+                    let mut writer = ObjectStoreWrite::new(store, &path)
+                        .await
+                        .expect("open deny writer");
+                    session
+                        .write_options()
+                        .with_strategy(strategy)
+                        .write(&mut writer, struct_arr.to_array_stream())
+                        .await
+                        .expect("write deny vortex");
+                    vortex::io::VortexWrite::shutdown(&mut writer)
+                        .await
+                        .expect("shutdown deny writer");
+                }
+            };
+
+        let n_rows = 256usize;
+        // (a) All-NULL codes over a non-empty dictionary value table.
+        {
+            let values = VarBinArray::from_iter(
+                [Some("phantom_a"), Some("phantom_b")],
+                DType::Utf8(Nullability::Nullable),
+            )
+            .into_array();
+            let codes =
+                PrimitiveArray::new(Buffer::from_iter(vec![0u32; n_rows]), Validity::AllInvalid)
+                    .into_array();
+            let dict = DictArray::try_new(codes, values)
+                .expect("all-null dict")
+                .into_array();
+            write_dict_vortex("deny_all_null", dict, n_rows).await;
+        }
+        // (b) Non-null dictionary value referenced ONLY by invalid/NULL codes.
+        {
+            let values = VarBinArray::from_iter(
+                [Some("valid_alpha"), Some("phantom_null_only")],
+                DType::Utf8(Nullability::Nullable),
+            )
+            .into_array();
+            let raw_codes: Vec<u32> = (0..n_rows)
+                .map(|i| u32::try_from(i % 2).expect("u32"))
+                .collect();
+            let validity = Validity::from_iter((0..n_rows).map(|i| i % 2 == 0));
+            let codes = PrimitiveArray::new(Buffer::from_iter(raw_codes), validity).into_array();
+            let dict = DictArray::try_new(codes, values)
+                .expect("null-only-ref dict")
+                .into_array();
+            write_dict_vortex("deny_null_only_ref", dict, n_rows).await;
+        }
+        // (c) Dictionary with `all_values_referenced == false` (unreferenced entry).
+        {
+            let values = VarBinArray::from_iter(
+                [Some("alpha"), Some("beta"), Some("unreferenced_gamma")],
+                DType::Utf8(Nullability::Nullable),
+            )
+            .into_array();
+            let raw_codes: Vec<u32> = (0..n_rows)
+                .map(|i| u32::try_from(i % 2).expect("u32"))
+                .collect();
+            let codes =
+                PrimitiveArray::new(Buffer::from_iter(raw_codes), Validity::AllValid).into_array();
+            let dict = DictArray::try_new(codes, values)
+                .expect("unreferenced dict")
+                .into_array();
+            write_dict_vortex("deny_unreferenced", dict, n_rows).await;
+        }
+
+        for (prefix, expected_count, expected_validity_kind) in [
+            ("deny_all_null", 0i64, "all_invalid"),
+            ("deny_null_only_ref", 1i64, "array"),
+            ("deny_unreferenced", 2i64, "all_valid"),
+        ] {
+            // Reopen the persisted Vortex file and explicitly verify the
+            // on-disk `DictArray` kept its non-empty values, expected codes
+            // validity, and `has_all_values_referenced() == false`.
+            {
+                use datafusion::datasource::listing::PartitionedFile;
+                use futures_util::TryStreamExt as _;
+                use vortex::array::arrays::Struct as VortexStruct;
+                use vortex::array::arrays::struct_::StructArrayExt as _;
+
+                let obj_path = ObjPath::from(format!("{prefix}/part-0.vortex"));
+                let meta = deny_store.head(&obj_path).await.expect("head deny file");
+                let pf = PartitionedFile::from(meta);
+                let opened = crate::oracle::vortex_scan::open_session_vortex_file(
+                    &deny_session,
+                    &deny_store,
+                    &pf,
+                )
+                .await
+                .expect("reopen deny vortex file");
+                let chunks: Vec<vortex::array::ArrayRef> = opened
+                    .scan()
+                    .expect("scan builder")
+                    .into_array_stream()
+                    .expect("array stream")
+                    .try_collect()
+                    .await
+                    .expect("collect deny chunks");
+                assert_eq!(chunks.len(), 1, "{prefix}: expected 1 persisted chunk");
+                let struct_arr = chunks[0]
+                    .as_opt::<VortexStruct>()
+                    .expect("persisted chunk must be StructArray");
+                let dict = struct_arr
+                    .unmasked_field(0)
+                    .as_opt::<Dict>()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{prefix}: persisted column must remain DictArray, got {}",
+                            struct_arr.unmasked_field(0).encoding_id()
+                        )
+                    });
+                assert!(
+                    !dict.values().is_empty(),
+                    "{prefix}: persisted dict must have non-empty values"
+                );
+                assert!(
+                    !dict.has_all_values_referenced(),
+                    "{prefix}: persisted dict must keep has_all_values_referenced() == false"
+                );
+                let codes_validity = dict.codes().validity().expect("codes validity");
+                match expected_validity_kind {
+                    "all_invalid" => assert!(
+                        matches!(codes_validity, Validity::AllInvalid),
+                        "{prefix}: expected Validity::AllInvalid, got {codes_validity:?}"
+                    ),
+                    "array" => assert!(
+                        matches!(codes_validity, Validity::Array(_)),
+                        "{prefix}: expected Validity::Array(_), got {codes_validity:?}"
+                    ),
+                    "all_valid" => assert!(
+                        matches!(codes_validity, Validity::NonNullable | Validity::AllValid),
+                        "{prefix}: expected NonNullable/AllValid, got {codes_validity:?}"
+                    ),
+                    other => panic!("unexpected validity kind {other}"),
+                }
+            }
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build_arc()
+                .expect("deny runtime");
+            runtime.register_object_store(
+                &Url::parse("memory://deny-dict/").expect("url"),
+                Arc::clone(&deny_store),
+            );
+            let ctx = SessionContext::new_with_config_rt(
+                SessionConfig::new().with_target_partitions(2),
+                runtime,
+            );
+            let format = Arc::new(VortexFormat::new(deny_session.clone()));
+            let opts = ListingOptions::new(format).with_file_extension(".vortex");
+            let table_url =
+                ListingTableUrl::parse(format!("memory://deny-dict/{prefix}/")).expect("url");
+            let table = Arc::new(
+                ListingTable::try_new(
+                    ListingTableConfig::new(table_url)
+                        .with_listing_options(opts)
+                        .with_schema(Arc::clone(&schema)),
+                )
+                .expect("deny listing table"),
+            );
+            ctx.register_table("t", table).expect("register deny table");
+            let plan = fuse_vortex_plans(
+                ctx.sql("SELECT COUNT(DISTINCT s) FROM t")
+                    .await
+                    .expect("deny sql")
+                    .create_physical_plan()
+                    .await
+                    .expect("deny plan"),
+            );
+            assert!(has_fused_distinct_exec(&plan), "{prefix}: must fuse");
+            let batches = collect(Arc::clone(&plan), ctx.task_ctx())
+                .await
+                .expect("execute deny plan");
+            let got = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64")
+                .value(0);
+            assert_eq!(
+                got, expected_count,
+                "{prefix}: exact COUNT(DISTINCT) parity"
+            );
+            assert!(
+                sum_distinct_metric(&plan, FALLBACK_HITS_METRIC) > 0,
+                "{prefix}: must take counted fallback"
+            );
+            assert_eq!(
+                sum_distinct_metric(&plan, FULL_DICT_OWNER_RUN_HITS_METRIC),
+                0,
+                "{prefix}: must not admit full-dict owner runs"
+            );
+            drop(batches);
+            assert_eq!(pool.reserved(), 0, "{prefix}: pool must settle to 0");
+        }
+    }
+
+    // 6. Tight-pool OOM on filtered fallback above the 4 KiB worker-init floor
+    //    so worker initialization succeeds and OOM triggers during ingestion /
+    //    merge, returning `ResourcesExhausted` and settling `pool.reserved() == 0`.
+    let (_, oom_res, oom_pool) = run_sql(
+        "SELECT COUNT(DISTINCT s) FROM t WHERE s <> ''",
+        48 * 1024,
+        true,
+    )
+    .await;
+    let err = oom_res.expect_err("48 KiB pool must refuse filtered distinct during ingest/merge");
+    assert!(
+        matches!(err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted under tight pool, got {err:?}"
+    );
+    assert_eq!(
+        oom_pool.reserved(),
+        0,
+        "tight-pool OOM must settle pool.reserved() == 0"
+    );
+}

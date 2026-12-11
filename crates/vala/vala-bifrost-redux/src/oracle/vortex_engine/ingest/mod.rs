@@ -33,10 +33,11 @@ use super::agg_state::{
 };
 use super::german_str::{
     BorrowedDict, GermanStr, HashedGermanStr, STR_NULL_HASH, StrArena, StrOutputDecoder, StrStore,
-    hash_opt_bytes, mix_u128,
+    hash_opt_bytes, mix_u64, mix_u128,
 };
 use super::key_layout::{
-    FixedKeySchema, FixedPlusStrSchema, GroupKey, KeyLayout, RowBytesKeySchema, StrKeySchema,
+    CompactFixed64StrKey, FixedKeySchema, FixedPlusStrSchema, GroupKey, KeyLayout,
+    RowBytesKeySchema, StrKeySchema,
 };
 use super::memory::TrackedReservation;
 use super::unordered_limit::LockedKeys;
@@ -117,7 +118,9 @@ pub(crate) struct SegmentScratchBufs {
     pub(crate) u128_khs: Vec<(u128, u64)>,
     /// Reusable `(HashedGermanStr, hash)` key buffer for `GermanStr`/`RowBytes` segments.
     pub(crate) str_khs: Vec<(HashedGermanStr, u64)>,
-    /// Reusable `((u128, HashedGermanStr), hash)` key buffer for `FixedPlusStr` segments.
+    /// Reusable `(CompactFixed64StrKey, hash)` key buffer for narrow `FixedPlusStr` segments.
+    pub(crate) fixed64_str_khs: Vec<(CompactFixed64StrKey, u64)>,
+    /// Reusable `((u128, HashedGermanStr), hash)` key buffer for wide `FixedPlusStr` segments.
     pub(crate) fixed_str_khs: Vec<((u128, HashedGermanStr), u64)>,
     /// Reusable validity buffer for single-column `NULL` side-accumulator key packing.
     pub(crate) key_valid_buf: Vec<u8>,
@@ -156,6 +159,9 @@ impl SegmentScratchBufs {
             .saturating_add(self.u64_khs.capacity() * size_of::<(u64, u64)>())
             .saturating_add(self.u128_khs.capacity() * size_of::<(u128, u64)>())
             .saturating_add(self.str_khs.capacity() * size_of::<(HashedGermanStr, u64)>())
+            .saturating_add(
+                self.fixed64_str_khs.capacity() * size_of::<(CompactFixed64StrKey, u64)>(),
+            )
             .saturating_add(
                 self.fixed_str_khs.capacity() * size_of::<((u128, HashedGermanStr), u64)>(),
             )
@@ -210,76 +216,165 @@ impl SegmentScratchBufs {
     }
 }
 
-/// Narrow `u64` or wide `u128` lazily-allocated worker state for `FixedPlusStr`'s
-/// empty-string (`""`) split, encoding width in the enum itself rather than a
-/// separate `narrow_empty: bool`.
-pub(crate) enum EmptyStrKeyState {
-    /// Packed fixed key fits in `<= 64` bits (allocated lazily when `""` is seen).
-    U64(Option<Box<WorkerKeyState<u64>>>),
-    /// Packed fixed key requires `65..=128` bits (allocated lazily when `""` is seen).
-    U128(Option<Box<WorkerKeyState<u128>>>),
+/// Narrow 64-bit (24-byte [`CompactFixed64StrKey`] + 8-byte `u64`) or wide
+/// 128-bit (48-byte `(u128, HashedGermanStr)` + 16-byte `u128`) worker-local
+/// `FixedPlusStr` state pairing `main` and lazy `empty_str` in one enum so
+/// lane mismatches are unrepresentable.
+pub(crate) enum FixedPlusStrLane {
+    /// Compact 64-bit fixed-key lane (`total_bits <= 64`).
+    U64 {
+        /// Main 24-byte [`CompactFixed64StrKey`] state for `NULL` and non-empty strings.
+        main: WorkerKeyState<CompactFixed64StrKey>,
+        /// Lazily allocated 8-byte `u64` state for non-null `""` strings.
+        empty_str: Option<Box<WorkerKeyState<u64>>>,
+    },
+    /// Wide 128-bit fixed-key lane (`total_bits > 64`).
+    U128 {
+        /// Main 48-byte `(u128, HashedGermanStr)` state for `NULL` and non-empty strings.
+        main: WorkerKeyState<(u128, HashedGermanStr)>,
+        /// Lazily allocated 16-byte `u128` state for non-null `""` strings.
+        empty_str: Option<Box<WorkerKeyState<u128>>>,
+    },
 }
 
-impl EmptyStrKeyState {
-    /// Creates a lazy empty-string side state for `fixed_schema`.
-    fn new(fixed_schema: &FixedKeySchema) -> Self {
-        if fixed_schema.total_bits <= 64 {
-            Self::U64(None)
+impl FixedPlusStrLane {
+    /// Creates a narrow `U64` or wide `U128` lane matching `schema`.
+    fn new(
+        schema: &FixedPlusStrSchema,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        pool: Option<&Arc<dyn MemoryPool>>,
+    ) -> Self {
+        if schema.is_narrow_fixed() {
+            Self::U64 {
+                main: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
+                empty_str: None,
+            }
         } else {
-            Self::U128(None)
+            Self::U128 {
+                main: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
+                empty_str: None,
+            }
         }
     }
 
-    /// Flushes the L2 pre-aggregation table if initialized.
+    /// Flushes the L2 pre-aggregation tables for both `main` and `empty_str`.
     fn flush_l2_to_parts(&mut self, keep_l2_cap: bool) {
         match self {
-            Self::U64(Some(s)) => s.flush_l2_to_parts(keep_l2_cap),
-            Self::U128(Some(s)) => s.flush_l2_to_parts(keep_l2_cap),
-            Self::U64(None) | Self::U128(None) => {}
+            Self::U64 { main, empty_str } => {
+                main.flush_l2_to_parts(keep_l2_cap);
+                if let Some(s) = empty_str {
+                    s.flush_l2_to_parts(keep_l2_cap);
+                }
+            }
+            Self::U128 { main, empty_str } => {
+                main.flush_l2_to_parts(keep_l2_cap);
+                if let Some(s) = empty_str {
+                    s.flush_l2_to_parts(keep_l2_cap);
+                }
+            }
         }
     }
 
-    /// Estimates heap bytes retained by this empty-string side state.
+    /// Re-decodes any compressed `OnPair` keys in `main` while accounting for
+    /// `empty_str` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if decompression or
+    /// memory reservation fails.
+    fn redecode_compressed(
+        &mut self,
+        ctx: &mut RedecodeCtx<'_, '_>,
+        tracked: &mut TrackedReservation,
+    ) -> DataFusionResult<()> {
+        match self {
+            Self::U64 { main, empty_str } => {
+                let empty_bytes = reconcile_empty_side_bytes(empty_str.as_deref_mut());
+                main.redecode_compressed(ctx, tracked, empty_bytes)
+            }
+            Self::U128 { main, empty_str } => {
+                let empty_bytes = reconcile_empty_side_bytes(empty_str.as_deref_mut());
+                main.redecode_compressed(ctx, tracked, empty_bytes)
+            }
+        }
+    }
+
+    /// Estimates heap bytes retained by both `main` and `empty_str`.
     fn allocated_bytes(&self) -> usize {
         match self {
-            Self::U64(Some(s)) => s.allocated_bytes(),
-            Self::U128(Some(s)) => s.allocated_bytes(),
-            Self::U64(None) | Self::U128(None) => 0,
+            Self::U64 { main, empty_str } => main
+                .allocated_bytes()
+                .saturating_add(empty_str.as_ref().map_or(0, |s| s.allocated_bytes())),
+            Self::U128 { main, empty_str } => main
+                .allocated_bytes()
+                .saturating_add(empty_str.as_ref().map_or(0, |s| s.allocated_bytes())),
         }
     }
 
-    /// Returns transient scatter pre-admission bytes on the empty-string side.
+    /// Returns total transient scatter pre-admission bytes held across both sides.
     fn scatter_preadmit_bytes(&self) -> usize {
         match self {
-            Self::U64(Some(s)) => s.scatter_preadmit_bytes(),
-            Self::U128(Some(s)) => s.scatter_preadmit_bytes(),
-            Self::U64(None) | Self::U128(None) => 0,
+            Self::U64 { main, empty_str } => main
+                .scatter_preadmit_bytes()
+                .saturating_add(empty_str.as_ref().map_or(0, |s| s.scatter_preadmit_bytes())),
+            Self::U128 { main, empty_str } => main
+                .scatter_preadmit_bytes()
+                .saturating_add(empty_str.as_ref().map_or(0, |s| s.scatter_preadmit_bytes())),
         }
     }
 
-    /// Shrinks up to `bytes` from scatter pre-admission on the empty-string side.
+    /// Shrinks up to `bytes` from scatter pre-admission across `main` and `empty_str`.
     fn shrink_scatter_preadmit(&mut self, bytes: usize) -> usize {
         match self {
-            Self::U64(Some(s)) => s.shrink_scatter_preadmit(bytes),
-            Self::U128(Some(s)) => s.shrink_scatter_preadmit(bytes),
-            Self::U64(None) | Self::U128(None) => 0,
+            Self::U64 { main, empty_str } => {
+                let mut released = main.shrink_scatter_preadmit(bytes);
+                if released < bytes
+                    && let Some(s) = empty_str
+                {
+                    released = released.saturating_add(s.shrink_scatter_preadmit(bytes - released));
+                }
+                released
+            }
+            Self::U128 { main, empty_str } => {
+                let mut released = main.shrink_scatter_preadmit(bytes);
+                if released < bytes
+                    && let Some(s) = empty_str
+                {
+                    released = released.saturating_add(s.shrink_scatter_preadmit(bytes - released));
+                }
+                released
+            }
         }
     }
 
-    /// Extracts any non-empty scatter pre-admission reservation from the
-    /// empty-string side into `out`.
+    /// Extracts all non-empty scatter pre-admission reservations into `out`.
     fn take_scatter_reservations(&mut self, out: &mut Vec<TrackedReservation>) {
-        let res = match self {
-            Self::U64(Some(s)) => s.take_scatter_reservation(),
-            Self::U128(Some(s)) => s.take_scatter_reservation(),
-            Self::U64(None) | Self::U128(None) => None,
-        };
-        if let Some(r) = res {
-            out.push(r);
+        match self {
+            Self::U64 { main, empty_str } => {
+                if let Some(r) = main.take_scatter_reservation() {
+                    out.push(r);
+                }
+                if let Some(s) = empty_str
+                    && let Some(r) = s.take_scatter_reservation()
+                {
+                    out.push(r);
+                }
+            }
+            Self::U128 { main, empty_str } => {
+                if let Some(r) = main.take_scatter_reservation() {
+                    out.push(r);
+                }
+                if let Some(s) = empty_str
+                    && let Some(r) = s.take_scatter_reservation()
+                {
+                    out.push(r);
+                }
+            }
         }
     }
 
-    /// Propagates any deferred scatter OOM error from the empty-string side.
+    /// Propagates any deferred scatter OOM error from either side.
     ///
     /// # Errors
     ///
@@ -287,23 +382,50 @@ impl EmptyStrKeyState {
     /// scatter block pre-admission failed.
     fn take_oom_err(&mut self) -> DataFusionResult<()> {
         match self {
-            Self::U64(Some(s)) => s.take_oom_err(),
-            Self::U128(Some(s)) => s.take_oom_err(),
-            Self::U64(None) | Self::U128(None) => Ok(()),
+            Self::U64 { main, empty_str } => {
+                main.take_oom_err()?;
+                if let Some(s) = empty_str {
+                    s.take_oom_err()?;
+                }
+                Ok(())
+            }
+            Self::U128 { main, empty_str } => {
+                main.take_oom_err()?;
+                if let Some(s) = empty_str {
+                    s.take_oom_err()?;
+                }
+                Ok(())
+            }
         }
     }
 }
 
-/// Worker-local state for `FixedPlusStr`, pairing its schema with the main
-/// `(u128, HashedGermanStr)` state and lazy [`EmptyStrKeyState`].
+/// Computes `empty_str` bytes not already covered by `empty_str`'s own scatter
+/// pre-admission reservation, shrinking any over-reserved pre-admission first.
+fn reconcile_empty_side_bytes<K: GroupKey>(empty_str: Option<&mut WorkerKeyState<K>>) -> usize {
+    let Some(s) = empty_str else {
+        return 0;
+    };
+    let empty_alloc = s.allocated_bytes();
+    let empty_pre = s.scatter_preadmit_bytes();
+    let remaining_pre = if empty_pre > empty_alloc {
+        let shrunk = s.shrink_scatter_preadmit(empty_pre - empty_alloc);
+        empty_pre.saturating_sub(shrunk)
+    } else {
+        empty_pre
+    };
+    empty_alloc.saturating_sub(remaining_pre)
+}
+
+/// Worker-local state for `FixedPlusStr`, pairing its schema with the narrow
+/// 64-bit or wide 128-bit [`FixedPlusStrLane`].
 pub(crate) struct FixedPlusStrWorkerState {
     /// Schema describing fixed columns, string column, and output order.
     schema: FixedPlusStrSchema,
-    /// Main `(u128, HashedGermanStr)` state for `NULL` and non-empty strings.
-    pub(crate) main: WorkerKeyState<(u128, HashedGermanStr)>,
-    /// Lazily allocated pure-fixed state for non-null `""` strings.
-    pub(crate) empty_str: EmptyStrKeyState,
-    /// Optional query memory pool passed to lazy [`Self::empty_str`] constructors.
+    /// Narrow 64-bit (`CompactFixed64StrKey` + `u64`) or wide 128-bit
+    /// (`(u128, HashedGermanStr)` + `u128`) worker state.
+    pub(crate) lane: FixedPlusStrLane,
+    /// Optional query memory pool passed to lazy `empty_str` constructors.
     pool: Option<Arc<dyn MemoryPool>>,
 }
 
@@ -312,10 +434,20 @@ impl FixedPlusStrWorkerState {
     /// rows into reusable scratch buffers and driving vectorized
     /// [`WorkerKeyState::ingest_segment_selection`].
     ///
+    /// Pre-admits `main_khs` (`fixed64_str_khs` / `fixed_str_khs`) capacity
+    /// growth (including reallocation overlap) against the live reservation
+    /// before allocating or pushing.
+    ///
     /// # Errors
     ///
-    /// Returns a [`datafusion::error::DataFusionError`] if scatter column
-    /// resolution or dictionary decoding fails.
+    /// Returns a [`datafusion::error::DataFusionError`] if scratch reservation,
+    /// scatter column resolution, or dictionary decoding fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `seg.len > u32::MAX as usize`, if `bufs.str_keys.len() < seg.len`,
+    /// or if the active fixed-key buffer (`bufs.u64_keys` for `U64` or
+    /// `bufs.fixed_keys` for `U128`) is shorter than `seg.len`.
     fn ingest_batched(
         &mut self,
         seg: &DecodedSegment,
@@ -324,71 +456,76 @@ impl FixedPlusStrWorkerState {
         scratch: &mut WorkerScratch<'_>,
         bufs: &mut SegmentScratchBufs,
     ) -> DataFusionResult<()> {
-        let mut main_khs = std::mem::take(&mut bufs.fixed_str_khs);
         let mut main_rows = std::mem::take(&mut bufs.row_indices_a);
         let mut empty_rows = std::mem::take(&mut bufs.row_indices_b);
-        main_khs.clear();
         main_rows.clear();
         empty_rows.clear();
 
-        match &mut self.empty_str {
-            EmptyStrKeyState::U64(es_opt) => {
+        match &mut self.lane {
+            FixedPlusStrLane::U64 { main, empty_str } => {
+                let mut main_khs = std::mem::take(&mut bufs.fixed64_str_khs);
                 let mut empty_khs = std::mem::take(&mut bufs.u64_khs);
                 empty_khs.clear();
-                for r in 0..seg.len {
-                    let fixed = bufs.fixed_keys[r];
-                    let (gs, sh) = bufs.str_keys[r];
-                    let r32 = u32::try_from(r).expect("segment row fits in u32");
-                    if gs.is_empty_non_null() {
-                        let k = u64::from_u128_word(fixed);
-                        empty_khs.push((k, k.hash_fixed()));
-                        empty_rows.push(r32);
-                    } else {
-                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                        main_khs.push(((fixed, HashedGermanStr::new(gs, sh)), h));
-                        main_rows.push(r32);
-                    }
-                }
-                let res = ingest_fixed_plus_str_split(
-                    &mut self.main,
-                    (es_opt, self.pool.as_ref()),
-                    (&main_khs, &main_rows),
-                    (&empty_khs, &empty_rows),
-                    (seg, aggs, scatter_spec),
-                    scratch,
-                    bufs,
-                );
+                let res = main
+                    .try_reserve_scratch_vec(&mut main_khs, seg.len)
+                    .and_then(|()| {
+                        for r in 0..seg.len {
+                            let fixed = bufs.u64_keys[r];
+                            let (gs, sh) = bufs.str_keys[r];
+                            let r32 = u32::try_from(r).expect("segment row fits in u32");
+                            if gs.is_empty_non_null() {
+                                empty_khs.push((fixed, fixed.hash_fixed()));
+                                empty_rows.push(r32);
+                            } else {
+                                main_khs.push(fixed.make_main_key_and_hash(gs, sh));
+                                main_rows.push(r32);
+                            }
+                        }
+                        ingest_fixed_plus_str_split(
+                            main,
+                            (empty_str, self.pool.as_ref()),
+                            (&main_khs, &main_rows),
+                            (&empty_khs, &empty_rows),
+                            (seg, aggs, scatter_spec),
+                            scratch,
+                            bufs,
+                        )
+                    });
                 bufs.u64_khs = empty_khs;
-                bufs.fixed_str_khs = main_khs;
+                bufs.fixed64_str_khs = main_khs;
                 bufs.row_indices_a = main_rows;
                 bufs.row_indices_b = empty_rows;
                 res
             }
-            EmptyStrKeyState::U128(es_opt) => {
+            FixedPlusStrLane::U128 { main, empty_str } => {
+                let mut main_khs = std::mem::take(&mut bufs.fixed_str_khs);
                 let mut empty_khs = std::mem::take(&mut bufs.u128_khs);
                 empty_khs.clear();
-                for r in 0..seg.len {
-                    let fixed = bufs.fixed_keys[r];
-                    let (gs, sh) = bufs.str_keys[r];
-                    let r32 = u32::try_from(r).expect("segment row fits in u32");
-                    if gs.is_empty_non_null() {
-                        empty_khs.push((fixed, fixed.hash_fixed()));
-                        empty_rows.push(r32);
-                    } else {
-                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                        main_khs.push(((fixed, HashedGermanStr::new(gs, sh)), h));
-                        main_rows.push(r32);
-                    }
-                }
-                let res = ingest_fixed_plus_str_split(
-                    &mut self.main,
-                    (es_opt, self.pool.as_ref()),
-                    (&main_khs, &main_rows),
-                    (&empty_khs, &empty_rows),
-                    (seg, aggs, scatter_spec),
-                    scratch,
-                    bufs,
-                );
+                let res = main
+                    .try_reserve_scratch_vec(&mut main_khs, seg.len)
+                    .and_then(|()| {
+                        for r in 0..seg.len {
+                            let fixed = bufs.fixed_keys[r];
+                            let (gs, sh) = bufs.str_keys[r];
+                            let r32 = u32::try_from(r).expect("segment row fits in u32");
+                            if gs.is_empty_non_null() {
+                                empty_khs.push((fixed, fixed.hash_fixed()));
+                                empty_rows.push(r32);
+                            } else {
+                                main_khs.push(fixed.make_main_key_and_hash(gs, sh));
+                                main_rows.push(r32);
+                            }
+                        }
+                        ingest_fixed_plus_str_split(
+                            main,
+                            (empty_str, self.pool.as_ref()),
+                            (&main_khs, &main_rows),
+                            (&empty_khs, &empty_rows),
+                            (seg, aggs, scatter_spec),
+                            scratch,
+                            bufs,
+                        )
+                    });
                 bufs.u128_khs = empty_khs;
                 bufs.fixed_str_khs = main_khs;
                 bufs.row_indices_a = main_rows;
@@ -506,8 +643,7 @@ impl WorkerState {
                 state.flush_l2_to_parts(false);
             }
             Self::FixedPlusStr(fps) => {
-                fps.main.flush_l2_to_parts(false);
-                fps.empty_str.flush_l2_to_parts(false);
+                fps.lane.flush_l2_to_parts(false);
             }
         }
     }
@@ -552,20 +688,7 @@ impl WorkerState {
                 state.redecode_compressed(&mut ctx, tracked, extra)
             }
             Self::RowBytes { state, .. } => state.redecode_compressed(&mut ctx, tracked, 0),
-            Self::FixedPlusStr(fps) => {
-                let empty_alloc = fps.empty_str.allocated_bytes();
-                let empty_pre = fps.empty_str.scatter_preadmit_bytes();
-                let empty_remaining_pre = if empty_pre > empty_alloc {
-                    let shrunk = fps
-                        .empty_str
-                        .shrink_scatter_preadmit(empty_pre - empty_alloc);
-                    empty_pre.saturating_sub(shrunk)
-                } else {
-                    empty_pre
-                };
-                let empty_bytes = empty_alloc.saturating_sub(empty_remaining_pre);
-                fps.main.redecode_compressed(&mut ctx, tracked, empty_bytes)
-            }
+            Self::FixedPlusStr(fps) => fps.lane.redecode_compressed(&mut ctx, tracked),
             Self::Locked(_) => Ok(()),
         }
     }
@@ -629,9 +752,8 @@ impl WorkerState {
                 state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
             },
             KeyLayout::FixedPlusStr(schema) => Self::FixedPlusStr(FixedPlusStrWorkerState {
-                empty_str: EmptyStrKeyState::new(&schema.fixed_schema),
+                lane: FixedPlusStrLane::new(schema, aggs, scatter_spec, pool),
                 schema: schema.clone(),
-                main: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
                 pool: pool.cloned(),
             }),
         }
@@ -647,10 +769,7 @@ impl WorkerState {
             Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => {
                 state.scatter_preadmit_bytes()
             }
-            Self::FixedPlusStr(fps) => fps
-                .main
-                .scatter_preadmit_bytes()
-                .saturating_add(fps.empty_str.scatter_preadmit_bytes()),
+            Self::FixedPlusStr(fps) => fps.lane.scatter_preadmit_bytes(),
         }
     }
 
@@ -694,14 +813,7 @@ impl WorkerState {
             Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => {
                 state.shrink_scatter_preadmit(bytes)
             }
-            Self::FixedPlusStr(fps) => {
-                let mut released = fps.main.shrink_scatter_preadmit(bytes);
-                if released < bytes {
-                    released = released
-                        .saturating_add(fps.empty_str.shrink_scatter_preadmit(bytes - released));
-                }
-                released
-            }
+            Self::FixedPlusStr(fps) => fps.lane.shrink_scatter_preadmit(bytes),
         }
     }
 
@@ -731,10 +843,7 @@ impl WorkerState {
                 }
             }
             Self::FixedPlusStr(fps) => {
-                if let Some(r) = fps.main.take_scatter_reservation() {
-                    out.push(r);
-                }
-                fps.empty_str.take_scatter_reservations(out);
+                fps.lane.take_scatter_reservations(out);
             }
         }
     }
@@ -753,10 +862,7 @@ impl WorkerState {
             Self::FixedU64 { state, .. } => state.take_oom_err(),
             Self::FixedU128 { state, .. } => state.take_oom_err(),
             Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => state.take_oom_err(),
-            Self::FixedPlusStr(fps) => {
-                fps.main.take_oom_err()?;
-                fps.empty_str.take_oom_err()
-            }
+            Self::FixedPlusStr(fps) => fps.lane.take_oom_err(),
         }
     }
 
@@ -777,10 +883,7 @@ impl WorkerState {
                 .allocated_bytes()
                 .saturating_add(pending_dict.allocated_bytes()),
             Self::RowBytes { state, .. } => state.allocated_bytes(),
-            Self::FixedPlusStr(fps) => fps
-                .main
-                .allocated_bytes()
-                .saturating_add(fps.empty_str.allocated_bytes()),
+            Self::FixedPlusStr(fps) => fps.lane.allocated_bytes(),
             Self::Locked(locked) => locked.allocated_bytes(),
         }
     }
@@ -1028,12 +1131,36 @@ impl WorkerState {
                 }
             }
             Self::FixedPlusStr(fps) => {
-                fps.schema.fixed_schema.pack_segment_u128(
-                    seg,
-                    scratch.dict_cache,
-                    scratch.ctx,
-                    &mut bufs.fixed_keys,
-                )?;
+                match &fps.lane {
+                    FixedPlusStrLane::U64 { .. } => {
+                        if !try_pack_u64_keys_direct(
+                            &fps.schema.fixed_schema,
+                            seg,
+                            scratch.ctx,
+                            &mut bufs.u64_keys,
+                        )? {
+                            fps.schema.fixed_schema.pack_segment_u128(
+                                seg,
+                                scratch.dict_cache,
+                                scratch.ctx,
+                                &mut bufs.fixed_keys,
+                            )?;
+                            bufs.u64_keys.clear();
+                            bufs.u64_keys.reserve(bufs.fixed_keys.len());
+                            for &w in &bufs.fixed_keys {
+                                bufs.u64_keys.push(u64::from_u128_word(w));
+                            }
+                        }
+                    }
+                    FixedPlusStrLane::U128 { .. } => {
+                        fps.schema.fixed_schema.pack_segment_u128(
+                            seg,
+                            scratch.dict_cache,
+                            scratch.ctx,
+                            &mut bufs.fixed_keys,
+                        )?;
+                    }
+                }
                 let count_only = scatter_spec.cols.is_empty();
                 // Fast path when string column is a Dict: skip resolving/hashing `""` codes.
                 if let VortexColumn::Dict {
@@ -1055,9 +1182,9 @@ impl WorkerState {
                             offset: off,
                             len: seg.len,
                         };
-                        match &mut fps.empty_str {
-                            EmptyStrKeyState::U64(es_opt) => {
-                                let es = es_opt.get_or_insert_with(|| {
+                        match &mut fps.lane {
+                            FixedPlusStrLane::U64 { main, empty_str } => {
+                                let es = empty_str.get_or_insert_with(|| {
                                     Box::new(WorkerKeyState::new_with_pool(
                                         aggs,
                                         scatter_spec,
@@ -1065,16 +1192,16 @@ impl WorkerState {
                                     ))
                                 });
                                 ingest_fixed_plus_str_dict_count_only(
-                                    &mut fps.main,
+                                    main,
                                     es,
                                     dict_slice,
                                     aggs,
                                     scratch,
-                                    &bufs.fixed_keys,
+                                    &bufs.u64_keys,
                                 )?;
                             }
-                            EmptyStrKeyState::U128(es_opt) => {
-                                let es = es_opt.get_or_insert_with(|| {
+                            FixedPlusStrLane::U128 { main, empty_str } => {
+                                let es = empty_str.get_or_insert_with(|| {
                                     Box::new(WorkerKeyState::new_with_pool(
                                         aggs,
                                         scatter_spec,
@@ -1082,7 +1209,7 @@ impl WorkerState {
                                     ))
                                 });
                                 ingest_fixed_plus_str_dict_count_only(
-                                    &mut fps.main,
+                                    main,
                                     es,
                                     dict_slice,
                                     aggs,
@@ -1182,9 +1309,9 @@ impl WorkerState {
                 )?;
                 bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
                 if count_only {
-                    match &mut fps.empty_str {
-                        EmptyStrKeyState::U64(es_opt) => {
-                            let es = es_opt.get_or_insert_with(|| {
+                    match &mut fps.lane {
+                        FixedPlusStrLane::U64 { main, empty_str } => {
+                            let es = empty_str.get_or_insert_with(|| {
                                 Box::new(WorkerKeyState::new_with_pool(
                                     aggs,
                                     scatter_spec,
@@ -1192,16 +1319,16 @@ impl WorkerState {
                                 ))
                             });
                             ingest_fixed_plus_str_resolved_count_only(
-                                &mut fps.main,
+                                main,
                                 es,
                                 aggs,
                                 scratch,
-                                &bufs.fixed_keys,
+                                &bufs.u64_keys,
                                 &bufs.str_keys,
                             );
                         }
-                        EmptyStrKeyState::U128(es_opt) => {
-                            let es = es_opt.get_or_insert_with(|| {
+                        FixedPlusStrLane::U128 { main, empty_str } => {
+                            let es = empty_str.get_or_insert_with(|| {
                                 Box::new(WorkerKeyState::new_with_pool(
                                     aggs,
                                     scatter_spec,
@@ -1209,7 +1336,7 @@ impl WorkerState {
                                 ))
                             });
                             ingest_fixed_plus_str_resolved_count_only(
-                                &mut fps.main,
+                                main,
                                 es,
                                 aggs,
                                 scratch,
@@ -1414,6 +1541,281 @@ fn sparse_u32_l2_max_entries(aggs: &[AggKind]) -> usize {
         cap >>= 1;
     }
     0
+}
+
+/// Canonicalizes an `f32` value (`-0.0` -> `+0.0`, NaN -> canonical NaN) into
+/// low 32 bits of a `u64` for packed fixed-key hashing and equality.
+#[inline]
+fn canon_f32_bits(v: f32) -> u64 {
+    let bits = if v == 0.0 {
+        0.0f32.to_bits()
+    } else if v.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        v.to_bits()
+    };
+    u64::from(bits)
+}
+
+/// Canonicalizes an `f64` value (`-0.0` -> `+0.0`, NaN -> canonical NaN) into
+/// 64 raw bits for packed fixed-key hashing and equality.
+#[inline]
+fn canon_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Directly packs any `<= 64`-bit [`FixedKeySchema`] (single-column non-null,
+/// single-column nullable, or multi-column nullable/non-null) into `out` without
+/// staging through `pack_segment_u128` + copying whenever every key column is a
+/// [`VortexColumn::Primitive`] or FastLanes [`VortexColumn::PackedPrimitive`].
+///
+/// Returns `Ok(true)` when `out` was populated directly (`out.len() == seg.len`),
+/// or `Ok(false)` to fall back to `pack_segment_u128` for unsupported column
+/// encodings (e.g. `Dict`, `RunEnd`, `Constant`, `ArrowFallback`, or `Boolean`).
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if slicing or FastLanes
+/// chunk unpacking fails.
+///
+/// # Panics
+///
+/// Panics if `schema.total_bits > 64` or if a column's `proj_col` or slice
+/// `[offset..offset + seg.len]` is out of bounds.
+fn try_pack_u64_keys_direct(
+    schema: &FixedKeySchema,
+    seg: &DecodedSegment,
+    ctx: &mut vortex::array::ExecutionCtx,
+    out: &mut Vec<u64>,
+) -> DataFusionResult<bool> {
+    if schema.cols.is_empty() {
+        out.clear();
+        out.resize(seg.len, 0u64);
+        return Ok(true);
+    }
+    if try_extract_u64_keys_direct(schema, seg, ctx, out)? {
+        return Ok(true);
+    }
+    // Verify up front that every column is Primitive/PackedPrimitive with a
+    // directly supported PType so we never leave `out` partially packed.
+    for col in &schema.cols {
+        if matches!(col.data_type, arrow::datatypes::DataType::Boolean) {
+            return Ok(false);
+        }
+        match &seg.columns[col.proj_col] {
+            VortexColumn::Primitive { array, .. } => {
+                if !matches!(
+                    array.ptype(),
+                    vortex::dtype::PType::I8
+                        | vortex::dtype::PType::U8
+                        | vortex::dtype::PType::I16
+                        | vortex::dtype::PType::U16
+                        | vortex::dtype::PType::I32
+                        | vortex::dtype::PType::U32
+                        | vortex::dtype::PType::I64
+                        | vortex::dtype::PType::U64
+                        | vortex::dtype::PType::F32
+                        | vortex::dtype::PType::F64
+                ) {
+                    return Ok(false);
+                }
+            }
+            VortexColumn::PackedPrimitive { array, .. } => {
+                if !matches!(
+                    array.dtype(),
+                    vortex::dtype::DType::Primitive(
+                        vortex::dtype::PType::I8
+                            | vortex::dtype::PType::U8
+                            | vortex::dtype::PType::I16
+                            | vortex::dtype::PType::U16
+                            | vortex::dtype::PType::I32
+                            | vortex::dtype::PType::U32
+                            | vortex::dtype::PType::I64
+                            | vortex::dtype::PType::U64,
+                        _
+                    )
+                ) {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+
+    out.clear();
+    out.resize(seg.len, 0u64);
+    for (col_idx, col) in schema.cols.iter().enumerate() {
+        let is_first = col_idx == 0;
+        let mask = if col.bit_width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << col.bit_width) - 1
+        };
+        let null_mask = col.null_bit.map_or(0u64, |nb| 1u64 << nb);
+        let shift = col.bit_offset;
+
+        match &seg.columns[col.proj_col] {
+            VortexColumn::Primitive {
+                array,
+                validity,
+                offset,
+                ..
+            } => {
+                let off = *offset;
+                let end = off + seg.len;
+                macro_rules! pack_prim_u64 {
+                    ($ty:ty, $to_bits:expr) => {{
+                        let vals = &array.as_slice::<$ty>()[off..end];
+                        if validity.all_true() {
+                            if is_first {
+                                for (dst, &v) in out.iter_mut().zip(vals.iter()) {
+                                    *dst = null_mask | ((($to_bits)(v) & mask) << shift);
+                                }
+                            } else {
+                                for (dst, &v) in out.iter_mut().zip(vals.iter()) {
+                                    *dst |= null_mask | ((($to_bits)(v) & mask) << shift);
+                                }
+                            }
+                        } else if is_first {
+                            for (r, (dst, &v)) in out.iter_mut().zip(vals.iter()).enumerate() {
+                                *dst = if validity.value(off + r) {
+                                    null_mask | ((($to_bits)(v) & mask) << shift)
+                                } else {
+                                    0
+                                };
+                            }
+                        } else {
+                            for (r, (dst, &v)) in out.iter_mut().zip(vals.iter()).enumerate() {
+                                if validity.value(off + r) {
+                                    *dst |= null_mask | ((($to_bits)(v) & mask) << shift);
+                                }
+                            }
+                        }
+                    }};
+                }
+                match array.ptype() {
+                    vortex::dtype::PType::I8 => {
+                        pack_prim_u64!(i8, |v: i8| u64::from(v.cast_unsigned()));
+                    }
+                    vortex::dtype::PType::U8 => pack_prim_u64!(u8, u64::from),
+                    vortex::dtype::PType::I16 => {
+                        pack_prim_u64!(i16, |v: i16| u64::from(v.cast_unsigned()));
+                    }
+                    vortex::dtype::PType::U16 => pack_prim_u64!(u16, u64::from),
+                    vortex::dtype::PType::I32 => {
+                        pack_prim_u64!(i32, |v: i32| u64::from(v.cast_unsigned()));
+                    }
+                    vortex::dtype::PType::U32 => pack_prim_u64!(u32, u64::from),
+                    vortex::dtype::PType::I64 => pack_prim_u64!(i64, i64::cast_unsigned),
+                    vortex::dtype::PType::U64 => pack_prim_u64!(u64, |v: u64| v),
+                    vortex::dtype::PType::F32 => pack_prim_u64!(f32, canon_f32_bits),
+                    vortex::dtype::PType::F64 => pack_prim_u64!(f64, canon_f64_bits),
+                    vortex::dtype::PType::F16 => return Ok(false),
+                }
+            }
+            VortexColumn::PackedPrimitive {
+                array,
+                validity,
+                offset,
+                ..
+            } => {
+                let off = *offset;
+                let sliced = if off == 0 && seg.len == array.len() {
+                    array.clone()
+                } else {
+                    array
+                        .slice(off..off + seg.len)
+                        .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
+                };
+                macro_rules! pack_fl_u64 {
+                    ($ty:ty, $to_bits:expr) => {{
+                        let mut scratch =
+                            [<$ty>::default(); vortex::encodings::fastlanes::FL_CHUNK_SIZE];
+                        let mut row = 0usize;
+                        let all_true = validity.all_true();
+                        let handled = vortex::encodings::fastlanes::unpack_primitive_chunks(
+                            &sliced,
+                            &mut scratch,
+                            ctx,
+                            |chunk| {
+                                if all_true {
+                                    if is_first {
+                                        for &v in chunk {
+                                            out[row] =
+                                                null_mask | ((($to_bits)(v) & mask) << shift);
+                                            row += 1;
+                                        }
+                                    } else {
+                                        for &v in chunk {
+                                            out[row] |=
+                                                null_mask | ((($to_bits)(v) & mask) << shift);
+                                            row += 1;
+                                        }
+                                    }
+                                } else if is_first {
+                                    for &v in chunk {
+                                        out[row] = if validity.value(off + row) {
+                                            null_mask | ((($to_bits)(v) & mask) << shift)
+                                        } else {
+                                            0
+                                        };
+                                        row += 1;
+                                    }
+                                } else {
+                                    for &v in chunk {
+                                        if validity.value(off + row) {
+                                            out[row] |=
+                                                null_mask | ((($to_bits)(v) & mask) << shift);
+                                        }
+                                        row += 1;
+                                    }
+                                }
+                            },
+                        )
+                        .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+                        if !handled {
+                            return Ok(false);
+                        }
+                    }};
+                }
+                match sliced.dtype() {
+                    vortex::dtype::DType::Primitive(vortex::dtype::PType::I8, _) => {
+                        pack_fl_u64!(i8, |v: i8| u64::from(v.cast_unsigned()));
+                    }
+                    vortex::dtype::DType::Primitive(vortex::dtype::PType::U8, _) => {
+                        pack_fl_u64!(u8, u64::from);
+                    }
+                    vortex::dtype::DType::Primitive(vortex::dtype::PType::I16, _) => {
+                        pack_fl_u64!(i16, |v: i16| u64::from(v.cast_unsigned()));
+                    }
+                    vortex::dtype::DType::Primitive(vortex::dtype::PType::U16, _) => {
+                        pack_fl_u64!(u16, u64::from);
+                    }
+                    vortex::dtype::DType::Primitive(vortex::dtype::PType::I32, _) => {
+                        pack_fl_u64!(i32, |v: i32| u64::from(v.cast_unsigned()));
+                    }
+                    vortex::dtype::DType::Primitive(vortex::dtype::PType::U32, _) => {
+                        pack_fl_u64!(u32, u64::from);
+                    }
+                    vortex::dtype::DType::Primitive(vortex::dtype::PType::I64, _) => {
+                        pack_fl_u64!(i64, i64::cast_unsigned);
+                    }
+                    vortex::dtype::DType::Primitive(vortex::dtype::PType::U64, _) => {
+                        pack_fl_u64!(u64, |v: u64| v);
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// Attempts zero-copy extraction of single-column non-null integer `u64` keys
@@ -1932,6 +2334,69 @@ type EmptySideSlot<'a, E> = (
     Option<&'a Arc<dyn MemoryPool>>,
 );
 
+/// Fixed-width key word and paired `FixedPlusStr` main-lane [`GroupKey`]
+/// unifying narrow 64-bit ([`CompactFixed64StrKey`], 24 B) and wide 128-bit
+/// (`(u128, HashedGermanStr)`, 48 B) execution without duplicating ingest loops.
+trait FixedPlusStrWord: FixedIntKey {
+    /// Main-lane [`GroupKey`] for non-empty and `NULL` strings.
+    type MainKey: GroupKey;
+
+    /// Combines a packed fixed key word with `(gs, str_hash)` into
+    /// `(main_key, combined_hash)`.
+    fn make_main_key_and_hash(self, gs: GermanStr, str_hash: u64) -> (Self::MainKey, u64);
+
+    /// Builds a [`Self::MainKey`] from `self` and `(gs, str_hash)` without
+    /// mixing the combined hash (used for consecutive-run equality checks).
+    fn make_main_key(self, gs: GermanStr, str_hash: u64) -> Self::MainKey;
+
+    /// Computes the combined 64-bit hash for `(self, str_hash)`.
+    fn hash_main(self, str_hash: u64) -> u64;
+}
+
+impl FixedPlusStrWord for u64 {
+    type MainKey = CompactFixed64StrKey;
+
+    #[inline]
+    fn make_main_key_and_hash(self, gs: GermanStr, str_hash: u64) -> (Self::MainKey, u64) {
+        (
+            CompactFixed64StrKey::new(self, gs),
+            self.hash_main(str_hash),
+        )
+    }
+
+    #[inline]
+    fn make_main_key(self, gs: GermanStr, _str_hash: u64) -> Self::MainKey {
+        CompactFixed64StrKey::new(self, gs)
+    }
+
+    #[inline]
+    fn hash_main(self, str_hash: u64) -> u64 {
+        mix_u64(self) ^ str_hash.rotate_left(17)
+    }
+}
+
+impl FixedPlusStrWord for u128 {
+    type MainKey = (u128, HashedGermanStr);
+
+    #[inline]
+    fn make_main_key_and_hash(self, gs: GermanStr, str_hash: u64) -> (Self::MainKey, u64) {
+        (
+            (self, HashedGermanStr::new(gs, str_hash)),
+            self.hash_main(str_hash),
+        )
+    }
+
+    #[inline]
+    fn make_main_key(self, gs: GermanStr, str_hash: u64) -> Self::MainKey {
+        (self, HashedGermanStr::new(gs, str_hash))
+    }
+
+    #[inline]
+    fn hash_main(self, str_hash: u64) -> u64 {
+        mix_u128(self) ^ str_hash.rotate_left(17)
+    }
+}
+
 /// Shared split ingestion for `FixedPlusStr` driving both the `main` state and
 /// the lazily-initialized narrow (`u64`) or wide (`u128`) empty-string state
 /// from a single [`ResolvedSegment`].
@@ -1940,11 +2405,17 @@ type EmptySideSlot<'a, E> = (
 ///
 /// Returns a [`datafusion::error::DataFusionError`] if scatter column
 /// resolution or dictionary decoding fails.
-fn ingest_fixed_plus_str_split<E: FixedIntKey>(
-    main: &mut WorkerKeyState<(u128, HashedGermanStr)>,
-    empty_side: EmptySideSlot<'_, E>,
-    main_split: KeyHashSplit<'_, (u128, HashedGermanStr)>,
-    empty_split: KeyHashSplit<'_, E>,
+///
+/// # Panics
+///
+/// Panics if `main_split.0.len() != main_split.1.len()`, if
+/// `empty_split.0.len() != empty_split.1.len()`, or if any selected row index
+/// is out of bounds for `plan.0` (`seg.len`).
+fn ingest_fixed_plus_str_split<W: FixedPlusStrWord>(
+    main: &mut WorkerKeyState<W::MainKey>,
+    empty_side: EmptySideSlot<'_, W>,
+    main_split: KeyHashSplit<'_, W::MainKey>,
+    empty_split: KeyHashSplit<'_, W>,
     plan: (&DecodedSegment, &[AggKind], &ScatterSpec),
     scratch: &mut WorkerScratch<'_>,
     bufs: &mut SegmentScratchBufs,
@@ -1991,7 +2462,8 @@ struct DictSlice<'a> {
 }
 
 /// Fused single-pass `FixedPlusStr` `COUNT(*)` Dict ingestion generic over
-/// `EmptyStrKeyState`'s narrow `u64` or wide `u128` key type, hoisting both
+/// narrow 64-bit ([`CompactFixed64StrKey`] / `u64`) or wide 128-bit
+/// (`(u128, HashedGermanStr)` / `u128`) key lanes, hoisting both
 /// `scattered_mode` and [`super::vector::CachedStrDict::fast_empty_str_code`]
 /// outside [`visit_dict_codes`].
 ///
@@ -1999,13 +2471,19 @@ struct DictSlice<'a> {
 ///
 /// Returns a [`datafusion::error::DataFusionError`] if dictionary decoding or
 /// FastLanes code unpacking fails.
-fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
-    main: &mut WorkerKeyState<(u128, HashedGermanStr)>,
-    es: &mut WorkerKeyState<E>,
+///
+/// # Panics
+///
+/// Panics if `fixed_keys.len() < dict.len`, if any decoded dictionary code is
+/// out of bounds for the resolved dictionary, or if `dict.offset + dict.len`
+/// exceeds `dict.codes_validity.len()`.
+fn ingest_fixed_plus_str_dict_count_only<W: FixedPlusStrWord>(
+    main: &mut WorkerKeyState<W::MainKey>,
+    es: &mut WorkerKeyState<W>,
     dict: DictSlice<'_>,
     aggs: &[AggKind],
     scratch: &mut WorkerScratch<'_>,
-    fixed_keys: &[u128],
+    fixed_keys: &[W],
 ) -> DataFusionResult<()> {
     if let Some(retained) = extract_retained_flat_dict_any(dict.values)
         && let Some(entry_hashes) = retained.entry_hashes()
@@ -2035,14 +2513,14 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
     let off = dict.offset;
     if main.is_scattered() && es.is_scattered() {
         let store = StrStore::single(local_dicts, arena.as_slice());
-        let mut main_stage = IngestSwwcRunStage::<(u128, HashedGermanStr)>::new();
-        let mut es_stage = IngestSwwcRunStage::<E>::new();
-        let mut main_prev: Option<((u128, HashedGermanStr), u64)> = None;
+        let mut main_stage = IngestSwwcRunStage::<W::MainKey>::new();
+        let mut es_stage = IngestSwwcRunStage::<W>::new();
+        let mut main_prev: Option<(W::MainKey, u64)> = None;
         let mut main_run: u16 = 0;
-        let mut es_prev: Option<E> = None;
+        let mut es_prev: Option<W> = None;
         let mut es_run: u16 = 0;
 
-        let mut push_es = |ek: E| {
+        let mut push_es = |ek: W| {
             if es_prev == Some(ek) && es_run < u16::MAX {
                 es_run += 1;
             } else {
@@ -2053,8 +2531,8 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
                 es_run = 1;
             }
         };
-        let mut push_main = |fixed: u128, gs: GermanStr, sh: u64| {
-            let key = (fixed, HashedGermanStr::new(gs, sh));
+        let mut push_main = |fixed: W, gs: GermanStr, sh: u64| {
+            let key = fixed.make_main_key(gs, sh);
             if let Some((prev_k, _)) = main_prev
                 && prev_k.eq_key(key, &store)
                 && main_run < u16::MAX
@@ -2064,8 +2542,7 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
                 if let Some((prev_k, prev_h)) = main_prev {
                     main_stage.push_run(prev_k, prev_h, main_run, main);
                 }
-                let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                main_prev = Some((key, h));
+                main_prev = Some((key, fixed.hash_main(sh)));
                 main_run = 1;
             }
         };
@@ -2075,7 +2552,7 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
                 visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
                     let fixed = fixed_keys[r];
                     if code == empty_code {
-                        push_es(E::from_u128_word(fixed));
+                        push_es(fixed);
                     } else {
                         let (gs, sh) = cached.resolve(code, hasher);
                         push_main(fixed, gs, sh);
@@ -2085,7 +2562,7 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
                 visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
                     let fixed = fixed_keys[r];
                     if cached.is_empty_str_code(code) {
-                        push_es(E::from_u128_word(fixed));
+                        push_es(fixed);
                     } else {
                         let (gs, sh) = cached.resolve(code, hasher);
                         push_main(fixed, gs, sh);
@@ -2097,7 +2574,7 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
                 let fixed = fixed_keys[r];
                 if dict.codes_validity.value(off + r) {
                     if cached.is_empty_str_code(code) {
-                        push_es(E::from_u128_word(fixed));
+                        push_es(fixed);
                     } else {
                         let (gs, sh) = cached.resolve(code, hasher);
                         push_main(fixed, gs, sh);
@@ -2120,36 +2597,22 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
             visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
                 let fixed = fixed_keys[r];
                 if code == empty_code {
-                    let ek = E::from_u128_word(fixed);
-                    es.ingest_count_only_row(ek, ek.hash_fixed(), aggs, local_dicts, arena);
+                    es.ingest_count_only_row(fixed, fixed.hash_fixed(), aggs, local_dicts, arena);
                 } else {
                     let (gs, sh) = cached.resolve(code, hasher);
-                    let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                    main.ingest_count_only_row(
-                        (fixed, HashedGermanStr::new(gs, sh)),
-                        h,
-                        aggs,
-                        local_dicts,
-                        arena,
-                    );
+                    let (key, h) = fixed.make_main_key_and_hash(gs, sh);
+                    main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
                 }
             })?;
         } else {
             visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
                 let fixed = fixed_keys[r];
                 if cached.is_empty_str_code(code) {
-                    let ek = E::from_u128_word(fixed);
-                    es.ingest_count_only_row(ek, ek.hash_fixed(), aggs, local_dicts, arena);
+                    es.ingest_count_only_row(fixed, fixed.hash_fixed(), aggs, local_dicts, arena);
                 } else {
                     let (gs, sh) = cached.resolve(code, hasher);
-                    let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                    main.ingest_count_only_row(
-                        (fixed, HashedGermanStr::new(gs, sh)),
-                        h,
-                        aggs,
-                        local_dicts,
-                        arena,
-                    );
+                    let (key, h) = fixed.make_main_key_and_hash(gs, sh);
+                    main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
                 }
             })?;
         }
@@ -2158,28 +2621,15 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
             let fixed = fixed_keys[r];
             if dict.codes_validity.value(off + r) {
                 if cached.is_empty_str_code(code) {
-                    let ek = E::from_u128_word(fixed);
-                    es.ingest_count_only_row(ek, ek.hash_fixed(), aggs, local_dicts, arena);
+                    es.ingest_count_only_row(fixed, fixed.hash_fixed(), aggs, local_dicts, arena);
                 } else {
                     let (gs, sh) = cached.resolve(code, hasher);
-                    let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                    main.ingest_count_only_row(
-                        (fixed, HashedGermanStr::new(gs, sh)),
-                        h,
-                        aggs,
-                        local_dicts,
-                        arena,
-                    );
+                    let (key, h) = fixed.make_main_key_and_hash(gs, sh);
+                    main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
                 }
             } else {
-                let h = mix_u128(fixed) ^ null_hash.rotate_left(17);
-                main.ingest_count_only_row(
-                    (fixed, HashedGermanStr::new(GermanStr::NULL, null_hash)),
-                    h,
-                    aggs,
-                    local_dicts,
-                    arena,
-                );
+                let (key, h) = fixed.make_main_key_and_hash(GermanStr::NULL, null_hash);
+                main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
             }
         })?;
     }
@@ -2202,14 +2652,14 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
 ///
 /// Panics if a decoded dictionary code exceeds `u32::MAX` or `entry_hashes`
 /// bounds, or if `fixed_keys.len() < dict.len`.
-fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
-    main: &mut WorkerKeyState<(u128, HashedGermanStr)>,
-    es: &mut WorkerKeyState<E>,
+fn ingest_fixed_plus_str_flat_dict_count_only<W: FixedPlusStrWord>(
+    main: &mut WorkerKeyState<W::MainKey>,
+    es: &mut WorkerKeyState<W>,
     dict: DictSlice<'_>,
     flat_dict: (&crate::storage::file_cache::RetainedFlatDict, &[u64]),
     aggs: &[AggKind],
     scratch: &mut WorkerScratch<'_>,
-    fixed_keys: &[u128],
+    fixed_keys: &[W],
 ) -> DataFusionResult<()> {
     const NULL_CODE_SENTINEL: u64 = u64::MAX;
 
@@ -2256,14 +2706,14 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
     }
 
     if main.is_scattered() && es.is_scattered() {
-        let mut main_stage = IngestSwwcRunStage::<(u128, HashedGermanStr)>::new();
-        let mut es_stage = IngestSwwcRunStage::<E>::new();
-        let mut main_prev: Option<((u128, HashedGermanStr), u64)> = None;
+        let mut main_stage = IngestSwwcRunStage::<W::MainKey>::new();
+        let mut es_stage = IngestSwwcRunStage::<W>::new();
+        let mut main_prev: Option<(W::MainKey, u64)> = None;
         let mut main_run: u16 = 0;
-        let mut es_prev: Option<E> = None;
+        let mut es_prev: Option<W> = None;
         let mut es_run: u16 = 0;
 
-        let mut push_es = |ek: E| {
+        let mut push_es = |ek: W| {
             if es_prev == Some(ek) && es_run < u16::MAX {
                 es_run += 1;
             } else {
@@ -2274,8 +2724,8 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
                 es_run = 1;
             }
         };
-        let mut push_main = |fixed: u128, gs: GermanStr, sh: u64| {
-            let key = (fixed, HashedGermanStr::new(gs, sh));
+        let mut push_main = |fixed: W, gs: GermanStr, sh: u64| {
+            let key = fixed.make_main_key(gs, sh);
             if let Some((prev_k, _)) = main_prev
                 && prev_k.eq_key(key, &store)
                 && main_run < u16::MAX
@@ -2285,8 +2735,7 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
                 if let Some((prev_k, prev_h)) = main_prev {
                     main_stage.push_run(prev_k, prev_h, main_run, main);
                 }
-                let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                main_prev = Some((key, h));
+                main_prev = Some((key, fixed.hash_main(sh)));
                 main_run = 1;
             }
         };
@@ -2296,7 +2745,7 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
                 let fixed = fixed_keys[r];
                 resolve_dict_code!(code);
                 if cached_is_empty {
-                    push_es(E::from_u128_word(fixed));
+                    push_es(fixed);
                 } else {
                     push_main(fixed, cached_gs, cached_sh);
                 }
@@ -2307,7 +2756,7 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
                 if dict.codes_validity.value(off + r) {
                     resolve_dict_code!(code);
                     if cached_is_empty {
-                        push_es(E::from_u128_word(fixed));
+                        push_es(fixed);
                     } else {
                         push_main(fixed, cached_gs, cached_sh);
                     }
@@ -2325,12 +2774,12 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
         main_stage.flush(main);
         es_stage.flush(es);
     } else {
-        let mut main_prev: Option<((u128, HashedGermanStr), u64)> = None;
+        let mut main_prev: Option<(W::MainKey, u64)> = None;
         let mut main_run: u64 = 0;
-        let mut es_prev: Option<E> = None;
+        let mut es_prev: Option<W> = None;
         let mut es_run: u64 = 0;
 
-        let mut push_es = |ek: E| {
+        let mut push_es = |ek: W| {
             if es_prev == Some(ek) {
                 es_run += 1;
             } else {
@@ -2348,8 +2797,8 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
                 es_run = 1;
             }
         };
-        let mut push_main = |fixed: u128, gs: GermanStr, sh: u64| {
-            let key = (fixed, HashedGermanStr::new(gs, sh));
+        let mut push_main = |fixed: W, gs: GermanStr, sh: u64| {
+            let key = fixed.make_main_key(gs, sh);
             if let Some((prev_k, _)) = main_prev
                 && prev_k.eq_key(key, &store)
             {
@@ -2358,8 +2807,7 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
                 if let Some((prev_k, prev_h)) = main_prev {
                     main.ingest_count_only_run(prev_k, prev_h, main_run, aggs, local_dicts, arena);
                 }
-                let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                main_prev = Some((key, h));
+                main_prev = Some((key, fixed.hash_main(sh)));
                 main_run = 1;
             }
         };
@@ -2369,7 +2817,7 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
                 let fixed = fixed_keys[r];
                 resolve_dict_code!(code);
                 if cached_is_empty {
-                    push_es(E::from_u128_word(fixed));
+                    push_es(fixed);
                 } else {
                     push_main(fixed, cached_gs, cached_sh);
                 }
@@ -2380,7 +2828,7 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
                 if dict.codes_validity.value(off + r) {
                     resolve_dict_code!(code);
                     if cached_is_empty {
-                        push_es(E::from_u128_word(fixed));
+                        push_es(fixed);
                     } else {
                         push_main(fixed, cached_gs, cached_sh);
                     }
@@ -2407,38 +2855,41 @@ fn ingest_fixed_plus_str_flat_dict_count_only<E: FixedIntKey>(
 }
 
 /// Direct single-pass `FixedPlusStr` `COUNT(*)` ingestion over pre-resolved
-/// `(fixed_keys, str_keys)` generic over `u64` / `u128` empty-string side state.
-fn ingest_fixed_plus_str_resolved_count_only<E: FixedIntKey>(
-    main: &mut WorkerKeyState<(u128, HashedGermanStr)>,
-    es: &mut WorkerKeyState<E>,
+/// `(fixed_keys, str_keys)` generic over narrow 64-bit / wide 128-bit lanes.
+///
+/// # Panics
+///
+/// Panics if internal partition-index or L2 slot-index invariants are violated.
+fn ingest_fixed_plus_str_resolved_count_only<W: FixedPlusStrWord>(
+    main: &mut WorkerKeyState<W::MainKey>,
+    es: &mut WorkerKeyState<W>,
     aggs: &[AggKind],
     scratch: &WorkerScratch<'_>,
-    fixed_keys: &[u128],
+    fixed_keys: &[W],
     str_keys: &[(GermanStr, u64)],
 ) {
     if main.is_scattered() && es.is_scattered() {
         let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-        let mut main_stage = IngestSwwcRunStage::<(u128, HashedGermanStr)>::new();
-        let mut es_stage = IngestSwwcRunStage::<E>::new();
-        let mut main_prev: Option<((u128, HashedGermanStr), u64)> = None;
+        let mut main_stage = IngestSwwcRunStage::<W::MainKey>::new();
+        let mut es_stage = IngestSwwcRunStage::<W>::new();
+        let mut main_prev: Option<(W::MainKey, u64)> = None;
         let mut main_run: u16 = 0;
-        let mut es_prev: Option<E> = None;
+        let mut es_prev: Option<W> = None;
         let mut es_run: u16 = 0;
 
         for (&fixed, &(gs, sh)) in fixed_keys.iter().zip(str_keys.iter()) {
             if gs.is_empty_non_null() {
-                let ek = E::from_u128_word(fixed);
-                if es_prev == Some(ek) && es_run < u16::MAX {
+                if es_prev == Some(fixed) && es_run < u16::MAX {
                     es_run += 1;
                 } else {
                     if let Some(prev_ek) = es_prev {
                         es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
                     }
-                    es_prev = Some(ek);
+                    es_prev = Some(fixed);
                     es_run = 1;
                 }
             } else {
-                let key = (fixed, HashedGermanStr::new(gs, sh));
+                let key = fixed.make_main_key(gs, sh);
                 if let Some((prev_k, _)) = main_prev
                     && prev_k.eq_key(key, &store)
                     && main_run < u16::MAX
@@ -2448,8 +2899,7 @@ fn ingest_fixed_plus_str_resolved_count_only<E: FixedIntKey>(
                     if let Some((prev_k, prev_h)) = main_prev {
                         main_stage.push_run(prev_k, prev_h, main_run, main);
                     }
-                    let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                    main_prev = Some((key, h));
+                    main_prev = Some((key, fixed.hash_main(sh)));
                     main_run = 1;
                 }
             }
@@ -2465,23 +2915,16 @@ fn ingest_fixed_plus_str_resolved_count_only<E: FixedIntKey>(
     } else {
         for (&fixed, &(gs, sh)) in fixed_keys.iter().zip(str_keys.iter()) {
             if gs.is_empty_non_null() {
-                let ek = E::from_u128_word(fixed);
                 es.ingest_count_only_row(
-                    ek,
-                    ek.hash_fixed(),
+                    fixed,
+                    fixed.hash_fixed(),
                     aggs,
                     scratch.local_dicts,
                     scratch.arena,
                 );
             } else {
-                let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                main.ingest_count_only_row(
-                    (fixed, HashedGermanStr::new(gs, sh)),
-                    h,
-                    aggs,
-                    scratch.local_dicts,
-                    scratch.arena,
-                );
+                let (key, h) = fixed.make_main_key_and_hash(gs, sh);
+                main.ingest_count_only_row(key, h, aggs, scratch.local_dicts, scratch.arena);
             }
         }
     }
@@ -3169,6 +3612,649 @@ mod tests {
             oom_ctx.runtime_env().memory_pool.reserved(),
             0,
             "memory pool must return to 0 after OOM"
+        );
+    }
+
+    /// Deterministic work-budget and parity test for compact 64-bit
+    /// `FixedPlusStr` ([`CompactFixed64StrKey`]) scatter and owner-fold merge
+    /// covering Q14 (`CounterID` + dict `SearchPhrase`), Q16/Q18 (`UserID` +
+    /// dict `SearchPhrase`), and wide 128-bit fallback:
+    /// - verifies `size_of::<CompactFixed64StrKey>() <= 24` and strictly smaller
+    ///   than `(u128, HashedGermanStr)`;
+    /// - verifies `KeyLayout::FixedPlusStr` selects the narrow 64-bit lane
+    ///   (`composite_calls == 0`, `generic_replay_rows == 0`, count-only
+    ///   `word_layout.stride == 1`, count-only scatter payload columns `== 0`);
+    /// - verifies warm same-sized segments perform `0` scratch growth
+    ///   allocations for both count-only and `COUNT`/`SUM`/`AVG` ingestion;
+    /// - verifies exact end-to-end DataFusion parity for `COUNT(*)`, `SUM`, and
+    ///   `AVG` across narrow 64-bit and wide 128-bit `FixedPlusStr` queries,
+    ///   empty strings, `NULL`s, and L2-to-scatter overflow;
+    /// - verifies `pool.reserved() == 0` on both normal completion and tight
+    ///   `GreedyMemoryPool` OOM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any layout, size, work-budget, scratch-growth, parity, OOM, or
+    /// `pool.reserved() == 0` assertion fails.
+    #[tokio::test]
+    async fn fixed_plus_str_compact_scatter_zero_payload_count_only_and_exact_merge() {
+        use datafusion::common::hash_utils::LocalByteHasher;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+        use vortex::array::validity::Validity;
+        use vortex::buffer::Buffer;
+
+        use super::super::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
+        use super::super::german_str::{
+            BYTE_HASHER_SEED, GermanStr, HashedGermanStr, SharedBorrowedDictRegistry, StrArena,
+            StrStore,
+        };
+        use super::super::key_layout::{CompactFixed64StrKey, FixedPlusStrOutputSlot, KeyLayout};
+        use super::super::memory::{IngestReservationPool, TrackedReservation};
+        use super::super::merge::{
+            MergeContext, MergeTable, execute_merge_partitions_reusing_flat_slab,
+        };
+        use super::super::partitions::PartitionInput;
+        use super::super::top_k::BorrowedSortVal;
+        use super::super::vector::{DecodedSegment, DictValuesCache, VortexColumn, WorkerScratch};
+        use super::{FixedPlusStrLane, SegmentScratchBufs, WorkerState};
+        use crate::oracle::fused::test_support::count_thread_allocation_stats;
+
+        // 1. Compile-time and runtime key-width invariants.
+        const { assert!(size_of::<CompactFixed64StrKey>() <= 24) };
+        const { assert!(size_of::<CompactFixed64StrKey>() < size_of::<(u128, HashedGermanStr)>()) };
+        assert_eq!(size_of::<CompactFixed64StrKey>(), 24);
+
+        // 2. Direct Q14/Q18 shape ingest + merge work-budget verification.
+        let key_cols = vec![
+            (
+                0usize,
+                Arc::new(Field::new("user_id", DataType::Int64, false)),
+            ),
+            (
+                1usize,
+                Arc::new(Field::new("search_phrase", DataType::Utf8, true)),
+            ),
+        ];
+        let layout = KeyLayout::choose(&key_cols);
+        match &layout {
+            KeyLayout::FixedPlusStr(schema) => {
+                assert!(
+                    schema.is_narrow_fixed(),
+                    "non-null Int64 + Utf8 must select narrow 64-bit FixedPlusStr lane"
+                );
+            }
+            other => panic!("expected FixedPlusStr layout, got {other:?}"),
+        }
+
+        let dict_vals = VarBinViewArray::from_iter_nullable_str([
+            Some("wyrd compact scatter"),
+            Some("bifrost owner fold"),
+            Some(""),
+            Some("search phrase delta"),
+            None,
+            Some("short"),
+        ])
+        .into_array();
+
+        let make_segment = |seg_idx: i64| -> DecodedSegment {
+            let seg_len = 8_192usize;
+            let mut uids = Vec::with_capacity(seg_len);
+            let mut codes = Vec::with_capacity(seg_len);
+            let mut measures = Vec::with_capacity(seg_len);
+            for r in 0..seg_len {
+                let g = seg_idx * i64::try_from(seg_len).expect("fits")
+                    + i64::try_from(r).expect("fits");
+                uids.push(10_000_000_i64 + g * 13);
+                codes.push(u32::try_from(r % 6).expect("fits"));
+                measures.push(i64::try_from(r % 97).expect("fits") - 30);
+            }
+            let uid_arr = PrimitiveArray::new(Buffer::from(uids), Validity::NonNullable);
+            let codes_arr = PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable);
+            let measure_arr = PrimitiveArray::new(Buffer::from(measures), Validity::NonNullable);
+            DecodedSegment {
+                columns: vec![
+                    VortexColumn::Primitive {
+                        array: uid_arr,
+                        validity: vortex::mask::Mask::new_true(seg_len),
+                        offset: 0,
+                        len: seg_len,
+                    },
+                    VortexColumn::Dict {
+                        codes: super::super::vector::DictCodes::Primitive(codes_arr),
+                        codes_validity: vortex::mask::Mask::new_true(seg_len),
+                        values: dict_vals.clone(),
+                        compacted: None,
+                        offset: 0,
+                        len: seg_len,
+                    },
+                    VortexColumn::Primitive {
+                        array: measure_arr,
+                        validity: vortex::mask::Mask::new_true(seg_len),
+                        offset: 0,
+                        len: seg_len,
+                    },
+                ],
+                len: seg_len,
+            }
+        };
+
+        // 2a. Count-only (`COUNT(*)`) direct ingest + scatter + MergeTable budget check.
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let aggs = [AggKind::CountStar];
+            let scatter_spec = ScatterSpec::build(&aggs);
+            assert!(
+                scatter_spec.cols.is_empty(),
+                "count-only scatter_spec must have 0 aggregate payload columns"
+            );
+
+            let mut ws =
+                WorkerState::new_with_pool(&layout, &aggs, &scatter_spec, None, Some(&pool));
+            let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+            let mut local_dicts = Vec::new();
+            let mut arena = StrArena::new();
+            let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+            let mut dict_cache = DictValuesCache::default();
+            let mut ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+            let mut bufs = SegmentScratchBufs::default();
+
+            // Segment 0..=2 overflow L2 (16,384) and warm all 32 active scatter blocks;
+            // segment 3 (same size, warm scatter mode) must perform 0 heap allocations
+            // (measured via thread allocator hook) and 0 scratch growth bytes.
+            let seg0 = make_segment(0);
+            let seg1 = make_segment(1);
+            let seg2 = make_segment(2);
+            let seg3 = make_segment(0);
+            {
+                let mut scratch = WorkerScratch {
+                    shared_dicts: &shared_dicts,
+                    local_dicts: &mut local_dicts,
+                    arena: &mut arena,
+                    hasher: &hasher,
+                    dict_cache: &mut dict_cache,
+                    shared_eval: None,
+                    ctx: &mut ctx,
+                };
+                ws.ingest_segment(&seg0, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+                    .expect("seg0 count-only ingest");
+                let warm_scratch_bytes = bufs.allocated_bytes();
+                ws.ingest_segment(&seg1, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+                    .expect("seg1 count-only ingest");
+                assert_eq!(
+                    bufs.allocated_bytes(),
+                    warm_scratch_bytes,
+                    "warm same-sized count-only segment 1 must perform 0 scratch growth allocations"
+                );
+                ws.ingest_segment(&seg2, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+                    .expect("seg2 count-only ingest");
+                assert_eq!(
+                    bufs.allocated_bytes(),
+                    warm_scratch_bytes,
+                    "warm same-sized count-only segment 2 must perform 0 scratch growth allocations"
+                );
+                // Warm scattered segment 3: active scatter blocks (cap 8192/part) are
+                // already leased and scratch is warm -> 0 allocator calls!
+                let (seg3_res, seg3_alloc) = count_thread_allocation_stats(|| {
+                    ws.ingest_segment(&seg3, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+                });
+                seg3_res.expect("seg3 count-only ingest");
+                assert_eq!(
+                    seg3_alloc.alloc_calls, 0,
+                    "warm same-sized count-only segment must perform 0 alloc_calls (got {seg3_alloc:?})"
+                );
+                assert_eq!(
+                    seg3_alloc.realloc_calls, 0,
+                    "warm same-sized count-only segment must perform 0 realloc_calls (got {seg3_alloc:?})"
+                );
+                assert_eq!(
+                    bufs.allocated_bytes(),
+                    warm_scratch_bytes,
+                    "warm same-sized count-only segment 3 must perform 0 scratch growth allocations"
+                );
+            }
+            assert_eq!(
+                bufs.fixed_keys.capacity(),
+                0,
+                "narrow <=64-bit FixedPlusStr must pack directly into u64_keys without u128 staging"
+            );
+
+            assert_eq!(
+                bufs.composite_stats.probes, 0,
+                "FixedPlusStr must have composite_calls == 0"
+            );
+            assert_eq!(
+                bufs.composite_stats.arena_records, 0,
+                "FixedPlusStr must not allocate composite arena records"
+            );
+
+            let mut finished_main = match ws {
+                WorkerState::FixedPlusStr(fps) => match fps.lane {
+                    FixedPlusStrLane::U64 { main, empty_str } => {
+                        assert!(
+                            main.is_scattered() && main.total_scattered_entries() > 0,
+                            "24,576 rows must overflow L2 and exercise compact scatter"
+                        );
+                        assert_eq!(
+                            main.max_scatter_payload_cols(),
+                            0,
+                            "count-only main scatter must emit 0 aggregate payload columns"
+                        );
+                        if let Some(es) = &empty_str {
+                            assert_eq!(
+                                es.max_scatter_payload_cols(),
+                                0,
+                                "count-only empty_str scatter must emit 0 aggregate payload columns"
+                            );
+                        }
+                        main.finish(0, &aggs)
+                    }
+                    FixedPlusStrLane::U128 { .. } => {
+                        panic!("expected compact U64 lane for Int64 + Utf8")
+                    }
+                },
+                _ => panic!("expected WorkerState::FixedPlusStr"),
+            };
+
+            // Merge finished compact chunks into MergeTable<CompactFixed64StrKey> and verify
+            // generic_replay_rows == 0, stride == 1, and exact row conservation.
+            let frozen_dicts = shared_dicts.freeze().expect("freeze dicts");
+            let worker_arenas = vec![arena.into_vec()];
+            let store = StrStore::new(frozen_dicts.as_slice(), &worker_arenas);
+            let output_schema = Arc::new(Schema::new(vec![
+                Field::new("user_id", DataType::Int64, false),
+                Field::new("search_phrase", DataType::Utf8, true),
+                Field::new("c", DataType::Int64, false),
+            ]));
+            let ingest_res = IngestReservationPool::new(Vec::new());
+            let merge_ctx = MergeContext {
+                aggs: &aggs,
+                scatter_spec: &scatter_spec,
+                mode: AggregateOutputMode::Final,
+                having: &[],
+                top_k: None,
+                num_key_cols: 2,
+                store: &store,
+                hasher: &hasher,
+                output_schema: &output_schema,
+                ingest_res: &ingest_res,
+            };
+            let mut merge_table = MergeTable::<CompactFixed64StrKey>::new(&aggs);
+            assert_eq!(
+                merge_table.word_layout.stride, 1,
+                "COUNT(*) MergeTable must have count stride == 1"
+            );
+            let mut tracked = TrackedReservation::new("compact_fixed_str_merge_test", &pool);
+            let mut prev_alloc = 0usize;
+            for p in 0..super::super::partitions::NUM_PARTITIONS {
+                for fl in &finished_main.flushed[p] {
+                    merge_table
+                        .merge_flushed_chunk(fl, &merge_ctx, &mut tracked, 0, &mut prev_alloc)
+                        .expect("merge flushed compact chunk");
+                }
+                for sp in &finished_main.scattered[p] {
+                    assert_eq!(
+                        sp.cols.len(),
+                        0,
+                        "scattered count-only chunk must have 0 payload columns"
+                    );
+                    merge_table
+                        .merge_scattered_chunk(sp, &merge_ctx, &mut tracked, 0, &mut prev_alloc)
+                        .expect("merge scattered compact chunk");
+                }
+            }
+            assert_eq!(
+                merge_table.generic_replay_rows(),
+                0,
+                "CompactFixed64StrKey COUNT(*) merge must have generic_replay_rows == 0"
+            );
+            // Exact conservation: 8,192 rows/seg has 1,365 empty-string rows (r % 6 == 2),
+            // leaving exactly 6,827 main rows/seg -> 4 * 6,827 = 27,308 main rows.
+            let expected_main_rows: u64 = 4 * 6_827;
+            let merged_main_rows: u64 = merge_table.acc_words.iter().copied().sum();
+            assert_eq!(
+                merged_main_rows, expected_main_rows,
+                "merged main count must exactly conserve all non-empty/NULL rows"
+            );
+            drop(merge_table);
+
+            // Also exercise ONE retained FlatSlabScratch<CompactFixed64StrKey> reused
+            // across all 32 partitions on the compact 24-byte count-only merge path
+            // (direct_threshold = 0 forces 1-pass FlatSlabScratch for <= 24 B keys).
+            // Ordering largest-scattered-partition first warms `flat_slab.keys` once
+            // so all 31 subsequent partitions reuse the exact same buffer pointer with
+            // 0 slab reallocations.
+            let KeyLayout::FixedPlusStr(fps_schema) = &layout else {
+                unreachable!("verified FixedPlusStr above")
+            };
+            let mut part_inputs: Vec<PartitionInput<CompactFixed64StrKey>> = (0
+                ..super::super::partitions::NUM_PARTITIONS)
+                .map(|p| PartitionInput::<CompactFixed64StrKey> {
+                    flushed: std::mem::take(&mut finished_main.flushed[p]),
+                    scattered: std::mem::take(&mut finished_main.scattered[p]),
+                    ..Default::default()
+                })
+                .collect();
+            part_inputs.sort_by_key(|inp| {
+                std::cmp::Reverse(inp.scattered.iter().map(|sp| sp.keys.len()).sum::<usize>())
+            });
+            let super::super::merge::FlatSlabReuseResult {
+                batches,
+                keys_snapshots: slab_snapshots,
+            } = execute_merge_partitions_reusing_flat_slab(
+                part_inputs,
+                &merge_ctx,
+                &mut tracked,
+                (0, super::super::merge::MERGE_LEAF_128_THRESHOLD, usize::MAX),
+                &|k_opt, ci| {
+                    let k = k_opt.expect("non-null");
+                    match fps_schema.output_order[ci] {
+                        FixedPlusStrOutputSlot::Fixed(fi) => fps_schema
+                            .fixed_schema
+                            .borrowed_sort_val(u128::from(k.fixed), fi),
+                        FixedPlusStrOutputSlot::Str => BorrowedSortVal::German(k.str),
+                    }
+                },
+                &|ks| {
+                    let fk: Vec<u128> = ks
+                        .iter()
+                        .map(|k| u128::from(k.expect("non-null").fixed))
+                        .collect();
+                    let sk: Vec<GermanStr> = ks.iter().map(|k| k.expect("non-null").str).collect();
+                    fps_schema.decode_keys(&fk, &sk, &store)
+                },
+            )
+            .expect("FlatSlabScratch compact 24B multi-partition merge");
+            assert_eq!(
+                slab_snapshots.len(),
+                super::super::partitions::NUM_PARTITIONS
+            );
+            let (first_ptr, first_cap) = slab_snapshots[0];
+            assert!(
+                first_cap > 0,
+                "FlatSlabScratch<CompactFixed64StrKey> must allocate slab for scattered partition"
+            );
+            for (idx, &(ptr, cap)) in slab_snapshots.iter().enumerate().skip(1) {
+                assert_eq!(
+                    ptr, first_ptr,
+                    "FlatSlabScratch<CompactFixed64StrKey> must reuse the same keys buffer pointer on partition {idx}"
+                );
+                assert_eq!(
+                    cap, first_cap,
+                    "FlatSlabScratch<CompactFixed64StrKey> must not reallocate keys slab on partition {idx}"
+                );
+            }
+            let mut flat_slab_total_rows = 0u64;
+            for batch in &batches {
+                let counts = batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("count col");
+                for i in 0..counts.len() {
+                    flat_slab_total_rows +=
+                        u64::try_from(counts.value(i)).expect("non-negative count");
+                }
+            }
+            assert_eq!(
+                flat_slab_total_rows, expected_main_rows,
+                "FlatSlabScratch compact 24B merge must conserve exact main row count"
+            );
+            drop(tracked);
+            drop(finished_main);
+            drop(local_dicts);
+            drop(frozen_dicts);
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "pool.reserved() must return to 0 after compact count-only ingest & FlatSlabScratch merge"
+            );
+        }
+
+        // 2b. Warm same-sized segments with COUNT/SUM/AVG (non-count-only batched split)
+        //     must also allocate 0 scratch growth and merge with generic_replay_rows == 0.
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let aggs = [
+                AggKind::CountStar,
+                AggKind::Sum {
+                    proj_col: 2,
+                    input_type: DataType::Int64,
+                    output_type: DataType::Int64,
+                    input_nullable: false,
+                },
+                AggKind::Avg {
+                    proj_col: 2,
+                    input_type: DataType::Int64,
+                    input_nullable: false,
+                },
+            ];
+            let scatter_spec = ScatterSpec::build(&aggs);
+            let mut ws =
+                WorkerState::new_with_pool(&layout, &aggs, &scatter_spec, None, Some(&pool));
+            let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+            let mut local_dicts = Vec::new();
+            let mut arena = StrArena::new();
+            let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+            let mut dict_cache = DictValuesCache::default();
+            let mut ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+            let mut bufs = SegmentScratchBufs::default();
+
+            let seg0 = make_segment(0);
+            let seg1 = make_segment(1);
+            let seg2 = make_segment(2);
+            let seg3 = make_segment(3);
+            let seg4 = make_segment(0);
+            {
+                let mut scratch = WorkerScratch {
+                    shared_dicts: &shared_dicts,
+                    local_dicts: &mut local_dicts,
+                    arena: &mut arena,
+                    hasher: &hasher,
+                    dict_cache: &mut dict_cache,
+                    shared_eval: None,
+                    ctx: &mut ctx,
+                };
+                ws.ingest_segment(&seg0, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+                    .expect("seg0 agg ingest");
+                let warm_l2_scratch_bytes = bufs.allocated_bytes();
+                ws.ingest_segment(&seg1, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+                    .expect("seg1 agg ingest");
+                assert_eq!(
+                    bufs.allocated_bytes(),
+                    warm_l2_scratch_bytes,
+                    "warm same-sized L2 COUNT/SUM/AVG segment must perform 0 scratch growth allocations"
+                );
+                // seg2 overflows L2 mid-segment; seg3 warms full-segment scatter `work.part_indices`
+                // and all 32 active scatter blocks; seg4 is fully warm in scatter mode and must
+                // perform 0 allocator calls and 0 scratch growth bytes.
+                ws.ingest_segment(&seg2, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+                    .expect("seg2 agg ingest");
+                ws.ingest_segment(&seg3, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+                    .expect("seg3 agg ingest");
+                let warm_scatter_scratch_bytes = bufs.allocated_bytes();
+                let (seg4_res, seg4_alloc) = count_thread_allocation_stats(|| {
+                    ws.ingest_segment(&seg4, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+                });
+                seg4_res.expect("seg4 agg ingest");
+                assert_eq!(
+                    seg4_alloc.alloc_calls, 0,
+                    "warm same-sized scattered COUNT/SUM/AVG segment must perform 0 alloc_calls (got {seg4_alloc:?})"
+                );
+                assert_eq!(
+                    seg4_alloc.realloc_calls, 0,
+                    "warm same-sized scattered COUNT/SUM/AVG segment must perform 0 realloc_calls (got {seg4_alloc:?})"
+                );
+                assert_eq!(
+                    bufs.allocated_bytes(),
+                    warm_scatter_scratch_bytes,
+                    "warm same-sized scattered COUNT/SUM/AVG segment must perform 0 scratch growth allocations"
+                );
+            }
+            assert_eq!(bufs.composite_stats.probes, 0);
+
+            let finished_main = match ws {
+                WorkerState::FixedPlusStr(fps) => match fps.lane {
+                    FixedPlusStrLane::U64 { main, .. } => {
+                        assert!(main.is_scattered() && main.total_scattered_entries() > 0);
+                        main.finish(0, &aggs)
+                    }
+                    FixedPlusStrLane::U128 { .. } => {
+                        panic!("expected compact U64 lane for Int64 + Utf8")
+                    }
+                },
+                _ => panic!("expected WorkerState::FixedPlusStr"),
+            };
+            let frozen_dicts = shared_dicts.freeze().expect("freeze dicts");
+            let worker_arenas = vec![arena.into_vec()];
+            let store = StrStore::new(frozen_dicts.as_slice(), &worker_arenas);
+            let output_schema = Arc::new(Schema::new(vec![
+                Field::new("user_id", DataType::Int64, false),
+                Field::new("search_phrase", DataType::Utf8, true),
+                Field::new("c", DataType::Int64, false),
+                Field::new("s", DataType::Int64, true),
+                Field::new("a", DataType::Float64, true),
+            ]));
+            let ingest_res = IngestReservationPool::new(Vec::new());
+            let merge_ctx = MergeContext {
+                aggs: &aggs,
+                scatter_spec: &scatter_spec,
+                mode: AggregateOutputMode::Final,
+                having: &[],
+                top_k: None,
+                num_key_cols: 2,
+                store: &store,
+                hasher: &hasher,
+                output_schema: &output_schema,
+                ingest_res: &ingest_res,
+            };
+            let mut merge_table = MergeTable::<CompactFixed64StrKey>::new(&aggs);
+            let mut tracked = TrackedReservation::new("compact_fixed_str_agg_merge_test", &pool);
+            let mut prev_alloc = 0usize;
+            for p in 0..super::super::partitions::NUM_PARTITIONS {
+                for fl in &finished_main.flushed[p] {
+                    merge_table
+                        .merge_flushed_chunk(fl, &merge_ctx, &mut tracked, 0, &mut prev_alloc)
+                        .expect("merge flushed agg chunk");
+                }
+                for sp in &finished_main.scattered[p] {
+                    merge_table
+                        .merge_scattered_chunk(sp, &merge_ctx, &mut tracked, 0, &mut prev_alloc)
+                        .expect("merge scattered agg chunk");
+                }
+            }
+            assert_eq!(
+                merge_table.generic_replay_rows(),
+                0,
+                "CompactFixed64StrKey COUNT/SUM/AVG merge must have generic_replay_rows == 0"
+            );
+            drop(merge_table);
+            drop(tracked);
+            drop(finished_main);
+            drop(local_dicts);
+            drop(frozen_dicts);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // 3. End-to-end SQL parity through real Vortex scan + fuse_vortex_plans
+        //    covering Q14 (CounterID + SearchPhrase), Q16/Q18 (UserID + SearchPhrase),
+        //    COUNT/SUM/AVG, wide 128-bit fallback, and tight-pool OOM.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("counter_id", DataType::Int32, false),
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, true),
+            Field::new("val_i64", DataType::Int64, true),
+            Field::new("val_f64", DataType::Float64, true),
+        ]));
+        let phrases: [Option<&str>; 6] = [
+            Some("wyrd verification engine"),
+            Some("bifrost compact scatter"),
+            Some(""),
+            None,
+            Some("short"),
+            Some("q14 q18 repeated dict entry"),
+        ];
+        let build_batch = |batch_idx: i64| -> RecordBatch {
+            let mut counter_id = Vec::with_capacity(30_000);
+            let mut user_id = Vec::with_capacity(30_000);
+            let mut search_phrase = Vec::with_capacity(30_000);
+            let mut val_i64 = Vec::with_capacity(30_000);
+            let mut val_f64 = Vec::with_capacity(30_000);
+            for g in 0..11_000i64 {
+                let global_g = batch_idx * 11_000 + g;
+                let cid = 1_000 + i32::try_from(global_g % 18_500).expect("fits");
+                let uid = 5_000_000_000_i64 + global_g * 79;
+                let p = phrases[usize::try_from(global_g).expect("pos") % phrases.len()];
+                let reps = 1 + (usize::try_from(g).expect("pos") % 3);
+                for rep in 0..reps {
+                    counter_id.push(cid);
+                    user_id.push(uid);
+                    search_phrase.push(p);
+                    val_i64.push(
+                        ((g + i64::try_from(rep).expect("fits")) % 7 != 0)
+                            .then_some((global_g % 199) - 50),
+                    );
+                    val_f64.push(
+                        ((g + i64::try_from(rep).expect("fits")) % 5 != 0).then_some(
+                            f64::from(u32::try_from(global_g % 89).expect("fits")) * 0.5,
+                        ),
+                    );
+                }
+            }
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(counter_id)),
+                    Arc::new(Int64Array::from(user_id)),
+                    Arc::new(StringArray::from(search_phrase)),
+                    Arc::new(Int64Array::from(val_i64)),
+                    Arc::new(Float64Array::from(val_f64)),
+                ],
+            )
+            .expect("q14/q18 batch")
+        };
+
+        let b0 = build_batch(0);
+        let b1 = build_batch(1);
+        let ctx = setup_vortex_table(&[b0.clone(), b1.clone()], 1, Some(64 * 1024 * 1024)).await;
+
+        // Q14 shape: CounterID (32-bit) + SearchPhrase COUNT(*) — full result parity (no LIMIT).
+        let q14_sql = "SELECT counter_id, search_phrase, COUNT(*) AS c \
+                       FROM t GROUP BY counter_id, search_phrase \
+                       ORDER BY c DESC, counter_id ASC, search_phrase ASC NULLS FIRST";
+        assert_fused_parity(&ctx, q14_sql, "layout=FixedPlusStr").await;
+
+        // Q16/Q18 shape: UserID (64-bit) + SearchPhrase COUNT(*) + SUM + AVG — full result parity.
+        let q18_sql = "SELECT user_id, search_phrase, COUNT(*) AS c, \
+                              SUM(val_i64) AS s, AVG(val_f64) AS a \
+                       FROM t GROUP BY user_id, search_phrase \
+                       ORDER BY c DESC, user_id ASC, search_phrase ASC NULLS FIRST";
+        assert_fused_parity(&ctx, q18_sql, "layout=FixedPlusStr").await;
+
+        // Wide 128-bit FixedPlusStr fallback: UserID (64b) + CounterID (32b) = 96 bits > 64 — full result parity.
+        let wide_sql = "SELECT user_id, counter_id, search_phrase, COUNT(*) AS c, \
+                               SUM(val_i64) AS s, AVG(val_f64) AS a \
+                        FROM t GROUP BY user_id, counter_id, search_phrase \
+                        ORDER BY c DESC, user_id ASC, counter_id ASC, search_phrase ASC NULLS FIRST";
+        assert_fused_parity(&ctx, wide_sql, "layout=FixedPlusStr").await;
+
+        // Tight-pool OOM (64 KiB): must fail with ResourcesExhausted and settle pool.reserved() == 0.
+        let oom_ctx = setup_vortex_table(&[b0, b1], 1, Some(64 * 1024)).await;
+        let df = oom_ctx.sql(q18_sql).await.expect("oom sql");
+        let plan = fuse_vortex_plans(df.create_physical_plan().await.expect("oom plan"));
+        let err = collect(plan, oom_ctx.task_ctx())
+            .await
+            .expect_err("64 KiB pool must trigger ResourcesExhausted");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_))
+                || err.to_string().contains("Resources exhausted"),
+            "expected ResourcesExhausted, got: {err}"
+        );
+        assert_eq!(
+            oom_ctx.runtime_env().memory_pool.reserved(),
+            0,
+            "memory pool must return to 0 after tight-pool OOM"
         );
     }
 }

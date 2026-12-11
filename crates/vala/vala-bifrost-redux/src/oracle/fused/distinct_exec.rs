@@ -79,7 +79,9 @@ use crate::oracle::vortex_engine::vector::{
     peel_chunked_and_slice, slice_validity, unwrap_prim_extension, unwrap_shared,
 };
 use crate::storage::CachedDecodedVarBinView;
-use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
+use crate::storage::file_cache::{
+    RetainedFlatDict, extract_retained_flat_dict, extract_retained_flat_dict_any,
+};
 
 use super::distinct::{
     DistinctTopKSpec, DistinctValKind, FUSED_DISTINCT_RIDER_ROWS_METRIC, FusedDistinctAggregator,
@@ -91,6 +93,22 @@ use super::memory::{
 use super::scan::{MIN_SCRATCH_RESERVATION_BYTES, reserve_high_water};
 use super::spec::AggregateOutputMode;
 use super::work_diagnostics_enabled;
+
+/// Metric name for proven full-dictionary domains admitted onto cached
+/// [`crate::oracle::fused::merge::owner_runs::DictOwnerRuns`] handles.
+pub(crate) const FULL_DICT_OWNER_RUN_HITS_METRIC: &str = "wyrd_full_dict_owner_run_hits";
+
+/// Metric name for rows whose dictionary codes or raw byte values were visited
+/// on the per-row global bytes distinct fallback path.
+pub(crate) const ROW_CODE_VISITS_METRIC: &str = "wyrd_row_code_visits";
+
+/// Metric name for query-arena bytes copied/allocated on global bytes distinct
+/// fallback paths (zero when every slice uses cached dictionary owner runs).
+pub(crate) const ARENA_COPIED_BYTES_METRIC: &str = "wyrd_arena_copied_bytes";
+
+/// Metric name for global bytes distinct tiles/batches that fell back to
+/// per-row code or raw byte ingestion instead of full-dictionary owner runs.
+pub(crate) const FALLBACK_HITS_METRIC: &str = "wyrd_distinct_fallback_hits";
 
 /// Immutable physical specification of one [`FusedDistinctRidersExec`].
 #[derive(Clone)]
@@ -476,6 +494,14 @@ impl ExecutionPlan for FusedDistinctRidersExec {
                 .counter(HASHES_COMPUTED_METRIC, partition),
             dict_slices_materialized: MetricBuilder::new(&self.metrics)
                 .counter(DICT_SLICES_MATERIALIZED_METRIC, partition),
+            full_dict_owner_run_hits: MetricBuilder::new(&self.metrics)
+                .counter(FULL_DICT_OWNER_RUN_HITS_METRIC, partition),
+            row_code_visits: MetricBuilder::new(&self.metrics)
+                .counter(ROW_CODE_VISITS_METRIC, partition),
+            arena_copied_bytes: MetricBuilder::new(&self.metrics)
+                .counter(ARENA_COPIED_BYTES_METRIC, partition),
+            fallback_hits: MetricBuilder::new(&self.metrics)
+                .counter(FALLBACK_HITS_METRIC, partition),
             ingest_ns: diag_enabled
                 .then(|| MetricBuilder::new(&self.metrics).counter(INGEST_NS_METRIC, partition)),
             merge_ns: diag_enabled
@@ -1085,6 +1111,14 @@ struct DistinctSubstrateMetrics {
     hashes_computed: datafusion::physical_plan::metrics::Count,
     /// Dictionary slices materialized/bound across workers.
     dict_slices_materialized: datafusion::physical_plan::metrics::Count,
+    /// Proven full-dictionary domains admitted onto cached owner runs across workers.
+    full_dict_owner_run_hits: datafusion::physical_plan::metrics::Count,
+    /// Rows whose dictionary codes or raw bytes were visited on fallback paths.
+    row_code_visits: datafusion::physical_plan::metrics::Count,
+    /// Query-arena bytes copied/allocated on fallback paths across workers.
+    arena_copied_bytes: datafusion::physical_plan::metrics::Count,
+    /// Global bytes distinct fallback tiles/batches across workers.
+    fallback_hits: datafusion::physical_plan::metrics::Count,
     /// Nanoseconds spent in ingest (allocated only when `work_diagnostics_enabled()`).
     ingest_ns: Option<datafusion::physical_plan::metrics::Count>,
     /// Nanoseconds spent in merge (allocated only when `work_diagnostics_enabled()`).
@@ -1339,6 +1373,10 @@ async fn execute_distinct_riders_scan(
             let bytes_read_w = substrate.bytes_read.clone();
             let hashes_computed_w = substrate.hashes_computed.clone();
             let dict_slices_w = substrate.dict_slices_materialized.clone();
+            let full_dict_owner_run_hits_w = substrate.full_dict_owner_run_hits.clone();
+            let row_code_visits_w = substrate.row_code_visits.clone();
+            let arena_copied_bytes_w = substrate.arena_copied_bytes.clone();
+            let fallback_hits_w = substrate.fallback_hits.clone();
             #[cfg(test)]
             let probe_w = scan_probe.clone();
 
@@ -1395,44 +1433,63 @@ async fn execute_distinct_riders_scan(
                         {
                             return Err(DataFusionError::Execution("query cancelled".to_owned()));
                         }
+                        let mut proven_whole_file_all_values_referenced = false;
                         if let Some(d_col_idx) = full_dict_col_idx {
                             let col_field = spec_w.raw_schema.field(d_col_idx);
-                            let (admitted, opened_file, full_dict_segs) =
-                                try_ingest_file_full_dict_domain(
-                                    &file,
-                                    col_field,
-                                    &sess_w,
-                                    &store_w,
-                                    &mut scratch_res,
-                                    &mut aggregator,
-                                    &mut ctx,
-                                    cancel_w.as_ref(),
-                                )
-                                .await?;
-                            if opened_file {
-                                w_files_opened = w_files_opened.saturating_add(1);
-                            }
-                            if admitted {
-                                w_scans_built = w_scans_built.saturating_add(1);
-                                w_segments_scanned =
-                                    w_segments_scanned.saturating_add(full_dict_segs);
-                                w_bytes_read =
-                                    w_bytes_read.saturating_add(file_scanned_bytes(&file));
-                                #[cfg(test)]
-                                if let Some(ref probe) = probe_w {
-                                    probe
-                                        .full_dict_files_admitted
-                                        .fetch_add(1, AtomicOrdering::SeqCst);
+                            match try_ingest_file_full_dict_domain(
+                                &file,
+                                col_field,
+                                &sess_w,
+                                &store_w,
+                                &mut scratch_res,
+                                &mut aggregator,
+                                &mut ctx,
+                                cancel_w.as_ref(),
+                            )
+                            .await?
+                            {
+                                FullDictFileAdmission::Admitted { slices } => {
+                                    w_files_opened = w_files_opened.saturating_add(1);
+                                    w_scans_built = w_scans_built.saturating_add(1);
+                                    w_segments_scanned = w_segments_scanned.saturating_add(slices);
+                                    w_bytes_read =
+                                        w_bytes_read.saturating_add(file_scanned_bytes(&file));
+                                    #[cfg(test)]
+                                    if let Some(ref probe) = probe_w {
+                                        probe
+                                            .full_dict_files_admitted
+                                            .fetch_add(1, AtomicOrdering::SeqCst);
+                                    }
+                                    continue;
                                 }
-                                continue;
+                                FullDictFileAdmission::ProvenWholeFileScan => {
+                                    w_files_opened = w_files_opened.saturating_add(1);
+                                    proven_whole_file_all_values_referenced = true;
+                                }
+                                FullDictFileAdmission::Declined { opened_file } => {
+                                    if opened_file {
+                                        w_files_opened = w_files_opened.saturating_add(1);
+                                    }
+                                }
                             }
                         }
-                        // Fallback to normal code scan on this whole file.
+                        // Open via `VortexSource::open_scan_batches`. When
+                        // `proven_whole_file_all_values_referenced` is `true`,
+                        // the file footer already proved every column slice is
+                        // a fully-referenced `DictLayout` and `open_scan_batches`
+                        // supplies `CachedSegments` / `SegmentIdentity` so
+                        // `ImmutableFileCache` and `DictOwnerRunCache` hit in O(1).
                         #[cfg(test)]
                         if let Some(ref probe) = probe_w {
-                            probe
-                                .scan_fallback_files
-                                .fetch_add(1, AtomicOrdering::SeqCst);
+                            if proven_whole_file_all_values_referenced {
+                                probe
+                                    .full_dict_files_admitted
+                                    .fetch_add(1, AtomicOrdering::SeqCst);
+                            } else {
+                                probe
+                                    .scan_fallback_files
+                                    .fetch_add(1, AtomicOrdering::SeqCst);
+                            }
                         }
                         w_files_opened = w_files_opened.saturating_add(1);
                         w_scans_built = w_scans_built.saturating_add(1);
@@ -1482,6 +1539,9 @@ async fn execute_distinct_riders_scan(
                                 cancel_w.as_ref(),
                                 !spec_w.has_filter && spec_w.vortex_source.predicate().is_none(),
                                 !spec_w.has_filter && spec_w.vortex_source.predicate().is_none(),
+                                proven_whole_file_all_values_referenced
+                                    && !spec_w.has_filter
+                                    && spec_w.vortex_source.predicate().is_none(),
                             )?;
                         }
                     }
@@ -1560,6 +1620,7 @@ async fn execute_distinct_riders_scan(
                                 !spec_w.has_filter
                                     && spec_w.vortex_source.predicate().is_none()
                                     && morsel_is_whole_file,
+                                false,
                             )?;
                         }
                         next_morsel = sched
@@ -1586,6 +1647,10 @@ async fn execute_distinct_riders_scan(
                 bytes_read_w.add(w_bytes_read);
                 hashes_computed_w.add(aggregator.hashes_computed());
                 dict_slices_w.add(aggregator.dict_slices_materialized());
+                full_dict_owner_run_hits_w.add(aggregator.full_dict_owner_run_hits());
+                row_code_visits_w.add(aggregator.row_code_visits());
+                arena_copied_bytes_w.add(aggregator.arena_copied_bytes());
+                fallback_hits_w.add(aggregator.fallback_hits());
                 Ok(aggregator)
             });
         }
@@ -2981,6 +3046,42 @@ struct FullDictSlice {
     is_front_coded: bool,
 }
 
+/// Outcome of whole-file full-dictionary-domain admission before opening a
+/// standard `VortexSource::open_scan_batches` stream.
+#[derive(Debug)]
+enum FullDictFileAdmission {
+    /// Every slice in the file was ingested directly from its dictionary value
+    /// layout without opening row-code streams.
+    Admitted {
+        /// Number of dictionary slices ingested.
+        slices: usize,
+    },
+    /// The file footer proved every non-empty slice of the target column is a
+    /// `DictLayout` with `has_all_values_referenced() == true` and non-nullable
+    /// ancestor structs, but the session uses `CachedSegments` provenance
+    /// (`FrontCodedDictSession` / `ImmutableFileCache` / `DecodedOnPairCache`)
+    /// so the file must open through `VortexSource::open_scan_batches` while
+    /// carrying the footer proof forward to [`consume_distinct_scan_batch_inner`].
+    ProvenWholeFileScan,
+    /// Full-dictionary-domain proof could not be established from the file
+    /// footer (partial byte range, `VortexAccessPlan`, flat layout, unproven
+    /// `all_values_referenced`, or nullable ancestor struct).
+    Declined {
+        /// Whether the file was opened to inspect its footer.
+        opened_file: bool,
+    },
+}
+
+#[cfg(test)]
+impl FullDictFileAdmission {
+    /// Returns `true` when the file was directly admitted without opening scan
+    /// batches.
+    #[must_use]
+    fn is_admitted(&self) -> bool {
+        matches!(self, Self::Admitted { .. })
+    }
+}
+
 /// Recursively verifies that every non-empty leaf in a column's layout subtree
 /// is a [`DictLayoutTag`] proving `has_all_values_referenced() == true` over a
 /// `Utf8` or `Binary` dictionary value table.
@@ -3108,8 +3209,13 @@ fn collect_column_full_dict_slices(
 /// / `DecodedOnPairCache` / `RetainedFlatDict::entry_hashes()`) and ingests it
 /// directly into `aggregator` without reading per-row codes.
 ///
-/// Returns `Ok(false)` without mutating `aggregator` whenever eligibility
-/// cannot be proven so the caller falls back cleanly to normal code scanning.
+/// Returns [`FullDictFileAdmission::Declined`] without mutating `aggregator`
+/// whenever eligibility cannot be proven, or
+/// [`FullDictFileAdmission::ProvenWholeFileScan`] when the footer proves full
+/// dictionary coverage and the session carries `FrontCodedDictSession` /
+/// `CachedSegments` provenance so `open_scan_batches` attaches cached
+/// [`RetainedFlatDict`] / [`CachedDecodedVarBinView`] handles for O(1)
+/// [`crate::oracle::fused::merge::owner_runs::DictOwnerRunCache`] reuse.
 ///
 /// # Errors
 ///
@@ -3128,9 +3234,9 @@ async fn try_ingest_file_full_dict_domain(
     aggregator: &mut FusedDistinctAggregator,
     ctx: &mut ExecutionCtx,
     cancel: Option<&CancellationToken>,
-) -> DataFusionResult<(bool, bool, usize)> {
+) -> DataFusionResult<FullDictFileAdmission> {
     if file.range.is_some() || file.extensions.get::<VortexAccessPlan>().is_some() {
-        return Ok((false, false, 0));
+        return Ok(FullDictFileAdmission::Declined { opened_file: false });
     }
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -3150,24 +3256,23 @@ async fn try_ingest_file_full_dict_domain(
     };
 
     if opened.row_count() == 0 {
-        return Ok((true, true, 0));
+        return Ok(FullDictFileAdmission::Admitted { slices: 0 });
     }
 
     let mut slices = Vec::new();
     if !collect_column_full_dict_slices(opened.footer().layout(), col_field.name(), &mut slices) {
-        return Ok((false, true, 0));
+        return Ok(FullDictFileAdmission::Declined { opened_file: true });
     }
     // `open_session_vortex_file` opens without `CachedSegments` / `SegmentIdentity`
-    // provenance, so calling `FrontCodedDictSession::decode_front_coded_async` on
-    // front-coded slices here would miss `ImmutableFileCache` and fall back to
-    // uncached `decode_front_coded_default_charged` on every query. Hand front-coded
-    // files back to `vortex_source.open_scan_batches`, which attaches `CachedSegments`
-    // and hits the warm `RetainedFlatDict` (with precomputed `entry_hashes`) in O(1),
-    // then ingests each slice once via `try_extract_full_referenced_flat_dict`.
-    if slices.iter().any(|s| s.is_front_coded)
-        && session.get_opt::<FrontCodedDictSession>().is_some()
-    {
-        return Ok((false, true, 0));
+    // provenance, so decoding cached dictionaries here would miss
+    // `ImmutableFileCache` / `DecodedOnPairCache` and therefore `DictOwnerRunCache`.
+    // Hand proven files back to `vortex_source.open_scan_batches` WITH
+    // `FullDictFileAdmission::ProvenWholeFileScan` so the scan attaches
+    // `CachedSegments`, hits warm `RetainedFlatDict` / `CachedDecodedVarBinView`
+    // handles + `DictOwnerRunCache` in O(1), and ingests each slice once
+    // without visiting per-row codes even across multi-split 64K-row batches.
+    if session.get_opt::<FrontCodedDictSession>().is_some() {
+        return Ok(FullDictFileAdmission::ProvenWholeFileScan);
     }
     let slice_count = slices.len();
 
@@ -3253,7 +3358,7 @@ async fn try_ingest_file_full_dict_domain(
         };
 
         let values_arr = unwrap_shared(values_arr);
-        if let Some(retained) = extract_retained_flat_dict(&values_arr) {
+        if let Some(retained) = extract_retained_flat_dict_any(&values_arr) {
             aggregator.ingest_global_full_dict(0, &retained, slice.row_count)?;
         } else if let Some(ref cache) = onpair_cache {
             let prior_scratch = scratch_res.reserved();
@@ -3325,47 +3430,122 @@ async fn try_ingest_file_full_dict_domain(
         }
     }
 
-    Ok((true, true, slice_count))
+    Ok(FullDictFileAdmission::Admitted {
+        slices: slice_count,
+    })
 }
 
-/// Attempts to extract the dictionary `values` array from a single unmasked
-/// Vortex [`Dict`] leaf whose layout guarantees every dictionary entry is
-/// referenced by at least one row in `base_off..base_off + base_len` (or across
-/// the whole unfiltered file when `whole_unfiltered_file` is `true`).
+/// Verified full-dictionary leaves extracted from a single scan span together
+/// with the pre-admitted byte reservation covering both leaf-staging vectors.
+struct ExtractedFullDictLeaves {
+    /// Extracted `(values_array, leaf_row_count)` pairs for every non-empty
+    /// dictionary leaf in the span.
+    leaves: Vec<(VortexArrayRef, usize)>,
+    /// Combined byte capacity pre-admitted on the worker scratch reservation
+    /// for both [`Self::leaves`] and the caller's resolved-backings `Vec`.
+    staging_bytes: usize,
+}
+
+/// Attempts to extract the dictionary `(values, leaf_len)` pairs from one or
+/// more unmasked Vortex [`Dict`] leaves covering `base_off..base_off + base_len`
+/// whose layout guarantees every dictionary entry is referenced by at least one
+/// valid code in the query's unfiltered domain.
 ///
-/// Returns `None` if the column is chunked across multiple leaves, sliced
-/// without `whole_unfiltered_file`, nullable in codes, or does not carry
-/// `dict.has_all_values_referenced() == true`. Callers admit either a non-null
-/// [`RetainedFlatDict`] or a [`CachedDecodedVarBinView`] (respecting dictionary
-/// entry validity).
-fn try_extract_full_referenced_dict_values(
+/// When `proven_whole_file_all_values_referenced` is `true`, the file footer
+/// (`collect_column_full_dict_slices`) has already proven that every non-empty
+/// leaf of this column in the whole unfiltered file is a `DictLayout` with
+/// `has_all_values_referenced() == true`, even when `DictLayoutReader` clears
+/// `DictArray::has_all_values_referenced()` on individual 64K-row scan splits.
+///
+/// When `proven_whole_file_all_values_referenced` is `false`, every peeled leaf
+/// must carry `dict.has_all_values_referenced() == true` and cover its full
+/// code domain (unless `whole_unfiltered_file` is `true`), and must not have
+/// `Validity::AllInvalid` codes over a non-empty value table. Nullable codes
+/// (`Validity::Array(_)`) are admitted because SQL `COUNT(DISTINCT)` ignores
+/// NULLs and Vortex's `all_values_referenced` invariant guarantees every entry
+/// in `values` is referenced by at least one valid code.
+///
+/// Returns `Ok(None)` without side effects (and restores `scratch_res` to
+/// `prior_scratch`) if any leaf cannot be proven complete.
+///
+/// Pre-admits the simultaneous capacity of both the extracted-leaves `Vec` and
+/// the caller's resolved-backings `Vec` against `scratch_res` before allocating
+/// either buffer, returning `(leaves, staging_bytes)` on success.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if pre-admitting the
+/// leaf-staging buffers exceeds the query memory pool.
+fn try_extract_full_referenced_dict_leaves(
     field_arr: &VortexArrayRef,
     base_off: usize,
     base_len: usize,
     whole_unfiltered_file: bool,
-) -> Option<VortexArrayRef> {
+    proven_whole_file_all_values_referenced: bool,
+    prior_scratch: usize,
+    scratch_res: &mut FusedReservation,
+) -> DataFusionResult<Option<ExtractedFullDictLeaves>> {
     let mut peeled = Vec::new();
     peel_chunked_and_slice(field_arr, base_off, base_len, 0, &mut peeled);
-    if peeled.len() != 1 {
-        return None;
+    if peeled.is_empty() {
+        return Ok(None);
     }
-    let (leaf, leaf_off, leaf_len, _) = peeled.pop().expect("len checked to be 1");
-    let unwrapped = unwrap_shared(leaf);
-    let dict = unwrapped.as_opt::<Dict>()?;
-    if !dict.has_all_values_referenced() {
-        return None;
+    let staging_bytes = peeled.len().saturating_mul(
+        size_of::<(VortexArrayRef, usize)>()
+            .saturating_add(size_of::<(ResolvedDictBacking, usize)>()),
+    );
+    reserve_high_water(
+        scratch_res,
+        prior_scratch
+            .saturating_add(staging_bytes)
+            .max(MIN_SCRATCH_RESERVATION_BYTES),
+    )?;
+    let mut out = Vec::with_capacity(peeled.len());
+    for (leaf, leaf_off, leaf_len, _) in peeled {
+        if leaf_len == 0 {
+            continue;
+        }
+        let unwrapped = unwrap_shared(leaf);
+        let Some(dict) = unwrapped.as_opt::<Dict>() else {
+            drop(out);
+            scratch_res.sync_exact(prior_scratch)?;
+            return Ok(None);
+        };
+        let values = unwrap_shared(dict.values().clone());
+        if !proven_whole_file_all_values_referenced {
+            if !dict.has_all_values_referenced() {
+                drop(out);
+                scratch_res.sync_exact(prior_scratch)?;
+                return Ok(None);
+            }
+            let codes_raw = unwrap_shared(dict.codes().clone());
+            if !whole_unfiltered_file && (leaf_off != 0 || leaf_len != codes_raw.len()) {
+                drop(out);
+                scratch_res.sync_exact(prior_scratch)?;
+                return Ok(None);
+            }
+            let Ok(codes_validity) = codes_raw.validity() else {
+                drop(out);
+                scratch_res.sync_exact(prior_scratch)?;
+                return Ok(None);
+            };
+            if matches!(codes_validity, Validity::AllInvalid) && !values.is_empty() {
+                drop(out);
+                scratch_res.sync_exact(prior_scratch)?;
+                return Ok(None);
+            }
+        }
+        out.push((values, leaf_len));
     }
-    let codes_raw = unwrap_shared(dict.codes().clone());
-    if !whole_unfiltered_file && (leaf_off != 0 || leaf_len != codes_raw.len()) {
-        return None;
+    if out.is_empty() {
+        drop(out);
+        scratch_res.sync_exact(prior_scratch)?;
+        return Ok(None);
     }
-    if !matches!(
-        codes_raw.validity().ok()?,
-        Validity::NonNullable | Validity::AllValid
-    ) {
-        return None;
-    }
-    Some(unwrap_shared(dict.values().clone()))
+    Ok(Some(ExtractedFullDictLeaves {
+        leaves: out,
+        staging_bytes,
+    }))
 }
 
 /// Consumes one [`VortexScanBatch`] into `aggregator` using Journey 2
@@ -3408,6 +3588,7 @@ fn consume_distinct_scan_batch(
         cancel,
         true,
         false,
+        false,
     )
 }
 
@@ -3439,6 +3620,7 @@ fn consume_distinct_scan_batch_inner(
     cancel: Option<&CancellationToken>,
     allow_full_dict_fast_path: bool,
     whole_unfiltered_file: bool,
+    proven_whole_file_all_values_referenced: bool,
 ) -> DataFusionResult<()> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -3481,64 +3663,84 @@ fn consume_distinct_scan_batch_inner(
 
                 // Unfiltered global single-column `COUNT(DISTINCT str)` fast path:
                 // when the Vortex `Dict` layout guarantees every dictionary entry
-                // is referenced and both ancestor and codes are non-null over the
-                // full un-sliced span, read the dictionary value set directly
-                // (both `RetainedFlatDict` and `CachedDecodedVarBinView`) without
-                // preparing or decoding per-row codes.
+                // is referenced and ancestor validity is all-valid over the span,
+                // read each dictionary leaf's value set directly (both
+                // `RetainedFlatDict` and `CachedDecodedVarBinView`, respecting
+                // dictionary value nullability) without preparing or decoding
+                // per-row codes.
                 if allow_full_dict_fast_path
                     && matches!(base_ancestor, Validity::NonNullable | Validity::AllValid)
                     && let Some(d_col_idx) = aggregator.is_global_single_bytes_distinct()
-                    && let Some(values_arr) = try_extract_full_referenced_dict_values(
+                {
+                    let prior_scratch = scratch_res.reserved();
+                    if let Some(ExtractedFullDictLeaves {
+                        leaves: dict_leaves,
+                        staging_bytes,
+                    }) = try_extract_full_referenced_dict_leaves(
                         struct_arr.unmasked_field(d_col_idx),
                         base_off,
                         base_len,
                         whole_unfiltered_file,
-                    )
-                {
-                    if let Some(retained) = extract_retained_flat_dict(&values_arr)
-                        && !retained.has_nulls()
-                    {
-                        aggregator.ingest_global_full_dict(0, &retained, base_len)?;
-                        continue;
-                    }
-                    let prior_scratch = scratch_res.reserved();
-                    let mut prepared_aux_total = 0usize;
-                    let col_field = raw_schema.field(d_col_idx);
-                    if let Some(backing) = resolve_dict_values_backing(
-                        &values_arr,
-                        col_field,
+                        proven_whole_file_all_values_referenced,
                         prior_scratch,
-                        &mut prepared_aux_total,
                         scratch_res,
-                        ctx,
-                        cancel,
                     )? {
-                        match backing {
-                            ResolvedDictBacking::Flat(retained) => {
-                                aggregator.ingest_global_full_dict(0, &retained, base_len)?;
-                            }
-                            ResolvedDictBacking::VarBinView { dict, validity } => {
-                                let (entry_hashes, precomputed_hashes) =
-                                    crate::oracle::vortex_scan::session_decoded_onpair_cache(
-                                        ctx.session(),
-                                    )
-                                    .map_or((None, 0), |cache| {
-                                        cache.entry_hashes_or_init(&dict, &validity)
-                                    });
-                                aggregator.ingest_global_full_cached_varbinview(
-                                    0,
-                                    &dict,
-                                    &validity,
-                                    entry_hashes,
-                                    precomputed_hashes,
-                                    base_len,
-                                )?;
+                        let mut prepared_aux_total = staging_bytes;
+                        let col_field = raw_schema.field(d_col_idx);
+                        let mut resolved_leaves = Vec::with_capacity(dict_leaves.len());
+                        let mut all_resolved = true;
+                        for (values_arr, leaf_len) in dict_leaves {
+                            if let Some(retained) = extract_retained_flat_dict_any(&values_arr) {
+                                resolved_leaves
+                                    .push((ResolvedDictBacking::Flat(retained), leaf_len));
+                            } else if let Some(backing) = resolve_dict_values_backing(
+                                &values_arr,
+                                col_field,
+                                prior_scratch,
+                                &mut prepared_aux_total,
+                                scratch_res,
+                                ctx,
+                                cancel,
+                            )? {
+                                resolved_leaves.push((backing, leaf_len));
+                            } else {
+                                all_resolved = false;
+                                break;
                             }
                         }
+                        if all_resolved {
+                            let onpair_cache =
+                                crate::oracle::vortex_scan::session_decoded_onpair_cache(
+                                    ctx.session(),
+                                );
+                            for (backing, leaf_len) in resolved_leaves {
+                                match backing {
+                                    ResolvedDictBacking::Flat(retained) => {
+                                        aggregator
+                                            .ingest_global_full_dict(0, &retained, leaf_len)?;
+                                    }
+                                    ResolvedDictBacking::VarBinView { dict, validity } => {
+                                        let (entry_hashes, precomputed_hashes) =
+                                            onpair_cache.as_ref().map_or((None, 0), |cache| {
+                                                cache.entry_hashes_or_init(&dict, &validity)
+                                            });
+                                        aggregator.ingest_global_full_cached_varbinview(
+                                            0,
+                                            &dict,
+                                            &validity,
+                                            entry_hashes,
+                                            precomputed_hashes,
+                                            leaf_len,
+                                        )?;
+                                    }
+                                }
+                            }
+                            scratch_res.sync_exact(prior_scratch)?;
+                            continue;
+                        }
+                        drop(resolved_leaves);
                         scratch_res.sync_exact(prior_scratch)?;
-                        continue;
                     }
-                    scratch_res.sync_exact(prior_scratch)?;
                 }
 
                 // If any needed columns are multi-chunk `Dict` / `Filter(Dict)`
@@ -6377,7 +6579,7 @@ mod tests {
             None,
         );
         let mut exec_ctx = session.create_execution_ctx();
-        let (admitted_byte_range, _, _) = super::try_ingest_file_full_dict_domain(
+        let admission_byte_range = super::try_ingest_file_full_dict_domain(
             &pf_byte_range,
             schema.field(0),
             &session,
@@ -6390,7 +6592,7 @@ mod tests {
         .await
         .expect("byte range check");
         assert!(
-            !admitted_byte_range,
+            !admission_byte_range.is_admitted(),
             "partial byte range must deny full-dictionary-domain admission"
         );
         drop((agg_range, scratch_res));
@@ -6612,7 +6814,7 @@ mod tests {
         let generous_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
         let mut gen_scratch = FusedReservation::new("test_sec_b_gen", &generous_pool);
         let mut gen_agg = FusedDistinctAggregator::new(spec, Arc::clone(&generous_pool), None);
-        let (admitted, _, _) = super::try_ingest_file_full_dict_domain(
+        let admission = super::try_ingest_file_full_dict_domain(
             &pf,
             schema.field(0),
             &session,
@@ -6625,7 +6827,7 @@ mod tests {
         .await
         .expect("generous pool succeeds even under cache refusal");
         assert!(
-            admitted,
+            admission.is_admitted(),
             "unsorted DictLayout with all_values_referenced=true must be admitted"
         );
         drop(gen_scratch);

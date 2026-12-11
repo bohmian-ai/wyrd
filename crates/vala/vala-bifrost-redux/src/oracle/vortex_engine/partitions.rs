@@ -7,7 +7,8 @@ use crate::oracle::memory::{RegionDepot, oracle_region_depot, vec_growth_bytes_f
 use super::agg_state::{AccSlot, ScatterSpec, TypedScatterCol};
 use super::german_str::{HashedGermanStr, SharedBorrowedDicts};
 use super::key_layout::{
-    FixedKeySchema, FixedPlusStrSchema, GroupKey, KeyLayout, RowBytesKeySchema, StrKeySchema,
+    CompactFixed64StrKey, FixedKeySchema, FixedPlusStrSchema, GroupKey, KeyLayout,
+    RowBytesKeySchema, StrKeySchema,
 };
 use super::memory::IngestReservationPool;
 use super::unordered_limit::LockedKeys;
@@ -348,13 +349,24 @@ impl<K: GroupKey> Default for PartitionInput<K> {
     }
 }
 
-/// Narrow `u64` or wide `u128` ingest partition slots for `FixedPlusStr`'s
-/// empty-string (`""`) side.
-pub(crate) enum EmptyStrPartitions {
-    /// 64-bit empty-string side partitions (`total_bits <= 64`).
-    U64(Box<[PartitionSlot<u64>; NUM_PARTITIONS]>),
-    /// 128-bit empty-string side partitions (`total_bits > 64`).
-    U128(Box<[PartitionSlot<u128>; NUM_PARTITIONS]>),
+/// Narrow 64-bit (24-byte [`CompactFixed64StrKey`] + 8-byte `u64`) or wide
+/// 128-bit (48-byte `(u128, HashedGermanStr)` + 16-byte `u128`) ingest
+/// partition slots for `FixedPlusStr`.
+pub(crate) enum FixedPlusStrPartitions {
+    /// Compact 64-bit fixed-key lane (`total_bits <= 64`).
+    U64 {
+        /// Non-empty and `NULL` string key partitions (24 bytes per key).
+        main: Box<[PartitionSlot<CompactFixed64StrKey>; NUM_PARTITIONS]>,
+        /// Lazily populated non-null `""` side partitions (8 bytes per key).
+        empty_str: Box<[PartitionSlot<u64>; NUM_PARTITIONS]>,
+    },
+    /// Wide 128-bit fixed-key lane (`total_bits > 64`).
+    U128 {
+        /// Non-empty and `NULL` string key partitions (48 bytes per key).
+        main: Box<[PartitionSlot<(u128, HashedGermanStr)>; NUM_PARTITIONS]>,
+        /// Lazily populated non-null `""` side partitions (16 bytes per key).
+        empty_str: Box<[PartitionSlot<u128>; NUM_PARTITIONS]>,
+    },
 }
 
 /// Completed ingest output shared immutably across all merge output partitions.
@@ -422,15 +434,13 @@ pub(crate) enum IngestPartitions {
         /// Per-partition ingest slots.
         parts: [PartitionSlot<HashedGermanStr>; NUM_PARTITIONS],
     },
-    /// `NUM_PARTITIONS` partitions of `FixedPlusStr` (`main` + lazy `empty_str`
-    /// narrow `u64` or wide `u128` partitions).
+    /// `NUM_PARTITIONS` partitions of `FixedPlusStr` on either the compact
+    /// 64-bit or wide 128-bit lane (`main` + lazy `empty_str`).
     FixedPlusStr {
         /// Combined fixed + string key schema.
         schema: FixedPlusStrSchema,
-        /// Non-empty and `NULL` string key partitions.
-        main: [PartitionSlot<(u128, HashedGermanStr)>; NUM_PARTITIONS],
-        /// Lazily populated non-null `""` side partitions (`u64` when `total_bits <= 64`).
-        empty_str: EmptyStrPartitions,
+        /// Narrow 64-bit or wide 128-bit partition slots.
+        lanes: FixedPlusStrPartitions,
     },
     /// Locked-keys unordered-LIMIT results already merged across all workers.
     Locked {

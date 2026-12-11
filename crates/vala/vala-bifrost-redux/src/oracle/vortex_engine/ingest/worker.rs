@@ -5,6 +5,8 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 
+use crate::oracle::memory::{flat_tag_table_next_growth_peak, vec_growth_bytes_for};
+
 use super::super::agg_state::{
     AccSlot, AggKind, PreResolvedDictAgg, ResolvedSegment, RowSelection, ScatterSpec,
 };
@@ -277,6 +279,9 @@ pub(crate) struct WorkerKeyState<K: GroupKey> {
     null_acc: Option<Vec<AccSlot>>,
     /// Number of aggregate expressions per group (`aggs.len()`).
     num_aggs: usize,
+    /// Maximum distinct entries retained in the worker-local L2 hash table
+    /// before flushing and transitioning to radix scatter mode.
+    l2_max_entries: usize,
     /// Optional per-worker pre-admission reservation charged BEFORE checking
     /// out new scatter blocks from [`crate::oracle::memory::oracle_region_depot`]
     /// and released once the batch-level [`TrackedReservation`] reconciles.
@@ -316,9 +321,47 @@ impl<K: GroupKey> WorkerKeyState<K> {
             scatter_parts: std::array::from_fn(|_| PartitionScatter::new(scatter_spec)),
             null_acc: None,
             num_aggs: aggs.len(),
+            l2_max_entries: INGEST_L2_MAX_ENTRIES,
             scatter_res,
             oom_err: None,
         }
+    }
+
+    /// Overrides the worker-local L2 hash table entry bound, allowing sparse
+    /// fixed-width numeric keys to stay in direct bounded-hash L2 mode within
+    /// the per-worker dense memory budget before transitioning to radix
+    /// scatter. When `max_entries == 0`, transitions immediately to scatter
+    /// mode so even a single oversized group is never forced into L2.
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_l2_max_entries(mut self, max_entries: usize) -> Self {
+        self.l2_max_entries = max_entries;
+        if max_entries == 0 {
+            self.scattered_mode = true;
+        }
+        self
+    }
+
+    /// Returns `true` if a deferred `ResourcesExhausted` error has been
+    /// recorded during L2 or scatter memory pre-admission.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_oom_err(&self) -> bool {
+        self.oom_err.is_some()
+    }
+
+    /// Returns a mutable slice over the worker's flat row-major L2 accumulator
+    /// slots (`l2_keys.len() * num_aggs`).
+    #[inline]
+    pub(crate) fn l2_accs_mut(&mut self) -> &mut [AccSlot] {
+        &mut self.l2_accs
+    }
+
+    /// Returns the number of aggregate expressions per group (`aggs.len()`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn num_aggs(&self) -> usize {
+        self.num_aggs
     }
 
     /// Returns the number of scatter pre-admission bytes currently held in
@@ -390,7 +433,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// This is the single authoritative L2→scatter transition point, guaranteeing
     /// L2 entries are always flushed and L2 buffers released before scatter begins.
     #[inline]
-    fn enter_scatter_mode(&mut self) {
+    pub(crate) fn enter_scatter_mode(&mut self) {
         self.flush_l2_to_parts(false);
         self.scattered_mode = true;
     }
@@ -474,7 +517,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     self.l2_accs[base + ai].add_count(1);
                 }
             }
-            if self.l2_keys.len() >= INGEST_L2_MAX_ENTRIES {
+            if self.l2_keys.len() >= self.l2_max_entries {
                 self.enter_scatter_mode();
             }
             return;
@@ -583,7 +626,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     work.l2_slot_indices
                         .push(u32::try_from(slot_idx).expect("L2 slot fits in u32"));
                     start_pos = pos + 1;
-                    if self.l2_keys.len() >= INGEST_L2_MAX_ENTRIES {
+                    if self.l2_keys.len() >= self.l2_max_entries {
                         overflowed = true;
                         break;
                     }
@@ -615,7 +658,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
                         );
                     }
                     start_pos = pos + 1;
-                    if self.l2_keys.len() >= INGEST_L2_MAX_ENTRIES {
+                    if self.l2_keys.len() >= self.l2_max_entries {
                         self.enter_scatter_mode();
                         break;
                     }
@@ -756,7 +799,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 }
             }
         }
-        if self.l2_keys.len() >= INGEST_L2_MAX_ENTRIES {
+        if self.l2_keys.len() >= self.l2_max_entries {
             self.flush_l2_to_parts(true);
         }
     }
@@ -781,7 +824,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 self.l2_accs[base + ai].merge(kind, folded[ai], &store);
             }
         }
-        if self.l2_keys.len() >= INGEST_L2_MAX_ENTRIES {
+        if self.l2_keys.len() >= self.l2_max_entries {
             self.flush_l2_to_parts(true);
         }
     }
@@ -809,7 +852,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     self.l2_accs[base + ai].add_count(count);
                 }
             }
-            if self.l2_keys.len() >= INGEST_L2_MAX_ENTRIES {
+            if self.l2_keys.len() >= self.l2_max_entries {
                 self.enter_scatter_mode();
             }
             return;
@@ -863,6 +906,14 @@ impl<K: GroupKey> WorkerKeyState<K> {
         if inserted {
             self.l2_keys.push(key);
             self.l2_hashes.push(hash);
+            if self.num_aggs > 0
+                && self.l2_accs.len().saturating_add(self.num_aggs) > self.l2_accs.capacity()
+            {
+                // Reserve once before pushing all aggregates so `Vec::reserve`
+                // matches `vec_growth_bytes_for(&self.l2_accs, self.num_aggs)`
+                // without per-push power-of-two overshoot.
+                self.l2_accs.reserve(self.num_aggs);
+            }
             for kind in aggs {
                 self.l2_accs.push(AccSlot::init(kind));
             }
@@ -1128,64 +1179,340 @@ impl<K: GroupKey> WorkerKeyState<K> {
 }
 
 impl<K: FixedIntKey> WorkerKeyState<K> {
-    /// Fused single-pass scatter for `FixedU32`/`FixedU64`/`FixedU128` when
-    /// `self.scattered_mode && self.distinct_streams.is_empty()` and the segment
-    /// has zero nulls: hashes `raw_keys` in registers directly into
-    /// `part_indices` / `scatter_parts` without materializing intermediate
-    /// `(K, u64)` key-hash vectors.
-    pub(crate) fn scatter_fixed_segment_fused(
-        &mut self,
-        raw_keys: &[u128],
-        resolved: ResolvedSegment<'_>,
-        scratch: &WorkerScratch<'_>,
-        work: &mut SegmentWorkBufs,
-    ) {
-        if resolved.cols.is_empty() {
-            let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-            let mut stage = IngestRleSwwcStage::<K>::new();
-            for &w in raw_keys {
-                let key = K::from_u128_word(w);
-                stage.push(key, key.hash_fixed(), &store, self);
+    /// Estimates peak additional heap bytes required if inserting one new L2
+    /// group triggers `FlatTagTable::grow` (replacement peak while the old
+    /// table stays live) or independent vector growth in `l2_keys`,
+    /// `l2_hashes`, or `l2_accs`.
+    #[inline]
+    fn next_l2_insert_peak_growth_bytes(&self) -> (usize, usize) {
+        let table_peak = flat_tag_table_next_growth_peak(&self.l2_table);
+        let vec_growth = vec_growth_bytes_for(&self.l2_keys, 1)
+            .saturating_add(vec_growth_bytes_for(&self.l2_hashes, 1))
+            .saturating_add(vec_growth_bytes_for(&self.l2_accs, self.num_aggs));
+        (table_peak, vec_growth)
+    }
+
+    /// Probes or inserts fixed-width integer `key` into the worker's bounded L2
+    /// open-addressed hash table, returning `Some((slot_idx, did_hash))` or
+    /// `None` if L2 capacity pre-admission fails (recording `ResourcesExhausted`
+    /// in [`Self::oom_err`]).
+    ///
+    /// Consecutive identical keys hit [`Self::rle_last`] in registers with zero
+    /// hashing and zero hash-table probing. At capacity boundaries, probes
+    /// existing entries first so duplicate keys never trigger false OOM, and
+    /// pre-admits any `FlatTagTable` or vector growth into [`Self::scatter_res`]
+    /// before allocating.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct L2 keys exceeds `u32::MAX`.
+    #[inline]
+    fn l2_get_or_insert_fixed(&mut self, key: K, aggs: &[AggKind]) -> Option<(usize, bool)> {
+        if self.oom_err.is_some() {
+            return None;
+        }
+        if let Some((last_k, last_slot)) = self.rle_last
+            && last_k == key
+        {
+            return Some((last_slot, false));
+        }
+        let hash = key.hash_fixed();
+        let th = table_hash(hash);
+        let mut table_peak = 0usize;
+        let mut old_table_bytes = 0usize;
+        if self.scatter_res.is_some() {
+            let (tp, vec_growth) = self.next_l2_insert_peak_growth_bytes();
+            table_peak = tp;
+            let total_peak = tp.saturating_add(vec_growth);
+            if total_peak > 0 {
+                let keys_ref: &[K] = &self.l2_keys;
+                let hashes_ref: &[u64] = &self.l2_hashes;
+                if let Some(&existing) = self.l2_table.find(th, |&slot| {
+                    let s = slot as usize;
+                    hashes_ref[s] == hash && keys_ref[s] == key
+                }) {
+                    let slot = existing as usize;
+                    self.rle_last = Some((key, slot));
+                    return Some((slot, true));
+                }
+                old_table_bytes = self.l2_table.allocation_size();
+                if let Some(res) = self.scatter_res.as_mut()
+                    && let Err(err) = res.try_grow(total_peak)
+                {
+                    self.oom_err = Some(err);
+                    return None;
+                }
             }
-            stage.flush(self);
-            return;
+        }
+        let next_idx = u32::try_from(self.l2_keys.len()).expect("L2 keys fit in u32");
+        let keys_ref: &[K] = &self.l2_keys;
+        let hashes_ref: &[u64] = &self.l2_hashes;
+        let (&mut idx, inserted) = self.l2_table.get_or_insert_with(
+            th,
+            |&slot| {
+                let s = slot as usize;
+                hashes_ref[s] == hash && keys_ref[s] == key
+            },
+            |&slot| table_hash(hashes_ref[slot as usize]),
+            || next_idx,
+        );
+        if inserted {
+            if table_peak > 0
+                && old_table_bytes > 0
+                && let Some(res) = self.scatter_res.as_mut()
+            {
+                let release = old_table_bytes.min(res.size());
+                if release > 0 {
+                    res.shrink(release);
+                }
+            }
+            self.l2_keys.push(key);
+            self.l2_hashes.push(hash);
+            if self.num_aggs > 0
+                && self.l2_accs.len().saturating_add(self.num_aggs) > self.l2_accs.capacity()
+            {
+                // Reserve once before pushing all aggregates so `Vec::reserve`
+                // matches `vec_growth_bytes_for(&self.l2_accs, self.num_aggs)`
+                // without per-push power-of-two overshoot.
+                self.l2_accs.reserve(self.num_aggs);
+            }
+            for kind in aggs {
+                self.l2_accs.push(AccSlot::init(kind));
+            }
+        }
+        let slot = idx as usize;
+        self.rle_last = Some((key, slot));
+        Some((slot, true))
+    }
+
+    /// Single-pass run-accumulating L2 ingestion for `COUNT(*)`-only (or
+    /// aggregate-free) fixed-width integer plans.
+    ///
+    /// Collapses consecutive identical keys in registers, hashes and probes the
+    /// bounded L2 table once per run, and transitions via
+    /// [`Self::enter_scatter_mode`] if distinct keys reach `l2_max_entries`.
+    /// Stops early if L2 pre-admission records a deferred OOM error.
+    /// Returns `(consumed_rows, hashes_computed)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct L2 keys exceeds `u32::MAX`.
+    pub(crate) fn ingest_fixed_count_star_l2(
+        &mut self,
+        keys: &[K],
+        aggs: &[AggKind],
+    ) -> (usize, usize) {
+        let mut pos = 0usize;
+        let mut hashes = 0usize;
+        while pos < keys.len() {
+            let k = keys[pos];
+            let start = pos;
+            pos += 1;
+            while pos < keys.len() && keys[pos] == k {
+                pos += 1;
+            }
+            let Some((slot_idx, did_hash)) = self.l2_get_or_insert_fixed(k, aggs) else {
+                return (start, hashes);
+            };
+            hashes += usize::from(did_hash);
+            if self.num_aggs > 0 {
+                self.l2_accs[slot_idx].lo =
+                    self.l2_accs[slot_idx].lo.wrapping_add((pos - start) as u64);
+            }
+            if self.l2_keys.len() >= self.l2_max_entries {
+                self.enter_scatter_mode();
+                return (pos, hashes);
+            }
+        }
+        (keys.len(), hashes)
+    }
+
+    /// Maps leading fixed-width `keys` into L2 slot indices in `slot_indices`
+    /// without materializing an intermediate `(K, u64)` vector, bypassing
+    /// hashing and probing for consecutive identical keys.
+    ///
+    /// Returns `(consumed_rows, hashes_computed, overflowed)`. When
+    /// `overflowed` is `true`, the caller must finish updating L2 accumulators
+    /// for `0..consumed_rows` and then call [`Self::enter_scatter_mode`] before
+    /// scattering `&keys[consumed_rows..]`. Stops early with `overflowed = false`
+    /// if L2 pre-admission records a deferred OOM error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct L2 keys exceeds `u32::MAX`.
+    pub(crate) fn prepare_fixed_l2_slots(
+        &mut self,
+        keys: &[K],
+        aggs: &[AggKind],
+        slot_indices: &mut Vec<u32>,
+    ) -> (usize, usize, bool) {
+        slot_indices.clear();
+        slot_indices.reserve(keys.len());
+        let mut hashes = 0usize;
+        let mut pos = 0usize;
+        while pos < keys.len() {
+            let k = keys[pos];
+            let Some((slot_idx, did_hash)) = self.l2_get_or_insert_fixed(k, aggs) else {
+                return (pos, hashes, false);
+            };
+            hashes += usize::from(did_hash);
+            let slot_u32 = u32::try_from(slot_idx).expect("L2 slot fits in u32");
+            slot_indices.push(slot_u32);
+            pos += 1;
+            while pos < keys.len() && keys[pos] == k {
+                slot_indices.push(slot_u32);
+                pos += 1;
+            }
+            if self.l2_keys.len() >= self.l2_max_entries {
+                return (pos, hashes, true);
+            }
+        }
+        (keys.len(), hashes, false)
+    }
+
+    /// Scattered-mode count-only (`cols.is_empty()`) ingestion over fixed-width
+    /// `keys`: collapses consecutive identical keys into `(key, run_len)` runs
+    /// in registers, hashes once per run, and flushes via
+    /// [`IngestSwwcRunStage`].
+    ///
+    /// Returns the number of key hashes actually computed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a clamped run-length chunk exceeds `u16::MAX` (unreachable).
+    pub(crate) fn scatter_fixed_count_only_runs(&mut self, keys: &[K]) -> usize {
+        if keys.is_empty() {
+            return 0;
+        }
+        let mut stage = IngestSwwcRunStage::<K>::new();
+        let mut hashes = 0usize;
+        let mut pos = 0usize;
+        while pos < keys.len() {
+            let k = keys[pos];
+            let start = pos;
+            pos += 1;
+            while pos < keys.len() && keys[pos] == k {
+                pos += 1;
+            }
+            let h = k.hash_fixed();
+            hashes += 1;
+            let mut remaining = pos - start;
+            while remaining > 0 {
+                let chunk = remaining.min(usize::from(u16::MAX));
+                let chunk_u16 = u16::try_from(chunk).expect("clamped to u16::MAX");
+                stage.push_run(k, h, chunk_u16, self);
+                remaining -= chunk;
+            }
+        }
+        stage.flush(self);
+        hashes
+    }
+
+    /// Scattered-mode ingestion with aggregate columns over fixed-width `keys`,
+    /// reusing the partition index across consecutive identical keys to avoid
+    /// redundant hashing.
+    ///
+    /// Returns the number of key hashes actually computed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `NUM_PARTITIONS` exceeds `u8::MAX` or if `selection` indices
+    /// starting at `start_offset` are out of bounds for `resolved`.
+    pub(crate) fn scatter_fixed_slice_with_cols(
+        &mut self,
+        keys: &[K],
+        selection: RowSelection<'_>,
+        start_offset: usize,
+        resolved: ResolvedSegment<'_>,
+        work: &mut SegmentWorkBufs,
+    ) -> usize {
+        if keys.is_empty() {
+            return 0;
         }
         work.part_indices.clear();
-        work.part_indices.reserve(raw_keys.len());
+        work.part_indices.reserve(keys.len());
         let mut part_counts = [0usize; NUM_PARTITIONS];
-        for &w in raw_keys {
-            let key = K::from_u128_word(w);
-            let h = key.hash_fixed();
-            let p = u8::try_from(h & ((NUM_PARTITIONS - 1) as u64))
-                .expect("partition index fits in u8");
+        let mut hashes = 0usize;
+        let mut prev: Option<(K, u8)> = None;
+        for &key in keys {
+            let p = if let Some((prev_k, prev_p)) = prev
+                && prev_k == key
+            {
+                prev_p
+            } else {
+                let h = key.hash_fixed();
+                hashes += 1;
+                let p = u8::try_from(h & ((NUM_PARTITIONS - 1) as u64))
+                    .expect("partition index fits in u8");
+                prev = Some((key, p));
+                p
+            };
             work.part_indices.push(p);
             part_counts[usize::from(p)] += 1;
         }
         for (p, &cnt) in part_counts.iter().enumerate() {
             if cnt > 0 && !self.roll_scatter_block(p, cnt, false) {
-                return;
+                return hashes;
             }
         }
-        for (&w, &p) in raw_keys.iter().zip(work.part_indices.iter()) {
-            self.scatter_parts[usize::from(p)]
-                .keys
-                .push(K::from_u128_word(w));
+        for (&key, &p) in keys.iter().zip(work.part_indices.iter()) {
+            self.scatter_parts[usize::from(p)].keys.push(key);
         }
-        resolved.scatter_contiguous(0, &work.part_indices, &mut self.scatter_parts);
+        match selection {
+            RowSelection::Dense => {
+                resolved.scatter_contiguous(
+                    start_offset,
+                    &work.part_indices,
+                    &mut self.scatter_parts,
+                );
+            }
+            RowSelection::Selected(row_indices) => {
+                resolved.scatter_selected(
+                    &row_indices[start_offset..],
+                    &work.part_indices,
+                    &mut self.scatter_parts,
+                );
+            }
+        }
+        hashes
     }
 }
 
 impl WorkerKeyState<u128> {
     /// Single-pass stack-SWWC scatter for `FixedU128` with inline-packed
     /// aggregate payload in the high bits: hashes `w & key_mask` to choose the
-    /// radix partition and flushes 64 B (4 × `u128`) cache-line bursts into
+    /// radix partition (reusing the hash across consecutive identical key bits)
+    /// and flushes 64 B (4 × `u128`) cache-line bursts into
     /// `scatter_parts[p].keys` with zero `part_indices` or `run_lens`.
-    pub(crate) fn scatter_inline_u128_segment(&mut self, packed_keys: &[u128], key_mask: u128) {
+    ///
+    /// Returns the number of key hashes actually computed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`NUM_PARTITIONS`] exceeds `usize::MAX` (unreachable).
+    pub(crate) fn scatter_inline_u128_segment(
+        &mut self,
+        packed_keys: &[u128],
+        key_mask: u128,
+    ) -> usize {
         let mut stage = IngestSwwcStage::<u128>::new();
+        let mut hashes = 0usize;
+        let mut prev: Option<(u128, u64)> = None;
         for &w in packed_keys {
-            let h = mix_u128(w & key_mask);
+            let key_bits = w & key_mask;
+            let h = if let Some((prev_bits, prev_h)) = prev
+                && prev_bits == key_bits
+            {
+                prev_h
+            } else {
+                let h = mix_u128(key_bits);
+                hashes += 1;
+                prev = Some((key_bits, h));
+                h
+            };
             stage.push(w, h, self);
         }
         stage.flush(self);
+        hashes
     }
 }

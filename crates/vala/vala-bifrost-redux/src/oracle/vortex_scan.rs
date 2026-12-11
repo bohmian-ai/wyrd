@@ -70,6 +70,18 @@ use crate::storage::{
 };
 use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
 
+/// Demand-specific length/emptiness mode for front-coded dictionary decoding
+/// without full [`FlatDict`] string expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FrontCodedLengthDemand {
+    /// Compact views carry each entry's exact byte length (`octet_length`,
+    /// `bit_length`, emptiness `= ''` / `<> ''`, and ASCII `char_length`).
+    ByteLengthsAndEmptiness,
+    /// Compact views carry each entry's exact UTF-8 character length (`length` /
+    /// `char_length`, emptiness `= ''` / `<> ''`, and ASCII `byte_length`).
+    CharLengthsAndEmptiness,
+}
+
 /// Mutable per-attempt cancellation and governed memory-pool context bound to
 /// a [`VortexSource`], [`ImmutableSegmentUnwrapCache`], [`FrontCodedDictCache`],
 /// and [`TenantVortexReaderFactory`] prior to physical execution.
@@ -79,6 +91,11 @@ pub(crate) struct VortexAttemptContext {
     cancel: RwLock<CancellationToken>,
     /// Active query execution memory pool for namespace-refusal fallback charging.
     memory_pool: RwLock<Option<Arc<dyn MemoryPool>>>,
+    /// Stable column IDs (`PARQUET:field_id` or fallback column index) whose
+    /// front-coded dictionaries are consumed strictly for byte length,
+    /// character length, emptiness (`= ''` / `<> ''`), or nullability checks,
+    /// mapped to their required [`FrontCodedLengthDemand`].
+    length_only_cols: RwLock<HashMap<u32, FrontCodedLengthDemand>>,
 }
 
 impl VortexAttemptContext {
@@ -88,6 +105,7 @@ impl VortexAttemptContext {
         Arc::new(Self {
             cancel: RwLock::new(CancellationToken::new()),
             memory_pool: RwLock::new(None),
+            length_only_cols: RwLock::new(HashMap::new()),
         })
     }
 
@@ -105,6 +123,25 @@ impl VortexAttemptContext {
         {
             *guard = Some(pool);
         }
+    }
+
+    /// Replaces the map of column IDs eligible for demand-specific front-coded
+    /// length and emptiness decoding without full string expansion.
+    fn bind_length_only_cols(&self, cols: impl IntoIterator<Item = (u32, FrontCodedLengthDemand)>) {
+        if let Ok(mut guard) = self.length_only_cols.write() {
+            guard.clear();
+            guard.extend(cols);
+        }
+    }
+
+    /// Returns the demand-specific length/emptiness mode for `col_id` on this
+    /// query attempt, or `None` when full string payloads are required.
+    #[must_use]
+    fn length_only_demand(&self, col_id: u32) -> Option<FrontCodedLengthDemand> {
+        self.length_only_cols
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&col_id).copied())
     }
 
     /// Returns a cheap clone of the current attempt cancellation token.
@@ -326,6 +363,15 @@ pub(super) fn bind_plan_attempt_context(
         (plan as &dyn std::any::Any).downcast_ref::<super::vortex_engine::VortexAggregateExec>()
     {
         bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());
+        let len_only_cols = super::vortex_engine::dict_eval::length_and_emptiness_only_col_ids(agg);
+        if let Some(session_var) = {
+            use vortex::session::SessionExt as _;
+            agg.vortex_source()
+                .vortex_session()
+                .get_opt::<VortexAttemptSession>()
+        } {
+            session_var.0.bind_length_only_cols(len_only_cols);
+        }
     }
     for child in plan.children() {
         bind_plan_attempt_context(child.as_ref(), cancel.clone(), memory_pool.clone());
@@ -1349,6 +1395,501 @@ fn decode_front_coded_default_charged(
     Ok(array)
 }
 
+/// Test-only counter recording how many times demand-specific front-coded
+/// length and emptiness decoding ran without expanding a full [`FlatDict`].
+#[cfg(test)]
+static FRONT_CODED_LENGTHS_DECODE_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Compact demand-specific length and emptiness metadata decoded directly from
+/// a front-coded UTF-8/binary dictionary without reconstructing full string
+/// payloads (`FlatDict`).
+///
+/// Byte lengths are computed in a single `O(N)` pass via `prefix_len + suffix_len`,
+/// emptiness is detected from `byte_len == 0` on valid entries, and UTF-8
+/// character lengths reuse `byte_lengths` zero-copy when every valid entry is
+/// ASCII.
+pub(crate) struct CachedFrontCodedLengths {
+    /// Exact byte length of every dictionary entry (`0` for NULL entries).
+    byte_lengths: Arc<[u32]>,
+    /// Exact UTF-8 character lengths when at least one valid entry contains
+    /// non-ASCII bytes; `None` when every valid entry is pure ASCII (in which
+    /// case `char_len[i] == byte_lengths[i]`).
+    char_lengths: Option<Arc<[u32]>>,
+    /// Exact validity mask when the front-coded dictionary contains NULLs;
+    /// `None` when every entry is valid.
+    validity: Option<vortex::mask::Mask>,
+    /// Dictionary code of the first valid empty string (`""`), if any.
+    empty_code: Option<u32>,
+    /// Total number of valid empty-string entries in the dictionary.
+    empty_count: u32,
+    /// Query execution memory reservation covering `byte_lengths`, optional
+    /// `char_lengths`, optional `validity`, and the compact `VarBinView` views
+    /// buffer retained alongside this entry.
+    _reservation: Option<MemoryReservation>,
+}
+
+impl CachedFrontCodedLengths {
+    /// Returns the number of entries in this dictionary.
+    #[inline]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.byte_lengths.len()
+    }
+
+    /// Returns the shared per-entry byte length slice (`0` for NULLs).
+    #[inline]
+    #[must_use]
+    pub(crate) fn byte_lengths(&self) -> &Arc<[u32]> {
+        &self.byte_lengths
+    }
+
+    /// Returns the shared per-entry UTF-8 character length slice (`0` for NULLs),
+    /// reusing [`Self::byte_lengths`] zero-copy when the dictionary is pure ASCII.
+    #[inline]
+    #[must_use]
+    pub(crate) fn char_lengths(&self) -> &Arc<[u32]> {
+        self.char_lengths.as_ref().unwrap_or(&self.byte_lengths)
+    }
+
+    /// Returns the dictionary validity mask when NULL entries exist, or `None`
+    /// when all entries are valid.
+    #[inline]
+    #[must_use]
+    pub(crate) fn validity(&self) -> Option<&vortex::mask::Mask> {
+        self.validity.as_ref()
+    }
+
+    /// Returns the code of the first valid empty string (`""`), if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn empty_code(&self) -> Option<u32> {
+        self.empty_code
+    }
+
+    /// Returns the count of valid empty-string entries in this dictionary.
+    #[inline]
+    #[must_use]
+    pub(crate) fn empty_count(&self) -> u32 {
+        self.empty_count
+    }
+
+    /// Returns `true` when every valid entry is pure ASCII and character
+    /// lengths share [`Self::byte_lengths`] zero-copy.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_ascii(&self) -> bool {
+        self.char_lengths.is_none()
+    }
+}
+
+/// Zero-copy external buffer owner attaching [`CachedFrontCodedLengthsEntry`]
+/// to the tiny shared ASCII `'x'` backing buffer of a length- and
+/// emptiness-preserving `VarBinViewArray`.
+struct FrontCodedLengthsOwner {
+    /// Retained length/emptiness entry (shared `'x'` bytes, views, metadata,
+    /// and execution-pool reservation), kept alive for the exact lifetime of
+    /// the returned `VarBinViewArray`s so `FrontCodedDictCache::lengths_cache`
+    /// can hold a `Weak` reference without pinning query-pool reservations
+    /// after scan completion.
+    entry: Arc<CachedFrontCodedLengthsEntry>,
+}
+
+impl AsRef<[u8]> for FrontCodedLengthsOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.entry.backing_bytes.as_ref()
+    }
+}
+
+/// Cached demand-specific front-coded lengths paired with the prebuilt compact
+/// `BinaryView` buffer and tiny shared `'x'` backing buffer so concurrent or
+/// repeated readers wrap in `O(1)`.
+struct CachedFrontCodedLengthsEntry {
+    /// Decoded length, emptiness, and validity metadata.
+    cached: Arc<CachedFrontCodedLengths>,
+    /// Shared ASCII `'x'` backing buffer (`max_view_len.max(1)` bytes).
+    backing_bytes: Arc<[u8]>,
+    /// Compact `BinaryView` descriptors encoding each entry's exact demanded
+    /// length (`byte_len` or `char_len`) and emptiness (`0` vs `> 0`) for
+    /// Vortex pushed-down projections and filters.
+    views: vortex::buffer::Buffer<vortex::array::arrays::varbinview::BinaryView>,
+}
+
+/// Extracts [`CachedFrontCodedLengths`] in `O(1)` when `array` is an unsliced
+/// compact `VarBinView` produced by demand-specific front-coded length decoding
+/// with matching length and validity.
+#[must_use]
+pub(crate) fn extract_front_coded_lengths(
+    array: &vortex::array::ArrayRef,
+) -> Option<Arc<CachedFrontCodedLengths>> {
+    use vortex::array::arrays::VarBinView;
+    use vortex::array::validity::Validity;
+
+    let vbv = array.as_opt::<VarBinView>()?;
+    let host = vbv.data_buffers().first()?.as_host_opt()?;
+    let owner = host.external_owner::<FrontCodedLengthsOwner>()?;
+    let cached = &owner.entry.cached;
+    if vbv.len() != cached.len() {
+        return None;
+    }
+    let validity = vbv.validity().ok()?;
+    let validity_ok = match cached.validity() {
+        None => matches!(validity, Validity::NonNullable | Validity::AllValid),
+        Some(mask) => {
+            if mask.all_false() {
+                matches!(validity, Validity::AllInvalid | Validity::Array(_))
+            } else {
+                matches!(validity, Validity::Array(_))
+            }
+        }
+    };
+    validity_ok.then(|| Arc::clone(cached))
+}
+
+/// Wraps a [`CachedFrontCodedLengthsEntry`] into a compact `VarBinViewArray`
+/// preserving exact emptiness (`""` vs `"x"`), `NULL` validity, and `dtype`
+/// without expanding full front-coded string payloads.
+fn varbinview_from_front_coded_lengths(
+    entry: &Arc<CachedFrontCodedLengthsEntry>,
+    dtype: vortex::array::dtype::DType,
+) -> vortex::array::ArrayRef {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::dtype::Nullability;
+    use vortex::array::validity::Validity;
+
+    let (dtype, validity) = match entry.cached.validity() {
+        None => {
+            let validity = Validity::from(dtype.nullability());
+            (dtype, validity)
+        }
+        Some(mask) => (
+            dtype.as_nullable(),
+            Validity::from_mask(mask.clone(), Nullability::Nullable),
+        ),
+    };
+    let data_buf = ByteBuffer::from_external_owner(
+        FrontCodedLengthsOwner {
+            entry: Arc::clone(entry),
+        },
+        Alignment::of::<u8>(),
+    );
+    let views_buf = entry.views.clone().into_byte_buffer();
+    let arr = VarBinViewArray::new_handle(
+        BufferHandle::new_host(views_buf),
+        Arc::from([BufferHandle::new_host(data_buf)]),
+        dtype,
+        validity,
+    );
+    arr.into_array()
+}
+
+/// Counts UTF-8 scalar values (non-continuation bytes) in `bytes`.
+#[inline]
+fn utf8_lead_byte_count(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
+}
+
+/// Converts `lengths` into an `Arc<[u32]>` while pre-admitting the transient
+/// copy buffer (`lengths.len() * size_of::<u32>()`) against `reservation` and
+/// releasing it once the source vector drops.
+///
+/// # Errors
+///
+/// Returns a Vortex error if reserving the transient copy peak exceeds the
+/// bound query execution memory pool.
+fn into_arc_u32_with_peak(
+    lengths: Vec<u32>,
+    reservation: &mut Option<MemoryReservation>,
+) -> VortexResult<Arc<[u32]>> {
+    let copy_bytes = lengths.len().saturating_mul(std::mem::size_of::<u32>());
+    if let Some(res) = reservation.as_mut() {
+        res.try_grow(copy_bytes).map_err(|err| {
+            vortex::error::vortex_err!(
+                "query memory pool exhausted finalizing front-coded dictionary lengths: {err}"
+            )
+        })?;
+    }
+    let arc: Arc<[u32]> = Arc::from(lengths.into_boxed_slice());
+    if let Some(res) = reservation.as_mut() {
+        res.shrink(copy_bytes.min(res.size()));
+    }
+    Ok(arc)
+}
+
+/// Builds one compact `BinaryView` descriptor of exact length `len` pointing
+/// into the shared ASCII `'x'` backing buffer at buffer index `0`, offset `0`.
+#[inline]
+fn make_length_view(len: u32) -> vortex::array::arrays::varbinview::BinaryView {
+    use vortex::array::arrays::varbinview::BinaryView;
+
+    const INLINE_X: [u8; 12] = [b'x'; 12];
+    if len == 0 {
+        BinaryView::empty_view()
+    } else if (len as usize) <= BinaryView::MAX_INLINED_SIZE {
+        BinaryView::new_inlined(&INLINE_X[..len as usize])
+    } else {
+        BinaryView::new_ref(len, *b"xxxx", 0, 0)
+    }
+}
+
+/// Decodes byte lengths, emptiness metadata, and UTF-8 character lengths
+/// directly from a front-coded dictionary `values` array without expanding a
+/// full [`FlatDict`] string buffer.
+///
+/// Pre-admits staging, length buffers, compact length/emptiness views, shared
+/// ASCII `'x'` backing buffer (`max_view_len.max(1)` bytes), optional non-ASCII
+/// rolling scratch, and transient `Arc<[u32]>` copy peaks against `attempt`'s
+/// [`MemoryPool`] before allocating.
+///
+/// # Errors
+///
+/// Returns `FrontCodedDecodeErr::FallbackToDefault` if any entry overflows
+/// `u32` byte length, or `FrontCodedDecodeErr::Vortex` on memory-pool refusal,
+/// decompression failure, or corrupt front-coded stream data.
+fn build_front_coded_lengths(
+    values: &vortex::array::ArrayRef,
+    dtype: &vortex::array::dtype::DType,
+    demand: FrontCodedLengthDemand,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+    attempt: &VortexAttemptContext,
+) -> Result<CachedFrontCodedLengthsEntry, FrontCodedDecodeErr> {
+    use vortex::array::arrays::varbinview::BinaryView;
+    use vortex::array::arrays::{VarBinView, VarBinViewArray};
+    use vortex::array::dtype::DType;
+    use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
+
+    let n = values.len();
+    let (vbv, _staging_res) = if let Some(existing) = values.as_opt::<VarBinView>() {
+        (existing.into_owned(), None)
+    } else {
+        let staging_est = usize::try_from(values.nbytes())
+            .unwrap_or(0)
+            .max(n.saturating_mul(std::mem::size_of::<u128>()));
+        let mut staging_res = reserve_execution_before_alloc(
+            attempt,
+            "bifrost-vortex-front-coded-lengths-staging",
+            staging_est,
+            "staging compressed front-coded dictionary for lengths",
+        )
+        .map_err(FrontCodedDecodeErr::Vortex)?;
+        let vbv = values
+            .clone()
+            .execute::<VarBinViewArray>(exec_ctx)
+            .map_err(FrontCodedDecodeErr::Vortex)?;
+        let actual_staging = usize::try_from(vbv.nbytes()).unwrap_or(staging_est);
+        if let Some(ref mut res) = staging_res {
+            let current = res.size();
+            if actual_staging > current {
+                res.try_grow(actual_staging - current).map_err(|err| {
+                    FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                        "query memory pool exhausted staging compressed front-coded dictionary for lengths: {err}"
+                    ))
+                })?;
+            } else if actual_staging < current {
+                res.shrink(current - actual_staging);
+            }
+        }
+        (vbv, staging_res)
+    };
+
+    let len_bytes = n.saturating_mul(std::mem::size_of::<u32>());
+    let views_bytes = n.saturating_mul(std::mem::size_of::<BinaryView>());
+    let mask_bytes = n.div_ceil(8);
+    let initial_bytes = std::mem::size_of::<CachedFrontCodedLengths>()
+        .saturating_add(len_bytes)
+        .saturating_add(views_bytes)
+        .saturating_add(mask_bytes);
+    let mut reservation = reserve_execution_before_alloc(
+        attempt,
+        "bifrost-vortex-front-coded-lengths",
+        initial_bytes,
+        "decoding front-coded dictionary lengths",
+    )
+    .map_err(FrontCodedDecodeErr::Vortex)?;
+
+    let mask = vbv
+        .validity()
+        .map_err(FrontCodedDecodeErr::Vortex)?
+        .execute_mask(n, exec_ctx)
+        .map_err(FrontCodedDecodeErr::Vortex)?;
+    let all_valid = mask.all_true();
+    if all_valid && let Some(ref mut res) = reservation {
+        res.shrink(mask_bytes.min(res.size()));
+    }
+
+    let src_views = vbv.views();
+    let buffers: Vec<_> = vbv
+        .data_buffers()
+        .iter()
+        .map(BufferHandle::as_host)
+        .collect();
+
+    let mut byte_lengths = Vec::with_capacity(n);
+
+    let mut prev_len = 0_usize;
+    let mut empty_code = None;
+    let mut empty_count = 0_u32;
+    let mut all_ascii = true;
+    let mut max_entry_len = 0_usize;
+
+    for (idx, view) in src_views.iter().enumerate() {
+        if !all_valid && !mask.value(idx) {
+            byte_lengths.push(0);
+            prev_len = 0;
+            continue;
+        }
+        let encoded: &[u8] = if view.is_inlined() {
+            view.as_inlined().value()
+        } else {
+            let vref = view.as_view();
+            &buffers[vref.buffer_index as usize][vref.as_range()]
+        };
+        let (cur_len, payload_for_ascii) = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+            (encoded.len(), encoded)
+        } else {
+            let (shared, suffix) = parse_front_coded_prefix(encoded, idx, prev_len)
+                .map_err(FrontCodedDecodeErr::Vortex)?;
+            (shared.saturating_add(suffix.len()), suffix)
+        };
+        if all_ascii && !payload_for_ascii.is_ascii() {
+            all_ascii = false;
+        }
+        let cur_len_u32 =
+            u32::try_from(cur_len).map_err(|_| FrontCodedDecodeErr::FallbackToDefault)?;
+        if cur_len_u32 == 0 {
+            if empty_code.is_none() {
+                empty_code = u32::try_from(idx).ok();
+            }
+            empty_count = empty_count.saturating_add(1);
+        }
+        max_entry_len = max_entry_len.max(cur_len);
+        byte_lengths.push(cur_len_u32);
+        prev_len = cur_len;
+    }
+
+    let arc_byte_lengths = into_arc_u32_with_peak(byte_lengths, &mut reservation)
+        .map_err(FrontCodedDecodeErr::Vortex)?;
+
+    let char_lengths = if !all_ascii && matches!(dtype, DType::Utf8(_)) {
+        let char_alloc_bytes = len_bytes.saturating_add(max_entry_len);
+        if let Some(ref mut res) = reservation {
+            res.try_grow(char_alloc_bytes).map_err(|err| {
+                FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                    "query memory pool exhausted decoding non-ASCII front-coded character lengths: {err}"
+                ))
+            })?;
+        }
+        let mut chars = Vec::with_capacity(n);
+        let mut prev_buf = Vec::<u8>::with_capacity(max_entry_len);
+        let mut prev_char_len = 0_usize;
+
+        for (idx, view) in src_views.iter().enumerate() {
+            if !all_valid && !mask.value(idx) {
+                chars.push(0);
+                prev_buf.clear();
+                prev_char_len = 0;
+                continue;
+            }
+            let encoded: &[u8] = if view.is_inlined() {
+                view.as_inlined().value()
+            } else {
+                let vref = view.as_view();
+                &buffers[vref.buffer_index as usize][vref.as_range()]
+            };
+            let cur_chars = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+                prev_buf.clear();
+                prev_buf.extend_from_slice(encoded);
+                utf8_lead_byte_count(encoded)
+            } else {
+                let (shared, suffix) = parse_front_coded_prefix(encoded, idx, prev_buf.len())
+                    .map_err(FrontCodedDecodeErr::Vortex)?;
+                let shared_chars = if shared <= prev_buf.len() / 2 {
+                    utf8_lead_byte_count(&prev_buf[..shared])
+                } else {
+                    prev_char_len.saturating_sub(utf8_lead_byte_count(&prev_buf[shared..]))
+                };
+                let suffix_chars = utf8_lead_byte_count(suffix);
+                prev_buf.truncate(shared);
+                prev_buf.extend_from_slice(suffix);
+                shared_chars.saturating_add(suffix_chars)
+            };
+            prev_char_len = cur_chars;
+            chars.push(
+                u32::try_from(cur_chars).map_err(|_| FrontCodedDecodeErr::FallbackToDefault)?,
+            );
+        }
+        drop(prev_buf);
+        if let Some(ref mut res) = reservation {
+            res.shrink(max_entry_len.min(res.size()));
+        }
+        let arc_chars =
+            into_arc_u32_with_peak(chars, &mut reservation).map_err(FrontCodedDecodeErr::Vortex)?;
+        Some(arc_chars)
+    } else {
+        None
+    };
+
+    let view_lens: &[u32] = match demand {
+        FrontCodedLengthDemand::ByteLengthsAndEmptiness => arc_byte_lengths.as_ref(),
+        FrontCodedLengthDemand::CharLengthsAndEmptiness => {
+            char_lengths.as_deref().unwrap_or(arc_byte_lengths.as_ref())
+        }
+    };
+    let max_view_len = view_lens.iter().copied().max().unwrap_or(0) as usize;
+    let backing_len = max_view_len.max(1);
+    let backing_peak = backing_len.saturating_mul(2);
+    if let Some(ref mut res) = reservation {
+        res.try_grow(backing_peak).map_err(|err| {
+            FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                "query memory pool exhausted allocating front-coded lengths backing buffer: {err}"
+            ))
+        })?;
+    }
+    let backing_bytes: Arc<[u8]> = Arc::from(vec![b'x'; backing_len].into_boxed_slice());
+    if let Some(ref mut res) = reservation {
+        res.shrink(backing_len.min(res.size()));
+    }
+
+    let mut out_views = Vec::with_capacity(n);
+    for (idx, &vlen) in view_lens.iter().enumerate() {
+        if !all_valid && !mask.value(idx) {
+            out_views.push(BinaryView::empty_view());
+        } else {
+            out_views.push(make_length_view(vlen));
+        }
+    }
+
+    #[cfg(test)]
+    FRONT_CODED_LENGTHS_DECODE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    let cached = Arc::new(CachedFrontCodedLengths {
+        byte_lengths: arc_byte_lengths,
+        char_lengths,
+        validity: (!all_valid).then_some(mask),
+        empty_code,
+        empty_count,
+        _reservation: reservation,
+    });
+    Ok(CachedFrontCodedLengthsEntry {
+        cached,
+        backing_bytes,
+        views: vortex::buffer::Buffer::<BinaryView>::from(out_views),
+    })
+}
+
+/// Result of attempting to claim single-flight leadership for demand-specific
+/// front-coded length decoding.
+enum LengthsFlightAcquire<'a> {
+    /// A full [`RetainedFlatDict`] is already warm in `ImmutableFileCache`.
+    CachedFlat(RetainedFlatDict),
+    /// A [`CachedFrontCodedLengthsEntry`] is already warm on this session.
+    CachedLengths(Arc<CachedFrontCodedLengthsEntry>),
+    /// Caller is the sole leader responsible for decoding lengths for `key`.
+    Leader(ColdFrontCodedLeaderGuard<'a>),
+}
+
 /// RAII guard releasing a [`FlatDictKey`] single-flight slot and waking all
 /// waiting followers on leader completion, error, cancellation, or panic.
 struct ColdFrontCodedLeaderGuard<'a> {
@@ -1400,6 +1941,17 @@ struct FrontCodedDictCache {
     /// Single-flight gate coalescing concurrent cold misses BEFORE
     /// decompression and prefix-scanning inside [`Self::estimate_cold_miss`].
     cold_in_flight: std::sync::Mutex<HashMap<FlatDictKey, Arc<crate::storage::SingleFlightGate>>>,
+    /// Session-scoped weak cache of demand-specific front-coded lengths and
+    /// emptiness views, keyed by `(FlatDictKey, FrontCodedLengthDemand)` so
+    /// concurrent/repeated readers share one decode while dropping all query
+    /// memory-pool reservations immediately when scan views drop.
+    lengths_cache: std::sync::Mutex<
+        HashMap<(FlatDictKey, FrontCodedLengthDemand), Weak<CachedFrontCodedLengthsEntry>>,
+    >,
+    /// Single-flight gate coalescing concurrent length-only decodes for the
+    /// same [`FlatDictKey`].
+    lengths_in_flight:
+        std::sync::Mutex<HashMap<FlatDictKey, Arc<crate::storage::SingleFlightGate>>>,
 }
 
 impl fmt::Debug for FrontCodedDictCache {
@@ -1450,7 +2002,241 @@ impl FrontCodedDictCache {
             attempt,
             dict_slices,
             cold_in_flight: std::sync::Mutex::new(HashMap::new()),
+            lengths_cache: std::sync::Mutex::new(HashMap::new()),
+            lengths_in_flight: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Synchronously claims single-flight leadership for demand-specific
+    /// front-coded length decoding on `key`, returning a warm [`RetainedFlatDict`]
+    /// or [`CachedFrontCodedLengthsEntry`] when already resident.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if `cancel` fires while waiting on a leader.
+    fn acquire_lengths_flight_sync(
+        &self,
+        key: FlatDictKey,
+        demand: FrontCodedLengthDemand,
+        cancel: &CancellationToken,
+    ) -> VortexResult<LengthsFlightAcquire<'_>> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary preparation cancelled"
+                ));
+            }
+            if let Some(entry) = self.immutable_file_cache.get_flat_dict_any(&key) {
+                return Ok(LengthsFlightAcquire::CachedFlat(entry));
+            }
+            if let Some(entry) = self
+                .lengths_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(key, demand))
+                .and_then(Weak::upgrade)
+            {
+                return Ok(LengthsFlightAcquire::CachedLengths(entry));
+            }
+            let wait_slot = {
+                let mut flights = self
+                    .lengths_in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = self.immutable_file_cache.get_flat_dict_any(&key) {
+                    return Ok(LengthsFlightAcquire::CachedFlat(entry));
+                }
+                if let Some(entry) = self
+                    .lengths_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&(key, demand))
+                    .and_then(Weak::upgrade)
+                {
+                    return Ok(LengthsFlightAcquire::CachedLengths(entry));
+                }
+                if let Some(slot) = flights.get(&key) {
+                    Some(Arc::clone(slot))
+                } else {
+                    let slot = Arc::new(crate::storage::SingleFlightGate::new());
+                    flights.insert(key, Arc::clone(&slot));
+                    return Ok(LengthsFlightAcquire::Leader(ColdFrontCodedLeaderGuard {
+                        map: &self.lengths_in_flight,
+                        key,
+                        slot,
+                    }));
+                }
+            };
+            if let Some(slot) = wait_slot {
+                slot.wait(Some(cancel)).map_err(|_| {
+                    vortex::error::vortex_err!("front-coded dictionary preparation cancelled")
+                })?;
+            }
+        }
+    }
+
+    /// Asynchronously claims single-flight leadership for demand-specific
+    /// front-coded length decoding on `key`, awaiting any active leader
+    /// without blocking a worker thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if `cancel` fires while waiting on a leader.
+    async fn acquire_lengths_flight_async(
+        &self,
+        key: FlatDictKey,
+        demand: FrontCodedLengthDemand,
+        cancel: &CancellationToken,
+    ) -> VortexResult<LengthsFlightAcquire<'_>> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary preparation cancelled"
+                ));
+            }
+            if let Some(entry) = self.immutable_file_cache.get_flat_dict_any(&key) {
+                return Ok(LengthsFlightAcquire::CachedFlat(entry));
+            }
+            if let Some(entry) = self
+                .lengths_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(key, demand))
+                .and_then(Weak::upgrade)
+            {
+                return Ok(LengthsFlightAcquire::CachedLengths(entry));
+            }
+            let wait_slot = {
+                let mut flights = self
+                    .lengths_in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = self.immutable_file_cache.get_flat_dict_any(&key) {
+                    return Ok(LengthsFlightAcquire::CachedFlat(entry));
+                }
+                if let Some(entry) = self
+                    .lengths_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&(key, demand))
+                    .and_then(Weak::upgrade)
+                {
+                    return Ok(LengthsFlightAcquire::CachedLengths(entry));
+                }
+                if let Some(slot) = flights.get(&key) {
+                    Some(Arc::clone(slot))
+                } else {
+                    let slot = Arc::new(crate::storage::SingleFlightGate::new());
+                    flights.insert(key, Arc::clone(&slot));
+                    return Ok(LengthsFlightAcquire::Leader(ColdFrontCodedLeaderGuard {
+                        map: &self.lengths_in_flight,
+                        key,
+                        slot,
+                    }));
+                }
+            };
+            if let Some(slot) = wait_slot {
+                slot.wait_async(Some(cancel)).await.map_err(|_| {
+                    vortex::error::vortex_err!("front-coded dictionary preparation cancelled")
+                })?;
+            }
+        }
+    }
+
+    /// Synchronously decodes only byte lengths, UTF-8 character lengths, and
+    /// emptiness views for `values`, caching the result per `(FlatDictKey, demand)`
+    /// with single-flight coalescing and without expanding a full [`FlatDict`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error on cancellation, memory-pool exhaustion, or
+    /// corrupt front-coded stream data.
+    fn decode_front_coded_lengths_sync(
+        &self,
+        key: FlatDictKey,
+        demand: FrontCodedLengthDemand,
+        values: vortex::array::ArrayRef,
+        dtype: vortex::array::dtype::DType,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        let cancel = self.attempt.cancellation_token();
+        let _leader_guard = match self.acquire_lengths_flight_sync(key, demand, &cancel)? {
+            LengthsFlightAcquire::CachedFlat(retained) => {
+                return Ok(varbin_array_from_retained_flat_dict(retained, dtype));
+            }
+            LengthsFlightAcquire::CachedLengths(entry) => {
+                return Ok(varbinview_from_front_coded_lengths(&entry, dtype));
+            }
+            LengthsFlightAcquire::Leader(guard) => guard,
+        };
+        let entry = Arc::new(
+            match build_front_coded_lengths(&values, &dtype, demand, exec_ctx, &self.attempt) {
+                Ok(entry) => entry,
+                Err(FrontCodedDecodeErr::FallbackToDefault) => {
+                    self.immutable_file_cache.record_legacy_dict_fallback();
+                    return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
+                }
+                Err(FrontCodedDecodeErr::Vortex(err)) => return Err(err),
+            },
+        );
+        self.lengths_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((key, demand), Arc::downgrade(&entry));
+        Ok(varbinview_from_front_coded_lengths(&entry, dtype))
+    }
+
+    /// Asynchronously decodes only byte lengths, UTF-8 character lengths, and
+    /// emptiness views for `values`, caching the result per `(FlatDictKey, demand)`
+    /// with single-flight coalescing and without expanding a full [`FlatDict`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error on cancellation, memory-pool exhaustion, or
+    /// corrupt front-coded stream data.
+    async fn decode_front_coded_lengths_async(
+        &self,
+        key: FlatDictKey,
+        demand: FrontCodedLengthDemand,
+        values: vortex::array::ArrayRef,
+        dtype: vortex::array::dtype::DType,
+        session: &VortexSession,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        use vortex::array::VortexSessionExecute as _;
+
+        let cancel = self.attempt.cancellation_token();
+        let _leader_guard = match self
+            .acquire_lengths_flight_async(key, demand, &cancel)
+            .await?
+        {
+            LengthsFlightAcquire::CachedFlat(retained) => {
+                return Ok(varbin_array_from_retained_flat_dict(retained, dtype));
+            }
+            LengthsFlightAcquire::CachedLengths(entry) => {
+                return Ok(varbinview_from_front_coded_lengths(&entry, dtype));
+            }
+            LengthsFlightAcquire::Leader(guard) => guard,
+        };
+        let mut exec_ctx = session.create_execution_ctx();
+        let entry = Arc::new(
+            match build_front_coded_lengths(&values, &dtype, demand, &mut exec_ctx, &self.attempt) {
+                Ok(entry) => entry,
+                Err(FrontCodedDecodeErr::FallbackToDefault) => {
+                    self.immutable_file_cache.record_legacy_dict_fallback();
+                    return decode_front_coded_default_charged(
+                        values,
+                        &mut exec_ctx,
+                        &self.attempt,
+                    );
+                }
+                Err(FrontCodedDecodeErr::Vortex(err)) => return Err(err),
+            },
+        );
+        self.lengths_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((key, demand), Arc::downgrade(&entry));
+        Ok(varbinview_from_front_coded_lengths(&entry, dtype))
     }
 
     /// Synchronously claims single-flight leadership for a cold [`FlatDictKey`]
@@ -1553,20 +2339,25 @@ impl FrontCodedDictCache {
     }
 
     /// Resolves the canonical [`FlatDictKey`] for `identity` in O(1) without
-    /// inspecting dictionary values.
-    fn resolve_key(&self, identity: SegmentIdentity) -> FlatDictKey {
+    /// inspecting dictionary values, returning whether `(object, segment_id)`
+    /// was explicitly mapped in `dict_slices`.
+    fn resolve_key_mapped(&self, identity: SegmentIdentity) -> (FlatDictKey, bool) {
         let mapped = self
             .dict_slices
             .read()
             .ok()
             .and_then(|guard| guard.get(&(identity.object, identity.segment_id)).copied());
+        let is_mapped = mapped.is_some();
         let (col_id, dict_slice_id) = mapped.unwrap_or((identity.segment_id, identity.segment_id));
-        FlatDictKey {
-            tenant_id: identity.tenant_id,
-            object: identity.object,
-            col_id,
-            dict_slice_id,
-        }
+        (
+            FlatDictKey {
+                tenant_id: identity.tenant_id,
+                object: identity.object,
+                col_id,
+                dict_slice_id,
+            },
+            is_mapped,
+        )
     }
 
     /// Computes exact pre-allocation expanded byte size `(offsets + payload)`
@@ -1712,7 +2503,10 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
             self.immutable_file_cache.record_legacy_dict_fallback();
             return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
         };
-        let key = self.resolve_key(identity);
+        let (key, is_mapped) = self.resolve_key_mapped(identity);
+        if is_mapped && let Some(demand) = self.attempt.length_only_demand(key.col_id) {
+            return self.decode_front_coded_lengths_sync(key, demand, values, dtype, exec_ctx);
+        }
         let cancel = self.attempt.cancellation_token();
         let _leader_guard = match self.acquire_cold_flight_sync(key, &cancel)? {
             ColdFlightAcquire::Cached(retained) => {
@@ -1875,7 +2669,12 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                 let mut exec_ctx = session.create_execution_ctx();
                 return decode_front_coded_default_charged(values, &mut exec_ctx, &self.attempt);
             };
-            let key = self.resolve_key(identity);
+            let (key, is_mapped) = self.resolve_key_mapped(identity);
+            if is_mapped && let Some(demand) = self.attempt.length_only_demand(key.col_id) {
+                return self
+                    .decode_front_coded_lengths_async(key, demand, values, dtype, session)
+                    .await;
+            }
             let cancel = self.attempt.cancellation_token();
             let _leader_guard = match self.acquire_cold_flight_async(key, &cancel).await? {
                 ColdFlightAcquire::Cached(retained) => {
@@ -11928,5 +12727,556 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// Verifies demand-specific front-coded dictionary length and emptiness
+    /// decoding across multiple dictionaries (long `> 140`-byte shared prefixes,
+    /// empty strings, NULLs, pure ASCII and multi-byte UTF-8, concurrent
+    /// single-flight, forced memory-pool refusal) and end-to-end Q27-shaped
+    /// `VortexAggregateExec` SQL queries (`octet_length`, `length`, `bit_length`,
+    /// `<> ''`, `= ''`), asserting exact parity and zero full `FlatDict` string
+    /// expansion.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any length, emptiness, NULL, refusal, memory-accounting, or
+    /// SQL parity assertion fails, or if full `FlatDict` expansion occurs.
+    #[tokio::test]
+    async fn front_coded_length_and_emptiness_skip_full_string_expansion() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use bytes::Bytes;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::compressor::BtrBlocksCompressorBuilder;
+        use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
+        use vortex::layout::layouts::dict::FrontCodedDictCache as _;
+        use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+
+        use crate::oracle::vortex_engine::dict_eval::SharedDictEvalRegistry;
+        use crate::storage::file_cache::extract_retained_flat_dict_any;
+        use crate::tables::fields::PARQUET_FIELD_ID;
+
+        // --- Part 1: Direct FrontCodedDictCache length/emptiness decode (ASCII + UTF-8 + NULLs + refusal + single-flight) ---
+        let session = oracle_vortex_session().fork();
+        let mut exec_ctx = session.create_execution_ctx();
+
+        let long_ascii_prefix = "https://cdn.example.invalid/assets/v2/region-us-east-1/tenant-shard-0042/bucket-alpha/long-shared-prefix-segment-exceeding-127-bytes/";
+        assert!(long_ascii_prefix.len() > 130);
+        let long_utf8_prefix = "https://cdn.example.invalid/assets/v2/café-über/日本語パス/long-shared-utf8-prefix-segment-exceeding-127-bytes-for-extended-header/";
+        assert!(long_utf8_prefix.len() > 130);
+
+        let mut ascii_entries: Vec<Option<String>> = Vec::with_capacity(256);
+        let mut utf8_entries: Vec<Option<String>> = Vec::with_capacity(256);
+        for i in 0..256_usize {
+            let ascii_val = match i {
+                0 => Some(String::new()),
+                33 | 127 | 200 => None,
+                _ => Some(format!("{long_ascii_prefix}page-{i:04}/item-{}", i % 17)),
+            };
+            let utf8_val = match i {
+                0 => Some(String::new()),
+                17 | 64 | 199 => None,
+                k if k % 5 == 0 => Some(format!("{long_utf8_prefix}🚀-launch-{k:04}")),
+                k if k % 3 == 0 => Some(format!("{long_utf8_prefix}日本語-{k:04}")),
+                k => Some(format!("{long_utf8_prefix}café-{k:04}")),
+            };
+            ascii_entries.push(ascii_val);
+            utf8_entries.push(utf8_val);
+        }
+        let ascii_refs: Vec<Option<&str>> = ascii_entries.iter().map(Option::as_deref).collect();
+        let utf8_refs: Vec<Option<&str>> = utf8_entries.iter().map(Option::as_deref).collect();
+
+        let ascii_fc = encode_front_coded_test_utf8(&ascii_refs);
+        let utf8_fc = encode_front_coded_test_utf8(&utf8_refs);
+
+        let obj_ascii = ObjectIdentity::from_path("tenant/l1-ascii.vortex", None);
+        let obj_utf8 = ObjectIdentity::from_path("tenant/l1-utf8.vortex", None);
+        let id_ascii = SegmentIdentity {
+            tenant_id: *FIXTURE_TENANT,
+            object: obj_ascii,
+            segment_id: 11,
+        };
+        let id_utf8 = SegmentIdentity {
+            tenant_id: *FIXTURE_TENANT,
+            object: obj_utf8,
+            segment_id: 12,
+        };
+        let tag_fc = |arr: vortex::array::ArrayRef,
+                      seg_id: SegmentIdentity,
+                      path_str: &str,
+                      ctx: &mut vortex::array::ExecutionCtx| {
+            let vbv = arr.execute::<VarBinViewArray>(ctx).expect("encoded vbv");
+            let path_hash = path_hash_of(path_str);
+            let tagged_views = SegmentExternalOwner::tag_buffer(
+                vbv.views_handle().to_host_sync(),
+                seg_id,
+                path_hash,
+            );
+            let tagged_data: Arc<[BufferHandle]> = vbv
+                .data_buffers()
+                .iter()
+                .map(|h| {
+                    BufferHandle::new_host(SegmentExternalOwner::tag_buffer(
+                        h.to_host_sync(),
+                        seg_id,
+                        path_hash,
+                    ))
+                })
+                .collect();
+            VarBinViewArray::new_handle(
+                BufferHandle::new_host(tagged_views),
+                tagged_data,
+                vbv.dtype().clone(),
+                vbv.validity().expect("validity").clone(),
+            )
+            .into_array()
+        };
+        let tagged_ascii = tag_fc(ascii_fc, id_ascii, "tenant/l1-ascii.vortex", &mut exec_ctx);
+        let tagged_utf8 = tag_fc(utf8_fc, id_utf8, "tenant/l1-utf8.vortex", &mut exec_ctx);
+
+        let pool = RecordingMemoryPool::new(32 * 1024 * 1024);
+        let file_cache = Arc::new(ImmutableFileCache::new(4 * 1024 * 1024, None));
+        let attempt = VortexAttemptContext::new();
+        attempt.bind(None, Some(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        attempt.bind_length_only_cols([
+            (701, FrontCodedLengthDemand::ByteLengthsAndEmptiness),
+            (702, FrontCodedLengthDemand::CharLengthsAndEmptiness),
+        ]);
+        let dict_slices = Arc::new(RwLock::new(HashMap::from([
+            ((obj_ascii, 11), (701, 0)),
+            ((obj_utf8, 12), (702, 0)),
+        ])));
+        let cache = Arc::new(FrontCodedDictCache::new(
+            Arc::clone(&file_cache),
+            Arc::clone(&attempt),
+            Arc::clone(&dict_slices),
+        ));
+
+        let decodes_before =
+            FRONT_CODED_LENGTHS_DECODE_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let decoded_ascii = cache
+            .decode_front_coded(tagged_ascii.clone(), &mut exec_ctx)
+            .expect("decode ASCII front-coded lengths");
+        let decoded_utf8 = cache
+            .decode_front_coded(tagged_utf8.clone(), &mut exec_ctx)
+            .expect("decode UTF-8 front-coded lengths");
+        let decodes_after =
+            FRONT_CODED_LENGTHS_DECODE_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            decodes_after - decodes_before,
+            2,
+            "both length-only dictionaries must run demand-specific length decode"
+        );
+        assert_eq!(
+            file_cache.dict_hot_path_stats().flat_dict_builds,
+            0,
+            "length-only decode must perform zero full FlatDict string expansions"
+        );
+        assert!(
+            extract_retained_flat_dict_any(&decoded_ascii).is_none()
+                && extract_retained_flat_dict_any(&decoded_utf8).is_none(),
+            "length-only decoded arrays must not carry expanded FlatDict payloads"
+        );
+
+        let ascii_lens = extract_front_coded_lengths(&decoded_ascii)
+            .expect("ASCII array must expose CachedFrontCodedLengths");
+        assert!(
+            ascii_lens.is_ascii(),
+            "pure ASCII dictionary must use zero-copy byte_lengths for char_lengths"
+        );
+        assert!(
+            Arc::ptr_eq(ascii_lens.byte_lengths(), ascii_lens.char_lengths()),
+            "ASCII char_lengths must share byte_lengths Arc zero-copy"
+        );
+        assert_eq!(ascii_lens.empty_code(), Some(0));
+        assert_eq!(ascii_lens.empty_count(), 1);
+        for (idx, expected) in ascii_refs.iter().enumerate() {
+            match expected {
+                None => {
+                    assert!(
+                        !ascii_lens
+                            .validity()
+                            .expect("nullable ASCII mask")
+                            .value(idx),
+                        "ASCII slot {idx} must be NULL"
+                    );
+                    assert_eq!(ascii_lens.byte_lengths()[idx], 0);
+                    assert_eq!(ascii_lens.char_lengths()[idx], 0);
+                }
+                Some(s) => {
+                    assert!(
+                        ascii_lens
+                            .validity()
+                            .expect("nullable ASCII mask")
+                            .value(idx),
+                        "ASCII slot {idx} must be valid"
+                    );
+                    assert_eq!(ascii_lens.byte_lengths()[idx] as usize, s.len());
+                    assert_eq!(ascii_lens.char_lengths()[idx] as usize, s.chars().count());
+                }
+            }
+        }
+
+        let utf8_lens = extract_front_coded_lengths(&decoded_utf8)
+            .expect("UTF-8 array must expose CachedFrontCodedLengths");
+        assert!(
+            !utf8_lens.is_ascii(),
+            "multi-byte UTF-8 dictionary must compute distinct char_lengths"
+        );
+        assert_eq!(utf8_lens.empty_code(), Some(0));
+        assert_eq!(utf8_lens.empty_count(), 1);
+        for (idx, expected) in utf8_refs.iter().enumerate() {
+            match expected {
+                None => {
+                    assert!(
+                        !utf8_lens
+                            .validity()
+                            .expect("nullable UTF-8 mask")
+                            .value(idx),
+                        "UTF-8 slot {idx} must be NULL"
+                    );
+                    assert_eq!(utf8_lens.byte_lengths()[idx], 0);
+                    assert_eq!(utf8_lens.char_lengths()[idx], 0);
+                }
+                Some(s) => {
+                    assert!(
+                        utf8_lens
+                            .validity()
+                            .expect("nullable UTF-8 mask")
+                            .value(idx),
+                        "UTF-8 slot {idx} must be valid"
+                    );
+                    assert_eq!(utf8_lens.byte_lengths()[idx] as usize, s.len());
+                    assert_eq!(utf8_lens.char_lengths()[idx] as usize, s.chars().count());
+                }
+            }
+        }
+
+        // Concurrent async calls for the same key hit lengths_cache with 0 extra decodes.
+        let (r1, r2) = tokio::join!(
+            cache.decode_front_coded_async(tagged_utf8.clone(), &session),
+            cache.decode_front_coded_async(tagged_utf8.clone(), &session),
+        );
+        let r1 = r1.expect("async warm hit 1");
+        let r2 = r2.expect("async warm hit 2");
+        assert_eq!(
+            FRONT_CODED_LENGTHS_DECODE_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            decodes_after,
+            "warm async length-only calls must reuse cached lengths with 0 re-decodes"
+        );
+        assert!(Arc::ptr_eq(
+            extract_front_coded_lengths(&r1)
+                .expect("r1 lengths")
+                .byte_lengths(),
+            utf8_lens.byte_lengths(),
+        ));
+        assert!(Arc::ptr_eq(
+            extract_front_coded_lengths(&r2)
+                .expect("r2 lengths")
+                .byte_lengths(),
+            utf8_lens.byte_lengths(),
+        ));
+
+        // SharedDictEvalRegistry consumes CachedFrontCodedLengths zero-copy.
+        let eval_pool: Arc<dyn MemoryPool> = RecordingMemoryPool::new(16 * 1024 * 1024);
+        let shared_eval = SharedDictEvalRegistry::new(&eval_pool);
+        let reg_bytes = shared_eval
+            .get_or_compute_byte_lengths(&decoded_utf8, &mut exec_ctx)
+            .expect("registry byte_lengths")
+            .expect("some byte_lengths");
+        let reg_chars = shared_eval
+            .get_or_compute_char_lengths(&decoded_utf8, &mut exec_ctx)
+            .expect("registry char_lengths")
+            .expect("some char_lengths");
+        assert!(Arc::ptr_eq(reg_bytes.lengths(), utf8_lens.byte_lengths()));
+        assert!(Arc::ptr_eq(reg_chars.lengths(), utf8_lens.char_lengths()));
+
+        drop(reg_bytes);
+        drop(reg_chars);
+        drop(shared_eval);
+        assert_eq!(
+            eval_pool.reserved(),
+            0,
+            "SharedDictEvalRegistry pool must settle to 0"
+        );
+
+        drop(r1);
+        drop(r2);
+        drop(ascii_lens);
+        drop(utf8_lens);
+        drop(decoded_ascii);
+        drop(decoded_utf8);
+        drop(cache);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "query pool must settle to 0 after dropping length-only cache and views"
+        );
+
+        // Forced memory-pool refusal: tiny pool refuses BEFORE allocating lengths, 0 FlatDict builds.
+        let tight_pool = RecordingMemoryPool::new(64);
+        let tight_attempt = VortexAttemptContext::new();
+        tight_attempt.bind(None, Some(Arc::clone(&tight_pool) as Arc<dyn MemoryPool>));
+        tight_attempt
+            .bind_length_only_cols([(701, FrontCodedLengthDemand::ByteLengthsAndEmptiness)]);
+        let tight_cache = FrontCodedDictCache::new(
+            Arc::clone(&file_cache),
+            tight_attempt,
+            Arc::clone(&dict_slices),
+        );
+        let refusal = tight_cache.decode_front_coded(tagged_ascii, &mut exec_ctx);
+        assert!(
+            refusal.is_err(),
+            "constrained memory pool must refuse front-coded length allocation"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "refused length decode must leak 0 bytes"
+        );
+        assert_eq!(
+            file_cache.dict_hot_path_stats().flat_dict_builds,
+            0,
+            "refused length decode must not trigger full FlatDict expansion"
+        );
+
+        // --- Part 2: End-to-end Q27-shaped VortexAggregateExec SQL parity over real front-coded files ---
+        let field_with_id = |name: &str, dt: DataType, is_nullable: bool, id: i32| {
+            Field::new(name, dt, is_nullable).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                id.to_string(),
+            )]))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("counter_id", DataType::Int64, false, 801),
+            field_with_id("url_ascii", DataType::Utf8, true, 802),
+            field_with_id("url_utf8", DataType::Utf8, true, 803),
+        ]));
+        let make_batch = |offset: usize, len: usize| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(
+                        (0..len)
+                            .map(|i| {
+                                let g = (i + offset) % 12;
+                                // Mix dense and sparse CounterIDs (> 131,072 span).
+                                i64::try_from(g * 50_003 + 17).expect("i64")
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        (0..len)
+                            .map(|i| match (i + offset) % 40 {
+                                0 => None,
+                                1 => Some(String::new()),
+                                k => Some(format!("{long_ascii_prefix}k-{k:02}/v-{}", k % 7)),
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        (0..len)
+                            .map(|i| match (i + offset) % 40 {
+                                0 => None,
+                                1 => Some(String::new()),
+                                k if k % 4 == 0 => Some(format!("{long_utf8_prefix}🚀-{k:02}")),
+                                k if k % 3 == 0 => Some(format!("{long_utf8_prefix}日本語-{k:02}")),
+                                k => Some(format!("{long_utf8_prefix}café-{k:02}")),
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("q27 batch")
+        };
+
+        let batches = vec![make_batch(0, 8_192), make_batch(8_192, 8_192)];
+        let storage = storage_schema(&schema);
+        let vx_session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let strategy = WriteStrategyBuilder::from_session(&vx_session)
+            .with_row_block_size(8_192)
+            .with_data_block_target_bytes(None)
+            .with_segment_row_multiple(8_192)
+            .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+            .with_dict_options(DictLayoutOptions {
+                constraints: DictLayoutConstraints {
+                    max_bytes: 64 << 20,
+                    max_len: 8_192,
+                },
+                probe_len: 8_192,
+                strings_only: true,
+                max_ndv_ratio: Some(0.65),
+                max_rows: Some(8_192),
+                sort_values: true,
+            })
+            .with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(&vx_session)
+                    .with_compact()
+                    .exclude_zstd(),
+            )
+            .build();
+        let mut dtype_opt = None;
+        let mut v_batches = Vec::with_capacity(batches.len());
+        for b in &batches {
+            let arr = vx_session
+                .arrow()
+                .from_arrow_record_batch(b.clone(), &storage)
+                .expect("arrow to vortex");
+            if dtype_opt.is_none() {
+                dtype_opt = Some(arr.dtype().clone());
+            }
+            v_batches.push(arr);
+        }
+        let mut sink = Vec::new();
+        let mut writer = vx_session
+            .write_options()
+            .include_nested_statistics()
+            .with_strategy(strategy)
+            .writer(&mut sink, dtype_opt.expect("dtype"));
+        for arr in v_batches {
+            writer.push(arr).await.expect("push batch");
+        }
+        let seal = crate::vortex::VortexSeal::new(
+            &schema,
+            "test-front-coded-length-only".to_owned(),
+            *FIXTURE_TENANT,
+            None,
+        );
+        let _ = writer
+            .finish_with_metadata(seal.segments().expect("seal segments"))
+            .await
+            .expect("finish");
+        let file_bytes = Bytes::from(sink);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let path_str = "warehouse/front-coded-length-only.vortex".to_owned();
+        warehouse
+            .storage()
+            .objects()
+            .put(
+                &object_store::path::Path::from(path_str.as_str()),
+                file_bytes.clone().into(),
+            )
+            .await
+            .expect("put vortex file");
+        let wh_file_cache = warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable_file_cache enabled");
+
+        let ref_ctx = datafusion::prelude::SessionContext::new();
+        ref_ctx
+            .register_table(
+                "t",
+                Arc::new(
+                    datafusion::datasource::MemTable::try_new(Arc::clone(&schema), vec![batches])
+                        .expect("memtable"),
+                ),
+            )
+            .expect("register ref table");
+
+        let zero_expansion_queries = [
+            "SELECT counter_id, AVG(octet_length(url_ascii)) AS l, COUNT(*) AS c FROM t WHERE url_ascii <> '' GROUP BY counter_id ORDER BY counter_id",
+            "SELECT counter_id, AVG(length(url_ascii)) AS l, COUNT(*) AS c FROM t WHERE url_ascii <> '' GROUP BY counter_id ORDER BY counter_id",
+            "SELECT counter_id, AVG(length(url_utf8)) AS cl, COUNT(*) AS c FROM t WHERE url_utf8 <> '' GROUP BY counter_id ORDER BY counter_id",
+            "SELECT counter_id, AVG(octet_length(url_utf8)) AS bl, COUNT(*) AS c FROM t WHERE url_utf8 <> '' GROUP BY counter_id ORDER BY counter_id",
+            "SELECT counter_id, COUNT(*) AS c FROM t WHERE url_ascii = '' GROUP BY counter_id ORDER BY counter_id",
+            "SELECT counter_id, SUM(bit_length(url_ascii)) AS bits FROM t GROUP BY counter_id ORDER BY counter_id",
+        ];
+
+        let sql_decodes_before =
+            FRONT_CODED_LENGTHS_DECODE_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        for (q_idx, sql) in zero_expansion_queries.iter().enumerate() {
+            let expected = ref_ctx
+                .sql(sql)
+                .await
+                .expect("ref sql")
+                .collect()
+                .await
+                .expect("ref collect");
+            let expected_str = arrow::util::pretty::pretty_format_batches(&expected)
+                .expect("format expected")
+                .to_string();
+
+            let q_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+            let actual = run_front_coded_test_sql(
+                Arc::clone(&warehouse),
+                Arc::clone(&schema),
+                path_str.clone(),
+                file_bytes.len(),
+                (*sql).to_owned(),
+                Arc::clone(&q_pool),
+            )
+            .await;
+            let actual_str = arrow::util::pretty::pretty_format_batches(&actual)
+                .expect("format actual")
+                .to_string();
+            assert_eq!(
+                actual_str, expected_str,
+                "length-only query {q_idx} must match DataFusion SQL exactly"
+            );
+            assert_eq!(
+                q_pool.reserved(),
+                0,
+                "length-only query {q_idx} must settle pool.reserved() == 0"
+            );
+            let stats = wh_file_cache.dict_hot_path_stats();
+            assert_eq!(
+                stats.flat_dict_builds, 0,
+                "length-only query {q_idx} must perform ZERO full FlatDict string expansions"
+            );
+            assert_eq!(
+                stats.legacy_dict_fallbacks, 0,
+                "length-only query {q_idx} must have 0 legacy dictionary fallbacks"
+            );
+        }
+        let sql_decodes_after =
+            FRONT_CODED_LENGTHS_DECODE_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            sql_decodes_after > sql_decodes_before,
+            "Q27-shaped SQL queries must execute demand-specific front-coded length decoding"
+        );
+
+        // Mixed byte + character length query over non-ASCII UTF-8 must fall
+        // back cleanly to full decode and produce exact SQL parity with 0 leaks.
+        let mixed_sql = "SELECT counter_id, SUM(length(url_utf8)) AS cl, SUM(bit_length(url_utf8)) AS bits FROM t WHERE url_utf8 <> '' GROUP BY counter_id ORDER BY counter_id";
+        let expected_mixed = ref_ctx
+            .sql(mixed_sql)
+            .await
+            .expect("ref mixed sql")
+            .collect()
+            .await
+            .expect("ref mixed collect");
+        let q_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+        let actual_mixed = run_front_coded_test_sql(
+            Arc::clone(&warehouse),
+            Arc::clone(&schema),
+            path_str,
+            file_bytes.len(),
+            mixed_sql.to_owned(),
+            Arc::clone(&q_pool),
+        )
+        .await;
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&actual_mixed)
+                .expect("format actual mixed")
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&expected_mixed)
+                .expect("format expected mixed")
+                .to_string(),
+            "mixed Unicode length + bit_length query must preserve exact SQL parity"
+        );
+        assert_eq!(
+            q_pool.reserved(),
+            0,
+            "mixed Unicode length + bit_length query must settle pool.reserved() == 0"
+        );
     }
 }

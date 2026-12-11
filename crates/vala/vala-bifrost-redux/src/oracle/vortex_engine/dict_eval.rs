@@ -42,7 +42,9 @@ use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::logical_expr::{ColumnarValue, Operator};
-use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
+use datafusion::physical_expr::expressions::{
+    BinaryExpr, CastExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
+};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use datafusion::physical_plan::metrics::Count;
@@ -657,6 +659,16 @@ pub(crate) struct CachedDictByteLengths {
     validity: Option<Mask>,
     /// Retained memory reservation covering `lengths` and `validity`.
     _reservation: MemoryReservation,
+}
+
+impl CachedDictByteLengths {
+    /// Returns the shared per-entry length slice (for unit tests).
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn lengths(&self) -> &Arc<[u32]> {
+        &self.lengths
+    }
 }
 
 /// Interior mutable state of [`SharedDictEvalRegistry`].
@@ -3971,6 +3983,348 @@ fn try_eval_native_byte_length(
     Ok(out)
 }
 
+/// Returns `true` when `expr` is an empty string or binary literal (`""` / `b""`).
+fn is_empty_string_lit(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    (expr.as_ref() as &dyn Any)
+        .downcast_ref::<Literal>()
+        .is_some_and(|lit| match lit.value() {
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::LargeUtf8(Some(s))
+            | ScalarValue::Utf8View(Some(s)) => s.is_empty(),
+            ScalarValue::Binary(Some(b))
+            | ScalarValue::LargeBinary(Some(b))
+            | ScalarValue::BinaryView(Some(b)) => b.is_empty(),
+            _ => false,
+        })
+}
+
+/// Returns whether `expr` references column `(col_idx, col_name)` at any node.
+fn expr_references_col(expr: &Arc<dyn PhysicalExpr>, col_idx: usize, col_name: &str) -> bool {
+    if let Some(col) = (expr.as_ref() as &dyn Any).downcast_ref::<Column>() {
+        return col.index() == col_idx || col.name() == col_name;
+    }
+    expr.children()
+        .iter()
+        .any(|child| expr_references_col(child, col_idx, col_name))
+}
+
+/// Returns `true` when `expr` is a direct reference to column `(col_idx, col_name)`
+/// (optionally wrapped in a transparent UTF-8/binary `CAST`).
+fn is_target_col_expr(expr: &Arc<dyn PhysicalExpr>, col_idx: usize, col_name: &str) -> bool {
+    if let Some(col) = (expr.as_ref() as &dyn Any).downcast_ref::<Column>() {
+        return col.index() == col_idx || col.name() == col_name;
+    }
+    if let Some(cast) = (expr.as_ref() as &dyn Any).downcast_ref::<CastExpr>()
+        && matches!(
+            cast.cast_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Binary
+        )
+    {
+        return is_target_col_expr(cast.expr(), col_idx, col_name);
+    }
+    false
+}
+
+/// Returns `true` when every reference to `(col_idx, col_name)` inside `expr`
+/// is strictly an emptiness (`= ''` / `<> ''`) or nullability (`IS [NOT] NULL`)
+/// predicate, so the column's dictionary does not need full string expansion.
+fn expr_uses_col_only_for_emptiness_or_nullability(
+    expr: &Arc<dyn PhysicalExpr>,
+    col_idx: usize,
+    col_name: &str,
+) -> bool {
+    if !expr_references_col(expr, col_idx, col_name) {
+        return true;
+    }
+    if let Some(not) = (expr.as_ref() as &dyn Any).downcast_ref::<NotExpr>() {
+        return expr_uses_col_only_for_emptiness_or_nullability(not.arg(), col_idx, col_name);
+    }
+    if let Some(is_null) = (expr.as_ref() as &dyn Any).downcast_ref::<IsNullExpr>() {
+        return is_target_col_expr(is_null.arg(), col_idx, col_name);
+    }
+    if let Some(is_not_null) = (expr.as_ref() as &dyn Any).downcast_ref::<IsNotNullExpr>() {
+        return is_target_col_expr(is_not_null.arg(), col_idx, col_name);
+    }
+    if let Some(bin) = (expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>() {
+        match bin.op() {
+            Operator::And | Operator::Or => {
+                return expr_uses_col_only_for_emptiness_or_nullability(
+                    bin.left(),
+                    col_idx,
+                    col_name,
+                ) && expr_uses_col_only_for_emptiness_or_nullability(
+                    bin.right(),
+                    col_idx,
+                    col_name,
+                );
+            }
+            Operator::Eq | Operator::NotEq => {
+                let left_col = is_target_col_expr(bin.left(), col_idx, col_name);
+                let right_col = is_target_col_expr(bin.right(), col_idx, col_name);
+                if left_col && is_empty_string_lit(bin.right()) {
+                    return true;
+                }
+                if right_col && is_empty_string_lit(bin.left()) {
+                    return true;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Classifies a pushed-down `VortexSource` projection expression `expr` when
+/// it is a single-column `octet_length` or `character_length` / `length` call
+/// (optionally wrapped in lossless numeric casts), returning
+/// `Some((table_col_idx, demand))`.
+fn classify_pushed_length_projection(
+    expr: &Arc<dyn PhysicalExpr>,
+    file_schema: &SchemaRef,
+) -> Option<(usize, crate::oracle::vortex_scan::FrontCodedLengthDemand)> {
+    use crate::oracle::vortex_scan::FrontCodedLengthDemand;
+
+    let peeled = peel_lossless_length_output_casts(expr, file_schema);
+    let sfn = (peeled.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>()?;
+    if sfn.args().len() != 1 {
+        return None;
+    }
+    let arg = peel_lossless_str_or_bin_casts(&sfn.args()[0], file_schema);
+    let col = (arg.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+    let table_col_idx = col.index();
+    let input_dt = file_schema.fields().get(table_col_idx)?.data_type();
+    let udf_any = sfn.fun().inner().as_ref() as &dyn Any;
+    if udf_any.is::<datafusion::functions::string::octet_length::OctetLengthFunc>()
+        && is_str_or_bin_type(input_dt)
+    {
+        return Some((
+            table_col_idx,
+            FrontCodedLengthDemand::ByteLengthsAndEmptiness,
+        ));
+    }
+    if udf_any.is::<datafusion::functions::unicode::character_length::CharacterLengthFunc>()
+        && matches!(
+            input_dt,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    {
+        return Some((
+            table_col_idx,
+            FrontCodedLengthDemand::CharLengthsAndEmptiness,
+        ));
+    }
+    None
+}
+
+/// Returns the stable column IDs (`PARQUET:field_id`, or fallback schema column
+/// index) on `agg` paired with their [`FrontCodedLengthDemand`] whose
+/// string/binary columns are consumed strictly for byte length, bit length,
+/// UTF-8 character length, emptiness (`= ''` / `<> ''`), or nullability checks
+/// (`COUNT(col)`, `IS [NOT] NULL`), so front-coded dictionaries can skip full
+/// `FlatDict` string expansion.
+#[must_use]
+pub(crate) fn length_and_emptiness_only_col_ids(
+    agg: &super::VortexAggregateExec,
+) -> Vec<(u32, crate::oracle::vortex_scan::FrontCodedLengthDemand)> {
+    use crate::oracle::vortex_scan::FrontCodedLengthDemand;
+
+    use super::agg_state::AggKind;
+    use super::key_layout::KeyLayout;
+
+    let spec = &agg.spec;
+    let file_schema = spec.file_scan_config.file_schema();
+    let num_needed = spec.needed_scan_cols.len();
+    let mut raw_col_needs_full_strings = vec![false; num_needed];
+    let mut raw_col_has_length_consumer = vec![false; num_needed];
+    let mut raw_col_needs_byte_len = vec![false; num_needed];
+    let mut raw_col_needs_char_len = vec![false; num_needed];
+
+    // 1. Any raw scan column used directly as a GROUP BY key requires full strings.
+    let mut mark_key_col = |proj_col: usize| {
+        if proj_col < num_needed {
+            raw_col_needs_full_strings[proj_col] = true;
+        }
+    };
+    match &spec.layout {
+        KeyLayout::Empty => {}
+        KeyLayout::FixedU32(s) | KeyLayout::FixedU64(s) | KeyLayout::FixedU128(s) => {
+            for col in &s.cols {
+                mark_key_col(col.proj_col);
+            }
+        }
+        KeyLayout::GermanStr(s) => mark_key_col(s.proj_col),
+        KeyLayout::FixedPlusStr(s) => {
+            for col in &s.fixed_schema.cols {
+                mark_key_col(col.proj_col);
+            }
+            mark_key_col(s.str_col.proj_col);
+        }
+        KeyLayout::RowBytes(s) => {
+            for &proj_col in &s.proj_cols {
+                mark_key_col(proj_col);
+            }
+        }
+    }
+
+    // 2. Any raw scan column used directly as a non-Count aggregate input requires full strings.
+    for agg_kind in &spec.aggs {
+        match agg_kind {
+            AggKind::CountStar => {}
+            AggKind::Count { proj_col, .. } => {
+                if *proj_col < num_needed {
+                    raw_col_has_length_consumer[*proj_col] = true;
+                }
+            }
+            AggKind::Sum { proj_col, .. }
+            | AggKind::Avg { proj_col, .. }
+            | AggKind::Min { proj_col, .. }
+            | AggKind::Max { proj_col, .. }
+            | AggKind::MinBytes { proj_col, .. }
+            | AggKind::MaxBytes { proj_col, .. } => {
+                if *proj_col < num_needed {
+                    raw_col_needs_full_strings[*proj_col] = true;
+                }
+            }
+        }
+    }
+
+    // 3. Computed columns: only length/emptiness single-column kernels allow skipping expansion.
+    for cc in &spec.computed_cols {
+        let single_col = cc.input_proj_cols.len() == 1;
+        for &proj_col in &cc.input_proj_cols {
+            if proj_col < num_needed {
+                match cc.native_kernel {
+                    Some(NativeKernel::ByteLength | NativeKernel::BitLength) if single_col => {
+                        raw_col_has_length_consumer[proj_col] = true;
+                        raw_col_needs_byte_len[proj_col] = true;
+                    }
+                    Some(NativeKernel::CharLength) if single_col => {
+                        raw_col_has_length_consumer[proj_col] = true;
+                        raw_col_needs_char_len[proj_col] = true;
+                    }
+                    Some(NativeKernel::IsEmpty | NativeKernel::IsNonEmpty) if single_col => {
+                        raw_col_has_length_consumer[proj_col] = true;
+                    }
+                    _ => {
+                        raw_col_needs_full_strings[proj_col] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let proj = spec.file_scan_config.file_source().projection();
+    let num_file_cols = file_schema.fields().len();
+    let mut file_col_needs_full = vec![false; num_file_cols];
+    let mut file_col_has_consumer = vec![false; num_file_cols];
+    let mut file_col_needs_byte_len = vec![false; num_file_cols];
+    let mut file_col_needs_char_len = vec![false; num_file_cols];
+
+    // Inspect pushed-down `VortexSource` projection expressions:
+    // - Pushed `octet_length(col)` -> `needs_byte_len`
+    // - Pushed `length(col)` / `char_length(col)` -> `needs_char_len`
+    // - Any other pushed expression -> full strings.
+    if let Some(proj_exprs) = proj {
+        for pexpr in proj_exprs.as_ref() {
+            if (pexpr.expr.as_ref() as &dyn Any)
+                .downcast_ref::<Column>()
+                .is_some()
+            {
+                continue;
+            }
+            if let Some((table_col_idx, demand)) =
+                classify_pushed_length_projection(&pexpr.expr, file_schema)
+                && table_col_idx < num_file_cols
+            {
+                file_col_has_consumer[table_col_idx] = true;
+                match demand {
+                    FrontCodedLengthDemand::ByteLengthsAndEmptiness => {
+                        file_col_needs_byte_len[table_col_idx] = true;
+                    }
+                    FrontCodedLengthDemand::CharLengthsAndEmptiness => {
+                        file_col_needs_char_len[table_col_idx] = true;
+                    }
+                }
+                continue;
+            }
+            for (table_col_idx, field) in file_schema.fields().iter().enumerate() {
+                if expr_references_col(&pexpr.expr, table_col_idx, field.name()) {
+                    file_col_needs_full[table_col_idx] = true;
+                }
+            }
+        }
+    }
+
+    for (scan_pos, &scan_col_idx) in spec.needed_scan_cols.iter().enumerate() {
+        let table_col_idx = match proj {
+            None => Some(scan_col_idx),
+            Some(proj_exprs) => proj_exprs
+                .as_ref()
+                .get(scan_col_idx)
+                .and_then(|pe| (pe.expr.as_ref() as &dyn Any).downcast_ref::<Column>())
+                .map(Column::index),
+        };
+        if let Some(idx) = table_col_idx
+            && idx < num_file_cols
+        {
+            if raw_col_needs_full_strings[scan_pos] {
+                file_col_needs_full[idx] = true;
+            }
+            if raw_col_has_length_consumer[scan_pos] {
+                file_col_has_consumer[idx] = true;
+            }
+            if raw_col_needs_byte_len[scan_pos] {
+                file_col_needs_byte_len[idx] = true;
+            }
+            if raw_col_needs_char_len[scan_pos] {
+                file_col_needs_char_len[idx] = true;
+            }
+        }
+    }
+
+    let predicate = spec.vortex_source.predicate();
+    let mut out = Vec::new();
+    for (table_col_idx, field) in file_schema.fields().iter().enumerate() {
+        if !matches!(
+            field.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Binary
+        ) {
+            continue;
+        }
+        if file_col_needs_full[table_col_idx]
+            || (file_col_needs_byte_len[table_col_idx] && file_col_needs_char_len[table_col_idx])
+        {
+            continue;
+        }
+        let referenced_in_pred =
+            predicate.is_some_and(|pred| expr_references_col(pred, table_col_idx, field.name()));
+        if referenced_in_pred
+            && predicate.is_some_and(|pred| {
+                !expr_uses_col_only_for_emptiness_or_nullability(pred, table_col_idx, field.name())
+            })
+        {
+            continue;
+        }
+        let has_consumer = referenced_in_pred || file_col_has_consumer[table_col_idx];
+        if !has_consumer {
+            continue;
+        }
+        let demand = if file_col_needs_char_len[table_col_idx] {
+            FrontCodedLengthDemand::CharLengthsAndEmptiness
+        } else {
+            FrontCodedLengthDemand::ByteLengthsAndEmptiness
+        };
+        let col_id = field
+            .metadata()
+            .get(crate::tables::fields::PARQUET_FIELD_ID)
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .unwrap_or_else(|| u32::try_from(table_col_idx).unwrap_or(u32::MAX));
+        out.push((col_id, demand));
+    }
+    out
+}
+
 /// Converts `lengths` into an `Arc<[u32]>` while pre-admitting the transient
 /// copy buffer (`lengths.len() * size_of::<u32>()`) against `reservation` and
 /// releasing it once the source vector drops.
@@ -4006,6 +4360,13 @@ fn compute_native_dict_byte_lengths(
 ) -> DataFusionResult<Option<CachedDictByteLengths>> {
     let mut reservation =
         MemoryConsumer::new("VortexAggregateExec[shared_byte_lengths]").register(pool);
+    if let Some(fc_lens) = crate::oracle::vortex_scan::extract_front_coded_lengths(values) {
+        return Ok(Some(CachedDictByteLengths {
+            lengths: Arc::clone(fc_lens.byte_lengths()),
+            validity: fc_lens.validity().cloned(),
+            _reservation: reservation,
+        }));
+    }
     if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict_any(values) {
         let flat = retained.flat();
         let n = flat.len();
@@ -4161,6 +4522,13 @@ fn compute_native_dict_char_lengths(
 ) -> DataFusionResult<Option<CachedDictByteLengths>> {
     let mut reservation =
         MemoryConsumer::new("VortexAggregateExec[shared_char_lengths]").register(pool);
+    if let Some(fc_lens) = crate::oracle::vortex_scan::extract_front_coded_lengths(values) {
+        return Ok(Some(CachedDictByteLengths {
+            lengths: Arc::clone(fc_lens.char_lengths()),
+            validity: fc_lens.validity().cloned(),
+            _reservation: reservation,
+        }));
+    }
     if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict_any(values) {
         let flat = retained.flat();
         let n = flat.len();
@@ -4377,13 +4745,26 @@ fn try_eval_native_emptiness_dict(
     let (codes, codes_validity, values, offset, len) = dict;
     let want_non_empty = matches!(kernel, NativeKernel::IsNonEmpty);
     let codes_all_valid = codes_validity.all_true();
-    // Fast path for all-valid RetainedFlatDict using its precomputed `empty_code`:
+    // Fast path for all-valid demand-specific front-coded lengths (checked
+    // first so length/emptiness-only queries never expand FlatDict) or
+    // all-valid RetainedFlatDict using precomputed `empty_code`:
     // - No empty entry -> constant boolean (or direct validity bitmap when codes have nulls).
-    // - Sorted (unique) dictionary with `Some(empty_code)` -> single `code != empty_code`
-    //   register compare per row with zero `CachedDictByteLengths` allocation or decoding.
-    if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
+    // - Unique empty entry (`empty_count == 1` or sorted FlatDict) with
+    //   `Some(empty_code)` -> single `code != empty_code` register compare per
+    //   row with zero `CachedDictByteLengths` allocation or decoding.
+    let fast_empty_info = if let Some(fc_lens) =
+        crate::oracle::vortex_scan::extract_front_coded_lengths(values)
+        && fc_lens.validity().is_none()
+    {
+        Some((fc_lens.empty_count() <= 1, fc_lens.empty_code()))
+    } else if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
         let flat = retained.flat();
-        if flat.empty_code.is_none() {
+        Some((flat.is_sorted, flat.empty_code))
+    } else {
+        None
+    };
+    if let Some((unique_empty, maybe_empty_code)) = fast_empty_info {
+        if maybe_empty_code.is_none() {
             let reservation = MemoryConsumer::new("VortexAggregateExec[native_emptiness_col]")
                 .register(&shared_eval.pool);
             if codes_all_valid {
@@ -4418,9 +4799,7 @@ fn try_eval_native_emptiness_dict(
                 reservation,
             )));
         }
-        if flat.is_sorted
-            && let Some(empty_code) = flat.empty_code
-        {
+        if unique_empty && let Some(empty_code) = maybe_empty_code {
             let empty_idx = empty_code as usize;
             let reservation = MemoryConsumer::new("VortexAggregateExec[native_emptiness_col]")
                 .register(&shared_eval.pool);

@@ -43,9 +43,12 @@ use super::unordered_limit::LockedKeys;
 use super::vector::{
     DecodedSegment, DictCodes, VortexColumn, WorkerScratch, resolve_str_segment, visit_dict_codes,
 };
+use crate::oracle::memory::estimate_flat_tag_table_bytes;
 use crate::storage::file_cache::extract_retained_flat_dict_any;
 
-pub(crate) use self::dense_u32::{DenseU32Mode, DenseU32Table};
+pub(crate) use self::dense_u32::{
+    DENSE_U32_MAX_BYTES, DENSE_U32_MAX_RANGE, DenseU32Mode, DenseU32Table, update_direct_aggs_slice,
+};
 pub(crate) use self::dictionary::PendingDictPreAgg;
 pub(crate) use self::dictionary::RedecodeCtx;
 pub(crate) use self::locked::LockedAggState;
@@ -104,13 +107,13 @@ pub(crate) struct SegmentScratchBufs {
     pub(crate) fixed_keys: Vec<u128>,
     /// Unpacked `u32` keys for `FixedU32` dense/hash ingestion.
     pub(crate) u32_keys: Vec<u32>,
+    /// Unpacked `u64` keys for `FixedU64` direct ingestion.
+    pub(crate) u64_keys: Vec<u64>,
     /// Resolved `(GermanStr, hash)` pairs for the current segment.
     pub(crate) str_keys: Vec<(GermanStr, u64)>,
-    /// Reusable `(u32, hash)` key buffer for `FixedU32` segments.
-    pub(crate) u32_khs: Vec<(u32, u64)>,
-    /// Reusable `(u64, hash)` key buffer for `FixedU64` segments.
+    /// Reusable `(u64, hash)` key buffer for `FixedPlusStr` empty-string segments.
     pub(crate) u64_khs: Vec<(u64, u64)>,
-    /// Reusable `(u128, hash)` key buffer for `FixedU128` segments.
+    /// Reusable `(u128, hash)` key buffer for `FixedPlusStr` empty-string segments.
     pub(crate) u128_khs: Vec<(u128, u64)>,
     /// Reusable `(HashedGermanStr, hash)` key buffer for `GermanStr`/`RowBytes` segments.
     pub(crate) str_khs: Vec<(HashedGermanStr, u64)>,
@@ -144,8 +147,8 @@ impl SegmentScratchBufs {
             .sum();
         (self.fixed_keys.capacity() * size_of::<u128>())
             .saturating_add(self.u32_keys.capacity() * size_of::<u32>())
+            .saturating_add(self.u64_keys.capacity() * size_of::<u64>())
             .saturating_add(self.str_keys.capacity() * size_of::<(GermanStr, u64)>())
-            .saturating_add(self.u32_khs.capacity() * size_of::<(u32, u64)>())
             .saturating_add(self.u64_khs.capacity() * size_of::<(u64, u64)>())
             .saturating_add(self.u128_khs.capacity() * size_of::<(u128, u64)>())
             .saturating_add(self.str_khs.capacity() * size_of::<(HashedGermanStr, u64)>())
@@ -591,7 +594,8 @@ impl WorkerState {
             },
             KeyLayout::FixedU32(schema) => Self::FixedU32 {
                 schema: schema.clone(),
-                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
+                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool)
+                    .with_l2_max_entries(sparse_u32_l2_max_entries(aggs)),
                 dense: DenseU32Mode::Pending,
             },
             KeyLayout::FixedU64(schema) => Self::FixedU64 {
@@ -829,17 +833,7 @@ impl WorkerState {
                 )?;
             }
             Self::FixedU64 { schema, state } => {
-                let mut khs = std::mem::take(&mut bufs.u64_khs);
-                let res = ingest_fixed_int_segment(
-                    state,
-                    schema,
-                    &mut khs,
-                    (seg, aggs, scatter_spec),
-                    scratch,
-                    bufs,
-                );
-                bufs.u64_khs = khs;
-                res?;
+                ingest_fixed_u64_segment(state, schema, (seg, aggs, scatter_spec), scratch, bufs)?;
             }
             Self::FixedU128 { schema, state } => {
                 schema.pack_segment_u128(
@@ -856,82 +850,49 @@ impl WorkerState {
                             scratch.ctx,
                             &mut bufs.fixed_keys,
                         )?;
-                        bufs.hashes_computed =
-                            bufs.hashes_computed.saturating_add(bufs.fixed_keys.len());
-                        state.scatter_inline_u128_segment(&bufs.fixed_keys, inline.key_mask);
+                        let hashes =
+                            state.scatter_inline_u128_segment(&bufs.fixed_keys, inline.key_mask);
+                        bufs.hashes_computed = bufs.hashes_computed.saturating_add(hashes);
                     } else {
                         let mut fixed_keys = std::mem::take(&mut bufs.fixed_keys);
-                        let mut khs = std::mem::take(&mut bufs.u128_khs);
-                        khs.clear();
-                        khs.reserve(fixed_keys.len());
-                        for &k in &fixed_keys {
-                            khs.push((k, k.hash_fixed()));
-                        }
-                        bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
-                        let start_pos_res: DataFusionResult<usize> = (|| {
-                            let (resolved, work) =
-                                bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
-                            Ok(state.ingest_segment_l2(
-                                &khs,
-                                RowSelection::Dense,
-                                resolved,
-                                aggs,
-                                scratch,
-                                work,
-                            ))
-                        })();
-                        let res = start_pos_res.and_then(|start_pos| {
-                            if start_pos < fixed_keys.len() {
+                        let res = ingest_fixed_l2_only(
+                            state,
+                            &fixed_keys,
+                            RowSelection::Dense,
+                            (seg, aggs, scatter_spec),
+                            scratch,
+                            bufs,
+                        )
+                        .and_then(|start_pos| {
+                            if !state.has_oom_err() && start_pos < fixed_keys.len() {
                                 inline.pack_segment_into_u128(
                                     seg,
                                     scratch.dict_cache,
                                     scratch.ctx,
                                     &mut fixed_keys,
                                 )?;
-                                state.scatter_inline_u128_segment(
+                                let hashes = state.scatter_inline_u128_segment(
                                     &fixed_keys[start_pos..],
                                     inline.key_mask,
                                 );
+                                bufs.hashes_computed = bufs.hashes_computed.saturating_add(hashes);
                             }
                             Ok(())
                         });
                         bufs.fixed_keys = fixed_keys;
-                        bufs.u128_khs = khs;
                         res?;
                     }
-                } else if state.is_scattered() {
-                    let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
-                    bufs.hashes_computed = bufs.hashes_computed.saturating_add(fixed_keys.len());
-                    let res: DataFusionResult<()> = (|| {
-                        let (resolved, work) =
-                            bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
-                        state.scatter_fixed_segment_fused(&fixed_keys, resolved, scratch, work);
-                        Ok(())
-                    })();
-                    bufs.fixed_keys = fixed_keys;
-                    res?;
                 } else {
-                    let mut khs = std::mem::take(&mut bufs.u128_khs);
-                    khs.clear();
-                    khs.reserve(bufs.fixed_keys.len());
-                    for &k in &bufs.fixed_keys {
-                        khs.push((k, k.hash_fixed()));
-                    }
-                    bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
-                    let res: DataFusionResult<()> = (|| {
-                        let (resolved, work) =
-                            bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
-                        state.ingest_segment_selection(
-                            &khs,
-                            RowSelection::Dense,
-                            resolved,
-                            aggs,
-                            scratch,
-                            work,
-                        );
-                        Ok(())
-                    })();
-                    bufs.u128_khs = khs;
+                    let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+                    let res = ingest_fixed_slice_into_worker(
+                        state,
+                        &fixed_keys,
+                        RowSelection::Dense,
+                        (seg, aggs, scatter_spec),
+                        scratch,
+                        bufs,
+                    );
+                    bufs.fixed_keys = fixed_keys;
                     res?;
                 }
             }
@@ -1365,14 +1326,339 @@ fn try_extract_u32_keys_direct(
     }
 }
 
-/// Ingests one segment for `FixedU32`, using direct-indexed [`DenseU32Table`]
-/// L2 mode when keys fit in the bounded dense range and falling back cleanly
-/// (once, mid-segment if needed) to [`WorkerKeyState<u32>`] hash/scatter mode.
+/// Computes the largest power-of-two L2 hash-table entry bound `<= DENSE_U32_MAX_RANGE`
+/// whose total worst-case allocated footprint — including live L2 storage
+/// (`FlatTagTable` + `l2_keys` + `l2_hashes` + geometrically rounded `l2_accs`)
+/// AND the overlapping L2→scatter flush copy (`keys` + `accs`) — fits within
+/// [`DENSE_U32_MAX_BYTES`] (8 MiB). Returns `0` if even 1 entry would exceed
+/// the budget so the worker starts directly in scatter mode.
+fn sparse_u32_l2_max_entries(aggs: &[AggKind]) -> usize {
+    let mut cap = DENSE_U32_MAX_RANGE;
+    while cap >= 1 {
+        let acc_bytes = if aggs.is_empty() {
+            0
+        } else {
+            cap.saturating_mul(aggs.len())
+                .next_power_of_two()
+                .saturating_mul(size_of::<AccSlot>())
+        };
+        let l2_live = estimate_flat_tag_table_bytes(cap)
+            .saturating_add(cap.saturating_mul(size_of::<u32>()))
+            .saturating_add(cap.saturating_mul(size_of::<u64>()))
+            .saturating_add(acc_bytes);
+        let flush_overlap = cap
+            .saturating_mul(2)
+            .saturating_mul(
+                size_of::<u32>().saturating_add(aggs.len().saturating_mul(size_of::<AccSlot>())),
+            )
+            .saturating_add(
+                super::partitions::NUM_PARTITIONS.saturating_mul(
+                    4usize
+                        .saturating_mul(size_of::<u32>())
+                        .saturating_add(if aggs.is_empty() {
+                            0
+                        } else {
+                            4usize.saturating_mul(size_of::<AccSlot>())
+                        }),
+                ),
+            );
+        if l2_live.saturating_add(flush_overlap) <= DENSE_U32_MAX_BYTES {
+            return cap;
+        }
+        cap >>= 1;
+    }
+    0
+}
+
+/// Attempts zero-copy extraction of single-column non-null integer `u64` keys
+/// directly into `out`, bypassing `pack_segment_u128_with_nulls`.
+///
+/// Streams FastLanes [`VortexColumn::PackedPrimitive`] columns directly into
+/// `out` via 1,024-element L1 stack buffers with zero heap allocation.
+///
+/// Returns `Ok(true)` when `out` was populated directly (`out.len() == seg.len`).
 ///
 /// # Errors
 ///
-/// Returns a [`datafusion::error::DataFusionError`] if key packing, scatter
-/// column resolution, or distinct stream ingestion fails.
+/// Returns a [`datafusion::error::DataFusionError`] if slicing or FastLanes
+/// chunk unpacking fails.
+fn try_extract_u64_keys_direct(
+    schema: &FixedKeySchema,
+    seg: &DecodedSegment,
+    ctx: &mut vortex::array::ExecutionCtx,
+    out: &mut Vec<u64>,
+) -> DataFusionResult<bool> {
+    if schema.cols.len() != 1 || schema.cols[0].null_bit.is_some() {
+        return Ok(false);
+    }
+    match &seg.columns[schema.cols[0].proj_col] {
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            if !validity.all_true() {
+                return Ok(false);
+            }
+            let off = *offset;
+            let end = off + seg.len;
+            out.clear();
+            out.reserve(seg.len);
+            match array.ptype() {
+                vortex::dtype::PType::I64 => {
+                    out.extend(
+                        array.as_slice::<i64>()[off..end]
+                            .iter()
+                            .map(|&v| v.cast_unsigned()),
+                    );
+                    Ok(true)
+                }
+                vortex::dtype::PType::U64 => {
+                    out.extend_from_slice(&array.as_slice::<u64>()[off..end]);
+                    Ok(true)
+                }
+                vortex::dtype::PType::I32 => {
+                    out.extend(
+                        array.as_slice::<i32>()[off..end]
+                            .iter()
+                            .map(|&v| u64::from(v.cast_unsigned())),
+                    );
+                    Ok(true)
+                }
+                vortex::dtype::PType::U32 => {
+                    out.extend(
+                        array.as_slice::<u32>()[off..end]
+                            .iter()
+                            .map(|&v| u64::from(v)),
+                    );
+                    Ok(true)
+                }
+                vortex::dtype::PType::I16 => {
+                    out.extend(
+                        array.as_slice::<i16>()[off..end]
+                            .iter()
+                            .map(|&v| u64::from(v.cast_unsigned())),
+                    );
+                    Ok(true)
+                }
+                vortex::dtype::PType::U16 => {
+                    out.extend(
+                        array.as_slice::<u16>()[off..end]
+                            .iter()
+                            .map(|&v| u64::from(v)),
+                    );
+                    Ok(true)
+                }
+                vortex::dtype::PType::I8 => {
+                    out.extend(
+                        array.as_slice::<i8>()[off..end]
+                            .iter()
+                            .map(|&v| u64::from(v.cast_unsigned())),
+                    );
+                    Ok(true)
+                }
+                vortex::dtype::PType::U8 => {
+                    out.extend(
+                        array.as_slice::<u8>()[off..end]
+                            .iter()
+                            .map(|&v| u64::from(v)),
+                    );
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+        VortexColumn::PackedPrimitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            if !validity.all_true() {
+                return Ok(false);
+            }
+            let off = *offset;
+            let sliced = if off == 0 && seg.len == array.len() {
+                array.clone()
+            } else {
+                array
+                    .slice(off..off + seg.len)
+                    .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
+            };
+            out.clear();
+            out.reserve(seg.len);
+            macro_rules! stream_u64 {
+                ($ty:ty, $conv:expr) => {{
+                    let mut scratch =
+                        [<$ty>::default(); vortex::encodings::fastlanes::FL_CHUNK_SIZE];
+                    vortex::encodings::fastlanes::unpack_primitive_chunks(
+                        &sliced,
+                        &mut scratch,
+                        ctx,
+                        |chunk| {
+                            for &v in chunk {
+                                out.push(($conv)(v));
+                            }
+                        },
+                    )
+                    .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
+                }};
+            }
+            let handled = match sliced.dtype() {
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::I64, _) => {
+                    stream_u64!(i64, i64::cast_unsigned)
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::U64, _) => {
+                    stream_u64!(u64, |v: u64| v)
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::I32, _) => {
+                    stream_u64!(i32, |v: i32| u64::from(v.cast_unsigned()))
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::U32, _) => {
+                    stream_u64!(u32, u64::from)
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::I16, _) => {
+                    stream_u64!(i16, |v: i16| u64::from(v.cast_unsigned()))
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::U16, _) => {
+                    stream_u64!(u16, u64::from)
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::I8, _) => {
+                    stream_u64!(i8, |v: i8| u64::from(v.cast_unsigned()))
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::U8, _) => {
+                    stream_u64!(u8, u64::from)
+                }
+                _ => false,
+            };
+            Ok(handled)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Runs bounded-hash L2 pre-aggregation directly over fixed-width `keys` with
+/// consecutive-key run detection and direct columnar/dictionary aggregate
+/// accumulation (avoiding `(K, u64)` key-hash materialization and skipping
+/// [`SegmentScratchBufs::resolve_scatter_view`] whenever all aggregates are
+/// handled directly).
+///
+/// Returns the number of leading rows consumed in L2 (`keys.len()` when all
+/// rows fit in L2, or `consumed < keys.len()` once `state` transitions to
+/// scattered mode).
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if direct dictionary
+/// decoding or fallback scatter column resolution fails.
+fn ingest_fixed_l2_only<K: FixedIntKey>(
+    state: &mut WorkerKeyState<K>,
+    keys: &[K],
+    selection: RowSelection<'_>,
+    plan: (&DecodedSegment, &[AggKind], &ScatterSpec),
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+) -> DataFusionResult<usize> {
+    if keys.is_empty() || state.is_scattered() {
+        return Ok(0);
+    }
+    let (seg, aggs, scatter_spec) = plan;
+    if aggs.is_empty() || (aggs.len() == 1 && matches!(aggs[0], AggKind::CountStar)) {
+        let (consumed, hashes) = state.ingest_fixed_count_star_l2(keys, aggs);
+        bufs.hashes_computed = bufs.hashes_computed.saturating_add(hashes);
+        return Ok(consumed);
+    }
+    let (consumed, hashes, overflowed) =
+        state.prepare_fixed_l2_slots(keys, aggs, &mut bufs.work.l2_slot_indices);
+    bufs.hashes_computed = bufs.hashes_computed.saturating_add(hashes);
+    if consumed > 0 {
+        let num_aggs = state.num_aggs();
+        let fallback_aggs = update_direct_aggs_slice(
+            state.l2_accs_mut(),
+            num_aggs,
+            aggs,
+            seg,
+            &bufs.work.l2_slot_indices,
+            selection,
+            scratch,
+        )?;
+        if !fallback_aggs.is_empty() {
+            let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+            let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+            let row_indices = selection.prefix_slice(work.l2_slot_indices.len());
+            let l2_accs = state.l2_accs_mut();
+            for &agg_idx in &fallback_aggs {
+                let kind = &aggs[agg_idx];
+                let col = resolved.col_for_agg(agg_idx);
+                AccSlot::update_l2_single_agg_from_resolved(
+                    l2_accs,
+                    (num_aggs, agg_idx, kind),
+                    col,
+                    &work.l2_slot_indices,
+                    row_indices,
+                    &store,
+                );
+            }
+        }
+    }
+    if overflowed {
+        state.enter_scatter_mode();
+    }
+    Ok(consumed)
+}
+
+/// Ingests fixed-width `keys` into `state`, running direct bounded-hash L2
+/// pre-aggregation first and seamlessly scattering any overflow tail with
+/// consecutive-key run detection.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if direct dictionary
+/// decoding or scatter column resolution fails.
+fn ingest_fixed_slice_into_worker<K: FixedIntKey>(
+    state: &mut WorkerKeyState<K>,
+    keys: &[K],
+    selection: RowSelection<'_>,
+    plan: (&DecodedSegment, &[AggKind], &ScatterSpec),
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+) -> DataFusionResult<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let consumed = ingest_fixed_l2_only(state, keys, selection, plan, scratch, bufs)?;
+    if state.has_oom_err() || consumed >= keys.len() {
+        return Ok(());
+    }
+    let (seg, aggs, scatter_spec) = plan;
+    let tail_keys = &keys[consumed..];
+    if scatter_spec.l2_scatter_cols().is_empty() || aggs.is_empty() {
+        let hashes = state.scatter_fixed_count_only_runs(tail_keys);
+        bufs.hashes_computed = bufs.hashes_computed.saturating_add(hashes);
+    } else {
+        let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+        let hashes =
+            state.scatter_fixed_slice_with_cols(tail_keys, selection, consumed, resolved, work);
+        bufs.hashes_computed = bufs.hashes_computed.saturating_add(hashes);
+    }
+    Ok(())
+}
+
+/// Ingests one segment for `FixedU32`, using direct-indexed [`DenseU32Table`]
+/// L2 mode when keys fit in the bounded dense range and falling back cleanly
+/// (once, mid-segment if needed) to bounded-hash [`WorkerKeyState<u32>`] L2 and
+/// radix scatter mode without widening keys to `u128` or materializing
+/// intermediate `(u32, u64)` hash buffers.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if key extraction/packing,
+/// direct dictionary decoding, or scatter column resolution fails.
+///
+/// # Panics
+///
+/// Panics if the segment row count exceeds `u32::MAX`.
 fn ingest_fixed_u32_segment(
     state: &mut WorkerKeyState<u32>,
     dense: &mut DenseU32Mode,
@@ -1382,21 +1668,12 @@ fn ingest_fixed_u32_segment(
     bufs: &mut SegmentScratchBufs,
 ) -> DataFusionResult<()> {
     let (seg, aggs, scatter_spec) = plan;
-    if matches!(dense, DenseU32Mode::Hash) {
-        let mut khs = std::mem::take(&mut bufs.u32_khs);
-        let res = ingest_fixed_int_segment(state, schema, &mut khs, plan, scratch, bufs);
-        bufs.u32_khs = khs;
-        return res;
-    }
-
     let mut u32_keys = std::mem::take(&mut bufs.u32_keys);
     let mut non_null_rows = std::mem::take(&mut bufs.row_indices_a);
     let mut null_rows = std::mem::take(&mut bufs.row_indices_b);
-    let mut khs = std::mem::take(&mut bufs.u32_khs);
     u32_keys.clear();
     non_null_rows.clear();
     null_rows.clear();
-    khs.clear();
 
     let res = (|| -> DataFusionResult<()> {
         let has_nulls = if try_extract_u32_keys_direct(schema, seg, scratch.ctx, &mut u32_keys)? {
@@ -1488,16 +1765,9 @@ fn ingest_fixed_u32_segment(
             tail_start = 0;
         }
 
-        // Handle either full segment (if Pending->Hash) or out-of-range tail in Hash mode.
+        // Handle full segment (Hash / Pending->Hash) or out-of-range tail directly in bounded L2/scatter.
         if tail_start < u32_keys.len() {
             let tail_keys = &u32_keys[tail_start..];
-            khs.clear();
-            khs.reserve(tail_keys.len());
-            for &k in tail_keys {
-                khs.push((k, k.hash_fixed()));
-            }
-            bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
-            let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
             let tail_sel = if has_nulls {
                 RowSelection::Selected(&non_null_rows[tail_start..])
             } else if tail_start == 0 {
@@ -1511,7 +1781,7 @@ fn ingest_fixed_u32_segment(
                 }
                 RowSelection::Selected(&non_null_rows)
             };
-            state.ingest_segment_selection(&khs, tail_sel, resolved, aggs, scratch, work);
+            ingest_fixed_slice_into_worker(state, tail_keys, tail_sel, plan, scratch, bufs)?;
         }
 
         if has_nulls && !null_rows.is_empty() {
@@ -1524,89 +1794,86 @@ fn ingest_fixed_u32_segment(
     bufs.u32_keys = u32_keys;
     bufs.row_indices_a = non_null_rows;
     bufs.row_indices_b = null_rows;
-    bufs.u32_khs = khs;
     res
 }
 
-/// Shared packing, single-column `NULL` splitting, fused scatter, and dense
-/// ingestion flow for `FixedU32` and `FixedU64` workers.
+/// Ingests one segment for `FixedU64`, extracting single-column non-null
+/// integer keys directly without widening to `u128` and routing through
+/// run-aware bounded L2 / radix scatter ingestion.
 ///
 /// # Errors
 ///
-/// Returns a [`datafusion::error::DataFusionError`] if key packing, scatter
-/// column resolution, or distinct stream ingestion fails.
-fn ingest_fixed_int_segment<K: FixedIntKey>(
-    state: &mut WorkerKeyState<K>,
+/// Returns a [`datafusion::error::DataFusionError`] if key extraction/packing,
+/// direct dictionary decoding, or scatter column resolution fails.
+///
+/// # Panics
+///
+/// Panics if the segment row count exceeds `u32::MAX`.
+fn ingest_fixed_u64_segment(
+    state: &mut WorkerKeyState<u64>,
     schema: &FixedKeySchema,
-    khs: &mut Vec<(K, u64)>,
     plan: (&DecodedSegment, &[AggKind], &ScatterSpec),
     scratch: &mut WorkerScratch<'_>,
     bufs: &mut SegmentScratchBufs,
 ) -> DataFusionResult<()> {
     let (seg, aggs, scatter_spec) = plan;
-    let has_nulls = schema.pack_segment_u128_with_nulls(
-        seg,
-        scratch.dict_cache,
-        scratch.ctx,
-        &mut bufs.fixed_keys,
-        &mut bufs.key_valid_buf,
-    )?;
-    khs.clear();
-    if has_nulls {
-        let mut non_null_rows = std::mem::take(&mut bufs.row_indices_a);
-        let mut null_rows = std::mem::take(&mut bufs.row_indices_b);
-        non_null_rows.clear();
-        null_rows.clear();
-        khs.reserve(bufs.fixed_keys.len());
-        non_null_rows.reserve(bufs.fixed_keys.len());
-        for (r, &w) in bufs.fixed_keys.iter().enumerate() {
-            let r32 = u32::try_from(r).expect("segment row fits in u32");
-            if bufs.key_valid_buf[r] != 0 {
-                let k = K::from_u128_word(w);
-                khs.push((k, k.hash_fixed()));
-                non_null_rows.push(r32);
+    let mut u64_keys = std::mem::take(&mut bufs.u64_keys);
+    let mut non_null_rows = std::mem::take(&mut bufs.row_indices_a);
+    let mut null_rows = std::mem::take(&mut bufs.row_indices_b);
+    u64_keys.clear();
+    non_null_rows.clear();
+    null_rows.clear();
+
+    let res = (|| -> DataFusionResult<()> {
+        let has_nulls = if try_extract_u64_keys_direct(schema, seg, scratch.ctx, &mut u64_keys)? {
+            false
+        } else {
+            let hn = schema.pack_segment_u128_with_nulls(
+                seg,
+                scratch.dict_cache,
+                scratch.ctx,
+                &mut bufs.fixed_keys,
+                &mut bufs.key_valid_buf,
+            )?;
+            if hn {
+                u64_keys.reserve(bufs.fixed_keys.len());
+                non_null_rows.reserve(bufs.fixed_keys.len());
+                for (r, &w) in bufs.fixed_keys.iter().enumerate() {
+                    let r32 = u32::try_from(r).expect("segment row fits in u32");
+                    if bufs.key_valid_buf[r] != 0 {
+                        u64_keys.push(u64::from_u128_word(w));
+                        non_null_rows.push(r32);
+                    } else {
+                        null_rows.push(r32);
+                    }
+                }
             } else {
-                null_rows.push(r32);
+                u64_keys.reserve(bufs.fixed_keys.len());
+                for &w in &bufs.fixed_keys {
+                    u64_keys.push(u64::from_u128_word(w));
+                }
             }
-        }
-        bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
-        let res: DataFusionResult<()> = (|| {
-            let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
-            state.ingest_segment_selection(
-                khs,
-                RowSelection::Selected(&non_null_rows),
-                resolved,
-                aggs,
-                scratch,
-                work,
-            );
+            hn
+        };
+
+        let selection = if has_nulls {
+            RowSelection::Selected(&non_null_rows)
+        } else {
+            RowSelection::Dense
+        };
+        ingest_fixed_slice_into_worker(state, &u64_keys, selection, plan, scratch, bufs)?;
+
+        if has_nulls && !null_rows.is_empty() {
+            let (resolved, _work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
             state.ingest_null_rows(&null_rows, resolved, aggs, scratch);
-            Ok(())
-        })();
-        bufs.row_indices_a = non_null_rows;
-        bufs.row_indices_b = null_rows;
-        res
-    } else if state.is_scattered() {
-        let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
-        bufs.hashes_computed = bufs.hashes_computed.saturating_add(fixed_keys.len());
-        let res: DataFusionResult<()> = (|| {
-            let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
-            state.scatter_fixed_segment_fused(&fixed_keys, resolved, scratch, work);
-            Ok(())
-        })();
-        bufs.fixed_keys = fixed_keys;
-        res
-    } else {
-        khs.reserve(bufs.fixed_keys.len());
-        for &w in &bufs.fixed_keys {
-            let k = K::from_u128_word(w);
-            khs.push((k, k.hash_fixed()));
         }
-        bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
-        let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
-        state.ingest_segment_selection(khs, RowSelection::Dense, resolved, aggs, scratch, work);
         Ok(())
-    }
+    })();
+
+    bufs.u64_keys = u64_keys;
+    bufs.row_indices_a = non_null_rows;
+    bufs.row_indices_b = null_rows;
+    res
 }
 
 /// Borrowed `(key, hash)` slice paired with its selected source row indices.
@@ -2139,5 +2406,272 @@ fn ingest_fixed_plus_str_resolved_count_only<E: FixedIntKey>(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Float64Array, Int32Array, Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::error::DataFusionError;
+    use datafusion::physical_plan::{collect, displayable};
+    use datafusion::prelude::SessionContext;
+
+    use super::super::fuse_vortex_plans;
+    use super::super::tests::setup_vortex_table;
+    use super::{DENSE_U32_MAX_RANGE, INGEST_L2_MAX_ENTRIES};
+
+    /// Executes `sql` against both DataFusion's baseline `AggregateExec` and
+    /// `fuse_vortex_plans`, asserting exact formatted result parity, presence of
+    /// `expect_layout` in the fused physical plan, and `pool.reserved() == 0`
+    /// after execution. Returns the fused plan's `hashes_computed` metric if
+    /// present.
+    ///
+    /// # Panics
+    ///
+    /// Panics if SQL parsing, planning, execution, result parity, fused layout
+    /// verification, or post-drop `pool.reserved() == 0` assertion fails.
+    async fn assert_fused_parity(
+        ctx: &SessionContext,
+        sql: &str,
+        expect_layout: &str,
+    ) -> Option<usize> {
+        let df = ctx.sql(sql).await.expect("sql parse");
+        let baseline_plan = df.create_physical_plan().await.expect("baseline plan");
+        let baseline_batches = collect(Arc::clone(&baseline_plan), ctx.task_ctx())
+            .await
+            .expect("baseline execute");
+
+        let fused_plan = fuse_vortex_plans(baseline_plan);
+        let plan_str = displayable(fused_plan.as_ref()).indent(true).to_string();
+        assert!(
+            plan_str.contains(expect_layout),
+            "expected `{expect_layout}` in fused plan for `{sql}`, got:\n{plan_str}"
+        );
+
+        let fused_batches = collect(Arc::clone(&fused_plan), ctx.task_ctx())
+            .await
+            .expect("fused execute");
+
+        let baseline_fmt = arrow::util::pretty::pretty_format_batches(&baseline_batches)
+            .expect("format baseline")
+            .to_string();
+        let fused_fmt = arrow::util::pretty::pretty_format_batches(&fused_batches)
+            .expect("format fused")
+            .to_string();
+        assert_eq!(baseline_fmt, fused_fmt, "result mismatch for `{sql}`");
+
+        let hashes = fused_plan
+            .metrics()
+            .and_then(|m| m.sum_by_name("hashes_computed"))
+            .map(|v| v.as_usize());
+        drop(fused_batches);
+        drop(fused_plan);
+        drop(baseline_batches);
+
+        assert_eq!(
+            ctx.runtime_env().memory_pool.reserved(),
+            0,
+            "memory pool must return to 0 after `{sql}`"
+        );
+
+        hashes
+    }
+
+    /// Deterministic realistic-scale parity and memory-accounting test for
+    /// sparse numeric GROUP BY run accumulation and bounded-hash L2 updates:
+    /// - sparse `CounterID` (`Int32`) spanning well beyond `DENSE_U32_MAX_RANGE`
+    ///   (131,072) with ~22,000 distinct keys (> `INGEST_L2_MAX_ENTRIES`),
+    ///   long consecutive runs, skewed heavy hitters, and singletons;
+    /// - nullable sparse `CounterID` key routing `NULL`s to `null_acc`;
+    /// - nullable numeric measures (`SUM`, `AVG`, `MIN`, `MAX`, `COUNT(col)`);
+    /// - dictionary-encoded `URL` with `AVG(octet_length(url))` (Q27 shape),
+    ///   empty strings, and NULL URLs;
+    /// - sparse `Int64` keys overflowing `INGEST_L2_MAX_ENTRIES` into run-aware
+    ///   radix scatter (both `COUNT(*)`-only and measure scatter);
+    /// - composite `(CounterID, category)` consecutive-run deduplication;
+    /// - tight `GreedyMemoryPool` verifying exact parity, `reserved() == 0`,
+    ///   and `ResourcesExhausted` + `reserved() == 0` under tiny pool OOM.
+    #[tokio::test]
+    async fn sparse_numeric_group_by_run_accumulation_and_bounded_hash_parity() {
+        const { assert!(22_000 > INGEST_L2_MAX_ENTRIES) };
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("counter_id", DataType::Int32, false),
+            Field::new("counter_id_null", DataType::Int32, true),
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("v_i64_null", DataType::Int64, true),
+            Field::new("v_f64_null", DataType::Float64, true),
+            Field::new("url", DataType::Utf8, true),
+            Field::new("cat", DataType::Utf8, true),
+        ]));
+
+        let urls: [Option<&str>; 6] = [
+            Some("https://example.com/a"),
+            Some("https://example.com/longer/path/segment"),
+            Some(""),
+            None,
+            Some("https://wyrd.dev/metrics"),
+            Some("https://example.com/x/y/z/12345"),
+        ];
+        let cats: [Option<&str>; 4] = [Some("news"), Some("shop"), Some(""), None];
+
+        // Build ~66,000 rows across 2 batches:
+        // - 20 heavy-hitter sparse CounterIDs (spanning 100_000..25_000_000) with
+        //   runs of 250 consecutive rows each (5,000 rows total),
+        // - 22,000 distinct sparse CounterIDs (1_000_000 + i * 1_009 > DENSE_U32_MAX_RANGE)
+        //   with skewed runs of 1..=5 consecutive rows (~61,000 rows total).
+        let build_batch = |batch_offset: i32| -> RecordBatch {
+            let mut counter_id = Vec::with_capacity(35_000);
+            let mut counter_id_null = Vec::with_capacity(35_000);
+            let mut user_id = Vec::with_capacity(35_000);
+            let mut v_i64_null = Vec::with_capacity(35_000);
+            let mut v_f64_null = Vec::with_capacity(35_000);
+            let mut url = Vec::with_capacity(35_000);
+            let mut cat = Vec::with_capacity(35_000);
+
+            let mut row_idx = 0usize;
+            let mut push_row = |cid: i32, cid_null: Option<i32>, uid: i64, c_idx: usize| {
+                counter_id.push(cid);
+                counter_id_null.push(cid_null);
+                user_id.push(uid);
+                v_i64_null.push(
+                    (!row_idx.is_multiple_of(9))
+                        .then_some(i64::try_from(row_idx % 211).expect("fits") - 80),
+                );
+                v_f64_null.push(
+                    (!row_idx.is_multiple_of(7))
+                        .then_some(f64::from(u32::try_from(row_idx % 97).expect("fits")) * 0.25),
+                );
+                url.push(urls[row_idx % urls.len()]);
+                cat.push(cats[c_idx % cats.len()]);
+                row_idx += 1;
+            };
+
+            // Heavy-hitter long consecutive runs (250 rows each).
+            for h in 0..20i32 {
+                let cid = 100_000 + h * 1_250_003;
+                assert!(usize::try_from(cid).expect("pos") > DENSE_U32_MAX_RANGE || h == 0);
+                let uid = 9_000_000_000_i64 + i64::from(h) * 10_007;
+                for rep in 0..250 {
+                    let cid_n = if rep % 25 == 0 { None } else { Some(cid) };
+                    push_row(cid, cid_n, uid, usize::try_from(h).expect("pos"));
+                }
+            }
+
+            // 11,000 distinct sparse keys per batch (22,000 total across 2 batches),
+            // each with consecutive run length 1..=4.
+            for g in 0..11_000i32 {
+                let global_g = batch_offset * 11_000 + g;
+                let cid = 1_000_000 + global_g * 1_009;
+                let uid = 1_000_000_000_i64 + i64::from(global_g) * 7_919;
+                let run_len = 1 + (usize::try_from(g).expect("pos") % 4);
+                let cid_n = if g % 37 == 0 { None } else { Some(cid) };
+                for _ in 0..run_len {
+                    push_row(cid, cid_n, uid, usize::try_from(g).expect("pos"));
+                }
+            }
+
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(counter_id)),
+                    Arc::new(Int32Array::from(counter_id_null)),
+                    Arc::new(Int64Array::from(user_id)),
+                    Arc::new(Int64Array::from(v_i64_null)),
+                    Arc::new(Float64Array::from(v_f64_null)),
+                    Arc::new(StringArray::from(url)),
+                    Arc::new(StringArray::from(cat)),
+                ],
+            )
+            .expect("sparse numeric batch")
+        };
+
+        let b0 = build_batch(0);
+        let b1 = build_batch(1);
+        let total_rows = b0.num_rows() + b1.num_rows();
+
+        // Tight 32 MiB GreedyMemoryPool with 1 partition so a single worker sees
+        // all 22,020 sparse CounterIDs (> INGEST_L2_MAX_ENTRIES, spanning > 23M).
+        let ctx = setup_vortex_table(&[b0.clone(), b1.clone()], 1, Some(32 * 1024 * 1024)).await;
+
+        // 1. Q27 shape: sparse CounterID + AVG(octet_length(url)) + COUNT(*) + nullable measures.
+        let q27_sql = "SELECT counter_id, COUNT(*) AS c, COUNT(v_i64_null) AS cn, \
+                              SUM(v_i64_null) AS s, AVG(v_f64_null) AS af, \
+                              MIN(v_i64_null) AS mn, MAX(v_f64_null) AS mx, \
+                              AVG(octet_length(url)) AS avg_url_len \
+                       FROM t GROUP BY counter_id ORDER BY c DESC, counter_id ASC LIMIT 25";
+        let q27_hashes = assert_fused_parity(&ctx, q27_sql, "layout=FixedU32").await;
+        if let Some(h) = q27_hashes {
+            assert!(
+                h < total_rows / 2,
+                "consecutive-key run accumulation must hash far fewer than total rows \
+                 (hashes={h}, total_rows={total_rows})"
+            );
+        }
+
+        // 2. Sparse CounterID COUNT(*)-only run accumulation.
+        let count_sql = "SELECT counter_id, COUNT(*) AS c \
+                         FROM t GROUP BY counter_id ORDER BY c DESC, counter_id ASC LIMIT 25";
+        let count_hashes = assert_fused_parity(&ctx, count_sql, "layout=FixedU32").await;
+        if let Some(h) = count_hashes {
+            assert!(
+                h < total_rows / 2,
+                "COUNT(*) run accumulation must hash far fewer than total rows \
+                 (hashes={h}, total_rows={total_rows})"
+            );
+        }
+
+        // 3. Nullable sparse CounterID key (NULL side accumulator + AVG(octet_length(url))).
+        let null_key_sql = "SELECT counter_id_null, COUNT(*) AS c, SUM(v_i64_null) AS s, \
+                                   AVG(octet_length(url)) AS al \
+                            FROM t GROUP BY counter_id_null \
+                            ORDER BY c DESC, counter_id_null ASC NULLS FIRST LIMIT 25";
+        assert_fused_parity(&ctx, null_key_sql, "layout=FixedU32").await;
+
+        // 4. FixedU64 sparse UserID (> INGEST_L2_MAX_ENTRIES = 16,384 -> overflows L2
+        //    into run-aware radix scatter for both COUNT(*)-only and measure scatter).
+        let u64_count_sql = "SELECT user_id, COUNT(*) AS c \
+                             FROM t GROUP BY user_id ORDER BY c DESC, user_id ASC LIMIT 25";
+        let u64_hashes = assert_fused_parity(&ctx, u64_count_sql, "layout=FixedU64").await;
+        if let Some(h) = u64_hashes {
+            assert!(
+                h < total_rows / 2,
+                "FixedU64 scatter run accumulation must hash far fewer than total rows \
+                 (hashes={h}, total_rows={total_rows})"
+            );
+        }
+
+        let u64_aggs_sql = "SELECT user_id, COUNT(*) AS c, SUM(v_i64_null) AS s, \
+                                   AVG(v_f64_null) AS a \
+                            FROM t GROUP BY user_id ORDER BY c DESC, user_id ASC LIMIT 25";
+        assert_fused_parity(&ctx, u64_aggs_sql, "layout=FixedU64").await;
+
+        // 5. Composite (counter_id, cat) consecutive-run deduplication parity.
+        let comp_sql = "SELECT counter_id, cat, COUNT(*) AS c, SUM(v_i64_null) AS s \
+                        FROM t GROUP BY counter_id, cat \
+                        ORDER BY c DESC, counter_id ASC, cat ASC NULLS FIRST LIMIT 25";
+        assert_fused_parity(&ctx, comp_sql, "VortexAggregateExec").await;
+
+        // 6. Tight OOM memory pool (64 KiB): must fail with ResourcesExhausted and
+        //    release all reservations back to 0.
+        let oom_ctx = setup_vortex_table(&[b0, b1], 1, Some(64 * 1024)).await;
+        let df = oom_ctx.sql(q27_sql).await.expect("oom sql");
+        let plan = fuse_vortex_plans(df.create_physical_plan().await.expect("oom plan"));
+        let err = collect(plan, oom_ctx.task_ctx())
+            .await
+            .expect_err("64 KiB pool must trigger ResourcesExhausted");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_))
+                || err.to_string().contains("Resources exhausted"),
+            "expected ResourcesExhausted, got: {err}"
+        );
+        assert_eq!(
+            oom_ctx.runtime_env().memory_pool.reserved(),
+            0,
+            "memory pool must return to 0 after OOM"
+        );
     }
 }

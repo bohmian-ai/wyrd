@@ -337,6 +337,14 @@ class RunArtifact:
         """The physical storage path in ``bifrost.storage.objects``, for ``file`` outputs."""
         ...
     @property
+    def card_ref(self) -> CardRef | None:
+        """Exact Artifact Card holding a ``file`` output, when resolved."""
+        ...
+    @property
+    def relative_path(self) -> str | None:
+        """File path inside ``card_ref`` for a ``file`` output, when resolved."""
+        ...
+    @property
     def table_uid(self) -> str | None:
         """The resolved Bifrost table identity, for ``table`` outputs."""
         ...

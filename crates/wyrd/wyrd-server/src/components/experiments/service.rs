@@ -45,7 +45,9 @@ use wyrd_spec::registry::DeclareCardRequest;
 use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::ids::RunId;
 use wyrd_sql::TenantConn;
-use wyrd_sql::queries::cards::{get_card_by_ref, get_card_by_uid, get_latest_card_by_range};
+use wyrd_sql::queries::cards::{
+    get_card_by_ref, get_card_by_uid, get_cards_by_uids, get_latest_card_by_range,
+};
 use wyrd_sql::queries::experiment_runs::{
     ExperimentRunOperation, ExperimentRunRow, NewExperimentRun, accept_experiment_run_operation,
     experiment_run, register_experiment_run, started_experiment_run,
@@ -55,7 +57,7 @@ use wyrd_sql::row_types::cards::ParsedCardRow;
 use super::history::{
     ArtifactRow, ArtifactTarget, FilePage, HistoryOrder, HistoryReader, Interval, MetricRow,
     Operation, OrderBy, RecordedMetric, RecordedRun, Revision, RunCardRow, RunHistory, Selection,
-    SeriesPredicate, SortKey,
+    SeriesPredicate, SortKey, StoredFile,
 };
 use crate::audit;
 use crate::components::auth::Caller;
@@ -1525,16 +1527,55 @@ impl<'a> Tracking<'a> {
             Some((key, ..)) if more => Some(cursor(key)?),
             _ => None,
         };
+        let bound: Vec<(&str, &str)> = listed
+            .iter()
+            .filter_map(|((path, ..), _, artifact)| match &artifact.row.target {
+                ArtifactTarget::File { storage_path } => {
+                    Some((storage_path.as_str(), path.as_str()))
+                }
+                ArtifactTarget::Table { .. } => None,
+            })
+            .collect();
+        let mut resolved_file_meta: HashMap<String, (CardRef, String)> = HashMap::new();
+        if !bound.is_empty() {
+            let stored_files = reader
+                .files(FilePage {
+                    bound: &bound,
+                    search: "",
+                    prefix: "",
+                    content_type: "",
+                    after: None,
+                    limit: bound.len(),
+                })
+                .await?;
+            let resolved_cards = self.resolve_stored_file_cards(&stored_files).await?;
+            for file in stored_files {
+                if let Some(card) = resolved_cards.get(&file.card_uid) {
+                    resolved_file_meta
+                        .entry(file.output_path)
+                        .or_insert_with(|| (card.clone(), file.relative_path));
+                }
+            }
+        }
         let items = listed
             .into_iter()
             .map(
                 |((path, ..), selected, artifact)| match &artifact.row.target {
-                    ArtifactTarget::File { storage_path } => RunArtifact::File {
-                        path,
-                        storage_path: storage_path.clone(),
-                        recorded_at: artifact.row.recorded_at,
-                        current: selected,
-                    },
+                    ArtifactTarget::File { storage_path } => {
+                        let (card_ref, relative_path) = resolved_file_meta
+                            .get(&path)
+                            .map_or((None, None), |(card, rel)| {
+                                (Some(card.clone()), Some(rel.clone()))
+                            });
+                        RunArtifact::File {
+                            path,
+                            storage_path: storage_path.clone(),
+                            card_ref,
+                            relative_path,
+                            recorded_at: artifact.row.recorded_at,
+                            current: selected,
+                        }
+                    }
                     ArtifactTarget::Table {
                         table_uid,
                         table_name,
@@ -1549,6 +1590,52 @@ impl<'a> Tracking<'a> {
             )
             .collect();
         Ok(Page { items, next_cursor })
+    }
+
+    /// Resolve exact [`CardRef`]s for a page of [`StoredFile`]s using
+    /// `bifrost.storage.objects` subject dimensions first, falling back to one
+    /// bounded bulk PostgreSQL lookup for any legacy row lacking them.
+    ///
+    /// # Errors
+    /// Returns internal or registry errors if a stored Card UID is malformed or
+    /// the bulk lookup fails.
+    async fn resolve_stored_file_cards(
+        &self,
+        files: &[StoredFile],
+    ) -> Result<HashMap<String, CardRef>, WyrdError> {
+        let mut resolved_cards: HashMap<String, CardRef> = HashMap::new();
+        let mut missing_uids: Vec<CardUid> = Vec::new();
+        let mut seen_missing: HashSet<&str> = HashSet::new();
+        for file in files {
+            if let (Some(name), Some(version)) = (&file.subject_name, &file.subject_version) {
+                let kind = file
+                    .subject_kind
+                    .as_deref()
+                    .and_then(CardKind::from_wire_name)
+                    .unwrap_or(CardKind::Artifact);
+                resolved_cards.insert(
+                    file.card_uid.clone(),
+                    exact(kind, name, version, &file.card_uid)?,
+                );
+            } else if !resolved_cards.contains_key(&file.card_uid)
+                && seen_missing.insert(file.card_uid.as_str())
+            {
+                let parsed: CardUid = file
+                    .card_uid
+                    .parse()
+                    .map_err(|_| WyrdError::internal("stored subject_card_uid is malformed"))?;
+                missing_uids.push(parsed);
+            }
+        }
+        if !missing_uids.is_empty() {
+            let mut conn = self.conn().await?;
+            let rows = get_cards_by_uids(&mut conn, &missing_uids).await?;
+            conn.commit().await.map_err(registry_db_error)?;
+            for row in rows {
+                resolved_cards.insert(row.card_uid.to_string(), card_ref(&row));
+            }
+        }
+        Ok(resolved_cards)
     }
 
     /// One page of the completed files of the Run `run_id`'s current file
@@ -1622,36 +1709,7 @@ impl<'a> Tracking<'a> {
             })?),
             _ => None,
         };
-        let mut resolved_cards: HashMap<String, CardRef> = HashMap::new();
-        let mut missing_uids: Vec<String> = Vec::new();
-        for file in &files {
-            if let (Some(name), Some(version)) = (&file.subject_name, &file.subject_version) {
-                let kind = file
-                    .subject_kind
-                    .as_deref()
-                    .and_then(CardKind::from_wire_name)
-                    .unwrap_or(CardKind::Artifact);
-                resolved_cards.insert(
-                    file.card_uid.clone(),
-                    exact(kind, name, version, &file.card_uid)?,
-                );
-            } else if !resolved_cards.contains_key(&file.card_uid) {
-                missing_uids.push(file.card_uid.clone());
-            }
-        }
-        if !missing_uids.is_empty() {
-            missing_uids.sort_unstable();
-            missing_uids.dedup();
-            let mut conn = self.conn().await?;
-            for uid in missing_uids {
-                let parsed: CardUid = uid
-                    .parse()
-                    .map_err(|_| WyrdError::internal("stored subject_card_uid is malformed"))?;
-                let row = get_card_by_uid(&mut conn, &parsed).await?;
-                resolved_cards.insert(uid, card_ref(&row));
-            }
-            conn.commit().await.map_err(registry_db_error)?;
-        }
+        let resolved_cards = self.resolve_stored_file_cards(&files).await?;
         let mut items = Vec::with_capacity(files.len());
         for file in files {
             let artifact = resolved_cards

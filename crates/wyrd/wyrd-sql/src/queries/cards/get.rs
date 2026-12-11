@@ -9,6 +9,15 @@ use wyrd_spec::ids::{CardName, CardUid};
 use crate::row_types::cards::{CardRow, ParsedCardRow};
 use crate::tenant_conn::TenantConn;
 
+/// The non-deleted Card rows at any of the given UIDs.
+const SELECT_BY_UIDS: &str = r"
+    SELECT card_uid, data_tenant_id, kind, name, version,
+           spec, spec_hash, artifact_hash, labels, annotations,
+           status, sub_principal_id, act_principal_id, created_at, updated_at, card_blob_uri
+    FROM wyrd.cards
+    WHERE card_uid = ANY($1) AND status != 'deleted'
+";
+
 /// The non-deleted Card row at one UID.
 pub(super) const SELECT_BY_UID: &str = r"
     SELECT card_uid, data_tenant_id, kind, name, version,
@@ -77,6 +86,38 @@ pub async fn get_card_by_uid(
     ParsedCardRow::try_from(row).map_err(|e| {
         WyrdError::registry_invalid_card_spec(format!("stored card failed to parse: {e}"))
     })
+}
+
+/// Load every non-deleted card matching any UID in `uids` within the current
+/// tenant in one bounded SQL statement.
+///
+/// # Errors
+/// Returns `WYRD_REGISTRY_503_UNAVAILABLE` when the query fails, or
+/// `WYRD_REGISTRY_400_INVALID_CARD_SPEC` when a stored row fails re-parse.
+#[tracing::instrument(skip(conn, uids), fields(tenant_id = %conn.data_tenant_id(), count = uids.len()))]
+pub async fn get_cards_by_uids(
+    conn: &mut TenantConn<'_>,
+    uids: &[CardUid],
+) -> Result<Vec<ParsedCardRow>, WyrdError> {
+    if uids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw_uids: Vec<uuid::Uuid> = uids.iter().map(CardUid::as_uuid).collect();
+    let rows = sqlx::query_as::<_, CardRow>(SELECT_BY_UIDS)
+        .bind(&raw_uids)
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "bulk card registry lookup failed");
+            WyrdError::registry_unavailable("card registry unavailable")
+        })?;
+    rows.into_iter()
+        .map(|row| {
+            ParsedCardRow::try_from(row).map_err(|e| {
+                WyrdError::registry_invalid_card_spec(format!("stored card failed to parse: {e}"))
+            })
+        })
+        .collect()
 }
 
 /// Read one non-deleted Card row by UID within the current tenant, unparsed.

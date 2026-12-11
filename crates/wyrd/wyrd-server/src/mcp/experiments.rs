@@ -159,9 +159,10 @@ pub(crate) fn descriptors_unscoped() -> Vec<Tool> {
             "List a Run's outputs",
             "Page the file/plot and native table output references a Run recorded under \
              logical paths, the current selection of each path first; path narrows to a \
-             prefix and history also lists earlier selections. File items carry storage_path; \
-             table items carry table_uid and table_name. No bytes are returned. Requires \
-             cards:read.",
+             prefix and history also lists earlier selections. File items include card_ref \
+             and relative_path (usable directly with artifacts.download and artifacts.open) \
+             alongside storage_path; table items carry table_uid and table_name. No bytes \
+             are returned. Requires cards:read.",
             true,
         ),
     ]

@@ -36,7 +36,7 @@ pub use delete::{
 };
 pub use get::{
     card_scopes, fetch_card_row, find_card_by_ref, get_card_by_ref, get_card_by_uid,
-    get_card_for_reconciliation,
+    get_card_for_reconciliation, get_cards_by_uids,
 };
 pub use lifecycle::{
     CardManifestCompletionRow, CardReconcileClaim, MAX_RECONCILE_ATTEMPTS, RECONCILE_KIND_BLOB,

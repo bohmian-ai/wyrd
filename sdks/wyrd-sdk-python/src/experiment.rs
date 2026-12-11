@@ -890,6 +890,18 @@ impl PyRunArtifact {
         }
     }
 
+    /// Exact Artifact Card holding a `file` output, when resolved.
+    #[getter]
+    fn card_ref(&self) -> Option<CardRefPy> {
+        self.0.card_ref().cloned().map(CardRefPy)
+    }
+
+    /// File path inside `card_ref` for a `file` output, when resolved.
+    #[getter]
+    fn relative_path(&self) -> Option<&str> {
+        self.0.relative_path()
+    }
+
     /// Resolved Bifrost table identity, for `table` outputs.
     #[getter]
     fn table_uid(&self) -> Option<&str> {

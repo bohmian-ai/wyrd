@@ -12148,6 +12148,10 @@ export type RunArtifact = RunArtifactFile | RunArtifactTable;
  */
 export interface RunArtifactFile {
   /**
+   * Exact Artifact Card holding the stored file, when resolved.
+   */
+  readonly card_ref?: CardRef;
+  /**
    * Whether this is the path's current selection.
    */
   readonly current: boolean;
@@ -12160,6 +12164,10 @@ export interface RunArtifactFile {
    * When the server recorded the artifact reference.
    */
   readonly recorded_at: string;
+  /**
+   * File path inside `card_ref`, usable directly with `artifacts.download` and `artifacts.open`.
+   */
+  readonly relative_path?: string;
   /**
    * Physical storage path in `bifrost.storage.objects`.
    */

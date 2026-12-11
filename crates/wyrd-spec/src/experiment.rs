@@ -895,6 +895,14 @@ pub enum RunArtifact {
         path: String,
         /// Physical storage path in `bifrost.storage.objects`.
         storage_path: String,
+        /// Exact Artifact Card holding the stored file, when resolved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(schema_with = "crate::schema::skipped_option::<CardRef>")]
+        card_ref: Option<CardRef>,
+        /// File path inside `card_ref`, usable directly with `artifacts.download` and `artifacts.open`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(schema_with = "crate::schema::skipped_option::<String>")]
+        relative_path: Option<String>,
         /// When the server recorded the artifact reference.
         recorded_at: DateTime<Utc>,
         /// Whether this is the path's current selection.
@@ -921,6 +929,24 @@ impl RunArtifact {
     pub fn path(&self) -> &str {
         match self {
             Self::File { path, .. } | Self::Table { path, .. } => path,
+        }
+    }
+
+    /// Exact Artifact Card holding a `file` output, when resolved.
+    #[must_use]
+    pub fn card_ref(&self) -> Option<&CardRef> {
+        match self {
+            Self::File { card_ref, .. } => card_ref.as_ref(),
+            Self::Table { .. } => None,
+        }
+    }
+
+    /// File path inside `card_ref` for a `file` output, when resolved.
+    #[must_use]
+    pub fn relative_path(&self) -> Option<&str> {
+        match self {
+            Self::File { relative_path, .. } => relative_path.as_deref(),
+            Self::Table { .. } => None,
         }
     }
 

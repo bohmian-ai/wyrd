@@ -1584,7 +1584,6 @@ def run_experiment_review_journey(config: ExperimentReviewConfig) -> ExperimentR
         for required_tool in (
             "experiments.search_runs",
             "experiments.list_artifacts",
-            "artifacts.list_files",
             "artifacts.download",
             "artifacts.open",
         ):

@@ -299,14 +299,55 @@ fn scatter_swwc_with_hashes<K: GroupKey, P: Copy, const MAX_BUCKETS: usize, cons
     debug_assert!(!keys.is_empty());
     debug_assert!(spec.num_buckets <= MAX_BUCKETS);
     let (store, hasher) = hash_ctx;
-    let use_precomputed = !src_hashes.is_empty();
-    debug_assert!(!use_precomputed || src_hashes.len() == keys.len());
     let init_k = keys[0];
     let init_p = payload_at(0);
     let mut stage_k = [[init_k; BURST]; MAX_BUCKETS];
-    let mut stage_h = [[0u64; BURST]; MAX_BUCKETS];
     let mut stage_p = [[init_p; BURST]; MAX_BUCKETS];
     let mut stage_len = [0u8; MAX_BUCKETS];
+    if K::CHEAP_REHASH {
+        if let Some(indices) = sb_indices {
+            let mask = (spec.num_buckets - 1) as u64;
+            for (i, &k) in keys.iter().enumerate() {
+                let h = k.mask_key(key_mask).hash_key(store, hasher);
+                let sb_u8 = u8::try_from((h >> spec.shift) & mask).expect("bucket fits in u8");
+                indices.push(sb_u8);
+                let sb = usize::from(sb_u8);
+                let cur = usize::from(stage_len[sb]);
+                stage_k[sb][cur] = k;
+                stage_p[sb][cur] = payload_at(i);
+                if cur + 1 == BURST {
+                    flush_bucket(sb, &stage_k[sb], &[], &stage_p[sb])?;
+                    stage_len[sb] = 0;
+                } else {
+                    stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+                }
+            }
+        } else {
+            for (i, &k) in keys.iter().enumerate() {
+                let h = k.mask_key(key_mask).hash_key(store, hasher);
+                let sb = spec.bucket_for_hash(h);
+                let cur = usize::from(stage_len[sb]);
+                stage_k[sb][cur] = k;
+                stage_p[sb][cur] = payload_at(i);
+                if cur + 1 == BURST {
+                    flush_bucket(sb, &stage_k[sb], &[], &stage_p[sb])?;
+                    stage_len[sb] = 0;
+                } else {
+                    stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+                }
+            }
+        }
+        for (sb, &cnt) in stage_len.iter().enumerate().take(spec.num_buckets) {
+            let n = usize::from(cnt);
+            if n > 0 {
+                flush_bucket(sb, &stage_k[sb][..n], &[], &stage_p[sb][..n])?;
+            }
+        }
+        return Ok(());
+    }
+    let use_precomputed = !src_hashes.is_empty();
+    debug_assert!(!use_precomputed || src_hashes.len() == keys.len());
+    let mut stage_h = [[0u64; BURST]; MAX_BUCKETS];
     if let Some(indices) = sb_indices {
         let mask = (spec.num_buckets - 1) as u64;
         for (i, &k) in keys.iter().enumerate() {
@@ -380,9 +421,14 @@ fn scatter_rle_swwc<K: GroupKey>(
 ) -> DataFusionResult<()> {
     debug_assert!(spec.num_buckets <= SWWC_MAX_BUCKETS);
     let mut flush = |sb: usize, ks: &[K], hs: &[u64], rls: &[u16]| -> DataFusionResult<()> {
+        let hash_growth = if K::CHEAP_REHASH {
+            0
+        } else {
+            vec_growth_bytes_for(&sb_hashes[sb], hs.len())
+        };
         let growth = vec_growth_bytes_for(&sb_scattered[sb].keys, ks.len())
             .saturating_add(vec_growth_bytes_for(&sb_scattered[sb].run_lens, rls.len()))
-            .saturating_add(vec_growth_bytes_for(&sb_hashes[sb], hs.len()));
+            .saturating_add(hash_growth);
         if growth > 0 {
             let live = estimate_sb_bytes(dst_flushed, sb_scattered)
                 .saturating_add(estimate_hash_vecs_bytes(dst_flushed_hashes))
@@ -393,7 +439,9 @@ fn scatter_rle_swwc<K: GroupKey>(
         let dst = &mut sb_scattered[sb];
         dst.keys.extend_from_slice(ks);
         dst.run_lens.extend_from_slice(rls);
-        sb_hashes[sb].extend_from_slice(hs);
+        if !K::CHEAP_REHASH {
+            sb_hashes[sb].extend_from_slice(hs);
+        }
         Ok(())
     };
     if size_of::<K>() <= 16 {
@@ -445,8 +493,13 @@ fn scatter_keys_swwc<K: GroupKey>(
     debug_assert!(spec.num_buckets <= SWWC_MAX_BUCKETS);
     let indices_cap = sb_indices.as_ref().map_or(0, |v| v.capacity());
     let mut flush = |sb: usize, ks: &[K], hs: &[u64], _: &[()]| -> DataFusionResult<()> {
-        let growth = vec_growth_bytes_for(&sb_scattered[sb].keys, ks.len())
-            .saturating_add(vec_growth_bytes_for(&sb_hashes[sb], hs.len()));
+        let hash_growth = if K::CHEAP_REHASH {
+            0
+        } else {
+            vec_growth_bytes_for(&sb_hashes[sb], hs.len())
+        };
+        let growth =
+            vec_growth_bytes_for(&sb_scattered[sb].keys, ks.len()).saturating_add(hash_growth);
         if growth > 0 {
             let live = estimate_sb_bytes(dst_flushed, sb_scattered)
                 .saturating_add(estimate_hash_vecs_bytes(dst_flushed_hashes))
@@ -455,7 +508,9 @@ fn scatter_keys_swwc<K: GroupKey>(
             accounting.try_grow_with(live.saturating_add(growth))?;
         }
         sb_scattered[sb].keys.extend_from_slice(ks);
-        sb_hashes[sb].extend_from_slice(hs);
+        if !K::CHEAP_REHASH {
+            sb_hashes[sb].extend_from_slice(hs);
+        }
         Ok(())
     };
     if size_of::<K>() <= 16 {
@@ -501,7 +556,9 @@ fn scatter_keys_to_slab_swwc<K: GroupKey>(
         let pos = cursors[sb];
         let end = pos + ks.len();
         keys_slab[pos..end].copy_from_slice(ks);
-        hashes_slab[pos..end].copy_from_slice(hs);
+        if !K::CHEAP_REHASH {
+            hashes_slab[pos..end].copy_from_slice(hs);
+        }
         cursors[sb] = end;
         Ok(())
     };
@@ -554,7 +611,9 @@ fn scatter_rle_to_slab_swwc<K: GroupKey>(
         let pos = cursors[sb];
         let end = pos + ks.len();
         keys_slab[pos..end].copy_from_slice(ks);
-        hashes_slab[pos..end].copy_from_slice(hs);
+        if !K::CHEAP_REHASH {
+            hashes_slab[pos..end].copy_from_slice(hs);
+        }
         run_lens_slab[pos..end].copy_from_slice(rls);
         cursors[sb] = end;
         Ok(())
@@ -640,9 +699,9 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
     let spec = input.spec;
     let num_buckets = spec.num_buckets;
     debug_assert_eq!(num_buckets, dst.flushed.len());
-    debug_assert_eq!(num_buckets, dst.flushed_hashes.len());
+    debug_assert!(K::CHEAP_REHASH || num_buckets == dst.flushed_hashes.len());
     debug_assert_eq!(num_buckets, dst.scattered.len());
-    debug_assert_eq!(num_buckets, dst.scattered_hashes.len());
+    debug_assert!(K::CHEAP_REHASH || num_buckets == dst.scattered_hashes.len());
     debug_assert!(num_buckets.is_power_of_two());
     let MergeContext {
         aggs,
@@ -685,25 +744,33 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                 .saturating_add(estimate_hash_vecs_bytes(sh))
         };
 
-    // Pre-admit initial destination reservations (including carried hash vectors)
-    // BEFORE allocating any bucket buffer while all input chunks remain charged.
+    // Pre-admit initial destination reservations (including carried hash vectors
+    // only when `!K::CHEAP_REHASH`) BEFORE allocating any bucket buffer while
+    // all input chunks remain charged.
     let mut init_growth = 0usize;
     if flushed_cap > 0 {
-        for (fl, fh) in dst.flushed.iter().zip(dst.flushed_hashes.iter()) {
+        for (b, fl) in dst.flushed.iter().enumerate() {
             init_growth = init_growth
                 .saturating_add(vec_growth_bytes_for(&fl.keys, flushed_cap))
                 .saturating_add(vec_growth_bytes_for(
                     &fl.accs,
                     flushed_cap.saturating_mul(num_aggs),
-                ))
-                .saturating_add(vec_growth_bytes_for(fh, flushed_cap));
+                ));
+            if !K::CHEAP_REHASH {
+                init_growth = init_growth
+                    .saturating_add(vec_growth_bytes_for(&dst.flushed_hashes[b], flushed_cap));
+            }
         }
     }
     if scattered_cap > 0 {
-        for (sp, sh) in dst.scattered.iter().zip(dst.scattered_hashes.iter()) {
-            init_growth = init_growth
-                .saturating_add(vec_growth_bytes_for(&sp.keys, scattered_cap))
-                .saturating_add(vec_growth_bytes_for(sh, scattered_cap));
+        for (b, sp) in dst.scattered.iter().enumerate() {
+            init_growth = init_growth.saturating_add(vec_growth_bytes_for(&sp.keys, scattered_cap));
+            if !K::CHEAP_REHASH {
+                init_growth = init_growth.saturating_add(vec_growth_bytes_for(
+                    &dst.scattered_hashes[b],
+                    scattered_cap,
+                ));
+            }
             if scattered_has_rle {
                 init_growth =
                     init_growth.saturating_add(vec_growth_bytes_for(&sp.run_lens, scattered_cap));
@@ -732,20 +799,20 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
     }
 
     if flushed_cap > 0 {
-        for (fl, fh) in dst.flushed.iter_mut().zip(dst.flushed_hashes.iter_mut()) {
+        for (b, fl) in dst.flushed.iter_mut().enumerate() {
             fl.keys.reserve(flushed_cap);
             fl.accs.reserve(flushed_cap * num_aggs);
-            fh.reserve(flushed_cap);
+            if !K::CHEAP_REHASH {
+                dst.flushed_hashes[b].reserve(flushed_cap);
+            }
         }
     }
     if scattered_cap > 0 {
-        for (sp, sh) in dst
-            .scattered
-            .iter_mut()
-            .zip(dst.scattered_hashes.iter_mut())
-        {
+        for (b, sp) in dst.scattered.iter_mut().enumerate() {
             sp.keys.reserve(scattered_cap);
-            sh.reserve(scattered_cap);
+            if !K::CHEAP_REHASH {
+                dst.scattered_hashes[b].reserve(scattered_cap);
+            }
             if scattered_has_rle {
                 sp.run_lens.reserve(scattered_cap);
             }
@@ -768,7 +835,8 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
         let freed = chunk
             .allocated_bytes()
             .saturating_add(src_fh.capacity().saturating_mul(size_of::<u64>()));
-        let has_precomputed = src_fh.len() == chunk.keys.len() && !src_fh.is_empty();
+        let has_precomputed =
+            !K::CHEAP_REHASH && src_fh.len() == chunk.keys.len() && !src_fh.is_empty();
         for (i, &k) in chunk.keys.iter().enumerate() {
             let h = if has_precomputed {
                 src_fh[i]
@@ -776,9 +844,14 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                 k.mask_key(key_mask).hash_key(store, hasher)
             };
             let sb = spec.bucket_for_hash(h);
+            let hash_growth = if K::CHEAP_REHASH {
+                0
+            } else {
+                vec_growth_bytes_for(&dst.flushed_hashes[sb], 1)
+            };
             let growth = vec_growth_bytes_for(&dst.flushed[sb].keys, 1)
                 .saturating_add(vec_growth_bytes_for(&dst.flushed[sb].accs, num_aggs))
-                .saturating_add(vec_growth_bytes_for(&dst.flushed_hashes[sb], 1));
+                .saturating_add(hash_growth);
             if growth > 0 {
                 sb_bytes = calc_sb_bytes(
                     dst.flushed,
@@ -793,7 +866,9 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                 )?;
             }
             dst.flushed[sb].keys.push(k);
-            dst.flushed_hashes[sb].push(h);
+            if !K::CHEAP_REHASH {
+                dst.flushed_hashes[sb].push(h);
+            }
             if num_aggs > 0 {
                 let base = i * num_aggs;
                 dst.flushed[sb]
@@ -821,7 +896,8 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
         let freed = sp
             .allocated_bytes()
             .saturating_add(src_sh.capacity().saturating_mul(size_of::<u64>()));
-        let has_precomputed = src_sh.len() == sp.keys.len() && !src_sh.is_empty();
+        let has_precomputed =
+            !K::CHEAP_REHASH && src_sh.len() == sp.keys.len() && !src_sh.is_empty();
         let src_h_slice: &[u64] = if has_precomputed { &src_sh } else { &[] };
         let has_rle = !sp.run_lens.is_empty();
         if !sp.keys.is_empty() {
@@ -848,9 +924,14 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                             k.mask_key(key_mask).hash_key(store, hasher)
                         };
                         let sb = spec.bucket_for_hash(h);
+                        let hash_growth = if K::CHEAP_REHASH {
+                            0
+                        } else {
+                            vec_growth_bytes_for(&dst.scattered_hashes[sb], 1)
+                        };
                         let growth = vec_growth_bytes_for(&dst.scattered[sb].keys, 1)
                             .saturating_add(vec_growth_bytes_for(&dst.scattered[sb].run_lens, 1))
-                            .saturating_add(vec_growth_bytes_for(&dst.scattered_hashes[sb], 1));
+                            .saturating_add(hash_growth);
                         if growth > 0 {
                             sb_bytes = calc_sb_bytes(
                                 dst.flushed,
@@ -867,7 +948,9 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                         let d = &mut dst.scattered[sb];
                         d.keys.push(k);
                         d.run_lens.push(sp.run_lens[i]);
-                        dst.scattered_hashes[sb].push(h);
+                        if !K::CHEAP_REHASH {
+                            dst.scattered_hashes[sb].push(h);
+                        }
                     }
                 }
             } else if sp.cols.is_empty() {
@@ -894,8 +977,13 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                             k.mask_key(key_mask).hash_key(store, hasher)
                         };
                         let sb = spec.bucket_for_hash(h);
+                        let hash_growth = if K::CHEAP_REHASH {
+                            0
+                        } else {
+                            vec_growth_bytes_for(&dst.scattered_hashes[sb], 1)
+                        };
                         let growth = vec_growth_bytes_for(&dst.scattered[sb].keys, 1)
-                            .saturating_add(vec_growth_bytes_for(&dst.scattered_hashes[sb], 1));
+                            .saturating_add(hash_growth);
                         if growth > 0 {
                             sb_bytes = calc_sb_bytes(
                                 dst.flushed,
@@ -910,7 +998,9 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                             )?;
                         }
                         dst.scattered[sb].keys.push(k);
-                        dst.scattered_hashes[sb].push(h);
+                        if !K::CHEAP_REHASH {
+                            dst.scattered_hashes[sb].push(h);
+                        }
                     }
                 }
             } else {
@@ -956,8 +1046,13 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                         let sb = u8::try_from((h >> spec.shift) & mask).expect("bucket fits in u8");
                         dst.indices.push(sb);
                         let sb_idx = usize::from(sb);
+                        let hash_growth = if K::CHEAP_REHASH {
+                            0
+                        } else {
+                            vec_growth_bytes_for(&dst.scattered_hashes[sb_idx], 1)
+                        };
                         let growth = vec_growth_bytes_for(&dst.scattered[sb_idx].keys, 1)
-                            .saturating_add(vec_growth_bytes_for(&dst.scattered_hashes[sb_idx], 1));
+                            .saturating_add(hash_growth);
                         if growth > 0 {
                             sb_bytes = calc_sb_bytes(
                                 dst.flushed,
@@ -972,7 +1067,9 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                             )?;
                         }
                         dst.scattered[sb_idx].keys.push(k);
-                        dst.scattered_hashes[sb_idx].push(h);
+                        if !K::CHEAP_REHASH {
+                            dst.scattered_hashes[sb_idx].push(h);
+                        }
                     }
                 }
                 // Pre-admit any skew-driven value + validity bitmap growth across
@@ -1052,11 +1149,19 @@ pub(crate) fn scatter_into_owned_buckets<K: GroupKey>(
             accs: Vec::new(),
         })
         .collect();
-    let mut sb_flushed_hashes: Vec<Vec<u64>> = (0..num_buckets).map(|_| Vec::new()).collect();
+    let mut sb_flushed_hashes: Vec<Vec<u64>> = if K::CHEAP_REHASH {
+        Vec::new()
+    } else {
+        (0..num_buckets).map(|_| Vec::new()).collect()
+    };
     let mut sb_scattered: Vec<PartitionScatter<K>> = (0..num_buckets)
         .map(|_| PartitionScatter::new(ctx.scatter_spec))
         .collect();
-    let mut sb_scattered_hashes: Vec<Vec<u64>> = (0..num_buckets).map(|_| Vec::new()).collect();
+    let mut sb_scattered_hashes: Vec<Vec<u64>> = if K::CHEAP_REHASH {
+        Vec::new()
+    } else {
+        (0..num_buckets).map(|_| Vec::new()).collect()
+    };
     let scratch_other = scratch
         .allocated_bytes()
         .saturating_sub(scratch.sb_indices.capacity());
@@ -1073,17 +1178,30 @@ pub(crate) fn scatter_into_owned_buckets<K: GroupKey>(
         ctx,
         tracked,
     )?;
-    let buckets: Vec<RadixBucket<K>> = sb_flushed
-        .into_iter()
-        .zip(sb_flushed_hashes)
-        .zip(sb_scattered.into_iter().zip(sb_scattered_hashes))
-        .map(|((fl, fh), (sc, sh))| RadixBucket {
-            flushed: fl,
-            flushed_hashes: fh,
-            scattered: sc,
-            scattered_hashes: sh,
-        })
-        .collect();
+    let buckets: Vec<RadixBucket<K>> = if K::CHEAP_REHASH {
+        sb_flushed
+            .into_iter()
+            .zip(sb_scattered)
+            .map(|(fl, sc)| RadixBucket {
+                flushed: fl,
+                flushed_hashes: Vec::new(),
+                scattered: sc,
+                scattered_hashes: Vec::new(),
+            })
+            .collect()
+    } else {
+        sb_flushed
+            .into_iter()
+            .zip(sb_flushed_hashes)
+            .zip(sb_scattered.into_iter().zip(sb_scattered_hashes))
+            .map(|((fl, fh), (sc, sh))| RadixBucket {
+                flushed: fl,
+                flushed_hashes: fh,
+                scattered: sc,
+                scattered_hashes: sh,
+            })
+            .collect()
+    };
     let actual_bytes = estimate_buckets_bytes(&buckets);
     Ok((buckets, actual_bytes))
 }
@@ -1125,24 +1243,35 @@ fn scatter_flushed_into_buckets<K: GroupKey>(
             accs: Vec::new(),
         })
         .collect();
-    let mut sb_flushed_hashes: Vec<Vec<u64>> = (0..num_buckets).map(|_| Vec::new()).collect();
+    let mut sb_flushed_hashes: Vec<Vec<u64>> = if K::CHEAP_REHASH {
+        Vec::new()
+    } else {
+        (0..num_buckets).map(|_| Vec::new()).collect()
+    };
     let total_flushed: usize = flushed.iter().map(|f| f.keys.len()).sum();
     if total_flushed > 0 {
         let base = total_flushed.div_ceil(num_buckets);
         let cap = base + base / 16 + 32;
+        let hash_init = if K::CHEAP_REHASH {
+            0
+        } else {
+            cap.saturating_mul(size_of::<u64>())
+        };
         let est_init = num_buckets.saturating_mul(
             cap.saturating_mul(size_of::<K>())
                 .saturating_add(
                     cap.saturating_mul(num_aggs)
                         .saturating_mul(size_of::<AccSlot>()),
                 )
-                .saturating_add(cap.saturating_mul(size_of::<u64>())),
+                .saturating_add(hash_init),
         );
         accounting.try_grow_with(est_init)?;
-        for (fl, fh) in sb_flushed.iter_mut().zip(sb_flushed_hashes.iter_mut()) {
+        for (b, fl) in sb_flushed.iter_mut().enumerate() {
             fl.keys.reserve(cap);
             fl.accs.reserve(cap * num_aggs);
-            fh.reserve(cap);
+            if !K::CHEAP_REHASH {
+                sb_flushed_hashes[b].reserve(cap);
+            }
         }
     }
     let mut flushed_bytes: usize = sb_flushed
@@ -1157,7 +1286,8 @@ fn scatter_flushed_into_buckets<K: GroupKey>(
         let freed = chunk
             .allocated_bytes()
             .saturating_add(src_fh.capacity().saturating_mul(size_of::<u64>()));
-        let has_precomputed = src_fh.len() == chunk.keys.len() && !src_fh.is_empty();
+        let has_precomputed =
+            !K::CHEAP_REHASH && src_fh.len() == chunk.keys.len() && !src_fh.is_empty();
         for (i, &k) in chunk.keys.iter().enumerate() {
             let h = if has_precomputed {
                 src_fh[i]
@@ -1165,9 +1295,14 @@ fn scatter_flushed_into_buckets<K: GroupKey>(
                 k.mask_key(key_mask).hash_key(store, hasher)
             };
             let sb = spec.bucket_for_hash(h);
+            let hash_growth = if K::CHEAP_REHASH {
+                0
+            } else {
+                vec_growth_bytes_for(&sb_flushed_hashes[sb], 1)
+            };
             let growth = vec_growth_bytes_for(&sb_flushed[sb].keys, 1)
                 .saturating_add(vec_growth_bytes_for(&sb_flushed[sb].accs, num_aggs))
-                .saturating_add(vec_growth_bytes_for(&sb_flushed_hashes[sb], 1));
+                .saturating_add(hash_growth);
             if growth > 0 {
                 flushed_bytes = sb_flushed
                     .iter()
@@ -1177,7 +1312,9 @@ fn scatter_flushed_into_buckets<K: GroupKey>(
                 accounting.try_grow_with(flushed_bytes.saturating_add(growth))?;
             }
             sb_flushed[sb].keys.push(k);
-            sb_flushed_hashes[sb].push(h);
+            if !K::CHEAP_REHASH {
+                sb_flushed_hashes[sb].push(h);
+            }
             if num_aggs > 0 {
                 let base = i * num_aggs;
                 sb_flushed[sb]
@@ -1266,20 +1403,30 @@ pub(crate) fn scatter_into_flat_slab<K: GroupKey>(
         }
         FlatScatterSlab::empty(num_buckets)
     } else {
-        // Pass 1: compute canonical hashes once and build exact per-bucket histogram.
-        let src_hashes_bytes = total_scattered.saturating_mul(size_of::<u64>());
-        accounting.tracked.sync_exact(
-            accounting
-                .base_bytes
-                .saturating_add(flushed_bytes)
-                .saturating_add(src_hashes_bytes),
-        )?;
-        let mut src_hashes: Vec<u64> = Vec::with_capacity(total_scattered);
+        // Pass 1: build exact per-bucket histogram (caching hashes only when `!K::CHEAP_REHASH`).
+        let src_hashes_bytes = if K::CHEAP_REHASH {
+            0
+        } else {
+            total_scattered.saturating_mul(size_of::<u64>())
+        };
+        let mut src_hashes: Vec<u64> = if K::CHEAP_REHASH {
+            Vec::new()
+        } else {
+            accounting.tracked.sync_exact(
+                accounting
+                    .base_bytes
+                    .saturating_add(flushed_bytes)
+                    .saturating_add(src_hashes_bytes),
+            )?;
+            Vec::with_capacity(total_scattered)
+        };
         let mut counts = [0usize; SWWC_MAX_BUCKETS];
         for sp in &input.scattered {
             for &k in &sp.keys {
                 let h = k.mask_key(key_mask).hash_key(store, hasher);
-                src_hashes.push(h);
+                if !K::CHEAP_REHASH {
+                    src_hashes.push(h);
+                }
                 counts[spec.bucket_for_hash(h)] += 1;
             }
         }
@@ -1295,8 +1442,13 @@ pub(crate) fn scatter_into_flat_slab<K: GroupKey>(
         let mut cursors = [0usize; SWWC_MAX_BUCKETS];
         cursors[..num_buckets].copy_from_slice(&offsets[..num_buckets]);
 
+        let per_row_slab_bytes = if K::CHEAP_REHASH {
+            size_of::<K>()
+        } else {
+            size_of::<K>().saturating_add(size_of::<u64>())
+        };
         let slab_est_bytes = total_scattered
-            .saturating_mul(size_of::<K>().saturating_add(size_of::<u64>()))
+            .saturating_mul(per_row_slab_bytes)
             .saturating_add(if has_rle {
                 total_scattered.saturating_mul(size_of::<u16>())
             } else {
@@ -1311,23 +1463,32 @@ pub(crate) fn scatter_into_flat_slab<K: GroupKey>(
                 .saturating_add(slab_est_bytes),
         )?;
 
-        // Single contiguous key + hash allocations (plus optional RLE run_lens allocation).
+        // Single contiguous key (+ optional hash when `!K::CHEAP_REHASH` + optional RLE) slab.
         let mut keys_slab = vec![K::ZERO; total_scattered];
-        let mut hashes_slab = vec![0u64; total_scattered];
+        let mut hashes_slab = if K::CHEAP_REHASH {
+            Vec::new()
+        } else {
+            vec![0u64; total_scattered]
+        };
         let mut run_lens_slab = if has_rle {
             vec![0u16; total_scattered]
         } else {
             Vec::new()
         };
 
-        // Pass 2: SWWC-staged scatter directly into pre-sized slabs reusing `src_hashes`.
+        // Pass 2: SWWC-staged scatter directly into pre-sized slabs.
         let mut hash_cursor = 0usize;
         for sp in input.scattered.drain(..) {
             let freed = sp.allocated_bytes();
             let chunk_len = sp.keys.len();
             if chunk_len > 0 {
-                let chunk_hashes = &src_hashes[hash_cursor..hash_cursor + chunk_len];
-                hash_cursor += chunk_len;
+                let chunk_hashes: &[u64] = if K::CHEAP_REHASH {
+                    &[]
+                } else {
+                    let slice = &src_hashes[hash_cursor..hash_cursor + chunk_len];
+                    hash_cursor += chunk_len;
+                    slice
+                };
                 if has_rle {
                     scatter_rle_to_slab_swwc(
                         &sp.keys,
@@ -1435,7 +1596,9 @@ pub(crate) fn scatter_slice_into_flat_slab<K: GroupKey>(
 
     let total_scattered = scattered.keys.len();
     let has_rle = !scattered.run_lens.is_empty();
-    let has_precomputed = scattered.hashes.len() == total_scattered && !scattered.hashes.is_empty();
+    let has_precomputed = !K::CHEAP_REHASH
+        && scattered.hashes.len() == total_scattered
+        && !scattered.hashes.is_empty();
     let slab = if total_scattered == 0 {
         FlatScatterSlab::empty(num_buckets)
     } else {
@@ -1462,8 +1625,13 @@ pub(crate) fn scatter_slice_into_flat_slab<K: GroupKey>(
         let mut cursors = [0usize; SWWC_MAX_BUCKETS];
         cursors[..num_buckets].copy_from_slice(&offsets[..num_buckets]);
 
+        let per_row_slab_bytes = if K::CHEAP_REHASH {
+            size_of::<K>()
+        } else {
+            size_of::<K>().saturating_add(size_of::<u64>())
+        };
         let slab_est_bytes = total_scattered
-            .saturating_mul(size_of::<K>().saturating_add(size_of::<u64>()))
+            .saturating_mul(per_row_slab_bytes)
             .saturating_add(if has_rle {
                 total_scattered.saturating_mul(size_of::<u16>())
             } else {
@@ -1478,7 +1646,11 @@ pub(crate) fn scatter_slice_into_flat_slab<K: GroupKey>(
         )?;
 
         let mut keys_slab = vec![K::ZERO; total_scattered];
-        let mut hashes_slab = vec![0u64; total_scattered];
+        let mut hashes_slab = if K::CHEAP_REHASH {
+            Vec::new()
+        } else {
+            vec![0u64; total_scattered]
+        };
         let mut run_lens_slab = if has_rle {
             vec![0u16; total_scattered]
         } else {
@@ -1612,17 +1784,17 @@ mod tests {
         .expect("flat slab non-RLE scatter must succeed");
 
         assert_eq!(out.slab.keys.len(), 1200);
-        assert_eq!(out.slab.hashes.len(), 1200);
+        assert_eq!(out.slab.hashes.capacity(), 0);
+        assert!(out.slab.hashes.is_empty());
         assert!(out.slab.run_lens.is_empty());
         assert_eq!(out.slab.offsets.len(), 65);
         let mut actual_non_rle: BTreeMap<u128, usize> = BTreeMap::new();
         for b in 0..64 {
             let slice = out.slab.bucket(b);
             assert!(slice.run_lens.is_empty());
-            assert_eq!(slice.keys.len(), slice.hashes.len());
-            for (&k, &carried_h) in slice.keys.iter().zip(slice.hashes.iter()) {
+            assert!(slice.hashes.is_empty());
+            for &k in slice.keys {
                 let h = k.hash_key(&store, &hasher);
-                assert_eq!(carried_h, h);
                 assert_eq!(spec.bucket_for_hash(h), b);
                 *actual_non_rle.entry(k).or_insert(0) += 1;
             }

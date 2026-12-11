@@ -378,19 +378,40 @@ fn null_fixed_borrowed_sort_val(dt: &arrow::datatypes::DataType) -> BorrowedSort
     }
 }
 
+/// Computes a power-of-two amortized capacity target `>= needed` and
+/// `>= 2 * cur_cap` when `cur_cap < needed`, eliminating repeated small
+/// reallocations across partitions while allowing tight-pool exact fallback.
+#[inline]
+fn pow2_headroom_cap(cur_cap: usize, needed: usize) -> usize {
+    if cur_cap >= needed {
+        return cur_cap;
+    }
+    needed
+        .checked_next_power_of_two()
+        .unwrap_or(needed)
+        .max(cur_cap.saturating_mul(2))
+}
+
 /// Reusable single-pass contiguous flat-slab radix buffer shared across all
 /// partitions owned by one output-partition worker.
 ///
 /// Eliminates per-partition `Vec<K>` slab allocations, kernel page-zeroing on
-/// partition reuse, key re-hashing between Pass 1 / Pass 2 / `MergeTable`, and
-/// double-scatter traffic for narrow (`size_of::<K>() <= 16`) zero-column
-/// (`cols.is_empty()`) partitions up to `128` leaf buckets.
+/// partition reuse, and double-scatter traffic for narrow (`size_of::<K>() <= 16`)
+/// zero-column (`cols.is_empty()`) partitions up to `128` leaf buckets.
+///
+/// When `K::CHEAP_REHASH` is `true`, all side hash buffers (`hashes`,
+/// `src_hashes`, `flushed_hashes`) stay empty (`capacity() == 0`) and hashes
+/// are recomputed in registers. When `K::CHEAP_REHASH` is `false`, canonical
+/// hashes are computed once in Pass 1 and carried into `hashes` /
+/// `flushed_hashes` to avoid re-hashing variable-length keys.
 struct FlatSlabScratch<K: GroupKey> {
     /// Contiguous scattered keys across all leaf buckets (retained across partitions).
     keys: Vec<K>,
-    /// Contiguous canonical 64-bit hashes aligned with [`Self::keys`].
+    /// Contiguous canonical 64-bit hashes aligned with [`Self::keys`] when
+    /// `!K::CHEAP_REHASH` (empty / 0 capacity when `K::CHEAP_REHASH`).
     hashes: Vec<u64>,
-    /// Reusable Pass-1 source hash staging buffer avoiding key re-hashing in Pass 2.
+    /// Reusable Pass-1 source hash staging buffer avoiding key re-hashing in
+    /// Pass 2 when `!K::CHEAP_REHASH` (empty / 0 capacity when `K::CHEAP_REHASH`).
     src_hashes: Vec<u64>,
     /// Optional contiguous RLE run lengths aligned with [`Self::keys`].
     run_lens: Vec<u16>,
@@ -398,7 +419,8 @@ struct FlatSlabScratch<K: GroupKey> {
     offsets: Vec<usize>,
     /// Reusable per-bucket flushed pre-aggregated chunks (`len >= num_buckets`).
     flushed: Vec<FlushedPart<K>>,
-    /// Reusable per-bucket flushed canonical hashes aligned with [`Self::flushed`].
+    /// Reusable per-bucket flushed canonical hashes aligned with [`Self::flushed`]
+    /// when `!K::CHEAP_REHASH` (empty / 0 capacity when `K::CHEAP_REHASH`).
     flushed_hashes: Vec<Vec<u64>>,
     /// Whether [`Self::run_lens`] holds active RLE run lengths for the current partition.
     has_rle: bool,
@@ -484,12 +506,18 @@ impl<K: GroupKey> FlatSlabScratch<K> {
 
     /// Scatters zero-column `inp_flushed` and `inp_scattered` chunks in a single
     /// radix pass (`spec.num_buckets <= FLAT_SLAB_MAX_BUCKETS`) into this reusable
-    /// contiguous slab using 2-pass exact count-then-scatter with stack-staged SWWC,
-    /// computing each key's canonical hash ONCE and carrying it into
+    /// contiguous slab using 2-pass exact count-then-scatter with stack-staged SWWC.
+    ///
+    /// When `K::CHEAP_REHASH` is `true`, recomputes hashes in registers with zero
+    /// side hash buffer allocations (`src_hashes`, `hashes`, and `flushed_hashes`
+    /// remain at `capacity() == 0`). When `K::CHEAP_REHASH` is `false`, computes
+    /// each key's canonical hash once in Pass 1 and carries it into
     /// [`Self::hashes`] and [`Self::flushed_hashes`] for zero-rehash probing.
     ///
-    /// Pre-reserves exact required bytes in `tracked` before any allocation so
-    /// tight memory pools return `ResourcesExhausted` cleanly with zero leaked bytes.
+    /// Pre-reserves required bytes in `tracked` before any allocation (trying
+    /// power-of-two amortized headroom first and falling back to exact sizing on
+    /// tight pools) so memory exhaustion returns `ResourcesExhausted` cleanly with
+    /// zero leaked bytes.
     ///
     /// # Errors
     ///
@@ -527,11 +555,16 @@ impl<K: GroupKey> FlatSlabScratch<K> {
 
         self.clear_flushed();
         if self.flushed.len() < num_buckets {
-            let growth = vec_growth_bytes_for(&self.flushed, num_buckets - self.flushed.len())
-                .saturating_add(vec_growth_bytes_for(
+            let hash_growth = if K::CHEAP_REHASH {
+                0
+            } else {
+                vec_growth_bytes_for(
                     &self.flushed_hashes,
                     num_buckets.saturating_sub(self.flushed_hashes.len()),
-                ));
+                )
+            };
+            let growth = vec_growth_bytes_for(&self.flushed, num_buckets - self.flushed.len())
+                .saturating_add(hash_growth);
             if growth > 0 {
                 accounting.try_grow_with(self.allocated_bytes().saturating_add(growth))?;
             }
@@ -539,12 +572,14 @@ impl<K: GroupKey> FlatSlabScratch<K> {
                 keys: Vec::new(),
                 accs: Vec::new(),
             });
-            self.flushed_hashes.resize_with(num_buckets, Vec::new);
+            if !K::CHEAP_REHASH {
+                self.flushed_hashes.resize_with(num_buckets, Vec::new);
+            }
             accounting.sync_with(self.allocated_bytes())?;
         }
 
         // 1. Exact 2-pass count + pre-reserve + scatter for pre-aggregated flushed chunks
-        //    reusing `self.src_hashes` so each flushed key is hashed once.
+        //    (reusing `self.src_hashes` / `self.flushed_hashes` only when `!K::CHEAP_REHASH`).
         let total_flushed: usize = inp_flushed.iter().map(|f| f.keys.len()).sum();
         if total_flushed == 0 {
             for chunk in inp_flushed.drain(..) {
@@ -553,65 +588,145 @@ impl<K: GroupKey> FlatSlabScratch<K> {
                 accounting.release_drained(freed);
             }
         } else {
-            if self.src_hashes.capacity() < total_flushed {
-                let extra =
-                    (total_flushed - self.src_hashes.capacity()).saturating_mul(size_of::<u64>());
-                accounting.tracked.sync_exact(
-                    accounting
-                        .base_bytes
-                        .saturating_add(self.allocated_bytes())
-                        .saturating_add(extra),
-                )?;
+            if !K::CHEAP_REHASH && self.src_hashes.capacity() < total_flushed {
+                let mut src_cap = pow2_headroom_cap(self.src_hashes.capacity(), total_flushed);
+                let extra_headroom =
+                    (src_cap - self.src_hashes.capacity()).saturating_mul(size_of::<u64>());
+                if accounting
+                    .tracked
+                    .sync_exact(
+                        accounting
+                            .base_bytes
+                            .saturating_add(self.allocated_bytes())
+                            .saturating_add(extra_headroom),
+                    )
+                    .is_err()
+                {
+                    src_cap = total_flushed;
+                    let extra_exact =
+                        (src_cap - self.src_hashes.capacity()).saturating_mul(size_of::<u64>());
+                    accounting.tracked.sync_exact(
+                        accounting
+                            .base_bytes
+                            .saturating_add(self.allocated_bytes())
+                            .saturating_add(extra_exact),
+                    )?;
+                }
                 self.src_hashes.clear();
-                self.src_hashes.reserve_exact(total_flushed);
+                self.src_hashes.reserve_exact(src_cap);
                 accounting.sync_with(self.allocated_bytes())?;
             }
-            self.src_hashes.clear();
+            if !K::CHEAP_REHASH {
+                self.src_hashes.clear();
+            }
             let mut fl_counts = [0usize; FLAT_SLAB_MAX_BUCKETS];
             for chunk in &inp_flushed {
                 for &k in &chunk.keys {
                     let h = k.mask_key(key_mask).hash_key(store, hasher);
-                    self.src_hashes.push(h);
+                    if !K::CHEAP_REHASH {
+                        self.src_hashes.push(h);
+                    }
                     fl_counts[spec.bucket_for_hash(h)] += 1;
                 }
             }
-            let mut est_extra_flushed = 0usize;
+            let mut est_extra_headroom = 0usize;
             for (b, &cnt) in fl_counts.iter().enumerate().take(num_buckets) {
                 let fl = &self.flushed[b];
                 if cnt > fl.keys.capacity() {
-                    est_extra_flushed = est_extra_flushed
-                        .saturating_add((cnt - fl.keys.capacity()).saturating_mul(size_of::<K>()));
+                    let target = pow2_headroom_cap(fl.keys.capacity(), cnt);
+                    est_extra_headroom = est_extra_headroom.saturating_add(
+                        (target - fl.keys.capacity()).saturating_mul(size_of::<K>()),
+                    );
                 }
-                let fh = &self.flushed_hashes[b];
-                if cnt > fh.capacity() {
-                    est_extra_flushed = est_extra_flushed
-                        .saturating_add((cnt - fh.capacity()).saturating_mul(size_of::<u64>()));
+                if !K::CHEAP_REHASH {
+                    let fh = &self.flushed_hashes[b];
+                    if cnt > fh.capacity() {
+                        let target = pow2_headroom_cap(fh.capacity(), cnt);
+                        est_extra_headroom = est_extra_headroom.saturating_add(
+                            (target - fh.capacity()).saturating_mul(size_of::<u64>()),
+                        );
+                    }
                 }
                 let acc_needed = cnt.saturating_mul(num_aggs);
                 if acc_needed > fl.accs.capacity() {
-                    est_extra_flushed = est_extra_flushed.saturating_add(
-                        (acc_needed - fl.accs.capacity()).saturating_mul(size_of::<AccSlot>()),
+                    let target = pow2_headroom_cap(fl.accs.capacity(), acc_needed);
+                    est_extra_headroom = est_extra_headroom.saturating_add(
+                        (target - fl.accs.capacity()).saturating_mul(size_of::<AccSlot>()),
                     );
                 }
             }
-            accounting.tracked.sync_exact(
-                accounting
-                    .base_bytes
-                    .saturating_add(self.allocated_bytes())
-                    .saturating_add(est_extra_flushed),
-            )?;
+            let use_fl_headroom = accounting
+                .tracked
+                .sync_exact(
+                    accounting
+                        .base_bytes
+                        .saturating_add(self.allocated_bytes())
+                        .saturating_add(est_extra_headroom),
+                )
+                .is_ok();
+            if !use_fl_headroom {
+                if !K::CHEAP_REHASH && self.src_hashes.capacity() > total_flushed {
+                    self.src_hashes.shrink_to_fit();
+                }
+                let mut est_extra_exact = 0usize;
+                for (b, &cnt) in fl_counts.iter().enumerate().take(num_buckets) {
+                    let fl = &self.flushed[b];
+                    if cnt > fl.keys.capacity() {
+                        est_extra_exact = est_extra_exact.saturating_add(
+                            (cnt - fl.keys.capacity()).saturating_mul(size_of::<K>()),
+                        );
+                    }
+                    if !K::CHEAP_REHASH {
+                        let fh = &self.flushed_hashes[b];
+                        if cnt > fh.capacity() {
+                            est_extra_exact = est_extra_exact.saturating_add(
+                                (cnt - fh.capacity()).saturating_mul(size_of::<u64>()),
+                            );
+                        }
+                    }
+                    let acc_needed = cnt.saturating_mul(num_aggs);
+                    if acc_needed > fl.accs.capacity() {
+                        est_extra_exact = est_extra_exact.saturating_add(
+                            (acc_needed - fl.accs.capacity()).saturating_mul(size_of::<AccSlot>()),
+                        );
+                    }
+                }
+                accounting.tracked.sync_exact(
+                    accounting
+                        .base_bytes
+                        .saturating_add(self.allocated_bytes())
+                        .saturating_add(est_extra_exact),
+                )?;
+            }
             for (b, &cnt) in fl_counts.iter().enumerate().take(num_buckets) {
                 let fl = &mut self.flushed[b];
                 if cnt > fl.keys.capacity() {
-                    fl.keys.reserve_exact(cnt);
+                    let target = if use_fl_headroom {
+                        pow2_headroom_cap(fl.keys.capacity(), cnt)
+                    } else {
+                        cnt
+                    };
+                    fl.keys.reserve_exact(target);
                 }
-                let fh = &mut self.flushed_hashes[b];
-                if cnt > fh.capacity() {
-                    fh.reserve_exact(cnt);
+                if !K::CHEAP_REHASH {
+                    let fh = &mut self.flushed_hashes[b];
+                    if cnt > fh.capacity() {
+                        let target = if use_fl_headroom {
+                            pow2_headroom_cap(fh.capacity(), cnt)
+                        } else {
+                            cnt
+                        };
+                        fh.reserve_exact(target);
+                    }
                 }
                 let acc_needed = cnt.saturating_mul(num_aggs);
                 if acc_needed > fl.accs.capacity() {
-                    fl.accs.reserve_exact(acc_needed);
+                    let target = if use_fl_headroom {
+                        pow2_headroom_cap(fl.accs.capacity(), acc_needed)
+                    } else {
+                        acc_needed
+                    };
+                    fl.accs.reserve_exact(target);
                 }
             }
             accounting.sync_with(self.allocated_bytes())?;
@@ -619,11 +734,18 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             for chunk in inp_flushed.drain(..) {
                 let freed = chunk.allocated_bytes();
                 for (i, &k) in chunk.keys.iter().enumerate() {
-                    let h = self.src_hashes[fl_hash_cursor];
-                    fl_hash_cursor += 1;
+                    let h = if K::CHEAP_REHASH {
+                        k.mask_key(key_mask).hash_key(store, hasher)
+                    } else {
+                        let cached = self.src_hashes[fl_hash_cursor];
+                        fl_hash_cursor += 1;
+                        cached
+                    };
                     let sb = spec.bucket_for_hash(h);
                     self.flushed[sb].keys.push(k);
-                    self.flushed_hashes[sb].push(h);
+                    if !K::CHEAP_REHASH {
+                        self.flushed_hashes[sb].push(h);
+                    }
                     if num_aggs > 0 {
                         let base = i * num_aggs;
                         self.flushed[sb]
@@ -637,8 +759,9 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             }
         }
 
-        // 2. Exact 2-pass count + pre-reserve + SWWC scatter for raw scattered chunks,
-        //    computing canonical hashes once in Pass 1 and reusing them in Pass 2 + MergeTable.
+        // 2. Exact 2-pass count + pre-reserve + SWWC scatter for raw scattered chunks.
+        //    When `K::CHEAP_REHASH` is `true`, skips `src_hashes` and `hashes` completely
+        //    to avoid DRAM bandwidth overhead; otherwise computes hashes once in Pass 1.
         let total_scattered: usize = inp_scattered.iter().map(|s| s.keys.len()).sum();
         let has_rle = inp_scattered.iter().any(|s| !s.run_lens.is_empty());
         self.has_rle = has_rle;
@@ -659,47 +782,6 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             return Ok(());
         }
 
-        // Size `src_hashes` with optional +1/16 headroom so subsequent partitions
-        // with small variance never reallocate; fall back to exact size on tight pools.
-        let headroom_target = total_scattered.saturating_add(total_scattered / 16);
-        if self.src_hashes.capacity() < total_scattered {
-            let mut src_cap = headroom_target;
-            let extra_headroom =
-                (src_cap - self.src_hashes.capacity()).saturating_mul(size_of::<u64>());
-            if accounting
-                .tracked
-                .sync_exact(
-                    accounting
-                        .base_bytes
-                        .saturating_add(self.allocated_bytes())
-                        .saturating_add(extra_headroom),
-                )
-                .is_err()
-            {
-                src_cap = total_scattered;
-                let extra_exact =
-                    (src_cap - self.src_hashes.capacity()).saturating_mul(size_of::<u64>());
-                accounting.tracked.sync_exact(
-                    accounting
-                        .base_bytes
-                        .saturating_add(self.allocated_bytes())
-                        .saturating_add(extra_exact),
-                )?;
-            }
-            self.src_hashes.clear();
-            self.src_hashes.reserve_exact(src_cap);
-            accounting.sync_with(self.allocated_bytes())?;
-        }
-        self.src_hashes.clear();
-
-        let mut counts = [0usize; FLAT_SLAB_MAX_BUCKETS];
-        for sp in &inp_scattered {
-            for &k in &sp.keys {
-                let h = k.mask_key(key_mask).hash_key(store, hasher);
-                self.src_hashes.push(h);
-                counts[spec.bucket_for_hash(h)] += 1;
-            }
-        }
         let offsets_target_cap = self.offsets.capacity().max(num_buckets + 1);
         let flushed_bytes: usize = self
             .flushed
@@ -717,53 +799,107 @@ impl<K: GroupKey> FlatSlabScratch<K> {
                     .map(|v| v.capacity().saturating_mul(size_of::<u64>()))
                     .sum::<usize>(),
             );
-        let src_hashes_bytes = self.src_hashes.capacity().saturating_mul(size_of::<u64>());
-        let calc_slab_bytes = |keys_cap: usize, hashes_cap: usize, rle_cap: usize| {
-            keys_cap
-                .saturating_mul(size_of::<K>())
-                .saturating_add(hashes_cap.saturating_mul(size_of::<u64>()))
-                .saturating_add(src_hashes_bytes)
-                .saturating_add(rle_cap.saturating_mul(size_of::<u16>()))
-                .saturating_add(offsets_target_cap.saturating_mul(size_of::<usize>()))
-                .saturating_add(flushed_bytes)
-        };
+        let calc_slab_bytes =
+            |keys_cap: usize, hashes_cap: usize, src_cap: usize, rle_cap: usize| {
+                keys_cap
+                    .saturating_mul(size_of::<K>())
+                    .saturating_add(hashes_cap.saturating_mul(size_of::<u64>()))
+                    .saturating_add(src_cap.saturating_mul(size_of::<u64>()))
+                    .saturating_add(rle_cap.saturating_mul(size_of::<u16>()))
+                    .saturating_add(offsets_target_cap.saturating_mul(size_of::<usize>()))
+                    .saturating_add(flushed_bytes)
+            };
 
-        // Pre-admit slab buffers with +1/16 headroom when budget allows (avoiding
-        // reallocation on slightly larger partitions), falling back to exact
-        // `total_scattered` on tight pools.
-        let mut keys_target = if self.keys.capacity() >= total_scattered {
-            self.keys.capacity()
+        let mut keys_target = pow2_headroom_cap(self.keys.capacity(), total_scattered);
+        let mut hashes_target = if K::CHEAP_REHASH {
+            0
         } else {
-            headroom_target
-        };
-        let mut hashes_target = if self.hashes.capacity() >= total_scattered {
-            self.hashes.capacity()
-        } else {
-            headroom_target
+            pow2_headroom_cap(self.hashes.capacity(), total_scattered)
         };
         let mut rle_target = if has_rle {
-            if self.run_lens.capacity() >= total_scattered {
-                self.run_lens.capacity()
-            } else {
-                headroom_target
-            }
+            pow2_headroom_cap(self.run_lens.capacity(), total_scattered)
         } else {
             self.run_lens.capacity()
         };
-        let est_headroom = calc_slab_bytes(keys_target, hashes_target, rle_target);
+
+        if !K::CHEAP_REHASH {
+            if self.src_hashes.capacity() < total_scattered {
+                // Only commit power-of-two headroom on `src_hashes` when the
+                // combined source + destination headroom budget fits; otherwise
+                // size `src_hashes` to exact `total_scattered` so tight pools
+                // do not starve destination exact fallback.
+                let src_headroom = pow2_headroom_cap(self.src_hashes.capacity(), total_scattered);
+                let combined_headroom =
+                    calc_slab_bytes(keys_target, hashes_target, src_headroom, rle_target);
+                let src_cap = if accounting
+                    .tracked
+                    .sync_exact(accounting.base_bytes.saturating_add(combined_headroom))
+                    .is_ok()
+                {
+                    src_headroom
+                } else {
+                    let extra_exact = (total_scattered - self.src_hashes.capacity())
+                        .saturating_mul(size_of::<u64>());
+                    accounting.tracked.sync_exact(
+                        accounting
+                            .base_bytes
+                            .saturating_add(self.allocated_bytes())
+                            .saturating_add(extra_exact),
+                    )?;
+                    total_scattered
+                };
+                self.src_hashes.clear();
+                self.src_hashes.reserve_exact(src_cap);
+                accounting.sync_with(self.allocated_bytes())?;
+            }
+            self.src_hashes.clear();
+        }
+
+        let mut counts = [0usize; FLAT_SLAB_MAX_BUCKETS];
+        for sp in &inp_scattered {
+            for &k in &sp.keys {
+                let h = k.mask_key(key_mask).hash_key(store, hasher);
+                if !K::CHEAP_REHASH {
+                    self.src_hashes.push(h);
+                }
+                counts[spec.bucket_for_hash(h)] += 1;
+            }
+        }
+
+        // Pre-admit slab buffers with power-of-two amortized headroom when budget
+        // allows (avoiding repeated reallocs on slightly larger partitions),
+        // falling back to exact `total_scattered` on tight pools.
+        let est_headroom = calc_slab_bytes(
+            keys_target,
+            hashes_target,
+            self.src_hashes.capacity(),
+            rle_target,
+        );
         if accounting
             .tracked
             .sync_exact(accounting.base_bytes.saturating_add(est_headroom))
             .is_err()
         {
+            if !K::CHEAP_REHASH && self.src_hashes.capacity() > total_scattered {
+                self.src_hashes.shrink_to_fit();
+            }
             keys_target = self.keys.capacity().max(total_scattered);
-            hashes_target = self.hashes.capacity().max(total_scattered);
+            hashes_target = if K::CHEAP_REHASH {
+                0
+            } else {
+                self.hashes.capacity().max(total_scattered)
+            };
             rle_target = if has_rle {
                 self.run_lens.capacity().max(total_scattered)
             } else {
                 self.run_lens.capacity()
             };
-            let est_exact = calc_slab_bytes(keys_target, hashes_target, rle_target);
+            let est_exact = calc_slab_bytes(
+                keys_target,
+                hashes_target,
+                self.src_hashes.capacity(),
+                rle_target,
+            );
             accounting
                 .tracked
                 .sync_exact(accounting.base_bytes.saturating_add(est_exact))?;
@@ -789,16 +925,16 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             self.keys.reserve_exact(keys_target);
         }
         if self.keys.len() < total_scattered {
-            self.keys
-                .resize(keys_target.min(self.keys.capacity()), K::ZERO);
+            self.keys.resize(total_scattered, K::ZERO);
         }
-        if self.hashes.capacity() < total_scattered {
-            self.hashes.clear();
-            self.hashes.reserve_exact(hashes_target);
-        }
-        if self.hashes.len() < total_scattered {
-            self.hashes
-                .resize(hashes_target.min(self.hashes.capacity()), 0u64);
+        if !K::CHEAP_REHASH {
+            if self.hashes.capacity() < total_scattered {
+                self.hashes.clear();
+                self.hashes.reserve_exact(hashes_target);
+            }
+            if self.hashes.len() < total_scattered {
+                self.hashes.resize(total_scattered, 0u64);
+            }
         }
         if has_rle {
             if self.run_lens.capacity() < total_scattered {
@@ -806,86 +942,148 @@ impl<K: GroupKey> FlatSlabScratch<K> {
                 self.run_lens.reserve_exact(rle_target);
             }
             if self.run_lens.len() < total_scattered {
-                self.run_lens
-                    .resize(rle_target.min(self.run_lens.capacity()), 0u16);
+                self.run_lens.resize(total_scattered, 0u16);
             }
         }
         accounting.sync_with(self.allocated_bytes())?;
 
         let keys_dst = &mut self.keys[..total_scattered];
-        let hashes_dst = &mut self.hashes[..total_scattered];
         let run_lens_dst = if has_rle {
             &mut self.run_lens[..total_scattered]
         } else {
             &mut []
         };
-        let src_hashes = &self.src_hashes[..total_scattered];
-        let mut hash_cursor = 0usize;
-        if has_rle {
-            let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-            let mut stage_h = [[0u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-            let mut stage_r = [[0u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-            let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
-            for sp in inp_scattered.drain(..) {
-                let freed = sp.allocated_bytes();
-                let chunk_len = sp.keys.len();
-                if chunk_len > 0 {
-                    let chunk_hashes = &src_hashes[hash_cursor..hash_cursor + chunk_len];
-                    hash_cursor += chunk_len;
-                    scatter_flat_rle_swwc_chunk(
-                        &sp.keys,
-                        chunk_hashes,
-                        &sp.run_lens,
-                        (keys_dst, hashes_dst, run_lens_dst),
-                        (&mut stage_k, &mut stage_h, &mut stage_r, &mut stage_len),
-                        &mut cursors,
-                        spec,
-                    );
+        if K::CHEAP_REHASH {
+            if has_rle {
+                let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+                let mut stage_r = [[0u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+                let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+                for sp in inp_scattered.drain(..) {
+                    let freed = sp.allocated_bytes();
+                    if !sp.keys.is_empty() {
+                        scatter_flat_rle_only_swwc_chunk(
+                            &sp.keys,
+                            &sp.run_lens,
+                            (keys_dst, run_lens_dst),
+                            (&mut stage_k, &mut stage_r, &mut stage_len),
+                            &mut cursors,
+                            key_mask,
+                            spec,
+                            (store, hasher),
+                        );
+                    }
+                    drop(sp);
+                    accounting.release_drained(freed);
                 }
-                drop(sp);
-                accounting.release_drained(freed);
-            }
-            for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
-                let n = usize::from(cnt);
-                if n > 0 {
-                    let pos = cursors[sb];
-                    let end = pos + n;
-                    keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
-                    hashes_dst[pos..end].copy_from_slice(&stage_h[sb][..n]);
-                    run_lens_dst[pos..end].copy_from_slice(&stage_r[sb][..n]);
-                    cursors[sb] = end;
+                for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+                    let n = usize::from(cnt);
+                    if n > 0 {
+                        let pos = cursors[sb];
+                        let end = pos + n;
+                        keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
+                        run_lens_dst[pos..end].copy_from_slice(&stage_r[sb][..n]);
+                        cursors[sb] = end;
+                    }
+                }
+            } else {
+                let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+                let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+                for sp in inp_scattered.drain(..) {
+                    let freed = sp.allocated_bytes();
+                    if !sp.keys.is_empty() {
+                        scatter_flat_keys_only_swwc_chunk(
+                            &sp.keys,
+                            keys_dst,
+                            (&mut stage_k, &mut stage_len),
+                            &mut cursors,
+                            key_mask,
+                            spec,
+                            (store, hasher),
+                        );
+                    }
+                    drop(sp);
+                    accounting.release_drained(freed);
+                }
+                for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+                    let n = usize::from(cnt);
+                    if n > 0 {
+                        let pos = cursors[sb];
+                        let end = pos + n;
+                        keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
+                        cursors[sb] = end;
+                    }
                 }
             }
         } else {
-            let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-            let mut stage_h = [[0u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-            let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
-            for sp in inp_scattered.drain(..) {
-                let freed = sp.allocated_bytes();
-                let chunk_len = sp.keys.len();
-                if chunk_len > 0 {
-                    let chunk_hashes = &src_hashes[hash_cursor..hash_cursor + chunk_len];
-                    hash_cursor += chunk_len;
-                    scatter_flat_keys_swwc_chunk(
-                        &sp.keys,
-                        chunk_hashes,
-                        (keys_dst, hashes_dst),
-                        (&mut stage_k, &mut stage_h, &mut stage_len),
-                        &mut cursors,
-                        spec,
-                    );
+            let hashes_dst = &mut self.hashes[..total_scattered];
+            let src_hashes = &self.src_hashes[..total_scattered];
+            let mut hash_cursor = 0usize;
+            if has_rle {
+                let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+                let mut stage_h = [[0u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+                let mut stage_r = [[0u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+                let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+                for sp in inp_scattered.drain(..) {
+                    let freed = sp.allocated_bytes();
+                    let chunk_len = sp.keys.len();
+                    if chunk_len > 0 {
+                        let chunk_hashes = &src_hashes[hash_cursor..hash_cursor + chunk_len];
+                        hash_cursor += chunk_len;
+                        scatter_flat_rle_swwc_chunk(
+                            &sp.keys,
+                            chunk_hashes,
+                            &sp.run_lens,
+                            (keys_dst, hashes_dst, run_lens_dst),
+                            (&mut stage_k, &mut stage_h, &mut stage_r, &mut stage_len),
+                            &mut cursors,
+                            spec,
+                        );
+                    }
+                    drop(sp);
+                    accounting.release_drained(freed);
                 }
-                drop(sp);
-                accounting.release_drained(freed);
-            }
-            for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
-                let n = usize::from(cnt);
-                if n > 0 {
-                    let pos = cursors[sb];
-                    let end = pos + n;
-                    keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
-                    hashes_dst[pos..end].copy_from_slice(&stage_h[sb][..n]);
-                    cursors[sb] = end;
+                for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+                    let n = usize::from(cnt);
+                    if n > 0 {
+                        let pos = cursors[sb];
+                        let end = pos + n;
+                        keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
+                        hashes_dst[pos..end].copy_from_slice(&stage_h[sb][..n]);
+                        run_lens_dst[pos..end].copy_from_slice(&stage_r[sb][..n]);
+                        cursors[sb] = end;
+                    }
+                }
+            } else {
+                let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+                let mut stage_h = [[0u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
+                let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+                for sp in inp_scattered.drain(..) {
+                    let freed = sp.allocated_bytes();
+                    let chunk_len = sp.keys.len();
+                    if chunk_len > 0 {
+                        let chunk_hashes = &src_hashes[hash_cursor..hash_cursor + chunk_len];
+                        hash_cursor += chunk_len;
+                        scatter_flat_keys_swwc_chunk(
+                            &sp.keys,
+                            chunk_hashes,
+                            (keys_dst, hashes_dst),
+                            (&mut stage_k, &mut stage_h, &mut stage_len),
+                            &mut cursors,
+                            spec,
+                        );
+                    }
+                    drop(sp);
+                    accounting.release_drained(freed);
+                }
+                for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+                    let n = usize::from(cnt);
+                    if n > 0 {
+                        let pos = cursors[sb];
+                        let end = pos + n;
+                        keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
+                        hashes_dst[pos..end].copy_from_slice(&stage_h[sb][..n]);
+                        cursors[sb] = end;
+                    }
                 }
             }
         }
@@ -894,6 +1092,84 @@ impl<K: GroupKey> FlatSlabScratch<K> {
         }
         accounting.sync_with(self.allocated_bytes())?;
         Ok(())
+    }
+}
+
+/// Stack-staged SWWC scatter of one non-RLE key chunk into a pre-sized
+/// contiguous key slab for cheap-rehash keys (`K::CHEAP_REHASH == true`),
+/// computing each key's hash in registers with zero hash-slab memory traffic.
+fn scatter_flat_keys_only_swwc_chunk<K: GroupKey>(
+    keys: &[K],
+    keys_slab: &mut [K],
+    stage: (
+        &mut [[K; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [u8; FLAT_SLAB_MAX_BUCKETS],
+    ),
+    cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
+    key_mask: u128,
+    spec: RadixSplitSpec,
+    hash_ctx: (&StrStore<'_>, &LocalByteHasher),
+) {
+    let (stage_k, stage_len) = stage;
+    let (store, hasher) = hash_ctx;
+    for &k in keys {
+        let h = k.mask_key(key_mask).hash_key(store, hasher);
+        let sb = spec.bucket_for_hash(h);
+        let cur = usize::from(stage_len[sb]);
+        stage_k[sb][cur] = k;
+        if cur + 1 == FLAT_SLAB_SWWC_BURST {
+            let pos = cursors[sb];
+            let end = pos + FLAT_SLAB_SWWC_BURST;
+            keys_slab[pos..end].copy_from_slice(&stage_k[sb]);
+            cursors[sb] = end;
+            stage_len[sb] = 0;
+        } else {
+            stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+        }
+    }
+}
+
+/// Stack-staged SWWC scatter of one RLE `(keys, run_lens)` chunk into pre-sized
+/// contiguous slabs for cheap-rehash keys (`K::CHEAP_REHASH == true`), computing
+/// each key's hash in registers with zero hash-slab memory traffic.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal RLE cheap-rehash SWWC helper bundling destination slabs, stage buffers, cursors, mask, spec, and hash context"
+)]
+fn scatter_flat_rle_only_swwc_chunk<K: GroupKey>(
+    keys: &[K],
+    run_lens: &[u16],
+    dst_slabs: (&mut [K], &mut [u16]),
+    stage: (
+        &mut [[K; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [u8; FLAT_SLAB_MAX_BUCKETS],
+    ),
+    cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
+    key_mask: u128,
+    spec: RadixSplitSpec,
+    hash_ctx: (&StrStore<'_>, &LocalByteHasher),
+) {
+    let (keys_slab, run_lens_slab) = dst_slabs;
+    let (stage_k, stage_r, stage_len) = stage;
+    let (store, hasher) = hash_ctx;
+    let has_run_lens = !run_lens.is_empty();
+    for (i, &k) in keys.iter().enumerate() {
+        let h = k.mask_key(key_mask).hash_key(store, hasher);
+        let sb = spec.bucket_for_hash(h);
+        let cur = usize::from(stage_len[sb]);
+        stage_k[sb][cur] = k;
+        stage_r[sb][cur] = if has_run_lens { run_lens[i] } else { 1 };
+        if cur + 1 == FLAT_SLAB_SWWC_BURST {
+            let pos = cursors[sb];
+            let end = pos + FLAT_SLAB_SWWC_BURST;
+            keys_slab[pos..end].copy_from_slice(&stage_k[sb]);
+            run_lens_slab[pos..end].copy_from_slice(&stage_r[sb]);
+            cursors[sb] = end;
+            stage_len[sb] = 0;
+        } else {
+            stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+        }
     }
 }
 
@@ -1474,12 +1750,13 @@ fn execute_merge_partition_inner<K: GroupKey>(
             let retained = flat_slab
                 .allocated_bytes()
                 .saturating_add(scratch.allocated_bytes());
+            let fh: &[u64] = if K::CHEAP_REHASH {
+                &[]
+            } else {
+                &flat_slab.flushed_hashes[b]
+            };
             executor.process_leaf(
-                (
-                    &flat_slab.flushed[b],
-                    &flat_slab.flushed_hashes[b],
-                    flat_slab.bucket(b),
-                ),
+                (&flat_slab.flushed[b], fh, flat_slab.bucket(b)),
                 &mut scratch.row_scratch,
                 ctx,
                 tracked,
@@ -1487,7 +1764,9 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 (key_sort_val, decode_keys),
             )?;
             flat_slab.flushed[b].clear();
-            flat_slab.flushed_hashes[b].clear();
+            if !K::CHEAP_REHASH {
+                flat_slab.flushed_hashes[b].clear();
+            }
         }
     } else if use_flat_slab && use_two_level {
         // Extreme single-partition skew (> `thresholds.two_level`): 2-level `16 -> 16`
@@ -1522,7 +1801,11 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     accs: Vec::new(),
                 },
             );
-            let mid_fh = std::mem::take(&mut mid.flushed_hashes[m]);
+            let mid_fh = if K::CHEAP_REHASH {
+                Vec::new()
+            } else {
+                std::mem::take(&mut mid.flushed_hashes[m])
+            };
             let mid_sc = mid.slab.bucket(m);
             let mid_fl_bytes = mid_fl
                 .allocated_bytes()
@@ -1563,12 +1846,13 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     .saturating_add(leaf_retained)
                     .saturating_add(scratch.allocated_bytes())
                     .saturating_add(flat_slab.allocated_bytes());
+                let leaf_fh: &[u64] = if K::CHEAP_REHASH {
+                    &[]
+                } else {
+                    &leaf.flushed_hashes[b]
+                };
                 executor.process_leaf(
-                    (
-                        &leaf.flushed[b],
-                        &leaf.flushed_hashes[b],
-                        leaf.slab.bucket(b),
-                    ),
+                    (&leaf.flushed[b], leaf_fh, leaf.slab.bucket(b)),
                     &mut scratch.row_scratch,
                     ctx,
                     tracked,
@@ -1576,7 +1860,9 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     (key_sort_val, decode_keys),
                 )?;
                 leaf.flushed[b].clear();
-                leaf.flushed_hashes[b].clear();
+                if !K::CHEAP_REHASH {
+                    leaf.flushed_hashes[b].clear();
+                }
             }
             drop(leaf.flushed);
             drop(leaf.flushed_hashes);
@@ -1727,11 +2013,17 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 .allocated_bytes()
                 .saturating_add(flat_slab.allocated_bytes());
             let fl = &scratch.sb_flushed[sb];
-            let fh = &scratch.sb_flushed_hashes[sb];
-            let sp = ScatteredSlice::from_scatter_with_hashes(
-                &scratch.sb_scattered[sb],
-                &scratch.sb_scattered_hashes[sb],
-            );
+            let fh: &[u64] = if K::CHEAP_REHASH {
+                &[]
+            } else {
+                &scratch.sb_flushed_hashes[sb]
+            };
+            let sh: &[u64] = if K::CHEAP_REHASH {
+                &[]
+            } else {
+                &scratch.sb_scattered_hashes[sb]
+            };
+            let sp = ScatteredSlice::from_scatter_with_hashes(&scratch.sb_scattered[sb], sh);
             executor.process_leaf(
                 (fl, fh, sp),
                 &mut scratch.row_scratch,
@@ -1741,9 +2033,11 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 (key_sort_val, decode_keys),
             )?;
             scratch.sb_flushed[sb].clear();
-            scratch.sb_flushed_hashes[sb].clear();
             scratch.sb_scattered[sb].clear();
-            scratch.sb_scattered_hashes[sb].clear();
+            if !K::CHEAP_REHASH {
+                scratch.sb_flushed_hashes[sb].clear();
+                scratch.sb_scattered_hashes[sb].clear();
+            }
         }
     }
 
@@ -2268,5 +2562,226 @@ mod tests {
         drop(scratch);
         drop(tracked_reuse);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Synthetic non-cheap [`GroupKey`] (`CHEAP_REHASH == false`) verifying
+    /// `FlatSlabScratch` and `MergeTable` carry hashes when rehash is expensive.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct NonCheapSlabKey(u64);
+
+    impl GroupKey for NonCheapSlabKey {
+        const STORES_HASH: bool = true;
+        const CHEAP_REHASH: bool = false;
+        const ZERO: Self = Self(0);
+
+        fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+            crate::oracle::vortex_engine::german_str::mix_u64(self.0)
+        }
+
+        fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
+            self.0 == other.0
+        }
+
+        fn tag_arena_id(self, _worker_idx: u16) -> Self {
+            self
+        }
+    }
+
+    /// Verifies that `FlatSlabScratch<u128>` and `MergeTable<u128>` keep all
+    /// side hash buffers at `capacity() == 0` across flushed + scattered merge
+    /// and multi-partition growth (with power-of-two headroom absorbing small
+    /// partition-size increases without reallocation), while non-cheap keys
+    /// (`CHEAP_REHASH == false`) still carry hashes in both structures.
+    #[test]
+    fn cheap_rehash_skips_hash_buffers_while_non_cheap_carries_hashes() {
+        let store = StrStore::new(&[], &[]);
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let ingest_res = IngestReservationPool::new(Vec::new());
+        let aggs = vec![AggKind::CountStar];
+        let scatter_spec = ScatterSpec::build(&aggs);
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("cnt", DataType::Int64, false),
+        ]));
+        let ctx = MergeContext {
+            aggs: &aggs,
+            scatter_spec: &scatter_spec,
+            mode: AggregateOutputMode::Final,
+            having: &[],
+            top_k: None,
+            num_key_cols: 1,
+            store: &store,
+            hasher: &hasher,
+            output_schema: &output_schema,
+            ingest_res: &ingest_res,
+        };
+        let spec = RadixSplitSpec {
+            num_buckets: 64,
+            shift: MERGE_RADIX_SHIFT,
+        };
+
+        // 1. Cheap-rehash `u128`: zero hash allocations in `FlatSlabScratch` and `MergeTable`,
+        //    plus power-of-two headroom absorbs slight partition growth without reallocation.
+        let mut flat_u128 = FlatSlabScratch::<u128>::new();
+        let mut table_u128 = MergeTable::<u128>::new(&aggs);
+        let mut tracked_u128 = TrackedReservation::new("cheap_u128", &pool);
+
+        let make_u128_chunks = |n: usize| {
+            let mut sp = PartitionScatter::<u128>::new(&scatter_spec);
+            for i in 0..n {
+                sp.keys.push((i as u128) % 257);
+            }
+            let mut fl = FlushedPart {
+                keys: Vec::new(),
+                accs: Vec::new(),
+            };
+            for g in 0u128..64 {
+                fl.keys.push(g);
+                fl.accs.push(AccSlot { lo: 2, hi: 0 });
+            }
+            (vec![fl], vec![sp])
+        };
+
+        let (fl0, sp0) = make_u128_chunks(1500);
+        flat_u128
+            .scatter_single_pass(fl0, sp0, spec, 0, &ctx, &mut tracked_u128)
+            .expect("u128 scatter pass 0");
+        assert_eq!(flat_u128.hashes.capacity(), 0);
+        assert_eq!(flat_u128.src_hashes.capacity(), 0);
+        assert_eq!(flat_u128.flushed_hashes.capacity(), 0);
+        let cap_after_1500 = flat_u128.keys.capacity();
+        assert_eq!(cap_after_1500, 2048);
+
+        // Slight growth (1500 -> 1800) must reuse power-of-two headroom without reallocating.
+        let (fl1, sp1) = make_u128_chunks(1800);
+        flat_u128
+            .scatter_single_pass(fl1, sp1, spec, 0, &ctx, &mut tracked_u128)
+            .expect("u128 scatter pass 1");
+        assert_eq!(flat_u128.keys.capacity(), cap_after_1500);
+        assert_eq!(flat_u128.hashes.capacity(), 0);
+        assert_eq!(flat_u128.src_hashes.capacity(), 0);
+        assert_eq!(flat_u128.flushed_hashes.capacity(), 0);
+
+        let mut prev_alloc = table_u128.allocated_bytes();
+        let slab_bytes = flat_u128.allocated_bytes();
+        for b in 0..spec.num_buckets {
+            table_u128
+                .merge_flushed_chunk_with_hashes(
+                    &flat_u128.flushed[b],
+                    &[],
+                    &ctx,
+                    &mut tracked_u128,
+                    slab_bytes,
+                    &mut prev_alloc,
+                )
+                .expect("u128 merge flushed");
+            table_u128
+                .merge_scattered_slice(
+                    flat_u128.bucket(b),
+                    &ctx,
+                    &mut tracked_u128,
+                    slab_bytes,
+                    &mut prev_alloc,
+                )
+                .expect("u128 merge scattered");
+        }
+        assert_eq!(table_u128.hashes.capacity(), 0);
+        assert_eq!(table_u128.keys.len(), 257);
+        drop(table_u128);
+        drop(flat_u128);
+        drop(tracked_u128);
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. Non-cheap key (`CHEAP_REHASH == false`): carries hashes in both
+        //    `FlatSlabScratch` and `MergeTable`.
+        let mut flat_nc = FlatSlabScratch::<NonCheapSlabKey>::new();
+        let mut table_nc = MergeTable::<NonCheapSlabKey>::new(&aggs);
+        let mut tracked_nc = TrackedReservation::new("non_cheap", &pool);
+
+        let mut sp_nc = PartitionScatter::<NonCheapSlabKey>::new(&scatter_spec);
+        for i in 0u64..1500 {
+            sp_nc.keys.push(NonCheapSlabKey(i % 257));
+        }
+        let mut fl_nc = FlushedPart {
+            keys: Vec::new(),
+            accs: Vec::new(),
+        };
+        for g in 0u64..64 {
+            fl_nc.keys.push(NonCheapSlabKey(g));
+            fl_nc.accs.push(AccSlot { lo: 2, hi: 0 });
+        }
+        flat_nc
+            .scatter_single_pass(vec![fl_nc], vec![sp_nc], spec, 0, &ctx, &mut tracked_nc)
+            .expect("non-cheap scatter");
+        assert!(flat_nc.hashes.capacity() >= 1500);
+        assert!(flat_nc.src_hashes.capacity() >= 1500);
+        assert_eq!(flat_nc.flushed_hashes.len(), spec.num_buckets);
+        let mut prev_nc = table_nc.allocated_bytes();
+        let slab_nc_bytes = flat_nc.allocated_bytes();
+        for b in 0..spec.num_buckets {
+            let slice = flat_nc.bucket(b);
+            assert_eq!(slice.keys.len(), slice.hashes.len());
+            assert_eq!(
+                flat_nc.flushed[b].keys.len(),
+                flat_nc.flushed_hashes[b].len()
+            );
+            for (&k, &h) in slice.keys.iter().zip(slice.hashes.iter()) {
+                assert_eq!(h, k.hash_key(&store, &hasher));
+            }
+            table_nc
+                .merge_flushed_chunk_with_hashes(
+                    &flat_nc.flushed[b],
+                    &flat_nc.flushed_hashes[b],
+                    &ctx,
+                    &mut tracked_nc,
+                    slab_nc_bytes,
+                    &mut prev_nc,
+                )
+                .expect("non-cheap merge flushed");
+            table_nc
+                .merge_scattered_slice(slice, &ctx, &mut tracked_nc, slab_nc_bytes, &mut prev_nc)
+                .expect("non-cheap merge scattered");
+        }
+        assert_eq!(table_nc.keys.len(), 257);
+        assert_eq!(table_nc.hashes.len(), 257);
+        drop(table_nc);
+        drop(flat_nc);
+        drop(tracked_nc);
+        assert_eq!(pool.reserved(), 0);
+
+        // 3. Tight-pool regression for non-cheap keys: exact budget for 1500
+        //    scattered rows (where `pow2_headroom_cap(0, 1500) == 2048` would
+        //    exceed the pool) must succeed without `src_hashes` headroom
+        //    starving destination exact fallback.
+        let n_tight = 1500usize;
+        let exact_budget = n_tight
+            * (size_of::<NonCheapSlabKey>() + size_of::<u64>() + size_of::<u64>())
+            + (spec.num_buckets + 1) * size_of::<usize>()
+            + spec.num_buckets
+                * (size_of::<FlushedPart<NonCheapSlabKey>>() + size_of::<Vec<u64>>());
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(exact_budget));
+        let mut flat_tight = FlatSlabScratch::<NonCheapSlabKey>::new();
+        let mut tracked_tight = TrackedReservation::new("non_cheap_tight", &tight_pool);
+        let mut sp_tight = PartitionScatter::<NonCheapSlabKey>::new(&scatter_spec);
+        for i in 0..n_tight {
+            sp_tight.keys.push(NonCheapSlabKey((i as u64) % 257));
+        }
+        flat_tight
+            .scatter_single_pass(
+                Vec::new(),
+                vec![sp_tight],
+                spec,
+                0,
+                &ctx,
+                &mut tracked_tight,
+            )
+            .expect("non-cheap exact budget must not fail due to src_hashes headroom");
+        assert_eq!(flat_tight.src_hashes.capacity(), n_tight);
+        assert_eq!(flat_tight.keys.capacity(), n_tight);
+        assert_eq!(flat_tight.hashes.capacity(), n_tight);
+        drop(flat_tight);
+        drop(tracked_tight);
+        assert_eq!(tight_pool.reserved(), 0);
     }
 }

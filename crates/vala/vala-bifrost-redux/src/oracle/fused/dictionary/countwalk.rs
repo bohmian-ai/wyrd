@@ -4001,10 +4001,14 @@ impl CompactFingerprintCollector {
             )
     }
 
-    /// Pre-sizes radix partition buffers for an incoming flush of `live_count`
-    /// dictionary codes, pre-admitting total capacity growth on `pre_admit`
-    /// BEFORE allocating so large dictionary flushes avoid repeated vector
-    /// doubling across partitions.
+    /// Pre-sizes empty radix partition buffers once on the first large
+    /// dictionary flush, pre-admitting total capacity growth on `pre_admit`
+    /// BEFORE allocating.
+    ///
+    /// Already-allocated partitions (`capacity() > 0`) are left untouched so
+    /// repeated multi-slice flushes never trigger speculative headroom doubling
+    /// or `reserve_exact` slab churn; subsequent growth happens lazily in
+    /// [`Self::grow_partition_reserved`] only when a partition actually fills.
     fn pre_size_partitions_for_flush(
         &mut self,
         live_count: usize,
@@ -4019,28 +4023,21 @@ impl CompactFingerprintCollector {
         if expected_per_part < 16 {
             return;
         }
-        // Add 12.5% skew headroom per partition so uniform hashes rarely
-        // trigger mid-flush reallocations.
-        let headroom_per_part = expected_per_part
-            .saturating_add(expected_per_part / 8)
-            .max(256);
-
-        let mut total_grow_elems = 0_usize;
-        for part in &self.partitions {
-            let needed = part.len().saturating_add(headroom_per_part);
-            let old_cap = part.capacity();
-            if needed > old_cap {
-                let target_cap = if old_cap == 0 {
-                    needed
-                } else {
-                    needed.max(old_cap.saturating_mul(2))
-                };
-                total_grow_elems = total_grow_elems.saturating_add(target_cap - old_cap);
-            }
-        }
-        if total_grow_elems == 0 {
+        let empty_parts = self.partitions.iter().filter(|p| p.capacity() == 0).count();
+        if empty_parts == 0 {
             return;
         }
+        // Round up once to a power-of-two capacity with 12.5% skew headroom so
+        // the initial flush avoids mid-flush reallocations while keeping every
+        // partition on shared power-of-two allocator size classes.
+        let Some(initial_cap) = expected_per_part
+            .saturating_add(expected_per_part / 8)
+            .max(64)
+            .checked_next_power_of_two()
+        else {
+            return;
+        };
+        let total_grow_elems = empty_parts.saturating_mul(initial_cap);
         let grow_bytes = total_grow_elems.saturating_mul(size_of::<CompactHashRecord>());
         if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
             let target = external_bytes
@@ -4053,15 +4050,8 @@ impl CompactFingerprintCollector {
             }
         }
         for part in &mut self.partitions {
-            let needed = part.len().saturating_add(headroom_per_part);
-            let old_cap = part.capacity();
-            if needed > old_cap {
-                let target_cap = if old_cap == 0 {
-                    needed
-                } else {
-                    needed.max(old_cap.saturating_mul(2))
-                };
-                part.reserve_exact(target_cap - part.len());
+            if part.capacity() == 0 {
+                part.reserve(initial_cap);
             }
         }
     }
@@ -4096,7 +4086,7 @@ impl CompactFingerprintCollector {
             reservation.sync(target)?;
         }
         let len = self.partitions[part_idx].len();
-        self.partitions[part_idx].reserve_exact(new_cap - len);
+        self.partitions[part_idx].reserve(new_cap - len);
         Ok(())
     }
 
@@ -4114,10 +4104,13 @@ impl CompactFingerprintCollector {
         record: CompactHashRecord,
         pre_admit: &mut Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<()> {
-        if self.partitions[part_idx].len() == self.partitions[part_idx].capacity() {
+        let part = &mut self.partitions[part_idx];
+        if part.len() < part.capacity() {
+            part.push(record);
+        } else {
             self.grow_partition_reserved(part_idx, pre_admit)?;
+            self.partitions[part_idx].push(record);
         }
-        self.partitions[part_idx].push(record);
         self.total_records = self.total_records.saturating_add(1);
         Ok(())
     }
@@ -4146,82 +4139,160 @@ impl CompactFingerprintCollector {
             self.pre_size_partitions_for_flush(live_count, &mut pre_admit);
             let cached_hashes = dict_slice.entry_hashes();
             let num_parts = self.partitions.len();
+            let part_shift = if num_parts <= 1 {
+                None
+            } else {
+                debug_assert!(num_parts.is_power_of_two());
+                Some(64 - num_parts.trailing_zeros())
+            };
+            let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
             let dense = counter.is_dense();
 
             if dense {
-                for (idx, &cnt) in counter.counts().iter().enumerate() {
-                    if (idx & RADIX_CANCEL_POLL_MASK) == 0
-                        && cancel.is_some_and(CancellationToken::is_cancelled)
+                let counts = counter.counts();
+                if let Some(hashes) = cached_hashes {
+                    let valid_len = counts.len().min(hashes.len());
+                    for (chunk_idx, (cnt_chunk, hash_chunk)) in counts[..valid_len]
+                        .chunks(poll_chunk)
+                        .zip(hashes[..valid_len].chunks(poll_chunk))
+                        .enumerate()
                     {
+                        if cancel.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        let base_code = chunk_idx.saturating_mul(poll_chunk);
+                        for (offset, (&cnt, &hash)) in
+                            cnt_chunk.iter().zip(hash_chunk.iter()).enumerate()
+                        {
+                            if cnt == 0 {
+                                continue;
+                            }
+                            let code = u32::try_from(base_code.saturating_add(offset))
+                                .expect("dictionary code fits in u32");
+                            let part_idx = match part_shift {
+                                Some(shift) => usize::try_from(hash >> shift).unwrap_or(0),
+                                None => 0,
+                            };
+                            self.push_record_reserved(
+                                part_idx,
+                                CompactHashRecord {
+                                    hash,
+                                    count: u64::from(cnt),
+                                    dict_slot,
+                                    code,
+                                },
+                                &mut pre_admit,
+                            )?;
+                        }
+                    }
+                    if counts.len() > hashes.len() {
+                        for (offset, &cnt) in counts[hashes.len()..].iter().enumerate() {
+                            if cnt != 0 {
+                                let code = hashes.len().saturating_add(offset);
+                                return Err(DataFusionError::Internal(format!(
+                                    "dictionary code {code} out of bounds for dict_len={}",
+                                    hashes.len()
+                                )));
+                            }
+                        }
+                    }
+                } else {
+                    for (chunk_idx, cnt_chunk) in counts.chunks(poll_chunk).enumerate() {
+                        if cancel.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        let base_code = chunk_idx.saturating_mul(poll_chunk);
+                        for (offset, &cnt) in cnt_chunk.iter().enumerate() {
+                            if cnt == 0 {
+                                continue;
+                            }
+                            let code = u32::try_from(base_code.saturating_add(offset))
+                                .expect("dictionary code fits in u32");
+                            let count = u64::from(cnt);
+                            let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
+                                total_null_count = total_null_count.saturating_add(count);
+                                continue;
+                            };
+                            let hash = self.hasher.hash_bytes(bytes);
+                            let part_idx = match part_shift {
+                                Some(shift) => usize::try_from(hash >> shift).unwrap_or(0),
+                                None => 0,
+                            };
+                            self.push_record_reserved(
+                                part_idx,
+                                CompactHashRecord {
+                                    hash,
+                                    count,
+                                    dict_slot,
+                                    code,
+                                },
+                                &mut pre_admit,
+                            )?;
+                        }
+                    }
+                }
+            } else if let Some(hashes) = cached_hashes {
+                for code_chunk in counter.touched().chunks(poll_chunk) {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
                         return Err(DataFusionError::Execution("query cancelled".to_owned()));
                     }
-                    if cnt == 0 {
-                        continue;
-                    }
-                    let code = u32::try_from(idx).expect("dictionary code fits in u32");
-                    let count = u64::from(cnt);
-                    let hash = if let Some(hashes) = cached_hashes {
-                        *hashes.get(idx).ok_or_else(|| {
+                    for &code in code_chunk {
+                        let count = counter.count_of(code);
+                        if count == 0 {
+                            continue;
+                        }
+                        let hash = *hashes.get(code as usize).ok_or_else(|| {
                             DataFusionError::Internal(format!(
                                 "dictionary code {code} out of bounds for dict_len={}",
                                 hashes.len()
                             ))
-                        })?
-                    } else {
-                        let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
-                            total_null_count = total_null_count.saturating_add(count);
-                            continue;
+                        })?;
+                        let part_idx = match part_shift {
+                            Some(shift) => usize::try_from(hash >> shift).unwrap_or(0),
+                            None => 0,
                         };
-                        self.hasher.hash_bytes(bytes)
-                    };
-                    let part_idx = compact_partition_index(hash, num_parts);
-                    self.push_record_reserved(
-                        part_idx,
-                        CompactHashRecord {
-                            hash,
-                            count,
-                            dict_slot,
-                            code,
-                        },
-                        &mut pre_admit,
-                    )?;
+                        self.push_record_reserved(
+                            part_idx,
+                            CompactHashRecord {
+                                hash,
+                                count,
+                                dict_slot,
+                                code,
+                            },
+                            &mut pre_admit,
+                        )?;
+                    }
                 }
             } else {
-                for (i, &code) in counter.touched().iter().enumerate() {
-                    if (i & RADIX_CANCEL_POLL_MASK) == 0
-                        && cancel.is_some_and(CancellationToken::is_cancelled)
-                    {
+                for code_chunk in counter.touched().chunks(poll_chunk) {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
                         return Err(DataFusionError::Execution("query cancelled".to_owned()));
                     }
-                    let count = counter.count_of(code);
-                    if count == 0 {
-                        continue;
-                    }
-                    let hash = if let Some(hashes) = cached_hashes {
-                        *hashes.get(code as usize).ok_or_else(|| {
-                            DataFusionError::Internal(format!(
-                                "dictionary code {code} out of bounds for dict_len={}",
-                                hashes.len()
-                            ))
-                        })?
-                    } else {
+                    for &code in code_chunk {
+                        let count = counter.count_of(code);
+                        if count == 0 {
+                            continue;
+                        }
                         let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
                             total_null_count = total_null_count.saturating_add(count);
                             continue;
                         };
-                        self.hasher.hash_bytes(bytes)
-                    };
-                    let part_idx = compact_partition_index(hash, num_parts);
-                    self.push_record_reserved(
-                        part_idx,
-                        CompactHashRecord {
-                            hash,
-                            count,
-                            dict_slot,
-                            code,
-                        },
-                        &mut pre_admit,
-                    )?;
+                        let hash = self.hasher.hash_bytes(bytes);
+                        let part_idx = match part_shift {
+                            Some(shift) => usize::try_from(hash >> shift).unwrap_or(0),
+                            None => 0,
+                        };
+                        self.push_record_reserved(
+                            part_idx,
+                            CompactHashRecord {
+                                hash,
+                                count,
+                                dict_slot,
+                                code,
+                            },
+                            &mut pre_admit,
+                        )?;
+                    }
                 }
             }
         }
@@ -4338,7 +4409,7 @@ impl CompactFingerprintCollector {
                     .saturating_sub(old_cap)
                     .saturating_mul(size_of::<CompactHashRecord>());
                 reservation.sync(cur_allocated.saturating_add(grow_bytes))?;
-                part.reserve_exact(new_cap - old_cap);
+                part.reserve(new_cap - old_cap);
                 cur_allocated = cur_allocated.saturating_add(grow_bytes);
             }
             part.push(CompactHashRecord {
@@ -4486,6 +4557,9 @@ pub(crate) struct CompactHashBucketTable {
     slots: Vec<CompactHashBucket>,
     /// Number of occupied slots (`total_count > 0`).
     occupied: usize,
+    /// Maximum occupied count before the next insert triggers a 2x rehash
+    /// (`floor(slots.len() * 7 / 10)`, or `0` when empty).
+    growth_limit: usize,
 }
 
 impl CompactHashBucketTable {
@@ -4495,6 +4569,7 @@ impl CompactHashBucketTable {
         Self {
             slots: Vec::new(),
             occupied: 0,
+            growth_limit: 0,
         }
     }
 
@@ -4524,6 +4599,8 @@ impl CompactHashBucketTable {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` or
     /// fallible allocation rejects the new table size.
+    #[cold]
+    #[inline(never)]
     fn grow_to(
         &mut self,
         new_cap: usize,
@@ -4545,6 +4622,7 @@ impl CompactHashBucketTable {
         })?;
         new_slots.resize(new_cap, CompactHashBucket::default());
 
+        let new_slice = new_slots.as_mut_slice();
         let mask = new_cap - 1;
         for bucket in &self.slots {
             if bucket.total_count == 0 {
@@ -4552,16 +4630,75 @@ impl CompactHashBucketTable {
             }
             let mut idx = usize::try_from(bucket.hash).unwrap_or(0) & mask;
             loop {
-                if new_slots[idx].total_count == 0 {
-                    new_slots[idx] = *bucket;
+                if new_slice[idx].total_count == 0 {
+                    new_slice[idx] = *bucket;
                     break;
                 }
                 idx = (idx + 1) & mask;
             }
         }
         self.slots = new_slots;
+        self.growth_limit = new_cap.saturating_mul(7) / 10;
         reservation.sync_exact(external_bytes.saturating_add(self.allocated_bytes()))?;
         Ok(())
+    }
+
+    /// Cold path that initializes or doubles the open-addressed slot table when
+    /// `self.occupied >= self.growth_limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if memory admission or
+    /// allocation fails.
+    #[cold]
+    #[inline(never)]
+    fn grow_for_insert(
+        &mut self,
+        reservation: &mut FusedReservation,
+        external_bytes: usize,
+    ) -> DataFusionResult<()> {
+        let cap = self.slots.len();
+        let new_cap = if cap == 0 {
+            1_024
+        } else {
+            cap.saturating_mul(2)
+        };
+        self.grow_to(new_cap, reservation, external_bytes)
+    }
+
+    /// Inserts non-zero `rec` into the already-sized slot array (`self.occupied
+    /// < self.growth_limit`), updating `total_count` and single-source
+    /// provenance (`contrib_count == 1` vs `>= 2`).
+    #[inline]
+    fn insert_no_grow(&mut self, rec: CompactHashRecord, worker_idx: u32) {
+        let slots = self.slots.as_mut_slice();
+        let mask = slots.len() - 1;
+        let mut idx = usize::try_from(rec.hash).unwrap_or(0) & mask;
+        loop {
+            let slot = &mut slots[idx];
+            if slot.total_count == 0 {
+                slot.hash = rec.hash;
+                slot.total_count = rec.count;
+                slot.first_worker_idx = worker_idx;
+                slot.first_dict_slot = rec.dict_slot;
+                slot.first_code = rec.code;
+                slot.contrib_count = 1;
+                self.occupied = self.occupied.saturating_add(1);
+                return;
+            }
+            if slot.hash == rec.hash {
+                slot.total_count = slot.total_count.saturating_add(rec.count);
+                if slot.contrib_count == 1
+                    && (slot.first_worker_idx != worker_idx
+                        || slot.first_dict_slot != rec.dict_slot
+                        || slot.first_code != rec.code)
+                {
+                    slot.contrib_count = 2;
+                }
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
     /// Inserts `rec` from `worker_idx` into this table (adding to `total_count`
@@ -4584,45 +4721,11 @@ impl CompactHashBucketTable {
         if rec.count == 0 {
             return Ok(());
         }
-        let cap = self.slots.len();
-        if cap == 0 || (self.occupied.saturating_add(1)).saturating_mul(10) >= cap.saturating_mul(7)
-        {
-            let new_cap = if cap == 0 {
-                1_024
-            } else {
-                cap.saturating_mul(2)
-            };
-            self.grow_to(new_cap, reservation, external_bytes)?;
+        if self.occupied >= self.growth_limit {
+            self.grow_for_insert(reservation, external_bytes)?;
         }
-        let mask = self.slots.len() - 1;
-        let mut idx = usize::try_from(rec.hash).unwrap_or(0) & mask;
-        loop {
-            let slot = &mut self.slots[idx];
-            if slot.total_count == 0 {
-                slot.hash = rec.hash;
-                slot.total_count = rec.count;
-                slot.first_worker_idx = worker_idx;
-                slot.first_dict_slot = rec.dict_slot;
-                slot.first_code = rec.code;
-                slot.contrib_count = 1;
-                self.occupied = self.occupied.saturating_add(1);
-                return Ok(());
-            }
-            if slot.hash == rec.hash {
-                slot.total_count = slot.total_count.saturating_add(rec.count);
-                if slot.contrib_count == 1
-                    && (slot.first_worker_idx != worker_idx
-                        || slot.first_dict_slot != rec.dict_slot
-                        || slot.first_code != rec.code)
-                {
-                    slot.contrib_count = 2;
-                } else if slot.contrib_count > 1 {
-                    slot.contrib_count = slot.contrib_count.saturating_add(1);
-                }
-                return Ok(());
-            }
-            idx = (idx + 1) & mask;
-        }
+        self.insert_no_grow(rec, worker_idx);
+        Ok(())
     }
 
     /// Aggregates all [`CompactHashRecord`]s in `part_chunks` into this table.
@@ -4639,16 +4742,15 @@ impl CompactHashBucketTable {
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
         self.clear_retain_capacity();
-        let mut seen = 0_usize;
+        let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
         for &(worker_idx, ref records) in part_chunks {
-            for &rec in records {
-                if (seen & RADIX_CANCEL_POLL_MASK) == 0
-                    && cancel.is_some_and(CancellationToken::is_cancelled)
-                {
+            for chunk in records.chunks(poll_chunk) {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
-                seen = seen.saturating_add(1);
-                self.insert_or_add(rec, worker_idx, reservation, external_bytes)?;
+                for &rec in chunk {
+                    self.insert_or_add(rec, worker_idx, reservation, external_bytes)?;
+                }
             }
         }
         Ok(())
@@ -8259,6 +8361,98 @@ mod tests {
             assert!(
                 part.capacity() >= expected_min_cap,
                 "expected pre-sized capacity >= {expected_min_cap}, got {}",
+                part.capacity()
+            );
+        }
+
+        drop(parts);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies that multi-slice flushes into [`CompactFingerprintCollector`]
+    /// keep every partition on power-of-two capacities, never speculatively
+    /// double partitions before they fill, pre-admit exact growth on
+    /// `FusedReservation`, and settle `pool.reserved()` back to `0` on drop.
+    #[test]
+    fn compact_collector_multi_slice_flush_avoids_speculative_doubling_and_preserves_memory_accounting()
+     {
+        use super::CompactFingerprintCollector;
+        use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+        use crate::oracle::fused::memory::FusedReservation;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let num_parts = 8_usize;
+        let dict_len = 2_048_usize;
+        let num_slices = 8_usize;
+
+        let aggs = vec![DictGroupAggKind::CountStar];
+        let mut collector = CompactFingerprintCollector::new(&aggs, num_parts);
+        let mut res = FusedReservation::new("multi_slice_presize_test", &pool);
+
+        let codes: Vec<u32> = (0..u32::try_from(dict_len).expect("fits u32")).collect();
+        let mut counter = SliceCodeCounter::default();
+
+        for slice_idx in 0..num_slices {
+            let strings: Vec<String> = (0..dict_len)
+                .map(|i| format!("https://example.test/s{slice_idx}/p/{i}"))
+                .collect();
+            let refs: Vec<Option<&str>> = strings.iter().map(|s| Some(s.as_str())).collect();
+            let vbv = VarBinViewArray::from_iter_nullable_str(refs);
+            let validity = vbv
+                .validity()
+                .and_then(|v| v.execute_mask(vbv.len(), &mut ctx))
+                .expect("mask");
+            let slice = DictValuesSlice::VarBinView {
+                values: vbv,
+                validity,
+            };
+
+            counter.prepare_for_dict(dict_len);
+            counter
+                .consume_tile(PrimitiveTile {
+                    values: &codes,
+                    validity: TileValidity::AllValid,
+                })
+                .expect("consume");
+
+            let reg_growth = collector
+                .registry_growth_bytes(1)
+                .saturating_add(slice.owned_heap_bytes());
+            res.sync(collector.allocated_bytes().saturating_add(reg_growth))
+                .expect("pre-admit registry growth");
+            collector
+                .consume_live_codes_with_reservation(slice, &counter, None, Some((&mut res, 0)))
+                .expect("multi-slice flush into collector");
+            counter.clear_touched();
+
+            assert!(
+                res.reserved() >= collector.allocated_bytes(),
+                "reservation ({}) must cover allocated_bytes ({}) after slice {slice_idx}",
+                res.reserved(),
+                collector.allocated_bytes()
+            );
+        }
+
+        let (_reg, parts, null_cnt, has_null) = collector.into_parts();
+        assert_eq!(null_cnt, 0);
+        assert!(!has_null);
+        let total: usize = parts.iter().map(Vec::len).sum();
+        assert_eq!(total, dict_len * num_slices);
+        for part in &parts {
+            assert!(
+                part.capacity().is_power_of_two(),
+                "expected power-of-two capacity, got {}",
+                part.capacity()
+            );
+            assert!(
+                part.capacity() <= part.len().next_power_of_two().max(512),
+                "partition speculatively over-allocated: len={}, cap={}",
+                part.len(),
                 part.capacity()
             );
         }

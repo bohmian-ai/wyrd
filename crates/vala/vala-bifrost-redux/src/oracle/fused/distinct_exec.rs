@@ -10,15 +10,15 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::fmt::{self, Debug, Formatter};
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array as _, ArrayRef, RecordBatch, StructArray, new_null_array};
 use arrow::datatypes::{DataType, Field, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::EquivalenceProperties;
@@ -80,8 +80,8 @@ use crate::oracle::vortex_engine::vector::{
 use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
 
 use super::distinct::{
-    DistinctTopKSpec, FUSED_DISTINCT_RIDER_ROWS_METRIC, FusedDistinctAggregator, FusedDistinctSpec,
-    TileColumn, merge_workers_parallel,
+    DistinctTopKSpec, DistinctValKind, FUSED_DISTINCT_RIDER_ROWS_METRIC, FusedDistinctAggregator,
+    FusedDistinctSpec, TileColumn, merge_workers_parallel,
 };
 use super::memory::{
     CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
@@ -1089,6 +1089,70 @@ struct DistinctSubstrateMetrics {
     merge_ns: Option<datafusion::physical_plan::metrics::Count>,
 }
 
+/// Estimates conservative heap bytes needed for `coalesce_full_file_ranges`
+/// temporary tables, coalesced output `PartitionedFile` clones, and per-group
+/// routing vectors so [`execute_distinct_riders_scan`] pre-admits on the query
+/// `MemoryPool` before allocating.
+fn estimate_distinct_coalesce_sched_bytes(file_groups: &[FileGroup]) -> usize {
+    let mut total_files = 0_usize;
+    let mut owned_bytes = 0_usize;
+    for fg in file_groups {
+        for f in fg.files() {
+            total_files = total_files.saturating_add(1);
+            owned_bytes = owned_bytes
+                .saturating_add(f.object_meta.location.as_ref().len())
+                .saturating_add(f.object_meta.e_tag.as_ref().map_or(0, String::len))
+                .saturating_add(f.object_meta.version.as_ref().map_or(0, String::len))
+                .saturating_add(f.partition_values.len().saturating_mul(
+                    size_of::<datafusion::scalar::ScalarValue>().saturating_add(32),
+                ));
+        }
+    }
+    let entries_bytes = total_files.saturating_mul(size_of::<(usize, usize)>());
+    let by_path_bytes = total_files.saturating_mul(
+        size_of::<&str>()
+            .saturating_add(size_of::<Vec<usize>>())
+            .saturating_add(size_of::<usize>())
+            .saturating_add(24),
+    );
+    let actions_bytes = total_files;
+    let out_bytes = total_files
+        .saturating_mul(size_of::<(usize, PartitionedFile)>())
+        .saturating_add(owned_bytes);
+    let routing_outer_bytes = file_groups
+        .len()
+        .saturating_mul(size_of::<Vec<PartitionedFile>>());
+    let routing_inner_bytes = total_files
+        .saturating_mul(2)
+        .saturating_mul(size_of::<(usize, PartitionedFile)>());
+    entries_bytes
+        .saturating_add(by_path_bytes)
+        .saturating_add(actions_bytes)
+        .saturating_add(out_bytes)
+        .saturating_add(routing_outer_bytes)
+        .saturating_add(routing_inner_bytes)
+}
+
+/// Estimates retained heap bytes for a `Vec<(usize, PartitionedFile)>` queue
+/// (backing capacity plus owned `PartitionedFile` metadata).
+fn estimate_retained_file_queue_bytes(
+    files: &[(usize, PartitionedFile)],
+    capacity: usize,
+) -> usize {
+    let owned_bytes: usize =
+        files.iter().fold(0_usize, |acc, (_, f)| {
+            acc.saturating_add(f.object_meta.location.as_ref().len())
+                .saturating_add(f.object_meta.e_tag.as_ref().map_or(0, String::len))
+                .saturating_add(f.object_meta.version.as_ref().map_or(0, String::len))
+                .saturating_add(f.partition_values.len().saturating_mul(
+                    size_of::<datafusion::scalar::ScalarValue>().saturating_add(32),
+                ))
+        });
+    capacity
+        .saturating_mul(size_of::<(usize, PartitionedFile)>())
+        .saturating_add(owned_bytes)
+}
+
 /// Executes the fused distinct+rider scan across all files (or only
 /// `partition_filter`'s file group in `Partial` mode) using bounded parallel
 /// `MorselScheduler` + `tokio::task::JoinSet` workers (`W = min(target_partitions, morsels)`)
@@ -1132,12 +1196,6 @@ async fn execute_distinct_riders_scan(
         fsc
     });
     let effective_fsc = filtered_fsc.as_ref().unwrap_or(&spec.file_scan_config);
-    let total_files: usize = effective_fsc
-        .file_groups
-        .iter()
-        .map(|fg| fg.files().len())
-        .sum();
-
     let target_partitions = context.session_config().target_partitions().max(1);
     let merge_mode = spec.distinct_spec.output_mode;
     let effective_top_k = if merge_mode.is_partial() { None } else { top_k };
@@ -1151,25 +1209,76 @@ async fn execute_distinct_riders_scan(
         ));
     }
 
-    let mut scheduler_res = FusedReservation::new("FusedDistinctRidersExec[scheduler]", &pool);
-    let seed_bytes = target_partitions.saturating_mul(size_of::<(usize, Morsel)>());
-    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
-        effective_fsc,
-        target_partitions,
-        seed_bytes,
-        &mut scheduler_res,
-    )?);
-    // Seed exactly `W = target_partitions.max(1).min(actual_morsels)` workers
-    // directly from the scheduler so idle workers are never spawned.
-    let mut seeded_workers = Vec::with_capacity(target_partitions);
-    for worker_idx in 0..target_partitions {
-        match scheduler.next_for_worker(worker_idx) {
-            Some(first_morsel) => seeded_workers.push((worker_idx, first_morsel)),
-            None => break,
+    let mut coalesce_res = FusedReservation::new("FusedDistinctRidersExec[coalesce]", &pool);
+    coalesce_res.sync_exact(estimate_distinct_coalesce_sched_bytes(
+        &effective_fsc.file_groups,
+    ))?;
+    let coalesced_files = super::top_k_scan::coalesce_full_file_ranges(&effective_fsc.file_groups);
+    let total_files = coalesced_files.len();
+
+    let full_dict_col_idx = (!spec.has_filter
+        && spec.distinct_spec.group_col.is_none()
+        && spec.distinct_spec.riders.is_empty()
+        && spec.distinct_spec.distincts.len() == 1
+        && spec.distinct_spec.distincts[0].val_kind == DistinctValKind::Bytes)
+        .then(|| spec.distinct_spec.distincts[0].col_idx);
+
+    let mut whole_dict_files: Vec<(usize, PartitionedFile)> = Vec::new();
+    let mut morsel_groups: Vec<Vec<PartitionedFile>> =
+        vec![Vec::new(); effective_fsc.file_groups.len()];
+    let mut morsel_file_count = 0usize;
+    for (group_idx, file) in coalesced_files {
+        if full_dict_col_idx.is_some()
+            && file.range.is_none()
+            && file.extensions.get::<VortexAccessPlan>().is_none()
+        {
+            whole_dict_files.push((group_idx, file));
+        } else if let Some(slot) = morsel_groups.get_mut(group_idx) {
+            slot.push(file);
+            morsel_file_count = morsel_file_count.saturating_add(1);
         }
     }
+    // Reverse so `.pop()` dispatches whole files in deterministic original order.
+    whole_dict_files.reverse();
+    whole_dict_files.shrink_to_fit();
 
-    let (raw_batch, mut output_res) = if total_files == 0 || seeded_workers.is_empty() {
+    let mut scheduler_res = FusedReservation::new("FusedDistinctRidersExec[scheduler]", &pool);
+    let (scheduler, mut seeded_morsels) = if morsel_file_count > 0 {
+        let mut coalesced_fsc = effective_fsc.clone();
+        coalesced_fsc.file_groups = morsel_groups.into_iter().map(FileGroup::new).collect();
+        let seed_bytes = target_partitions.saturating_mul(size_of::<(usize, Morsel)>());
+        let sched = Arc::new(MorselScheduler::try_new_reserved(
+            &coalesced_fsc,
+            target_partitions,
+            seed_bytes,
+            &mut scheduler_res,
+        )?);
+        let mut seeded = Vec::with_capacity(target_partitions);
+        for worker_idx in 0..target_partitions {
+            match sched.next_for_worker(worker_idx) {
+                Some(first_morsel) => seeded.push(first_morsel),
+                None => break,
+            }
+        }
+        (Some(sched), seeded)
+    } else {
+        drop(morsel_groups);
+        (None, Vec::new())
+    };
+    coalesce_res.sync_exact(estimate_retained_file_queue_bytes(
+        &whole_dict_files,
+        whole_dict_files.capacity(),
+    ))?;
+
+    let whole_dict_count = whole_dict_files.len();
+    // Never cap below `seeded_morsels.len()`: a single multi-morsel file
+    // (`total_files == 1`) can produce up to `target_partitions` seeded
+    // morsels, and every seed must be handed to a worker.
+    let worker_count = target_partitions.min(whole_dict_count.max(seeded_morsels.len()));
+
+    let (raw_batch, mut output_res) = if total_files == 0 || worker_count == 0 {
+        drop(whole_dict_files);
+        drop(coalesce_res);
         drop(scheduler);
         drop(scheduler_res);
         let empty_agg = FusedDistinctAggregator::new(
@@ -1183,6 +1292,7 @@ async fn execute_distinct_riders_scan(
             empty_agg.finish_final_with_reservation()?
         }
     } else {
+        let whole_dict_queue = Arc::new(Mutex::new(whole_dict_files));
         let needed_cols: Arc<Vec<usize>> = Arc::new(collect_needed_columns(&spec.distinct_spec));
         let scratch_bytes = estimate_tile_scratch_bytes(&needed_cols, &spec.raw_schema);
         let object_store = context
@@ -1190,7 +1300,6 @@ async fn execute_distinct_riders_scan(
             .object_store(&spec.file_scan_config.object_store_url)?;
         let vx_session = spec.vortex_source.vortex_session().clone();
 
-        let worker_count = seeded_workers.len();
         #[cfg(test)]
         if let Some(ref probe) = scan_probe {
             probe
@@ -1210,8 +1319,11 @@ async fn execute_distinct_riders_scan(
         let mut join_set: tokio::task::JoinSet<DataFusionResult<FusedDistinctAggregator>> =
             tokio::task::JoinSet::new();
 
-        for (worker_idx, first_morsel) in seeded_workers {
-            let sched = Arc::clone(&scheduler);
+        seeded_morsels.reverse();
+        for worker_idx in 0..worker_count {
+            let first_morsel = seeded_morsels.pop();
+            let sched = scheduler.clone();
+            let whole_queue = Arc::clone(&whole_dict_queue);
             let spec_w = Arc::clone(&spec);
             let needed_w = Arc::clone(&needed_cols);
             let store_w = Arc::clone(&object_store);
@@ -1262,22 +1374,25 @@ async fn execute_distinct_riders_scan(
                     }
                 }
 
-                let mut next_morsel = Some(first_morsel);
+                let pop_whole_file = |queue: &Mutex<Vec<(usize, PartitionedFile)>>| {
+                    queue.lock().ok().and_then(|mut guard| guard.pop())
+                };
+
                 let scan_res: DataFusionResult<()> = async {
-                    while let Some(morsel) = next_morsel {
+                    // Phase 1: attempt full-dictionary-domain admission on
+                    // whole coalesced files before any byte-range splitting.
+                    while let Some((group_idx, file)) = pop_whole_file(&whole_queue) {
                         if cancel_w
                             .as_ref()
                             .is_some_and(CancellationToken::is_cancelled)
                         {
                             return Err(DataFusionError::Execution("query cancelled".to_owned()));
                         }
-                        if !spec_w.has_filter
-                            && let Some(d_col_idx) = aggregator.is_global_single_bytes_distinct()
-                        {
+                        if let Some(d_col_idx) = full_dict_col_idx {
                             let col_field = spec_w.raw_schema.field(d_col_idx);
                             let (admitted, opened_file, full_dict_segs) =
                                 try_ingest_file_full_dict_domain(
-                                    &morsel.file,
+                                    &file,
                                     col_field,
                                     &sess_w,
                                     &store_w,
@@ -1295,16 +1410,88 @@ async fn execute_distinct_riders_scan(
                                 w_segments_scanned =
                                     w_segments_scanned.saturating_add(full_dict_segs);
                                 w_bytes_read =
-                                    w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
+                                    w_bytes_read.saturating_add(file_scanned_bytes(&file));
                                 #[cfg(test)]
                                 if let Some(ref probe) = probe_w {
                                     probe
                                         .full_dict_files_admitted
                                         .fetch_add(1, AtomicOrdering::SeqCst);
                                 }
-                                next_morsel = sched.next_for_worker(worker_idx);
                                 continue;
                             }
+                        }
+                        // Fallback to normal code scan on this whole file.
+                        #[cfg(test)]
+                        if let Some(ref probe) = probe_w {
+                            probe
+                                .scan_fallback_files
+                                .fetch_add(1, AtomicOrdering::SeqCst);
+                        }
+                        w_files_opened = w_files_opened.saturating_add(1);
+                        w_scans_built = w_scans_built.saturating_add(1);
+                        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&file));
+                        let actual_group_idx = partition_filter.unwrap_or(group_idx);
+                        let open_fut = spec_w.vortex_source.open_scan_batches(
+                            Arc::clone(&store_w),
+                            &spec_w.file_scan_config,
+                            actual_group_idx,
+                            file,
+                        )?;
+                        let mut batch_stream = match &cancel_w {
+                            Some(token) => tokio::select! {
+                                biased;
+                                () = token.cancelled() => {
+                                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                                }
+                                res = open_fut => res?,
+                            },
+                            None => open_fut.await?,
+                        };
+                        loop {
+                            let next_item = match &cancel_w {
+                                Some(token) => tokio::select! {
+                                    biased;
+                                    () = token.cancelled() => {
+                                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                                    }
+                                    item = batch_stream.next() => item,
+                                },
+                                None => batch_stream.next().await,
+                            };
+                            let Some(item) = next_item else {
+                                break;
+                            };
+                            let scan_batch = item?;
+                            w_segments_scanned = w_segments_scanned.saturating_add(1);
+                            consume_distinct_scan_batch_inner(
+                                scan_batch,
+                                &spec_w.raw_schema,
+                                &needed_w,
+                                &mut col_scratches,
+                                &mut tile_cols,
+                                &mut scratch_res,
+                                &mut aggregator,
+                                &mut ctx,
+                                cancel_w.as_ref(),
+                                !spec_w.has_filter,
+                            )?;
+                        }
+                    }
+
+                    // Phase 2: scan morsel-scheduled files (partial byte ranges,
+                    // access-planned files, filtered queries, and non-full-dict
+                    // distinct queries).
+                    let mut next_morsel = first_morsel.or_else(|| {
+                        sched
+                            .as_ref()
+                            .and_then(|s| s.next_for_worker(worker_idx))
+                    });
+                    while let Some(morsel) = next_morsel {
+                        if cancel_w
+                            .as_ref()
+                            .is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
                         }
                         #[cfg(test)]
                         if let Some(ref probe) = probe_w {
@@ -1362,7 +1549,9 @@ async fn execute_distinct_riders_scan(
                                 !spec_w.has_filter,
                             )?;
                         }
-                        next_morsel = sched.next_for_worker(worker_idx);
+                        next_morsel = sched
+                            .as_ref()
+                            .and_then(|s| s.next_for_worker(worker_idx));
                     }
                     Ok(())
                 }
@@ -1416,6 +1605,12 @@ async fn execute_distinct_riders_scan(
                 }
             }
         }
+        debug_assert!(
+            seeded_morsels.is_empty(),
+            "every seeded morsel must be dispatched to a worker"
+        );
+        drop(whole_dict_queue);
+        drop(coalesce_res);
         drop(scheduler);
         drop(scheduler_res);
         if let (Some(start), Some(counter)) = (ingest_start, substrate.ingest_ns.as_ref()) {
@@ -5917,5 +6112,442 @@ mod tests {
         );
         drop(out);
         assert_eq!(generous_pool.reserved(), 0);
+    }
+
+    /// Verifies that when DataFusion's `repartition_file_scans` splits a single
+    /// `DictLayout` file into 4 contiguous `0..size` byte ranges (`0..a`,
+    /// `a..b`, `b..c`, `c..size`), `FusedDistinctRidersExec` coalesces them
+    /// back into one whole file (`range: None`) so Section B's
+    /// `try_ingest_file_full_dict_domain` fires with `files_opened == 1` and
+    /// `hashes_computed == dict_len` (not a full row scan).
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction, execution, or metric/count assertions fail.
+    #[tokio::test]
+    async fn coalesced_contiguous_byte_ranges_admit_full_dict_domain_single_open() {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        use datafusion::datasource::listing::{FileRange, PartitionedFile};
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, FileSource};
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::{ExecutionPlan, collect};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use object_store::{ObjectStore, ObjectStoreExt as _};
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::{
+            DictArray, PrimitiveArray, StructArray as VxStruct, VarBinViewArray,
+        };
+        use vortex::array::validity::Validity;
+        use vortex::buffer::Buffer;
+        use vortex::dtype::FieldNames;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex_datafusion::VortexSource;
+
+        use super::FusedDistinctRidersSpec;
+        use crate::oracle::fused::distinct::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
+        use crate::oracle::fused::spec::AggregateOutputMode;
+        use crate::oracle::profile::{
+            FILES_OPENED_METRIC, HASHES_COMPUTED_METRIC, SCANS_BUILT_METRIC,
+        };
+        use crate::oracle::vortex_scan::oracle_vortex_session;
+
+        let session = oracle_vortex_session();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        let dict_len = 64_usize;
+        let num_rows = 4_096_usize;
+        let unique_vals: Vec<String> = (0..dict_len)
+            .map(|i| format!("user_phrase_{i:04}"))
+            .collect();
+        let vals_arr =
+            VarBinViewArray::from_iter_str(unique_vals.iter().map(String::as_str)).into_array();
+        let codes: Vec<u32> = (0..num_rows)
+            .map(|r| u32::try_from(r % dict_len).expect("fits u32"))
+            .collect();
+        let codes_arr =
+            PrimitiveArray::new(Buffer::from_iter(codes), Validity::NonNullable).into_array();
+        let dict_arr = DictArray::try_new(codes_arr, vals_arr)
+            .expect("dict")
+            .into_array();
+        let struct_arr = VxStruct::try_new(
+            FieldNames::from(["phrase"]),
+            vec![dict_arr],
+            num_rows,
+            Validity::NonNullable,
+        )
+        .expect("struct")
+        .into_array();
+
+        let dict_strategy = vortex::file::WriteStrategyBuilder::from_session(&session)
+            .with_row_block_size(4_096)
+            .with_segment_row_multiple(4_096)
+            .with_flat_strategy(Arc::new(FlatLayoutStrategy::default()))
+            .with_dict_options(DictLayoutOptions {
+                constraints: DictLayoutConstraints {
+                    max_bytes: 64 << 20,
+                    max_len: 8_192,
+                },
+                probe_len: 4_096,
+                strings_only: true,
+                max_ndv_ratio: Some(0.65),
+                max_rows: Some(131_072),
+                sort_values: true,
+            })
+            .build();
+
+        let mut bytes = Vec::new();
+        session
+            .write_options()
+            .with_strategy(dict_strategy)
+            .write(&mut bytes, struct_arr.to_array_stream())
+            .await
+            .expect("write dict vortex");
+        let file_size = u64::try_from(bytes.len()).expect("fits u64");
+        let file_size_i64 = i64::try_from(file_size).expect("fits i64");
+        assert!(file_size_i64 >= 4, "fixture file must be >= 4 bytes");
+
+        let path = "coalesce_q05/part-0.vortex";
+        store
+            .put(&ObjPath::from(path), bytes.into())
+            .await
+            .expect("put");
+
+        let a = file_size_i64 / 4;
+        let b = file_size_i64 / 2;
+        let c = (file_size_i64 * 3) / 4;
+        let make_slice = |start: i64, end: i64| {
+            let mut pf = PartitionedFile::new(path, file_size);
+            pf.range = Some(FileRange { start, end });
+            pf
+        };
+        let file_groups = vec![
+            FileGroup::new(vec![make_slice(0, a)]),
+            FileGroup::new(vec![make_slice(a, b)]),
+            FileGroup::new(vec![make_slice(b, c)]),
+            FileGroup::new(vec![make_slice(c, file_size_i64)]),
+        ];
+
+        let raw_schema = Arc::new(Schema::new(vec![Field::new(
+            "phrase",
+            DataType::Utf8,
+            false,
+        )]));
+        let vortex_source = Arc::new(VortexSource::new(Arc::clone(&raw_schema).into(), session));
+        let fsc = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://coalesce-q05").expect("url"),
+            Arc::clone(&vortex_source) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(file_groups)
+        .build();
+
+        let out_schema = Arc::new(Schema::new(vec![Field::new("cnt", DataType::Int64, false)]));
+        let distinct_spec = FusedDistinctSpec {
+            group_col: None,
+            distincts: vec![DistinctColSpec {
+                col_idx: 0,
+                val_kind: DistinctValKind::Bytes,
+                data_type: DataType::Utf8,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        let probe = ParallelScanProbe::with_overlap_barrier(1);
+        let exec = FusedDistinctRidersExec::from_spec(FusedDistinctRidersSpec {
+            file_scan_config: fsc,
+            vortex_source,
+            raw_schema,
+            distinct_spec,
+            output_col_remap: vec![0],
+            rider_empty_is_null: Vec::new(),
+            output_schema: out_schema,
+            has_filter: false,
+        })
+        .with_scan_probe(Arc::clone(&probe));
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+        let runtime = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .expect("runtime"),
+        );
+        runtime.register_object_store(
+            ObjectStoreUrl::parse("memory://coalesce-q05")
+                .expect("url")
+                .as_ref(),
+            store,
+        );
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(4))
+            .with_runtime_env(runtime)
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+
+        let batches = collect(Arc::clone(&exec) as Arc<dyn ExecutionPlan>, ctx.task_ctx())
+            .await
+            .expect("collect");
+        assert_eq!(batches.len(), 1);
+        let got = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64")
+            .value(0);
+        assert_eq!(
+            got,
+            i64::try_from(dict_len).expect("fits i64"),
+            "exact COUNT(DISTINCT phrase) must equal dict_len"
+        );
+        assert_eq!(
+            probe.full_dict_files_admitted.load(AtomicOrdering::SeqCst),
+            1,
+            "4 contiguous byte ranges covering 0..size must coalesce and admit full-dict-domain"
+        );
+        assert_eq!(
+            probe.scan_fallback_files.load(AtomicOrdering::SeqCst),
+            0,
+            "coalesced DictLayout file must not fall back to full row scan"
+        );
+
+        let metrics = exec.metrics().expect("metrics");
+        assert_eq!(
+            metrics
+                .sum_by_name(FILES_OPENED_METRIC)
+                .map(|m| m.as_usize()),
+            Some(1),
+            "coalesced file must be opened exactly once"
+        );
+        assert_eq!(
+            metrics
+                .sum_by_name(SCANS_BUILT_METRIC)
+                .map(|m| m.as_usize()),
+            Some(1),
+            "coalesced file must build exactly one scan"
+        );
+        assert_eq!(
+            metrics
+                .sum_by_name(HASHES_COMPUTED_METRIC)
+                .map(|m| m.as_usize()),
+            Some(dict_len),
+            "full-dict-domain must hash only dict_len ({dict_len}) entries, not all {num_rows} rows"
+        );
+
+        drop(batches);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Regression test verifying that a single multi-morsel file
+    /// (`total_files == 1`) with `target_partitions = 4` spawns a worker for
+    /// every seeded morsel (both byte-range morsels on an `> 8 MiB` file and
+    /// `VortexAccessPlan` row-range morsels) and never drops rows from
+    /// unconsumed seeds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction, execution, or exact distinct-count
+    /// assertions fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_multi_morsel_file_consumes_all_seeded_morsels_without_dropping_rows() {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, FileSource};
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::{ExecutionPlan, collect};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjPath;
+        use object_store::{ObjectStore, ObjectStoreExt as _};
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::{PrimitiveArray, StructArray as VxStruct};
+        use vortex::array::validity::Validity;
+        use vortex::buffer::Buffer;
+        use vortex::dtype::FieldNames;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::layout::LayoutStrategy;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex::layout::layouts::struct_::writer::StructStrategy;
+        use vortex_datafusion::{VortexAccessPlan, VortexSource};
+
+        use super::FusedDistinctRidersSpec;
+        use crate::oracle::fused::distinct::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
+        use crate::oracle::fused::spec::AggregateOutputMode;
+        use crate::oracle::vortex_scan::oracle_vortex_session;
+
+        let session = oracle_vortex_session();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        // 1,050,000 unique i64 values stored uncompressed in a single FlatLayout
+        // file (~8.4 MiB > 2 * MIN_BYTE_MORSEL_SIZE and 4 * MIN_ROW_MORSEL_SIZE).
+        let num_rows = 1_050_000_usize;
+        let ids: Vec<i64> = (0..i64::try_from(num_rows).expect("fits i64")).collect();
+        let col_arr =
+            PrimitiveArray::new(Buffer::from_iter(ids), Validity::NonNullable).into_array();
+        let struct_arr = VxStruct::try_new(
+            FieldNames::from(["user_id"]),
+            vec![col_arr],
+            num_rows,
+            Validity::NonNullable,
+        )
+        .expect("struct")
+        .into_array();
+
+        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+        let root_strat: Arc<dyn LayoutStrategy> =
+            Arc::new(StructStrategy::new(Arc::clone(&flat), Arc::clone(&flat)));
+        let mut bytes = Vec::new();
+        session
+            .write_options()
+            .with_strategy(root_strat)
+            .write(&mut bytes, struct_arr.to_array_stream())
+            .await
+            .expect("write flat vortex");
+        let file_size = u64::try_from(bytes.len()).expect("fits u64");
+        assert!(
+            file_size >= 8 * 1024 * 1024,
+            "fixture file ({file_size} B) must exceed 2 * MIN_BYTE_MORSEL_SIZE (8 MiB)"
+        );
+
+        let path = "multi_morsel_single/part-0.vortex";
+        store
+            .put(&ObjPath::from(path), bytes.into())
+            .await
+            .expect("put");
+
+        let raw_schema = Arc::new(Schema::new(vec![Field::new(
+            "user_id",
+            DataType::Int64,
+            false,
+        )]));
+        let vortex_source = Arc::new(VortexSource::new(Arc::clone(&raw_schema).into(), session));
+        let out_schema = Arc::new(Schema::new(vec![Field::new("cnt", DataType::Int64, false)]));
+        let distinct_spec = FusedDistinctSpec {
+            group_col: None,
+            distincts: vec![DistinctColSpec {
+                col_idx: 0,
+                val_kind: DistinctValKind::I64,
+                data_type: DataType::Int64,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024));
+        let runtime = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .expect("runtime"),
+        );
+        runtime.register_object_store(
+            ObjectStoreUrl::parse("memory://multi-morsel-single")
+                .expect("url")
+                .as_ref(),
+            store,
+        );
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(4))
+            .with_runtime_env(runtime)
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+
+        // Case 1: Single unsliced > 8 MiB file -> ByteRange multi-morsel split (>= 2 seeds).
+        let fsc_byte = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://multi-morsel-single").expect("url"),
+            Arc::clone(&vortex_source) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+            path, file_size,
+        )])])
+        .build();
+        let probe_byte = ParallelScanProbe::with_overlap_barrier(1);
+        let exec_byte = FusedDistinctRidersExec::from_spec(FusedDistinctRidersSpec {
+            file_scan_config: fsc_byte,
+            vortex_source: Arc::clone(&vortex_source),
+            raw_schema: Arc::clone(&raw_schema),
+            distinct_spec: distinct_spec.clone(),
+            output_col_remap: vec![0],
+            rider_empty_is_null: Vec::new(),
+            output_schema: Arc::clone(&out_schema),
+            has_filter: false,
+        })
+        .with_scan_probe(Arc::clone(&probe_byte));
+
+        let batches_byte = collect(exec_byte as Arc<dyn ExecutionPlan>, ctx.task_ctx())
+            .await
+            .expect("collect byte-range multi-morsel");
+        let got_byte = batches_byte[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64")
+            .value(0);
+        assert_eq!(
+            got_byte,
+            i64::try_from(num_rows).expect("fits i64"),
+            "all byte-range seeded morsels must be consumed with zero dropped rows"
+        );
+        assert!(
+            probe_byte.workers_spawned() >= 2,
+            "single >8 MiB file must spawn >= 2 workers (got {})",
+            probe_byte.workers_spawned()
+        );
+        drop(batches_byte);
+        assert_eq!(pool.reserved(), 0);
+
+        // Case 2: Single file with VortexAccessPlan row range -> 4 RowRange seeds.
+        let mut pf_row = PartitionedFile::new(path, file_size);
+        pf_row.extensions.insert(
+            VortexAccessPlan::default().with_row_range(0..u64::try_from(num_rows).expect("u64")),
+        );
+        let fsc_row = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://multi-morsel-single").expect("url"),
+            Arc::clone(&vortex_source) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(vec![FileGroup::new(vec![pf_row])])
+        .build();
+        let probe_row = ParallelScanProbe::with_overlap_barrier(1);
+        let exec_row = FusedDistinctRidersExec::from_spec(FusedDistinctRidersSpec {
+            file_scan_config: fsc_row,
+            vortex_source,
+            raw_schema,
+            distinct_spec,
+            output_col_remap: vec![0],
+            rider_empty_is_null: Vec::new(),
+            output_schema: out_schema,
+            has_filter: false,
+        })
+        .with_scan_probe(Arc::clone(&probe_row));
+
+        let batches_row = collect(exec_row as Arc<dyn ExecutionPlan>, ctx.task_ctx())
+            .await
+            .expect("collect row-range multi-morsel");
+        let got_row = batches_row[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64")
+            .value(0);
+        assert_eq!(
+            got_row,
+            i64::try_from(num_rows).expect("fits i64"),
+            "all 4 VortexAccessPlan row-range seeds must be consumed with zero dropped rows"
+        );
+        assert_eq!(
+            probe_row.workers_spawned(),
+            4,
+            "single 4-unit VortexAccessPlan file under target_partitions=4 must spawn 4 workers"
+        );
+        drop(batches_row);
+        assert_eq!(pool.reserved(), 0);
     }
 }

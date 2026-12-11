@@ -45,12 +45,24 @@ use super::vector::{
 /// Orthogonal group-key trait shared by ingest, merge, and `COUNT(DISTINCT)`
 /// engines.
 pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
-    /// Whether `MergeTable<Self>` should store a side `hashes: Vec<u64>` array.
+    /// Whether `MergeTable<Self>` should store a side `hashes: Vec<u64>` array
+    /// for hash-guarded key equality checks.
     ///
-    /// `false` for fixed-width integer keys (`u32`, `u64`, `u128`) whose hash is
-    /// 3 cycles (`mix_u64`/`mix_u128`), saving ~33% table memory on `u128` keys.
-    /// `true` for variable-length string keys.
+    /// `false` for fixed-width integer keys (`u32`, `u64`, `u128`) and keys
+    /// carrying their 64-bit hash inline. `true` for unhashed variable-length
+    /// string keys.
     const STORES_HASH: bool = false;
+
+    /// Whether recomputing [`Self::hash_key`] in registers (or reading an
+    /// inline-stored hash field) is cheaper than allocating, writing, and
+    /// reading side `Vec<u64>` hash buffers across radix scatter and merge
+    /// table growth.
+    ///
+    /// `true` for fixed-width integer keys (`()`, `u32`, `u64`, `u128`) and
+    /// keys that embed their 64-bit hash inline (`HashedGermanStr`,
+    /// `(u128, HashedGermanStr)`). `false` for variable-length byte keys whose
+    /// `hash_key` hashes byte slices in memory.
+    const CHEAP_REHASH: bool = false;
 
     /// Zero/placeholder key value used to initialize fixed-size stack SWWC
     /// staging buffers without `unsafe`.
@@ -132,6 +144,7 @@ pub(crate) fn redecode_hashed_german_str(
 }
 
 impl GroupKey for () {
+    const CHEAP_REHASH: bool = true;
     const ZERO: Self = ();
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
@@ -146,6 +159,7 @@ impl GroupKey for () {
 }
 
 impl GroupKey for u32 {
+    const CHEAP_REHASH: bool = true;
     const ZERO: Self = 0;
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
@@ -162,6 +176,7 @@ impl GroupKey for u32 {
 }
 
 impl GroupKey for u64 {
+    const CHEAP_REHASH: bool = true;
     const ZERO: Self = 0;
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
@@ -178,6 +193,7 @@ impl GroupKey for u64 {
 }
 
 impl GroupKey for u128 {
+    const CHEAP_REHASH: bool = true;
     const ZERO: Self = 0;
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
@@ -203,6 +219,7 @@ impl GroupKey for u128 {
 
 impl GroupKey for HashedGermanStr {
     const STORES_HASH: bool = false;
+    const CHEAP_REHASH: bool = true;
     const ZERO: Self = Self {
         str: GermanStr::NULL,
         hash: 0,
@@ -237,6 +254,7 @@ impl GroupKey for HashedGermanStr {
 
 impl GroupKey for (u128, HashedGermanStr) {
     const STORES_HASH: bool = false;
+    const CHEAP_REHASH: bool = true;
     const ZERO: Self = (
         0,
         HashedGermanStr {

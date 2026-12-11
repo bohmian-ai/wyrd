@@ -10,7 +10,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::fmt::{self, Debug, Formatter};
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -338,8 +338,14 @@ struct ScalarWorkerShared {
     spec: Arc<FusedScalarSpec>,
     /// Object store backing the scanned Vortex files.
     object_store: Arc<dyn ObjectStore>,
-    /// Work-stealing morsel scheduler shared across all workers.
-    scheduler: Arc<MorselScheduler>,
+    /// Pre-narrowed per-file scans (each carrying one coalesced
+    /// [`VortexAccessPlan`] covering all mixed zones of that file) popped once
+    /// per file so `MorselScheduler` never splits disjoint mixed zones into
+    /// per-zone file opens.
+    narrowed_files: Mutex<Vec<(usize, PartitionedFile)>>,
+    /// Work-stealing morsel scheduler shared across all workers for fallback
+    /// and ordinary scans.
+    scheduler: Option<Arc<MorselScheduler>>,
     /// Execution-local child cancellation token (cancelled on outer attempt
     /// cancellation, sibling worker failure, or coordinator stream drop).
     cancel: CancellationToken,
@@ -349,6 +355,17 @@ struct ScalarWorkerShared {
     substrate: ScalarSubstrateMetrics,
     /// Query-owned DataFusion memory pool.
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+}
+
+impl ScalarWorkerShared {
+    /// Pops one pre-narrowed file from the shared queue without holding the
+    /// lock across any `.await` point.
+    fn pop_narrowed_file(&self) -> Option<(usize, PartitionedFile)> {
+        self.narrowed_files
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.pop())
+    }
 }
 
 /// Computes `(worker_budget, needs_cross_partition_gate)` for one execution of
@@ -551,7 +568,7 @@ async fn scan_morsel(
 /// underlying object-store / Vortex decoding error.
 async fn run_scalar_worker(
     worker_idx: usize,
-    first_claim: RunningClaim,
+    first_claim: Option<RunningClaim>,
     shared: Arc<ScalarWorkerShared>,
 ) -> DataFusionResult<(ScalarAggAccumulator, FusedReservation)> {
     if shared.cancel.is_cancelled() {
@@ -597,9 +614,34 @@ async fn run_scalar_worker(
     let mut w_scans_built = 0usize;
     let mut w_segments_scanned = 0usize;
     let mut w_bytes_read = 0usize;
-    let mut current_claim = Some(first_claim);
+
+    // 1. Drain pre-narrowed mixed-zone files once per file (one file open +
+    //    one Vortex Scan covering all mixed zones of that file).
+    while let Some((group_idx, file)) = shared.pop_narrowed_file() {
+        w_files_opened = w_files_opened.saturating_add(1);
+        w_scans_built = w_scans_built.saturating_add(1);
+        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&file));
+        let segs = scan_morsel(
+            Morsel { group_idx, file },
+            &shared.spec,
+            &shared.object_store,
+            &mut scan_ctx,
+        )
+        .await?;
+        w_segments_scanned = w_segments_scanned.saturating_add(segs);
+    }
+
+    // 2. Drain morsel-scheduled claims, coalescing all contiguous units in
+    //    each claim into a single file open + Scan instead of re-opening per
+    //    atomic morsel unit.
+    let mut current_claim = first_claim.or_else(|| {
+        shared
+            .scheduler
+            .as_ref()
+            .and_then(|s| MorselScheduler::claim_for_worker(s, worker_idx))
+    });
     while let Some(claim) = current_claim {
-        while let Some(morsel) = claim.next_morsel() {
+        if let Some(morsel) = claim.take_coalesced_morsel() {
             w_files_opened = w_files_opened.saturating_add(1);
             w_scans_built = w_scans_built.saturating_add(1);
             w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
@@ -608,7 +650,10 @@ async fn run_scalar_worker(
             w_segments_scanned = w_segments_scanned.saturating_add(segs);
         }
         drop(claim);
-        current_claim = MorselScheduler::claim_for_worker(&shared.scheduler, worker_idx);
+        current_claim = shared
+            .scheduler
+            .as_ref()
+            .and_then(|s| MorselScheduler::claim_for_worker(s, worker_idx));
     }
 
     shared.substrate.files_opened.add(w_files_opened);
@@ -919,6 +964,32 @@ fn estimate_zoned_summary_sched_bytes(file_groups: &[FileGroup]) -> usize {
         .saturating_add(out_bytes)
         .saturating_add(fallback_outer_bytes)
         .saturating_add(fallback_inner_bytes)
+}
+
+/// Estimates retained heap bytes for `partial_narrowed_files`: its backing
+/// `Vec` capacity plus each owned [`PartitionedFile`]'s path, tags, partition
+/// values, and optional ordering metadata.
+fn estimate_owned_narrowed_files_bytes(
+    files: &[(usize, PartitionedFile)],
+    capacity: usize,
+) -> usize {
+    let owned_bytes: usize = files.iter().fold(0_usize, |acc, (_, f)| {
+        acc.saturating_add(f.object_meta.location.as_ref().len())
+            .saturating_add(f.object_meta.e_tag.as_ref().map_or(0, String::len))
+            .saturating_add(f.object_meta.version.as_ref().map_or(0, String::len))
+            .saturating_add(
+                f.partition_values
+                    .len()
+                    .saturating_mul(size_of::<ScalarValue>().saturating_add(32)),
+            )
+            .saturating_add(f.ordering.as_ref().map_or(0, |o| {
+                o.len()
+                    .saturating_mul(size_of::<datafusion::physical_expr::PhysicalSortExpr>())
+            }))
+    });
+    capacity
+        .saturating_mul(size_of::<(usize, PartitionedFile)>())
+        .saturating_add(owned_bytes)
 }
 
 /// Attempts to answer all unfiltered aggregates in `spec.aggs` for one opened
@@ -2668,6 +2739,8 @@ async fn execute_scalar_scan(
     let mut scan_config = scoped_config;
     let mut retained_zoned_sched_res: Option<FusedReservation> = None;
     let mut retained_mixed_bytes_for_scan = 0_usize;
+    let mut partial_narrowed_files: Vec<(usize, PartitionedFile)> = Vec::new();
+    let mut has_morsel_files = true;
     if let Some(zoned_plan) = classify_zoned_scalar_plan(&spec) {
         let sched_est_bytes = estimate_zoned_summary_sched_bytes(&scan_config.file_groups);
         let initial_acc_bytes = spec.aggs.len().saturating_mul(size_of::<ScalarAggState>());
@@ -2742,8 +2815,7 @@ async fn execute_scalar_scan(
                         drop(file_acc);
                         drop(file_res);
                         summary_res.sync_exact(summary_acc.allocated_bytes())?;
-                        fallback_by_group[group_idx].push(narrowed_file);
-                        any_fallback = true;
+                        partial_narrowed_files.push((group_idx, narrowed_file));
                     }
                     FileZonedOutcome::Fallback(group_idx, file) => {
                         fallback_by_group[group_idx].push(file);
@@ -2753,7 +2825,7 @@ async fn execute_scalar_scan(
             }
             drop(outcomes);
 
-            if !any_fallback {
+            if !any_fallback && partial_narrowed_files.is_empty() {
                 drop(fallback_by_group);
                 drop(zoned_sched_res);
                 let (batch, output_reservation) =
@@ -2765,51 +2837,93 @@ async fn execute_scalar_scan(
 
             final_acc = Some(summary_acc);
             final_reservation = Some(summary_res);
-            let mut narrowed_config = scan_config.into_owned();
-            for (fg, files) in narrowed_config
-                .file_groups
-                .iter_mut()
-                .zip(fallback_by_group)
-            {
-                *fg = FileGroup::new(files);
+            has_morsel_files = any_fallback;
+            if any_fallback {
+                let mut narrowed_config = scan_config.into_owned();
+                for (fg, files) in narrowed_config
+                    .file_groups
+                    .iter_mut()
+                    .zip(fallback_by_group)
+                {
+                    *fg = FileGroup::new(files);
+                }
+                scan_config = Cow::Owned(narrowed_config);
             }
             retained_mixed_bytes_for_scan = retained_mixed_bytes;
             retained_zoned_sched_res = Some(zoned_sched_res);
-            scan_config = Cow::Owned(narrowed_config);
         } else {
             drop(summary_res);
             drop(zoned_sched_res);
+        }
+    } else if scan_config
+        .file_groups
+        .iter()
+        .any(|fg| fg.files().iter().any(|f| f.range.is_some()))
+    {
+        let coalesce_est = estimate_zoned_summary_sched_bytes(&scan_config.file_groups);
+        let mut coalesce_res = FusedReservation::new("FusedScalarAggregateExec[coalesce]", &pool);
+        if coalesce_res.sync_exact(coalesce_est).is_ok() {
+            let coalesced = coalesce_full_file_ranges(&scan_config.file_groups);
+            let mut grouped: Vec<Vec<PartitionedFile>> =
+                vec![Vec::new(); scan_config.file_groups.len()];
+            for (group_idx, file) in coalesced {
+                if let Some(slot) = grouped.get_mut(group_idx) {
+                    slot.push(file);
+                }
+            }
+            let mut owned = scan_config.into_owned();
+            owned.file_groups = grouped.into_iter().map(FileGroup::new).collect();
+            scan_config = Cow::Owned(owned);
+            retained_zoned_sched_res = Some(coalesce_res);
+        } else {
+            drop(coalesce_res);
         }
     }
 
     let mut scheduler_reservation =
         FusedReservation::new("FusedScalarAggregateExec[scheduler]", &pool);
-    let seed_bytes = worker_budget.saturating_mul(size_of::<(usize, RunningClaim)>());
-    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
-        scan_config.as_ref(),
-        worker_budget,
-        seed_bytes,
-        &mut scheduler_reservation,
-    )?);
+    let (scheduler, mut seed_claims) = if has_morsel_files {
+        let seed_bytes = worker_budget.saturating_mul(size_of::<(usize, RunningClaim)>());
+        let sched = Arc::new(MorselScheduler::try_new_reserved(
+            scan_config.as_ref(),
+            worker_budget,
+            seed_bytes,
+            &mut scheduler_reservation,
+        )?);
+        // Collect all bounded seed claims (`W = worker_budget.min(claims)`) BEFORE
+        // spawning any worker so fast workers cannot drain seeds and reduce
+        // effective parallelism below `W`.
+        let mut seeds = Vec::with_capacity(worker_budget);
+        for worker_idx in 0..worker_budget {
+            let Some(first_claim) = MorselScheduler::claim_for_worker(&sched, worker_idx) else {
+                break;
+            };
+            seeds.push(first_claim);
+        }
+        (Some(sched), seeds)
+    } else {
+        (None, Vec::new())
+    };
     drop(scan_config);
+    // Reverse so `.pop()` visits narrowed files in deterministic original order.
+    partial_narrowed_files.reverse();
+    partial_narrowed_files.shrink_to_fit();
     if let Some(res) = retained_zoned_sched_res.as_mut() {
-        let _ = res.sync_exact(retained_mixed_bytes_for_scan);
+        let retained_narrowed_bytes =
+            retained_mixed_bytes_for_scan.saturating_add(estimate_owned_narrowed_files_bytes(
+                &partial_narrowed_files,
+                partial_narrowed_files.capacity(),
+            ));
+        let _ = res.sync_exact(retained_narrowed_bytes);
     }
-
-    // Collect all bounded seed claims (`W = worker_budget.min(claims)`) BEFORE
-    // spawning any worker so fast workers cannot drain seeds and reduce
-    // effective parallelism below `W`.
-    let mut seed_claims = Vec::with_capacity(worker_budget);
-    for worker_idx in 0..worker_budget {
-        let Some(first_claim) = MorselScheduler::claim_for_worker(&scheduler, worker_idx) else {
-            break;
-        };
-        seed_claims.push((worker_idx, first_claim));
-    }
+    let total_workers = worker_budget
+        .min(partial_narrowed_files.len())
+        .max(seed_claims.len());
 
     let shared = Arc::new(ScalarWorkerShared {
         spec: Arc::clone(&spec),
         object_store,
+        narrowed_files: Mutex::new(partial_narrowed_files),
         scheduler,
         cancel: exec_cancel.clone(),
         work_diag,
@@ -2817,8 +2931,10 @@ async fn execute_scalar_scan(
         pool: Arc::clone(&pool),
     });
 
+    seed_claims.reverse();
     let mut join_set = tokio::task::JoinSet::new();
-    for (worker_idx, first_claim) in seed_claims {
+    for worker_idx in 0..total_workers {
+        let first_claim = seed_claims.pop();
         join_set.spawn(run_scalar_worker(
             worker_idx,
             first_claim,
@@ -4991,5 +5107,298 @@ mod tests {
             0,
             "tight pool must settle to 0 after pre-admission refusal"
         );
+    }
+
+    /// Verifies that `FusedScalarAggregateExec` opens and scans each file once
+    /// per claim rather than once per morsel or once per mixed zone:
+    ///
+    /// 1. A `Zoned` file with 4 non-contiguous mixed zones under `col <> 0`
+    ///    (`Q01` pattern) opens and builds a scan exactly once (`files_opened == 1`,
+    ///    `scans_built == 1`) instead of 4 times.
+    /// 2. A multi-morsel `VortexAccessPlan` row-range file with 16 atomic
+    ///    morsel units across 2 workers (`startup_claim_units = 2`, 8 claims)
+    ///    opens and builds a scan once per claim (`files_opened == 8`,
+    ///    `scans_built == 8`) instead of once per morsel (`16`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction, execution, or metric/count assertions fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_morsel_and_multi_mixed_zone_scan_once_per_claim() {
+        use std::num::NonZeroUsize;
+
+        use datafusion::datasource::physical_plan::FileSource;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::physical_plan::filter_pushdown::PushedDown;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::{ConstantArray, PrimitiveArray, StructArray};
+        use vortex::array::validity::Validity;
+        use vortex::dtype::FieldNames;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::layout::LayoutStrategy;
+        use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex::layout::layouts::repartition::{RepartitionStrategy, RepartitionWriterOptions};
+        use vortex::layout::layouts::struct_::writer::StructStrategy;
+        use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+
+        let vx_session = oracle_vortex_session();
+        let store = Arc::new(InMemory::new());
+
+        // Part 1: 1 Zoned file with 8 zones (4 non-contiguous mixed zones
+        // interleaved with 4 pure-zero / pure-nonzero zones).
+        let zone_len = 512_usize;
+        let mut vals: Vec<Option<i16>> = Vec::with_capacity(zone_len * 8);
+        for z in 0..8_usize {
+            if z % 2 == 0 {
+                // Mixed zone: 0, 5, NULL.
+                for i in 0..zone_len {
+                    vals.push(match i % 3 {
+                        0 => Some(0),
+                        1 => Some(5),
+                        _ => None,
+                    });
+                }
+            } else if z == 1 || z == 5 {
+                // Pure zero zone -> skipped.
+                for _ in 0..zone_len {
+                    vals.push(Some(0));
+                }
+            } else {
+                // Pure nonzero zone -> answered from zone stats.
+                for _ in 0..zone_len {
+                    vals.push(Some(9));
+                }
+            }
+        }
+        let expected_q01 = i64::try_from(
+            vals.iter()
+                .filter(|v| matches!(v, Some(x) if *x != 0))
+                .count(),
+        )
+        .expect("fits i64");
+
+        let struct_arr = StructArray::try_new(
+            FieldNames::from(["adv_engine_id"]),
+            vec![PrimitiveArray::from_option_iter(vals).into_array()],
+            zone_len * 8,
+            Validity::NonNullable,
+        )
+        .expect("struct");
+
+        let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+        let chunked_flat: Arc<dyn LayoutStrategy> =
+            Arc::new(ChunkedLayoutStrategy::new(Arc::clone(&flat)));
+        let zoned: Arc<dyn LayoutStrategy> = Arc::new(ZonedStrategy::new(
+            chunked_flat,
+            Arc::clone(&flat),
+            ZonedLayoutOptions {
+                block_size: NonZeroUsize::new(zone_len).expect("non-zero"),
+                ..ZonedLayoutOptions::default()
+            },
+        ));
+        let repartition: Arc<dyn LayoutStrategy> = Arc::new(RepartitionStrategy::new(
+            zoned,
+            RepartitionWriterOptions {
+                block_size_minimum: 0,
+                block_len_multiple: zone_len,
+                block_size_target: None,
+                canonicalize: false,
+            },
+        ));
+        let root_strategy: Arc<dyn LayoutStrategy> =
+            Arc::new(StructStrategy::new(Arc::clone(&flat), repartition));
+        let mut raw_q01 = Vec::new();
+        vx_session
+            .write_options()
+            .with_strategy(root_strategy)
+            .write(&mut raw_q01, struct_arr.into_array().to_array_stream())
+            .await
+            .expect("write zoned");
+        let q01_size = u64::try_from(raw_q01.len()).expect("fits u64");
+        let q01_path = "multi_claim/q01_mixed.vortex";
+        store
+            .put(&ObjectPath::from(q01_path), raw_q01.into())
+            .await
+            .expect("put q01");
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "adv_engine_id",
+            DataType::Int16,
+            true,
+        )]));
+        let base_source = VortexSource::new(Arc::clone(&schema).into(), vx_session.clone());
+        let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("adv_engine_id", 0)),
+            Operator::NotEq,
+            Arc::new(Literal::new(ScalarValue::Int16(Some(0)))),
+        ));
+        let pushed = FileSource::try_pushdown_filters(
+            &base_source,
+            vec![pred],
+            &datafusion::config::ConfigOptions::default(),
+        )
+        .expect("pushdown");
+        assert!(pushed.filters.iter().all(|p| matches!(p, PushedDown::Yes)));
+        let vortex_source = Arc::new(
+            pushed
+                .updated_node
+                .expect("updated")
+                .downcast_ref::<VortexSource>()
+                .expect("VortexSource")
+                .clone(),
+        );
+        let fsc_q01 = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://multi-claim").expect("url"),
+            Arc::clone(&vortex_source) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+            q01_path, q01_size,
+        )])])
+        .build();
+        let out_schema = Arc::new(Schema::new(vec![Field::new("cnt", DataType::Int64, false)]));
+        let exec_q01 = Arc::new(FusedScalarAggregateExec::from_spec(FusedScalarSpec {
+            file_scan_config: fsc_q01,
+            vortex_source: Arc::clone(&vortex_source),
+            needed_scan_cols: Vec::new(),
+            col_to_aggs: Vec::new(),
+            aggs: vec![ScalarAggKind::CountStar],
+            output_mode: AggregateOutputMode::Single,
+            output_schema: Arc::clone(&out_schema),
+            has_filter: true,
+        }));
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let runtime_env = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .expect("runtime"),
+        );
+        runtime_env.register_object_store(
+            ObjectStoreUrl::parse("memory://multi-claim")
+                .expect("url")
+                .as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_target_partitions(2))
+                .with_runtime(Arc::clone(&runtime_env)),
+        );
+
+        let batches = collect(
+            Arc::clone(&exec_q01) as Arc<dyn ExecutionPlan>,
+            Arc::clone(&task_ctx),
+        )
+        .await
+        .expect("collect q01");
+        let got_q01 = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt")
+            .value(0);
+        assert_eq!(
+            got_q01, expected_q01,
+            "multi-mixed-zone COUNT(*) must be exact"
+        );
+        let metrics_q01 = exec_q01.metrics().expect("q01 metrics");
+        assert_eq!(
+            metrics_q01
+                .sum_by_name(FILES_OPENED_METRIC)
+                .map(|m| m.as_usize()),
+            Some(1),
+            "4 non-contiguous mixed zones in 1 file must open the file once, not 4 times"
+        );
+        assert_eq!(
+            metrics_q01
+                .sum_by_name(SCANS_BUILT_METRIC)
+                .map(|m| m.as_usize()),
+            Some(1),
+            "4 non-contiguous mixed zones in 1 file must build 1 scan, not 4"
+        );
+        drop(batches);
+        assert_eq!(pool.reserved(), 0);
+
+        // Part 2: 1 file with 16 atomic row-morsel units (16 * 262,144 = 4,194,304 rows)
+        // under target_partitions = 2 -> startup_claim_units(16, 2, 1, 64) = 2 ->
+        // 8 claims of 2 units each. Coalescing each claim opens/scans <= 8 times
+        // instead of 16 times (once per morsel unit).
+        let total_rows = 16 * 262_144_usize;
+        let const_col = ConstantArray::new(1_i16, total_rows).into_array();
+        let big_struct = StructArray::try_new(
+            FieldNames::from(["adv_engine_id"]),
+            vec![const_col],
+            total_rows,
+            Validity::NonNullable,
+        )
+        .expect("big struct");
+        let mut raw_big = Vec::new();
+        vx_session
+            .write_options()
+            .write(&mut raw_big, big_struct.into_array().to_array_stream())
+            .await
+            .expect("write big constant file");
+        let big_size = u64::try_from(raw_big.len()).expect("fits u64");
+        let big_path = "multi_claim/big_16_units.vortex";
+        store
+            .put(&ObjectPath::from(big_path), raw_big.into())
+            .await
+            .expect("put big");
+
+        let mut big_pf = PartitionedFile::new(big_path, big_size);
+        big_pf.extensions.insert(
+            VortexAccessPlan::default().with_row_range(0..u64::try_from(total_rows).expect("u64")),
+        );
+        let fsc_big = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://multi-claim").expect("url"),
+            Arc::clone(&vortex_source) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(vec![FileGroup::new(vec![big_pf])])
+        .build();
+        let exec_big = Arc::new(FusedScalarAggregateExec::from_spec(FusedScalarSpec {
+            file_scan_config: fsc_big,
+            vortex_source,
+            needed_scan_cols: Vec::new(),
+            col_to_aggs: Vec::new(),
+            aggs: vec![ScalarAggKind::CountStar],
+            output_mode: AggregateOutputMode::Single,
+            output_schema: out_schema,
+            has_filter: true,
+        }));
+
+        let batches_big = collect(Arc::clone(&exec_big) as Arc<dyn ExecutionPlan>, task_ctx)
+            .await
+            .expect("collect big");
+        let got_big = batches_big[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt")
+            .value(0);
+        assert_eq!(
+            got_big,
+            i64::try_from(total_rows).expect("fits i64"),
+            "multi-morsel COUNT(*) must be exact"
+        );
+        let metrics_big = exec_big.metrics().expect("big metrics");
+        let opens_big = metrics_big
+            .sum_by_name(FILES_OPENED_METRIC)
+            .map_or(0, |m| m.as_usize());
+        let scans_big = metrics_big
+            .sum_by_name(SCANS_BUILT_METRIC)
+            .map_or(0, |m| m.as_usize());
+        assert_eq!(
+            opens_big, 8,
+            "16 units with startup_claim_units=2 must open once per claim (8), not once per morsel (16)"
+        );
+        assert_eq!(
+            scans_big, 8,
+            "16 units with startup_claim_units=2 must build 1 scan per claim (8), not once per morsel (16)"
+        );
+        drop(batches_big);
+        assert_eq!(pool.reserved(), 0);
     }
 }

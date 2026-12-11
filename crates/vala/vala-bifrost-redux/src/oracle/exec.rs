@@ -1409,9 +1409,11 @@ fn hot_file_scan_with_statistics(
                         super::vortex_scan::try_get_cached_vortex_file(cache, &path, tenant, size)
                     })
                     .and_then(|cached| {
-                        cached
-                            .prepared_index()
-                            .map(|entry| Arc::new(entry.value().clone()))
+                        cached.prepared_index().map(|entry| {
+                            super::fused::top_k_scan::SharedPreparedFileIndex::from_charged(
+                                Arc::clone(entry),
+                            )
+                        })
                     })
                     .or_else(|| {
                         store
@@ -1428,7 +1430,7 @@ fn hot_file_scan_with_statistics(
                                     },
                                 )
                             })
-                            .map(|entry| Arc::new(entry.value().clone()))
+                            .map(super::fused::top_k_scan::SharedPreparedFileIndex::from_charged)
                     }),
                 _ => None,
             };
@@ -3423,6 +3425,11 @@ pub(super) mod tests {
     use wyrd_spec::vala::api::AuthMethod;
 
     use crate::oracle::live::LiveTableRoutes;
+    use crate::storage::file_cache::{
+        GranuleStats, ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey,
+        StatScalar,
+    };
+    use datafusion::datasource::physical_plan::ParquetSource;
 
     /// Event-time statistics for a fixture whose pruning decision is not the
     /// behavior under test.
@@ -7580,6 +7587,399 @@ pub(super) mod tests {
             projected_compressed_bytes(&planned.kept, &planned.footers, &partial_id_schema),
             on_disk,
             "partial PARQUET:field_id metadata must conservatively fall back to file.size_bytes"
+        );
+    }
+
+    /// Extracts the single [`crate::oracle::fused::top_k_scan::PartSortEvidence`]
+    /// attached to the first `PartitionedFile` inside a `DataSourceExec`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `plan` is not a `DataSourceExec` backed by a `FileScanConfig`
+    /// carrying a `PartitionedFile` with `PartSortEvidence`.
+    fn extract_single_sort_evidence(
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> crate::oracle::fused::top_k_scan::PartSortEvidence {
+        let exec = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<DataSourceExec>()
+            .expect("plan must be DataSourceExec");
+        let cfg = (exec.data_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<FileScanConfig>()
+            .expect("data source must be FileScanConfig");
+        let file = cfg
+            .file_groups
+            .iter()
+            .flat_map(FileGroup::iter)
+            .next()
+            .expect("plan must contain one PartitionedFile");
+        file.extensions
+            .get::<crate::oracle::fused::top_k_scan::PartSortEvidence>()
+            .expect("PartitionedFile must carry PartSortEvidence")
+            .clone()
+    }
+
+    /// Repeated scan plan construction across BOTH `metadata_cache` and
+    /// `immutable_file_cache` lookup branches shares the exact pool-charged
+    /// [`crate::storage::file_cache::PreparedFileIndex`] backing with zero
+    /// granule-vector copies, preserves its `OracleMetadataResources` charge
+    /// across cache eviction until the final scan borrower drops, and isolates
+    /// prepared indexes strictly by tenant.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or any pointer-identity, allocation,
+    /// memory-charge, or tenant-isolation invariant is violated.
+    #[tokio::test]
+    async fn prepared_index_shared_owner_budget() {
+        const NUM_COLUMNS: u32 = 64;
+        const GRANULES_PER_COL: usize = 256;
+        const REPEATED_SCANS: usize = 8;
+
+        let tenant_a = DataTenantId::new_v7();
+        let tenant_b = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let schema = iceberg_provider.schema();
+
+        let batch = exact_stats_batch(&schema, &[Some(10), Some(20)], &[1_000, 2_000]);
+        let (_dir, objects, _, base_snapshot) = exact_stats_fixture(true, &[(tenant_a, batch)]);
+        let storage = objects.storage();
+        let metadata_cache = storage
+            .metadata_cache()
+            .expect("test storage must enable metadata_cache");
+        let file_cache = storage
+            .immutable_file_cache()
+            .expect("test storage must enable immutable_file_cache");
+        let metadata_resources = storage
+            .metadata_resources()
+            .expect("test storage must enable metadata_resources");
+
+        let data_file = &base_snapshot.data_files[0];
+        let location = data_file.data_file_path.clone();
+        let size_bytes = usize::try_from(data_file.file_size_in_bytes).expect("size fits usize");
+        let record_count = data_file.record_count;
+        let rel_path = objects.relativize(&location).expect("relativize location");
+
+        let build_wide_index = || {
+            let wide_columns: Vec<PreparedColumnStats> = (1..=NUM_COLUMNS)
+                .map(|col_id| {
+                    let granules: Vec<GranuleStats> = (0..GRANULES_PER_COL)
+                        .map(|g| {
+                            let start = u64::try_from(g * 8_192).expect("start fits u64");
+                            let end = start + 8_192;
+                            let lo = i64::try_from(g * 100).expect("lo fits i64");
+                            let hi = lo + 99;
+                            GranuleStats {
+                                row_range: (start, end),
+                                min: Some(StatScalar::I64(lo)),
+                                max: Some(StatScalar::I64(hi)),
+                                non_null: Some(8_192),
+                                null_count: Some(0),
+                                nan_count: None,
+                                sum_i128: Some(i128::from(lo) * 8_192),
+                                sum_overflow: false,
+                                dict_code_range: None,
+                                exact: true,
+                            }
+                        })
+                        .collect();
+                    PreparedColumnStats {
+                        col_id,
+                        file_stats: GranuleStats {
+                            row_range: (0, u64::try_from(GRANULES_PER_COL * 8_192).expect("rows")),
+                            min: Some(StatScalar::I64(0)),
+                            max: Some(StatScalar::I64(
+                                i64::try_from(GRANULES_PER_COL * 100).expect("hi"),
+                            )),
+                            non_null: Some(u32::try_from(GRANULES_PER_COL * 8_192).expect("nn")),
+                            null_count: Some(0),
+                            nan_count: None,
+                            sum_i128: None,
+                            sum_overflow: false,
+                            dict_code_range: None,
+                            exact: true,
+                        },
+                        granules,
+                    }
+                })
+                .collect();
+            PreparedFileIndex {
+                row_count: u64::try_from(GRANULES_PER_COL * 8_192).expect("row_count"),
+                granule_rows: 8_192,
+                columns: wide_columns,
+            }
+        };
+
+        let wide_index = build_wide_index();
+        let index_retained_bytes = wide_index.retained_bytes();
+        assert!(
+            index_retained_bytes > 1024 * 1024,
+            "fixture PreparedFileIndex must be realistic multi-granule scale (>1 MiB), got {index_retained_bytes}"
+        );
+
+        let key_a = PreparedIndexKey {
+            tenant_id: tenant_a,
+            object: ObjectIdentity::from_path(&rel_path, None),
+        };
+        let outcome = file_cache
+            .get_or_insert_prepared_index::<std::convert::Infallible>(
+                key_a,
+                index_retained_bytes,
+                || Ok(wide_index),
+            )
+            .expect("admit wide PreparedFileIndex");
+        let charged_entry = match outcome {
+            crate::storage::file_cache::CacheOutcome::Cached(entry) => entry,
+            crate::storage::file_cache::CacheOutcome::Uncached(_) => {
+                panic!("wide PreparedFileIndex must be admitted into ImmutableFileCache");
+            }
+        };
+        let expected_index_charge =
+            u64::try_from(charged_entry.retained_bytes()).expect("charge fits u64");
+        assert!(
+            charged_entry.is_reserved(),
+            "admitted PreparedFileIndex must hold an active OracleMetadataResources reservation"
+        );
+        assert_eq!(
+            metadata_resources.process_memory_used_bytes(),
+            expected_index_charge,
+            "OracleMetadataResources must reflect the admitted PreparedFileIndex charge"
+        );
+
+        // Build a CachedPinnedSnapshot with a non-empty Iceberg SortOrder for this file.
+        let sort_order = iceberg::spec::SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(
+                iceberg::spec::SortField::builder()
+                    .source_id(1)
+                    .transform(iceberg::spec::Transform::Identity)
+                    .direction(iceberg::spec::SortDirection::Ascending)
+                    .null_order(iceberg::spec::NullOrder::Last)
+                    .build(),
+            )
+            .build_unbound()
+            .expect("valid sort order");
+        let mut snapshot = Arc::into_inner(base_snapshot).expect("unique test snapshot");
+        snapshot.sort_orders.insert(1, sort_order);
+        snapshot.file_sort_order_ids.insert(location.clone(), 1);
+        let snapshot = Arc::new(snapshot);
+
+        let hot_file = HotFileSource {
+            location: location.clone(),
+            size_bytes,
+            row_count: Some(record_count),
+            event_time: unusable_event_time(),
+        };
+        let hot_objects = HotObjects::Warehouse(Arc::clone(&objects));
+        let options = Arc::new(ConfigOptions::default());
+        let build_scan = |tenant: DataTenantId| {
+            let source: Arc<dyn FileSource> = Arc::new(ParquetSource::new(Arc::clone(&schema)));
+            hot_file_scan_with_statistics(
+                source,
+                vec![hot_file.clone()],
+                &hot_objects,
+                &schema,
+                None,
+                &options,
+                (Some(1), None, Some(snapshot.as_ref()), Some(tenant)),
+            )
+            .expect("hot_file_scan_with_statistics")
+        };
+
+        // Branch 2 (`immutable_file_cache` fallback): `metadata_cache` has never
+        // opened this file, so lookup must resolve through `immutable_file_cache`
+        // with pointer-identical sharing and zero granule-vector copies.
+        assert!(
+            super::super::vortex_scan::try_get_cached_vortex_file(
+                metadata_cache,
+                &rel_path,
+                tenant_a,
+                u64::try_from(size_bytes).expect("size u64"),
+            )
+            .is_none(),
+            "metadata_cache must be empty before testing immutable_file_cache branch"
+        );
+        let (mut branch2_plans, branch2_allocs) =
+            super::super::fused::test_support::count_thread_allocation_stats(|| {
+                (0..REPEATED_SCANS)
+                    .map(|_| build_scan(tenant_a))
+                    .collect::<Vec<_>>()
+            });
+        for plan in &branch2_plans {
+            let evidence = extract_single_sort_evidence(plan);
+            let idx = evidence
+                .prepared_index
+                .as_ref()
+                .expect("immutable_file_cache branch must attach PreparedFileIndex");
+            assert!(
+                std::ptr::eq(idx.as_index(), charged_entry.value()),
+                "immutable_file_cache branch must share pointer-identical PreparedFileIndex"
+            );
+            assert!(
+                std::ptr::eq(idx.columns.as_ptr(), charged_entry.value().columns.as_ptr()),
+                "immutable_file_cache branch must not copy PreparedColumnStats vec"
+            );
+            assert!(
+                std::ptr::eq(
+                    idx.columns[0].granules.as_ptr(),
+                    charged_entry.value().columns[0].granules.as_ptr(),
+                ),
+                "immutable_file_cache branch must not copy GranuleStats vec"
+            );
+        }
+        assert!(
+            branch2_allocs.allocated_bytes < index_retained_bytes / 4,
+            "immutable_file_cache branch must perform 0 PreparedFileIndex deep copies across {REPEATED_SCANS} scans: allocated={} vs single_index={index_retained_bytes}",
+            branch2_allocs.allocated_bytes
+        );
+
+        // Tenant separation on Branch 2: tenant_b must NOT resolve tenant_a's
+        // prepared index from `immutable_file_cache`.
+        let tenant_b_branch2_plan = build_scan(tenant_b);
+        let tenant_b_branch2_ev = extract_single_sort_evidence(&tenant_b_branch2_plan);
+        assert!(
+            tenant_b_branch2_ev.prepared_index.is_none(),
+            "tenant_b must not resolve tenant_a's PreparedFileIndex via immutable_file_cache"
+        );
+        drop(tenant_b_branch2_plan);
+
+        // Retain one surviving scan plan borrower, drop all other plans and our
+        // direct charged_entry handle, then evict/clear `immutable_file_cache`.
+        let final_borrower_plan = branch2_plans.pop().expect("at least one plan");
+        drop(branch2_plans);
+        drop(charged_entry);
+        file_cache.clear();
+
+        assert!(
+            file_cache.get_prepared_index(&key_a).is_none(),
+            "PreparedFileIndex must be evicted from ImmutableFileCache"
+        );
+        assert_eq!(
+            metadata_resources.process_memory_used_bytes(),
+            expected_index_charge,
+            "OracleMetadataResources charge must survive cache eviction while a scan plan retains PartSortEvidence"
+        );
+
+        // Dropping the final scan borrower must release the pool charge back to 0.
+        drop(final_borrower_plan);
+        assert_eq!(
+            metadata_resources.process_memory_used_bytes(),
+            0,
+            "OracleMetadataResources charge must return to 0 once the final scan borrower drops"
+        );
+
+        // Re-admit a wide PreparedFileIndex, warm `metadata_cache` via the real
+        // `OracleTableProvider::planned_files` path, attach the charged entry,
+        // and then clear `immutable_file_cache` so Branch 1 (`metadata_cache`
+        // hit) is tested in complete isolation.
+        let outcome_b1 = file_cache
+            .get_or_insert_prepared_index::<std::convert::Infallible>(
+                key_a,
+                index_retained_bytes,
+                || Ok(build_wide_index()),
+            )
+            .expect("re-admit wide PreparedFileIndex");
+        let charged_entry_b1 = match outcome_b1 {
+            crate::storage::file_cache::CacheOutcome::Cached(entry) => entry,
+            crate::storage::file_cache::CacheOutcome::Uncached(_) => {
+                panic!("wide PreparedFileIndex must be re-admitted into ImmutableFileCache");
+            }
+        };
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+        let provider = OracleTableProvider::try_new(OracleTableInputs {
+            table: table.clone(),
+            cached_snapshot: Some(Arc::clone(&snapshot)),
+            objects: Arc::clone(&objects),
+            hot_files: Vec::new(),
+            context: exact_stats_context(tenant_a),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: None,
+        })
+        .await
+        .expect("provider");
+        let planned = provider
+            .planned_files(&ctx.state(), &[])
+            .await
+            .expect("planned_files");
+        assert_eq!(planned.kept.len(), 1);
+        drop(planned);
+
+        let cached_opened = super::super::vortex_scan::try_get_cached_vortex_file(
+            metadata_cache,
+            &rel_path,
+            tenant_a,
+            u64::try_from(size_bytes).expect("size u64"),
+        )
+        .expect("metadata_cache must hold opened Vortex file for tenant_a");
+        cached_opened.attach_prepared_index(Arc::clone(&charged_entry_b1));
+        assert!(
+            std::ptr::eq(
+                cached_opened
+                    .prepared_index()
+                    .expect("attached prepared index")
+                    .value(),
+                charged_entry_b1.value(),
+            ),
+            "metadata_cache entry must point to the exact charged PreparedFileIndex"
+        );
+        drop(cached_opened);
+
+        // Clear `immutable_file_cache` so Branch 1 proves `metadata_cache` alone
+        // supplies the shared charged entry.
+        file_cache.clear();
+        assert!(
+            file_cache.get_prepared_index(&key_a).is_none(),
+            "immutable_file_cache must be empty before testing metadata_cache branch"
+        );
+
+        let (branch1_plans, branch1_allocs) =
+            super::super::fused::test_support::count_thread_allocation_stats(|| {
+                (0..REPEATED_SCANS)
+                    .map(|_| build_scan(tenant_a))
+                    .collect::<Vec<_>>()
+            });
+        for plan in &branch1_plans {
+            let evidence = extract_single_sort_evidence(plan);
+            let idx = evidence
+                .prepared_index
+                .as_ref()
+                .expect("metadata_cache branch must attach PreparedFileIndex");
+            assert!(
+                std::ptr::eq(idx.as_index(), charged_entry_b1.value()),
+                "metadata_cache branch must share pointer-identical PreparedFileIndex"
+            );
+            assert!(
+                std::ptr::eq(
+                    idx.columns.as_ptr(),
+                    charged_entry_b1.value().columns.as_ptr(),
+                ),
+                "metadata_cache branch must not copy PreparedColumnStats vec"
+            );
+            assert!(
+                std::ptr::eq(
+                    idx.columns[0].granules.as_ptr(),
+                    charged_entry_b1.value().columns[0].granules.as_ptr(),
+                ),
+                "metadata_cache branch must not copy GranuleStats vec"
+            );
+        }
+        assert!(
+            branch1_allocs.allocated_bytes < index_retained_bytes / 4,
+            "metadata_cache branch must perform 0 PreparedFileIndex deep copies across {REPEATED_SCANS} scans: allocated={} vs single_index={index_retained_bytes}",
+            branch1_allocs.allocated_bytes
+        );
+
+        // Tenant separation on Branch 1: tenant_b must NOT resolve tenant_a's
+        // prepared index from `metadata_cache`.
+        let tenant_b_branch1_plan = build_scan(tenant_b);
+        let tenant_b_branch1_ev = extract_single_sort_evidence(&tenant_b_branch1_plan);
+        assert!(
+            tenant_b_branch1_ev.prepared_index.is_none(),
+            "tenant_b must not resolve tenant_a's PreparedFileIndex via metadata_cache"
         );
     }
 }

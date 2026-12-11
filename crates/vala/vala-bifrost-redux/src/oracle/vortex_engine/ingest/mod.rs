@@ -2707,6 +2707,89 @@ mod tests {
         );
     }
 
+    /// Deterministic realistic-scale parity test for the fused single-pass
+    /// `COUNT(*)` + `AVG(octet_length(url))` update over a
+    /// `Dict(codes, Primitive(U64))` length column:
+    /// - dense (`<= DENSE_U32_MAX_RANGE`) and sparse (`> DENSE_U32_MAX_RANGE`,
+    ///   bounded L2 hash) `CounterID` keys with long consecutive
+    ///   `(slot, code)` runs, interleaved codes, NULL URLs, and empty strings;
+    /// - `COUNT(*)` counting NULL-URL rows while `AVG` excludes them;
+    /// - exact DataFusion parity for both aggregate orders;
+    /// - tight-pool OOM returning `pool.reserved()` to `0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any parity, layout, OOM, or `pool.reserved() == 0` assertion
+    /// fails.
+    #[tokio::test]
+    async fn fused_count_and_dict_u64_avg_single_pass_run_coalescing_parity() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("counter_id", DataType::Int32, false),
+            Field::new("url", DataType::Utf8, true),
+        ]));
+        let urls: [Option<&str>; 7] = [
+            Some("https://example.com/a"),
+            Some("https://example.com/longer/path/segment"),
+            Some(""),
+            None,
+            Some("https://wyrd.dev/metrics"),
+            Some("https://example.com/x/y/z/12345"),
+            Some("é-multibyte-ünïcode"),
+        ];
+        let build = |key_of: &dyn Fn(i32) -> i32| {
+            let mut counter_id = Vec::new();
+            let mut url = Vec::new();
+            for g in 0..6_000i32 {
+                let run_len = 1 + (g % 9);
+                for rep in 0..run_len {
+                    counter_id.push(key_of(g));
+                    // Runs of one code, then interleaved codes within a slot.
+                    let pick = if g % 3 == 0 { g } else { g + rep };
+                    url.push(urls[usize::try_from(pick).expect("pos") % urls.len()]);
+                }
+            }
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(counter_id)),
+                    Arc::new(StringArray::from(url)),
+                ],
+            )
+            .expect("fused count/avg batch")
+        };
+        let dense = build(&|g| g / 2);
+        let sparse = build(&|g| 200_000 + g * 3_001);
+        const { assert!(6_000 * 3_001 > DENSE_U32_MAX_RANGE) };
+
+        let count_first = "SELECT counter_id, COUNT(*) AS c, AVG(octet_length(url)) AS a \
+                           FROM t GROUP BY counter_id ORDER BY counter_id ASC";
+        let avg_first = "SELECT counter_id, AVG(octet_length(url)) AS a, COUNT(*) AS c \
+                         FROM t GROUP BY counter_id ORDER BY counter_id ASC";
+        for batch in [&dense, &sparse] {
+            let ctx =
+                setup_vortex_table(std::slice::from_ref(batch), 1, Some(32 * 1024 * 1024)).await;
+            assert_fused_parity(&ctx, count_first, "layout=FixedU32").await;
+            assert_fused_parity(&ctx, avg_first, "layout=FixedU32").await;
+        }
+
+        let oom_ctx = setup_vortex_table(&[sparse], 1, Some(64 * 1024)).await;
+        let df = oom_ctx.sql(count_first).await.expect("oom sql");
+        let plan = fuse_vortex_plans(df.create_physical_plan().await.expect("oom plan"));
+        let err = collect(plan, oom_ctx.task_ctx())
+            .await
+            .expect_err("64 KiB pool must trigger ResourcesExhausted");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_))
+                || err.to_string().contains("Resources exhausted"),
+            "expected ResourcesExhausted, got: {err}"
+        );
+        assert_eq!(
+            oom_ctx.runtime_env().memory_pool.reserved(),
+            0,
+            "memory pool must return to 0 after OOM"
+        );
+    }
+
     /// Deterministic realistic-scale test verifying:
     /// 1. [`crate::oracle::memory::RegionDepot::put_vecs`] batched return,
     ///    non-exact-class filtering, LRU eviction cap enforcement (including

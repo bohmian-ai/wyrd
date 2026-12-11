@@ -2478,6 +2478,22 @@ enum DictSubBucket {
     Bytes(Vec<DictScatteredSubBucketShard<ArenaStr>>),
 }
 
+/// Returns how many further entries `table` accepts before its next
+/// reallocation, mirroring the growth threshold used by
+/// `flat_tag_table_next_growth_peak`.
+///
+/// Lets a dedup scratch skip per-pair growth arithmetic: while the result is
+/// positive and the pair vector has spare capacity, an insert cannot allocate
+/// and needs no memory-pool admission.
+#[inline]
+fn flat_tag_table_insert_headroom(table: &FlatTagTable<u32>) -> usize {
+    const GROUP_WIDTH: usize = 16;
+    const BYTES_PER_SLOT: usize = size_of::<u8>() + size_of::<u32>();
+    let cap = table.allocation_size().saturating_sub(GROUP_WIDTH) / BYTES_PER_SLOT;
+    let growth_limit = cap.saturating_sub(cap >> 2);
+    growth_limit.saturating_sub(table.len())
+}
+
 /// Reusable scratch table deduplicating [`DictDistinctPair<V>`] entries by
 /// `(pair_hash, key, val)` resolving dictionary bytes from [`DictRegistry`]
 /// only on hash match.
@@ -2486,6 +2502,9 @@ struct DictDedupScratch<V: DistinctValue> {
     table: FlatTagTable<u32>,
     /// Unique pairs retained for exact equality verification.
     seen: Vec<DictDistinctPair<V>>,
+    /// Inserts remaining before the table's next growth; `0` forces the
+    /// admission-checked slow path in `try_insert_pair`.
+    headroom: usize,
 }
 
 impl<V: DistinctValue> DictDedupScratch<V> {
@@ -2495,6 +2514,7 @@ impl<V: DistinctValue> DictDedupScratch<V> {
         Self {
             table: FlatTagTable::new(),
             seen: Vec::new(),
+            headroom: 0,
         }
     }
 
@@ -2509,6 +2529,7 @@ impl<V: DistinctValue> DictDedupScratch<V> {
         Self {
             table: FlatTagTable::with_capacity(init_cap),
             seen: Vec::with_capacity(init_cap),
+            headroom: 0,
         }
     }
 
@@ -2516,6 +2537,7 @@ impl<V: DistinctValue> DictDedupScratch<V> {
     fn reset(&mut self) {
         self.table.clear();
         self.seen.clear();
+        self.headroom = flat_tag_table_insert_headroom(&self.table);
     }
 
     /// Returns heap bytes currently retained by this scratch owner.
@@ -2534,6 +2556,10 @@ impl<V: DistinctValue> DictDedupScratch<V> {
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct pairs exceeds `u32::MAX`.
     #[inline]
     fn try_insert_pair(
         &mut self,
@@ -2545,6 +2571,26 @@ impl<V: DistinctValue> DictDedupScratch<V> {
     ) -> DataFusionResult<bool> {
         let h = pair.pair_hash;
         let th = table_hash(h);
+        if self.headroom > 0 && self.seen.len() < self.seen.capacity() {
+            let next_idx = u32::try_from(self.seen.len()).expect("distinct count fits in u32");
+            let seen_ref = &self.seen;
+            let (_, inserted) = self.table.get_or_insert_with(
+                th,
+                |&idx| {
+                    let existing = seen_ref[idx as usize];
+                    existing.pair_hash == h
+                        && dicts.eq_ref(existing.key, pair.key)
+                        && existing.val.eq_val(pair.val, arena)
+                },
+                |&idx| table_hash(seen_ref[idx as usize].pair_hash),
+                || next_idx,
+            );
+            if inserted {
+                self.seen.push(pair);
+                self.headroom -= 1;
+            }
+            return Ok(inserted);
+        }
         let table_peak = flat_tag_table_next_growth_peak(&self.table);
         let vec_growth = vec_growth_bytes_for(&self.seen, 1);
         let total_peak = table_peak.saturating_add(vec_growth);
@@ -2589,6 +2635,7 @@ impl<V: DistinctValue> DictDedupScratch<V> {
             if table_peak > 0 && old_table_bytes > 0 {
                 tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
             }
+            self.headroom = flat_tag_table_insert_headroom(&self.table);
         }
         Ok(inserted)
     }
@@ -7541,6 +7588,9 @@ struct DistinctDedupScratch<K: MergeGroupKey, V: DistinctValue> {
     table: FlatTagTable<u32>,
     /// Distinct [`DistinctPair<K, V>`] entries observed in the active bucket.
     seen: Vec<DistinctPair<K, V>>,
+    /// Inserts remaining before the table's next growth; `0` forces the
+    /// admission-checked slow path in `try_insert_pair`.
+    headroom: usize,
 }
 
 impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
@@ -7549,6 +7599,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
         Self {
             table: FlatTagTable::new(),
             seen: Vec::new(),
+            headroom: 0,
         }
     }
 
@@ -7565,6 +7616,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
         Self {
             table: FlatTagTable::with_capacity(init_cap),
             seen: Vec::with_capacity(init_cap),
+            headroom: 0,
         }
     }
 
@@ -7572,6 +7624,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
     fn reset(&mut self) {
         self.table.clear();
         self.seen.clear();
+        self.headroom = flat_tag_table_insert_headroom(&self.table);
     }
 
     /// Estimates heap bytes currently retained by this scratch owner.
@@ -7606,6 +7659,10 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new pair
     /// exceeds the query memory pool; `self` remains unchanged on refusal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct pairs exceeds `u32::MAX`.
     #[inline]
     fn try_insert_pair(
         &mut self,
@@ -7616,6 +7673,26 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
     ) -> DataFusionResult<bool> {
         let h = pair.pair_hash;
         let th = table_hash(h);
+        if self.headroom > 0 && self.seen.len() < self.seen.capacity() {
+            let next_idx = u32::try_from(self.seen.len()).expect("distinct count fits in u32");
+            let seen_ref = &self.seen;
+            let (_, inserted) = self.table.get_or_insert_with(
+                th,
+                |&idx| {
+                    let existing = seen_ref[idx as usize];
+                    existing.pair_hash == h
+                        && existing.key.eq_key(pair.key, arena)
+                        && existing.val.eq_val(pair.val, arena)
+                },
+                |&idx| table_hash(seen_ref[idx as usize].pair_hash),
+                || next_idx,
+            );
+            if inserted {
+                self.seen.push(pair);
+                self.headroom -= 1;
+            }
+            return Ok(inserted);
+        }
         let (table_peak, vec_growth) = self.next_insert_peak_growth_bytes();
         let total_peak = table_peak.saturating_add(vec_growth);
         let mut old_table_bytes = 0usize;
@@ -7659,6 +7736,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
             if table_peak > 0 && old_table_bytes > 0 {
                 tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
             }
+            self.headroom = flat_tag_table_insert_headroom(&self.table);
         }
         Ok(inserted)
     }

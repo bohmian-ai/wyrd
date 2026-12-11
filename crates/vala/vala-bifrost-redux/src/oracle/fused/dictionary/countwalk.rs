@@ -1300,10 +1300,15 @@ const NATIVE_DERIVED_RUN_BATCH: usize = 8;
 /// inside [`DictGroupAccumulator::consume_live_codes_native_prefix_delim`].
 #[derive(Clone, Copy)]
 struct PendingDerivedRun<'a> {
-    /// Borrowed derived key bytes from the active dictionary slice.
-    derived: &'a [u8],
-    /// Precomputed 64-bit canonical hash of [`Self::derived`].
+    /// Borrowed derived key bytes from the active dictionary slice, or `None`
+    /// when [`Self::canonical`] was already mapped to a group in the
+    /// per-flush canonical-to-group table.
+    derived: Option<&'a [u8]>,
+    /// Precomputed 64-bit canonical hash of the derived key.
     hash: u64,
+    /// Dictionary-local canonical derived id, or `u32::MAX` when the run key
+    /// has no cached canonical descriptor.
+    canonical: u32,
     /// Sum of code frequencies across the run.
     run_count: u64,
     /// Start index of the run in `chunk_codes`.
@@ -1332,8 +1337,9 @@ impl PendingDerivedRun<'_> {
     /// Empty sentinel used to initialize fixed-size stack run batches without
     /// heap allocation.
     const EMPTY: Self = Self {
-        derived: &[],
+        derived: None,
         hash: 0,
+        canonical: u32::MAX,
         run_count: 0,
         run_start: 0,
         next_idx: 0,
@@ -1359,6 +1365,113 @@ struct CachedPrefixDelimEntry {
     len: u32,
     /// Canonical 64-bit [`LocalByteHasher`] digest of the extracted subslice.
     hash: u64,
+    /// Dictionary-local canonical derived id: two entries share it exactly when
+    /// their derived byte slices are byte-equal. [`u32::MAX`] when unmapped.
+    canonical: u32,
+    /// Byte length of the original dictionary entry.
+    orig_byte_len: u32,
+    /// UTF-8 character count of the original dictionary entry.
+    orig_char_len: u32,
+}
+
+impl CachedPrefixDelimEntry {
+    /// Descriptor for a `NULL` or unrepresentable entry that callers resolve
+    /// through direct per-code lookup.
+    const UNMAPPED: Self = Self {
+        start: CACHED_PREFIX_DELIM_UNMAPPED,
+        len: 0,
+        hash: 0,
+        canonical: u32::MAX,
+        orig_byte_len: 0,
+        orig_char_len: 0,
+    };
+}
+
+/// Open-addressed builder assigning dictionary-local canonical ids to derived
+/// byte slices. Equality is always confirmed against the representative's
+/// bytes, never by hash alone.
+struct DerivedCanonicalTable {
+    /// Power-of-two probe table holding canonical ids ([`u32::MAX`] = empty).
+    slots: Vec<u32>,
+    /// First dictionary code observed for each canonical id.
+    reps: Vec<u32>,
+}
+
+impl DerivedCanonicalTable {
+    /// Bytes [`Self::try_new`] allocates for a dictionary of `dict_len` codes.
+    fn allocated_bytes_for(dict_len: usize) -> usize {
+        dict_len
+            .saturating_mul(2)
+            .max(2)
+            .next_power_of_two()
+            .saturating_add(dict_len)
+            .saturating_mul(size_of::<u32>())
+    }
+
+    /// Allocates a table sized for `dict_len` codes, or `None` if the
+    /// allocator cannot provide it.
+    fn try_new(dict_len: usize) -> Option<Self> {
+        let slot_count = dict_len.saturating_mul(2).max(2).next_power_of_two();
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(slot_count).ok()?;
+        slots.resize(slot_count, u32::MAX);
+        let mut reps = Vec::new();
+        reps.try_reserve_exact(dict_len).ok()?;
+        Some(Self { slots, reps })
+    }
+
+    /// Number of distinct canonical ids assigned so far.
+    fn canonical_count(&self) -> usize {
+        self.reps.len()
+    }
+
+    /// Returns the canonical id for `derived` (whose `hash` is its
+    /// [`LocalByteHasher`] digest) observed at dictionary `code`, assigning a
+    /// new id when no byte-equal representative exists. `entries` holds the
+    /// already-built descriptors for codes before `code`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates dictionary lookup errors for representative bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than `u32::MAX` canonical ids are assigned (impossible
+    /// while dictionary codes are `u32`), or if `entries` does not already
+    /// hold in-bounds descriptors for every representative code, which the
+    /// builder guarantees by pushing each descriptor in code order.
+    fn canonical_id(
+        &mut self,
+        code: u32,
+        hash: u64,
+        derived: &[u8],
+        entries: &[CachedPrefixDelimEntry],
+        dict_slice: &DictValuesSlice,
+    ) -> DataFusionResult<u32> {
+        let mask = self.slots.len() - 1;
+        let mut pos =
+            usize::try_from((hash ^ (hash >> 32)) & u64::try_from(mask).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+        loop {
+            let id = self.slots[pos];
+            if id == u32::MAX {
+                let new_id = u32::try_from(self.reps.len()).expect("canonical id fits in u32");
+                self.slots[pos] = new_id;
+                self.reps.push(code);
+                return Ok(new_id);
+            }
+            let rep = self.reps[id as usize];
+            let e = entries[rep as usize];
+            if e.hash == hash
+                && e.len as usize == derived.len()
+                && let Some(rep_bytes) = dict_slice.get_opt_bytes(rep)?
+                && rep_bytes[e.start as usize..e.start as usize + e.len as usize] == *derived
+            {
+                return Ok(id);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
 }
 
 /// Cached per-dictionary [`PrefixDelimPattern`] evaluation table shared across
@@ -1370,6 +1483,8 @@ struct CachedPrefixDelimEntry {
 pub(crate) struct CachedPrefixDelimDict {
     /// Per-code `(start, len, hash)` descriptors (`len == dict_len`).
     entries: Vec<CachedPrefixDelimEntry>,
+    /// Number of distinct canonical derived ids (`canonical < canonical_count`).
+    canonical_count: usize,
     /// Pinned dictionary backing storage preventing pointer ABA reuse.
     _pin: DictValuesSlice,
     /// Continuous memory reservation covering [`Self::entries`].
@@ -1568,6 +1683,7 @@ impl DerivedDictKeyCache {
         let dict_len = dict_slice.len();
         let alloc_bytes = dict_len
             .saturating_mul(size_of::<CachedPrefixDelimEntry>())
+            .saturating_add(DerivedCanonicalTable::allocated_bytes_for(dict_len))
             .saturating_add(dict_slice.owned_heap_bytes());
         let mut reservation =
             FusedReservation::new("FusedDictGroupExec[derived_key_cache]", &self.pool);
@@ -1585,8 +1701,11 @@ impl DerivedDictKeyCache {
         };
         let is_sorted = dict_slice.is_sorted();
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let mut prev_match: Option<(&[u8], u32, u32, u64)> = None;
-        let mut prev_out: Option<(&[u8], u64)> = None;
+        let Some(mut canon) = DerivedCanonicalTable::try_new(dict_len) else {
+            return Ok(None);
+        };
+        let mut prev_match: Option<(&[u8], u32, u32, u64, u32)> = None;
+        let mut prev_out: Option<(&[u8], u64, u32)> = None;
 
         for idx in 0..dict_len {
             if (idx & RADIX_CANCEL_POLL_MASK) == 0
@@ -1596,15 +1715,19 @@ impl DerivedDictKeyCache {
             }
             let code = u32::try_from(idx).expect("dictionary code fits in u32");
             let Some(bytes) = dict_slice.get_opt_bytes(code)? else {
-                entries.push(CachedPrefixDelimEntry {
-                    start: CACHED_PREFIX_DELIM_UNMAPPED,
-                    len: 0,
-                    hash: 0,
-                });
+                entries.push(CachedPrefixDelimEntry::UNMAPPED);
+                continue;
+            };
+            let (Ok(orig_byte_len), Ok(orig_char_len)) = (
+                u32::try_from(bytes.len()),
+                u32::try_from(utf8_char_len(bytes)),
+            ) else {
+                entries.push(CachedPrefixDelimEntry::UNMAPPED);
+                prev_match = None;
                 continue;
             };
             if is_sorted
-                && let Some((prefix_bytes, cap_start, host_len, host_hash)) = prev_match
+                && let Some((prefix_bytes, cap_start, host_len, host_hash, host_canon)) = prev_match
                 && bytes.starts_with(prefix_bytes)
                 && (!check_tail_newline || !bytes[prefix_bytes.len()..].contains(&b'\n'))
             {
@@ -1612,20 +1735,14 @@ impl DerivedDictKeyCache {
                     start: cap_start,
                     len: host_len,
                     hash: host_hash,
+                    canonical: host_canon,
+                    orig_byte_len,
+                    orig_char_len,
                 });
                 continue;
             }
             let (out_slice, matched_span) =
                 extract_prefix_delim_bytes(bytes, pattern, check_tail_newline);
-            let hash = if let Some((p_out, p_hash)) = prev_out
-                && p_out == out_slice
-            {
-                p_hash
-            } else {
-                let h = hasher.hash_bytes(out_slice);
-                prev_out = Some((out_slice, h));
-                h
-            };
             let (start_usize, len_usize) = match matched_span {
                 Some((cap_start, slash_pos)) => (cap_start, slash_pos - cap_start),
                 None => (0, bytes.len()),
@@ -1633,24 +1750,38 @@ impl DerivedDictKeyCache {
             let (start_u32, len_u32) = match (u32::try_from(start_usize), u32::try_from(len_usize))
             {
                 (Ok(s), Ok(l)) if s != CACHED_PREFIX_DELIM_UNMAPPED => (s, l),
-                _ => (CACHED_PREFIX_DELIM_UNMAPPED, 0),
+                _ => {
+                    entries.push(CachedPrefixDelimEntry::UNMAPPED);
+                    prev_match = None;
+                    continue;
+                }
+            };
+            let (hash, canonical) = if let Some((p_out, p_hash, p_canon)) = prev_out
+                && p_out == out_slice
+            {
+                (p_hash, p_canon)
+            } else {
+                let h = hasher.hash_bytes(out_slice);
+                let canonical = canon.canonical_id(code, h, out_slice, &entries, dict_slice)?;
+                prev_out = Some((out_slice, h, canonical));
+                (h, canonical)
             };
             entries.push(CachedPrefixDelimEntry {
                 start: start_u32,
                 len: len_u32,
                 hash,
+                canonical,
+                orig_byte_len,
+                orig_char_len,
             });
-            if is_sorted {
-                if let Some((cap_start, slash_pos)) = matched_span
-                    && start_u32 != CACHED_PREFIX_DELIM_UNMAPPED
-                {
-                    let _ = cap_start;
-                    prev_match = Some((&bytes[..=slash_pos], start_u32, len_u32, hash));
-                } else {
-                    prev_match = None;
-                }
-            }
+            prev_match = if is_sorted && let Some((_, slash_pos)) = matched_span {
+                Some((&bytes[..=slash_pos], start_u32, len_u32, hash, canonical))
+            } else {
+                None
+            };
         }
+        let canonical_count = canon.canonical_count();
+        drop(canon);
 
         let exact_bytes = entries
             .capacity()
@@ -1662,6 +1793,7 @@ impl DerivedDictKeyCache {
 
         let built = Arc::new(CachedPrefixDelimDict {
             entries,
+            canonical_count,
             _pin: dict_slice.clone(),
             _reservation: reservation,
         });
@@ -3069,20 +3201,41 @@ impl DictGroupAccumulator {
         active_dict_slot: Option<u32>,
         is_sorted: bool,
         cancel: Option<&CancellationToken>,
+        canon_to_group: &mut [u32],
     ) -> DataFusionResult<()> {
         let needs_len = self.has_length_agg();
         let needs_registry = active_dict_slot.is_some();
         for run in runs {
-            #[cfg(test)]
-            {
-                self.derived_key_interns = self.derived_key_interns.saturating_add(1);
-            }
-            let (group_id, is_new) =
-                self.keys
-                    .intern_bytes_with_hash(run.derived, run.hash, &self.registry);
-            if is_new {
-                self.push_new_group();
-            }
+            let known_group = canon_to_group
+                .get(run.canonical as usize)
+                .copied()
+                .filter(|&g| g != u32::MAX);
+            let group_id = if let Some(group) = known_group {
+                group as usize
+            } else {
+                let Some(derived) = run.derived else {
+                    return Err(DataFusionError::Internal(
+                        "derived run without bytes or mapped canonical group".to_owned(),
+                    ));
+                };
+                #[cfg(test)]
+                {
+                    self.derived_key_interns = self.derived_key_interns.saturating_add(1);
+                }
+                let (group_id, is_new) =
+                    self.keys
+                        .intern_bytes_with_hash(derived, run.hash, &self.registry);
+                if is_new {
+                    self.push_new_group();
+                }
+                if let (Some(slot), Ok(group)) = (
+                    canon_to_group.get_mut(run.canonical as usize),
+                    u32::try_from(group_id),
+                ) {
+                    *slot = group;
+                }
+                group_id
+            };
             for lane in &mut self.count_lanes {
                 lane[group_id] = lane[group_id].saturating_add(run.run_count);
             }
@@ -3178,7 +3331,32 @@ impl DictGroupAccumulator {
         let needs_registry = self.has_extremum();
         let needs_len = self.has_length_agg();
         let is_sorted = dict_slice.is_sorted();
-        let valid_touched_bytes = valid_touched.len().saturating_mul(size_of::<u32>());
+        let canon_count = cached.as_ref().map_or(0, |c| c.canonical_count);
+        let use_canon = canon_count > 0
+            && (counter.is_dense() || valid_touched.len().saturating_mul(16) >= canon_count);
+        let canon_bytes = if use_canon {
+            canon_count.saturating_mul(size_of::<u32>())
+        } else {
+            0
+        };
+        let local_bytes = valid_touched
+            .len()
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(canon_bytes);
+        if use_canon && let Some((reservation, external_bytes)) = pre_admit.as_mut() {
+            reservation.sync(
+                (*external_bytes)
+                    .saturating_add(local_bytes)
+                    .saturating_add(self.allocated_bytes()),
+            )?;
+        }
+        // Maps each canonical derived id to its accumulator group so repeat
+        // hosts skip the key table entirely; admitted above.
+        let mut canon_to_group: Vec<u32> = if use_canon {
+            vec![u32::MAX; canon_count]
+        } else {
+            Vec::new()
+        };
         let mut dict_slot: Option<u32> = None;
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let mut offset = 0_usize;
@@ -3228,7 +3406,7 @@ impl DictGroupAccumulator {
                         )
                     };
                     let pre_target = (*external_bytes)
-                        .saturating_add(valid_touched_bytes)
+                        .saturating_add(local_bytes)
                         .saturating_add(self.allocated_bytes())
                         .saturating_add(acc_growth_est)
                         .saturating_add(reg_growth);
@@ -3271,8 +3449,43 @@ impl DictGroupAccumulator {
                     dict_slice.prefetch_code(chunk_codes[run_start + PREFETCH_AHEAD]);
                 }
                 let first_code = chunk_codes[run_start];
-                let (first_orig, first_derived, first_hash): (&[u8], &[u8], u64) =
-                    if let Some((p_code, p_orig, p_derived)) = pending_next.take()
+                let first_entry = cached
+                    .as_ref()
+                    .map(|cdict| cdict.entries[first_code as usize])
+                    .filter(|e| e.start != CACHED_PREFIX_DELIM_UNMAPPED);
+                // `first_canonical` is `u32::MAX` unless the run key comes from
+                // a cached canonical descriptor.
+                let (first_derived, first_hash, first_canonical, first_byte_len, first_char_len): (
+                    Option<&[u8]>,
+                    u64,
+                    u32,
+                    u64,
+                    u64,
+                ) = if let Some(entry) = first_entry {
+                    let known = use_canon
+                        && canon_to_group
+                            .get(entry.canonical as usize)
+                            .is_some_and(|&g| g != u32::MAX);
+                    let derived = if known {
+                        None
+                    } else {
+                        let Some(orig) = dict_slice.get_opt_bytes(first_code)? else {
+                            run_start += 1;
+                            continue;
+                        };
+                        let s = entry.start as usize;
+                        Some(&orig[s..s + entry.len as usize])
+                    };
+                    (
+                        derived,
+                        entry.hash,
+                        if use_canon { entry.canonical } else { u32::MAX },
+                        u64::from(entry.orig_byte_len),
+                        u64::from(entry.orig_char_len),
+                    )
+                } else {
+                    let (first_orig, derived, hash) = if let Some((p_code, p_orig, p_derived)) =
+                        pending_next.take()
                         && p_code == first_code
                     {
                         (p_orig, p_derived, hasher.hash_bytes(p_derived))
@@ -3281,27 +3494,37 @@ impl DictGroupAccumulator {
                             run_start += 1;
                             continue;
                         };
-                        let (derived, hash) = if let Some(ref cdict) = cached {
-                            let entry = cdict.entries[first_code as usize];
-                            if entry.start == CACHED_PREFIX_DELIM_UNMAPPED {
-                                let (out, _) = extract_prefix_delim_bytes(orig, pattern, true);
-                                (out, hasher.hash_bytes(out))
-                            } else {
-                                let s = entry.start as usize;
-                                let e = s + entry.len as usize;
-                                (&orig[s..e], entry.hash)
-                            }
-                        } else {
-                            let (out, _) =
-                                extract_prefix_delim_bytes(orig, pattern, check_tail_newline);
-                            (out, hasher.hash_bytes(out))
-                        };
-                        (orig, derived, hash)
+                        let (out, _) = extract_prefix_delim_bytes(
+                            orig,
+                            pattern,
+                            check_tail_newline || cached.is_some(),
+                        );
+                        (orig, out, hasher.hash_bytes(out))
                     };
+                    let (blen, clen) = if needs_len {
+                        (
+                            if self.has_byte_len_agg {
+                                u64::try_from(first_orig.len()).unwrap_or(u64::MAX)
+                            } else {
+                                0
+                            },
+                            if self.has_char_len_agg {
+                                u64::try_from(utf8_char_len(first_orig)).unwrap_or(u64::MAX)
+                            } else {
+                                0
+                            },
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    (Some(derived), hash, u32::MAX, blen, clen)
+                };
 
                 // Issue hash-table prefetch immediately while coalescing the
                 // rest of this run and subsequent runs in the batch.
-                self.keys.prefetch(first_hash);
+                if first_derived.is_some() {
+                    self.keys.prefetch(first_hash);
+                }
 
                 let first_freq = counter.count_of(first_code);
                 let mut run_count = first_freq;
@@ -3315,18 +3538,14 @@ impl DictGroupAccumulator {
                 let mut run_char_max = 0_u64;
                 if needs_len {
                     if self.has_byte_len_agg {
-                        let blen = u64::try_from(first_orig.len()).unwrap_or(u64::MAX);
-                        run_byte_sum =
-                            run_byte_sum.saturating_add(u128::from(blen) * u128::from(first_freq));
-                        run_byte_min = blen;
-                        run_byte_max = blen;
+                        run_byte_sum = u128::from(first_byte_len) * u128::from(first_freq);
+                        run_byte_min = first_byte_len;
+                        run_byte_max = first_byte_len;
                     }
                     if self.has_char_len_agg {
-                        let clen = u64::try_from(utf8_char_len(first_orig)).unwrap_or(u64::MAX);
-                        run_char_sum =
-                            run_char_sum.saturating_add(u128::from(clen) * u128::from(first_freq));
-                        run_char_min = clen;
-                        run_char_max = clen;
+                        run_char_sum = u128::from(first_char_len) * u128::from(first_freq);
+                        run_char_min = first_char_len;
+                        run_char_max = first_char_len;
                     }
                 }
 
@@ -3341,45 +3560,45 @@ impl DictGroupAccumulator {
                         dict_slice.prefetch_code(chunk_codes[next_idx + PREFETCH_AHEAD]);
                     }
                     let c = chunk_codes[next_idx];
-                    let matched_orig: Option<&[u8]> = if let Some(ref cdict) = cached {
+                    let matched: Option<(u64, u64)> = if let Some(ref cdict) = cached {
                         let entry = cdict.entries[c as usize];
                         if entry.start == CACHED_PREFIX_DELIM_UNMAPPED {
-                            let Some(orig) = dict_slice.get_opt_bytes(c)? else {
-                                break;
-                            };
-                            let (out, _) = extract_prefix_delim_bytes(orig, pattern, true);
-                            if out == first_derived {
-                                Some(orig)
-                            } else {
-                                pending_next = Some((c, orig, out));
-                                None
-                            }
-                        } else if entry.hash != first_hash
-                            || entry.len as usize != first_derived.len()
-                        {
                             None
+                        } else if first_entry.is_some_and(|f| f.canonical == entry.canonical) {
+                            Some((
+                                u64::from(entry.orig_byte_len),
+                                u64::from(entry.orig_char_len),
+                            ))
                         } else {
-                            let Some(orig) = dict_slice.get_opt_bytes(c)? else {
-                                break;
-                            };
-                            let s = entry.start as usize;
-                            let e = s + entry.len as usize;
-                            (&orig[s..e] == first_derived).then_some(orig)
+                            None
                         }
-                    } else {
+                    } else if let Some(first_derived) = first_derived {
                         let Some(orig) = dict_slice.get_opt_bytes(c)? else {
                             break;
                         };
                         let (out, _) =
                             extract_prefix_delim_bytes(orig, pattern, check_tail_newline);
                         if out == first_derived {
-                            Some(orig)
+                            Some((
+                                if needs_len && self.has_byte_len_agg {
+                                    u64::try_from(orig.len()).unwrap_or(u64::MAX)
+                                } else {
+                                    0
+                                },
+                                if needs_len && self.has_char_len_agg {
+                                    u64::try_from(utf8_char_len(orig)).unwrap_or(u64::MAX)
+                                } else {
+                                    0
+                                },
+                            ))
                         } else {
                             pending_next = Some((c, orig, out));
                             None
                         }
+                    } else {
+                        None
                     };
-                    let Some(orig) = matched_orig else {
+                    let Some((blen, clen)) = matched else {
                         break;
                     };
                     let freq = counter.count_of(c);
@@ -3390,14 +3609,12 @@ impl DictGroupAccumulator {
                     }
                     if needs_len {
                         if self.has_byte_len_agg {
-                            let blen = u64::try_from(orig.len()).unwrap_or(u64::MAX);
                             run_byte_sum =
                                 run_byte_sum.saturating_add(u128::from(blen) * u128::from(freq));
                             run_byte_min = run_byte_min.min(blen);
                             run_byte_max = run_byte_max.max(blen);
                         }
                         if self.has_char_len_agg {
-                            let clen = u64::try_from(utf8_char_len(orig)).unwrap_or(u64::MAX);
                             run_char_sum =
                                 run_char_sum.saturating_add(u128::from(clen) * u128::from(freq));
                             run_char_min = run_char_min.min(clen);
@@ -3410,6 +3627,7 @@ impl DictGroupAccumulator {
                 run_batch[batch_len] = PendingDerivedRun {
                     derived: first_derived,
                     hash: first_hash,
+                    canonical: first_canonical,
                     run_count,
                     run_start,
                     next_idx,
@@ -3432,6 +3650,7 @@ impl DictGroupAccumulator {
                         active_dict_slot,
                         is_sorted,
                         cancel,
+                        &mut canon_to_group,
                     )?;
                     batch_len = 0;
                 }
@@ -3443,13 +3662,14 @@ impl DictGroupAccumulator {
                     active_dict_slot,
                     is_sorted,
                     cancel,
+                    &mut canon_to_group,
                 )?;
             }
 
             if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
                 reservation.sync(
                     (*external_bytes)
-                        .saturating_add(valid_touched_bytes)
+                        .saturating_add(local_bytes)
                         .saturating_add(self.allocated_bytes()),
                 )?;
             }
@@ -11990,6 +12210,257 @@ mod tests {
         drop(oom_collector);
         drop(oom_res);
         assert_eq!(tight_pool.reserved(), 0);
+    }
+
+    /// Verifies that many distinct URLs collapsing to few hosts across several
+    /// shuffled dictionaries are keyed by cached canonical derived ids:
+    /// - key-table interns are bounded by unique hosts, not unique URLs,
+    /// - `AVG(LENGTH(referer))`, `COUNT(*)`, `MIN(referer)` and a
+    ///   `COUNT(*) > N` filter match the DataFusion fallback exactly across
+    ///   non-ASCII hosts, empty strings, non-URLs and `NULL`,
+    /// - `pool.reserved() == 0` after success and after a tight-pool rejection.
+    #[test]
+    fn derived_dict_cache_canonical_id_and_cached_orig_lengths_skip_source_refetch() {
+        use std::collections::HashMap;
+
+        use super::{DerivedDictKeyCache, LengthMetric};
+        use crate::oracle::fused::dictionary::DictFlushCtx;
+        use crate::oracle::fused::memory::FusedReservation;
+        use arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray, StringViewArray};
+        use arrow::datatypes::FieldRef;
+        use arrow::record_batch::RecordBatch;
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::functions::regex::regexp_replace;
+        use datafusion::physical_expr::expressions::{Column, Literal};
+        use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+        use datafusion::scalar::ScalarValue;
+
+        const DICTS: usize = 3;
+        const URLS_PER_DICT: usize = 1_500;
+        const HOSTS: usize = 40;
+        const HAVING_FLOOR: i64 = 40;
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut vx_ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+
+        let source_field: FieldRef = Arc::new(Field::new("referer", DataType::Utf8View, true));
+        let regex_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "regexp_replace",
+            regexp_replace(),
+            vec![
+                Arc::new(Column::new("referer", 0)),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                    r"^https?://(?:www\.)?([^/]+)/.*$".to_owned(),
+                )))),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
+            ],
+            Arc::new(Field::new("k", DataType::Utf8View, true)),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+        let aggs = vec![
+            DictGroupAggKind::AvgLengthSameCol {
+                metric: LengthMetric::CharLength,
+            },
+            DictGroupAggKind::CountStar,
+            DictGroupAggKind::MinSameCol {
+                data_type: DataType::Utf8,
+            },
+        ];
+
+        // Deterministic shuffled dictionaries so adjacent codes rarely share a host.
+        let mut dicts: Vec<Vec<Option<String>>> = Vec::new();
+        for d in 0..DICTS {
+            let mut entries: Vec<Option<String>> = Vec::new();
+            for i in 0..URLS_PER_DICT {
+                let h = (i * 7 + d) % HOSTS;
+                let host = if h == 0 {
+                    format!("caf\u{00e9}{d}.example")
+                } else {
+                    format!("host{h}.example.com")
+                };
+                let scheme = if i % 2 == 0 { "http" } else { "https" };
+                let www = if i % 5 == 0 { "www." } else { "" };
+                entries.push(Some(format!("{scheme}://{www}{host}/p/{i}/\u{00fc}?q={d}")));
+            }
+            entries.push(Some(String::new()));
+            entries.push(Some("not-a-url".to_owned()));
+            entries.push(None);
+            let n = entries.len();
+            let mut state = 0x9E37_79B9_u64 + d as u64;
+            for i in (1..n).rev() {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let j = usize::try_from(state >> 33).expect("fits") % (i + 1);
+                entries.swap(i, j);
+            }
+            dicts.push(entries);
+        }
+
+        let shared_cache = Arc::new(DerivedDictKeyCache::new(Arc::clone(&pool)));
+        let mut acc = DictGroupAccumulator::new(&aggs);
+        acc.set_derived_key_cache(Some(Arc::clone(&shared_cache)));
+        let mut acc_res = FusedReservation::new("canon_acc", &pool);
+        let flush_ctx = DictFlushCtx {
+            source_field: &source_field,
+            key_expr: Some(&regex_expr),
+            work_diag: None,
+            cancel: None,
+        };
+
+        let mut flat_rows: Vec<Option<String>> = Vec::new();
+        let mut slices: Vec<(DictValuesSlice, SliceCodeCounter)> = Vec::new();
+        for entries in &dicts {
+            let vbv = VarBinViewArray::from_iter_nullable_str(entries.iter().map(|e| e.as_deref()));
+            let validity = vbv
+                .validity()
+                .and_then(|v| v.execute_mask(vbv.len(), &mut vx_ctx))
+                .expect("mask");
+            let dict_slice = DictValuesSlice::VarBinView {
+                values: vbv,
+                validity,
+            };
+            let mut counter = SliceCodeCounter::default();
+            counter.prepare_for_dict(entries.len());
+            let mut tile_codes: Vec<u32> = Vec::new();
+            for (code, entry) in entries.iter().enumerate() {
+                let freq = 1 + code % 3;
+                for _ in 0..freq {
+                    tile_codes.push(u32::try_from(code).expect("code fits"));
+                    flat_rows.push(entry.clone());
+                }
+            }
+            counter
+                .consume_tile(PrimitiveTile {
+                    values: &tile_codes,
+                    validity: TileValidity::AllValid,
+                })
+                .expect("consume tile");
+            assert!(counter.is_dense());
+            slices.push((dict_slice, counter));
+        }
+
+        for (dict_slice, counter) in &slices {
+            acc.consume_live_codes_with_reservation(
+                dict_slice.clone(),
+                counter,
+                &flush_ctx,
+                Some((&mut acc_res, 0)),
+            )
+            .expect("flush");
+        }
+        assert_eq!(acc.native_derived_flushes(), DICTS);
+        assert_eq!(shared_cache.hit_miss_counts().1, DICTS);
+        let total_urls = DICTS * URLS_PER_DICT;
+        let interns = acc.derived_key_interns();
+        // Per dictionary: `HOSTS` hosts + `""` + `"not-a-url"`; unresolved
+        // duplicates inside one 8-run batch add at most 7 per new group.
+        let unique_groups = DICTS * (HOSTS + 2);
+        assert!(
+            interns <= unique_groups * super::NATIVE_DERIVED_RUN_BATCH,
+            "interns {interns} must be bounded by unique hosts, not {total_urls} URLs"
+        );
+        assert!(
+            interns * 4 < total_urls,
+            "interns {interns} must be far below the {total_urls} distinct URLs"
+        );
+
+        let arrow_arr: ArrayRef = Arc::new(StringViewArray::from(flat_rows));
+        let mut expected_acc = DictGroupAccumulator::new(&aggs);
+        expected_acc
+            .consume_fallback_arrow(&arrow_arr, None, &source_field, Some(&regex_expr), None)
+            .expect("fallback");
+
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("l", DataType::Float64, true),
+            Field::new("c", DataType::Int64, false),
+            Field::new("mn", DataType::Utf8, true),
+        ]));
+        let extract = |batch: &RecordBatch| {
+            let ks = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("k");
+            let ls = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("l");
+            let cs = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("c");
+            let mns = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("mn");
+            let mut map: HashMap<Option<String>, (Option<u64>, i64, Option<String>)> =
+                HashMap::new();
+            for i in 0..batch.num_rows() {
+                let c = cs.value(i);
+                if c <= HAVING_FLOOR {
+                    continue;
+                }
+                map.insert(
+                    (!ks.is_null(i)).then(|| ks.value(i).to_owned()),
+                    (
+                        (!ls.is_null(i)).then(|| ls.value(i).to_bits()),
+                        c,
+                        (!mns.is_null(i)).then(|| mns.value(i).to_owned()),
+                    ),
+                );
+            }
+            map
+        };
+        let emit = |a: &mut DictGroupAccumulator| {
+            a.emit_batch(
+                &out_schema,
+                &DataType::Utf8,
+                AggregateOutputMode::Single,
+                None,
+                None,
+            )
+            .expect("emit")
+        };
+        let got = extract(&emit(&mut acc));
+        let want = extract(&emit(&mut expected_acc));
+        assert!(!want.is_empty());
+        assert_eq!(got, want);
+
+        acc.clear_derived_key_cache();
+        drop(shared_cache);
+        drop(acc);
+        drop(acc_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // The canonical-to-group table is pre-admitted: a tight accumulator
+        // pool rejects it while the (separately sized) cache still builds.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+        let mut tight_acc = DictGroupAccumulator::new(&aggs);
+        tight_acc
+            .set_derived_key_cache(Some(Arc::new(DerivedDictKeyCache::new(Arc::clone(&pool)))));
+        let mut tight_res = FusedReservation::new("canon_tight", &tight_pool);
+        let (dict_slice, counter) = &slices[0];
+        let err = tight_acc
+            .consume_live_codes_with_reservation(
+                dict_slice.clone(),
+                counter,
+                &flush_ctx,
+                Some((&mut tight_res, 0)),
+            )
+            .expect_err("tight pool must reject canonical table admission");
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        tight_acc.clear_derived_key_cache();
+        drop(tight_acc);
+        drop(tight_res);
+        assert_eq!(tight_pool.reserved(), 0);
+        assert_eq!(pool.reserved(), 0);
     }
 
     /// Verifies native zero-copy `REGEXP_REPLACE(referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')`

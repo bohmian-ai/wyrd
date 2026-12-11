@@ -709,11 +709,7 @@ fn pass2_owner_partition_count(
 #[inline]
 #[must_use]
 const fn partition_for_raw_key(raw_key: u64, part_mask: usize) -> usize {
-    if part_mask == 0 {
-        0
-    } else {
-        ((raw_key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 48) as usize & part_mask
-    }
+    ((raw_key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 48) as usize & part_mask
 }
 
 /// Maps a 64-bit key hash to a disjoint owner partition in `0..=part_mask`
@@ -1393,34 +1389,88 @@ impl DupBitset {
     }
 }
 
+/// Fixed-width primitive Pass-1 scalar key (`i64` or `u64`) supporting
+/// canonical 8-byte raw encoding and order-preserving XOR masking for
+/// single-branch [`Pass1TopKFloor`] rejection.
+trait Pass1ScalarKey: Copy + Ord {
+    /// Converts `self` to its canonical 8-byte raw `u64` representation.
+    fn to_raw_u64(self) -> u64;
+
+    /// Returns the XOR mask that maps `self.to_raw_u64()` to an unsigned
+    /// ascending order key (`0` = best, `u64::MAX` = worst) for `descending`.
+    fn order_flip_mask(descending: bool) -> u64;
+}
+
+impl Pass1ScalarKey for i64 {
+    #[inline]
+    fn to_raw_u64(self) -> u64 {
+        self.cast_unsigned()
+    }
+
+    #[inline]
+    fn order_flip_mask(descending: bool) -> u64 {
+        const SIGN_BIT: u64 = 1_u64 << 63;
+        if descending {
+            SIGN_BIT ^ u64::MAX
+        } else {
+            SIGN_BIT
+        }
+    }
+}
+
+impl Pass1ScalarKey for u64 {
+    #[inline]
+    fn to_raw_u64(self) -> u64 {
+        self
+    }
+
+    #[inline]
+    fn order_flip_mask(descending: bool) -> u64 {
+        if descending { u64::MAX } else { 0 }
+    }
+}
+
 /// Bounded per-worker (and global) top-`K` distinct scalar key tracker used as
 /// the Pass-1 singleton floor.
 ///
 /// Stores retained keys in a contiguous sorted [`Vec<T>`] (ascending for
 /// `Asc`/`Unspecified`, descending for `Desc`) so exact heap capacity is
 /// `keys.capacity() * size_of::<T>()` with zero hidden node allocations. Once
-/// full (`keys.len() == limit`), [`Self::should_consider`] compares against the
-/// cached worst key `threshold`, keeping hot-path overhead to one
-/// predicted-not-taken integer comparison per run.
-struct Pass1TopKFloor<T: Copy + Ord> {
+/// full (`keys.len() == limit`), [`Self::should_consider_raw`] XORs the raw key
+/// with [`Self::flip_mask`] and compares against the cached unsigned worst key
+/// [`Self::fast_threshold`] in a single predicted-not-taken branch per run.
+struct Pass1TopKFloor<T: Pass1ScalarKey> {
     /// Maximum number of distinct candidate keys retained (`limit + offset`).
     limit: usize,
     /// `true` when keeping the `limit` largest keys (`SecondaryScalarOrder::Desc`).
     descending: bool,
-    /// Cached worst key currently retained once `keys.len() == limit`.
-    threshold: Option<T>,
+    /// Precomputed XOR mask mapping `val.to_raw_u64()` into ascending unsigned
+    /// order (`0` = best, `u64::MAX` = worst) so [`Self::should_consider_raw`]
+    /// avoids branching on [`Self::descending`].
+    flip_mask: u64,
+    /// Cached order-mapped worst key currently retained once `keys.len() == limit`
+    /// (`u64::MAX` while open; `0` when `limit == 0`).
+    fast_threshold: u64,
+    /// `true` while `limit > 0 && keys.len() < limit` so even the maximum
+    /// order-mapped key (`u64::MAX`) enters before the floor fills; `false`
+    /// once full or when `limit == 0`.
+    open: bool,
     /// Contiguous sorted distinct candidate keys (`keys.len() <= limit`).
     keys: Vec<T>,
 }
 
-impl<T: Copy + Ord> Pass1TopKFloor<T> {
+impl<T: Pass1ScalarKey> Pass1TopKFloor<T> {
     /// Creates an empty top-`limit` distinct scalar key floor for `order`.
     #[must_use]
     fn new(limit: usize, order: SecondaryScalarOrder) -> Self {
+        let descending = matches!(order, SecondaryScalarOrder::Desc { .. });
+        let open = limit > 0;
         Self {
             limit,
-            descending: matches!(order, SecondaryScalarOrder::Desc { .. }),
-            threshold: None,
+            descending,
+            flip_mask: T::order_flip_mask(descending),
+            fast_threshold: if open { u64::MAX } else { 0 },
+            open,
             keys: Vec::new(),
         }
     }
@@ -1429,10 +1479,14 @@ impl<T: Copy + Ord> Pass1TopKFloor<T> {
     /// `initial_cap.min(limit)` elements (caller must pre-admit the capacity).
     #[must_use]
     fn with_capacity(limit: usize, initial_cap: usize, order: SecondaryScalarOrder) -> Self {
+        let descending = matches!(order, SecondaryScalarOrder::Desc { .. });
+        let open = limit > 0;
         Self {
             limit,
-            descending: matches!(order, SecondaryScalarOrder::Desc { .. }),
-            threshold: None,
+            descending,
+            flip_mask: T::order_flip_mask(descending),
+            fast_threshold: if open { u64::MAX } else { 0 },
+            open,
             keys: Vec::with_capacity(initial_cap.min(limit)),
         }
     }
@@ -1451,23 +1505,32 @@ impl<T: Copy + Ord> Pass1TopKFloor<T> {
         self.keys.capacity().saturating_mul(size_of::<T>())
     }
 
+    /// Fast hot-path predicate returning `true` only when the raw 8-byte key
+    /// `raw` might enter the top-`limit` distinct set, using a single branch
+    /// against the cached order-mapped threshold.
+    #[inline]
+    #[must_use]
+    fn should_consider_raw(&self, raw: u64) -> bool {
+        let ordered = raw ^ self.flip_mask;
+        (ordered < self.fast_threshold) | self.open
+    }
+
     /// Fast hot-path predicate returning `true` only when `val` might enter
     /// the top-`limit` distinct set.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     fn should_consider(&self, val: T) -> bool {
-        if self.limit == 0 {
-            return false;
-        }
-        match self.threshold {
-            None => true,
-            Some(worst) => {
-                if self.descending {
-                    val > worst
-                } else {
-                    val < worst
-                }
-            }
+        self.should_consider_raw(val.to_raw_u64())
+    }
+
+    /// Refreshes [`Self::fast_threshold`] and clears [`Self::open`] once
+    /// [`Self::keys`] reaches [`Self::limit`].
+    #[inline]
+    fn refresh_fast_threshold(&mut self) {
+        if let Some(&worst) = self.keys.last() {
+            self.fast_threshold = worst.to_raw_u64() ^ self.flip_mask;
+            self.open = false;
         }
     }
 
@@ -1493,12 +1556,12 @@ impl<T: Copy + Ord> Pass1TopKFloor<T> {
         if self.keys.len() < self.limit {
             self.keys.insert(pos, val);
             if self.keys.len() == self.limit {
-                self.threshold = self.keys.last().copied();
+                self.refresh_fast_threshold();
             }
         } else if pos < self.limit {
             let _ = self.keys.pop();
             self.keys.insert(pos, val);
-            self.threshold = self.keys.last().copied();
+            self.refresh_fast_threshold();
         }
     }
 
@@ -1545,12 +1608,12 @@ impl<T: Copy + Ord> Pass1TopKFloor<T> {
                 self.keys.insert(pos, val);
             }
             if self.keys.len() == self.limit {
-                self.threshold = self.keys.last().copied();
+                self.refresh_fast_threshold();
             }
         } else if pos < self.limit {
             let _ = self.keys.pop();
             self.keys.insert(pos, val);
-            self.threshold = self.keys.last().copied();
+            self.refresh_fast_threshold();
         }
         Ok(())
     }
@@ -1561,22 +1624,56 @@ impl<T: Copy + Ord> Pass1TopKFloor<T> {
     }
 }
 
-/// Fixed number of 8-byte raw keys per [`oracle_region_depot`]-backed Pass-1
-/// scatter block (`512 * 8 = 4 KiB`, matching `REGION_MIN`).
-const PASS1_SCATTER_BLOCK_ELEMS: usize = 512;
+/// Number of 8-byte raw keys per [`oracle_region_depot`]-backed Pass-1 scatter
+/// block when `num_partitions <= 128` (`4_096 * 8 = 32 KiB`, exact
+/// [`RegionDepot`] power-of-two class, capping active tail residency at `4 MiB`
+/// per worker).
+const PASS1_SCATTER_BLOCK_ELEMS_SMALL_PARTS: usize = 4_096;
+
+/// Number of 8-byte raw keys per [`oracle_region_depot`]-backed Pass-1 scatter
+/// block when `128 < num_partitions <= 512` (`2_048 * 8 = 16 KiB`, exact
+/// [`RegionDepot`] power-of-two class, capping active tail residency at `8 MiB`
+/// per worker).
+const PASS1_SCATTER_BLOCK_ELEMS_MEDIUM_PARTS: usize = 2_048;
+
+/// Number of 8-byte raw keys per [`oracle_region_depot`]-backed Pass-1 scatter
+/// block when `num_partitions > 512` (`1_024 * 8 = 8 KiB`, exact
+/// [`RegionDepot`] power-of-two class, capping active tail residency at `16 MiB`
+/// per worker at 2,048 partitions).
+const PASS1_SCATTER_BLOCK_ELEMS_LARGE_PARTS: usize = 1_024;
+
+/// Selects the power-of-two [`oracle_region_depot`] block length (in `u64`
+/// elements) for [`Pass1PrimScatter`] from `num_partitions`.
+///
+/// Every returned element count maps to an exact power-of-two [`RegionDepot`]
+/// size class (`32 KiB` for `<= 128` partitions, `16 KiB` for `<= 512`
+/// partitions, `8 KiB` for `> 512` partitions), reducing block-allocation and
+/// depot-lock turnover while keeping per-worker tail residency bounded.
+#[inline]
+#[must_use]
+const fn pass1_scatter_block_elems(num_partitions: usize) -> usize {
+    if num_partitions <= 128 {
+        PASS1_SCATTER_BLOCK_ELEMS_SMALL_PARTS
+    } else if num_partitions <= 512 {
+        PASS1_SCATTER_BLOCK_ELEMS_MEDIUM_PARTS
+    } else {
+        PASS1_SCATTER_BLOCK_ELEMS_LARGE_PARTS
+    }
+}
 
 /// One radix partition's fixed-size block chain inside [`Pass1PrimScatter`].
 ///
 /// Keys append directly into [`Self::cur`] with zero reallocation until it
-/// fills to [`PASS1_SCATTER_BLOCK_ELEMS`] (`4 KiB`), at which point the filled
-/// block moves into [`Self::full`] and a fresh `4 KiB` resident block is leased
+/// fills to the scatter's adaptive [`pass1_scatter_block_elems`] capacity
+/// (`32 KiB`, `16 KiB`, or `8 KiB`), at which point the filled block moves into
+/// [`Self::full`] and a fresh resident block of the same size class is leased
 /// from [`oracle_region_depot`]. Dropping returns any remaining blocks back to
 /// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`] call.
 #[derive(Default)]
 struct Pass1PrimShard {
-    /// Active tail block currently accepting `push` calls (capacity `0` or `512`).
+    /// Active tail block currently accepting writes (capacity `0` or `block_elems`).
     cur: Vec<u64>,
-    /// Completed `4 KiB` blocks previously filled for this partition.
+    /// Completed depot-sized blocks previously filled for this partition.
     full: Vec<Vec<u64>>,
 }
 
@@ -1626,7 +1723,7 @@ impl Pass1PrimShard {
 }
 
 impl Drop for Pass1PrimShard {
-    /// Returns the active tail block and all retired `4 KiB` blocks back to
+    /// Returns the active tail block and all retired blocks back to
     /// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`]
     /// call on drop.
     ///
@@ -1649,16 +1746,19 @@ impl Drop for Pass1PrimShard {
 ///
 /// Workers collapse consecutive identical scalar runs in a register and emit
 /// the raw 8-byte `u64` key ONCE for `run_len == 1` or TWICE for
-/// `run_len >= 2` directly into L2-sized radix partitions backed by fixed-size
-/// `4 KiB` [`oracle_region_depot`] blocks (zero geometric doubling/copying,
-/// zero hash vector, zero duplicate bitmap, zero worker hash table), while
-/// maintaining a bounded [`Pass1TopKFloor<T>`] for tie-break-safe singleton
-/// admission.
-struct Pass1PrimScatter<T: Copy + Ord> {
+/// `run_len >= 2` directly into L2-sized radix partitions backed by
+/// partition-count-adaptive [`oracle_region_depot`] blocks (`32 KiB`, `16 KiB`,
+/// or `8 KiB`; zero geometric doubling/copying, zero hash vector, zero
+/// duplicate bitmap, zero worker hash table), while maintaining a bounded
+/// [`Pass1TopKFloor<T>`] for tie-break-safe singleton admission.
+struct Pass1PrimScatter<T: Pass1ScalarKey> {
     /// Per-partition fixed-size block chains (`shards.len() == num_partitions`).
     /// Declared before [`Self::reservation`] so on early drop all leased blocks
     /// are returned to [`oracle_region_depot`] while the reservation is still live.
     shards: Vec<Pass1PrimShard>,
+    /// Partition-count-adaptive [`RegionDepot`] block length in `u64` elements
+    /// (`4_096`, `2_048`, or `1_024`).
+    block_elems: usize,
     /// Sum of `block.capacity()` (in `u64` elements) across all live blocks in
     /// [`Self::shards`].
     total_block_cap: usize,
@@ -1674,8 +1774,9 @@ struct Pass1PrimScatter<T: Copy + Ord> {
     reservation: FusedReservation,
 }
 
-impl<T: Copy + Ord> Pass1PrimScatter<T> {
-    /// Creates an empty bare scatter state with `num_partitions` radix shards,
+impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
+    /// Creates an empty bare scatter state with `num_partitions` radix shards
+    /// and partition-count-adaptive [`oracle_region_depot`] block sizing,
     /// pre-admitting the outer shard header vector against `pool`.
     ///
     /// # Errors
@@ -1689,6 +1790,7 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
         pool: &Arc<dyn MemoryPool>,
     ) -> DataFusionResult<Self> {
         let p = num_partitions.max(1);
+        let block_elems = pass1_scatter_block_elems(p);
         let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_scatter", pool);
         let header_bytes = p.saturating_mul(size_of::<Pass1PrimShard>());
         reservation.sync_exact(header_bytes)?;
@@ -1696,6 +1798,7 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
         shards.resize_with(p, Pass1PrimShard::default);
         Ok(Self {
             shards,
+            block_elems,
             total_block_cap: 0,
             total_full_spine_cap: 0,
             part_mask: p - 1,
@@ -1742,9 +1845,9 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
     }
 
     /// Records one collapsed scalar run `(val, raw, is_dup)`, updating the
-    /// bounded top-`K` floor when `val` beats its threshold and appending `raw`
-    /// once (`is_dup == false`) or twice (`is_dup == true`) into its radix
-    /// partition.
+    /// bounded top-`K` floor when `val` beats its cached threshold and
+    /// appending `raw` once (`is_dup == false`) or twice (`is_dup == true`)
+    /// into its radix partition via a single-branch inline fast path.
     ///
     /// # Errors
     ///
@@ -1752,24 +1855,18 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
     /// or growing the floor exceeds the memory pool.
     #[inline]
     fn record_run(&mut self, val: T, raw: u64, is_dup: bool) -> DataFusionResult<()> {
-        if self.floor.should_consider(val) {
+        if self.floor.should_consider_raw(raw) {
             self.insert_floor(val)?;
         }
         let part = partition_for_raw_key(raw, self.part_mask);
-        let needed = 1 + usize::from(is_dup);
+        let need = 1 + usize::from(is_dup);
         let cur = &mut self.shards[part].cur;
-        if cur.capacity() - cur.len() >= needed {
-            cur.push(raw);
-            if is_dup {
-                cur.push(raw);
-            }
+        if cur.len() + need <= cur.capacity() {
+            let pair = [raw, raw];
+            cur.extend_from_slice(&pair[..need]);
             return Ok(());
         }
-        self.push_raw(part, raw)?;
-        if is_dup {
-            self.push_raw(part, raw)?;
-        }
-        Ok(())
+        self.rollover_and_record_run(part, raw, is_dup)
     }
 
     /// Pre-admits floor growth and inserts `val` into [`Self::floor`].
@@ -1779,42 +1876,57 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
     /// Returns [`DataFusionError::ResourcesExhausted`] if growing [`Self::floor`]
     /// exceeds the memory pool.
     #[cold]
+    #[inline(never)]
     fn insert_floor(&mut self, val: T) -> DataFusionResult<()> {
         let base_bytes = self.shards_bytes();
         self.floor
             .try_insert(val, &mut self.reservation, base_bytes)
     }
 
-    /// Appends one raw 8-byte key to radix shard `part`, taking the cold
-    /// pre-admitted block-lease path only when the current `4 KiB` block is
-    /// unallocated or full (`512` keys).
+    /// Cold rollover path when `shards[part].cur` lacks room for `1 + is_dup`
+    /// raw keys: fills any remaining single tail slot so every retired block is
+    /// completely full, leases a fresh [`Self::block_elems`] block from
+    /// [`oracle_region_depot`], and writes the remaining key(s).
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if leasing a new block
-    /// for `shards[part]` exceeds the memory pool.
-    #[inline]
-    fn push_raw(&mut self, part: usize, raw: u64) -> DataFusionResult<()> {
+    /// or growing `shards[part].full` exceeds the memory pool.
+    #[cold]
+    #[inline(never)]
+    fn rollover_and_record_run(
+        &mut self,
+        part: usize,
+        raw: u64,
+        is_dup: bool,
+    ) -> DataFusionResult<()> {
         let cur = &mut self.shards[part].cur;
         if cur.len() < cur.capacity() {
             cur.push(raw);
-            return Ok(());
+            return self.alloc_block_and_push(part, raw);
         }
-        self.alloc_block_and_push(part, raw)
+        self.alloc_block_and_push(part, raw)?;
+        if is_dup {
+            self.shards[part].cur.push(raw);
+        }
+        Ok(())
     }
 
-    /// Pre-admits one `4 KiB` [`oracle_region_depot`] block (plus any outer
-    /// `full` block-list spine growth), retires the filled `cur` block without
-    /// copying its elements, leases a fresh `4 KiB` block, pushes `raw`, and
-    /// reconciles exact live bytes.
+    /// Pre-admits one [`Self::block_elems`]-element [`oracle_region_depot`]
+    /// block (plus any outer `full` block-list spine growth), retires the
+    /// filled `cur` block without copying its elements, leases a fresh block of
+    /// the same power-of-two class, pushes `raw`, and reconciles exact live
+    /// bytes.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
     /// refuses the projected block or block-list spine growth.
     #[cold]
+    #[inline(never)]
     fn alloc_block_and_push(&mut self, part: usize, raw: u64) -> DataFusionResult<()> {
-        let block_bytes = RegionDepot::pooled_vec_capacity_bytes::<u64>(PASS1_SCATTER_BLOCK_ELEMS);
+        let block_elems = self.block_elems;
+        let block_bytes = RegionDepot::pooled_vec_capacity_bytes::<u64>(block_elems);
         let cur_non_empty = !self.shards[part].cur.is_empty();
         let old_full_cap = self.shards[part].full.capacity();
         let need_full_grow = cur_non_empty && self.shards[part].full.len() == old_full_cap;
@@ -1850,7 +1962,7 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
                 .saturating_add(actual_full_cap);
         }
 
-        let mut next_block = oracle_region_depot().take_vec::<u64>(PASS1_SCATTER_BLOCK_ELEMS);
+        let mut next_block = oracle_region_depot().take_vec::<u64>(block_elems);
         let next_cap = next_block.capacity();
         next_block.push(raw);
 
@@ -1883,7 +1995,7 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
 /// One L2-sized radix partition's scattered raw 8-byte key chunks collected
 /// across all Pass-1 scan workers (plus any injected global floor keys).
 ///
-/// Dropping returns any remaining depot-sized `4 KiB` blocks back to
+/// Dropping returns any remaining depot-sized scatter blocks back to
 /// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`] call.
 #[derive(Default)]
 struct Pass1PrimBucket {
@@ -1894,7 +2006,7 @@ struct Pass1PrimBucket {
 }
 
 impl Drop for Pass1PrimBucket {
-    /// Returns any remaining depot-sized `4 KiB` blocks in [`Self::chunks`]
+    /// Returns any remaining depot-sized scatter blocks in [`Self::chunks`]
     /// back to [`oracle_region_depot`] via a single batched
     /// [`RegionDepot::put_vecs`] call on drop (smaller non-depot floor chunks
     /// are dropped normally outside the depot lock).
@@ -3030,7 +3142,7 @@ struct Pass1MergeShared {
 ///
 /// Returns [`DataFusionError`] on cancellation, memory exhaustion, or task
 /// failure.
-async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
+async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
     scatters: Vec<Pass1PrimScatter<T>>,
     num_partitions: usize,
     admission_spec: TwoPassAdmissionSpec,
@@ -11499,11 +11611,11 @@ mod tests {
         );
         assert_eq!(p1_pool.reserved(), 0);
 
-        // 2. Tight Pass-2 pool (32 KiB): Pass 1 (19,456 B `PrimitiveTileScratch<i64>`
-        //    + 4 KiB scatter block + 1-key table, then scratch drops before Pass 2)
-        //    completes (`admitted_keys > 0`), Pass 2 OOMs after live allocations
-        //    and settles to 0.
-        let p2_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024));
+        // 2. Tight Pass-2 pool (60 KiB): Pass 1 (19,456 B `PrimitiveTileScratch<i64>`
+        //    + 32 KiB adaptive scatter block + 1-key table, then scratch drops before
+        //    Pass 2) completes (`admitted_keys > 0`), Pass 2 OOMs after live
+        //    allocations and settles to 0.
+        let p2_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(60 * 1024));
         let p2_grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
         bind_plan_attempt_context(
             fused_p2.as_ref(),
@@ -11522,7 +11634,7 @@ mod tests {
         ));
         assert!(
             plan_metric_sum(fused_p2.as_ref(), TWO_PASS_ADMITTED_KEYS_METRIC) > 0,
-            "12 KiB pool must complete Pass 1 (`admitted_keys > 0`) and fail inside Pass 2"
+            "60 KiB pool must complete Pass 1 (`admitted_keys > 0`) and fail inside Pass 2"
         );
         assert_eq!(p2_pool.reserved(), 0);
     }
@@ -15865,11 +15977,11 @@ mod tests {
     ///    files into 8 contiguous byte-range slices each (and with 4 files / 16
     ///    workers splits all 4 files into 4 slices each), with exact
     ///    `FusedReservation` pre-admission and zero leaks.
-    /// 2. [`Pass1PrimScatter`] chains fixed-size `4 KiB` (`512` `u64`) blocks
-    ///    from [`oracle_region_depot`] with zero geometric reallocation,
-    ///    returns blocks to the depot during merge and drop, matches DataFusion
-    ///    SQL parity end-to-end across tail-split files, and settles
-    ///    `pool.reserved() == 0` on both success and OOM.
+    /// 2. [`Pass1PrimScatter`] chains partition-count-adaptive [`oracle_region_depot`]
+    ///    blocks (`32 KiB` for `<= 128` partitions) with zero geometric
+    ///    reallocation, returns blocks to the depot during merge and drop,
+    ///    matches DataFusion SQL parity end-to-end across tail-split files, and
+    ///    settles `pool.reserved() == 0` on both success and OOM.
     ///
     /// # Panics
     ///
@@ -16091,7 +16203,12 @@ mod tests {
         drop(res_small);
         assert_eq!(pool_small.reserved(), 0);
 
-        // --- Part B: Pass1PrimScatter fixed-size 4 KiB RegionDepot blocks ---
+        // --- Part B: Pass1PrimScatter adaptive RegionDepot blocks ---
+        let expected_block_elems = pass1_scatter_block_elems(4);
+        assert_eq!(
+            expected_block_elems, PASS1_SCATTER_BLOCK_ELEMS_SMALL_PARTS,
+            "4 partitions must select 32 KiB (4,096 u64) blocks"
+        );
         let scatter_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
         let mut scatter = Pass1PrimScatter::<i64>::try_new(
             4,
@@ -16100,7 +16217,7 @@ mod tests {
             &scatter_pool,
         )
         .expect("scatter init");
-        for k in 0..6_000_i64 {
+        for k in 0..24_000_i64 {
             let is_dup = k < 10;
             scatter
                 .record_run(k, k.cast_unsigned(), is_dup)
@@ -16112,31 +16229,31 @@ mod tests {
             .shards
             .iter()
             .position(|s| !s.full.is_empty())
-            .expect("6,000 keys across 4 partitions must chain multiple 4 KiB blocks");
+            .expect("24,000 keys across 4 partitions must chain multiple 32 KiB blocks");
         let first_block_ptr = scatter.shards[first_chained_part].full[0].as_ptr();
         for shard in &scatter.shards {
             for block in &shard.full {
                 assert_eq!(
                     block.capacity(),
-                    PASS1_SCATTER_BLOCK_ELEMS,
-                    "every retired block must be fixed 4 KiB (512 u64s)"
+                    expected_block_elems,
+                    "every retired block must be fixed 32 KiB (4,096 u64s) for 4 partitions"
                 );
                 assert_eq!(
                     block.len(),
-                    PASS1_SCATTER_BLOCK_ELEMS,
+                    expected_block_elems,
                     "retired blocks must be completely filled before chaining"
                 );
             }
             if !shard.cur.is_empty() {
                 assert_eq!(
                     shard.cur.capacity(),
-                    PASS1_SCATTER_BLOCK_ELEMS,
-                    "active tail block must be fixed 4 KiB (512 u64s)"
+                    expected_block_elems,
+                    "active tail block must be fixed 32 KiB (4,096 u64s) for 4 partitions"
                 );
             }
         }
-        // Push 2,000 more keys; already-chained block pointer must never move (zero realloc/copy).
-        for k in 6_000..8_000_i64 {
+        // Push 4,000 more keys; already-chained block pointer must never move (zero realloc/copy).
+        for k in 24_000..28_000_i64 {
             scatter
                 .record_run(k, k.cast_unsigned(), false)
                 .expect("record extra run");
@@ -16144,7 +16261,7 @@ mod tests {
         assert_eq!(
             scatter.shards[first_chained_part].full[0].as_ptr(),
             first_block_ptr,
-            "retired 4 KiB block must never be reallocated or copied on further pushes"
+            "retired block must never be reallocated or copied on further pushes"
         );
 
         let admission_spec = TwoPassAdmissionSpec::try_new(TwoPassEligibilityInput {
@@ -16190,14 +16307,13 @@ mod tests {
             "scatter pool must settle to 0 after finalize + drop"
         );
         assert!(
-            oracle_region_depot().parked_bytes() >= PASS1_SCATTER_BLOCK_ELEMS * size_of::<u64>(),
-            "merge workers must return consumed 4 KiB blocks to oracle_region_depot"
+            oracle_region_depot().parked_bytes() >= expected_block_elems * size_of::<u64>(),
+            "merge workers must return consumed adaptive blocks to oracle_region_depot"
         );
 
         // OOM path: tight pool refuses block lease before allocation and settles to 0 on drop.
-        let oom_limit = 4 * size_of::<Pass1PrimShard>()
-            + 2 * PASS1_SCATTER_BLOCK_ELEMS * size_of::<u64>()
-            + 128;
+        let oom_limit =
+            4 * size_of::<Pass1PrimShard>() + 2 * expected_block_elems * size_of::<u64>() + 128;
         let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(oom_limit));
         let mut oom_scatter = Pass1PrimScatter::<i64>::try_new(
             4,
@@ -16497,5 +16613,453 @@ mod tests {
         drop(split_sched);
         drop(split_res);
         assert_eq!(split_pool.reserved(), 0);
+    }
+
+    /// Verifies partition-count-adaptive [`RegionDepot`] block sizing and
+    /// tightened [`Pass1PrimScatter::record_run`] / [`Pass1TopKFloor`] behavior
+    /// at realistic scale:
+    /// 1. Selects exact power-of-two [`RegionDepot`] classes across
+    ///    `num_partitions` in `{64, 256, 1024, 2048}` (`32 KiB`, `16 KiB`,
+    ///    `8 KiB`, `8 KiB`) and allocates strictly fewer blocks than fixed
+    ///    `4 KiB` (`512`-element) blocks while retiring only completely filled
+    ///    blocks (including duplicate runs straddling the last tail slot).
+    /// 2. Preserves single-branch [`Pass1TopKFloor`] threshold exactness on
+    ///    extreme `i64`/`u64` boundaries (`MIN`, `MAX`, `limit == 0`, Asc/Desc)
+    ///    and duplicate/singleton tie-break admission parity.
+    /// 3. Matches DataFusion SQL parity end-to-end across both Asc and Desc
+    ///    secondary orders with duplicates, singleton floor ties, and `NULL`s.
+    /// 4. Refuses tight-pool OOM before allocation and settles
+    ///    `pool.reserved() == 0` on drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if adaptive block sizing, turnover reduction, boundary-straddle
+    /// rollover, floor threshold exactness, SQL parity, OOM rejection, or
+    /// zero-reservation settlement assertions fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pass1_prim_scatter_adaptive_block_sizing_reduces_turnover_and_preserves_parity() {
+        use crate::oracle::fused::admission::{
+            DomainCoverage, ExpressionFallibility, HavingClause, PrimaryOrderKind,
+            ScalarKeyMembership, TwoPassEligibilityInput,
+        };
+        use crate::oracle::fused::spec::AggregateOutputMode;
+
+        const FIXED_4K_ELEMS: usize = 512;
+
+        // 1. Adaptive block sizing and turnover reduction across {64, 256, 1024, 2048}.
+        for (num_partitions, expected_elems, runs_per_part) in [
+            (64_usize, 4_096_usize, 6_000_usize),
+            (256_usize, 2_048_usize, 3_000_usize),
+            (1_024_usize, 1_024_usize, 1_500_usize),
+            (2_048_usize, 1_024_usize, 1_200_usize),
+        ] {
+            assert_eq!(
+                pass1_scatter_block_elems(num_partitions),
+                expected_elems,
+                "num_partitions={num_partitions} must select {expected_elems} u64s/block"
+            );
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+            let mut scatter = Pass1PrimScatter::<i64>::try_new(
+                num_partitions,
+                16,
+                SecondaryScalarOrder::Asc { nulls_first: false },
+                &pool,
+            )
+            .expect("scatter init");
+            assert_eq!(scatter.block_elems, expected_elems);
+
+            let total_runs = num_partitions * runs_per_part;
+            for idx in 0..total_runs {
+                let k = i64::try_from(idx).expect("fits") - 5_000;
+                let is_dup = idx < 12;
+                scatter
+                    .record_run(k, k.cast_unsigned(), is_dup)
+                    .expect("record run");
+            }
+
+            let mut actual_blocks = 0usize;
+            let mut fixed_4k_blocks = 0usize;
+            let mut retired_blocks = 0usize;
+            for shard in &scatter.shards {
+                for block in &shard.full {
+                    assert_eq!(
+                        block.capacity(),
+                        expected_elems,
+                        "retired block capacity mismatch for num_partitions={num_partitions}"
+                    );
+                    assert_eq!(
+                        block.len(),
+                        expected_elems,
+                        "retired block must be completely filled for num_partitions={num_partitions}"
+                    );
+                    retired_blocks += 1;
+                }
+                if !shard.cur.is_empty() {
+                    assert_eq!(
+                        shard.cur.capacity(),
+                        expected_elems,
+                        "active tail block capacity mismatch for num_partitions={num_partitions}"
+                    );
+                }
+                actual_blocks += shard.full.len() + usize::from(shard.cur.capacity() > 0);
+                fixed_4k_blocks += shard.total_len().div_ceil(FIXED_4K_ELEMS);
+            }
+            assert!(
+                retired_blocks > 0,
+                "realistic scatter workload for num_partitions={num_partitions} must retire blocks"
+            );
+            assert!(
+                actual_blocks < fixed_4k_blocks,
+                "adaptive blocks ({actual_blocks}) must allocate strictly fewer blocks than fixed 4 KiB ({fixed_4k_blocks}) for num_partitions={num_partitions}"
+            );
+
+            let admission_spec = TwoPassAdmissionSpec::try_new(TwoPassEligibilityInput {
+                output_mode: AggregateOutputMode::Single,
+                domain_coverage: DomainCoverage::Complete,
+                total_selected_files: 1,
+                total_selected_partitions: 1,
+                scalar_key_membership: ScalarKeyMembership::InFinalGroupKey,
+                primary_order: PrimaryOrderKind::CountStarDesc,
+                secondary_scalar_order: Some(SecondaryScalarOrder::Asc { nulls_first: false }),
+                having_clause: HavingClause::Absent,
+                expression_fallibility: ExpressionFallibility::Infallible,
+                limit: 16,
+                offset: 0,
+            })
+            .expect("spec");
+            let admit_set = finalize_pass1_prim_scatter(
+                vec![scatter],
+                num_partitions,
+                admission_spec,
+                4,
+                &pool,
+                None,
+                i64::cast_unsigned,
+            )
+            .await
+            .expect("finalize");
+            // Keys -5000..-4988 are duplicated (12 keys) and -5000..-4984 are the top-16 Asc floor.
+            for idx in 0..16_usize {
+                let k = i64::try_from(idx).expect("fits") - 5_000;
+                assert!(
+                    admit_set.is_admitted(k.cast_unsigned()),
+                    "duplicate/floor key {k} must be admitted for num_partitions={num_partitions}"
+                );
+            }
+            assert_eq!(
+                admit_set.admitted_key_count(),
+                16,
+                "exact 16 admitted keys (12 dup + 4 singleton floor ties) for num_partitions={num_partitions}"
+            );
+            drop(admit_set);
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "pool must settle to 0 for num_partitions={num_partitions}"
+            );
+        }
+
+        // 2. Duplicate run straddling the exact `block_elems - 1` boundary fills retired block completely.
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+            let mut scatter = Pass1PrimScatter::<u64>::try_new(
+                1,
+                4,
+                SecondaryScalarOrder::Desc { nulls_first: false },
+                &pool,
+            )
+            .expect("single-shard scatter");
+            let block_elems = scatter.block_elems;
+            for k in 0..(block_elems - 1) as u64 {
+                scatter.record_run(k, k, false).expect("fill to cap - 1");
+            }
+            let straddle_key = u64::MAX;
+            scatter
+                .record_run(straddle_key, straddle_key, true)
+                .expect("straddling duplicate run");
+            assert_eq!(scatter.shards[0].full.len(), 1);
+            assert_eq!(scatter.shards[0].full[0].len(), block_elems);
+            assert_eq!(
+                scatter.shards[0].full[0][block_elems - 1],
+                straddle_key,
+                "first copy of straddling duplicate must fill last slot of retired block"
+            );
+            assert_eq!(scatter.shards[0].cur.as_slice(), &[straddle_key]);
+            assert_eq!(scatter.shards[0].total_len(), block_elems + 1);
+
+            let admission_spec = TwoPassAdmissionSpec::try_new(TwoPassEligibilityInput {
+                output_mode: AggregateOutputMode::Single,
+                domain_coverage: DomainCoverage::Complete,
+                total_selected_files: 1,
+                total_selected_partitions: 1,
+                scalar_key_membership: ScalarKeyMembership::InFinalGroupKey,
+                primary_order: PrimaryOrderKind::CountStarDesc,
+                secondary_scalar_order: Some(SecondaryScalarOrder::Desc { nulls_first: false }),
+                having_clause: HavingClause::Absent,
+                expression_fallibility: ExpressionFallibility::Infallible,
+                limit: 4,
+                offset: 0,
+            })
+            .expect("spec");
+            let admit_set = finalize_pass1_prim_scatter(
+                vec![scatter],
+                1,
+                admission_spec,
+                2,
+                &pool,
+                None,
+                |v| v,
+            )
+            .await
+            .expect("finalize u64");
+            assert!(admit_set.is_admitted(u64::MAX));
+            assert!(admit_set.is_admitted((block_elems - 2) as u64));
+            assert!(admit_set.is_admitted((block_elems - 3) as u64));
+            assert!(admit_set.is_admitted((block_elems - 4) as u64));
+            assert_eq!(admit_set.admitted_key_count(), 4);
+            drop(admit_set);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // 3. Single-branch Pass1TopKFloor boundary exactness (`MIN`/`MAX`/`limit == 0`).
+        {
+            let mut empty_floor =
+                Pass1TopKFloor::<i64>::new(0, SecondaryScalarOrder::Asc { nulls_first: false });
+            assert!(!empty_floor.should_consider(i64::MIN));
+            assert!(!empty_floor.should_consider(i64::MAX));
+            empty_floor.insert_preallocated(i64::MIN);
+            assert_eq!(empty_floor.len(), 0);
+
+            let mut asc_i64 =
+                Pass1TopKFloor::<i64>::new(2, SecondaryScalarOrder::Asc { nulls_first: false });
+            assert!(asc_i64.should_consider(i64::MAX));
+            asc_i64.insert_preallocated(i64::MAX);
+            assert!(asc_i64.should_consider(i64::MIN));
+            asc_i64.insert_preallocated(i64::MIN);
+            assert!(!asc_i64.should_consider(i64::MAX));
+            assert!(asc_i64.should_consider(0));
+            asc_i64.insert_preallocated(0);
+            assert!(!asc_i64.should_consider(0));
+            assert!(!asc_i64.should_consider(1));
+            assert!(asc_i64.should_consider(-1));
+            assert_eq!(asc_i64.into_iter().collect::<Vec<_>>(), vec![i64::MIN, 0]);
+
+            let mut desc_i64 =
+                Pass1TopKFloor::<i64>::new(2, SecondaryScalarOrder::Desc { nulls_first: false });
+            assert!(desc_i64.should_consider(i64::MIN));
+            desc_i64.insert_preallocated(i64::MIN);
+            desc_i64.insert_preallocated(i64::MAX);
+            assert!(!desc_i64.should_consider(i64::MIN));
+            assert!(desc_i64.should_consider(0));
+            desc_i64.insert_preallocated(0);
+            assert!(!desc_i64.should_consider(-1));
+            assert!(desc_i64.should_consider(1));
+            assert_eq!(desc_i64.into_iter().collect::<Vec<_>>(), vec![i64::MAX, 0]);
+
+            let mut desc_u64 =
+                Pass1TopKFloor::<u64>::new(2, SecondaryScalarOrder::Desc { nulls_first: false });
+            assert!(desc_u64.should_consider(0));
+            desc_u64.insert_preallocated(0);
+            desc_u64.insert_preallocated(u64::MAX);
+            assert!(!desc_u64.should_consider(0));
+            assert!(desc_u64.should_consider(1));
+            desc_u64.insert_preallocated(1);
+            assert_eq!(desc_u64.into_iter().collect::<Vec<_>>(), vec![u64::MAX, 1]);
+        }
+
+        // 4. End-to-end SQL parity with duplicates, singleton floor ties, and NULLs (Asc & Desc).
+        {
+            let fixture = ParityFixture::new();
+            let tenant = DataTenantId::new_v7();
+            let table_schema = Arc::new(Schema::new(vec![
+                Field::new(
+                    "ts",
+                    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                    false,
+                ),
+                Field::new("watch_id", DataType::Int64, true),
+                Field::new("url", DataType::Utf8, false),
+                Field::new("phrase", DataType::Utf8, false),
+            ]));
+            let mut files = Vec::with_capacity(4);
+            for f_idx in 0..4_usize {
+                let rows = 2_048_usize;
+                let base_ts =
+                    1_700_000_000_000_000_i64 + i64::try_from(f_idx).expect("fits") * 1_000_000_000;
+                let mut wids: Vec<Option<i64>> = Vec::with_capacity(rows);
+                let mut urls: Vec<String> = Vec::with_capacity(rows);
+                let mut phrases: Vec<String> = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let global = f_idx * rows + r;
+                    if r == 0 {
+                        wids.push(None);
+                        urls.push("https://example.test/null".to_owned());
+                        phrases.push("null_phrase".to_owned());
+                    } else if r <= 3 {
+                        wids.push(Some(700_000 + i64::try_from(r).expect("fits")));
+                        urls.push(format!("https://example.test/dup/{r}"));
+                        phrases.push(format!("dup_phrase_{r}"));
+                    } else {
+                        wids.push(Some(i64::try_from(global).expect("fits") - 1_000));
+                        urls.push(format!("https://example.test/u/{}", global % 64));
+                        phrases.push(format!("phrase_{}", global % 32));
+                    }
+                }
+                let rb = RecordBatch::try_new(
+                    Arc::clone(&table_schema),
+                    vec![
+                        Arc::new(
+                            TimestampMicrosecondArray::from(
+                                (0..rows)
+                                    .map(|i| base_ts + i64::try_from(i).expect("fits"))
+                                    .collect::<Vec<_>>(),
+                            )
+                            .with_timezone("UTC"),
+                        ),
+                        Arc::new(Int64Array::from(wids)),
+                        Arc::new(StringArray::from(urls)),
+                        Arc::new(StringArray::from(phrases)),
+                    ],
+                )
+                .expect("batch");
+                let rel_path = format!("tenant/n4_adaptive_blocks_f{f_idx}.vortex");
+                let mut writer = BifrostVortexWriter::try_new_with_options(
+                    Vec::new(),
+                    rb.schema_ref(),
+                    &rel_path,
+                    VortexWriterOptions {
+                        time_column: Some("ts"),
+                        two_layer_compact: false,
+                        ..VortexWriterOptions::default()
+                    },
+                )
+                .expect("writer");
+                writer.write(&rb).expect("write");
+                let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish");
+                let bytes = Bytes::from(raw_bytes);
+                let len = bytes.len();
+                fixture
+                    .warehouse
+                    .storage()
+                    .objects()
+                    .put(&ObjectPath::from(rel_path.as_str()), bytes.into())
+                    .await
+                    .expect("put");
+                files.push((rel_path, len));
+            }
+
+            let ctx =
+                SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+            ctx.register_table(
+                "events",
+                Arc::new(MultiFileTable {
+                    schema: Arc::clone(&table_schema),
+                    warehouse: Arc::clone(&fixture.warehouse),
+                    tenant,
+                    files,
+                    max_partitions: Some(4),
+                }),
+            )
+            .expect("register");
+
+            for sql in [
+                "SELECT watch_id, url, phrase, COUNT(*) AS c \
+                 FROM events GROUP BY watch_id, url, phrase \
+                 ORDER BY c DESC, watch_id ASC LIMIT 12",
+                "SELECT watch_id, url, phrase, COUNT(*) AS c \
+                 FROM events GROUP BY watch_id, url, phrase \
+                 ORDER BY c DESC, watch_id DESC LIMIT 12",
+            ] {
+                let baseline = ctx
+                    .sql(sql)
+                    .await
+                    .expect("sql")
+                    .create_physical_plan()
+                    .await
+                    .expect("plan");
+                let fused = fuse_vortex_plans(Arc::clone(&baseline));
+                let display = format!("{}", displayable(fused.as_ref()).indent(true));
+                assert!(
+                    display.contains("FusedTwoPassTopKExec"),
+                    "query must fuse into FusedTwoPassTopKExec, got:\n{display}"
+                );
+                let e2e_pool: Arc<dyn MemoryPool> =
+                    Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+                let runtime = Arc::new(
+                    datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::clone(&e2e_pool))
+                        .build()
+                        .expect("runtime"),
+                );
+                let task_ctx = Arc::new(TaskContext::new(
+                    None,
+                    "n4_parity".to_owned(),
+                    ctx.copied_config(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    runtime,
+                ));
+                let expected_batches =
+                    datafusion::physical_plan::collect(baseline, Arc::clone(&task_ctx))
+                        .await
+                        .expect("baseline collect");
+                let actual_batches = datafusion::physical_plan::collect(fused, task_ctx)
+                    .await
+                    .expect("fused collect");
+                let expected_str = format!(
+                    "{}",
+                    arrow::util::pretty::pretty_format_batches(&expected_batches)
+                        .expect("fmt expected")
+                );
+                let actual_str = format!(
+                    "{}",
+                    arrow::util::pretty::pretty_format_batches(&actual_batches)
+                        .expect("fmt actual")
+                );
+                assert_eq!(actual_str, expected_str, "SQL parity mismatch for: {sql}");
+                drop(expected_batches);
+                drop(actual_batches);
+                assert_eq!(e2e_pool.reserved(), 0);
+            }
+        }
+
+        // 5. Tight-pool OOM across adaptive partition regimes settles `pool.reserved() == 0`.
+        for num_partitions in [64_usize, 256_usize, 1_024_usize] {
+            let block_bytes = RegionDepot::pooled_vec_capacity_bytes::<u64>(
+                pass1_scatter_block_elems(num_partitions),
+            );
+            let oom_limit = num_partitions * size_of::<Pass1PrimShard>() + 2 * block_bytes + 128;
+            let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(oom_limit));
+            let mut oom_scatter = Pass1PrimScatter::<i64>::try_new(
+                num_partitions,
+                4,
+                SecondaryScalarOrder::Asc { nulls_first: false },
+                &oom_pool,
+            )
+            .expect("oom scatter init");
+            let mut hit_oom = false;
+            for k in 0..5_000_i64 {
+                if let Err(err) = oom_scatter.record_run(k, k.cast_unsigned(), false) {
+                    assert!(
+                        matches!(err, DataFusionError::ResourcesExhausted(_)),
+                        "expected ResourcesExhausted on tight pool (num_partitions={num_partitions}), got {err:?}"
+                    );
+                    hit_oom = true;
+                    break;
+                }
+            }
+            assert!(
+                hit_oom,
+                "tight pool must trigger ResourcesExhausted for num_partitions={num_partitions}"
+            );
+            drop(oom_scatter);
+            assert_eq!(
+                oom_pool.reserved(),
+                0,
+                "OOM scatter pool must settle to 0 on drop for num_partitions={num_partitions}"
+            );
+        }
     }
 }

@@ -199,7 +199,7 @@ impl GroupKey {
     #[inline]
     #[must_use]
     pub(crate) fn eq_raw_bytes(
-        self,
+        &self,
         bytes: &[u8],
         arena: &StringArena,
         registry: &DictRegistry,
@@ -655,6 +655,11 @@ impl GroupKeyTable {
     /// - [`GroupKey::Str`] keys copy out-of-line bytes into `self.arena` only
     ///   on first insertion.
     /// - Scalar / `NULL` keys reuse `hash` directly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the destination table's group count exceeds `u32::MAX`
+    /// (unreachable in memory).
     #[inline]
     pub(crate) fn intern_from_other(
         &mut self,
@@ -692,7 +697,29 @@ impl GroupKeyTable {
             GroupKey::Str(s) => {
                 let mut inline_buf = [0u8; INLINE_STR_MAX];
                 let bytes = s.as_bytes(other_arena, &mut inline_buf);
-                self.intern_bytes_with_hash(bytes, hash, dst_registry)
+                if s.len() <= INLINE_STR_MAX {
+                    let next_slot = u32::try_from(self.keys.len()).expect("group slot fits in u32");
+                    let hashes = &self.hashes;
+                    let keys = &self.keys;
+                    let arena = &self.arena;
+                    let (&mut slot_u32, is_new) = self.table.get_or_insert_with(
+                        hash,
+                        |&slot| {
+                            let idx = slot as usize;
+                            hashes[idx] == hash
+                                && keys[idx].eq_raw_bytes(bytes, arena, dst_registry)
+                        },
+                        |&slot| hashes[slot as usize],
+                        || next_slot,
+                    );
+                    if is_new {
+                        self.keys.push(GroupKey::Str(s));
+                        self.hashes.push(hash);
+                    }
+                    (slot_u32 as usize, is_new)
+                } else {
+                    self.intern_bytes_with_hash(bytes, hash, dst_registry)
+                }
             }
             scalar => self.intern_scalar_with_hash(scalar, hash, dst_registry),
         }

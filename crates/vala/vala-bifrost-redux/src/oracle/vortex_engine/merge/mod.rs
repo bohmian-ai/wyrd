@@ -18,6 +18,7 @@
 mod radix;
 mod table;
 
+use std::mem::MaybeUninit;
 use std::sync::{Arc, Mutex};
 
 use arrow::array::ArrayRef;
@@ -43,7 +44,7 @@ use super::memory::{IngestReservationPool, ScatterAccounting, TrackedReservation
 use super::output::build_output_batches;
 use super::partitions::{
     FixedPlusStrPartitions, FlushedPart, IngestOutput, IngestPartitions, NUM_PARTITIONS,
-    PartitionInput, PartitionScatter, PartitionSlot, RadixSplitSpec,
+    PartitionInput, PartitionScatter, PartitionSlot, RadixSplitSpec, record_flat_slab_scatter_pass,
 };
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSpec};
 use super::unordered_limit::emit_locked_results;
@@ -71,9 +72,24 @@ const MERGE_LEAF_128_BUCKETS: usize = 128;
 /// Maximum bucket count supported by [`FlatSlabScratch`] 1-pass SWWC staging.
 const FLAT_SLAB_MAX_BUCKETS: usize = MERGE_LEAF_128_BUCKETS;
 
-/// Stack-staging SWWC burst width for [`FlatSlabScratch`] (`128 * 8 * 16 B = 16 KiB`
-/// on stack for `u128` keys, fitting cleanly in L1d cache).
+/// Stack-staging SWWC burst width for narrow keys (`size_of::<K>() <= 16 B`)
+/// in [`FlatSlabScratch`] (`128 * 8 * 16 B = 16 KiB` on stack, fitting in L1d).
 const FLAT_SLAB_SWWC_BURST: usize = 8;
+
+/// Stack-staging SWWC burst width for wider flat-slab keys (`16 B < size_of::<K>() <= 32 B`,
+/// e.g. `CompactFixed64StrKey` / `HashedGermanStr`) so stack staging stays
+/// `<= 128 * 4 * 32 B = 16 KiB` and L1d-resident.
+const FLAT_SLAB_SWWC_BURST_WIDE: usize = 4;
+
+/// Copies `src` into uninitialized destination slice `dst` without requiring
+/// prior zero-initialization of `dst`.
+#[inline]
+fn write_slice_uninit<T: Copy>(dst: &mut [MaybeUninit<T>], src: &[T]) {
+    debug_assert_eq!(dst.len(), src.len());
+    for (slot, &val) in dst.iter_mut().zip(src.iter()) {
+        slot.write(val);
+    }
+}
 
 /// Adaptive 1-pass sub-bucket fanout for narrow scatter specs (`<= 2` cols):
 /// `64` L2-resident sub-buckets (strictly within L1 DTLB capacity).
@@ -548,6 +564,13 @@ impl<K: GroupKey> FlatSlabScratch<K> {
     ///
     /// Returns a [`DataFusionError`] if reserving slab or flushed-bucket capacity
     /// exceeds the task memory pool limit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `spec.num_buckets` is not a power of two `<= FLAT_SLAB_MAX_BUCKETS`,
+    /// if `ctx.scatter_spec.cols` is non-empty, if prefix-sum bucket boundaries do
+    /// not cover `0..total_scattered`, or if any bucket's final write cursor does
+    /// not match its exact prefix-sum end before `set_len`.
     fn scatter_single_pass(
         &mut self,
         mut inp_flushed: Vec<FlushedPart<K>>,
@@ -558,8 +581,14 @@ impl<K: GroupKey> FlatSlabScratch<K> {
         tracked: &mut TrackedReservation,
     ) -> DataFusionResult<()> {
         let num_buckets = spec.num_buckets;
-        debug_assert!(num_buckets.is_power_of_two() && num_buckets <= FLAT_SLAB_MAX_BUCKETS);
-        debug_assert!(ctx.scatter_spec.cols.is_empty());
+        assert!(
+            num_buckets.is_power_of_two() && num_buckets <= FLAT_SLAB_MAX_BUCKETS,
+            "FlatSlabScratch requires power-of-two num_buckets <= {FLAT_SLAB_MAX_BUCKETS}, got {num_buckets}"
+        );
+        assert!(
+            ctx.scatter_spec.cols.is_empty(),
+            "FlatSlabScratch only supports zero-column scatter specs"
+        );
 
         let MergeContext {
             aggs,
@@ -577,6 +606,11 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             base_bytes,
             ingest_res: Some(ingest_res),
         };
+        let mut src_hash_scratch_bytes = 0usize;
+        let mut hist_visits = 0usize;
+        let mut copy_visits = 0usize;
+        let mut out_records = 0usize;
+        let mut dst_key_and_hash_bytes = 0usize;
 
         self.clear_flushed();
         if self.flushed.len() < num_buckets {
@@ -648,8 +682,11 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             for chunk in &inp_flushed {
                 for &k in &chunk.keys {
                     let h = k.mask_key(key_mask).hash_key(store, hasher);
+                    hist_visits = hist_visits.saturating_add(1);
                     if !K::CHEAP_REHASH {
                         self.src_hashes.push(h);
+                        src_hash_scratch_bytes =
+                            src_hash_scratch_bytes.saturating_add(size_of::<u64>());
                     }
                     fl_counts[spec.bucket_for_hash(h)] += 1;
                 }
@@ -759,6 +796,7 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             for chunk in inp_flushed.drain(..) {
                 let freed = chunk.allocated_bytes();
                 for (i, &k) in chunk.keys.iter().enumerate() {
+                    copy_visits = copy_visits.saturating_add(1);
                     let h = if K::CHEAP_REHASH {
                         k.mask_key(key_mask).hash_key(store, hasher)
                     } else {
@@ -768,9 +806,13 @@ impl<K: GroupKey> FlatSlabScratch<K> {
                     };
                     let sb = spec.bucket_for_hash(h);
                     self.flushed[sb].keys.push(k);
+                    dst_key_and_hash_bytes = dst_key_and_hash_bytes.saturating_add(size_of::<K>());
                     if !K::CHEAP_REHASH {
                         self.flushed_hashes[sb].push(h);
+                        dst_key_and_hash_bytes =
+                            dst_key_and_hash_bytes.saturating_add(size_of::<u64>());
                     }
+                    out_records = out_records.saturating_add(1);
                     if num_aggs > 0 {
                         let base = i * num_aggs;
                         self.flushed[sb]
@@ -797,6 +839,9 @@ impl<K: GroupKey> FlatSlabScratch<K> {
                 drop(sp);
                 accounting.release_drained(freed);
             }
+            self.keys.clear();
+            self.hashes.clear();
+            self.run_lens.clear();
             self.offsets.clear();
             let offsets_growth = vec_growth_bytes_for(&self.offsets, num_buckets + 1);
             if offsets_growth > 0 {
@@ -804,6 +849,13 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             }
             self.offsets.resize(num_buckets + 1, 0);
             accounting.sync_with(self.allocated_bytes())?;
+            record_flat_slab_scatter_pass(
+                src_hash_scratch_bytes,
+                hist_visits,
+                copy_visits,
+                out_records,
+                dst_key_and_hash_bytes,
+            );
             return Ok(());
         }
 
@@ -884,8 +936,11 @@ impl<K: GroupKey> FlatSlabScratch<K> {
         for sp in &inp_scattered {
             for &k in &sp.keys {
                 let h = k.mask_key(key_mask).hash_key(store, hasher);
+                hist_visits = hist_visits.saturating_add(1);
                 if !K::CHEAP_REHASH {
                     self.src_hashes.push(h);
+                    src_hash_scratch_bytes =
+                        src_hash_scratch_bytes.saturating_add(size_of::<u64>());
                 }
                 counts[spec.bucket_for_hash(h)] += 1;
             }
@@ -940,267 +995,485 @@ impl<K: GroupKey> FlatSlabScratch<K> {
             acc += c;
         }
         self.offsets.push(acc);
-        debug_assert_eq!(acc, total_scattered);
+        assert_eq!(
+            acc, total_scattered,
+            "FlatSlabScratch prefix-sum total must match total_scattered"
+        );
+        assert_eq!(
+            self.offsets[0], 0,
+            "FlatSlabScratch first bucket offset must be 0"
+        );
+        assert_eq!(
+            self.offsets[num_buckets], total_scattered,
+            "FlatSlabScratch final bucket offset must equal total_scattered"
+        );
 
         let mut cursors = [0usize; FLAT_SLAB_MAX_BUCKETS];
         cursors[..num_buckets].copy_from_slice(&self.offsets[..num_buckets]);
 
+        self.keys.clear();
         if self.keys.capacity() < total_scattered {
-            self.keys.clear();
             self.keys.reserve_exact(keys_target);
         }
-        if self.keys.len() < total_scattered {
-            self.keys.resize(total_scattered, K::ZERO);
-        }
         if !K::CHEAP_REHASH {
+            self.hashes.clear();
             if self.hashes.capacity() < total_scattered {
-                self.hashes.clear();
                 self.hashes.reserve_exact(hashes_target);
-            }
-            if self.hashes.len() < total_scattered {
-                self.hashes.resize(total_scattered, 0u64);
             }
         }
         if has_rle {
+            self.run_lens.clear();
             if self.run_lens.capacity() < total_scattered {
-                self.run_lens.clear();
                 self.run_lens.reserve_exact(rle_target);
-            }
-            if self.run_lens.len() < total_scattered {
-                self.run_lens.resize(total_scattered, 0u16);
             }
         }
         accounting.sync_with(self.allocated_bytes())?;
 
-        let keys_dst = &mut self.keys[..total_scattered];
+        let keys_dst = &mut self.keys.spare_capacity_mut()[..total_scattered];
         let run_lens_dst = if has_rle {
-            &mut self.run_lens[..total_scattered]
+            &mut self.run_lens.spare_capacity_mut()[..total_scattered]
         } else {
             &mut []
         };
-        if K::CHEAP_REHASH {
-            if has_rle {
-                let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-                let mut stage_r = [[0u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-                let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
-                for sp in inp_scattered.drain(..) {
-                    let freed = sp.allocated_bytes();
-                    if !sp.keys.is_empty() {
-                        scatter_flat_rle_only_swwc_chunk(
-                            &sp.keys,
-                            &sp.run_lens,
-                            (keys_dst, run_lens_dst),
-                            (&mut stage_k, &mut stage_r, &mut stage_len),
-                            &mut cursors,
-                            key_mask,
-                            spec,
-                            (store, hasher),
-                        );
-                    }
-                    drop(sp);
-                    accounting.release_drained(freed);
-                }
-                for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
-                    let n = usize::from(cnt);
-                    if n > 0 {
-                        let pos = cursors[sb];
-                        let end = pos + n;
-                        keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
-                        run_lens_dst[pos..end].copy_from_slice(&stage_r[sb][..n]);
-                        cursors[sb] = end;
-                    }
-                }
+        let pass_counts = if K::CHEAP_REHASH {
+            if size_of::<K>() <= 16 {
+                scatter_flat_cheap_pass::<K, FLAT_SLAB_SWWC_BURST>(
+                    &mut inp_scattered,
+                    (keys_dst, run_lens_dst),
+                    has_rle,
+                    &mut cursors,
+                    key_mask,
+                    spec,
+                    (store, hasher),
+                    &mut accounting,
+                )
             } else {
-                let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-                let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
-                for sp in inp_scattered.drain(..) {
-                    let freed = sp.allocated_bytes();
-                    if !sp.keys.is_empty() {
-                        scatter_flat_keys_only_swwc_chunk(
-                            &sp.keys,
-                            keys_dst,
-                            (&mut stage_k, &mut stage_len),
-                            &mut cursors,
-                            key_mask,
-                            spec,
-                            (store, hasher),
-                        );
-                    }
-                    drop(sp);
-                    accounting.release_drained(freed);
-                }
-                for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
-                    let n = usize::from(cnt);
-                    if n > 0 {
-                        let pos = cursors[sb];
-                        let end = pos + n;
-                        keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
-                        cursors[sb] = end;
-                    }
-                }
+                scatter_flat_cheap_pass::<K, FLAT_SLAB_SWWC_BURST_WIDE>(
+                    &mut inp_scattered,
+                    (keys_dst, run_lens_dst),
+                    has_rle,
+                    &mut cursors,
+                    key_mask,
+                    spec,
+                    (store, hasher),
+                    &mut accounting,
+                )
             }
         } else {
-            let hashes_dst = &mut self.hashes[..total_scattered];
+            let hashes_dst = &mut self.hashes.spare_capacity_mut()[..total_scattered];
             let src_hashes = &self.src_hashes[..total_scattered];
-            let mut hash_cursor = 0usize;
-            if has_rle {
-                let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-                let mut stage_h = [[0u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-                let mut stage_r = [[0u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-                let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
-                for sp in inp_scattered.drain(..) {
-                    let freed = sp.allocated_bytes();
-                    let chunk_len = sp.keys.len();
-                    if chunk_len > 0 {
-                        let chunk_hashes = &src_hashes[hash_cursor..hash_cursor + chunk_len];
-                        hash_cursor += chunk_len;
-                        scatter_flat_rle_swwc_chunk(
-                            &sp.keys,
-                            chunk_hashes,
-                            &sp.run_lens,
-                            (keys_dst, hashes_dst, run_lens_dst),
-                            (&mut stage_k, &mut stage_h, &mut stage_r, &mut stage_len),
-                            &mut cursors,
-                            spec,
-                        );
-                    }
-                    drop(sp);
-                    accounting.release_drained(freed);
-                }
-                for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
-                    let n = usize::from(cnt);
-                    if n > 0 {
-                        let pos = cursors[sb];
-                        let end = pos + n;
-                        keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
-                        hashes_dst[pos..end].copy_from_slice(&stage_h[sb][..n]);
-                        run_lens_dst[pos..end].copy_from_slice(&stage_r[sb][..n]);
-                        cursors[sb] = end;
-                    }
-                }
+            if size_of::<K>() <= 16 {
+                scatter_flat_hashed_pass::<K, FLAT_SLAB_SWWC_BURST>(
+                    &mut inp_scattered,
+                    src_hashes,
+                    (keys_dst, hashes_dst, run_lens_dst),
+                    has_rle,
+                    &mut cursors,
+                    spec,
+                    &mut accounting,
+                )
             } else {
-                let mut stage_k = [[K::ZERO; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-                let mut stage_h = [[0u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS];
-                let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
-                for sp in inp_scattered.drain(..) {
-                    let freed = sp.allocated_bytes();
-                    let chunk_len = sp.keys.len();
-                    if chunk_len > 0 {
-                        let chunk_hashes = &src_hashes[hash_cursor..hash_cursor + chunk_len];
-                        hash_cursor += chunk_len;
-                        scatter_flat_keys_swwc_chunk(
-                            &sp.keys,
-                            chunk_hashes,
-                            (keys_dst, hashes_dst),
-                            (&mut stage_k, &mut stage_h, &mut stage_len),
-                            &mut cursors,
-                            spec,
-                        );
-                    }
-                    drop(sp);
-                    accounting.release_drained(freed);
-                }
-                for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
-                    let n = usize::from(cnt);
-                    if n > 0 {
-                        let pos = cursors[sb];
-                        let end = pos + n;
-                        keys_dst[pos..end].copy_from_slice(&stage_k[sb][..n]);
-                        hashes_dst[pos..end].copy_from_slice(&stage_h[sb][..n]);
-                        cursors[sb] = end;
-                    }
-                }
+                scatter_flat_hashed_pass::<K, FLAT_SLAB_SWWC_BURST_WIDE>(
+                    &mut inp_scattered,
+                    src_hashes,
+                    (keys_dst, hashes_dst, run_lens_dst),
+                    has_rle,
+                    &mut cursors,
+                    spec,
+                    &mut accounting,
+                )
+            }
+        };
+        for (b, &cursor) in cursors.iter().enumerate().take(num_buckets) {
+            assert_eq!(
+                cursor,
+                self.offsets[b + 1],
+                "FlatSlabScratch bucket {b} write cursor must reach exact prefix-sum end"
+            );
+        }
+        assert!(
+            self.keys.capacity() >= total_scattered,
+            "FlatSlabScratch keys capacity must cover total_scattered"
+        );
+        assert!(
+            K::CHEAP_REHASH || self.hashes.capacity() >= total_scattered,
+            "FlatSlabScratch hashes capacity must cover total_scattered"
+        );
+        assert!(
+            !has_rle || self.run_lens.capacity() >= total_scattered,
+            "FlatSlabScratch run_lens capacity must cover total_scattered"
+        );
+        // SAFETY: `offsets[0] == 0`, `offsets[num_buckets] == total_scattered`,
+        // each bucket `b` started at `offsets[b]` and advanced contiguously to
+        // `cursors[b] == offsets[b + 1]` (all verified by unconditional `assert!`
+        // above), so every element in `0..total_scattered` is initialized and
+        // each vector's capacity is >= `total_scattered`.
+        #[expect(
+            unsafe_code,
+            reason = "avoid zero-initializing flat-slab destination buffers before full scatter overwrite"
+        )]
+        unsafe {
+            self.keys.set_len(total_scattered);
+            if !K::CHEAP_REHASH {
+                self.hashes.set_len(total_scattered);
+            }
+            if has_rle {
+                self.run_lens.set_len(total_scattered);
             }
         }
-        for (b, &cursor) in cursors.iter().enumerate().take(num_buckets) {
-            debug_assert_eq!(cursor, self.offsets[b + 1]);
-        }
+        copy_visits = copy_visits.saturating_add(pass_counts.copy_visits);
+        out_records = out_records.saturating_add(pass_counts.output_records);
+        dst_key_and_hash_bytes =
+            dst_key_and_hash_bytes.saturating_add(pass_counts.dst_key_and_hash_bytes);
+        record_flat_slab_scatter_pass(
+            src_hash_scratch_bytes,
+            hist_visits,
+            copy_visits,
+            out_records,
+            dst_key_and_hash_bytes,
+        );
         accounting.sync_with(self.allocated_bytes())?;
         Ok(())
     }
 }
 
+/// Per-pass counts accumulated directly at SWWC loop and flush write sites.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScatterPassCounts {
+    /// Input records visited in Pass 2 copy/scatter loops.
+    copy_visits: usize,
+    /// Output records written to destination slabs across burst and remainder flushes.
+    output_records: usize,
+    /// Logical destination key (+ carried side-hash when `!K::CHEAP_REHASH`) bytes written.
+    dst_key_and_hash_bytes: usize,
+}
+
+impl ScatterPassCounts {
+    /// Accumulates `other` into `self` with saturating arithmetic.
+    #[inline]
+    fn add_assign(&mut self, other: Self) {
+        self.copy_visits = self.copy_visits.saturating_add(other.copy_visits);
+        self.output_records = self.output_records.saturating_add(other.output_records);
+        self.dst_key_and_hash_bytes = self
+            .dst_key_and_hash_bytes
+            .saturating_add(other.dst_key_and_hash_bytes);
+    }
+}
+
+/// Executes the cheap-rehash (`K::CHEAP_REHASH == true`) Pass-2 SWWC scatter
+/// into uninitialized destination slabs with stack-resident burst width `BURST`,
+/// draining and releasing each input chunk as it completes.
+///
+/// # Panics
+///
+/// Panics if any destination slice is too short for a bucket's written range
+/// `[cursors[sb]..end]` or if `spec.num_buckets > FLAT_SLAB_MAX_BUCKETS`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal flat-slab SWWC driver bundling destination slabs, cursors, mask, spec, hash context, and memory accounting"
+)]
+fn scatter_flat_cheap_pass<K: GroupKey, const BURST: usize>(
+    inp_scattered: &mut Vec<PartitionScatter<K>>,
+    dst_slabs: (&mut [MaybeUninit<K>], &mut [MaybeUninit<u16>]),
+    has_rle: bool,
+    cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
+    key_mask: u128,
+    spec: RadixSplitSpec,
+    hash_ctx: (&StrStore<'_>, &LocalByteHasher),
+    accounting: &mut ScatterAccounting<'_>,
+) -> ScatterPassCounts {
+    let (keys_dst, run_lens_dst) = dst_slabs;
+    let num_buckets = spec.num_buckets;
+    let mut totals = ScatterPassCounts::default();
+    if has_rle {
+        let mut stage_k = [[K::ZERO; BURST]; FLAT_SLAB_MAX_BUCKETS];
+        let mut stage_r = [[0u16; BURST]; FLAT_SLAB_MAX_BUCKETS];
+        let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+        for sp in inp_scattered.drain(..) {
+            let freed = sp.allocated_bytes();
+            if !sp.keys.is_empty() {
+                totals.add_assign(scatter_flat_rle_only_swwc_chunk::<K, BURST>(
+                    &sp.keys,
+                    &sp.run_lens,
+                    (keys_dst, run_lens_dst),
+                    (&mut stage_k, &mut stage_r, &mut stage_len),
+                    cursors,
+                    key_mask,
+                    spec,
+                    hash_ctx,
+                ));
+            }
+            drop(sp);
+            accounting.release_drained(freed);
+        }
+        for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+            let n = usize::from(cnt);
+            if n > 0 {
+                let pos = cursors[sb];
+                let end = pos + n;
+                write_slice_uninit(&mut keys_dst[pos..end], &stage_k[sb][..n]);
+                write_slice_uninit(&mut run_lens_dst[pos..end], &stage_r[sb][..n]);
+                cursors[sb] = end;
+                totals.output_records = totals.output_records.saturating_add(n);
+                totals.dst_key_and_hash_bytes = totals
+                    .dst_key_and_hash_bytes
+                    .saturating_add(n.saturating_mul(size_of::<K>()));
+            }
+        }
+    } else {
+        let mut stage_k = [[K::ZERO; BURST]; FLAT_SLAB_MAX_BUCKETS];
+        let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+        for sp in inp_scattered.drain(..) {
+            let freed = sp.allocated_bytes();
+            if !sp.keys.is_empty() {
+                totals.add_assign(scatter_flat_keys_only_swwc_chunk::<K, BURST>(
+                    &sp.keys,
+                    keys_dst,
+                    (&mut stage_k, &mut stage_len),
+                    cursors,
+                    key_mask,
+                    spec,
+                    hash_ctx,
+                ));
+            }
+            drop(sp);
+            accounting.release_drained(freed);
+        }
+        for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+            let n = usize::from(cnt);
+            if n > 0 {
+                let pos = cursors[sb];
+                let end = pos + n;
+                write_slice_uninit(&mut keys_dst[pos..end], &stage_k[sb][..n]);
+                cursors[sb] = end;
+                totals.output_records = totals.output_records.saturating_add(n);
+                totals.dst_key_and_hash_bytes = totals
+                    .dst_key_and_hash_bytes
+                    .saturating_add(n.saturating_mul(size_of::<K>()));
+            }
+        }
+    }
+    totals
+}
+
+/// Uninitialized destination `(keys, hashes, run_lens)` slab slices for
+/// non-cheap-rehash flat-slab scatter.
+type HashedDstSlabs<'a, K> = (
+    &'a mut [MaybeUninit<K>],
+    &'a mut [MaybeUninit<u64>],
+    &'a mut [MaybeUninit<u16>],
+);
+
+/// Executes the non-cheap-rehash (`!K::CHEAP_REHASH`) Pass-2 SWWC scatter into
+/// uninitialized destination key/hash/RLE slabs using precomputed `src_hashes`.
+///
+/// # Panics
+///
+/// Panics if `src_hashes` is shorter than the total scattered keys, if any
+/// destination slice is too short for a bucket's written range `[cursors[sb]..end]`,
+/// or if `spec.num_buckets > FLAT_SLAB_MAX_BUCKETS`.
+fn scatter_flat_hashed_pass<K: GroupKey, const BURST: usize>(
+    inp_scattered: &mut Vec<PartitionScatter<K>>,
+    src_hashes: &[u64],
+    dst_slabs: HashedDstSlabs<'_, K>,
+    has_rle: bool,
+    cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
+    spec: RadixSplitSpec,
+    accounting: &mut ScatterAccounting<'_>,
+) -> ScatterPassCounts {
+    let (keys_dst, hashes_dst, run_lens_dst) = dst_slabs;
+    let num_buckets = spec.num_buckets;
+    let mut hash_cursor = 0usize;
+    let mut totals = ScatterPassCounts::default();
+    let per_rec_bytes = size_of::<K>().saturating_add(size_of::<u64>());
+    if has_rle {
+        let mut stage_k = [[K::ZERO; BURST]; FLAT_SLAB_MAX_BUCKETS];
+        let mut stage_h = [[0u64; BURST]; FLAT_SLAB_MAX_BUCKETS];
+        let mut stage_r = [[0u16; BURST]; FLAT_SLAB_MAX_BUCKETS];
+        let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+        for sp in inp_scattered.drain(..) {
+            let freed = sp.allocated_bytes();
+            let chunk_len = sp.keys.len();
+            if chunk_len > 0 {
+                let chunk_hashes = &src_hashes[hash_cursor..hash_cursor + chunk_len];
+                hash_cursor += chunk_len;
+                totals.add_assign(scatter_flat_rle_swwc_chunk::<K, BURST>(
+                    &sp.keys,
+                    chunk_hashes,
+                    &sp.run_lens,
+                    (keys_dst, hashes_dst, run_lens_dst),
+                    (&mut stage_k, &mut stage_h, &mut stage_r, &mut stage_len),
+                    cursors,
+                    spec,
+                ));
+            }
+            drop(sp);
+            accounting.release_drained(freed);
+        }
+        for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+            let n = usize::from(cnt);
+            if n > 0 {
+                let pos = cursors[sb];
+                let end = pos + n;
+                write_slice_uninit(&mut keys_dst[pos..end], &stage_k[sb][..n]);
+                write_slice_uninit(&mut hashes_dst[pos..end], &stage_h[sb][..n]);
+                write_slice_uninit(&mut run_lens_dst[pos..end], &stage_r[sb][..n]);
+                cursors[sb] = end;
+                totals.output_records = totals.output_records.saturating_add(n);
+                totals.dst_key_and_hash_bytes = totals
+                    .dst_key_and_hash_bytes
+                    .saturating_add(n.saturating_mul(per_rec_bytes));
+            }
+        }
+    } else {
+        let mut stage_k = [[K::ZERO; BURST]; FLAT_SLAB_MAX_BUCKETS];
+        let mut stage_h = [[0u64; BURST]; FLAT_SLAB_MAX_BUCKETS];
+        let mut stage_len = [0u8; FLAT_SLAB_MAX_BUCKETS];
+        for sp in inp_scattered.drain(..) {
+            let freed = sp.allocated_bytes();
+            let chunk_len = sp.keys.len();
+            if chunk_len > 0 {
+                let chunk_hashes = &src_hashes[hash_cursor..hash_cursor + chunk_len];
+                hash_cursor += chunk_len;
+                totals.add_assign(scatter_flat_keys_swwc_chunk::<K, BURST>(
+                    &sp.keys,
+                    chunk_hashes,
+                    (keys_dst, hashes_dst),
+                    (&mut stage_k, &mut stage_h, &mut stage_len),
+                    cursors,
+                    spec,
+                ));
+            }
+            drop(sp);
+            accounting.release_drained(freed);
+        }
+        for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+            let n = usize::from(cnt);
+            if n > 0 {
+                let pos = cursors[sb];
+                let end = pos + n;
+                write_slice_uninit(&mut keys_dst[pos..end], &stage_k[sb][..n]);
+                write_slice_uninit(&mut hashes_dst[pos..end], &stage_h[sb][..n]);
+                cursors[sb] = end;
+                totals.output_records = totals.output_records.saturating_add(n);
+                totals.dst_key_and_hash_bytes = totals
+                    .dst_key_and_hash_bytes
+                    .saturating_add(n.saturating_mul(per_rec_bytes));
+            }
+        }
+    }
+    totals
+}
+
 /// Stack-staged SWWC scatter of one non-RLE key chunk into a pre-sized
-/// contiguous key slab for cheap-rehash keys (`K::CHEAP_REHASH == true`),
-/// computing each key's hash in registers with zero hash-slab memory traffic.
-fn scatter_flat_keys_only_swwc_chunk<K: GroupKey>(
+/// uninitialized contiguous key slab for cheap-rehash keys
+/// (`K::CHEAP_REHASH == true`), computing each key's hash in registers with
+/// zero hash-slab memory traffic.
+///
+/// # Panics
+///
+/// Panics if `cursors[sb] + BURST` exceeds `keys_slab.len()` or if
+/// `spec.bucket_for_hash(h) >= FLAT_SLAB_MAX_BUCKETS`.
+fn scatter_flat_keys_only_swwc_chunk<K: GroupKey, const BURST: usize>(
     keys: &[K],
-    keys_slab: &mut [K],
+    keys_slab: &mut [MaybeUninit<K>],
     stage: (
-        &mut [[K; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[K; BURST]; FLAT_SLAB_MAX_BUCKETS],
         &mut [u8; FLAT_SLAB_MAX_BUCKETS],
     ),
     cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
     key_mask: u128,
     spec: RadixSplitSpec,
     hash_ctx: (&StrStore<'_>, &LocalByteHasher),
-) {
+) -> ScatterPassCounts {
     let (stage_k, stage_len) = stage;
     let (store, hasher) = hash_ctx;
+    let mut counts = ScatterPassCounts::default();
     for &k in keys {
+        counts.copy_visits = counts.copy_visits.saturating_add(1);
         let h = k.mask_key(key_mask).hash_key(store, hasher);
         let sb = spec.bucket_for_hash(h);
         let cur = usize::from(stage_len[sb]);
         stage_k[sb][cur] = k;
-        if cur + 1 == FLAT_SLAB_SWWC_BURST {
+        if cur + 1 == BURST {
             let pos = cursors[sb];
-            let end = pos + FLAT_SLAB_SWWC_BURST;
-            keys_slab[pos..end].copy_from_slice(&stage_k[sb]);
+            let end = pos + BURST;
+            write_slice_uninit(&mut keys_slab[pos..end], &stage_k[sb]);
             cursors[sb] = end;
             stage_len[sb] = 0;
+            counts.output_records = counts.output_records.saturating_add(BURST);
+            counts.dst_key_and_hash_bytes = counts
+                .dst_key_and_hash_bytes
+                .saturating_add(BURST.saturating_mul(size_of::<K>()));
         } else {
             stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
         }
     }
+    counts
 }
 
 /// Stack-staged SWWC scatter of one RLE `(keys, run_lens)` chunk into pre-sized
-/// contiguous slabs for cheap-rehash keys (`K::CHEAP_REHASH == true`), computing
-/// each key's hash in registers with zero hash-slab memory traffic.
+/// uninitialized contiguous slabs for cheap-rehash keys
+/// (`K::CHEAP_REHASH == true`), computing each key's hash in registers with
+/// zero hash-slab memory traffic.
+///
+/// # Panics
+///
+/// Panics if `cursors[sb] + BURST` exceeds `keys_slab.len()` or
+/// `run_lens_slab.len()`, if `run_lens` is non-empty with length `< keys.len()`,
+/// or if `spec.bucket_for_hash(h) >= FLAT_SLAB_MAX_BUCKETS`.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal RLE cheap-rehash SWWC helper bundling destination slabs, stage buffers, cursors, mask, spec, and hash context"
 )]
-fn scatter_flat_rle_only_swwc_chunk<K: GroupKey>(
+fn scatter_flat_rle_only_swwc_chunk<K: GroupKey, const BURST: usize>(
     keys: &[K],
     run_lens: &[u16],
-    dst_slabs: (&mut [K], &mut [u16]),
+    dst_slabs: (&mut [MaybeUninit<K>], &mut [MaybeUninit<u16>]),
     stage: (
-        &mut [[K; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
-        &mut [[u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[K; BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[u16; BURST]; FLAT_SLAB_MAX_BUCKETS],
         &mut [u8; FLAT_SLAB_MAX_BUCKETS],
     ),
     cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
     key_mask: u128,
     spec: RadixSplitSpec,
     hash_ctx: (&StrStore<'_>, &LocalByteHasher),
-) {
+) -> ScatterPassCounts {
     let (keys_slab, run_lens_slab) = dst_slabs;
     let (stage_k, stage_r, stage_len) = stage;
     let (store, hasher) = hash_ctx;
     let has_run_lens = !run_lens.is_empty();
+    let mut counts = ScatterPassCounts::default();
     for (i, &k) in keys.iter().enumerate() {
+        counts.copy_visits = counts.copy_visits.saturating_add(1);
         let h = k.mask_key(key_mask).hash_key(store, hasher);
         let sb = spec.bucket_for_hash(h);
         let cur = usize::from(stage_len[sb]);
         stage_k[sb][cur] = k;
         stage_r[sb][cur] = if has_run_lens { run_lens[i] } else { 1 };
-        if cur + 1 == FLAT_SLAB_SWWC_BURST {
+        if cur + 1 == BURST {
             let pos = cursors[sb];
-            let end = pos + FLAT_SLAB_SWWC_BURST;
-            keys_slab[pos..end].copy_from_slice(&stage_k[sb]);
-            run_lens_slab[pos..end].copy_from_slice(&stage_r[sb]);
+            let end = pos + BURST;
+            write_slice_uninit(&mut keys_slab[pos..end], &stage_k[sb]);
+            write_slice_uninit(&mut run_lens_slab[pos..end], &stage_r[sb]);
             cursors[sb] = end;
             stage_len[sb] = 0;
+            counts.output_records = counts.output_records.saturating_add(BURST);
+            counts.dst_key_and_hash_bytes = counts
+                .dst_key_and_hash_bytes
+                .saturating_add(BURST.saturating_mul(size_of::<K>()));
         } else {
             stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
         }
     }
+    counts
 }
 
 /// Stack-staged SWWC scatter of one non-RLE `(keys, hashes)` chunk into
-/// pre-sized contiguous slabs for up to [`FLAT_SLAB_MAX_BUCKETS`] (`128`)
-/// buckets in one pass, reusing precomputed canonical hashes with zero re-hashing.
+/// pre-sized uninitialized contiguous slabs for up to [`FLAT_SLAB_MAX_BUCKETS`]
+/// (`128`) buckets in one pass, reusing precomputed canonical hashes with zero
+/// re-hashing.
 ///
 /// # Preconditions
 ///
@@ -1209,47 +1482,56 @@ fn scatter_flat_rle_only_swwc_chunk<K: GroupKey>(
 /// - `dst_slabs.0` (`keys_slab`) and `dst_slabs.1` (`hashes_slab`) are pre-sized
 ///   to cover every bucket range `[cursors[sb]..offsets[sb + 1]]` written by
 ///   this chunk plus any buffered entries already in `stage`.
-/// - `stage_len[sb] < FLAT_SLAB_SWWC_BURST` for every `sb < spec.num_buckets`.
+/// - `stage_len[sb] < BURST` for every `sb < spec.num_buckets`.
 ///
 /// # Panics
 ///
-/// Panics if `cursors[sb] + FLAT_SLAB_SWWC_BURST` exceeds `keys_slab.len()` or
+/// Panics if `cursors[sb] + BURST` exceeds `keys_slab.len()` or
 /// `hashes_slab.len()`, or if `spec.bucket_for_hash(h) >= FLAT_SLAB_MAX_BUCKETS`.
-fn scatter_flat_keys_swwc_chunk<K: GroupKey>(
+fn scatter_flat_keys_swwc_chunk<K: GroupKey, const BURST: usize>(
     keys: &[K],
     hashes: &[u64],
-    dst_slabs: (&mut [K], &mut [u64]),
+    dst_slabs: (&mut [MaybeUninit<K>], &mut [MaybeUninit<u64>]),
     stage: (
-        &mut [[K; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
-        &mut [[u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[K; BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[u64; BURST]; FLAT_SLAB_MAX_BUCKETS],
         &mut [u8; FLAT_SLAB_MAX_BUCKETS],
     ),
     cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
     spec: RadixSplitSpec,
-) {
+) -> ScatterPassCounts {
     let (keys_slab, hashes_slab) = dst_slabs;
     let (stage_k, stage_h, stage_len) = stage;
+    let mut counts = ScatterPassCounts::default();
+    let per_rec_bytes = size_of::<K>().saturating_add(size_of::<u64>());
     for (&k, &h) in keys.iter().zip(hashes.iter()) {
+        counts.copy_visits = counts.copy_visits.saturating_add(1);
         let sb = spec.bucket_for_hash(h);
         let cur = usize::from(stage_len[sb]);
         stage_k[sb][cur] = k;
         stage_h[sb][cur] = h;
-        if cur + 1 == FLAT_SLAB_SWWC_BURST {
+        if cur + 1 == BURST {
             let pos = cursors[sb];
-            let end = pos + FLAT_SLAB_SWWC_BURST;
-            keys_slab[pos..end].copy_from_slice(&stage_k[sb]);
-            hashes_slab[pos..end].copy_from_slice(&stage_h[sb]);
+            let end = pos + BURST;
+            write_slice_uninit(&mut keys_slab[pos..end], &stage_k[sb]);
+            write_slice_uninit(&mut hashes_slab[pos..end], &stage_h[sb]);
             cursors[sb] = end;
             stage_len[sb] = 0;
+            counts.output_records = counts.output_records.saturating_add(BURST);
+            counts.dst_key_and_hash_bytes = counts
+                .dst_key_and_hash_bytes
+                .saturating_add(BURST.saturating_mul(per_rec_bytes));
         } else {
             stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
         }
     }
+    counts
 }
 
 /// Stack-staged SWWC scatter of one RLE `(keys, hashes, run_lens)` chunk into
-/// pre-sized contiguous slabs for up to [`FLAT_SLAB_MAX_BUCKETS`] (`128`)
-/// buckets in one pass, reusing precomputed canonical hashes with zero re-hashing.
+/// pre-sized uninitialized contiguous slabs for up to [`FLAT_SLAB_MAX_BUCKETS`]
+/// (`128`) buckets in one pass, reusing precomputed canonical hashes with zero
+/// re-hashing.
 ///
 /// # Preconditions
 ///
@@ -1259,52 +1541,64 @@ fn scatter_flat_keys_swwc_chunk<K: GroupKey>(
 /// - `dst_slabs` (`keys_slab`, `hashes_slab`, `run_lens_slab`) are pre-sized
 ///   to cover every bucket range `[cursors[sb]..offsets[sb + 1]]` written by
 ///   this chunk plus any buffered entries already in `stage`.
-/// - `stage_len[sb] < FLAT_SLAB_SWWC_BURST` for every `sb < spec.num_buckets`.
+/// - `stage_len[sb] < BURST` for every `sb < spec.num_buckets`.
 ///
 /// # Panics
 ///
-/// Panics if `cursors[sb] + FLAT_SLAB_SWWC_BURST` exceeds any destination slab
+/// Panics if `cursors[sb] + BURST` exceeds any destination slab
 /// length, if `run_lens` is non-empty with length `< keys.len()`, or if
 /// `spec.bucket_for_hash(h) >= FLAT_SLAB_MAX_BUCKETS`.
 #[expect(
     clippy::type_complexity,
     reason = "internal RLE chunk SWWC helper bundling destination slabs and hoisted stage buffers"
 )]
-fn scatter_flat_rle_swwc_chunk<K: GroupKey>(
+fn scatter_flat_rle_swwc_chunk<K: GroupKey, const BURST: usize>(
     keys: &[K],
     hashes: &[u64],
     run_lens: &[u16],
-    dst_slabs: (&mut [K], &mut [u64], &mut [u16]),
+    dst_slabs: (
+        &mut [MaybeUninit<K>],
+        &mut [MaybeUninit<u64>],
+        &mut [MaybeUninit<u16>],
+    ),
     stage: (
-        &mut [[K; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
-        &mut [[u64; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
-        &mut [[u16; FLAT_SLAB_SWWC_BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[K; BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[u64; BURST]; FLAT_SLAB_MAX_BUCKETS],
+        &mut [[u16; BURST]; FLAT_SLAB_MAX_BUCKETS],
         &mut [u8; FLAT_SLAB_MAX_BUCKETS],
     ),
     cursors: &mut [usize; FLAT_SLAB_MAX_BUCKETS],
     spec: RadixSplitSpec,
-) {
+) -> ScatterPassCounts {
     let (keys_slab, hashes_slab, run_lens_slab) = dst_slabs;
     let (stage_k, stage_h, stage_r, stage_len) = stage;
     let has_run_lens = !run_lens.is_empty();
+    let mut counts = ScatterPassCounts::default();
+    let per_rec_bytes = size_of::<K>().saturating_add(size_of::<u64>());
     for (i, (&k, &h)) in keys.iter().zip(hashes.iter()).enumerate() {
+        counts.copy_visits = counts.copy_visits.saturating_add(1);
         let sb = spec.bucket_for_hash(h);
         let cur = usize::from(stage_len[sb]);
         stage_k[sb][cur] = k;
         stage_h[sb][cur] = h;
         stage_r[sb][cur] = if has_run_lens { run_lens[i] } else { 1 };
-        if cur + 1 == FLAT_SLAB_SWWC_BURST {
+        if cur + 1 == BURST {
             let pos = cursors[sb];
-            let end = pos + FLAT_SLAB_SWWC_BURST;
-            keys_slab[pos..end].copy_from_slice(&stage_k[sb]);
-            hashes_slab[pos..end].copy_from_slice(&stage_h[sb]);
-            run_lens_slab[pos..end].copy_from_slice(&stage_r[sb]);
+            let end = pos + BURST;
+            write_slice_uninit(&mut keys_slab[pos..end], &stage_k[sb]);
+            write_slice_uninit(&mut hashes_slab[pos..end], &stage_h[sb]);
+            write_slice_uninit(&mut run_lens_slab[pos..end], &stage_r[sb]);
             cursors[sb] = end;
             stage_len[sb] = 0;
+            counts.output_records = counts.output_records.saturating_add(BURST);
+            counts.dst_key_and_hash_bytes = counts
+                .dst_key_and_hash_bytes
+                .saturating_add(BURST.saturating_mul(per_rec_bytes));
         } else {
             stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
         }
     }
+    counts
 }
 
 /// Runs the merge stage across all `part_indices` owned by one output partition,
@@ -1811,7 +2105,7 @@ fn execute_merge_partition_inner<K: GroupKey>(
         }
     }
 
-    let use_flat_slab = scatter_spec.cols.is_empty() && size_of::<K>() <= 24;
+    let use_flat_slab = scatter_spec.cols.is_empty() && size_of::<K>() <= 32;
     let use_two_level = total_rows > thresholds.two_level;
     if use_flat_slab && !use_two_level {
         // 1-pass L2-resident 64- or 128-way contiguous flat-slab scatter reusing
@@ -2874,5 +3168,1396 @@ mod tests {
         drop(flat_tight);
         drop(tracked_tight);
         assert_eq!(tight_pool.reserved(), 0);
+    }
+
+    /// Wave R2 realistic-scale regression test for carried-hash
+    /// [`CompactFixed64StrKey`] and single-stream [`FlatSlabScratch`] scatter:
+    /// - verifies `size_of::<CompactFixed64StrKey>() <= 32` and `CHEAP_REHASH == true`;
+    /// - exercises both flat (`VarBinViewArray`) and front-coded
+    ///   (`RetainedFlatDict`) dictionary ingest-to-merge paths with raw non-RLE
+    ///   out-of-line strings;
+    /// - verifies `merge_string_bytes_hashed == 0`, `source_hash_scratch_bytes == 0`,
+    ///   exact histogram/copy/output record visit counts, `destination_key_and_hash_bytes <= 32 * N`,
+    ///   and `0` warm scratch alloc/realloc calls and bytes across ascending,
+    ///   descending, and alternating partition sizes;
+    /// - verifies exact byte-level collision equality under forced 64-bit hash collisions.
+    #[test]
+    fn test_wave_r2_compact_fixed64_carried_hash_zero_rehash_budget() {
+        use std::sync::Arc;
+
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::hash_utils::LocalByteHasher;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+        use vortex::array::dtype::{DType, Nullability};
+        use vortex::array::validity::Validity;
+        use vortex::buffer::Buffer;
+        use vortex::mask::Mask;
+
+        use crate::oracle::fused::test_support::count_thread_allocation_stats;
+        use crate::oracle::vortex_engine::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
+        use crate::oracle::vortex_engine::german_str::{
+            BYTE_HASHER_SEED, GermanStr, HashedGermanStr, SharedBorrowedDictRegistry, StrArena,
+            StrStore, hash_opt_bytes,
+        };
+        use crate::oracle::vortex_engine::ingest::{
+            FixedPlusStrLane, SegmentScratchBufs, WorkerState,
+        };
+        use crate::oracle::vortex_engine::key_layout::{
+            CompactFixed64StrKey, FixedPlusStrOutputSlot, GroupKey, KeyLayout,
+        };
+        use crate::oracle::vortex_engine::memory::{IngestReservationPool, TrackedReservation};
+        use crate::oracle::vortex_engine::partitions::{
+            PartitionInput, PartitionScatter, RadixSplitSpec, merge_scatter_metrics_snapshot,
+            reset_merge_scatter_metrics,
+        };
+        use crate::oracle::vortex_engine::top_k::BorrowedSortVal;
+        use crate::oracle::vortex_engine::vector::{
+            DecodedSegment, DictCodes, DictValuesCache, VortexColumn, WorkerScratch,
+        };
+        use crate::storage::file_cache::{
+            CacheOutcome, FlatDict, FlatDictKey, ImmutableFileCache, ObjectIdentity,
+            RetainedFlatDict, varbin_array_from_retained_flat_dict,
+        };
+        use wyrd_spec::DataTenantId;
+
+        // 1. Key layout & carried-hash invariants.
+        const { assert!(size_of::<CompactFixed64StrKey>() <= 32) };
+        const { assert!(size_of::<CompactFixed64StrKey>() < size_of::<(u128, HashedGermanStr)>()) };
+        assert_eq!(size_of::<CompactFixed64StrKey>(), 32);
+        const {
+            assert!(
+                <CompactFixed64StrKey as GroupKey>::CHEAP_REHASH,
+                "CompactFixed64StrKey must advertise CHEAP_REHASH == true"
+            );
+        };
+        const {
+            assert!(
+                !<CompactFixed64StrKey as GroupKey>::STORES_HASH,
+                "CompactFixed64StrKey carries its hash inline and must set STORES_HASH == false"
+            );
+        };
+
+        let aggs = [AggKind::CountStar];
+        let scatter_spec = ScatterSpec::build(&aggs);
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, true),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+        // Build 256 long (>12 B) distinct dictionary strings so every non-empty
+        // string is an out-of-line dictionary reference rather than inline.
+        let dict_strings: Vec<String> = (0..256usize)
+            .map(|i| format!("wyrd_carried_hash_search_phrase_entry_{i:04}"))
+            .collect();
+
+        // 2. Full ingest -> FlatSlabScratch merge for BOTH flat (`VarBinViewArray`)
+        //    and front-coded (`RetainedFlatDict`) dictionary representations.
+        let key_cols = vec![
+            (
+                0usize,
+                Arc::new(Field::new("user_id", DataType::Int64, false)),
+            ),
+            (
+                1usize,
+                Arc::new(Field::new("search_phrase", DataType::Utf8, true)),
+            ),
+        ];
+        let layout = KeyLayout::choose(&key_cols);
+        let KeyLayout::FixedPlusStr(fps_schema) = &layout else {
+            panic!("expected FixedPlusStr layout");
+        };
+        assert!(fps_schema.is_narrow_fixed());
+
+        let flat_varbin_dict =
+            VarBinViewArray::from_iter_str(dict_strings.iter().map(String::as_str)).into_array();
+
+        let mut flat_bytes = Vec::new();
+        let mut flat_offsets = Vec::with_capacity(dict_strings.len() + 1);
+        flat_offsets.push(0u32);
+        for s in &dict_strings {
+            flat_bytes.extend_from_slice(s.as_bytes());
+            flat_offsets.push(u32::try_from(flat_bytes.len()).expect("offsets fit u32"));
+        }
+        let flat_dict = FlatDict {
+            offsets: Buffer::from(flat_offsets),
+            bytes: flat_bytes,
+            is_sorted: true,
+            empty_code: None,
+            is_binary: false,
+        };
+        let file_cache = ImmutableFileCache::new(64 * 1024 * 1024, None);
+        let flat_dict_key = FlatDictKey {
+            tenant_id: DataTenantId::new(uuid::Uuid::now_v7()).expect("valid tenant id"),
+            object: ObjectIdentity::from_path("test/wave_r2_front_coded.vortex", None),
+            col_id: 1,
+            dict_slice_id: 0,
+        };
+        let CacheOutcome::Cached(cached_flat) = file_cache
+            .get_or_insert_flat_dict(flat_dict_key, flat_dict.retained_bytes(), || {
+                Ok::<_, ()>(flat_dict)
+            })
+            .expect("cache admits flat dict")
+        else {
+            panic!("expected cached FlatDict");
+        };
+        let front_coded_retained_dict = varbin_array_from_retained_flat_dict(
+            RetainedFlatDict::Cached(cached_flat),
+            DType::Utf8(Nullability::NonNullable),
+        );
+
+        for (dict_label, dict_values) in [
+            ("flat_varbinview", flat_varbin_dict),
+            ("front_coded_retained", front_coded_retained_dict),
+        ] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024));
+            let mut ws =
+                WorkerState::new_with_pool(&layout, &aggs, &scatter_spec, None, Some(&pool));
+            let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+            let mut local_dicts = Vec::new();
+            let mut arena = StrArena::new();
+            let mut dict_cache = DictValuesCache::default();
+            let mut vx_ctx =
+                vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+            let mut bufs = SegmentScratchBufs::default();
+
+            let seg_len = 16_384usize;
+            let num_segs = 4usize;
+            let total_ingest_rows = seg_len * num_segs;
+            {
+                let mut scratch = WorkerScratch {
+                    shared_dicts: &shared_dicts,
+                    local_dicts: &mut local_dicts,
+                    arena: &mut arena,
+                    hasher: &hasher,
+                    dict_cache: &mut dict_cache,
+                    shared_eval: None,
+                    ctx: &mut vx_ctx,
+                };
+                for seg_idx in 0..num_segs {
+                    let mut uids = Vec::with_capacity(seg_len);
+                    let mut codes = Vec::with_capacity(seg_len);
+                    for r in 0..seg_len {
+                        let g = seg_idx * seg_len + r;
+                        // Distinct adjacent keys -> raw non-RLE stream.
+                        uids.push(i64::try_from(g).expect("fits i64"));
+                        codes.push(u32::try_from((g * 37) % dict_strings.len()).expect("fits u32"));
+                    }
+                    let seg = DecodedSegment {
+                        columns: vec![
+                            VortexColumn::Primitive {
+                                array: PrimitiveArray::new(
+                                    Buffer::from(uids),
+                                    Validity::NonNullable,
+                                ),
+                                validity: Mask::new_true(seg_len),
+                                offset: 0,
+                                len: seg_len,
+                            },
+                            VortexColumn::Dict {
+                                codes: DictCodes::Primitive(PrimitiveArray::new(
+                                    Buffer::from(codes),
+                                    Validity::NonNullable,
+                                )),
+                                codes_validity: Mask::new_true(seg_len),
+                                values: dict_values.clone(),
+                                compacted: None,
+                                offset: 0,
+                                len: seg_len,
+                            },
+                        ],
+                        len: seg_len,
+                    };
+                    ws.ingest_segment(&seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+                        .expect("ingest segment");
+                }
+            }
+
+            let mut finished = match ws {
+                WorkerState::FixedPlusStr(fps) => match fps.lane {
+                    FixedPlusStrLane::U64 { main, .. } => main.finish(0, &aggs),
+                    FixedPlusStrLane::U128 { .. } => panic!("expected compact U64 lane"),
+                },
+                _ => panic!("expected FixedPlusStr worker state"),
+            };
+            let frozen_dicts = shared_dicts.freeze().expect("freeze dicts");
+            let worker_arenas = vec![arena.into_vec()];
+            let store = StrStore::new(frozen_dicts.as_slice(), &worker_arenas);
+            let ingest_res = IngestReservationPool::new(Vec::new());
+            let ctx = MergeContext {
+                aggs: &aggs,
+                scatter_spec: &scatter_spec,
+                mode: AggregateOutputMode::Final,
+                having: &[],
+                top_k: None,
+                num_key_cols: 2,
+                store: &store,
+                hasher: &hasher,
+                output_schema: &output_schema,
+                ingest_res: &ingest_res,
+            };
+            let part_inputs: Vec<PartitionInput<CompactFixed64StrKey>> = (0..NUM_PARTITIONS)
+                .map(|p| PartitionInput {
+                    flushed: std::mem::take(&mut finished.flushed[p]),
+                    scattered: std::mem::take(&mut finished.scattered[p]),
+                    ..Default::default()
+                })
+                .collect();
+
+            reset_merge_scatter_metrics();
+            let mut tracked = TrackedReservation::new("wave_r2_dict_merge", &pool);
+            let FlatSlabReuseResult { batches, .. } = execute_merge_partitions_reusing_flat_slab(
+                part_inputs,
+                &ctx,
+                &mut tracked,
+                (0, MERGE_LEAF_128_THRESHOLD, usize::MAX),
+                &|k_opt, ci| {
+                    let k = k_opt.expect("non-null");
+                    match fps_schema.output_order[ci] {
+                        FixedPlusStrOutputSlot::Fixed(fi) => fps_schema
+                            .fixed_schema
+                            .borrowed_sort_val(u128::from(k.fixed), fi),
+                        FixedPlusStrOutputSlot::Str => BorrowedSortVal::German(k.str),
+                    }
+                },
+                &|ks| {
+                    let fk: Vec<u128> = ks
+                        .iter()
+                        .map(|k| u128::from(k.expect("non-null").fixed))
+                        .collect();
+                    let sk: Vec<GermanStr> = ks.iter().map(|k| k.expect("non-null").str).collect();
+                    fps_schema.decode_keys(&fk, &sk, &store)
+                },
+            )
+            .expect("flat slab merge");
+            let snap = merge_scatter_metrics_snapshot();
+            assert_eq!(
+                snap.merge_string_bytes_hashed, 0,
+                "{dict_label}: merge must hash 0 string bytes"
+            );
+            assert_eq!(
+                snap.source_hash_scratch_bytes, 0,
+                "{dict_label}: carried-hash key must allocate 0 source-hash scratch bytes"
+            );
+            assert!(
+                snap.scatter_output_records > 0,
+                "{dict_label}: must exercise FlatSlabScratch scatter"
+            );
+            assert_eq!(
+                snap.scatter_histogram_record_visits, snap.scatter_output_records,
+                "{dict_label}: histogram visits must equal output records"
+            );
+            assert_eq!(
+                snap.scatter_copy_record_visits, snap.scatter_output_records,
+                "{dict_label}: copy visits must equal output records"
+            );
+            assert!(
+                snap.destination_key_and_hash_bytes <= 32 * snap.scatter_output_records,
+                "{dict_label}: destination key+hash bytes must be <= 32 * N (got {} for N={})",
+                snap.destination_key_and_hash_bytes,
+                snap.scatter_output_records
+            );
+
+            let merged_rows: i64 = batches
+                .iter()
+                .map(|b| {
+                    b.column(2)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Int64Array>()
+                        .expect("count col")
+                        .values()
+                        .iter()
+                        .sum::<i64>()
+                })
+                .sum();
+            assert_eq!(
+                usize::try_from(merged_rows).expect("non-negative"),
+                total_ingest_rows,
+                "{dict_label}: exact row conservation"
+            );
+            drop(tracked);
+            drop(finished);
+            drop(local_dicts);
+            drop(frozen_dicts);
+            assert_eq!(pool.reserved(), 0, "{dict_label}: pool must drain to 0");
+        }
+
+        // 3. Raw non-RLE realistic-scale FlatSlabScratch reuse across ascending,
+        //    descending, and alternating partition sizes with 0 warm scratch
+        //    alloc/realloc calls and bytes.
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024));
+            let mut arena = StrArena::new();
+            let mut str_handles: Vec<(GermanStr, u64)> = Vec::with_capacity(dict_strings.len());
+            for s in &dict_strings {
+                let gs = GermanStr::from_bytes_in_arena(s.as_bytes(), &mut arena);
+                let h = hash_opt_bytes(&hasher, Some(s.as_bytes()));
+                str_handles.push((gs, h));
+            }
+            let worker_arenas = vec![arena.into_vec()];
+            let store = StrStore::new(&[], &worker_arenas);
+            let ingest_res = IngestReservationPool::new(Vec::new());
+            let ctx = MergeContext {
+                aggs: &aggs,
+                scatter_spec: &scatter_spec,
+                mode: AggregateOutputMode::Final,
+                having: &[],
+                top_k: None,
+                num_key_cols: 2,
+                store: &store,
+                hasher: &hasher,
+                output_schema: &output_schema,
+                ingest_res: &ingest_res,
+            };
+            let spec = RadixSplitSpec {
+                num_buckets: MERGE_SUB_BUCKETS_NARROW,
+                shift: MERGE_RADIX_SHIFT,
+            };
+
+            let make_raw_non_rle_part =
+                |n: usize, seed: u64| -> Vec<PartitionScatter<CompactFixed64StrKey>> {
+                    let mut sp = PartitionScatter::<CompactFixed64StrKey>::new(&scatter_spec);
+                    // Reserve a non-power-of-two capacity (`n + 1`) so dropping
+                    // the input chunk frees directly instead of boxing a 24 B
+                    // `dyn Any` handle inside `RegionDepot::put_vec`, isolating
+                    // `FlatSlabScratch` allocations under `count_thread_allocation_stats`.
+                    sp.keys.reserve_exact(n + 1);
+                    for i in 0..n {
+                        let (gs, sh) = str_handles
+                            [(i * 19 + usize::try_from(seed).expect("fits")) % str_handles.len()];
+                        // Unique key per row -> raw non-RLE, empty `run_lens`.
+                        let fixed = (seed << 32) | (i as u64);
+                        sp.keys.push(CompactFixed64StrKey::new(fixed, gs, sh));
+                    }
+                    debug_assert!(sp.run_lens.is_empty());
+                    vec![sp]
+                };
+
+            let mut flat_slab = FlatSlabScratch::<CompactFixed64StrKey>::new();
+            let mut table = MergeTable::<CompactFixed64StrKey>::new(&aggs);
+            let mut tracked = TrackedReservation::new("wave_r2_orderings", &pool);
+
+            // Warm maximum capacity once (65,536 rows).
+            let max_part = 65_536usize;
+            let warm_input = make_raw_non_rle_part(max_part, 0);
+            flat_slab
+                .scatter_single_pass(Vec::new(), warm_input, spec, 0, &ctx, &mut tracked)
+                .expect("warm scatter_single_pass");
+            let warm_keys_ptr = flat_slab.keys.as_ptr() as usize;
+            let warm_keys_cap = flat_slab.keys.capacity();
+            assert!(warm_keys_cap >= max_part);
+            assert_eq!(flat_slab.hashes.capacity(), 0);
+            assert_eq!(flat_slab.src_hashes.capacity(), 0);
+            assert_eq!(flat_slab.flushed_hashes.capacity(), 0);
+
+            let orderings: [(&str, [usize; 4]); 3] = [
+                ("ascending", [8_192, 16_384, 32_768, 65_536]),
+                ("descending", [65_536, 32_768, 16_384, 8_192]),
+                ("alternating", [8_192, 65_536, 16_384, 65_536]),
+            ];
+            for (ord_idx, (label, sizes)) in orderings.iter().enumerate() {
+                let total_n: usize = sizes.iter().sum();
+                let prebuilt_inputs: Vec<Vec<PartitionScatter<CompactFixed64StrKey>>> = sizes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &sz)| make_raw_non_rle_part(sz, ((ord_idx + 1) * 16 + i) as u64))
+                    .collect();
+
+                reset_merge_scatter_metrics();
+                let mut total_merged_rows = 0u64;
+                for (step, inp_scattered) in prebuilt_inputs.into_iter().enumerate() {
+                    let expected_part_rows = sizes[step];
+                    let base = table.allocated_bytes();
+                    let (scatter_res, alloc_stats) = count_thread_allocation_stats(|| {
+                        flat_slab.scatter_single_pass(
+                            Vec::new(),
+                            inp_scattered,
+                            spec,
+                            base,
+                            &ctx,
+                            &mut tracked,
+                        )
+                    });
+                    scatter_res.expect("warm scatter_single_pass");
+                    assert_eq!(
+                        alloc_stats.alloc_calls, 0,
+                        "{label}[{step}]: warm scatter must perform 0 alloc_calls (got {alloc_stats:?})"
+                    );
+                    assert_eq!(
+                        alloc_stats.realloc_calls, 0,
+                        "{label}[{step}]: warm scatter must perform 0 realloc_calls (got {alloc_stats:?})"
+                    );
+                    assert_eq!(
+                        alloc_stats.allocated_bytes, 0,
+                        "{label}[{step}]: warm scatter must allocate 0 bytes (got {alloc_stats:?})"
+                    );
+                    assert_eq!(
+                        alloc_stats.reallocated_bytes, 0,
+                        "{label}[{step}]: warm scatter must reallocate 0 bytes (got {alloc_stats:?})"
+                    );
+                    assert_eq!(
+                        flat_slab.keys.as_ptr() as usize,
+                        warm_keys_ptr,
+                        "{label}[{step}]: flat_slab.keys pointer must stay stable"
+                    );
+                    assert_eq!(
+                        flat_slab.keys.capacity(),
+                        warm_keys_cap,
+                        "{label}[{step}]: flat_slab.keys capacity must stay stable"
+                    );
+                    assert_eq!(flat_slab.hashes.capacity(), 0);
+                    assert_eq!(flat_slab.src_hashes.capacity(), 0);
+                    assert_eq!(flat_slab.flushed_hashes.capacity(), 0);
+
+                    let mut part_rows = 0u64;
+                    let retained = flat_slab.allocated_bytes();
+                    for b in 0..spec.num_buckets {
+                        table.clear();
+                        let mut prev_alloc = table.allocated_bytes();
+                        table
+                            .merge_scattered_slice(
+                                flat_slab.bucket(b),
+                                &ctx,
+                                &mut tracked,
+                                retained,
+                                &mut prev_alloc,
+                            )
+                            .expect("merge bucket");
+                        assert_eq!(table.hashes.capacity(), 0);
+                        part_rows += table.acc_words.iter().copied().sum::<u64>();
+                    }
+                    assert_eq!(
+                        usize::try_from(part_rows).expect("fits"),
+                        expected_part_rows,
+                        "{label}[{step}]: exact bucket row conservation"
+                    );
+                    total_merged_rows += part_rows;
+                }
+                assert_eq!(usize::try_from(total_merged_rows).expect("fits"), total_n);
+
+                let snap = merge_scatter_metrics_snapshot();
+                assert_eq!(
+                    snap.merge_string_bytes_hashed, 0,
+                    "{label}: merge_string_bytes_hashed must be 0"
+                );
+                assert_eq!(
+                    snap.source_hash_scratch_bytes, 0,
+                    "{label}: source_hash_scratch_bytes must be 0"
+                );
+                assert_eq!(
+                    snap.scatter_histogram_record_visits, total_n as u64,
+                    "{label}: histogram visits must equal N"
+                );
+                assert_eq!(
+                    snap.scatter_copy_record_visits, total_n as u64,
+                    "{label}: copy visits must equal N"
+                );
+                assert_eq!(
+                    snap.scatter_output_records, total_n as u64,
+                    "{label}: output records must equal N"
+                );
+                assert!(
+                    snap.destination_key_and_hash_bytes <= 32 * (total_n as u64),
+                    "{label}: destination_key_and_hash_bytes ({}) must be <= 32 * N ({})",
+                    snap.destination_key_and_hash_bytes,
+                    32 * total_n
+                );
+            }
+
+            drop(table);
+            drop(flat_slab);
+            drop(tracked);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // 4. Forced 64-bit hash collision equality preservation.
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+            let mut arena = StrArena::new();
+            let gs_a = GermanStr::from_bytes_in_arena(b"collision_string_alpha_12345", &mut arena);
+            let gs_b = GermanStr::from_bytes_in_arena(b"collision_string_bravo_67890", &mut arena);
+            let gs_a_dup =
+                GermanStr::from_bytes_in_arena(b"collision_string_alpha_12345", &mut arena);
+            let worker_arenas = vec![arena.into_vec()];
+            let store = StrStore::new(&[], &worker_arenas);
+
+            let forced_hash = 0xDEAD_BEEF_CAFE_BABEu64;
+            let k_a = CompactFixed64StrKey::new(42, gs_a, forced_hash);
+            let k_b = CompactFixed64StrKey::new(42, gs_b, forced_hash);
+            let k_a_dup = CompactFixed64StrKey::new(42, gs_a_dup, forced_hash);
+            let k_diff_hash = CompactFixed64StrKey::new(42, gs_a, forced_hash ^ 1);
+
+            assert_eq!(
+                k_a.hash_key(&store, &hasher),
+                k_b.hash_key(&store, &hasher),
+                "forced collision keys must produce identical 64-bit hash_key"
+            );
+            assert!(
+                !k_a.eq_key(k_b, &store),
+                "exact byte-level equality must distinguish colliding strings"
+            );
+            assert!(
+                k_a.eq_key(k_a_dup, &store),
+                "identical strings at distinct arena offsets with same hash must compare equal"
+            );
+            assert!(
+                !k_a.eq_key(k_diff_hash, &store),
+                "cached-hash fast-reject must reject differing str_hash"
+            );
+
+            let ingest_res = IngestReservationPool::new(Vec::new());
+            let ctx = MergeContext {
+                aggs: &aggs,
+                scatter_spec: &scatter_spec,
+                mode: AggregateOutputMode::Final,
+                having: &[],
+                top_k: None,
+                num_key_cols: 2,
+                store: &store,
+                hasher: &hasher,
+                output_schema: &output_schema,
+                ingest_res: &ingest_res,
+            };
+            let mut sp = PartitionScatter::<CompactFixed64StrKey>::new(&scatter_spec);
+            sp.keys.extend_from_slice(&[k_a, k_b, k_a_dup, k_b, k_a]);
+            let mut flat_slab = FlatSlabScratch::<CompactFixed64StrKey>::new();
+            let mut table = MergeTable::<CompactFixed64StrKey>::new(&aggs);
+            let mut tracked = TrackedReservation::new("wave_r2_collision", &pool);
+            let spec = RadixSplitSpec {
+                num_buckets: MERGE_SUB_BUCKETS_NARROW,
+                shift: MERGE_RADIX_SHIFT,
+            };
+
+            reset_merge_scatter_metrics();
+            flat_slab
+                .scatter_single_pass(Vec::new(), vec![sp], spec, 0, &ctx, &mut tracked)
+                .expect("collision scatter");
+            let mut distinct_groups = 0usize;
+            let mut counts: Vec<u64> = Vec::new();
+            for b in 0..spec.num_buckets {
+                let slice = flat_slab.bucket(b);
+                if slice.is_empty() {
+                    continue;
+                }
+                table.clear();
+                let mut prev_alloc = table.allocated_bytes();
+                table
+                    .merge_scattered_slice(
+                        slice,
+                        &ctx,
+                        &mut tracked,
+                        flat_slab.allocated_bytes(),
+                        &mut prev_alloc,
+                    )
+                    .expect("collision merge");
+                distinct_groups += table.keys.len();
+                counts.extend_from_slice(&table.acc_words);
+            }
+            counts.sort_unstable();
+            assert_eq!(
+                distinct_groups, 2,
+                "forced hash collision must keep k_a and k_b as 2 distinct groups"
+            );
+            assert_eq!(
+                counts,
+                vec![2, 3],
+                "k_b must have count 2 and k_a + k_a_dup must merge to count 3"
+            );
+            let snap = merge_scatter_metrics_snapshot();
+            assert_eq!(snap.merge_string_bytes_hashed, 0);
+            assert_eq!(snap.source_hash_scratch_bytes, 0);
+
+            drop(table);
+            drop(flat_slab);
+            drop(tracked);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // 5. Positive controls proving counters are non-vacuous:
+        //    (a) Calling `StrStore::hash_with` directly (or via a byte-hashing
+        //        `GroupKey::hash_key`) automatically increments
+        //        `merge_string_bytes_hashed` by exact byte length, and a
+        //        non-cheap key increments `source_hash_scratch_bytes` by `8 * N`.
+        //    (b) An extra scatter pass without counter reset doubles copy/output
+        //        visits and pushes `destination_key_and_hash_bytes` above `32 * N`.
+        {
+            use crate::oracle::vortex_engine::german_str::mix_u64;
+
+            #[repr(C)]
+            #[derive(Clone, Copy, Debug)]
+            struct ByteHashingControlKey {
+                fixed: u64,
+                str: GermanStr,
+            }
+
+            impl GroupKey for ByteHashingControlKey {
+                const STORES_HASH: bool = true;
+                const CHEAP_REHASH: bool = false;
+                const ZERO: Self = Self {
+                    fixed: 0,
+                    str: GermanStr::NULL,
+                };
+
+                fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64 {
+                    mix_u64(self.fixed) ^ store.hash_with(self.str, hasher).rotate_left(17)
+                }
+
+                fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
+                    self.fixed == other.fixed && store.eq(self.str, other.str)
+                }
+
+                fn tag_arena_id(self, worker_idx: u16) -> Self {
+                    Self {
+                        fixed: self.fixed,
+                        str: self.str.with_arena_id(worker_idx),
+                    }
+                }
+            }
+
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+            let mut arena = StrArena::new();
+            let sample_bytes = b"positive_control_string_payload_2026";
+            let gs = GermanStr::from_bytes_in_arena(sample_bytes, &mut arena);
+            let worker_arenas = vec![arena.into_vec()];
+            let store = StrStore::new(&[], &worker_arenas);
+
+            // Direct `StrStore::hash_with` positive control.
+            reset_merge_scatter_metrics();
+            let _ = store.hash_with(gs, &hasher);
+            assert_eq!(
+                merge_scatter_metrics_snapshot().merge_string_bytes_hashed,
+                sample_bytes.len() as u64,
+                "direct StrStore::hash_with call must increment merge_string_bytes_hashed by bytes.len()"
+            );
+
+            let ingest_res = IngestReservationPool::new(Vec::new());
+            let ctx = MergeContext {
+                aggs: &aggs,
+                scatter_spec: &scatter_spec,
+                mode: AggregateOutputMode::Final,
+                having: &[],
+                top_k: None,
+                num_key_cols: 2,
+                store: &store,
+                hasher: &hasher,
+                output_schema: &output_schema,
+                ingest_res: &ingest_res,
+            };
+            let spec = RadixSplitSpec {
+                num_buckets: MERGE_SUB_BUCKETS_NARROW,
+                shift: MERGE_RADIX_SHIFT,
+            };
+            let n_ctrl = 128usize;
+
+            // (a) Byte-hashing non-cheap key positive control.
+            let mut sp_ctrl = PartitionScatter::<ByteHashingControlKey>::new(&scatter_spec);
+            for i in 0..n_ctrl {
+                sp_ctrl.keys.push(ByteHashingControlKey {
+                    fixed: i as u64,
+                    str: gs,
+                });
+            }
+            let mut flat_ctrl = FlatSlabScratch::<ByteHashingControlKey>::new();
+            let mut tracked_ctrl = TrackedReservation::new("wave_r2_ctrl_byte_hash", &pool);
+            reset_merge_scatter_metrics();
+            flat_ctrl
+                .scatter_single_pass(Vec::new(), vec![sp_ctrl], spec, 0, &ctx, &mut tracked_ctrl)
+                .expect("byte-hashing control scatter");
+            let snap_ctrl = merge_scatter_metrics_snapshot();
+            assert_eq!(
+                snap_ctrl.merge_string_bytes_hashed,
+                (n_ctrl * sample_bytes.len()) as u64,
+                "byte-hashing positive control must record exact bytes hashed through StrStore::hash_with"
+            );
+            assert_eq!(
+                snap_ctrl.source_hash_scratch_bytes,
+                (n_ctrl * size_of::<u64>()) as u64,
+                "non-cheap positive control must record 8 * N source-hash scratch bytes"
+            );
+            drop(flat_ctrl);
+            drop(tracked_ctrl);
+
+            // (b) Extra scatter pass positive control on CompactFixed64StrKey.
+            let sh = hash_opt_bytes(&hasher, Some(sample_bytes));
+            let make_ctrl_chunk = || {
+                let mut sp = PartitionScatter::<CompactFixed64StrKey>::new(&scatter_spec);
+                for i in 0..n_ctrl {
+                    sp.keys.push(CompactFixed64StrKey::new(i as u64, gs, sh));
+                }
+                vec![sp]
+            };
+            let mut flat_extra = FlatSlabScratch::<CompactFixed64StrKey>::new();
+            let mut tracked_extra = TrackedReservation::new("wave_r2_ctrl_extra_pass", &pool);
+            reset_merge_scatter_metrics();
+            flat_extra
+                .scatter_single_pass(
+                    Vec::new(),
+                    make_ctrl_chunk(),
+                    spec,
+                    0,
+                    &ctx,
+                    &mut tracked_extra,
+                )
+                .expect("first pass");
+            flat_extra
+                .scatter_single_pass(
+                    Vec::new(),
+                    make_ctrl_chunk(),
+                    spec,
+                    0,
+                    &ctx,
+                    &mut tracked_extra,
+                )
+                .expect("extra pass");
+            let snap_extra = merge_scatter_metrics_snapshot();
+            assert_eq!(
+                snap_extra.scatter_histogram_record_visits,
+                (2 * n_ctrl) as u64
+            );
+            assert_eq!(snap_extra.scatter_copy_record_visits, (2 * n_ctrl) as u64);
+            assert_eq!(snap_extra.scatter_output_records, (2 * n_ctrl) as u64);
+            assert!(
+                snap_extra.destination_key_and_hash_bytes > (32 * n_ctrl) as u64,
+                "extra scatter pass must exceed 32 * N destination byte budget"
+            );
+            drop(flat_extra);
+            drop(tracked_extra);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // 6. Full N = 1,048,576 raw non-RLE Composite matrix covering:
+        //    - real dictionary ingest (`WorkerState::ingest_segment`) for BOTH
+        //      flat (`VarBinViewArray`) and front-coded (`RetainedFlatDict`) dicts,
+        //    - both fixed widths (`u64` 32B carried-hash flat-slab lane and
+        //      `u128` 48B wide radix-scatter lane, never bypassing scatter),
+        //    - worker counts `{1, 4}` across real threads.
+        {
+            const MATRIX_N: usize = 1_048_576;
+            const SEG_LEN: usize = 16_384;
+
+            let wide_key_cols = vec![
+                (
+                    0usize,
+                    Arc::new(Field::new("user_id", DataType::Int64, true)),
+                ),
+                (
+                    1usize,
+                    Arc::new(Field::new("region_id", DataType::Int32, false)),
+                ),
+                (
+                    2usize,
+                    Arc::new(Field::new("search_phrase", DataType::Utf8, true)),
+                ),
+            ];
+            let wide_layout = KeyLayout::choose(&wide_key_cols);
+            let KeyLayout::FixedPlusStr(wide_fps_schema) = &wide_layout else {
+                panic!("expected wide FixedPlusStr layout");
+            };
+            assert!(
+                !wide_fps_schema.is_narrow_fixed(),
+                "nullable Int64 + Int32 + Utf8 (>64 bits) must select wide u128 FixedPlusStr lane"
+            );
+            let wide_output_schema = Arc::new(Schema::new(vec![
+                Field::new("user_id", DataType::Int64, true),
+                Field::new("region_id", DataType::Int32, false),
+                Field::new("search_phrase", DataType::Utf8, true),
+                Field::new("c", DataType::Int64, false),
+            ]));
+
+            let matrix_flat_dict =
+                VarBinViewArray::from_iter_str(dict_strings.iter().map(String::as_str))
+                    .into_array();
+            let mut m_flat_bytes = Vec::new();
+            let mut m_flat_offsets = Vec::with_capacity(dict_strings.len() + 1);
+            m_flat_offsets.push(0u32);
+            for s in &dict_strings {
+                m_flat_bytes.extend_from_slice(s.as_bytes());
+                m_flat_offsets.push(u32::try_from(m_flat_bytes.len()).expect("offsets fit u32"));
+            }
+            let m_flat = FlatDict {
+                offsets: Buffer::from(m_flat_offsets),
+                bytes: m_flat_bytes,
+                is_sorted: true,
+                empty_code: None,
+                is_binary: false,
+            };
+            let m_cache = ImmutableFileCache::new(64 * 1024 * 1024, None);
+            let m_key = FlatDictKey {
+                tenant_id: DataTenantId::new(uuid::Uuid::now_v7()).expect("valid tenant id"),
+                object: ObjectIdentity::from_path("test/wave_r2_matrix_front_coded.vortex", None),
+                col_id: 2,
+                dict_slice_id: 0,
+            };
+            let CacheOutcome::Cached(m_cached) = m_cache
+                .get_or_insert_flat_dict(m_key, m_flat.retained_bytes(), || Ok::<_, ()>(m_flat))
+                .expect("cache admits matrix flat dict")
+            else {
+                panic!("expected cached FlatDict");
+            };
+            let matrix_front_coded_dict = varbin_array_from_retained_flat_dict(
+                RetainedFlatDict::Cached(m_cached),
+                DType::Utf8(Nullability::NonNullable),
+            );
+
+            // 6a. Narrow `u64` (`CompactFixed64StrKey`) 1,048,576-row dictionary
+            //     ingest -> FlatSlabScratch merge across flat & front-coded dicts
+            //     and workers `{1, 4}`.
+            for (dict_label, dict_values, workers) in [
+                ("u64_flat_w1", matrix_flat_dict.clone(), 1usize),
+                ("u64_flat_w4", matrix_flat_dict.clone(), 4usize),
+                (
+                    "u64_front_coded_w1",
+                    matrix_front_coded_dict.clone(),
+                    1usize,
+                ),
+                (
+                    "u64_front_coded_w4",
+                    matrix_front_coded_dict.clone(),
+                    4usize,
+                ),
+            ] {
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 * 1024 * 1024));
+                let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+                let total_segs = MATRIX_N / SEG_LEN;
+                let segs_per_worker = total_segs / workers;
+
+                let worker_results: Vec<_> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for w in 0..workers {
+                        let pool = Arc::clone(&pool);
+                        let shared_dicts_ref = &shared_dicts;
+                        let layout_ref = &layout;
+                        let aggs_ref = &aggs;
+                        let scatter_spec_ref = &scatter_spec;
+                        let dict_vals = dict_values.clone();
+                        let dict_len = dict_strings.len();
+                        handles.push(scope.spawn(move || {
+                            let mut ws = WorkerState::new_with_pool(
+                                layout_ref,
+                                aggs_ref,
+                                scatter_spec_ref,
+                                None,
+                                Some(&pool),
+                            );
+                            let mut local_dicts = Vec::new();
+                            let mut arena = StrArena::new();
+                            let worker_hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+                            let mut dict_cache = DictValuesCache::default();
+                            let mut vx_ctx = vortex::array::ExecutionCtx::new(
+                                vortex::session::VortexSession::empty(),
+                            );
+                            let mut bufs = SegmentScratchBufs::default();
+                            {
+                                let mut scratch = WorkerScratch {
+                                    shared_dicts: shared_dicts_ref,
+                                    local_dicts: &mut local_dicts,
+                                    arena: &mut arena,
+                                    hasher: &worker_hasher,
+                                    dict_cache: &mut dict_cache,
+                                    shared_eval: None,
+                                    ctx: &mut vx_ctx,
+                                };
+                                for ls in 0..segs_per_worker {
+                                    let seg_idx = w * segs_per_worker + ls;
+                                    let base_row = seg_idx * SEG_LEN;
+                                    let mut uids = Vec::with_capacity(SEG_LEN);
+                                    let mut codes = Vec::with_capacity(SEG_LEN);
+                                    for r in 0..SEG_LEN {
+                                        let g = base_row + r;
+                                        uids.push(i64::try_from(g).expect("fits i64"));
+                                        codes
+                                            .push(u32::try_from((g * 37) % dict_len).expect("u32"));
+                                    }
+                                    let seg = DecodedSegment {
+                                        columns: vec![
+                                            VortexColumn::Primitive {
+                                                array: PrimitiveArray::new(
+                                                    Buffer::from(uids),
+                                                    Validity::NonNullable,
+                                                ),
+                                                validity: Mask::new_true(SEG_LEN),
+                                                offset: 0,
+                                                len: SEG_LEN,
+                                            },
+                                            VortexColumn::Dict {
+                                                codes: DictCodes::Primitive(PrimitiveArray::new(
+                                                    Buffer::from(codes),
+                                                    Validity::NonNullable,
+                                                )),
+                                                codes_validity: Mask::new_true(SEG_LEN),
+                                                values: dict_vals.clone(),
+                                                compacted: None,
+                                                offset: 0,
+                                                len: SEG_LEN,
+                                            },
+                                        ],
+                                        len: SEG_LEN,
+                                    };
+                                    ws.ingest_segment(
+                                        &seg,
+                                        aggs_ref,
+                                        scatter_spec_ref,
+                                        &mut scratch,
+                                        &mut bufs,
+                                    )
+                                    .expect("u64 1M dict ingest");
+                                }
+                            }
+                            ws.flush_l2();
+                            let finished = match ws {
+                                WorkerState::FixedPlusStr(fps) => match fps.lane {
+                                    FixedPlusStrLane::U64 { main, .. } => {
+                                        main.finish(u16::try_from(w).expect("w fits u16"), aggs_ref)
+                                    }
+                                    FixedPlusStrLane::U128 { .. } => panic!("expected U64 lane"),
+                                },
+                                _ => panic!("expected FixedPlusStr"),
+                            };
+                            (finished, arena.into_vec())
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("u64 ingest worker join"))
+                        .collect()
+                });
+
+                let mut part_inputs: Vec<PartitionInput<CompactFixed64StrKey>> = (0
+                    ..NUM_PARTITIONS)
+                    .map(|_| PartitionInput::default())
+                    .collect();
+                let mut worker_arenas = Vec::with_capacity(workers);
+                for (mut finished, arena_vec) in worker_results {
+                    worker_arenas.push(arena_vec);
+                    for (p, inp) in part_inputs.iter_mut().enumerate() {
+                        inp.flushed.append(&mut finished.flushed[p]);
+                        inp.scattered.append(&mut finished.scattered[p]);
+                    }
+                }
+                let frozen_dicts = shared_dicts.freeze().expect("freeze u64 dicts");
+                let store = StrStore::new(frozen_dicts.as_slice(), &worker_arenas);
+                let ingest_res = IngestReservationPool::new(Vec::new());
+                let part_slots: Vec<Mutex<Option<PartitionInput<CompactFixed64StrKey>>>> =
+                    part_inputs
+                        .into_iter()
+                        .map(|p| Mutex::new(Some(p)))
+                        .collect();
+                let parts_per_worker = NUM_PARTITIONS / workers;
+
+                reset_merge_scatter_metrics();
+                let merged_rows: i64 = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for w in 0..workers {
+                        let pool = Arc::clone(&pool);
+                        let store_ref = &store;
+                        let aggs_ref = &aggs;
+                        let scatter_spec_ref = &scatter_spec;
+                        let output_schema_ref = &output_schema;
+                        let ingest_res_ref = &ingest_res;
+                        let part_slots_ref = &part_slots;
+                        handles.push(scope.spawn(move || {
+                            let merge_hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+                            let ctx = MergeContext {
+                                aggs: aggs_ref,
+                                scatter_spec: scatter_spec_ref,
+                                mode: AggregateOutputMode::Final,
+                                having: &[],
+                                top_k: None,
+                                num_key_cols: 2,
+                                store: store_ref,
+                                hasher: &merge_hasher,
+                                output_schema: output_schema_ref,
+                                ingest_res: ingest_res_ref,
+                            };
+                            let mut scratch =
+                                MergeScratch::<CompactFixed64StrKey>::new(aggs_ref.len());
+                            let mut table = MergeTable::<CompactFixed64StrKey>::new(aggs_ref);
+                            let mut flat_slab = FlatSlabScratch::<CompactFixed64StrKey>::new();
+                            let mut tracked = TrackedReservation::new(
+                                format!("wave_r2_{dict_label}_m{w}"),
+                                &pool,
+                            );
+                            let thresholds = MergeThresholds {
+                                direct: 0,
+                                leaf_128: MERGE_LEAF_128_THRESHOLD,
+                                two_level: usize::MAX,
+                            };
+                            let mut local_rows = 0i64;
+                            for lp in 0..parts_per_worker {
+                                let p = w * parts_per_worker + lp;
+                                let inp = part_slots_ref[p]
+                                    .lock()
+                                    .expect("slot lock")
+                                    .take()
+                                    .expect("partition present");
+                                let batches = execute_merge_partition_inner(
+                                    inp,
+                                    &ctx,
+                                    thresholds,
+                                    &mut tracked,
+                                    &mut scratch,
+                                    &mut table,
+                                    &mut flat_slab,
+                                    &|k_opt, ci| {
+                                        let k = k_opt.expect("non-null");
+                                        match fps_schema.output_order[ci] {
+                                            FixedPlusStrOutputSlot::Fixed(fi) => fps_schema
+                                                .fixed_schema
+                                                .borrowed_sort_val(u128::from(k.fixed), fi),
+                                            FixedPlusStrOutputSlot::Str => {
+                                                BorrowedSortVal::German(k.str)
+                                            }
+                                        }
+                                    },
+                                    &|ks| {
+                                        let fk: Vec<u128> = ks
+                                            .iter()
+                                            .map(|k| u128::from(k.expect("non-null").fixed))
+                                            .collect();
+                                        let sk: Vec<GermanStr> =
+                                            ks.iter().map(|k| k.expect("non-null").str).collect();
+                                        fps_schema.decode_keys(&fk, &sk, store_ref)
+                                    },
+                                )
+                                .expect("u64 1M flat-slab merge");
+                                assert_eq!(flat_slab.hashes.capacity(), 0);
+                                assert_eq!(flat_slab.src_hashes.capacity(), 0);
+                                assert_eq!(table.hashes.capacity(), 0);
+                                for b in &batches {
+                                    local_rows += b
+                                        .column(2)
+                                        .as_any()
+                                        .downcast_ref::<arrow::array::Int64Array>()
+                                        .expect("count col")
+                                        .values()
+                                        .iter()
+                                        .sum::<i64>();
+                                }
+                            }
+                            drop(flat_slab);
+                            drop(table);
+                            drop(scratch);
+                            drop(tracked);
+                            local_rows
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("u64 merge worker join"))
+                        .sum()
+                });
+
+                let snap = merge_scatter_metrics_snapshot();
+                assert_eq!(
+                    usize::try_from(merged_rows).expect("fits"),
+                    MATRIX_N,
+                    "{dict_label}: exact 1,048,576 row conservation"
+                );
+                assert_eq!(
+                    snap.merge_string_bytes_hashed, 0,
+                    "{dict_label}: merge_string_bytes_hashed must be 0 at N=1,048,576"
+                );
+                assert_eq!(
+                    snap.source_hash_scratch_bytes, 0,
+                    "{dict_label}: source_hash_scratch_bytes must be 0 at N=1,048,576"
+                );
+                assert_eq!(
+                    snap.scatter_histogram_record_visits, MATRIX_N as u64,
+                    "{dict_label}: histogram visits must equal 1,048,576"
+                );
+                assert_eq!(
+                    snap.scatter_copy_record_visits, MATRIX_N as u64,
+                    "{dict_label}: copy visits must equal 1,048,576"
+                );
+                assert_eq!(
+                    snap.scatter_output_records, MATRIX_N as u64,
+                    "{dict_label}: output records must equal 1,048,576"
+                );
+                assert!(
+                    snap.destination_key_and_hash_bytes <= 32 * (MATRIX_N as u64),
+                    "{dict_label}: destination_key_and_hash_bytes ({}) must be <= 32 * N ({})",
+                    snap.destination_key_and_hash_bytes,
+                    32 * MATRIX_N
+                );
+                drop(frozen_dicts);
+                assert_eq!(pool.reserved(), 0, "{dict_label}: pool must drain to 0");
+            }
+
+            // 6b. Wide `u128` (`(u128, HashedGermanStr)`) 1,048,576-row dictionary
+            //     ingest -> radix scatter merge (`direct = 0`, exercising real
+            //     64-way radix scatter) across flat & front-coded dicts and
+            //     workers `{1, 4}`.
+            for (dict_label, dict_values, workers) in [
+                ("u128_flat_w1", matrix_flat_dict.clone(), 1usize),
+                ("u128_flat_w4", matrix_flat_dict, 4usize),
+                (
+                    "u128_front_coded_w1",
+                    matrix_front_coded_dict.clone(),
+                    1usize,
+                ),
+                ("u128_front_coded_w4", matrix_front_coded_dict, 4usize),
+            ] {
+                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 * 1024 * 1024));
+                let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+                let total_segs = MATRIX_N / SEG_LEN;
+                let segs_per_worker = total_segs / workers;
+
+                let worker_results: Vec<_> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for w in 0..workers {
+                        let pool = Arc::clone(&pool);
+                        let shared_dicts_ref = &shared_dicts;
+                        let layout_ref = &wide_layout;
+                        let aggs_ref = &aggs;
+                        let scatter_spec_ref = &scatter_spec;
+                        let dict_vals = dict_values.clone();
+                        let dict_len = dict_strings.len();
+                        handles.push(scope.spawn(move || {
+                            let mut ws = WorkerState::new_with_pool(
+                                layout_ref,
+                                aggs_ref,
+                                scatter_spec_ref,
+                                None,
+                                Some(&pool),
+                            );
+                            let mut local_dicts = Vec::new();
+                            let mut arena = StrArena::new();
+                            let worker_hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+                            let mut dict_cache = DictValuesCache::default();
+                            let mut vx_ctx = vortex::array::ExecutionCtx::new(
+                                vortex::session::VortexSession::empty(),
+                            );
+                            let mut bufs = SegmentScratchBufs::default();
+                            {
+                                let mut scratch = WorkerScratch {
+                                    shared_dicts: shared_dicts_ref,
+                                    local_dicts: &mut local_dicts,
+                                    arena: &mut arena,
+                                    hasher: &worker_hasher,
+                                    dict_cache: &mut dict_cache,
+                                    shared_eval: None,
+                                    ctx: &mut vx_ctx,
+                                };
+                                for ls in 0..segs_per_worker {
+                                    let seg_idx = w * segs_per_worker + ls;
+                                    let base_row = seg_idx * SEG_LEN;
+                                    let mut uids = Vec::with_capacity(SEG_LEN);
+                                    let mut regions = Vec::with_capacity(SEG_LEN);
+                                    let mut codes = Vec::with_capacity(SEG_LEN);
+                                    for r in 0..SEG_LEN {
+                                        let g = base_row + r;
+                                        uids.push(i64::try_from(g).expect("fits i64"));
+                                        regions.push(i32::try_from(g % 1024).expect("fits i32"));
+                                        codes
+                                            .push(u32::try_from((g * 37) % dict_len).expect("u32"));
+                                    }
+                                    let seg = DecodedSegment {
+                                        columns: vec![
+                                            VortexColumn::Primitive {
+                                                array: PrimitiveArray::new(
+                                                    Buffer::from(uids),
+                                                    Validity::AllValid,
+                                                ),
+                                                validity: Mask::new_true(SEG_LEN),
+                                                offset: 0,
+                                                len: SEG_LEN,
+                                            },
+                                            VortexColumn::Primitive {
+                                                array: PrimitiveArray::new(
+                                                    Buffer::from(regions),
+                                                    Validity::NonNullable,
+                                                ),
+                                                validity: Mask::new_true(SEG_LEN),
+                                                offset: 0,
+                                                len: SEG_LEN,
+                                            },
+                                            VortexColumn::Dict {
+                                                codes: DictCodes::Primitive(PrimitiveArray::new(
+                                                    Buffer::from(codes),
+                                                    Validity::NonNullable,
+                                                )),
+                                                codes_validity: Mask::new_true(SEG_LEN),
+                                                values: dict_vals.clone(),
+                                                compacted: None,
+                                                offset: 0,
+                                                len: SEG_LEN,
+                                            },
+                                        ],
+                                        len: SEG_LEN,
+                                    };
+                                    ws.ingest_segment(
+                                        &seg,
+                                        aggs_ref,
+                                        scatter_spec_ref,
+                                        &mut scratch,
+                                        &mut bufs,
+                                    )
+                                    .expect("u128 1M dict ingest");
+                                }
+                            }
+                            ws.flush_l2();
+                            let finished = match ws {
+                                WorkerState::FixedPlusStr(fps) => match fps.lane {
+                                    FixedPlusStrLane::U128 { main, .. } => {
+                                        main.finish(u16::try_from(w).expect("w fits u16"), aggs_ref)
+                                    }
+                                    FixedPlusStrLane::U64 { .. } => panic!("expected U128 lane"),
+                                },
+                                _ => panic!("expected FixedPlusStr"),
+                            };
+                            (finished, arena.into_vec())
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("u128 ingest worker join"))
+                        .collect()
+                });
+
+                let mut part_inputs: Vec<PartitionInput<(u128, HashedGermanStr)>> = (0
+                    ..NUM_PARTITIONS)
+                    .map(|_| PartitionInput::default())
+                    .collect();
+                let mut worker_arenas = Vec::with_capacity(workers);
+                for (mut finished, arena_vec) in worker_results {
+                    worker_arenas.push(arena_vec);
+                    for (p, inp) in part_inputs.iter_mut().enumerate() {
+                        inp.flushed.append(&mut finished.flushed[p]);
+                        inp.scattered.append(&mut finished.scattered[p]);
+                    }
+                }
+                let frozen_dicts = shared_dicts.freeze().expect("freeze u128 dicts");
+                let store = StrStore::new(frozen_dicts.as_slice(), &worker_arenas);
+                let ingest_res = IngestReservationPool::new(Vec::new());
+                let part_slots: Vec<PartitionSlot<(u128, HashedGermanStr)>> = part_inputs
+                    .into_iter()
+                    .map(|p| Mutex::new(Some(p)))
+                    .collect();
+                let parts_per_worker = NUM_PARTITIONS / workers;
+
+                reset_merge_scatter_metrics();
+                let merged_rows: i64 = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for w in 0..workers {
+                        let pool = Arc::clone(&pool);
+                        let store_ref = &store;
+                        let aggs_ref = &aggs;
+                        let scatter_spec_ref = &scatter_spec;
+                        let output_schema_ref = &wide_output_schema;
+                        let ingest_res_ref = &ingest_res;
+                        let part_slots_ref = &part_slots;
+                        handles.push(scope.spawn(move || {
+                            let merge_hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+                            let ctx = MergeContext {
+                                aggs: aggs_ref,
+                                scatter_spec: scatter_spec_ref,
+                                mode: AggregateOutputMode::Final,
+                                having: &[],
+                                top_k: None,
+                                num_key_cols: 3,
+                                store: store_ref,
+                                hasher: &merge_hasher,
+                                output_schema: output_schema_ref,
+                                ingest_res: ingest_res_ref,
+                            };
+                            let mut scratch =
+                                MergeScratch::<(u128, HashedGermanStr)>::new(aggs_ref.len());
+                            let mut table = MergeTable::<(u128, HashedGermanStr)>::new(aggs_ref);
+                            let mut flat_slab = FlatSlabScratch::<(u128, HashedGermanStr)>::new();
+                            let mut tracked = TrackedReservation::new(
+                                format!("wave_r2_{dict_label}_m{w}"),
+                                &pool,
+                            );
+                            let thresholds = MergeThresholds {
+                                direct: 0,
+                                leaf_128: MERGE_LEAF_128_THRESHOLD,
+                                two_level: usize::MAX,
+                            };
+                            let mut local_rows = 0i64;
+                            for lp in 0..parts_per_worker {
+                                let p = w * parts_per_worker + lp;
+                                let inp = part_slots_ref[p]
+                                    .lock()
+                                    .expect("slot lock")
+                                    .take()
+                                    .expect("partition present");
+                                let batches = execute_merge_partition_inner(
+                                    inp,
+                                    &ctx,
+                                    thresholds,
+                                    &mut tracked,
+                                    &mut scratch,
+                                    &mut table,
+                                    &mut flat_slab,
+                                    &|k_opt, ci| {
+                                        let (fixed, hgs) = k_opt.expect("non-null");
+                                        match wide_fps_schema.output_order[ci] {
+                                            FixedPlusStrOutputSlot::Fixed(fi) => wide_fps_schema
+                                                .fixed_schema
+                                                .borrowed_sort_val(fixed, fi),
+                                            FixedPlusStrOutputSlot::Str => {
+                                                BorrowedSortVal::German(hgs.str)
+                                            }
+                                        }
+                                    },
+                                    &|ks| {
+                                        let fk: Vec<u128> =
+                                            ks.iter().map(|k| k.expect("non-null").0).collect();
+                                        let sk: Vec<GermanStr> =
+                                            ks.iter().map(|k| k.expect("non-null").1.str).collect();
+                                        wide_fps_schema.decode_keys(&fk, &sk, store_ref)
+                                    },
+                                )
+                                .expect("u128 1M radix-scatter merge");
+                                // Wide 48B key uses 64-way radix scatter (not flat slab)
+                                // and still keeps all side hash buffers at 0 capacity.
+                                assert_eq!(scratch.sb_flushed_hashes.capacity(), 0);
+                                assert_eq!(scratch.sb_scattered_hashes.capacity(), 0);
+                                assert_eq!(table.hashes.capacity(), 0);
+                                for b in &batches {
+                                    local_rows += b
+                                        .column(3)
+                                        .as_any()
+                                        .downcast_ref::<arrow::array::Int64Array>()
+                                        .expect("count col")
+                                        .values()
+                                        .iter()
+                                        .sum::<i64>();
+                                }
+                            }
+                            drop(flat_slab);
+                            drop(table);
+                            drop(scratch);
+                            drop(tracked);
+                            local_rows
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("u128 merge worker join"))
+                        .sum()
+                });
+
+                let snap = merge_scatter_metrics_snapshot();
+                assert_eq!(
+                    usize::try_from(merged_rows).expect("fits"),
+                    MATRIX_N,
+                    "{dict_label}: exact 1,048,576 row conservation"
+                );
+                assert_eq!(
+                    snap.merge_string_bytes_hashed, 0,
+                    "{dict_label}: merge_string_bytes_hashed must be 0 at N=1,048,576"
+                );
+                assert_eq!(
+                    snap.source_hash_scratch_bytes, 0,
+                    "{dict_label}: source_hash_scratch_bytes must be 0 at N=1,048,576"
+                );
+                drop(frozen_dicts);
+                assert_eq!(pool.reserved(), 0, "{dict_label}: pool must drain to 0");
+            }
+        }
     }
 }

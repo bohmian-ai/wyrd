@@ -2606,7 +2606,13 @@ impl<'a> StrStore<'a> {
     /// Hashes `s` with `hasher`, returning [`STR_NULL_HASH`] for SQL `NULL`.
     #[inline]
     pub(crate) fn hash_with(&self, s: GermanStr, hasher: &LocalByteHasher) -> u64 {
-        self.with_bytes(s, |opt| hash_opt_bytes(hasher, opt))
+        self.with_bytes(s, |opt| {
+            #[cfg(test)]
+            if let Some(b) = opt {
+                super::partitions::record_merge_string_bytes_hashed(b.len());
+            }
+            hash_opt_bytes(hasher, opt)
+        })
     }
 }
 

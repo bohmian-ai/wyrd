@@ -7519,22 +7519,165 @@ impl CompactResolveScratch {
     }
 }
 
+/// Bijective 64-bit avalanche mixer used to derive uniformly distributed
+/// overflow-subdivision route bits from any 64-bit bucket hash.
+///
+/// Because this mixer is deterministic and bijective on `u64`, identical hashes
+/// always map to the same sub-partition while sequential or fixed-prefix hashes
+/// split evenly across binary subdivision branches.
+#[inline]
+#[must_use]
+const fn compact_overflow_route_hash(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Hash-space sub-partition filter used for bounded-table overflow routing in
+/// [`CompactHashBucketTable`].
+///
+/// At `depth == 0`, every hash matches without extra bit mixing. When a bounded
+/// ingest overflows, the active split forks into two disjoint child splits
+/// fixing the next bit of [`compact_overflow_route_hash`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompactHashSubSplit {
+    /// Number of route bits currently fixed (`0` = full unfiltered partition).
+    pub(crate) depth: u8,
+    /// Required low-`depth` bit pattern of [`compact_overflow_route_hash`].
+    pub(crate) branch: u64,
+}
+
+impl CompactHashSubSplit {
+    /// Returns `true` when `hash` belongs to this hash-space sub-partition.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn matches(self, hash: u64) -> bool {
+        if self.depth == 0 {
+            return true;
+        }
+        let mask = if self.depth >= 64 {
+            u64::MAX
+        } else {
+            (1_u64 << self.depth) - 1
+        };
+        (compact_overflow_route_hash(hash) & mask) == self.branch
+    }
+
+    /// Splits this sub-partition into two disjoint child sub-partitions on the
+    /// next route bit, or returns `None` when maximum route depth (`63`) has
+    /// already been reached.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn split_children(self) -> Option<[Self; 2]> {
+        if self.depth >= 63 {
+            return None;
+        }
+        let bit = 1_u64 << self.depth;
+        let next_depth = self.depth + 1;
+        Some([
+            Self {
+                depth: next_depth,
+                branch: self.branch,
+            },
+            Self {
+                depth: next_depth,
+                branch: self.branch | bit,
+            },
+        ])
+    }
+}
+
+/// Outcome of one bounded partition ingest attempt in
+/// [`CompactHashBucketTable::try_ingest_partition_bounded`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactBoundedIngestStatus {
+    /// All matching non-zero records fit within the bounded load-factor limit
+    /// without mid-ingest growth or bucket relocation.
+    Complete {
+        /// Number of non-zero matching records folded into the table.
+        folded_records: usize,
+    },
+    /// A new distinct hash could not be inserted without exceeding the bounded
+    /// table's load-factor limit; the caller must subdivide the hash space
+    /// instead of reallocating and relocating live buckets in-place.
+    Overflowed {
+        /// Number of non-zero matching records folded prior to exhaustion.
+        folded_records: usize,
+        /// Number of occupied buckets in the table when exhaustion occurred.
+        occupied: usize,
+    },
+}
+
+/// Snapshot of diagnostic and storage counters on [`CompactHashBucketTable`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompactHashBucketTableCounters {
+    /// Number of mid-ingest table reallocations/growths (`grow_to` calls).
+    pub(crate) ingest_table_growths: usize,
+    /// Number of live 32-byte buckets copied/relocated during table growths.
+    pub(crate) relocated_live_buckets: usize,
+    /// Number of bucket slots written during partition clears (`0` for O(1)
+    /// generation-stamped clears; `slots.len()` on `u32::MAX` wraparound).
+    pub(crate) partition_clear_slot_writes: usize,
+    /// Number of bounded-table overflow subdivisions triggered during ingest.
+    pub(crate) overflow_subdivisions: usize,
+    /// Current power-of-two bucket slot count.
+    pub(crate) bucket_capacity: usize,
+    /// Current bucket slot array storage in bytes (`32 * bucket_capacity`).
+    pub(crate) bucket_storage_bytes: usize,
+    /// Cumulative newly allocated bucket-storage bytes since construction or
+    /// the last [`CompactHashBucketTable::reset_counters`] call.
+    pub(crate) table_allocation_bytes: usize,
+}
+
 /// Tight, memory-reserved open-addressed `(hash -> total_count)` aggregation
 /// table reused across owner radix partitions on one merge worker.
 pub(crate) struct CompactHashBucketTable {
-    /// Power-of-two slot array (`len == 0` until first insert).
+    /// Power-of-two slot array (`len == 0` until pre-sized or first insert).
     slots: Vec<CompactHashBucket>,
     /// Number of occupied slots (`slot.generation == self.current_gen`).
     occupied: usize,
-    /// Maximum occupied count before the next insert triggers a 2x rehash
-    /// (`floor(slots.len() * 7 / 10)`, or `0` when empty).
+    /// Maximum occupied count before the next insert would exceed the 70% load
+    /// factor (`floor(slots.len() * 7 / 10)`, or `0` when empty).
     growth_limit: usize,
     /// Active non-zero generation stamp (`1..=u32::MAX`) distinguishing live
     /// slots from stale slots left by earlier partitions without zero-filling.
     current_gen: u32,
+    /// When `true`, the caller explicitly pinned a bounded capacity via
+    /// [`Self::reserve_bounded`], so [`Self::ingest_partition`] never replaces
+    /// the table with a larger capacity.
+    explicit_bounded: bool,
+    /// Set to `true` when [`Self::ingest_partition`] encountered bounded-table
+    /// overflow so [`Self::resolve_exact_top_k`] resolves the partition via
+    /// [`Self::fold_partition_bounded`] leaf subdivision instead of in-place
+    /// table growth.
+    overflowed: bool,
     /// Reusable, memory-reserved candidate resolution scratch retained across
     /// resolution rounds and across radix partitions on one merge worker.
     resolve_scratch: CompactResolveScratch,
+    /// Number of mid-ingest `grow_to` reallocations since construction or the
+    /// last [`Self::reset_counters`].
+    #[cfg(test)]
+    ingest_table_growths: usize,
+    /// Number of live 32-byte buckets copied/relocated during mid-ingest
+    /// `grow_to` reallocations since construction or [`Self::reset_counters`].
+    #[cfg(test)]
+    relocated_live_buckets: usize,
+    /// Number of bucket slots overwritten by [`Self::clear_retain_capacity`]
+    /// (`0` for O(1) generation bumps; `slots.len()` on `u32::MAX` wraparound).
+    #[cfg(test)]
+    partition_clear_slot_writes: usize,
+    /// Number of bounded-table overflow subdivisions performed by
+    /// [`Self::fold_partition_bounded`] since construction or
+    /// [`Self::reset_counters`].
+    #[cfg(test)]
+    overflow_subdivisions: usize,
+    /// Cumulative newly allocated bucket-storage bytes since construction or
+    /// the last [`Self::reset_counters`].
+    #[cfg(test)]
+    table_allocation_bytes: usize,
     /// Diagnostic count of `grow_to` rehashes during inserts (for verifying
     /// zero-rehash partition pre-sizing in unit tests).
     #[cfg(test)]
@@ -7563,7 +7706,19 @@ impl CompactHashBucketTable {
             occupied: 0,
             growth_limit: 0,
             current_gen: 1,
+            explicit_bounded: false,
+            overflowed: false,
             resolve_scratch: CompactResolveScratch::default(),
+            #[cfg(test)]
+            ingest_table_growths: 0,
+            #[cfg(test)]
+            relocated_live_buckets: 0,
+            #[cfg(test)]
+            partition_clear_slot_writes: 0,
+            #[cfg(test)]
+            overflow_subdivisions: 0,
+            #[cfg(test)]
+            table_allocation_bytes: 0,
             #[cfg(test)]
             grow_count: 0,
             #[cfg(test)]
@@ -7572,6 +7727,374 @@ impl CompactHashBucketTable {
             resolve_slot_scans: 0,
             #[cfg(test)]
             resolve_rounds: 0,
+        }
+    }
+
+    /// Computes the power-of-two bucket capacity with 70% load-factor headroom
+    /// for `expected_unique_keys`, returning `None` on `usize` overflow.
+    #[inline]
+    #[must_use]
+    pub(crate) fn bounded_capacity_for_keys(expected_unique_keys: usize) -> Option<usize> {
+        if expected_unique_keys == 0 {
+            return Some(0);
+        }
+        let with_headroom = expected_unique_keys.checked_mul(10)?.div_ceil(7).max(16);
+        with_headroom.checked_next_power_of_two()
+    }
+
+    /// Pre-sizes this table up front as a bounded open-addressed table sized
+    /// for `expected_unique_keys` (power-of-two capacity with 70% load-factor
+    /// headroom, e.g. `65_536` unique keys -> `131_072` buckets, `4_194_304`
+    /// bytes).
+    ///
+    /// When the table already holds at least the required bucket capacity, this
+    /// is a zero-allocation warm reuse no-op (`table_allocation_bytes` unchanged).
+    /// Otherwise, any prior slot buffer is released before allocating the new
+    /// capacity so old and new tables never coexist and zero live buckets are
+    /// relocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if capacity computation
+    /// overflows `usize`, `reservation` rejects the requested bytes, or
+    /// fallible allocation fails.
+    pub(crate) fn reserve_bounded(
+        &mut self,
+        expected_unique_keys: usize,
+        reservation: &mut FusedReservation,
+        external_bytes: usize,
+    ) -> DataFusionResult<()> {
+        self.explicit_bounded = true;
+        let target_cap = Self::bounded_capacity_for_keys(expected_unique_keys).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted(format!(
+                "CompactHashBucketTable bounded capacity overflow for {expected_unique_keys} keys"
+            ))
+        })?;
+        if target_cap == 0 || self.slots.len() >= target_cap {
+            return Ok(());
+        }
+        self.reserve_exact_bounded_cap(target_cap, reservation, external_bytes)
+    }
+
+    /// Allocates an exact power-of-two bounded bucket array of `target_cap`
+    /// slots, releasing any smaller prior buffer first so old and new tables
+    /// never overlap and zero live buckets are relocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if byte calculation
+    /// overflows, `reservation` rejects the requested bytes, or allocation
+    /// fails.
+    fn reserve_exact_bounded_cap(
+        &mut self,
+        target_cap: usize,
+        reservation: &mut FusedReservation,
+        external_bytes: usize,
+    ) -> DataFusionResult<()> {
+        debug_assert!(target_cap.is_power_of_two());
+        let new_bytes = target_cap
+            .checked_mul(size_of::<CompactHashBucket>())
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "CompactHashBucketTable storage byte overflow for {target_cap} buckets"
+                ))
+            })?;
+
+        if !self.slots.is_empty() {
+            self.slots = Vec::new();
+            self.occupied = 0;
+            self.growth_limit = 0;
+            self.current_gen = 1;
+            self.overflowed = false;
+            reservation.sync_exact(external_bytes)?;
+        }
+
+        reservation.sync_exact(external_bytes.saturating_add(new_bytes))?;
+        let mut new_slots: Vec<CompactHashBucket> = Vec::new();
+        if let Err(e) = new_slots.try_reserve_exact(target_cap) {
+            let _ = reservation.sync_exact(external_bytes);
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "CompactHashBucketTable bounded allocation failed for {target_cap} slots: {e}"
+            )));
+        }
+        new_slots.resize(target_cap, CompactHashBucket::default());
+        self.slots = new_slots;
+        self.occupied = 0;
+        self.growth_limit = target_cap.saturating_mul(7) / 10;
+        self.current_gen = 1;
+        self.overflowed = false;
+        #[cfg(test)]
+        {
+            self.table_allocation_bytes = self.table_allocation_bytes.saturating_add(new_bytes);
+        }
+        reservation.sync_exact(external_bytes.saturating_add(self.allocated_bytes()))?;
+        Ok(())
+    }
+
+    /// Pre-sizes this table up front for `expected_unique_keys` (with a
+    /// `1_024`-slot / 32 KiB floor), stepping down by powers of two if the
+    /// memory pool rejects the full target capacity so tight-pool partitions
+    /// run inside the largest fitting bounded table and subdivide on overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if even the minimum
+    /// `1_024`-slot (32 KiB) bounded table cannot be admitted by `reservation`.
+    fn reserve_bounded_fitting_pool(
+        &mut self,
+        expected_unique_keys: usize,
+        reservation: &mut FusedReservation,
+        external_bytes: usize,
+    ) -> DataFusionResult<()> {
+        /// Minimum bounded bucket capacity (32 KiB) used by implicit
+        /// production partition sizing.
+        const COMPACT_MIN_BOUNDED_SLOTS: usize = 1_024;
+        /// Key count corresponding to `COMPACT_MIN_BOUNDED_SLOTS` at 70% load.
+        const COMPACT_MIN_BOUNDED_KEYS: usize = 700;
+
+        let (keys, target_cap) = match Self::bounded_capacity_for_keys(
+            expected_unique_keys.max(COMPACT_MIN_BOUNDED_KEYS),
+        ) {
+            Some(cap) if cap >= COMPACT_MIN_BOUNDED_SLOTS => {
+                (expected_unique_keys.max(COMPACT_MIN_BOUNDED_KEYS), cap)
+            }
+            _ => (COMPACT_MIN_BOUNDED_KEYS, COMPACT_MIN_BOUNDED_SLOTS),
+        };
+        if self.slots.len() >= target_cap {
+            return Ok(());
+        }
+
+        if !self.slots.is_empty() {
+            self.slots = Vec::new();
+            self.occupied = 0;
+            self.growth_limit = 0;
+            self.current_gen = 1;
+            self.overflowed = false;
+            reservation.sync_exact(external_bytes)?;
+        }
+
+        let mut cap = target_cap;
+        loop {
+            let attempt = if cap == target_cap {
+                let res = self.reserve_bounded(keys, reservation, external_bytes);
+                self.explicit_bounded = false;
+                res
+            } else {
+                self.reserve_exact_bounded_cap(cap, reservation, external_bytes)
+            };
+            match attempt {
+                Ok(()) => return Ok(()),
+                Err(DataFusionError::ResourcesExhausted(_)) if cap > COMPACT_MIN_BOUNDED_SLOTS => {
+                    cap = (cap / 2).max(COMPACT_MIN_BOUNDED_SLOTS);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Estimates distinct hash cardinality for `part_chunks` in `O(1)` stack
+    /// memory (zero heap allocations) using a strided 256-record sample and a
+    /// Good-Turing singleton estimator so high-duplication partitions stay
+    /// compact while high-cardinality partitions pre-size accurately in one
+    /// upfront bounded allocation.
+    #[must_use]
+    fn estimate_partition_unique_keys(
+        part_chunks: &[(u32, CompactPartitionBlocks)],
+        total_records: usize,
+    ) -> usize {
+        const SAMPLE_LIMIT: usize = 256;
+        const SET_CAP: usize = 512;
+        const SET_MASK: usize = SET_CAP - 1;
+
+        let mut seen_hashes = [0_u64; SET_CAP];
+        // 0 = empty, 1 = seen once (singleton), 2 = seen >= 2 times.
+        let mut seen_state = [0_u8; SET_CAP];
+        let mut zero_state = 0_u8;
+        let mut sample_seen = 0_usize;
+        let mut sample_unique = 0_usize;
+        let mut singletons = 0_usize;
+
+        let stride = (total_records / SAMPLE_LIMIT).max(1);
+        let mut skip = 0_usize;
+
+        'outer: for (_, part_blocks) in part_chunks {
+            for block in part_blocks.blocks() {
+                let block_len = block.len();
+                if skip >= block_len {
+                    skip -= block_len;
+                    continue;
+                }
+                let mut idx_in_block = skip;
+                while idx_in_block < block_len {
+                    let rec = block[idx_in_block];
+                    idx_in_block = idx_in_block.saturating_add(stride);
+                    if rec.count == 0 {
+                        continue;
+                    }
+                    sample_seen += 1;
+                    if rec.hash == 0 {
+                        if zero_state == 0 {
+                            zero_state = 1;
+                            sample_unique += 1;
+                            singletons += 1;
+                        } else if zero_state == 1 {
+                            zero_state = 2;
+                            singletons -= 1;
+                        }
+                    } else {
+                        let mut slot = usize::try_from(rec.hash).unwrap_or(0) & SET_MASK;
+                        loop {
+                            let st = seen_state[slot];
+                            if st == 0 {
+                                seen_hashes[slot] = rec.hash;
+                                seen_state[slot] = 1;
+                                sample_unique += 1;
+                                singletons += 1;
+                                break;
+                            }
+                            if seen_hashes[slot] == rec.hash {
+                                if st == 1 {
+                                    seen_state[slot] = 2;
+                                    singletons -= 1;
+                                }
+                                break;
+                            }
+                            slot = (slot + 1) & SET_MASK;
+                        }
+                    }
+                    if sample_seen >= SAMPLE_LIMIT {
+                        break 'outer;
+                    }
+                }
+                skip = idx_in_block.saturating_sub(block_len);
+            }
+        }
+
+        if sample_seen == 0 {
+            return 0;
+        }
+        if total_records <= sample_seen || singletons == 0 {
+            return sample_unique;
+        }
+        let remaining = total_records.saturating_sub(sample_seen);
+        let est_unseen =
+            (singletons as u128).saturating_mul(remaining as u128) / (sample_seen as u128);
+        let est = sample_unique.saturating_add(usize::try_from(est_unseen).unwrap_or(remaining));
+        est.clamp(sample_unique, total_records)
+    }
+
+    /// Resets all cumulative diagnostic counters (`ingest_table_growths`,
+    /// `relocated_live_buckets`, `partition_clear_slot_writes`,
+    /// `overflow_subdivisions`, and `table_allocation_bytes`) to zero without
+    /// altering table storage or live buckets.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn reset_counters(&mut self) {
+        self.ingest_table_growths = 0;
+        self.relocated_live_buckets = 0;
+        self.partition_clear_slot_writes = 0;
+        self.overflow_subdivisions = 0;
+        self.table_allocation_bytes = 0;
+    }
+
+    /// Returns a snapshot of all diagnostic and storage counters.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn counters(&self) -> CompactHashBucketTableCounters {
+        CompactHashBucketTableCounters {
+            ingest_table_growths: self.ingest_table_growths,
+            relocated_live_buckets: self.relocated_live_buckets,
+            partition_clear_slot_writes: self.partition_clear_slot_writes,
+            overflow_subdivisions: self.overflow_subdivisions,
+            bucket_capacity: self.bucket_capacity(),
+            bucket_storage_bytes: self.bucket_storage_bytes(),
+            table_allocation_bytes: self.table_allocation_bytes,
+        }
+    }
+
+    /// Returns the number of mid-ingest table growths since construction or
+    /// [`Self::reset_counters`].
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn ingest_table_growths(&self) -> usize {
+        self.ingest_table_growths
+    }
+
+    /// Returns the number of live 32-byte buckets relocated during table
+    /// growths since construction or [`Self::reset_counters`].
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn relocated_live_buckets(&self) -> usize {
+        self.relocated_live_buckets
+    }
+
+    /// Returns the number of bucket slots overwritten by partition clears since
+    /// construction or [`Self::reset_counters`] (`0` on normal O(1) generation
+    /// clears).
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn partition_clear_slot_writes(&self) -> usize {
+        self.partition_clear_slot_writes
+    }
+
+    /// Returns the number of bounded-table overflow subdivisions since
+    /// construction or [`Self::reset_counters`].
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn overflow_subdivisions(&self) -> usize {
+        self.overflow_subdivisions
+    }
+
+    /// Returns the current power-of-two bucket slot capacity.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn bucket_capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns the current bucket slot array storage in bytes
+    /// (`32 * bucket_capacity`).
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn bucket_storage_bytes(&self) -> usize {
+        self.slots
+            .len()
+            .saturating_mul(size_of::<CompactHashBucket>())
+    }
+
+    /// Returns cumulative newly allocated bucket-storage bytes since
+    /// construction or [`Self::reset_counters`].
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn table_allocation_bytes(&self) -> usize {
+        self.table_allocation_bytes
+    }
+
+    /// Returns the number of live occupied buckets in the current generation.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn occupied(&self) -> usize {
+        self.occupied
+    }
+
+    /// Invokes `visit(hash, total_count)` for every live bucket
+    /// (`generation == self.current_gen`) currently stored in this table.
+    #[cfg(test)]
+    pub(crate) fn for_each_live_bucket(&self, mut visit: impl FnMut(u64, u64)) {
+        let current_gen = self.current_gen;
+        for bucket in &self.slots {
+            if bucket.generation == current_gen {
+                visit(bucket.hash, bucket.total_count);
+            }
         }
     }
 
@@ -7601,203 +8124,29 @@ impl CompactHashBucketTable {
             self.slots.fill(CompactHashBucket::default());
             #[cfg(test)]
             {
+                self.partition_clear_slot_writes = self
+                    .partition_clear_slot_writes
+                    .saturating_add(self.slots.len());
                 self.clear_full_fills = self.clear_full_fills.saturating_add(1);
             }
         }
     }
 
-    /// Grows the open-addressed slot array to `new_cap` (power of two),
-    /// pre-admitting both old and new tables on `reservation` before
-    /// allocating and shrinking back once the old table is dropped.
+    /// Pre-sizes (if not already sized for the partition's estimated distinct
+    /// cardinality) and ingests `part_chunks` into this bounded open-addressed
+    /// table with zero mid-ingest reallocation or bucket relocation.
     ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` or
-    /// fallible allocation rejects the new table size.
-    #[cold]
-    #[inline(never)]
-    fn grow_to(
-        &mut self,
-        new_cap: usize,
-        reservation: &mut FusedReservation,
-        external_bytes: usize,
-    ) -> DataFusionResult<()> {
-        debug_assert!(new_cap.is_power_of_two());
-        let new_bytes = new_cap.saturating_mul(size_of::<CompactHashBucket>());
-        let peak_bytes = external_bytes
-            .saturating_add(self.allocated_bytes())
-            .saturating_add(new_bytes);
-        reservation.sync_exact(peak_bytes)?;
-
-        let mut new_slots: Vec<CompactHashBucket> = Vec::new();
-        if let Err(e) = new_slots.try_reserve_exact(new_cap) {
-            let _ = reservation.sync_exact(external_bytes.saturating_add(self.allocated_bytes()));
-            return Err(DataFusionError::ResourcesExhausted(format!(
-                "CompactHashBucketTable allocation failed for {new_cap} slots: {e}"
-            )));
-        }
-        new_slots.resize(new_cap, CompactHashBucket::default());
-
-        let current_gen = self.current_gen;
-        let new_slice = new_slots.as_mut_slice();
-        let mask = new_cap - 1;
-        for bucket in &self.slots {
-            if bucket.generation != current_gen {
-                continue;
-            }
-            let mut idx = usize::try_from(bucket.hash).unwrap_or(0) & mask;
-            loop {
-                if new_slice[idx].generation != current_gen {
-                    new_slice[idx] = *bucket;
-                    break;
-                }
-                idx = (idx + 1) & mask;
-            }
-        }
-        self.slots = new_slots;
-        self.growth_limit = new_cap.saturating_mul(7) / 10;
-        #[cfg(test)]
-        {
-            self.grow_count = self.grow_count.saturating_add(1);
-        }
-        reservation.sync_exact(external_bytes.saturating_add(self.allocated_bytes()))?;
-        Ok(())
-    }
-
-    /// Cold path that initializes or grows the open-addressed slot table when
-    /// `self.occupied >= self.growth_limit`.
-    ///
-    /// Uses two-stage demand-driven sizing to eliminate repeated intermediate
-    /// `grow_to` rehashes on high-cardinality partitions without ever
-    /// over-allocating on low-cardinality or tight-pool inputs:
-    /// - Initial allocation (`cap == 0`): `1_024` slots (32 KiB) so
-    ///   low-cardinality duplicate partitions and tight 48 KiB pools stay
-    ///   compact.
-    /// - First growth (`cap < 16_384`, after `>= 716` distinct hashes are
-    ///   proven): jumps directly to the estimated 70%-load capacity clamped to
-    ///   `[cap * 2, 16_384]` (at most 512 KiB L2-resident).
-    /// - Subsequent growth (`cap >= 16_384`, after `>= 11_468` distinct hashes
-    ///   are proven): jumps directly to the observed-distinct-rate final
-    ///   capacity bounded by `total_records`, falling back to `cap * 2` if the
-    ///   query memory pool rejects the larger jump.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if memory admission or
-    /// allocation fails even at the minimum `cap * 2` (or `1_024`) size.
-    #[cold]
-    #[inline(never)]
-    fn grow_for_insert(
-        &mut self,
-        seen_records: usize,
-        total_records: usize,
-        reservation: &mut FusedReservation,
-        external_bytes: usize,
-    ) -> DataFusionResult<()> {
-        /// Initial slot count (32 KiB) preserving tight-pool and low-cardinality
-        /// bounds before distinct cardinality is proven.
-        const COMPACT_INITIAL_SLOTS: usize = 1_024;
-        /// Bounded L2-resident slot ceiling (512 KiB) for the first growth jump
-        /// once `>= 716` distinct hashes have been observed.
-        const COMPACT_FIRST_JUMP_MAX_SLOTS: usize = 16_384;
-
-        let cap = self.slots.len();
-        if cap == 0 {
-            return self.grow_to(COMPACT_INITIAL_SLOTS, reservation, external_bytes);
-        }
-
-        let min_cap = cap.saturating_mul(2);
-        let seen = seen_records.max(self.occupied).max(1);
-        let est_distinct = if total_records > seen {
-            let est =
-                (self.occupied as u128).saturating_mul(total_records as u128) / (seen as u128);
-            usize::try_from(est)
-                .unwrap_or(total_records)
-                .min(total_records)
-        } else {
-            self.occupied.saturating_add(1)
-        };
-        let est_slots = est_distinct
-            .saturating_mul(10)
-            .div_ceil(7)
-            .next_power_of_two();
-        let max_cap = if cap < COMPACT_FIRST_JUMP_MAX_SLOTS {
-            COMPACT_FIRST_JUMP_MAX_SLOTS
-        } else {
-            total_records
-                .saturating_mul(10)
-                .div_ceil(7)
-                .next_power_of_two()
-                .max(min_cap)
-        };
-        let target_cap = est_slots.clamp(min_cap, max_cap);
-
-        if target_cap > min_cap {
-            match self.grow_to(target_cap, reservation, external_bytes) {
-                Ok(()) => return Ok(()),
-                Err(DataFusionError::ResourcesExhausted(_)) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        self.grow_to(min_cap, reservation, external_bytes)
-    }
-
-    /// Inserts non-zero `rec` into the already-sized slot array (`self.occupied
-    /// < self.growth_limit`), updating `total_count` and single-source
-    /// provenance (`contrib_count == 1` vs `>= 2`).
-    #[inline]
-    fn insert_no_grow(&mut self, rec: CompactHashRecord, worker_idx: u32) {
-        let current_gen = self.current_gen;
-        let slots = self.slots.as_mut_slice();
-        let mask = slots.len() - 1;
-        let mut idx = usize::try_from(rec.hash).unwrap_or(0) & mask;
-        loop {
-            let slot = &mut slots[idx];
-            if slot.generation != current_gen {
-                slot.generation = current_gen;
-                slot.hash = rec.hash;
-                slot.total_count = rec.count;
-                slot.first_dict_slot = rec.dict_slot;
-                slot.first_code = rec.code;
-                if let Ok(w16) = u16::try_from(worker_idx) {
-                    slot.first_worker_idx = w16;
-                    slot.contrib_count = 1;
-                } else {
-                    slot.first_worker_idx = 0;
-                    slot.contrib_count = 2;
-                }
-                self.occupied = self.occupied.saturating_add(1);
-                return;
-            }
-            if slot.hash == rec.hash {
-                slot.total_count = slot.total_count.saturating_add(rec.count);
-                if slot.contrib_count == 1 {
-                    let diff = (u32::from(slot.first_worker_idx) ^ worker_idx)
-                        | (slot.first_dict_slot ^ rec.dict_slot)
-                        | (slot.first_code ^ rec.code);
-                    if diff != 0 {
-                        slot.contrib_count = 2;
-                    }
-                }
-                return;
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-
-    /// Aggregates all [`CompactHashRecord`]s in `part_chunks` into this table,
-    /// keeping the open-addressed slot array sized strictly to actual occupied
-    /// distinct hashes (rather than total incoming records across repeated
-    /// files) so L2/L3 cache locality, `clear_retain_capacity`, and
-    /// `resolve_exact_top_k` stay compact on high-duplication inputs.
-    ///
-    /// Uses software-pipelined bucket prefetching and hoisted slice/mask state
-    /// across each cancellation-poll chunk to overlap L3/DRAM probe latency.
+    /// When the partition's distinct hashes exceed [`Self::growth_limit`] (for
+    /// example under a tight memory pool or an explicitly pinned small bounded
+    /// capacity), records [`Self::overflowed`] `= true` instead of reallocating
+    /// in-place so [`Self::resolve_exact_top_k`] automatically subdivides the
+    /// partition via [`Self::fold_partition_bounded`].
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] on cancellation or
-    /// [`DataFusionError::ResourcesExhausted`] if memory admission fails.
+    /// [`DataFusionError::ResourcesExhausted`] if upfront bounded table
+    /// admission fails.
     pub(crate) fn ingest_partition(
         &mut self,
         part_chunks: &[(u32, CompactPartitionBlocks)],
@@ -7805,18 +8154,112 @@ impl CompactHashBucketTable {
         external_bytes: usize,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
+        self.overflowed = false;
+        let total_records: usize = part_chunks.iter().map(|(_, blocks)| blocks.len).sum();
+        if total_records == 0 {
+            self.clear_retain_capacity();
+            return Ok(());
+        }
+        if !self.explicit_bounded {
+            let est_keys = Self::estimate_partition_unique_keys(part_chunks, total_records);
+            if est_keys == 0 {
+                self.clear_retain_capacity();
+                return Ok(());
+            }
+            self.reserve_bounded_fitting_pool(est_keys, reservation, external_bytes)?;
+        }
+        match self.try_ingest_partition_bounded(
+            part_chunks,
+            CompactHashSubSplit::default(),
+            cancel,
+        )? {
+            CompactBoundedIngestStatus::Complete { .. } => {
+                self.overflowed = false;
+            }
+            CompactBoundedIngestStatus::Overflowed { .. } => {
+                self.overflowed = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Attempts to ingest all records in `part_chunks` matching `split` into
+    /// this pre-sized bounded table without reallocating or relocating live
+    /// buckets.
+    ///
+    /// Returns [`CompactBoundedIngestStatus::Complete`] when every matching
+    /// non-zero record fits within [`Self::growth_limit`], or
+    /// [`CompactBoundedIngestStatus::Overflowed`] as soon as a new distinct
+    /// hash would exceed [`Self::growth_limit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    pub(crate) fn try_ingest_partition_bounded(
+        &mut self,
+        part_chunks: &[(u32, CompactPartitionBlocks)],
+        split: CompactHashSubSplit,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<CompactBoundedIngestStatus> {
+        if split.depth == 0 {
+            self.ingest_bounded_impl::<false>(part_chunks, split, cancel)
+        } else {
+            self.ingest_bounded_impl::<true>(part_chunks, split, cancel)
+        }
+    }
+
+    /// Const-specialized inner loop for [`Self::try_ingest_partition_bounded`]
+    /// so the common `split.depth == 0` path incurs zero route-hash mixing
+    /// overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    fn ingest_bounded_impl<const FILTERED: bool>(
+        &mut self,
+        part_chunks: &[(u32, CompactPartitionBlocks)],
+        split: CompactHashSubSplit,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<CompactBoundedIngestStatus> {
         /// Lookahead distance (in compact hash records) for software-pipelined
-        /// L3/DRAM bucket prefetching during open-addressed partition ingest.
+        /// L3/DRAM bucket prefetching during bounded partition ingest.
         const INGEST_PREFETCH_DIST: usize = 8;
 
         self.clear_retain_capacity();
         let current_gen = self.current_gen;
-        let total_records: usize = part_chunks.iter().map(|(_, blocks)| blocks.len).sum();
-        if total_records == 0 {
-            return Ok(());
-        }
-        let mut completed_records = 0_usize;
         let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
+
+        if self.slots.is_empty() || self.growth_limit == 0 {
+            for (_, part_blocks) in part_chunks {
+                for block in part_blocks.blocks() {
+                    for chunk in block.chunks(poll_chunk) {
+                        if cancel.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        for &rec in chunk {
+                            if rec.count == 0 {
+                                continue;
+                            }
+                            if FILTERED && !split.matches(rec.hash) {
+                                continue;
+                            }
+                            return Ok(CompactBoundedIngestStatus::Overflowed {
+                                folded_records: 0,
+                                occupied: 0,
+                            });
+                        }
+                    }
+                }
+            }
+            return Ok(CompactBoundedIngestStatus::Complete { folded_records: 0 });
+        }
+
+        let slots = self.slots.as_mut_slice();
+        let mask = slots.len() - 1;
+        let growth_limit = self.growth_limit;
+        let mut occupied = 0_usize;
+        let mut folded_records = 0_usize;
+
         for &(worker_idx, ref part_blocks) in part_chunks {
             let (first_worker_u16, init_contrib_count) = match u16::try_from(worker_idx) {
                 Ok(w16) => (w16, 1_u16),
@@ -7825,98 +8268,125 @@ impl CompactHashBucketTable {
             for block in part_blocks.blocks() {
                 for chunk in block.chunks(poll_chunk) {
                     if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        self.occupied = occupied;
                         return Err(DataFusionError::Execution("query cancelled".to_owned()));
                     }
                     let chunk_len = chunk.len();
-                    let mut i = 0_usize;
-                    if self.slots.is_empty() {
-                        while i < chunk_len {
-                            let rec = chunk[i];
-                            i += 1;
-                            if rec.count == 0 {
-                                continue;
-                            }
-                            self.grow_for_insert(
-                                completed_records.saturating_add(i),
-                                total_records,
-                                reservation,
-                                external_bytes,
-                            )?;
-                            self.insert_no_grow(rec, worker_idx);
-                            break;
+                    for i in 0..chunk_len {
+                        let pf_i = i + INGEST_PREFETCH_DIST;
+                        if pf_i < chunk_len {
+                            let pf_idx = usize::try_from(chunk[pf_i].hash).unwrap_or(0) & mask;
+                            prefetch_slice_element(slots, pf_idx);
                         }
-                        if i >= chunk_len {
-                            completed_records = completed_records.saturating_add(chunk_len);
+                        let rec = chunk[i];
+                        if rec.count == 0 {
                             continue;
                         }
-                    }
-                    while i < chunk_len {
-                        let slots = self.slots.as_mut_slice();
-                        let mask = slots.len() - 1;
-                        let mut occupied = self.occupied;
-                        let growth_limit = self.growth_limit;
-                        let mut need_grow_rec: Option<CompactHashRecord> = None;
-
-                        while i < chunk_len {
-                            let pf_i = i + INGEST_PREFETCH_DIST;
-                            if pf_i < chunk_len {
-                                let pf_idx = usize::try_from(chunk[pf_i].hash).unwrap_or(0) & mask;
-                                prefetch_slice_element(slots, pf_idx);
-                            }
-                            let rec = chunk[i];
-                            i += 1;
-                            if rec.count == 0 {
-                                continue;
-                            }
-                            let mut idx = usize::try_from(rec.hash).unwrap_or(0) & mask;
-                            loop {
-                                let slot = &mut slots[idx];
-                                if slot.generation != current_gen {
-                                    if occupied < growth_limit {
-                                        slot.generation = current_gen;
-                                        slot.hash = rec.hash;
-                                        slot.total_count = rec.count;
-                                        slot.first_dict_slot = rec.dict_slot;
-                                        slot.first_code = rec.code;
-                                        slot.first_worker_idx = first_worker_u16;
-                                        slot.contrib_count = init_contrib_count;
-                                        occupied = occupied.saturating_add(1);
-                                    } else {
-                                        need_grow_rec = Some(rec);
-                                    }
-                                    break;
+                        if FILTERED && !split.matches(rec.hash) {
+                            continue;
+                        }
+                        let mut idx = usize::try_from(rec.hash).unwrap_or(0) & mask;
+                        loop {
+                            let slot = &mut slots[idx];
+                            if slot.generation != current_gen {
+                                if occupied >= growth_limit {
+                                    self.occupied = occupied;
+                                    return Ok(CompactBoundedIngestStatus::Overflowed {
+                                        folded_records,
+                                        occupied,
+                                    });
                                 }
-                                if slot.hash == rec.hash {
-                                    slot.total_count = slot.total_count.saturating_add(rec.count);
-                                    if slot.contrib_count == 1 {
-                                        let diff = (u32::from(slot.first_worker_idx) ^ worker_idx)
-                                            | (slot.first_dict_slot ^ rec.dict_slot)
-                                            | (slot.first_code ^ rec.code);
-                                        if diff != 0 {
-                                            slot.contrib_count = 2;
-                                        }
-                                    }
-                                    break;
-                                }
-                                idx = (idx + 1) & mask;
-                            }
-                            if need_grow_rec.is_some() {
+                                slot.generation = current_gen;
+                                slot.hash = rec.hash;
+                                slot.total_count = rec.count;
+                                slot.first_dict_slot = rec.dict_slot;
+                                slot.first_code = rec.code;
+                                slot.first_worker_idx = first_worker_u16;
+                                slot.contrib_count = init_contrib_count;
+                                occupied = occupied.saturating_add(1);
                                 break;
                             }
+                            if slot.hash == rec.hash {
+                                slot.total_count = slot.total_count.saturating_add(rec.count);
+                                if slot.contrib_count == 1 {
+                                    let diff = (u32::from(slot.first_worker_idx) ^ worker_idx)
+                                        | (slot.first_dict_slot ^ rec.dict_slot)
+                                        | (slot.first_code ^ rec.code);
+                                    if diff != 0 {
+                                        slot.contrib_count = 2;
+                                    }
+                                }
+                                break;
+                            }
+                            idx = (idx + 1) & mask;
                         }
-
-                        self.occupied = occupied;
-                        if let Some(rec) = need_grow_rec {
-                            self.grow_for_insert(
-                                completed_records.saturating_add(i),
-                                total_records,
-                                reservation,
-                                external_bytes,
-                            )?;
-                            self.insert_no_grow(rec, worker_idx);
-                        }
+                        folded_records = folded_records.saturating_add(1);
                     }
-                    completed_records = completed_records.saturating_add(chunk_len);
+                }
+            }
+        }
+        self.occupied = occupied;
+        Ok(CompactBoundedIngestStatus::Complete { folded_records })
+    }
+
+    /// Folds `part_chunks` into this pre-sized bounded table, automatically
+    /// subdividing the hash space on overflow instead of reallocating or
+    /// relocating live buckets in-place.
+    ///
+    /// For every leaf sub-partition that fits within [`Self::growth_limit`],
+    /// invokes `on_leaf(self, split)` while that leaf's exact aggregated
+    /// buckets are live in `self`. Every distinct hash in `part_chunks` belongs
+    /// to exactly one leaf sub-partition, preserving exact aggregate counts and
+    /// sums across all leaves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation,
+    /// [`DataFusionError::ResourcesExhausted`] if the table has zero bounded
+    /// capacity or subdivision depth is exhausted, or propagates any error
+    /// returned by `on_leaf`.
+    pub(crate) fn fold_partition_bounded<F>(
+        &mut self,
+        part_chunks: &[(u32, CompactPartitionBlocks)],
+        cancel: Option<&CancellationToken>,
+        mut on_leaf: F,
+    ) -> DataFusionResult<()>
+    where
+        F: FnMut(&mut Self, CompactHashSubSplit) -> DataFusionResult<()>,
+    {
+        if self.slots.is_empty() || self.growth_limit == 0 {
+            return Err(DataFusionError::ResourcesExhausted(
+                "CompactHashBucketTable::fold_partition_bounded requires non-zero bounded capacity"
+                    .to_owned(),
+            ));
+        }
+        self.overflowed = false;
+        // Binary DFS over at most 63 route bits requires at most 64 stack
+        // entries, avoiding any heap allocation during overflow subdivision.
+        let mut stack = [CompactHashSubSplit::default(); 65];
+        let mut top = 1_usize;
+        while top > 0 {
+            top -= 1;
+            let split = stack[top];
+            match self.try_ingest_partition_bounded(part_chunks, split, cancel)? {
+                CompactBoundedIngestStatus::Complete { .. } => {
+                    on_leaf(self, split)?;
+                }
+                CompactBoundedIngestStatus::Overflowed { .. } => {
+                    #[cfg(test)]
+                    {
+                        self.overflow_subdivisions = self.overflow_subdivisions.saturating_add(1);
+                    }
+                    let [left, right] = split.split_children().ok_or_else(|| {
+                        DataFusionError::ResourcesExhausted(
+                            "CompactHashBucketTable overflow subdivision depth exhausted"
+                                .to_owned(),
+                        )
+                    })?;
+                    stack[top] = right;
+                    top += 1;
+                    stack[top] = left;
+                    top += 1;
                 }
             }
         }
@@ -8373,13 +8843,17 @@ impl CompactHashBucketTable {
         }
         let mut winners_res = FusedReservation::new("FusedDictGroupExec[compact_winners]", pool);
         let limit = spec.limit;
-        if limit == 0 || self.occupied == 0 {
+        if limit == 0 || (!self.overflowed && self.occupied == 0) {
             return Ok((Vec::new(), winners_res));
         }
         let (key_descending, _) = spec.key_tie_break.unwrap_or((false, false));
 
         // Pre-admit the LIMIT-sized confirmed heap BEFORE allocating.
-        let effective_limit = limit.min(self.occupied);
+        let effective_limit = if self.overflowed {
+            limit
+        } else {
+            limit.min(self.occupied)
+        };
         let confirmed_heap_cap = effective_limit.saturating_add(1);
         let confirmed_heap_bytes =
             confirmed_heap_cap.saturating_mul(size_of::<CompactWinnerHeapEntry>());
@@ -8401,6 +8875,68 @@ impl CompactHashBucketTable {
             reservation: &mut winners_res,
         };
 
+        if self.overflowed {
+            self.overflowed = false;
+            self.fold_partition_bounded(part_chunks, cancel, |leaf_table, _split| {
+                if leaf_table.occupied == 0 {
+                    return Ok(());
+                }
+                leaf_table.resolve_current_generation_into_confirmed(
+                    part_chunks,
+                    workers,
+                    limit,
+                    cancel,
+                    pool,
+                    &mut confirmed_state,
+                )
+            })?;
+        } else {
+            self.resolve_current_generation_into_confirmed(
+                part_chunks,
+                workers,
+                limit,
+                cancel,
+                pool,
+                &mut confirmed_state,
+            )?;
+        }
+
+        let confirmed_payload_bytes = confirmed_state.payload_bytes;
+        let final_heap_bytes = confirmed_state.heap_bytes;
+        let mut heap_entries: Vec<CompactWinnerHeapEntry> = confirmed_state.heap.into_vec();
+        heap_entries.sort_unstable_by(CompactWinnerHeapEntry::cmp_best_first);
+        let out_vec_bytes = heap_entries
+            .len()
+            .saturating_mul(size_of::<CompactConfirmedWinner>());
+        winners_res.sync_exact(
+            final_heap_bytes
+                .saturating_add(confirmed_payload_bytes)
+                .saturating_add(out_vec_bytes),
+        )?;
+        let mut winners: Vec<CompactConfirmedWinner> = Vec::with_capacity(heap_entries.len());
+        winners.extend(heap_entries.into_iter().map(|e| e.winner));
+        winners_res.sync_exact(compact_winners_allocated_bytes(&winners))?;
+        Ok((winners, winners_res))
+    }
+
+    /// Resolves the live buckets of the current generation into
+    /// `confirmed_state`, performing Round 1 candidate selection and at most
+    /// one filtered Round 2+ scan when ties or collisions require further
+    /// exact-equality resolution.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, memory-pool refusal, or dictionary lookup
+    /// errors.
+    fn resolve_current_generation_into_confirmed(
+        &mut self,
+        part_chunks: &[(u32, CompactPartitionBlocks)],
+        workers: &[CompactWorkerRegistry],
+        limit: usize,
+        cancel: Option<&CancellationToken>,
+        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        confirmed_state: &mut ConfirmedHeapState<'_>,
+    ) -> DataFusionResult<()> {
         self.resolve_scratch.prepare_for_pool(pool)?;
 
         // Round 1: single scan of `self.slots` with register `heap_floor`
@@ -8492,12 +9028,7 @@ impl CompactHashBucketTable {
                     base_scratch_bytes: base_bytes,
                     scratch_res,
                 };
-                Self::resolve_candidate_slice(
-                    &input,
-                    &scratch.batch,
-                    &mut multi,
-                    &mut confirmed_state,
-                )?
+                Self::resolve_candidate_slice(&input, &scratch.batch, &mut multi, confirmed_state)?
             };
             #[cfg(test)]
             {
@@ -8606,7 +9137,7 @@ impl CompactHashBucketTable {
                             &input,
                             &scratch.remaining[cursor..end],
                             &mut multi,
-                            &mut confirmed_state,
+                            confirmed_state,
                         )?
                     };
                     #[cfg(test)]
@@ -8620,23 +9151,7 @@ impl CompactHashBucketTable {
                 }
             }
         }
-
-        let confirmed_payload_bytes = confirmed_state.payload_bytes;
-        let final_heap_bytes = confirmed_state.heap_bytes;
-        let mut heap_entries: Vec<CompactWinnerHeapEntry> = confirmed_state.heap.into_vec();
-        heap_entries.sort_unstable_by(CompactWinnerHeapEntry::cmp_best_first);
-        let out_vec_bytes = heap_entries
-            .len()
-            .saturating_mul(size_of::<CompactConfirmedWinner>());
-        winners_res.sync_exact(
-            final_heap_bytes
-                .saturating_add(confirmed_payload_bytes)
-                .saturating_add(out_vec_bytes),
-        )?;
-        let mut winners: Vec<CompactConfirmedWinner> = Vec::with_capacity(heap_entries.len());
-        winners.extend(heap_entries.into_iter().map(|e| e.winner));
-        winners_res.sync_exact(compact_winners_allocated_bytes(&winners))?;
-        Ok((winners, winners_res))
+        Ok(())
     }
 }
 
@@ -14415,5 +14930,438 @@ mod tests {
         drop(oom_table);
         drop(oom_res);
         assert_eq!(tight_pool.reserved(), 0);
+    }
+
+    /// Realistic-scale test verifying pre-sized bounded [`CompactHashBucketTable`]
+    /// zero-relocation ingest, O(1) generation-stamped reuse across warm repeated
+    /// partitions, and bounded overflow subdivision with exact aggregate counts.
+    #[test]
+    fn test_wave_r3_presized_compact_hash_table_zero_relocation_and_overflow() {
+        use std::collections::HashMap;
+
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        use super::{
+            CompactBoundedIngestStatus, CompactConfirmedWinner, CompactHashBucket,
+            CompactHashBucketTable, CompactHashRecord, CompactHashSubSplit, CompactPartitionBlocks,
+            CompactWorkerRegistry, DictRegistry, DictTopKSpec, DictValuesSlice,
+        };
+        use crate::oracle::fused::memory::FusedReservation;
+
+        assert_eq!(size_of::<CompactHashBucket>(), 32);
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+
+        // --- Part 1: 65,536 unique keys with 131,072 pre-sized bounded buckets ---
+        let unique_keys = 65_536_usize;
+        let expected_bucket_cap = 131_072_usize;
+        let expected_storage_bytes = 4_194_304_usize;
+
+        let mut table = CompactHashBucketTable::new();
+        let mut res = FusedReservation::new("bounded_presized_table", &pool);
+        table
+            .reserve_bounded(unique_keys, &mut res, 0)
+            .expect("reserve bounded table for 65,536 unique keys");
+
+        assert_eq!(table.bucket_capacity(), expected_bucket_cap);
+        assert_eq!(table.bucket_storage_bytes(), expected_storage_bytes);
+        assert_eq!(table.allocated_bytes(), expected_storage_bytes);
+        assert_eq!(res.reserved(), expected_storage_bytes);
+        assert_eq!(table.ingest_table_growths(), 0);
+        assert_eq!(table.relocated_live_buckets(), 0);
+        assert_eq!(table.partition_clear_slot_writes(), 0);
+        assert_eq!(table.overflow_subdivisions(), 0);
+
+        // Separate upfront reservation from ingest counters.
+        table.reset_counters();
+        assert_eq!(table.table_allocation_bytes(), 0);
+        let initial_slots_ptr = table.slots.as_ptr();
+
+        // Build 3 partitions of 65,536 unique keys each (2 records per key =
+        // 131,072 records per partition) to exercise cold ingest + warm reuse.
+        for part_idx in 0_u64..3 {
+            let hash_seed = 0x1000_0000_0000_0000_u64.wrapping_add(part_idx << 48);
+            let mut records = Vec::with_capacity(unique_keys * 2);
+            let mut expected_total_sum = 0_u64;
+            for i in 0..u32::try_from(unique_keys).expect("fits u32") {
+                let h = hash_seed.wrapping_add(u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let c1 = u64::from(i) + 1 + part_idx;
+                let c2 = (u64::from(i) % 17) + 3;
+                expected_total_sum = expected_total_sum.saturating_add(c1).saturating_add(c2);
+                records.push(CompactHashRecord {
+                    hash: h,
+                    count: c1,
+                    dict_slot: 0,
+                    code: i,
+                });
+                records.push(CompactHashRecord {
+                    hash: h,
+                    count: c2,
+                    dict_slot: 0,
+                    code: i,
+                });
+            }
+            let chunks = vec![(0_u32, CompactPartitionBlocks::from(records))];
+
+            // Warm reserve_bounded on repeated partitions must be a zero-alloc no-op.
+            table
+                .reserve_bounded(unique_keys, &mut res, 0)
+                .expect("warm reserve_bounded");
+
+            let status = table
+                .try_ingest_partition_bounded(&chunks, CompactHashSubSplit::default(), None)
+                .expect("bounded ingest partition");
+            assert_eq!(
+                status,
+                CompactBoundedIngestStatus::Complete {
+                    folded_records: unique_keys * 2,
+                }
+            );
+            assert_eq!(table.occupied(), unique_keys);
+
+            let c = table.counters();
+            assert_eq!(c.bucket_capacity, expected_bucket_cap);
+            assert_eq!(c.bucket_storage_bytes, expected_storage_bytes);
+            assert_eq!(c.ingest_table_growths, 0);
+            assert_eq!(c.relocated_live_buckets, 0);
+            assert_eq!(c.partition_clear_slot_writes, 0);
+            assert_eq!(c.overflow_subdivisions, 0);
+            assert_eq!(c.table_allocation_bytes, 0);
+            assert_eq!(table.slots.as_ptr(), initial_slots_ptr);
+            assert_eq!(res.reserved(), expected_storage_bytes);
+
+            let mut observed_keys = 0_usize;
+            let mut observed_sum = 0_u64;
+            table.for_each_live_bucket(|_, total_count| {
+                observed_keys += 1;
+                observed_sum = observed_sum.saturating_add(total_count);
+            });
+            assert_eq!(observed_keys, unique_keys);
+            assert_eq!(observed_sum, expected_total_sum);
+        }
+
+        drop(table);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+
+        // --- Part 2: Forced-overflow fixture with bounded subdivision ---
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let overflow_unique_keys = 4_096_usize;
+        let dict_vals: Vec<String> = (0..overflow_unique_keys)
+            .map(|i| format!("https://overflow.test/k/{i:05}"))
+            .collect();
+        let dict_refs: Vec<Option<&str>> = dict_vals.iter().map(|s| Some(s.as_str())).collect();
+        let vbv = VarBinViewArray::from_iter_nullable_str(dict_refs);
+        let validity = vbv
+            .validity()
+            .and_then(|v| v.execute_mask(vbv.len(), &mut ctx))
+            .expect("mask");
+        let mut reg = DictRegistry::default();
+        let dict_slot = reg.register(DictValuesSlice::VarBinView {
+            values: vbv,
+            validity,
+        });
+        let workers = vec![CompactWorkerRegistry::from_registry_for_test(reg)];
+
+        // Build multi-record partition across 2 chunks (3 records per unique key).
+        let mut expected_by_hash: HashMap<u64, u64> = HashMap::with_capacity(overflow_unique_keys);
+        let mut expected_by_key: Vec<(Vec<u8>, u64)> = Vec::with_capacity(overflow_unique_keys);
+        let mut chunk_a = Vec::with_capacity(overflow_unique_keys * 2);
+        let mut chunk_b = Vec::with_capacity(overflow_unique_keys);
+        for i in 0..u32::try_from(overflow_unique_keys).expect("fits u32") {
+            let h = 0x5500_0000_0000_0000_u64
+                .wrapping_add(u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let c1 = u64::from(i) * 3 + 1;
+            let c2 = (u64::from(i) % 29) + 5;
+            let c3 = (u64::from(i) % 13) + 2;
+            let total = c1 + c2 + c3;
+            expected_by_hash.insert(h, total);
+            expected_by_key.push((dict_vals[i as usize].as_bytes().to_vec(), total));
+            chunk_a.push(CompactHashRecord {
+                hash: h,
+                count: c1,
+                dict_slot,
+                code: i,
+            });
+            chunk_a.push(CompactHashRecord {
+                hash: h,
+                count: c2,
+                dict_slot,
+                code: i,
+            });
+            chunk_b.push(CompactHashRecord {
+                hash: h,
+                count: c3,
+                dict_slot,
+                code: i,
+            });
+        }
+        let overflow_chunks = vec![
+            (0_u32, CompactPartitionBlocks::from(chunk_a)),
+            (0_u32, CompactPartitionBlocks::from(chunk_b)),
+        ];
+
+        // Reserve a deliberately small bounded table (256 expected keys -> 512
+        // buckets, 70% load limit = 358 << 4,096 unique keys).
+        let mut overflow_table = CompactHashBucketTable::new();
+        let mut overflow_res = FusedReservation::new("bounded_overflow_table", &pool);
+        overflow_table
+            .reserve_bounded(256, &mut overflow_res, 0)
+            .expect("reserve small bounded table");
+        assert_eq!(overflow_table.bucket_capacity(), 512);
+        assert_eq!(overflow_table.bucket_storage_bytes(), 512 * 32);
+        overflow_table.reset_counters();
+        let overflow_slots_ptr = overflow_table.slots.as_ptr();
+
+        // Direct bounded ingest must return an explicit Overflowed signal with
+        // zero growth and zero relocation.
+        let direct_status = overflow_table
+            .try_ingest_partition_bounded(&overflow_chunks, CompactHashSubSplit::default(), None)
+            .expect("direct bounded ingest");
+        assert!(
+            matches!(direct_status, CompactBoundedIngestStatus::Overflowed { .. }),
+            "expected explicit Overflowed signal, got {direct_status:?}"
+        );
+        assert_eq!(overflow_table.ingest_table_growths(), 0);
+        assert_eq!(overflow_table.relocated_live_buckets(), 0);
+        assert_eq!(overflow_table.table_allocation_bytes(), 0);
+        assert_eq!(overflow_table.bucket_capacity(), 512);
+
+        // Full bounded fold with automatic overflow subdivision must visit
+        // every unique key in exactly one leaf and produce 100% exact counts
+        // and Top-K winners without ever growing or relocating the table.
+        let top_k_spec = DictTopKSpec {
+            limit: 10,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        };
+        let mut observed_by_hash: HashMap<u64, u64> = HashMap::with_capacity(overflow_unique_keys);
+        let mut leaf_count = 0_usize;
+        let mut merged_winners: Vec<CompactConfirmedWinner> = Vec::new();
+        overflow_table
+            .fold_partition_bounded(&overflow_chunks, None, |leaf_table, _split| {
+                leaf_count += 1;
+                leaf_table.for_each_live_bucket(|h, cnt| {
+                    let prev = observed_by_hash.insert(h, cnt);
+                    assert!(
+                        prev.is_none(),
+                        "hash {h:#x} must not appear in more than one leaf sub-partition"
+                    );
+                });
+                let (mut leaf_winners, leaf_winners_res) = leaf_table.resolve_exact_top_k(
+                    &overflow_chunks,
+                    &workers,
+                    top_k_spec,
+                    None,
+                    &pool,
+                )?;
+                merged_winners.append(&mut leaf_winners);
+                drop(leaf_winners);
+                drop(leaf_winners_res);
+                Ok(())
+            })
+            .expect("fold_partition_bounded");
+
+        let oc = overflow_table.counters();
+        assert!(
+            oc.overflow_subdivisions > 0,
+            "forced-overflow fixture must trigger bounded subdivision"
+        );
+        assert!(leaf_count > 1, "expected multiple subdivided leaves");
+        assert_eq!(oc.ingest_table_growths, 0);
+        assert_eq!(oc.relocated_live_buckets, 0);
+        assert_eq!(oc.partition_clear_slot_writes, 0);
+        assert_eq!(oc.table_allocation_bytes, 0);
+        assert_eq!(oc.bucket_capacity, 512);
+        assert_eq!(oc.bucket_storage_bytes, 512 * 32);
+        assert_eq!(overflow_table.slots.as_ptr(), overflow_slots_ptr);
+
+        assert_eq!(observed_by_hash.len(), overflow_unique_keys);
+        assert_eq!(observed_by_hash, expected_by_hash);
+
+        // Verify exact Top-10 winners across subdivided leaves.
+        expected_by_key.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected_by_key.truncate(10);
+        merged_winners.sort_unstable_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.key_bytes.cmp(&b.key_bytes))
+        });
+        merged_winners.truncate(10);
+        assert_eq!(merged_winners.len(), 10);
+        for (got, (exp_key, exp_cnt)) in merged_winners.iter().zip(&expected_by_key) {
+            assert_eq!(got.key_bytes, *exp_key);
+            assert_eq!(got.count, *exp_cnt);
+        }
+
+        drop(merged_winners);
+        drop(overflow_table);
+        drop(overflow_res);
+
+        // --- Part 3: Cold production ingest_partition -> resolve_exact_top_k -> repeated partition ---
+        // Regression test verifying generation alignment on cold first ingest
+        // (< 700 keys) and zero stale leakage on repeated lower-count partitions.
+        let mut cold_table = CompactHashBucketTable::new();
+        let mut cold_res = FusedReservation::new("cold_prod_table", &pool);
+        let cold_p0_recs: Vec<CompactHashRecord> = (0_u32..200)
+            .map(|i| CompactHashRecord {
+                hash: 0x3300_0000_0000_0000_u64
+                    .wrapping_add(u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                count: 50_000 + u64::from(i),
+                dict_slot,
+                code: i,
+            })
+            .collect();
+        let cold_p0 = vec![(0_u32, CompactPartitionBlocks::from(cold_p0_recs))];
+        cold_table
+            .ingest_partition(&cold_p0, &mut cold_res, 0, None)
+            .expect("cold ingest_partition");
+        assert_eq!(cold_table.occupied(), 200);
+        assert_eq!(cold_table.current_gen, 1);
+        assert_eq!(cold_table.ingest_table_growths(), 0);
+        assert_eq!(cold_table.relocated_live_buckets(), 0);
+        assert_eq!(cold_table.partition_clear_slot_writes(), 0);
+
+        let (cold_w0, cold_w0_res) = cold_table
+            .resolve_exact_top_k(&cold_p0, &workers, top_k_spec, None, &pool)
+            .expect("cold resolve_exact_top_k");
+        assert_eq!(cold_w0.len(), 10);
+        assert_eq!(cold_w0[0].count, 50_199);
+        assert_eq!(cold_w0[0].key_bytes, dict_vals[199].as_bytes());
+        drop(cold_w0);
+        drop(cold_w0_res);
+
+        // Repeated partition with much lower counts must reuse slots with zero
+        // allocations, zero slot writes, and zero stale gen-1 leakage.
+        cold_table.reset_counters();
+        let cold_slots_ptr = cold_table.slots.as_ptr();
+        let cold_p1_recs: Vec<CompactHashRecord> = (200_u32..320)
+            .map(|i| CompactHashRecord {
+                hash: 0x3300_0000_0000_0000_u64
+                    .wrapping_add(u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                count: u64::from(i - 200) + 1,
+                dict_slot,
+                code: i,
+            })
+            .collect();
+        let cold_p1 = vec![(0_u32, CompactPartitionBlocks::from(cold_p1_recs))];
+        cold_table
+            .ingest_partition(&cold_p1, &mut cold_res, 0, None)
+            .expect("repeated ingest_partition");
+        assert_eq!(cold_table.occupied(), 120);
+        assert_eq!(cold_table.current_gen, 2);
+        assert_eq!(cold_table.table_allocation_bytes(), 0);
+        assert_eq!(cold_table.partition_clear_slot_writes(), 0);
+        assert_eq!(cold_table.ingest_table_growths(), 0);
+        assert_eq!(cold_table.relocated_live_buckets(), 0);
+        assert_eq!(cold_table.slots.as_ptr(), cold_slots_ptr);
+
+        let (cold_w1, cold_w1_res) = cold_table
+            .resolve_exact_top_k(&cold_p1, &workers, top_k_spec, None, &pool)
+            .expect("repeated resolve_exact_top_k");
+        assert_eq!(cold_w1.len(), 10);
+        assert_eq!(cold_w1[0].count, 120);
+        assert_eq!(cold_w1[0].key_bytes, dict_vals[319].as_bytes());
+        drop(cold_w1);
+        drop(cold_w1_res);
+        drop(cold_table);
+        drop(cold_res);
+
+        // --- Part 4: Production ingest_partition + resolve_exact_top_k overflow routing ---
+        // Exercises the exact production call sequence (ingest_partition ->
+        // resolve_exact_top_k) when bounded capacity is smaller than unique
+        // keys, verifying automatic subdivision and 100% exact Top-10 winners.
+        let mut prod_overflow_table = CompactHashBucketTable::new();
+        let mut prod_overflow_res = FusedReservation::new("prod_overflow_table", &pool);
+        prod_overflow_table
+            .reserve_bounded(256, &mut prod_overflow_res, 0)
+            .expect("reserve small bounded table for production overflow");
+        prod_overflow_table.reset_counters();
+        let prod_slots_ptr = prod_overflow_table.slots.as_ptr();
+
+        prod_overflow_table
+            .ingest_partition(&overflow_chunks, &mut prod_overflow_res, 0, None)
+            .expect("production ingest_partition records overflow without growing");
+        assert!(prod_overflow_table.overflowed);
+        assert_eq!(prod_overflow_table.ingest_table_growths(), 0);
+        assert_eq!(prod_overflow_table.relocated_live_buckets(), 0);
+        assert_eq!(prod_overflow_table.table_allocation_bytes(), 0);
+
+        let (prod_winners, prod_winners_res) = prod_overflow_table
+            .resolve_exact_top_k(&overflow_chunks, &workers, top_k_spec, None, &pool)
+            .expect("production resolve_exact_top_k with bounded overflow subdivision");
+        assert!(!prod_overflow_table.overflowed);
+        assert!(prod_overflow_table.overflow_subdivisions() > 0);
+        assert_eq!(prod_overflow_table.ingest_table_growths(), 0);
+        assert_eq!(prod_overflow_table.relocated_live_buckets(), 0);
+        assert_eq!(prod_overflow_table.partition_clear_slot_writes(), 0);
+        assert_eq!(prod_overflow_table.table_allocation_bytes(), 0);
+        assert_eq!(prod_overflow_table.bucket_capacity(), 512);
+        assert_eq!(prod_overflow_table.slots.as_ptr(), prod_slots_ptr);
+        assert_eq!(prod_winners.len(), 10);
+        for (got, (exp_key, exp_cnt)) in prod_winners.iter().zip(&expected_by_key) {
+            assert_eq!(got.key_bytes, *exp_key);
+            assert_eq!(got.count, *exp_cnt);
+        }
+
+        drop(prod_winners);
+        drop(prod_winners_res);
+        drop(prod_overflow_table);
+        drop(prod_overflow_res);
+
+        // --- Part 5: Deterministic pool-refusal fallback regression ---
+        // When a larger partition releases a prior `prev_cap > 1024` buffer and
+        // pool headroom drops below `prev_cap`, capacity retry must strictly
+        // decrease past `prev_cap` down to 1,024 slots (or return
+        // `ResourcesExhausted` cleanly when even 1,024 slots cannot fit).
+        let tight_fallback_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(192 * 1024));
+        let mut fb_table = CompactHashBucketTable::new();
+        let mut fb_res = FusedReservation::new("fallback_tight_table", &tight_fallback_pool);
+        let p_2500_recs: Vec<CompactHashRecord> = (0_u32..2_500)
+            .map(|i| CompactHashRecord {
+                hash: 0x6100_0000_0000_0000_u64
+                    .wrapping_add(u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                count: u64::from(i) + 1,
+                dict_slot,
+                code: i,
+            })
+            .collect();
+        let p_2500 = vec![(0_u32, CompactPartitionBlocks::from(p_2500_recs))];
+        fb_table
+            .ingest_partition(&p_2500, &mut fb_res, 0, None)
+            .expect("2,500-key partition fits at 4,096 slots (128 KiB) in 192 KiB pool");
+        assert_eq!(fb_table.bucket_capacity(), 4_096);
+
+        // Next partition wants 8,192 slots (256 KiB), releases 4,096 slots, and
+        // sees `external_bytes = 144 KiB` (48 KiB headroom < prev_cap 128 KiB):
+        // must step strictly down past 4,096 -> 2,048 -> 1,024 (32 KiB) and
+        // succeed via bounded overflow rather than looping at 4,096.
+        fb_table
+            .ingest_partition(&overflow_chunks, &mut fb_res, 144 * 1024, None)
+            .expect("must step down past prev_cap to 1,024 slots");
+        assert_eq!(fb_table.bucket_capacity(), 1_024);
+        assert!(fb_table.overflowed);
+
+        // Re-grow to 4,096 slots, then request 8,192 slots with only 16 KiB
+        // remaining (`external_bytes = 176 KiB`): must step down to 1,024 and
+        // return `ResourcesExhausted` cleanly without looping.
+        fb_table
+            .ingest_partition(&p_2500, &mut fb_res, 0, None)
+            .expect("re-grow to 4,096 slots");
+        assert_eq!(fb_table.bucket_capacity(), 4_096);
+        let refusal = fb_table
+            .ingest_partition(&overflow_chunks, &mut fb_res, 176 * 1024, None)
+            .expect_err("16 KiB headroom must refuse even 1,024-slot floor");
+        assert!(
+            matches!(refusal, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {refusal:?}"
+        );
+        assert_eq!(fb_table.bucket_capacity(), 0);
+        drop(fb_table);
+        drop(fb_res);
+        assert_eq!(tight_fallback_pool.reserved(), 0);
+        assert_eq!(pool.reserved(), 0);
     }
 }

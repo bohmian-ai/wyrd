@@ -1,5 +1,6 @@
 //! Typed ingest-to-merge partition chunks and stage handoff containers.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::oracle::memory::{RegionDepot, oracle_region_depot, vec_growth_bytes_for};
@@ -349,13 +350,163 @@ impl<K: GroupKey> Default for PartitionInput<K> {
     }
 }
 
-/// Narrow 64-bit (24-byte [`CompactFixed64StrKey`] + 8-byte `u64`) or wide
-/// 128-bit (48-byte `(u128, HashedGermanStr)` + 16-byte `u128`) ingest
+/// Snapshot of resettable per-phase merge/scatter work counters covering
+/// worker threads without per-row atomic contention.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MergeScatterMetricsSnapshot {
+    /// Total string bytes rehashed during merge scatter or merge-table probing/rehashing.
+    pub(crate) merge_string_bytes_hashed: u64,
+    /// Total logical source-hash scratch bytes staged during Pass 1 of flat-slab scatter.
+    pub(crate) source_hash_scratch_bytes: u64,
+    /// Total input records visited during Pass 1 (histogram) of flat-slab scatter.
+    pub(crate) scatter_histogram_record_visits: u64,
+    /// Total input records visited during Pass 2 (copy/SWWC) of flat-slab scatter.
+    pub(crate) scatter_copy_record_visits: u64,
+    /// Total output records emitted into destination flat-slab / flushed buckets.
+    pub(crate) scatter_output_records: u64,
+    /// Total logical destination key + carried side-hash bytes written during flat-slab scatter.
+    pub(crate) destination_key_and_hash_bytes: u64,
+}
+
+/// Process-wide resettable atomic counters for merge/scatter phase telemetry.
+struct MergeScatterCounters {
+    /// String bytes rehashed during merge scatter or merge-table probing/rehashing.
+    #[cfg(test)]
+    merge_string_bytes_hashed: AtomicU64,
+    /// Logical source-hash scratch bytes staged during Pass 1 of flat-slab scatter.
+    source_hash_scratch_bytes: AtomicU64,
+    /// Input records visited during Pass 1 (histogram) of flat-slab scatter.
+    scatter_histogram_record_visits: AtomicU64,
+    /// Input records visited during Pass 2 (copy/SWWC) of flat-slab scatter.
+    scatter_copy_record_visits: AtomicU64,
+    /// Output records emitted into destination flat-slab / flushed buckets.
+    scatter_output_records: AtomicU64,
+    /// Logical destination key + carried side-hash bytes written during flat-slab scatter.
+    destination_key_and_hash_bytes: AtomicU64,
+}
+
+impl MergeScatterCounters {
+    /// Creates zero-initialized atomic merge/scatter counters.
+    const fn new() -> Self {
+        Self {
+            #[cfg(test)]
+            merge_string_bytes_hashed: AtomicU64::new(0),
+            source_hash_scratch_bytes: AtomicU64::new(0),
+            scatter_histogram_record_visits: AtomicU64::new(0),
+            scatter_copy_record_visits: AtomicU64::new(0),
+            scatter_output_records: AtomicU64::new(0),
+            destination_key_and_hash_bytes: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Shared atomic merge/scatter counters updated once per pass/chunk.
+static MERGE_SCATTER_COUNTERS: MergeScatterCounters = MergeScatterCounters::new();
+
+/// Resets all merge/scatter phase counters to zero.
+#[cfg(test)]
+pub(crate) fn reset_merge_scatter_metrics() {
+    MERGE_SCATTER_COUNTERS
+        .merge_string_bytes_hashed
+        .store(0, Ordering::Relaxed);
+    MERGE_SCATTER_COUNTERS
+        .source_hash_scratch_bytes
+        .store(0, Ordering::Relaxed);
+    MERGE_SCATTER_COUNTERS
+        .scatter_histogram_record_visits
+        .store(0, Ordering::Relaxed);
+    MERGE_SCATTER_COUNTERS
+        .scatter_copy_record_visits
+        .store(0, Ordering::Relaxed);
+    MERGE_SCATTER_COUNTERS
+        .scatter_output_records
+        .store(0, Ordering::Relaxed);
+    MERGE_SCATTER_COUNTERS
+        .destination_key_and_hash_bytes
+        .store(0, Ordering::Relaxed);
+}
+
+/// Returns a point-in-time snapshot of all merge/scatter phase counters.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn merge_scatter_metrics_snapshot() -> MergeScatterMetricsSnapshot {
+    MergeScatterMetricsSnapshot {
+        merge_string_bytes_hashed: MERGE_SCATTER_COUNTERS
+            .merge_string_bytes_hashed
+            .load(Ordering::Relaxed),
+        source_hash_scratch_bytes: MERGE_SCATTER_COUNTERS
+            .source_hash_scratch_bytes
+            .load(Ordering::Relaxed),
+        scatter_histogram_record_visits: MERGE_SCATTER_COUNTERS
+            .scatter_histogram_record_visits
+            .load(Ordering::Relaxed),
+        scatter_copy_record_visits: MERGE_SCATTER_COUNTERS
+            .scatter_copy_record_visits
+            .load(Ordering::Relaxed),
+        scatter_output_records: MERGE_SCATTER_COUNTERS
+            .scatter_output_records
+            .load(Ordering::Relaxed),
+        destination_key_and_hash_bytes: MERGE_SCATTER_COUNTERS
+            .destination_key_and_hash_bytes
+            .load(Ordering::Relaxed),
+    }
+}
+
+/// Records string bytes hashed through [`super::german_str::StrStore::hash_with`].
+#[cfg(test)]
+#[inline]
+pub(crate) fn record_merge_string_bytes_hashed(bytes: usize) {
+    if bytes > 0 {
+        MERGE_SCATTER_COUNTERS
+            .merge_string_bytes_hashed
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+/// Records one flat-slab scatter pass's batch telemetry without per-row atomic traffic.
+#[inline]
+pub(crate) fn record_flat_slab_scatter_pass(
+    source_hash_scratch_bytes: usize,
+    histogram_visits: usize,
+    copy_visits: usize,
+    output_records: usize,
+    destination_key_and_hash_bytes: usize,
+) {
+    if source_hash_scratch_bytes > 0 {
+        MERGE_SCATTER_COUNTERS
+            .source_hash_scratch_bytes
+            .fetch_add(source_hash_scratch_bytes as u64, Ordering::Relaxed);
+    }
+    if histogram_visits > 0 {
+        MERGE_SCATTER_COUNTERS
+            .scatter_histogram_record_visits
+            .fetch_add(histogram_visits as u64, Ordering::Relaxed);
+    }
+    if copy_visits > 0 {
+        MERGE_SCATTER_COUNTERS
+            .scatter_copy_record_visits
+            .fetch_add(copy_visits as u64, Ordering::Relaxed);
+    }
+    if output_records > 0 {
+        MERGE_SCATTER_COUNTERS
+            .scatter_output_records
+            .fetch_add(output_records as u64, Ordering::Relaxed);
+    }
+    if destination_key_and_hash_bytes > 0 {
+        MERGE_SCATTER_COUNTERS
+            .destination_key_and_hash_bytes
+            .fetch_add(destination_key_and_hash_bytes as u64, Ordering::Relaxed);
+    }
+}
+
+/// Narrow 64-bit (32-byte carried-hash [`CompactFixed64StrKey`] + 8-byte `u64`)
+/// or wide 128-bit (48-byte `(u128, HashedGermanStr)` + 16-byte `u128`) ingest
 /// partition slots for `FixedPlusStr`.
 pub(crate) enum FixedPlusStrPartitions {
     /// Compact 64-bit fixed-key lane (`total_bits <= 64`).
     U64 {
-        /// Non-empty and `NULL` string key partitions (24 bytes per key).
+        /// Non-empty and `NULL` string key partitions (32 bytes per key, hash carried inline).
         main: Box<[PartitionSlot<CompactFixed64StrKey>; NUM_PARTITIONS]>,
         /// Lazily populated non-null `""` side partitions (8 bytes per key).
         empty_str: Box<[PartitionSlot<u64>; NUM_PARTITIONS]>,

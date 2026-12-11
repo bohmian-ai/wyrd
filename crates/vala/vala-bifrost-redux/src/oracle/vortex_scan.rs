@@ -58,11 +58,12 @@ use super::telemetry::laned_vortex_runtime;
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 use crate::storage::file_cache::{
-    CacheAdmissionError, CacheAdmissionOutcome, ChargedEntry, DictSliceCoordEntry, DictSliceCoords,
-    DictSliceSegmentKey, FlatDict, FlatDictKey, GranuleStats, ImmutableFileCache, NullableFlatDict,
-    ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey, RetainedFlatDict,
-    StatScalar, UncachedFlatDictReservation, UncachedNullableFlatDictReservation, UnwrappedSegment,
-    UnwrappedSegmentKey, path_hash_of, varbin_array_from_retained_flat_dict,
+    CacheAdmissionError, CacheAdmissionOutcome, ChargedEntry, DictFingerprintTable,
+    DictSliceCoordEntry, DictSliceCoords, DictSliceSegmentKey, FlatDict, FlatDictKey, GranuleStats,
+    ImmutableFileCache, NullableFlatDict, ObjectIdentity, PreparedColumnStats, PreparedFileIndex,
+    PreparedIndexKey, RetainedFlatDict, StatScalar, UncachedFlatDictReservation,
+    UncachedNullableFlatDictReservation, UnwrappedSegment, UnwrappedSegmentKey, path_hash_of,
+    varbin_array_from_retained_flat_dict,
 };
 use crate::storage::{
     DecodedOnPairCache, RangeCache, SegmentExternalOwner, SegmentIdentity, StorageOrigin,
@@ -96,23 +97,31 @@ pub(crate) struct VortexAttemptContext {
     /// character length, emptiness (`= ''` / `<> ''`), or nullability checks,
     /// mapped to their required [`FrontCodedLengthDemand`].
     length_only_cols: RwLock<HashMap<u32, FrontCodedLengthDemand>>,
+    /// Stable column IDs whose front-coded dictionaries are consumed strictly
+    /// for hash/fingerprint identity without expanding full string payloads.
+    hash_only_cols: RwLock<std::collections::HashSet<u32>>,
 }
 
 impl VortexAttemptContext {
     /// Creates an unbound attempt context with a live token and no pool.
     #[must_use]
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             cancel: RwLock::new(CancellationToken::new()),
             memory_pool: RwLock::new(None),
             length_only_cols: RwLock::new(HashMap::new()),
+            hash_only_cols: RwLock::new(std::collections::HashSet::new()),
         })
     }
 
     /// Binds `cancel` (when `Some`) and `memory_pool` (when `Some`) for an
     /// executing query attempt without clobbering an already-bound token or
     /// pool when a caller has none to supply.
-    fn bind(&self, cancel: Option<CancellationToken>, memory_pool: Option<Arc<dyn MemoryPool>>) {
+    pub(crate) fn bind(
+        &self,
+        cancel: Option<CancellationToken>,
+        memory_pool: Option<Arc<dyn MemoryPool>>,
+    ) {
         if let Some(cancel) = cancel
             && let Ok(mut guard) = self.cancel.write()
         {
@@ -142,6 +151,24 @@ impl VortexAttemptContext {
             .read()
             .ok()
             .and_then(|guard| guard.get(&col_id).copied())
+    }
+
+    /// Replaces the set of column IDs eligible for hash/fingerprint-only
+    /// front-coded dictionary decoding without full string expansion.
+    pub(crate) fn bind_hash_only_cols(&self, cols: impl IntoIterator<Item = u32>) {
+        if let Ok(mut guard) = self.hash_only_cols.write() {
+            guard.clear();
+            guard.extend(cols);
+        }
+    }
+
+    /// Returns whether `col_id` is marked for hash/fingerprint-only dictionary
+    /// consumption without full string payload expansion.
+    #[must_use]
+    fn is_hash_only_col(&self, col_id: u32) -> bool {
+        self.hash_only_cols
+            .read()
+            .is_ok_and(|guard| guard.contains(&col_id))
     }
 
     /// Returns a cheap clone of the current attempt cancellation token.
@@ -376,6 +403,43 @@ pub(super) fn bind_plan_attempt_context(
     for child in plan.children() {
         bind_plan_attempt_context(child.as_ref(), cancel.clone(), memory_pool.clone());
     }
+}
+
+/// RAII guard restoring [`VortexAttemptContext::hash_only_cols`] to empty when
+/// a hash/fingerprint-only scan completes or unwinds.
+pub(crate) struct HashOnlyColsGuard {
+    /// Bound attempt context whose `hash_only_cols` set is cleared on drop.
+    attempt: Option<Arc<VortexAttemptContext>>,
+}
+
+impl Drop for HashOnlyColsGuard {
+    /// Clears `hash_only_cols` so subsequent scans on the same session resume
+    /// default full-string decoding.
+    fn drop(&mut self) {
+        if let Some(attempt) = &self.attempt {
+            attempt.bind_hash_only_cols(std::iter::empty());
+        }
+    }
+}
+
+/// Binds `cols` as hash/fingerprint-only columns on `source`'s attached
+/// [`VortexAttemptContext`] for the lifetime of the returned
+/// [`HashOnlyColsGuard`].
+#[must_use]
+pub(crate) fn bind_source_hash_only_cols(
+    source: &VortexSource,
+    cols: impl IntoIterator<Item = u32>,
+) -> HashOnlyColsGuard {
+    use vortex::session::SessionExt as _;
+
+    let attempt = source
+        .vortex_session()
+        .get_opt::<VortexAttemptSession>()
+        .map(|var| Arc::clone(&var.0));
+    if let Some(ref ctx) = attempt {
+        ctx.bind_hash_only_cols(cols);
+    }
+    HashOnlyColsGuard { attempt }
 }
 
 /// One object's Vortex reads, failing as stale when the object is gone and
@@ -925,35 +989,181 @@ fn extract_segment_identity_from_array(array: &vortex::array::ArrayRef) -> Optio
     None
 }
 
+/// Zero-copy reader over front-coded dictionary entries backed directly by a
+/// Vortex `VarBinView` or `VarBin` array without staging a canonical
+/// `VarBinViewArray` copy.
+enum FrontCodedEncodedSource {
+    /// Direct host-buffer view over a `VarBinViewArray`.
+    VarBinView {
+        /// Owned `VarBinViewArray` handle keeping host buffers alive.
+        vbv: vortex::array::arrays::VarBinViewArray,
+        /// Cached host-buffer slices matching `vbv.data_buffers()`.
+        buffers: Vec<ByteBuffer>,
+    },
+    /// Direct host-buffer view over a `VarBinArray` (`offsets + bytes`) with
+    /// zero `VarBinViewArray` staging copy.
+    VarBin {
+        /// Owned `VarBinArray` handle keeping offsets and bytes alive.
+        vb: vortex::array::arrays::VarBinArray,
+        /// Primitive offsets array (`u32`, `u64`, `i32`, or `i64`).
+        offsets: vortex::array::arrays::PrimitiveArray,
+        /// Contiguous encoded bytes buffer.
+        bytes: ByteBuffer,
+    },
+}
+
+impl FrontCodedEncodedSource {
+    /// Attempts to borrow `values` directly as a `VarBinView` or `VarBin`
+    /// front-coded source without staging a `VarBinViewArray` copy.
+    fn try_borrow(
+        values: &vortex::array::ArrayRef,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> Option<Self> {
+        use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
+        use vortex::array::arrays::{Primitive, PrimitiveArray, VarBin, VarBinView};
+
+        if let Some(vbv) = values.as_opt::<VarBinView>() {
+            let owned = vbv.into_owned();
+            let buffers = owned
+                .data_buffers()
+                .iter()
+                .map(|handle| handle.as_host().clone())
+                .collect();
+            return Some(Self::VarBinView {
+                vbv: owned,
+                buffers,
+            });
+        }
+        if let Some(vb) = values.as_opt::<VarBin>() {
+            let owned = vb.into_owned();
+            let offsets_ref = owned.offsets();
+            let offsets = if let Some(prim) = offsets_ref.as_opt::<Primitive>() {
+                prim.into_owned()
+            } else {
+                offsets_ref
+                    .clone()
+                    .execute::<PrimitiveArray>(exec_ctx)
+                    .ok()?
+            };
+            let bytes = owned.bytes().clone();
+            return Some(Self::VarBin {
+                vb: owned,
+                offsets,
+                bytes,
+            });
+        }
+        None
+    }
+
+    /// Returns the number of dictionary entries.
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::VarBinView { vbv, .. } => vbv.len(),
+            Self::VarBin { vb, .. } => vb.len(),
+        }
+    }
+
+    /// Returns whether the underlying array dtype is binary rather than UTF-8.
+    #[inline]
+    fn is_binary(&self) -> bool {
+        use vortex::array::dtype::DType;
+        match self {
+            Self::VarBinView { vbv, .. } => matches!(vbv.dtype(), DType::Binary(_)),
+            Self::VarBin { vb, .. } => matches!(vb.dtype(), DType::Binary(_)),
+        }
+    }
+
+    /// Evaluates the dictionary entry validity mask.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if validity execution fails.
+    fn validity_mask(
+        &self,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<vortex::mask::Mask> {
+        let n = self.len();
+        match self {
+            Self::VarBinView { vbv, .. } => vbv.validity()?.execute_mask(n, exec_ctx),
+            Self::VarBin { vb, .. } => vb.validity()?.execute_mask(n, exec_ctx),
+        }
+    }
+
+    /// Returns the raw front-coded encoded byte slice for entry `idx`.
+    #[inline]
+    fn encoded_slice(&self, idx: usize) -> Option<&[u8]> {
+        use vortex::array::dtype::PType;
+
+        match self {
+            Self::VarBinView { vbv, buffers } => {
+                let view = vbv.views().get(idx)?;
+                if view.is_inlined() {
+                    Some(view.as_inlined().value())
+                } else {
+                    let vref = view.as_view();
+                    buffers
+                        .get(vref.buffer_index as usize)?
+                        .get(vref.as_range())
+                }
+            }
+            Self::VarBin { offsets, bytes, .. } => {
+                let (start, end) = match offsets.ptype() {
+                    PType::U32 => {
+                        let s = offsets.as_slice::<u32>();
+                        (
+                            usize::try_from(*s.get(idx)?).ok()?,
+                            usize::try_from(*s.get(idx + 1)?).ok()?,
+                        )
+                    }
+                    PType::U64 => {
+                        let s = offsets.as_slice::<u64>();
+                        (
+                            usize::try_from(*s.get(idx)?).ok()?,
+                            usize::try_from(*s.get(idx + 1)?).ok()?,
+                        )
+                    }
+                    PType::I32 => {
+                        let s = offsets.as_slice::<i32>();
+                        (
+                            usize::try_from(*s.get(idx)?).ok()?,
+                            usize::try_from(*s.get(idx + 1)?).ok()?,
+                        )
+                    }
+                    PType::I64 => {
+                        let s = offsets.as_slice::<i64>();
+                        (
+                            usize::try_from(*s.get(idx)?).ok()?,
+                            usize::try_from(*s.get(idx + 1)?).ok()?,
+                        )
+                    }
+                    _ => return None,
+                };
+                bytes.get(start..end)
+            }
+        }
+    }
+}
+
 /// Computes exact expanded UTF-8 payload byte total for a front-coded
-/// `VarBinViewArray` (all-valid or nullable) before allocating the target
-/// [`FlatDict::bytes`] buffer.
+/// [`FrontCodedEncodedSource`] (all-valid or nullable) before allocating the
+/// target [`FlatDict::bytes`] buffer.
 fn estimate_front_coded_expanded_payload_bytes(
-    vbv: &vortex::array::ArrayView<'_, vortex::array::arrays::VarBinView>,
+    source: &FrontCodedEncodedSource,
     mask: &vortex::mask::Mask,
 ) -> Option<usize> {
     use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
 
     let all_valid = matches!(mask, vortex::mask::Mask::AllTrue(_));
-    let views = vbv.views();
-    let buffers: Vec<_> = vbv
-        .data_buffers()
-        .iter()
-        .map(BufferHandle::as_host)
-        .collect();
+    let n = source.len();
     let mut prev_len = 0_usize;
     let mut total_bytes = 0_usize;
-    for (idx, view) in views.iter().enumerate() {
+    for idx in 0..n {
         if !all_valid && !mask.value(idx) {
             prev_len = 0;
             continue;
         }
-        let encoded: &[u8] = if view.is_inlined() {
-            view.as_inlined().value()
-        } else {
-            let vref = view.as_view();
-            &buffers[vref.buffer_index as usize][vref.as_range()]
-        };
+        let encoded = source.encoded_slice(idx)?;
         let cur_len = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
             encoded.len()
         } else {
@@ -978,8 +1188,8 @@ enum FrontCodedDecodeErr {
 
 /// Decodes front-coded UTF-8/binary dictionary `values` (all-valid or nullable)
 /// directly into contiguous [`FlatDict`] buffers plus an optional compact
-/// validity bitmask without intermediate `VarBinViewArray::from_iter_str`
-/// copies.
+/// validity bitmask in a single direct pass without intermediate
+/// `VarBinViewArray` staging copies for `VarBin` or `VarBinView` inputs.
 ///
 /// NULL entries occupy zero payload bytes (`offsets[i] == offsets[i + 1]`),
 /// reset the front-coded prefix state (`prev_len = 0`) to match Vortex's
@@ -997,27 +1207,31 @@ fn build_flat_dict_parts_from_front_coded(
     precomputed_validity: Option<&vortex::mask::Mask>,
     immutable_file_cache: &ImmutableFileCache,
 ) -> Result<(FlatDict, Option<vortex::buffer::BitBuffer>), FrontCodedDecodeErr> {
-    use vortex::array::arrays::{VarBinView, VarBinViewArray};
-    use vortex::array::dtype::DType;
+    use vortex::array::arrays::VarBinViewArray;
     use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
 
-    let vbv = if let Some(existing) = values.as_opt::<VarBinView>() {
-        existing.into_owned()
+    let source = if let Some(borrowed) = FrontCodedEncodedSource::try_borrow(values, exec_ctx) {
+        borrowed
     } else {
-        values
+        immutable_file_cache.record_staged_varbinview_copy();
+        let vbv = values
             .clone()
             .execute::<VarBinViewArray>(exec_ctx)
-            .map_err(FrontCodedDecodeErr::Vortex)?
+            .map_err(FrontCodedDecodeErr::Vortex)?;
+        let buffers = vbv
+            .data_buffers()
+            .iter()
+            .map(|handle| handle.as_host().clone())
+            .collect();
+        FrontCodedEncodedSource::VarBinView { vbv, buffers }
     };
-    let n = vbv.len();
+    let n = source.len();
     let owned_mask;
     let mask = if let Some(m) = precomputed_validity {
         m
     } else {
-        owned_mask = vbv
-            .validity()
-            .map_err(FrontCodedDecodeErr::Vortex)?
-            .execute_mask(n, exec_ctx)
+        owned_mask = source
+            .validity_mask(exec_ctx)
             .map_err(FrontCodedDecodeErr::Vortex)?;
         &owned_mask
     };
@@ -1026,19 +1240,12 @@ fn build_flat_dict_parts_from_front_coded(
         est
     } else {
         immutable_file_cache.record_prefix_scan();
-        estimate_front_coded_expanded_payload_bytes(&vbv.as_view(), mask)
-            .unwrap_or(n.saturating_mul(16))
+        estimate_front_coded_expanded_payload_bytes(&source, mask).unwrap_or(n.saturating_mul(16))
     };
     if u32::try_from(estimated_bytes).is_err() {
         return Err(FrontCodedDecodeErr::FallbackToDefault);
     }
 
-    let views = vbv.views();
-    let buffers: Vec<_> = vbv
-        .data_buffers()
-        .iter()
-        .map(BufferHandle::as_host)
-        .collect();
     let mut offsets = Vec::with_capacity(n.saturating_add(1));
     offsets.push(0_u32);
     let mut bytes = Vec::with_capacity(estimated_bytes);
@@ -1047,7 +1254,7 @@ fn build_flat_dict_parts_from_front_coded(
     let mut is_sorted = all_valid;
     let mut empty_code = None;
 
-    for (idx, view) in views.iter().enumerate() {
+    for idx in 0..n {
         if !all_valid && !mask.value(idx) {
             let cur_end = bytes.len();
             offsets
@@ -1056,12 +1263,11 @@ fn build_flat_dict_parts_from_front_coded(
             prev_end = cur_end;
             continue;
         }
-        let encoded: &[u8] = if view.is_inlined() {
-            view.as_inlined().value()
-        } else {
-            let vref = view.as_view();
-            &buffers[vref.buffer_index as usize][vref.as_range()]
-        };
+        let encoded = source.encoded_slice(idx).ok_or_else(|| {
+            FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                "corrupt front-coded dictionary entry at index {idx}"
+            ))
+        })?;
         let cur_start = bytes.len();
         if idx % FRONT_CODE_BLOCK_SIZE == 0 {
             bytes.extend_from_slice(encoded);
@@ -1084,15 +1290,399 @@ fn build_flat_dict_parts_from_front_coded(
         prev_end = cur_end;
     }
 
+    let is_binary = source.is_binary();
+    drop(source);
+
+    let payload_bytes_written = bytes.len();
+    let offset_bytes_written = offsets.len().saturating_mul(std::mem::size_of::<u32>());
+    immutable_file_cache.record_direct_decode_bytes(payload_bytes_written, offset_bytes_written);
+
     let flat = FlatDict {
         offsets: vortex::buffer::Buffer::<u32>::from(offsets),
         bytes,
         is_sorted,
         empty_code,
-        is_binary: matches!(vbv.dtype(), DType::Binary(_)),
+        is_binary,
     };
     let validity = (!all_valid).then(|| mask.to_bit_buffer());
     Ok((flat, validity))
+}
+
+/// Retained compact front-coded dictionary fingerprint entry pairing an exact
+/// 16-byte-per-code [`DictFingerprintTable`], the lightweight front-coded
+/// source handle for deferred single-block exact-byte resolution, and the
+/// query-execution [`MemoryReservation`] kept alive until the last borrower
+/// drops.
+pub(crate) struct CachedFrontCodedFingerprintsEntry {
+    /// Compact 16-byte-per-code 128-bit fingerprint table.
+    pub(crate) table: DictFingerprintTable,
+    /// Original front-coded source array retained for O(1) single-block
+    /// deferred exact-byte resolution on collision or Top-K winner emission.
+    raw_encoded: vortex::array::ArrayRef,
+    /// Query-execution memory reservation held for the exact lifetime of this
+    /// retained entry (table + wrapper views + map slot).
+    _reservation: Option<MemoryReservation>,
+}
+
+impl CachedFrontCodedFingerprintsEntry {
+    /// Constructs an unreserved [`CachedFrontCodedFingerprintsEntry`] from a
+    /// custom [`DictFingerprintTable`] and front-coded source array for
+    /// collision-separation unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_for_test(
+        table: DictFingerprintTable,
+        raw_encoded: vortex::array::ArrayRef,
+    ) -> Self {
+        Self {
+            table,
+            raw_encoded,
+            _reservation: None,
+        }
+    }
+
+    /// Resolves the exact UTF-8/binary bytes of dictionary entry `code` into
+    /// caller-owned reusable scratch buffer `out` by decoding ONLY its
+    /// enclosing 32-entry front-coded restart block without expanding the full
+    /// dictionary. Calls `admit_scratch(needed_len)` BEFORE growing `out` via
+    /// `try_reserve_exact`. Returns `Ok(true)` if `code` is valid, or
+    /// `Ok(false)` if `code` is NULL or out of bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if `admit_scratch` rejects growth or if the
+    /// front-coded block cannot be decoded.
+    pub(crate) fn resolve_entry_bytes_into(
+        &self,
+        code: u32,
+        out: &mut Vec<u8>,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+        admit_scratch: &mut impl FnMut(usize) -> VortexResult<()>,
+    ) -> VortexResult<bool> {
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
+
+        out.clear();
+        let Ok(target_idx) = usize::try_from(code) else {
+            return Ok(false);
+        };
+        if !self.table.is_valid(code) {
+            return Ok(false);
+        }
+        let source = if let Some(borrowed) =
+            FrontCodedEncodedSource::try_borrow(&self.raw_encoded, exec_ctx)
+        {
+            borrowed
+        } else {
+            let vbv = self
+                .raw_encoded
+                .clone()
+                .execute::<VarBinViewArray>(exec_ctx)?;
+            let buffers = vbv
+                .data_buffers()
+                .iter()
+                .map(|handle| handle.as_host().clone())
+                .collect();
+            FrontCodedEncodedSource::VarBinView { vbv, buffers }
+        };
+        let mask = source.validity_mask(exec_ctx)?;
+        let all_valid = mask.all_true();
+        let block_start = (target_idx / FRONT_CODE_BLOCK_SIZE) * FRONT_CODE_BLOCK_SIZE;
+        for idx in block_start..=target_idx {
+            if !all_valid && !mask.value(idx) {
+                out.clear();
+                continue;
+            }
+            let encoded = source.encoded_slice(idx).ok_or_else(|| {
+                vortex::error::vortex_err!("corrupt front-coded dictionary entry at index {idx}")
+            })?;
+            if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+                let needed_len = encoded.len();
+                out.clear();
+                if needed_len > out.capacity() {
+                    admit_scratch(needed_len)?;
+                    out.try_reserve_exact(needed_len).map_err(|err| {
+                        vortex::error::vortex_err!(
+                            "failed to reserve exact front-coded block scratch: {err}"
+                        )
+                    })?;
+                }
+                out.extend_from_slice(encoded);
+            } else {
+                let (shared, suffix) = parse_front_coded_prefix(encoded, idx, out.len())?;
+                let needed_len = shared.saturating_add(suffix.len());
+                if needed_len > out.capacity() {
+                    admit_scratch(needed_len)?;
+                    out.try_reserve_exact(needed_len.saturating_sub(out.len()))
+                        .map_err(|err| {
+                            vortex::error::vortex_err!(
+                                "failed to reserve exact front-coded block scratch: {err}"
+                            )
+                        })?;
+                }
+                out.truncate(shared);
+                out.extend_from_slice(suffix);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Resolves the exact UTF-8/binary bytes of dictionary entry `code` by
+    /// decoding ONLY its enclosing 32-entry front-coded restart block without
+    /// expanding the full dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if the front-coded block cannot be decoded.
+    #[cfg(test)]
+    pub(crate) fn resolve_entry_bytes(
+        &self,
+        code: u32,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<Option<Vec<u8>>> {
+        let mut buf = Vec::new();
+        if self.resolve_entry_bytes_into(code, &mut buf, exec_ctx, &mut |_| Ok(()))? {
+            Ok(Some(buf))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// External buffer owner pinning a [`CachedFrontCodedFingerprintsEntry`] onto
+/// a compact zero-payload `VarBinViewArray` returned by hash/fingerprint-only
+/// front-coded dictionary decoding.
+struct FrontCodedFingerprintsOwner(Arc<CachedFrontCodedFingerprintsEntry>);
+
+impl AsRef<[u8]> for FrontCodedFingerprintsOwner {
+    /// Returns a 1-byte static sentinel slice (or empty slice for an empty
+    /// dictionary) so `ByteBuffer::from_external_owner` pins the underlying
+    /// [`CachedFrontCodedFingerprintsEntry`] without allocating string bytes.
+    fn as_ref(&self) -> &[u8] {
+        if self.0.table.is_empty() {
+            &[]
+        } else {
+            &[0_u8]
+        }
+    }
+}
+
+/// Extracts the pinned [`CachedFrontCodedFingerprintsEntry`] from a compact
+/// `VarBinViewArray` produced by hash/fingerprint-only front-coded decoding in
+/// `O(1)`.
+#[must_use]
+pub(crate) fn extract_front_coded_fingerprints(
+    array: &vortex::array::ArrayRef,
+) -> Option<Arc<CachedFrontCodedFingerprintsEntry>> {
+    use vortex::array::arrays::VarBinView;
+
+    let vbv = array.as_opt::<VarBinView>()?;
+    for handle in vbv.data_buffers().iter() {
+        if let Some(host) = handle.as_host_opt()
+            && let Some(owner) = host.external_owner::<FrontCodedFingerprintsOwner>()
+        {
+            return Some(Arc::clone(&owner.0));
+        }
+    }
+    None
+}
+
+/// Wraps a cached [`CachedFrontCodedFingerprintsEntry`] into a compact
+/// `VarBinViewArray` carrying zero expanded string payload bytes while pinning
+/// the entry and its [`MemoryReservation`] via [`FrontCodedFingerprintsOwner`].
+fn varbinview_from_front_coded_fingerprints(
+    entry: &Arc<CachedFrontCodedFingerprintsEntry>,
+    dtype: vortex::array::dtype::DType,
+) -> vortex::array::ArrayRef {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::arrays::varbinview::BinaryView;
+    use vortex::array::validity::Validity;
+
+    let n = entry.table.len();
+    let views: Vec<BinaryView> = vec![BinaryView::empty_view(); n];
+    let views_buf = vortex::buffer::Buffer::<BinaryView>::from(views);
+    let owner_buf = ByteBuffer::from_external_owner(
+        FrontCodedFingerprintsOwner(Arc::clone(entry)),
+        Alignment::none(),
+    );
+    let validity = match &entry.table.validity {
+        Some(bits) => Validity::from(bits.clone()),
+        None if dtype.is_nullable() => Validity::AllValid,
+        None => Validity::NonNullable,
+    };
+    VarBinViewArray::new_handle(
+        BufferHandle::new_host(views_buf.into_byte_buffer()),
+        Arc::from([BufferHandle::new_host(owner_buf)]),
+        dtype,
+        validity,
+    )
+    .into_array()
+}
+
+/// Fixed 32-byte key for single-pass keyed BLAKE3 128-bit dictionary
+/// fingerprints (`16 bytes/code`).
+const DICT_FP128_KEY: [u8; 32] = *b"wyrd-bifrost-dict-fp128-v1-key!!";
+
+/// Computes the canonical single-pass 128-bit fingerprint (`[lo, hi]`) for one
+/// dictionary entry's UTF-8/binary bytes.
+#[inline]
+#[must_use]
+pub(crate) fn fp128_bytes(bytes: &[u8]) -> [u64; 2] {
+    let digest = blake3::keyed_hash(&DICT_FP128_KEY, bytes);
+    let b = digest.as_bytes();
+    let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let hi = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    [lo, hi]
+}
+
+/// Maximum number of entries tracked in [`FrontCodedDictCache::fingerprints_cache`]
+/// before dead/oldest entries are pruned.
+const MAX_FINGERPRINT_CACHE_ENTRIES: usize = 4_096;
+
+/// Builds a governed [`CachedFrontCodedFingerprintsEntry`] directly from
+/// front-coded dictionary `values` in a single pass using an `O(max_entry_len)`
+/// rolling prefix buffer without expanding full string payloads into a
+/// [`FlatDict`].
+///
+/// Pre-admits table storage (`n * 16` bytes plus optional validity bitmask),
+/// wrapper view storage (`n * size_of::<BinaryView>()`), cache map slot
+/// overhead, and rolling buffer growth against `attempt`'s [`MemoryPool`]
+/// BEFORE allocating, and retains the [`MemoryReservation`] on the returned
+/// entry for its full lifetime.
+///
+/// # Errors
+///
+/// Returns `FrontCodedDecodeErr::Vortex` on memory-pool refusal, decompression
+/// failure, or corrupt front-coded stream data.
+fn build_front_coded_fingerprints_direct(
+    values: &vortex::array::ArrayRef,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+    attempt: &VortexAttemptContext,
+    immutable_file_cache: &ImmutableFileCache,
+) -> Result<CachedFrontCodedFingerprintsEntry, FrontCodedDecodeErr> {
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::arrays::varbinview::BinaryView;
+    use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
+
+    let n = values.len();
+    let (source, _staging_res) =
+        if let Some(borrowed) = FrontCodedEncodedSource::try_borrow(values, exec_ctx) {
+            (borrowed, None)
+        } else {
+            let staging_est = usize::try_from(values.nbytes())
+                .unwrap_or(0)
+                .max(n.saturating_mul(std::mem::size_of::<u128>()));
+            let staging_res = reserve_execution_before_alloc(
+                attempt,
+                "bifrost-vortex-front-coded-fp-staging",
+                staging_est,
+                "staging compressed front-coded dictionary for fingerprints",
+            )
+            .map_err(FrontCodedDecodeErr::Vortex)?;
+            immutable_file_cache.record_staged_varbinview_copy();
+            let vbv = values
+                .clone()
+                .execute::<VarBinViewArray>(exec_ctx)
+                .map_err(FrontCodedDecodeErr::Vortex)?;
+            let buffers = vbv
+                .data_buffers()
+                .iter()
+                .map(|handle| handle.as_host().clone())
+                .collect();
+            (
+                FrontCodedEncodedSource::VarBinView { vbv, buffers },
+                staging_res,
+            )
+        };
+
+    let mask = source
+        .validity_mask(exec_ctx)
+        .map_err(FrontCodedDecodeErr::Vortex)?;
+    let all_valid = mask.all_true();
+    let initial_rolling_cap = 128_usize;
+    let views_bytes = n.saturating_mul(std::mem::size_of::<BinaryView>());
+    let map_slot_bytes =
+        std::mem::size_of::<(FlatDictKey, Weak<CachedFrontCodedFingerprintsEntry>)>();
+    let retained_bytes = std::mem::size_of::<CachedFrontCodedFingerprintsEntry>()
+        .saturating_add(n.saturating_mul(std::mem::size_of::<[u64; 2]>()))
+        .saturating_add(if all_valid { 0 } else { n.div_ceil(8) })
+        .saturating_add(views_bytes)
+        .saturating_add(map_slot_bytes);
+    let mut table_res = reserve_execution_before_alloc(
+        attempt,
+        "bifrost-vortex-front-coded-fingerprints",
+        retained_bytes.saturating_add(initial_rolling_cap),
+        "building front-coded dictionary fingerprint table",
+    )
+    .map_err(FrontCodedDecodeErr::Vortex)?;
+
+    let mut fingerprints = Vec::with_capacity(n);
+    let mut rolling_buf: Vec<u8> = Vec::with_capacity(initial_rolling_cap);
+    let mut reserved_rolling_cap = rolling_buf.capacity();
+
+    for idx in 0..n {
+        if !all_valid && !mask.value(idx) {
+            rolling_buf.clear();
+            fingerprints.push([0_u64, 0_u64]);
+            continue;
+        }
+        let encoded = source.encoded_slice(idx).ok_or_else(|| {
+            FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                "corrupt front-coded dictionary entry at index {idx}"
+            ))
+        })?;
+        let needed_len = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+            encoded.len()
+        } else {
+            let (shared, suffix) = parse_front_coded_prefix(encoded, idx, rolling_buf.len())
+                .map_err(FrontCodedDecodeErr::Vortex)?;
+            shared.saturating_add(suffix.len())
+        };
+        if needed_len > reserved_rolling_cap {
+            let next_cap = needed_len.next_power_of_two();
+            let delta = next_cap.saturating_sub(reserved_rolling_cap);
+            if let Some(ref mut res) = table_res {
+                res.try_grow(delta).map_err(|err| {
+                    FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                        "query memory pool exhausted growing fingerprint rolling scratch: {err}"
+                    ))
+                })?;
+            }
+            rolling_buf.reserve(next_cap.saturating_sub(rolling_buf.len()));
+            reserved_rolling_cap = rolling_buf.capacity();
+        }
+        if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+            rolling_buf.clear();
+            rolling_buf.extend_from_slice(encoded);
+        } else {
+            let (shared, suffix) = parse_front_coded_prefix(encoded, idx, rolling_buf.len())
+                .map_err(FrontCodedDecodeErr::Vortex)?;
+            rolling_buf.truncate(shared);
+            rolling_buf.extend_from_slice(suffix);
+        }
+        fingerprints.push(fp128_bytes(&rolling_buf));
+    }
+    drop(rolling_buf);
+    drop(source);
+
+    if let Some(ref mut res) = table_res {
+        let excess = res.size().saturating_sub(retained_bytes);
+        if excess > 0 {
+            res.shrink(excess);
+        }
+    }
+
+    immutable_file_cache.record_fingerprint_only_build();
+
+    Ok(CachedFrontCodedFingerprintsEntry {
+        table: DictFingerprintTable {
+            fingerprints: fingerprints.into_boxed_slice(),
+            validity: (!all_valid).then(|| mask.to_bit_buffer()),
+        },
+        raw_encoded: values.clone(),
+        _reservation: table_res,
+    })
 }
 
 /// Decodes an all-valid front-coded dictionary into a contiguous [`FlatDict`].
@@ -2042,7 +2632,7 @@ enum ColdFlightAcquire<'a> {
 /// and V1 (`DictReader`) scans, admitting expanded offsets + payload bytes into
 /// `ImmutableFileCache::flat_dicts` under real `(col_id, dict_slice_id)`
 /// before decoding and exposing a zero-copy `VarBinArray`.
-struct FrontCodedDictCache {
+pub(crate) struct FrontCodedDictCache {
     /// Node-wide tenant-isolated Layer-1/dict cache.
     immutable_file_cache: Arc<ImmutableFileCache>,
     /// Per-attempt cancellation and memory-pool context.
@@ -2063,6 +2653,17 @@ struct FrontCodedDictCache {
     /// Single-flight gate coalescing concurrent length-only decodes for the
     /// same [`FlatDictKey`].
     lengths_in_flight:
+        std::sync::Mutex<HashMap<FlatDictKey, Arc<crate::storage::SingleFlightGate>>>,
+    /// Session-scoped bounded weak cache of compact
+    /// [`CachedFrontCodedFingerprintsEntry`] values built directly from
+    /// front-coded bytes without expanding full string payloads. Using `Weak`
+    /// ensures query-execution [`MemoryReservation`]s drop immediately when
+    /// active scan views complete.
+    fingerprints_cache:
+        std::sync::Mutex<HashMap<FlatDictKey, Weak<CachedFrontCodedFingerprintsEntry>>>,
+    /// Single-flight gate coalescing concurrent fingerprint-only decodes for
+    /// the same [`FlatDictKey`].
+    fingerprints_in_flight:
         std::sync::Mutex<HashMap<FlatDictKey, Arc<crate::storage::SingleFlightGate>>>,
 }
 
@@ -2104,7 +2705,7 @@ enum FrontCodedEstimate {
 
 impl FrontCodedDictCache {
     /// Constructs a new session-scoped [`FrontCodedDictCache`].
-    fn new(
+    pub(crate) fn new(
         immutable_file_cache: Arc<ImmutableFileCache>,
         attempt: Arc<VortexAttemptContext>,
         dict_slices: Arc<RwLock<HashMap<DictSliceSegmentKey, DictSliceCoords>>>,
@@ -2116,7 +2717,141 @@ impl FrontCodedDictCache {
             cold_in_flight: std::sync::Mutex::new(HashMap::new()),
             lengths_cache: std::sync::Mutex::new(HashMap::new()),
             lengths_in_flight: std::sync::Mutex::new(HashMap::new()),
+            fingerprints_cache: std::sync::Mutex::new(HashMap::new()),
+            fingerprints_in_flight: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Synchronously claims single-flight leadership for fingerprint-only
+    /// front-coded decoding on `key`, waiting on any active leader and
+    /// returning a warm [`CachedFrontCodedFingerprintsEntry`] if it becomes
+    /// resident.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if `cancel` fires while waiting on a leader.
+    fn acquire_fingerprints_flight_sync(
+        &self,
+        key: FlatDictKey,
+        cancel: &CancellationToken,
+    ) -> VortexResult<Result<Arc<CachedFrontCodedFingerprintsEntry>, ColdFrontCodedLeaderGuard<'_>>>
+    {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary fingerprint preparation cancelled"
+                ));
+            }
+            if let Some(cached) = self
+                .fingerprints_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .and_then(Weak::upgrade)
+            {
+                return Ok(Ok(cached));
+            }
+            let wait_slot = {
+                let mut flights = self
+                    .fingerprints_in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(cached) = self
+                    .fingerprints_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&key)
+                    .and_then(Weak::upgrade)
+                {
+                    return Ok(Ok(cached));
+                }
+                if let Some(slot) = flights.get(&key) {
+                    Some(Arc::clone(slot))
+                } else {
+                    let slot = Arc::new(crate::storage::SingleFlightGate::new());
+                    flights.insert(key, Arc::clone(&slot));
+                    return Ok(Err(ColdFrontCodedLeaderGuard {
+                        map: &self.fingerprints_in_flight,
+                        key,
+                        slot,
+                    }));
+                }
+            };
+            if let Some(slot) = wait_slot {
+                slot.wait(Some(cancel)).map_err(|_| {
+                    vortex::error::vortex_err!(
+                        "front-coded dictionary fingerprint preparation cancelled"
+                    )
+                })?;
+            }
+        }
+    }
+
+    /// Synchronously retrieves or builds a governed
+    /// [`CachedFrontCodedFingerprintsEntry`] directly from front-coded `values`
+    /// without materializing an expanded [`FlatDict`] string payload buffer.
+    ///
+    /// Coalesces concurrent cold misses via single-flight leadership and
+    /// returns a cached `Arc<CachedFrontCodedFingerprintsEntry>` on warm hits
+    /// with zero rebuilds and zero string payload expansion, retaining its
+    /// [`MemoryReservation`] until the last borrower drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error on cancellation, memory-pool refusal, or corrupt
+    /// front-coded stream data.
+    pub(crate) fn decode_front_coded_fingerprints_sync(
+        &self,
+        values: &vortex::array::ArrayRef,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<Arc<CachedFrontCodedFingerprintsEntry>> {
+        let cancel = self.attempt.cancellation_token();
+        if cancel.is_cancelled() {
+            return Err(vortex::error::vortex_err!(
+                "front-coded dictionary fingerprint preparation cancelled"
+            ));
+        }
+        let cache_key = extract_segment_identity_from_array(values)
+            .map(|identity| self.resolve_key_mapped(identity).0);
+        let _leader_guard = if let Some(key) = cache_key {
+            match self.acquire_fingerprints_flight_sync(key, &cancel)? {
+                Ok(cached) => return Ok(cached),
+                Err(guard) => Some(guard),
+            }
+        } else {
+            None
+        };
+        let entry = match build_front_coded_fingerprints_direct(
+            values,
+            exec_ctx,
+            &self.attempt,
+            &self.immutable_file_cache,
+        ) {
+            Ok(entry) => Arc::new(entry),
+            Err(FrontCodedDecodeErr::Vortex(err)) => return Err(err),
+            Err(FrontCodedDecodeErr::FallbackToDefault) => {
+                return Err(vortex::error::vortex_err!(
+                    "front-coded dictionary fingerprint build overflowed"
+                ));
+            }
+        };
+        if let Some(key) = cache_key {
+            let mut guard = self
+                .fingerprints_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
+                guard.retain(|_, weak| weak.strong_count() > 0);
+                if guard.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
+                    guard.clear();
+                }
+            }
+            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+                return Ok(existing);
+            }
+            guard.insert(key, Arc::downgrade(&entry));
+        }
+        Ok(entry)
     }
 
     /// Synchronously claims single-flight leadership for demand-specific
@@ -2491,14 +3226,16 @@ impl FrontCodedDictCache {
         exec_ctx: &mut vortex::array::ExecutionCtx,
     ) -> VortexResult<FrontCodedEstimate> {
         use vortex::array::IntoArray as _;
-        use vortex::array::arrays::{VarBinView, VarBinViewArray};
+        use vortex::array::arrays::VarBinViewArray;
 
         let n = values.len();
         let offsets_bytes = n
             .saturating_add(1)
             .saturating_mul(std::mem::size_of::<u32>());
-        let (canonical_values, staging_reservation) = if values.as_opt::<VarBinView>().is_some() {
-            (values.clone(), None)
+        let (canonical_values, staging_reservation, borrowed_source) = if let Some(source) =
+            FrontCodedEncodedSource::try_borrow(values, exec_ctx)
+        {
+            (values.clone(), None, Some(source))
         } else {
             // Compressed values leaf: reserve canonical staging bytes BEFORE
             // decompressing so long-prefix compressed dictionaries cannot
@@ -2512,24 +3249,35 @@ impl FrontCodedDictCache {
                 staging_est,
                 "staging compressed front-coded dictionary",
             )?;
+            self.immutable_file_cache.record_staged_varbinview_copy();
             let vbv = values.clone().execute::<VarBinViewArray>(exec_ctx)?;
             let actual_staging = usize::try_from(vbv.nbytes()).unwrap_or(staging_est);
             if let Some(ref mut res) = staging_res {
                 let current = res.size();
                 if actual_staging > current {
                     res.try_grow(actual_staging - current).map_err(|err| {
-                        vortex::error::vortex_err!(
-                            "query memory pool exhausted staging compressed front-coded dictionary: {err}"
-                        )
-                    })?;
+                            vortex::error::vortex_err!(
+                                "query memory pool exhausted staging compressed front-coded dictionary: {err}"
+                            )
+                        })?;
                 } else if actual_staging < current {
                     res.shrink(current - actual_staging);
                 }
             }
-            (vbv.into_array(), staging_res)
+            let buffers = vbv
+                .data_buffers()
+                .iter()
+                .map(|handle| handle.as_host().clone())
+                .collect();
+            let arr = vbv.clone().into_array();
+            (
+                arr,
+                staging_res,
+                Some(FrontCodedEncodedSource::VarBinView { vbv, buffers }),
+            )
         };
 
-        let Some(vbv) = canonical_values.as_opt::<VarBinView>() else {
+        let Some(source) = borrowed_source else {
             let fallback_est = usize::try_from(canonical_values.nbytes())
                 .unwrap_or(0)
                 .saturating_mul(2)
@@ -2548,10 +3296,10 @@ impl FrontCodedDictCache {
         };
 
         let (payload_bytes, precomputed_payload_bytes, precomputed_validity, has_nulls) =
-            if let Ok(mask) = vbv.validity().and_then(|v| v.execute_mask(n, exec_ctx)) {
+            if let Ok(mask) = source.validity_mask(exec_ctx) {
                 let has_nulls = !mask.all_true();
                 self.immutable_file_cache.record_prefix_scan();
-                if let Some(exact) = estimate_front_coded_expanded_payload_bytes(&vbv, &mask) {
+                if let Some(exact) = estimate_front_coded_expanded_payload_bytes(&source, &mask) {
                     if u32::try_from(exact).is_err() {
                         return Ok(FrontCodedEstimate::FallbackToDefault);
                     }
@@ -2568,6 +3316,7 @@ impl FrontCodedDictCache {
                     .saturating_mul(2);
                 (fallback_est, None, None, false)
             };
+        drop(source);
         let struct_bytes = if has_nulls {
             std::mem::size_of::<NullableFlatDict>()
         } else {
@@ -2619,6 +3368,10 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
         if is_mapped && let Some(demand) = self.attempt.length_only_demand(key.col_id) {
             return self.decode_front_coded_lengths_sync(key, demand, values, dtype, exec_ctx);
         }
+        if is_mapped && self.attempt.is_hash_only_col(key.col_id) {
+            let table = self.decode_front_coded_fingerprints_sync(&values, exec_ctx)?;
+            return Ok(varbinview_from_front_coded_fingerprints(&table, dtype));
+        }
         let cancel = self.attempt.cancellation_token();
         let _leader_guard = match self.acquire_cold_flight_sync(key, &cancel)? {
             ColdFlightAcquire::Cached(retained) => {
@@ -2632,7 +3385,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
             precomputed_validity,
             has_nulls,
             canonical_values,
-            _staging_res,
+            staging_res,
         ) = match self.estimate_cold_miss(&values, exec_ctx)? {
             FrontCodedEstimate::Ready {
                 estimated_bytes,
@@ -2670,6 +3423,8 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                             &self.immutable_file_cache,
                         )?;
                         self.immutable_file_cache.record_flat_dict_build();
+                        self.immutable_file_cache
+                            .record_dictionary_build_for_key(key);
                         Ok(nullable)
                     },
                 ) {
@@ -2687,7 +3442,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                     return Err(err);
                 }
             };
-            return match finish_nullable_front_coded_admission(
+            let result = finish_nullable_front_coded_admission(
                 outcome,
                 estimated,
                 dtype,
@@ -2701,9 +3456,14 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                         &self.immutable_file_cache,
                     )?;
                     self.immutable_file_cache.record_flat_dict_build();
+                    self.immutable_file_cache
+                        .record_dictionary_build_for_key(key);
                     Ok(nullable)
                 },
-            ) {
+            );
+            drop(canonical_values);
+            drop(staging_res);
+            return match result {
                 Ok(arr) => Ok(arr),
                 Err(FrontCodedDecodeErr::FallbackToDefault) => {
                     self.immutable_file_cache.record_legacy_dict_fallback();
@@ -2723,6 +3483,8 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                     &self.immutable_file_cache,
                 )?;
                 self.immutable_file_cache.record_flat_dict_build();
+                self.immutable_file_cache
+                    .record_dictionary_build_for_key(key);
                 Ok(flat)
             }) {
             Ok(outcome) => outcome,
@@ -2737,7 +3499,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
             }
             Err(CacheAdmissionError::Build(FrontCodedDecodeErr::Vortex(err))) => return Err(err),
         };
-        match finish_front_coded_admission(outcome, estimated, dtype, &self.attempt, || {
+        let result = finish_front_coded_admission(outcome, estimated, dtype, &self.attempt, || {
             let flat = build_flat_dict_from_front_coded(
                 &canonical_values,
                 exec_ctx,
@@ -2746,8 +3508,13 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                 &self.immutable_file_cache,
             )?;
             self.immutable_file_cache.record_flat_dict_build();
+            self.immutable_file_cache
+                .record_dictionary_build_for_key(key);
             Ok(flat)
-        }) {
+        });
+        drop(canonical_values);
+        drop(staging_res);
+        match result {
             Ok(arr) => Ok(arr),
             Err(FrontCodedDecodeErr::FallbackToDefault) => {
                 self.immutable_file_cache.record_legacy_dict_fallback();
@@ -2787,6 +3554,11 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                     .decode_front_coded_lengths_async(key, demand, values, dtype, session)
                     .await;
             }
+            if is_mapped && self.attempt.is_hash_only_col(key.col_id) {
+                let mut exec_ctx = session.create_execution_ctx();
+                let table = self.decode_front_coded_fingerprints_sync(&values, &mut exec_ctx)?;
+                return Ok(varbinview_from_front_coded_fingerprints(&table, dtype));
+            }
             let cancel = self.attempt.cancellation_token();
             let _leader_guard = match self.acquire_cold_flight_async(key, &cancel).await? {
                 ColdFlightAcquire::Cached(retained) => {
@@ -2801,7 +3573,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                 precomputed_validity,
                 has_nulls,
                 canonical_values,
-                _staging_res,
+                staging_res,
             ) = match self.estimate_cold_miss(&values, &mut exec_ctx)? {
                 FrontCodedEstimate::Ready {
                     estimated_bytes,
@@ -2844,6 +3616,8 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                                 &self.immutable_file_cache,
                             )?;
                             self.immutable_file_cache.record_flat_dict_build();
+                            self.immutable_file_cache
+                                .record_dictionary_build_for_key(key);
                             Ok(nullable)
                         },
                     )
@@ -2869,7 +3643,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                     }
                 };
                 let mut refused_ctx = session.create_execution_ctx();
-                return match finish_nullable_front_coded_admission(
+                let result = finish_nullable_front_coded_admission(
                     outcome,
                     estimated,
                     dtype,
@@ -2883,9 +3657,14 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                             &self.immutable_file_cache,
                         )?;
                         self.immutable_file_cache.record_flat_dict_build();
+                        self.immutable_file_cache
+                            .record_dictionary_build_for_key(key);
                         Ok(nullable)
                     },
-                ) {
+                );
+                drop(canonical_values);
+                drop(staging_res);
+                return match result {
                     Ok(arr) => Ok(arr),
                     Err(FrontCodedDecodeErr::FallbackToDefault) => {
                         self.immutable_file_cache.record_legacy_dict_fallback();
@@ -2907,6 +3686,8 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                         &self.immutable_file_cache,
                     )?;
                     self.immutable_file_cache.record_flat_dict_build();
+                    self.immutable_file_cache
+                        .record_dictionary_build_for_key(key);
                     Ok(flat)
                 })
                 .await
@@ -2931,17 +3712,23 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                 }
             };
             let mut refused_ctx = session.create_execution_ctx();
-            match finish_front_coded_admission(outcome, estimated, dtype, &self.attempt, || {
-                let flat = build_flat_dict_from_front_coded(
-                    &canonical_values,
-                    &mut refused_ctx,
-                    precomputed_payload_bytes,
-                    precomputed_validity.as_ref(),
-                    &self.immutable_file_cache,
-                )?;
-                self.immutable_file_cache.record_flat_dict_build();
-                Ok(flat)
-            }) {
+            let result =
+                finish_front_coded_admission(outcome, estimated, dtype, &self.attempt, || {
+                    let flat = build_flat_dict_from_front_coded(
+                        &canonical_values,
+                        &mut refused_ctx,
+                        precomputed_payload_bytes,
+                        precomputed_validity.as_ref(),
+                        &self.immutable_file_cache,
+                    )?;
+                    self.immutable_file_cache.record_flat_dict_build();
+                    self.immutable_file_cache
+                        .record_dictionary_build_for_key(key);
+                    Ok(flat)
+                });
+            drop(canonical_values);
+            drop(staging_res);
+            match result {
                 Ok(arr) => Ok(arr),
                 Err(FrontCodedDecodeErr::FallbackToDefault) => {
                     self.immutable_file_cache.record_legacy_dict_fallback();

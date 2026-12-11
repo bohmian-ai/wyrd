@@ -141,8 +141,22 @@ pub(crate) fn encode_composite_segment(
     out_khs.reserve(n);
     let mut rec = [0u8; MAX_COMPOSITE_RECORD_BYTES];
 
+    let mut prev_fixed: Option<u128> = None;
+
     for r in 0..n {
         let fixed_word = if fixed_bytes > 0 { fixed_keys[r] } else { 0 };
+        if let Some(pf) = prev_fixed
+            && pf == fixed_word
+            && col_rows.iter().all(|col| {
+                let cur = col[r];
+                let prev = col[r - 1];
+                cur.valid == prev.valid && (!cur.valid || cur.handle == prev.handle)
+            })
+        {
+            out_khs.push(out_khs[r - 1]);
+            continue;
+        }
+        prev_fixed = Some(fixed_word);
         if fixed_bytes == 8 {
             let lo = u64::try_from(fixed_word).expect("64-bit fixed key fits in u64");
             rec[0..8].copy_from_slice(&lo.to_le_bytes());

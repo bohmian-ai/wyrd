@@ -111,8 +111,20 @@ const LOCAL_DEDUP_REPROBE_INTERVAL: u32 = 1_024;
 const LOCAL_DEDUP_REPROBE_WINDOW: u32 = 64;
 
 /// Maximum non-negative `i64` group key indexed directly by [`WorkerGroupTable`]'s
-/// dense small-integer lookup array before falling back to [`FlatTagTable`].
+/// and [`LocalGroupCounts`]'s dense small-integer lookup arrays before falling
+/// back to [`FlatTagTable`].
 const DENSE_INT_GROUP_LIMIT: usize = 16_384;
+
+/// Number of direct-mapped `(DictCodeRef -> local_slot)` cache entries in
+/// [`DictLocalGroupCounts`] (power of two; `4,096 × 12 B = 48 KiB`, L2-resident)
+/// eliminating repeated semantic string hashing and hash-table probing for
+/// surviving pairs whose `(dict_id, code)` was already resolved.
+const DICT_LOCAL_SLOT_CACHE_SLOTS: usize = 4_096;
+
+/// Number of direct-mapped `(i64 -> local_slot)` cache entries in
+/// [`LocalGroupCounts`] for sparse or negative integer group keys outside
+/// `0..DENSE_INT_GROUP_LIMIT` (power of two; `1,024 × 16 B = 16 KiB`).
+const SPARSE_INT_SLOT_CACHE_SLOTS: usize = 1_024;
 
 /// Maximum unique strings cached in one worker's [`BoundedStringInterner`] for
 /// non-dictionary `ArrowFallback` string/binary columns.
@@ -1363,6 +1375,7 @@ fn dedup_global_dict_counts(
             for entry in &bucket[..prime] {
                 dedup.table.prefetch(table_hash(entry.val_hash));
             }
+            let mut prev_entry: Option<GlobalDictEntry> = None;
             for (i, &entry) in bucket.iter().enumerate() {
                 if i.is_multiple_of(4_096)
                     && ctx.cancel.is_some_and(CancellationToken::is_cancelled)
@@ -1373,6 +1386,13 @@ fn dedup_global_dict_counts(
                     dedup.table.prefetch(table_hash(future.val_hash));
                     prefetch_slice_element(&bucket, i + PREFETCH_DIST);
                 }
+                if let Some(prev) = prev_entry
+                    && prev.val_hash == entry.val_hash
+                    && prev.code_ref == entry.code_ref
+                {
+                    continue;
+                }
+                prev_entry = Some(entry);
                 if dedup.try_insert(entry, dicts, &mut tracked, remaining_sb_bytes)? {
                     count = count.saturating_add(1);
                 }
@@ -2613,6 +2633,7 @@ impl<V: DistinctValue> DictDedupScratch<V> {
             self.table.prefetch(table_hash(entry.pair_hash));
         }
 
+        let mut prev_pair: Option<DictDistinctPair<V>> = None;
         for (i, &entry) in bucket.iter().enumerate() {
             if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -2621,6 +2642,14 @@ impl<V: DistinctValue> DictDedupScratch<V> {
                 self.table.prefetch(table_hash(future.pair_hash));
                 prefetch_slice_element(bucket, i + PREFETCH_DIST);
             }
+            if let Some(prev) = prev_pair
+                && prev.pair_hash == entry.pair_hash
+                && prev.key == entry.key
+                && prev.val.eq_val(entry.val, arena)
+            {
+                continue;
+            }
+            prev_pair = Some(entry);
             let pair_base = base_bytes.saturating_add(live_extra);
             if self.try_insert_pair(entry, arena, dicts, tracked, pair_base)? {
                 let base_plus_dedup = base_bytes.saturating_add(self.allocated_bytes());
@@ -2636,6 +2665,34 @@ impl<V: DistinctValue> DictDedupScratch<V> {
     }
 }
 
+/// Direct-mapped cache entry mapping an immutable `(dict_id, code)` reference
+/// to its resolved slot index inside [`DictLocalGroupCounts`].
+#[derive(Clone, Copy)]
+struct DictCodeSlotEntry {
+    /// Cached immutable dictionary reference.
+    key: DictCodeRef,
+    /// Resolved local group slot index, or `u32::MAX` when empty.
+    slot: u32,
+}
+
+impl DictCodeSlotEntry {
+    /// Empty sentinel slot.
+    const EMPTY: Self = Self {
+        key: DictCodeRef::NULL,
+        slot: u32::MAX,
+    };
+}
+
+/// Computes the direct-mapped cache slot index for `key` within
+/// [`DICT_LOCAL_SLOT_CACHE_SLOTS`] using fast integer mixing with zero string
+/// hashing or dictionary lookup.
+#[inline]
+#[must_use]
+const fn dict_code_slot_cache_index(key: DictCodeRef) -> usize {
+    let mixed = key.code ^ key.dict_id.wrapping_mul(0x9E37_79B9);
+    (mixed as usize) & (DICT_LOCAL_SLOT_CACHE_SLOTS - 1)
+}
+
 /// Partition-local accumulator batching unique distinct counts per
 /// [`DictCodeRef`] group key before emitting into [`DictMergeTable`].
 struct DictLocalGroupCounts {
@@ -2649,6 +2706,20 @@ struct DictLocalGroupCounts {
     counts: Vec<u64>,
     /// 1-slot MRU cache `(last_key, last_slot)`.
     last: Option<(DictCodeRef, usize)>,
+    /// Dedicated slot index for SQL `NULL` (`DictCodeRef::NULL`), avoiding
+    /// hash-table lookup on repeated null groups.
+    null_slot: Option<u32>,
+    /// Lazily pre-admitted direct-mapped `(DictCodeRef -> local_slot)` cache
+    /// so repeated surviving pairs for the same `(dict_id, code)` increment
+    /// `counts[slot] += 1` directly without re-hashing or string comparison,
+    /// while preserving exact cross-dictionary equality and collision safety.
+    code_slot_cache: Vec<DictCodeSlotEntry>,
+    /// Set to `true` when the memory pool refuses lazy cache admission so
+    /// subsequent misses fall back cleanly to `table` without retrying.
+    cache_failed: bool,
+    /// Count of direct `(dict_id, code)` slot cache hits (test telemetry).
+    #[cfg(test)]
+    slot_cache_hits: usize,
 }
 
 impl DictLocalGroupCounts {
@@ -2661,7 +2732,18 @@ impl DictLocalGroupCounts {
             hashes: Vec::new(),
             counts: Vec::new(),
             last: None,
+            null_slot: None,
+            code_slot_cache: Vec::new(),
+            cache_failed: false,
+            #[cfg(test)]
+            slot_cache_hits: 0,
         }
+    }
+
+    /// Releases the transient `(DictCodeRef -> local_slot)` lookup cache once
+    /// sub-bucket accumulation finishes and before handing counts off to merge.
+    fn release_cache(&mut self) {
+        self.code_slot_cache = Vec::new();
     }
 
     /// Returns heap bytes currently retained by this accumulator.
@@ -2676,13 +2758,25 @@ impl DictLocalGroupCounts {
             )
             .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.counts.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(
+                self.code_slot_cache
+                    .capacity()
+                    .saturating_mul(size_of::<DictCodeSlotEntry>()),
+            )
     }
 
-    /// Increments the unique count for `key` by 1, pre-admitting any growth.
+    /// Increments the unique count for `key` by 1, checking the 1-register MRU
+    /// slot, dedicated `NULL` slot, and direct-mapped `(dict_id, code)` slot
+    /// cache before falling back to semantic hashing and [`FlatTagTable`]
+    /// lookup. Pre-admits any growth against `tracked`.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct groups in one partition exceeds `u32::MAX`.
     #[inline]
     fn try_add_one(
         &mut self,
@@ -2693,63 +2787,128 @@ impl DictLocalGroupCounts {
         base_bytes: usize,
     ) -> DataFusionResult<()> {
         if let Some((lk, lslot)) = self.last
-            && dicts.eq_ref(lk, key)
+            && lk == key
         {
             self.counts[lslot] = self.counts[lslot].saturating_add(1);
             return Ok(());
+        }
+        if key.is_null() {
+            if let Some(slot_u32) = self.null_slot {
+                let slot = slot_u32 as usize;
+                self.counts[slot] = self.counts[slot].saturating_add(1);
+                self.last = Some((key, slot));
+                #[cfg(test)]
+                {
+                    self.slot_cache_hits = self.slot_cache_hits.saturating_add(1);
+                }
+                return Ok(());
+            }
+        } else if !self.code_slot_cache.is_empty() {
+            let cidx = dict_code_slot_cache_index(key);
+            let cached = self.code_slot_cache[cidx];
+            if cached.slot != u32::MAX && cached.key == key {
+                let slot = cached.slot as usize;
+                self.counts[slot] = self.counts[slot].saturating_add(1);
+                self.last = Some((key, slot));
+                #[cfg(test)]
+                {
+                    self.slot_cache_hits = self.slot_cache_hits.saturating_add(1);
+                }
+                return Ok(());
+            }
         }
         let h = dicts.hash_ref(key, hasher);
         let th = table_hash(h);
         let keys_ref = &self.keys;
         let hashes_ref = &self.hashes;
-        if let Some(&slot_u32) = self.table.find(th, |&idx| {
+        let slot = if let Some(&slot_u32) = self.table.find(th, |&idx| {
             let s = idx as usize;
             hashes_ref[s] == h && dicts.eq_ref(keys_ref[s], key)
         }) {
-            let slot = slot_u32 as usize;
-            self.counts[slot] = self.counts[slot].saturating_add(1);
-            self.last = Some((key, slot));
-            return Ok(());
-        }
-        let table_peak = flat_tag_table_next_growth_peak(&self.table);
-        let vec_growth = vec_growth_bytes_for(&self.keys, 1)
-            .saturating_add(vec_growth_bytes_for(&self.hashes, 1))
-            .saturating_add(vec_growth_bytes_for(&self.counts, 1));
-        let total_peak = table_peak.saturating_add(vec_growth);
-        let old_table_bytes = if table_peak > 0 {
-            self.table.allocation_size()
+            let s = slot_u32 as usize;
+            self.counts[s] = self.counts[s].saturating_add(1);
+            s
         } else {
-            0
-        };
-        if total_peak > 0 {
-            tracked.try_grow_to(
-                base_bytes
-                    .saturating_add(self.allocated_bytes())
-                    .saturating_add(total_peak),
-            )?;
-        }
-        let next_idx = u32::try_from(self.keys.len()).expect("local group count fits in u32");
-        let keys_ref = &self.keys;
-        let hashes_ref = &self.hashes;
-        let (&mut idx, inserted) = self.table.get_or_insert_with(
-            th,
-            |&s| {
-                let si = s as usize;
-                hashes_ref[si] == h && dicts.eq_ref(keys_ref[si], key)
-            },
-            |&s| table_hash(hashes_ref[s as usize]),
-            || next_idx,
-        );
-        let slot = idx as usize;
-        if inserted {
-            self.keys.push(key);
-            self.hashes.push(h);
-            self.counts.push(1);
-            if old_table_bytes > 0 {
-                tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
+            let table_peak = flat_tag_table_next_growth_peak(&self.table);
+            let vec_growth = vec_growth_bytes_for(&self.keys, 1)
+                .saturating_add(vec_growth_bytes_for(&self.hashes, 1))
+                .saturating_add(vec_growth_bytes_for(&self.counts, 1));
+            let total_peak = table_peak.saturating_add(vec_growth);
+            let old_table_bytes = if table_peak > 0 {
+                self.table.allocation_size()
+            } else {
+                0
+            };
+            if total_peak > 0 {
+                tracked.try_grow_to(
+                    base_bytes
+                        .saturating_add(self.allocated_bytes())
+                        .saturating_add(total_peak),
+                )?;
             }
+            let next_idx = u32::try_from(self.keys.len()).expect("local group count fits in u32");
+            let keys_ref = &self.keys;
+            let hashes_ref = &self.hashes;
+            let (&mut idx, inserted) = self.table.get_or_insert_with(
+                th,
+                |&s| {
+                    let si = s as usize;
+                    hashes_ref[si] == h && dicts.eq_ref(keys_ref[si], key)
+                },
+                |&s| table_hash(hashes_ref[s as usize]),
+                || next_idx,
+            );
+            let s = idx as usize;
+            if inserted {
+                self.keys.push(key);
+                self.hashes.push(h);
+                self.counts.push(1);
+                if old_table_bytes > 0 {
+                    tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
+                }
+            } else {
+                self.counts[s] = self.counts[s].saturating_add(1);
+            }
+            s
+        };
+        let slot_u32 = u32::try_from(slot).expect("local group slot fits in u32");
+        if key.is_null() {
+            self.null_slot = Some(slot_u32);
         } else {
-            self.counts[slot] = self.counts[slot].saturating_add(1);
+            if self.code_slot_cache.is_empty() && !self.cache_failed && self.keys.len() >= 2 {
+                let cache_bytes =
+                    DICT_LOCAL_SLOT_CACHE_SLOTS.saturating_mul(size_of::<DictCodeSlotEntry>());
+                if tracked
+                    .try_grow_to(
+                        base_bytes
+                            .saturating_add(self.allocated_bytes())
+                            .saturating_add(cache_bytes),
+                    )
+                    .is_ok()
+                {
+                    let mut cache = vec![DictCodeSlotEntry::EMPTY; DICT_LOCAL_SLOT_CACHE_SLOTS];
+                    for (existing_slot, &existing_key) in self.keys.iter().enumerate() {
+                        if !existing_key.is_null() {
+                            let idx = dict_code_slot_cache_index(existing_key);
+                            cache[idx] = DictCodeSlotEntry {
+                                key: existing_key,
+                                slot: u32::try_from(existing_slot)
+                                    .expect("local group slot fits in u32"),
+                            };
+                        }
+                    }
+                    self.code_slot_cache = cache;
+                } else {
+                    self.cache_failed = true;
+                }
+            }
+            if !self.code_slot_cache.is_empty() {
+                let cidx = dict_code_slot_cache_index(key);
+                self.code_slot_cache[cidx] = DictCodeSlotEntry {
+                    key,
+                    slot: slot_u32,
+                };
+            }
         }
         self.last = Some((key, slot));
         Ok(())
@@ -4695,6 +4854,7 @@ fn dedup_heavy_dict_sub_bucket<V: DistinctValue>(
             release_scatter_shard_bytes(&shard.sb_res, freed)?;
         }
         drop(dedup);
+        local_counts.release_cache();
         tracked.sync_exact(local_counts.allocated_bytes())?;
         Ok((HeavyDictSubBucketPayload::Counts(local_counts), tracked))
     }
@@ -6871,9 +7031,54 @@ fn dedup_typed_sub_bucket<K: MergeGroupKey, V: DistinctValue>(
             release_scatter_shard_bytes(&sb_res, bucket_cap_bytes)?;
         }
         drop(dedup);
+        local_counts.release_caches();
         w_tracked.sync_exact(local_counts.allocated_bytes())?;
         Ok((HeavySubBucketPayload::Counts(local_counts), w_tracked))
     }
+}
+
+/// Direct-mapped cache entry mapping a sparse or negative `i64` group key to
+/// its resolved slot index inside [`LocalGroupCounts`].
+#[derive(Clone, Copy)]
+struct IntSlotCacheEntry {
+    /// Cached `i64` group key.
+    key: i64,
+    /// Resolved local group slot index, or `u32::MAX` when empty.
+    slot: u32,
+}
+
+impl IntSlotCacheEntry {
+    /// Empty sentinel slot.
+    const EMPTY: Self = Self {
+        key: 0,
+        slot: u32::MAX,
+    };
+}
+
+/// Typed view of a [`MergeGroupKey`] when checking whether it represents an
+/// integer group key (`Value(i64)` / `Null`) or a non-integer key (`NotInt`).
+#[derive(Clone, Copy)]
+enum Int64GroupKeyView {
+    /// Key is not an integer group key (e.g. `()`, `UInt64`, or `Str`).
+    NotInt,
+    /// Key is an integer SQL `NULL`.
+    Null,
+    /// Key is a non-null signed 64-bit integer.
+    Value(i64),
+}
+
+/// Extracts an [`Int64GroupKeyView`] with zero-cost monomorphization per
+/// concrete [`MergeGroupKey`].
+#[inline]
+fn as_int64_group_key<K: MergeGroupKey>(key: K) -> Int64GroupKeyView {
+    let any = &key as &dyn std::any::Any;
+    if let Some(&Int64GroupKey(v)) = any.downcast_ref::<Int64GroupKey>() {
+        return v.map_or(Int64GroupKeyView::Null, Int64GroupKeyView::Value);
+    }
+    if let Some(&FusedGroupKey::Int64(v)) = any.downcast_ref::<FusedGroupKey>() {
+        return v.map_or(Int64GroupKeyView::Null, Int64GroupKeyView::Value);
+    }
+    Int64GroupKeyView::NotInt
 }
 
 /// Compact accumulator for batching per-group unique counts before updating
@@ -6889,6 +7094,23 @@ struct LocalGroupCounts<K: MergeGroupKey> {
     counts: Vec<u64>,
     /// One-slot MRU cache `(key, slot)` for consecutive identical group keys.
     last: Option<(K, usize)>,
+    /// Lazily pre-admitted dense direct-index table for small non-negative
+    /// integer group keys (`0..DENSE_INT_GROUP_LIMIT`, sentinel `u32::MAX`),
+    /// eliminating semantic group hashing and hash-table probing on surviving
+    /// deduplicated pairs.
+    dense_slots: Vec<u32>,
+    /// Set to `true` when the memory pool refuses lazy dense-table admission.
+    dense_failed: bool,
+    /// Lazily pre-admitted direct-mapped `(i64 -> slot)` cache for sparse or
+    /// negative integer keys outside `0..DENSE_INT_GROUP_LIMIT`.
+    sparse_cache: Vec<IntSlotCacheEntry>,
+    /// Set to `true` when the memory pool refuses lazy sparse-cache admission.
+    sparse_cache_failed: bool,
+    /// Dedicated slot index for integer SQL `NULL` keys.
+    null_slot: Option<u32>,
+    /// Count of direct dense/sparse/null slot hits (test telemetry).
+    #[cfg(test)]
+    direct_slot_hits: usize,
 }
 
 impl<K: MergeGroupKey> LocalGroupCounts<K> {
@@ -6900,7 +7122,21 @@ impl<K: MergeGroupKey> LocalGroupCounts<K> {
             hashes: Vec::new(),
             counts: Vec::new(),
             last: None,
+            dense_slots: Vec::new(),
+            dense_failed: false,
+            sparse_cache: Vec::new(),
+            sparse_cache_failed: false,
+            null_slot: None,
+            #[cfg(test)]
+            direct_slot_hits: 0,
         }
+    }
+
+    /// Releases transient dense and sparse slot lookup caches once sub-bucket
+    /// accumulation finishes and before handing counts off to merge.
+    fn release_caches(&mut self) {
+        self.dense_slots = Vec::new();
+        self.sparse_cache = Vec::new();
     }
 
     /// Computes `(table_peak, vec_growth)` if inserting a new key triggers
@@ -6914,14 +7150,20 @@ impl<K: MergeGroupKey> LocalGroupCounts<K> {
         (table_peak, vec_growth)
     }
 
-    /// Increments the unique count for `key` by `1`, pre-admitting any
-    /// [`FlatTagTable`] replacement peak or vector growth against `tracked`
-    /// BEFORE mutating state (and probing first at capacity boundaries).
+    /// Increments the unique count for `key` by `1`, using direct dense/sparse
+    /// slot indexing for integer group keys to avoid a second semantic hash
+    /// and [`FlatTagTable`] probe on surviving deduplicated pairs. Pre-admits
+    /// any replacement peak or vector growth against `tracked` BEFORE mutating
+    /// state.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new group
     /// exceeds the query memory pool; `self` remains unchanged on refusal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct groups in one partition exceeds `u32::MAX`.
     #[inline]
     fn try_add_one(
         &mut self,
@@ -6931,58 +7173,200 @@ impl<K: MergeGroupKey> LocalGroupCounts<K> {
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<()> {
+        const UNRESOLVED: u32 = u32::MAX;
+
         if let Some((last_k, last_slot)) = self.last
             && last_k.eq_key(key, arena)
         {
             self.counts[last_slot] += 1;
             return Ok(());
         }
+
+        let int_view = as_int64_group_key(key);
+        match int_view {
+            Int64GroupKeyView::NotInt => {}
+            Int64GroupKeyView::Null => {
+                if let Some(slot_u32) = self.null_slot {
+                    let slot = slot_u32 as usize;
+                    self.counts[slot] += 1;
+                    self.last = Some((key, slot));
+                    #[cfg(test)]
+                    {
+                        self.direct_slot_hits = self.direct_slot_hits.saturating_add(1);
+                    }
+                    return Ok(());
+                }
+            }
+            Int64GroupKeyView::Value(v) => {
+                if let Ok(idx) = usize::try_from(v)
+                    && idx < DENSE_INT_GROUP_LIMIT
+                {
+                    if self.dense_slots.is_empty() && !self.dense_failed && self.keys.len() >= 2 {
+                        let dense_bytes = DENSE_INT_GROUP_LIMIT.saturating_mul(size_of::<u32>());
+                        if tracked
+                            .try_grow_to(
+                                base_bytes
+                                    .saturating_add(self.allocated_bytes())
+                                    .saturating_add(dense_bytes),
+                            )
+                            .is_ok()
+                        {
+                            let mut dense = vec![UNRESOLVED; DENSE_INT_GROUP_LIMIT];
+                            for (existing_slot, &existing_k) in self.keys.iter().enumerate() {
+                                if let Int64GroupKeyView::Value(ev) = as_int64_group_key(existing_k)
+                                    && let Ok(ei) = usize::try_from(ev)
+                                    && ei < DENSE_INT_GROUP_LIMIT
+                                {
+                                    dense[ei] = u32::try_from(existing_slot)
+                                        .expect("local group count fits in u32");
+                                }
+                            }
+                            self.dense_slots = dense;
+                        } else {
+                            self.dense_failed = true;
+                        }
+                    }
+                    if !self.dense_slots.is_empty() {
+                        let cached = self.dense_slots[idx];
+                        if cached != UNRESOLVED {
+                            let slot = cached as usize;
+                            self.counts[slot] += 1;
+                            self.last = Some((key, slot));
+                            #[cfg(test)]
+                            {
+                                self.direct_slot_hits = self.direct_slot_hits.saturating_add(1);
+                            }
+                            return Ok(());
+                        }
+                        let vec_growth = vec_growth_bytes_for(&self.keys, 1)
+                            .saturating_add(vec_growth_bytes_for(&self.hashes, 1))
+                            .saturating_add(vec_growth_bytes_for(&self.counts, 1));
+                        if vec_growth > 0 {
+                            tracked.try_grow_to(
+                                base_bytes
+                                    .saturating_add(self.allocated_bytes())
+                                    .saturating_add(vec_growth),
+                            )?;
+                        }
+                        let next_idx =
+                            u32::try_from(self.keys.len()).expect("local group count fits in u32");
+                        let slot = next_idx as usize;
+                        self.keys.push(key);
+                        self.hashes.push(0);
+                        self.counts.push(1);
+                        self.dense_slots[idx] = next_idx;
+                        self.last = Some((key, slot));
+                        return Ok(());
+                    }
+                } else if !self.sparse_cache.is_empty() {
+                    let cidx = usize::try_from(
+                        v.cast_unsigned() & ((SPARSE_INT_SLOT_CACHE_SLOTS - 1) as u64),
+                    )
+                    .expect("sparse slot cache index fits in usize");
+                    let cached = self.sparse_cache[cidx];
+                    if cached.slot != UNRESOLVED && cached.key == v {
+                        let slot = cached.slot as usize;
+                        self.counts[slot] += 1;
+                        self.last = Some((key, slot));
+                        #[cfg(test)]
+                        {
+                            self.direct_slot_hits = self.direct_slot_hits.saturating_add(1);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let h = key.hash_key(arena, hasher);
         let th = table_hash(h);
         let (table_peak, vec_growth) = self.next_insert_peak_growth_bytes();
         let total_peak = table_peak.saturating_add(vec_growth);
         let mut old_table_bytes = 0usize;
-        if total_peak > 0 {
+        let slot = 'resolve: {
+            if total_peak > 0 {
+                let keys_ref: &[K] = &self.keys;
+                let hashes_ref: &[u64] = &self.hashes;
+                if let Some(&existing) = self.table.find(th, |&s| {
+                    let si = s as usize;
+                    hashes_ref[si] == h && keys_ref[si].eq_key(key, arena)
+                }) {
+                    let s = existing as usize;
+                    self.counts[s] += 1;
+                    break 'resolve s;
+                }
+                old_table_bytes = self.table.allocation_size();
+                tracked.try_grow_to(
+                    base_bytes
+                        .saturating_add(self.allocated_bytes())
+                        .saturating_add(total_peak),
+                )?;
+            }
+            let next_idx = u32::try_from(self.keys.len()).expect("local group count fits in u32");
             let keys_ref: &[K] = &self.keys;
             let hashes_ref: &[u64] = &self.hashes;
-            if let Some(&existing) = self.table.find(th, |&slot| {
-                let s = slot as usize;
-                hashes_ref[s] == h && keys_ref[s].eq_key(key, arena)
-            }) {
-                let slot = existing as usize;
-                self.counts[slot] += 1;
-                self.last = Some((key, slot));
-                return Ok(());
+            let (&mut idx, inserted) = self.table.get_or_insert_with(
+                th,
+                |&s| {
+                    let si = s as usize;
+                    hashes_ref[si] == h && keys_ref[si].eq_key(key, arena)
+                },
+                |&s| table_hash(hashes_ref[s as usize]),
+                || next_idx,
+            );
+            let s = idx as usize;
+            if inserted {
+                self.keys.push(key);
+                self.hashes.push(h);
+                self.counts.push(1);
+                if table_peak > 0 && old_table_bytes > 0 {
+                    tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
+                }
+            } else {
+                self.counts[s] += 1;
             }
-            old_table_bytes = self.table.allocation_size();
-            tracked.try_grow_to(
-                base_bytes
-                    .saturating_add(self.allocated_bytes())
-                    .saturating_add(total_peak),
-            )?;
-        }
-        let next_idx = u32::try_from(self.keys.len()).expect("local group count fits in u32");
-        let keys_ref: &[K] = &self.keys;
-        let hashes_ref: &[u64] = &self.hashes;
-        let (&mut idx, inserted) = self.table.get_or_insert_with(
-            th,
-            |&slot| {
-                let s = slot as usize;
-                hashes_ref[s] == h && keys_ref[s].eq_key(key, arena)
-            },
-            |&slot| table_hash(hashes_ref[slot as usize]),
-            || next_idx,
-        );
-        let slot = idx as usize;
-        if inserted {
-            self.keys.push(key);
-            self.hashes.push(h);
-            self.counts.push(1);
-            if table_peak > 0 && old_table_bytes > 0 {
-                tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
+            s
+        };
+
+        match int_view {
+            Int64GroupKeyView::NotInt => {}
+            Int64GroupKeyView::Null => {
+                self.null_slot = Some(u32::try_from(slot).expect("local group count fits in u32"));
             }
-        } else {
-            self.counts[slot] += 1;
+            Int64GroupKeyView::Value(v) => {
+                if !matches!(usize::try_from(v), Ok(i) if i < DENSE_INT_GROUP_LIMIT) {
+                    if self.sparse_cache.is_empty()
+                        && !self.sparse_cache_failed
+                        && self.keys.len() >= 2
+                    {
+                        let cache_bytes = SPARSE_INT_SLOT_CACHE_SLOTS
+                            .saturating_mul(size_of::<IntSlotCacheEntry>());
+                        if tracked
+                            .try_grow_to(
+                                base_bytes
+                                    .saturating_add(self.allocated_bytes())
+                                    .saturating_add(cache_bytes),
+                            )
+                            .is_ok()
+                        {
+                            self.sparse_cache =
+                                vec![IntSlotCacheEntry::EMPTY; SPARSE_INT_SLOT_CACHE_SLOTS];
+                        } else {
+                            self.sparse_cache_failed = true;
+                        }
+                    }
+                    if !self.sparse_cache.is_empty() {
+                        let cidx = usize::try_from(
+                            v.cast_unsigned() & ((SPARSE_INT_SLOT_CACHE_SLOTS - 1) as u64),
+                        )
+                        .expect("sparse slot cache index fits in usize");
+                        self.sparse_cache[cidx] = IntSlotCacheEntry {
+                            key: v,
+                            slot: u32::try_from(slot).expect("local group count fits in u32"),
+                        };
+                    }
+                }
+            }
         }
         self.last = Some((key, slot));
         Ok(())
@@ -6995,6 +7379,12 @@ impl<K: MergeGroupKey> LocalGroupCounts<K> {
             .saturating_add(self.keys.capacity().saturating_mul(size_of::<K>()))
             .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.counts.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(self.dense_slots.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(
+                self.sparse_cache
+                    .capacity()
+                    .saturating_mul(size_of::<IntSlotCacheEntry>()),
+            )
     }
 
     /// Emits all accumulated `(key, count)` pairs into `on_unique_count`,
@@ -7220,6 +7610,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
             self.table.prefetch(table_hash(entry.pair_hash));
         }
 
+        let mut prev_pair: Option<DistinctPair<K, V>> = None;
         for (i, &entry) in bucket.iter().enumerate() {
             if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -7228,6 +7619,14 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
                 self.table.prefetch(table_hash(future.pair_hash));
                 prefetch_slice_element(bucket, i + PREFETCH_DIST);
             }
+            if let Some(prev) = prev_pair
+                && prev.pair_hash == entry.pair_hash
+                && prev.key.eq_key(entry.key, arena)
+                && prev.val.eq_val(entry.val, arena)
+            {
+                continue;
+            }
+            prev_pair = Some(entry);
             let pair_base = base_bytes.saturating_add(live_extra);
             if self.try_insert_pair(entry, arena, tracked, pair_base)? {
                 let base_plus_dedup = base_bytes.saturating_add(self.allocated_bytes());
@@ -11584,8 +11983,13 @@ impl FusedDistinctAggregator {
                                     )?;
                                 }
                             } else {
+                                let mut prev: Option<i32> = None;
                                 for r in 0..num_rows {
                                     if let Some(val) = col.extract_i32(r)? {
+                                        if prev == Some(val) {
+                                            continue;
+                                        }
+                                        prev = Some(val);
                                         let vh = mix_u64(u64::from(val.cast_unsigned()));
                                         tile_hashes = tile_hashes.saturating_add(1);
                                         stage.try_push(
@@ -11634,9 +12038,14 @@ impl FusedDistinctAggregator {
                         }
                         TypedDistinctStream::U64(stream) => {
                             let mut stage = DistinctSwwcStage::from_stream(stream);
+                            let mut prev: Option<u64> = None;
                             let mut tile_hashes = 0usize;
-                            for r in 0..num_rows {
-                                if let Some(val) = col.extract_u64(r)? {
+                            if let Some(vals) = col.as_contiguous_u64_slice(num_rows) {
+                                for &val in vals {
+                                    if prev == Some(val) {
+                                        continue;
+                                    }
+                                    prev = Some(val);
                                     let vh = mix_u64(val);
                                     tile_hashes = tile_hashes.saturating_add(1);
                                     stage.try_push(
@@ -11646,6 +12055,24 @@ impl FusedDistinctAggregator {
                                         stream,
                                         &mut budget,
                                     )?;
+                                }
+                            } else {
+                                for r in 0..num_rows {
+                                    if let Some(val) = col.extract_u64(r)? {
+                                        if prev == Some(val) {
+                                            continue;
+                                        }
+                                        prev = Some(val);
+                                        let vh = mix_u64(val);
+                                        tile_hashes = tile_hashes.saturating_add(1);
+                                        stage.try_push(
+                                            ((), 0),
+                                            (val, vh),
+                                            &self.arena,
+                                            stream,
+                                            &mut budget,
+                                        )?;
+                                    }
                                 }
                             }
                             self.hashes_computed = self.hashes_computed.saturating_add(tile_hashes);
@@ -11679,51 +12106,71 @@ impl FusedDistinctAggregator {
                     ))
                 })?;
 
-                extract_tile_i64_group_keys(
-                    g_col,
-                    num_rows,
-                    &mut self.row_i64_keys_scratch,
-                    &mut self.row_hashes_scratch,
-                )?;
-                let group_hashes = self
-                    .row_i64_keys_scratch
-                    .iter()
-                    .filter(|k| k.0.is_some())
-                    .count();
-                self.hashes_computed = self.hashes_computed.saturating_add(group_hashes);
-
-                let slots_prepopulated = if self.spec.riders.is_empty() {
-                    false
-                } else {
-                    groups.resolve_int64_slots_batch(
-                        &self.row_i64_keys_scratch,
-                        &self.row_hashes_scratch,
+                if self.spec.riders.is_empty()
+                    && self.spec.distincts.len() == 1
+                    && !matches!(streams[0], TypedDistinctStream::Bytes(_))
+                {
+                    let d_col_idx = self.spec.distincts[0].col_idx;
+                    let d_col = cols
+                        .get(d_col_idx)
+                        .and_then(Option::as_ref)
+                        .ok_or_else(|| {
+                            DataFusionError::Internal(format!(
+                                "missing distinct column {d_col_idx} in fused distinct tile"
+                            ))
+                        })?;
+                    let tile_hashes = ingest_int64_key_single_prim_distinct(
+                        g_col,
+                        d_col,
                         num_rows,
-                        &mut self.row_slots_scratch,
+                        groups,
+                        &mut streams[0],
                         &self.arena,
                         &mut budget,
                     )?;
-                    true
-                };
+                    self.hashes_computed = self.hashes_computed.saturating_add(tile_hashes);
+                } else {
+                    let group_hashes = extract_tile_i64_group_keys(
+                        g_col,
+                        num_rows,
+                        &mut self.row_i64_keys_scratch,
+                        &mut self.row_hashes_scratch,
+                    )?;
+                    self.hashes_computed = self.hashes_computed.saturating_add(group_hashes);
 
-                let val_hashes = ingest_grouped_tile_for_keys(
-                    &self.spec,
-                    cols,
-                    num_rows,
-                    &self.row_i64_keys_scratch,
-                    &self.row_hashes_scratch,
-                    &mut self.row_slots_scratch,
-                    slots_prepopulated,
-                    &mut self.row_any_distinct_scratch,
-                    groups,
-                    streams,
-                    &mut self.distinct_dict_caches,
-                    &mut self.str_interner,
-                    &mut self.arena,
-                    &self.hasher,
-                    &mut budget,
-                )?;
-                self.hashes_computed = self.hashes_computed.saturating_add(val_hashes);
+                    let slots_prepopulated = if self.spec.riders.is_empty() {
+                        false
+                    } else {
+                        groups.resolve_int64_slots_batch(
+                            &self.row_i64_keys_scratch,
+                            &self.row_hashes_scratch,
+                            num_rows,
+                            &mut self.row_slots_scratch,
+                            &self.arena,
+                            &mut budget,
+                        )?;
+                        true
+                    };
+
+                    let val_hashes = ingest_grouped_tile_for_keys(
+                        &self.spec,
+                        cols,
+                        num_rows,
+                        &self.row_i64_keys_scratch,
+                        &self.row_hashes_scratch,
+                        &mut self.row_slots_scratch,
+                        slots_prepopulated,
+                        &mut self.row_any_distinct_scratch,
+                        groups,
+                        streams,
+                        &mut self.distinct_dict_caches,
+                        &mut self.str_interner,
+                        &mut self.arena,
+                        &self.hasher,
+                        &mut budget,
+                    )?;
+                    self.hashes_computed = self.hashes_computed.saturating_add(val_hashes);
+                }
             }
             DistinctStreamSet::GroupedDict { groups, streams } => {
                 let Some((g_idx, _)) = self.spec.group_col else {
@@ -13059,6 +13506,7 @@ fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
                         row_any_distinct_scratch[..num_rows].fill(true);
                     }
                     let mut prev: Option<(K, u64, i32)> = None;
+                    let mut last_pushed: Option<(K, i32)> = None;
                     for (r, &val) in vals.iter().enumerate() {
                         let gk = row_keys[r];
                         let gh = row_hashes[r];
@@ -13069,26 +13517,38 @@ fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
                         {
                             continue;
                         }
+                        let is_first = prev.is_none();
                         prev = Some((gk, gh, val));
                         let vh = mix_u64(u64::from(val.cast_unsigned()));
                         tile_hashes = tile_hashes.saturating_add(1);
-                        stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
+                        if is_first {
+                            stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
+                        } else {
+                            stage.try_push_skip_last((gk, gh), (val, vh), arena, stream, budget)?;
+                        }
+                        last_pushed = Some((gk, val));
                     }
+                    stage.set_staged_last(last_pushed);
                 } else {
+                    let mut prev: Option<(K, u64, i32)> = None;
                     for r in 0..num_rows {
                         if let Some(val) = col.extract_i32(r)? {
-                            let vh = mix_u64(u64::from(val.cast_unsigned()));
-                            tile_hashes = tile_hashes.saturating_add(1);
-                            stage.try_push(
-                                (row_keys[r], row_hashes[r]),
-                                (val, vh),
-                                arena,
-                                stream,
-                                budget,
-                            )?;
                             if track_multi_null_presence {
                                 row_any_distinct_scratch[r] = true;
                             }
+                            let gk = row_keys[r];
+                            let gh = row_hashes[r];
+                            if let Some((pk, ph, pv)) = prev
+                                && pv == val
+                                && ph == gh
+                                && gk.eq_key(pk, arena)
+                            {
+                                continue;
+                            }
+                            prev = Some((gk, gh, val));
+                            let vh = mix_u64(u64::from(val.cast_unsigned()));
+                            tile_hashes = tile_hashes.saturating_add(1);
+                            stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
                         } else if track_single_null_presence {
                             let _ = groups.try_probe_or_insert(
                                 row_keys[r],
@@ -13104,6 +13564,7 @@ fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
             TypedDistinctStream::I64(stream) => {
                 let mut stage = DistinctSwwcStage::from_stream(stream);
                 let mut prev: Option<(K, u64, i64)> = None;
+                let mut last_pushed: Option<(K, i64)> = None;
                 let mut push_pair = |gk: K,
                                      gh: u64,
                                      val: i64,
@@ -13116,10 +13577,17 @@ fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
                     {
                         return Ok(());
                     }
+                    let is_first = prev.is_none();
                     prev = Some((gk, gh, val));
                     let vh = mix_u64(val.cast_unsigned());
                     tile_hashes = tile_hashes.saturating_add(1);
-                    stage.try_push((gk, gh), (val, vh), arena, stream, budget)
+                    if is_first {
+                        stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
+                    } else {
+                        stage.try_push_skip_last((gk, gh), (val, vh), arena, stream, budget)?;
+                    }
+                    last_pushed = Some((gk, val));
+                    Ok(())
                 };
                 if let Some(vals) = col.as_contiguous_i64_slice(num_rows) {
                     if track_multi_null_presence {
@@ -13152,33 +13620,62 @@ fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
                         }
                     }
                 }
+                stage.set_staged_last(last_pushed);
                 stage.try_flush(stream, budget)?;
             }
             TypedDistinctStream::U64(stream) => {
                 let mut stage = DistinctSwwcStage::from_stream(stream);
-                for r in 0..num_rows {
-                    if let Some(val) = col.extract_u64(r)? {
-                        let vh = mix_u64(val);
-                        tile_hashes = tile_hashes.saturating_add(1);
-                        stage.try_push(
-                            (row_keys[r], row_hashes[r]),
-                            (val, vh),
-                            arena,
-                            stream,
-                            budget,
-                        )?;
-                        if track_multi_null_presence {
-                            row_any_distinct_scratch[r] = true;
+                let mut prev: Option<(K, u64, u64)> = None;
+                let mut last_pushed: Option<(K, u64)> = None;
+                let mut push_pair = |gk: K,
+                                     gh: u64,
+                                     val: u64,
+                                     budget: &mut IngestBudget<'_>|
+                 -> DataFusionResult<()> {
+                    if let Some((pk, ph, pv)) = prev
+                        && pv == val
+                        && ph == gh
+                        && gk.eq_key(pk, arena)
+                    {
+                        return Ok(());
+                    }
+                    let is_first = prev.is_none();
+                    prev = Some((gk, gh, val));
+                    let vh = mix_u64(val);
+                    tile_hashes = tile_hashes.saturating_add(1);
+                    if is_first {
+                        stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
+                    } else {
+                        stage.try_push_skip_last((gk, gh), (val, vh), arena, stream, budget)?;
+                    }
+                    last_pushed = Some((gk, val));
+                    Ok(())
+                };
+                if let Some(vals) = col.as_contiguous_u64_slice(num_rows) {
+                    if track_multi_null_presence {
+                        row_any_distinct_scratch[..num_rows].fill(true);
+                    }
+                    for (r, &val) in vals.iter().enumerate() {
+                        push_pair(row_keys[r], row_hashes[r], val, budget)?;
+                    }
+                } else {
+                    for r in 0..num_rows {
+                        if let Some(val) = col.extract_u64(r)? {
+                            if track_multi_null_presence {
+                                row_any_distinct_scratch[r] = true;
+                            }
+                            push_pair(row_keys[r], row_hashes[r], val, budget)?;
+                        } else if track_single_null_presence {
+                            let _ = groups.try_probe_or_insert(
+                                row_keys[r],
+                                row_hashes[r],
+                                arena,
+                                budget,
+                            )?;
                         }
-                    } else if track_single_null_presence {
-                        let _ = groups.try_probe_or_insert(
-                            row_keys[r],
-                            row_hashes[r],
-                            arena,
-                            budget,
-                        )?;
                     }
                 }
+                stage.set_staged_last(last_pushed);
                 stage.try_flush(stream, budget)?;
             }
             TypedDistinctStream::Bytes(stream) => {
@@ -14811,21 +15308,251 @@ async fn merge_workers_parallel_impl(
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] for unsupported column types.
+/// Fused single-pass ingestion for a numeric (`Int64GroupKey`) group column
+/// paired with a single primitive `COUNT(DISTINCT)` column (`I32`, `I64`, or
+/// `U64`) and no ordinary riders (`Q08` shape).
+///
+/// Compacts consecutive identical `(group_val, distinct_val)` runs in two
+/// registers BEFORE computing any hash or touching the SWWC stage, and caches
+/// `(last_group_val, last_group_hash)` so repeated group keys across varying
+/// distinct values pay zero redundant group hashing and zero per-row scratch
+/// materialization.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on OOM,
+/// [`DataFusionError::Internal`] on unsupported stream/column combinations, or
+/// [`DataFusionError::Execution`] on value extraction failure.
+fn ingest_int64_key_single_prim_distinct(
+    g_col: &TileColumn<'_>,
+    d_col: &TileColumn<'_>,
+    num_rows: usize,
+    groups: &mut WorkerGroupTable<Int64GroupKey>,
+    stream: &mut TypedDistinctStream<Int64GroupKey>,
+    arena: &ByteArena,
+    budget: &mut IngestBudget<'_>,
+) -> DataFusionResult<usize> {
+    let mut tile_hashes = 0usize;
+
+    macro_rules! run_all_valid_pair_loop {
+        ($g_slice:expr, $g_conv:expr, $d_vals:expr, $d_conv:expr, $hash_d:expr, $s:expr) => {{
+            let mut stage = DistinctSwwcStage::from_stream($s);
+            let mut prev_pair = None;
+            let mut last_g: Option<(i64, u64)> = None;
+            let mut last_pushed = None;
+            for (&raw_g, &raw_d) in $g_slice.iter().zip($d_vals.iter()) {
+                let g: i64 = ($g_conv)(raw_g);
+                let val = ($d_conv)(raw_d);
+                if prev_pair == Some((g, val)) {
+                    continue;
+                }
+                let is_first = prev_pair.is_none();
+                prev_pair = Some((g, val));
+                let gh = if let Some((lg, lgh)) = last_g
+                    && lg == g
+                {
+                    lgh
+                } else {
+                    let h = mix_u64(g.cast_unsigned());
+                    last_g = Some((g, h));
+                    tile_hashes = tile_hashes.saturating_add(1);
+                    h
+                };
+                let vh = ($hash_d)(val);
+                tile_hashes = tile_hashes.saturating_add(1);
+                let gk = Int64GroupKey(Some(g));
+                if is_first {
+                    stage.try_push((gk, gh), (val, vh), arena, $s, budget)?;
+                } else {
+                    stage.try_push_skip_last((gk, gh), (val, vh), arena, $s, budget)?;
+                }
+                last_pushed = Some((gk, val));
+            }
+            stage.set_staged_last(last_pushed);
+            stage.try_flush($s, budget)?;
+            return Ok(tile_hashes);
+        }};
+    }
+
+    macro_rules! run_all_valid_int_group {
+        ($g_vals:expr, $g_conv:expr) => {{
+            let g_slice = &$g_vals[..num_rows];
+            match stream {
+                TypedDistinctStream::I64(s) => {
+                    if let Some(d) = d_col.as_contiguous_i64_slice(num_rows) {
+                        run_all_valid_pair_loop!(
+                            g_slice,
+                            $g_conv,
+                            d,
+                            |v: i64| v,
+                            |v: i64| mix_u64(v.cast_unsigned()),
+                            s
+                        );
+                    }
+                    if let Some(d) = d_col.as_contiguous_i32_slice(num_rows) {
+                        run_all_valid_pair_loop!(
+                            g_slice,
+                            $g_conv,
+                            d,
+                            i64::from,
+                            |v: i64| mix_u64(v.cast_unsigned()),
+                            s
+                        );
+                    }
+                }
+                TypedDistinctStream::I32(s) => {
+                    if let Some(d) = d_col.as_contiguous_i32_slice(num_rows) {
+                        run_all_valid_pair_loop!(
+                            g_slice,
+                            $g_conv,
+                            d,
+                            |v: i32| v,
+                            |v: i32| mix_u64(u64::from(v.cast_unsigned())),
+                            s
+                        );
+                    }
+                }
+                TypedDistinctStream::U64(s) => {
+                    if let Some(d) = d_col.as_contiguous_u64_slice(num_rows) {
+                        run_all_valid_pair_loop!(g_slice, $g_conv, d, |v: u64| v, mix_u64, s);
+                    }
+                }
+                TypedDistinctStream::Bytes(_) => {
+                    return Err(DataFusionError::Internal(
+                        "ingest_int64_key_single_prim_distinct called for Bytes stream".to_owned(),
+                    ));
+                }
+            }
+        }};
+    }
+
+    match g_col {
+        TileColumn::I8(t) if matches!(t.validity, TileValidity::AllValid) => {
+            run_all_valid_int_group!(t.values, i64::from);
+        }
+        TileColumn::I16(t) if matches!(t.validity, TileValidity::AllValid) => {
+            run_all_valid_int_group!(t.values, i64::from);
+        }
+        TileColumn::I32(t) if matches!(t.validity, TileValidity::AllValid) => {
+            run_all_valid_int_group!(t.values, i64::from);
+        }
+        TileColumn::I64(t) if matches!(t.validity, TileValidity::AllValid) => {
+            run_all_valid_int_group!(t.values, |v: i64| v);
+        }
+        TileColumn::U8(t) if matches!(t.validity, TileValidity::AllValid) => {
+            run_all_valid_int_group!(t.values, i64::from);
+        }
+        TileColumn::U16(t) if matches!(t.validity, TileValidity::AllValid) => {
+            run_all_valid_int_group!(t.values, i64::from);
+        }
+        TileColumn::U32(t) if matches!(t.validity, TileValidity::AllValid) => {
+            run_all_valid_int_group!(t.values, i64::from);
+        }
+        _ => {}
+    }
+
+    let mut last_g: Option<(Option<i64>, u64)> = None;
+    let mut resolve_gh = |g: Option<i64>, hashes: &mut usize| -> u64 {
+        if let Some((lg, lgh)) = last_g
+            && lg == g
+        {
+            return lgh;
+        }
+        let h = match g {
+            Some(v) => {
+                *hashes = hashes.saturating_add(1);
+                mix_u64(v.cast_unsigned())
+            }
+            None => NULL_KEY_HASH,
+        };
+        last_g = Some((g, h));
+        h
+    };
+
+    macro_rules! run_nullable_fallback {
+        ($s:expr, $extract:ident, $hash_d:expr) => {{
+            let mut stage = DistinctSwwcStage::from_stream($s);
+            let mut prev_pair = None;
+            let mut last_null_g: Option<Option<i64>> = None;
+            for r in 0..num_rows {
+                let g = g_col.extract_i64(r)?;
+                if let Some(val) = d_col.$extract(r)? {
+                    if prev_pair == Some((g, val)) {
+                        continue;
+                    }
+                    prev_pair = Some((g, val));
+                    let gh = resolve_gh(g, &mut tile_hashes);
+                    let vh = ($hash_d)(val);
+                    tile_hashes = tile_hashes.saturating_add(1);
+                    stage.try_push((Int64GroupKey(g), gh), (val, vh), arena, $s, budget)?;
+                } else if last_null_g != Some(g) {
+                    last_null_g = Some(g);
+                    let gh = resolve_gh(g, &mut tile_hashes);
+                    let _ = groups.try_probe_or_insert(Int64GroupKey(g), gh, arena, budget)?;
+                }
+            }
+            stage.try_flush($s, budget)?;
+            Ok(tile_hashes)
+        }};
+    }
+
+    match stream {
+        TypedDistinctStream::I64(s) => {
+            run_nullable_fallback!(s, extract_i64, |v: i64| mix_u64(v.cast_unsigned()))
+        }
+        TypedDistinctStream::I32(s) => {
+            run_nullable_fallback!(s, extract_i32, |v: i32| mix_u64(u64::from(
+                v.cast_unsigned()
+            )))
+        }
+        TypedDistinctStream::U64(s) => run_nullable_fallback!(s, extract_u64, mix_u64),
+        TypedDistinctStream::Bytes(_) => Err(DataFusionError::Internal(
+            "ingest_int64_key_single_prim_distinct called for Bytes stream".to_owned(),
+        )),
+    }
+}
+
+/// Extracts `num_rows` [`Int64GroupKey`] keys and 64-bit hashes from `col`,
+/// reusing the cached hash across consecutive identical values and returning
+/// the number of group-key hashes actually computed.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `col` cannot yield `i64` values.
 fn extract_tile_i64_group_keys(
     col: &TileColumn<'_>,
     num_rows: usize,
     keys_out: &mut Vec<Int64GroupKey>,
     hashes_out: &mut Vec<u64>,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<usize> {
+    let mut hashes_computed = 0usize;
+    let mut prev: Option<(i64, u64)> = None;
+
+    macro_rules! push_val {
+        ($v:expr) => {{
+            let v: i64 = $v;
+            let h = if let Some((pv, ph)) = prev
+                && pv == v
+            {
+                ph
+            } else {
+                let h = mix_u64(v.cast_unsigned());
+                prev = Some((v, h));
+                hashes_computed = hashes_computed.saturating_add(1);
+                h
+            };
+            keys_out.push(Int64GroupKey(Some(v)));
+            hashes_out.push(h);
+        }};
+    }
+
     macro_rules! extract_prim_i64 {
         ($tile:expr, $conv:expr) => {{
             let vals = &$tile.values[..num_rows];
             match $tile.validity {
                 TileValidity::AllValid => {
                     for &raw in vals {
-                        let v: i64 = ($conv)(raw);
-                        keys_out.push(Int64GroupKey(Some(v)));
-                        hashes_out.push(mix_u64(v.cast_unsigned()));
+                        push_val!(($conv)(raw));
                     }
                 }
                 TileValidity::AllNull => {
@@ -14835,9 +15562,7 @@ fn extract_tile_i64_group_keys(
                 TileValidity::Mask(mask) => {
                     for (r, &raw) in vals.iter().enumerate() {
                         if mask[r] {
-                            let v: i64 = ($conv)(raw);
-                            keys_out.push(Int64GroupKey(Some(v)));
-                            hashes_out.push(mix_u64(v.cast_unsigned()));
+                            push_val!(($conv)(raw));
                         } else {
                             keys_out.push(Int64GroupKey(None));
                             hashes_out.push(NULL_KEY_HASH);
@@ -14845,7 +15570,7 @@ fn extract_tile_i64_group_keys(
                     }
                 }
             }
-            return Ok(());
+            return Ok(hashes_computed);
         }};
     }
 
@@ -14860,29 +15585,25 @@ fn extract_tile_i64_group_keys(
         _ => {
             if let Some(vals) = col.as_contiguous_i64_slice(num_rows) {
                 for &v in vals {
-                    keys_out.push(Int64GroupKey(Some(v)));
-                    hashes_out.push(mix_u64(v.cast_unsigned()));
+                    push_val!(v);
                 }
-                return Ok(());
+                return Ok(hashes_computed);
             }
             if let Some(vals) = col.as_contiguous_i32_slice(num_rows) {
                 for &raw in vals {
-                    let v = i64::from(raw);
-                    keys_out.push(Int64GroupKey(Some(v)));
-                    hashes_out.push(mix_u64(v.cast_unsigned()));
+                    push_val!(i64::from(raw));
                 }
-                return Ok(());
+                return Ok(hashes_computed);
             }
             for r in 0..num_rows {
                 if let Some(v) = col.extract_i64(r)? {
-                    keys_out.push(Int64GroupKey(Some(v)));
-                    hashes_out.push(mix_u64(v.cast_unsigned()));
+                    push_val!(v);
                 } else {
                     keys_out.push(Int64GroupKey(None));
                     hashes_out.push(NULL_KEY_HASH);
                 }
             }
-            Ok(())
+            Ok(hashes_computed)
         }
     }
 }
@@ -15192,6 +15913,62 @@ fn ingest_dict_key_single_prim_distinct(
             let code_vals = &$codes.values[..num_rows];
             let mut tile_hashes = 0usize;
 
+            macro_rules! run_dict_key_nullable {
+                ($s:expr, $stage:expr, $extract:ident, $hash_fn:expr) => {{
+                    let mut prev_pair = None;
+                    for r in 0..num_rows {
+                        let gk = match $codes.validity {
+                            TileValidity::AllValid => {
+                                DictCodeRef::new(dict_id, u32::from(code_vals[r]))
+                            }
+                            TileValidity::AllNull => DictCodeRef::NULL,
+                            TileValidity::Mask(mask) => {
+                                if mask[r] {
+                                    DictCodeRef::new(dict_id, u32::from(code_vals[r]))
+                                } else {
+                                    DictCodeRef::NULL
+                                }
+                            }
+                        };
+                        if let Some(val) = d_col.$extract(r)? {
+                            if prev_pair == Some((gk, val)) {
+                                #[cfg(test)]
+                                {
+                                    dict_cache.dedup_skips =
+                                        dict_cache.dedup_skips.saturating_add(1);
+                                }
+                                continue;
+                            }
+                            prev_pair = Some((gk, val));
+                            let gh = if gk.is_null() {
+                                NULL_KEY_HASH
+                            } else {
+                                dict_cache.resolve_hash(flat, entry_hashes, gk.code, hasher)?
+                            };
+                            let vh = ($hash_fn)(val);
+                            tile_hashes = tile_hashes.saturating_add(1);
+                            $stage.try_push(
+                                (gk, gh),
+                                (val, vh),
+                                arena,
+                                dict_registry,
+                                $s,
+                                budget,
+                            )?;
+                        } else {
+                            let gh = if gk.is_null() {
+                                NULL_KEY_HASH
+                            } else {
+                                dict_cache.resolve_hash(flat, entry_hashes, gk.code, hasher)?
+                            };
+                            let _ = groups.try_probe_or_insert(gk, gh, dict_registry, budget)?;
+                        }
+                    }
+                    $stage.try_flush($s, budget)?;
+                    Ok(tile_hashes)
+                }};
+            }
+
             match stream {
                 TypedDictDistinctStream::I64(s) => {
                     let mut stage = DictDistinctSwwcStage::from_stream(s);
@@ -15288,40 +16065,9 @@ fn ingest_dict_key_single_prim_distinct(
                             return Ok(tile_hashes);
                         }
                     }
-                    for r in 0..num_rows {
-                        let (gk, gh) = match $codes.validity {
-                            TileValidity::AllValid => {
-                                let code = u32::from(code_vals[r]);
-                                let gh =
-                                    dict_cache.resolve_hash(flat, entry_hashes, code, hasher)?;
-                                (DictCodeRef::new(dict_id, code), gh)
-                            }
-                            TileValidity::AllNull => (DictCodeRef::NULL, NULL_KEY_HASH),
-                            TileValidity::Mask(mask) => {
-                                if mask[r] {
-                                    let code = u32::from(code_vals[r]);
-                                    let gh = dict_cache.resolve_hash(
-                                        flat,
-                                        entry_hashes,
-                                        code,
-                                        hasher,
-                                    )?;
-                                    (DictCodeRef::new(dict_id, code), gh)
-                                } else {
-                                    (DictCodeRef::NULL, NULL_KEY_HASH)
-                                }
-                            }
-                        };
-                        if let Some(val) = d_col.extract_i64(r)? {
-                            let vh = mix_u64(val.cast_unsigned());
-                            tile_hashes = tile_hashes.saturating_add(1);
-                            stage.try_push((gk, gh), (val, vh), arena, dict_registry, s, budget)?;
-                        } else {
-                            let _ = groups.try_probe_or_insert(gk, gh, dict_registry, budget)?;
-                        }
-                    }
-                    stage.try_flush(s, budget)?;
-                    Ok(tile_hashes)
+                    run_dict_key_nullable!(s, stage, extract_i64, |v: i64| mix_u64(
+                        v.cast_unsigned()
+                    ))
                 }
                 TypedDictDistinctStream::I32(s) => {
                     let mut stage = DictDistinctSwwcStage::from_stream(s);
@@ -15371,40 +16117,9 @@ fn ingest_dict_key_single_prim_distinct(
                         stage.try_flush(s, budget)?;
                         return Ok(tile_hashes);
                     }
-                    for r in 0..num_rows {
-                        let (gk, gh) = match $codes.validity {
-                            TileValidity::AllValid => {
-                                let code = u32::from(code_vals[r]);
-                                let gh =
-                                    dict_cache.resolve_hash(flat, entry_hashes, code, hasher)?;
-                                (DictCodeRef::new(dict_id, code), gh)
-                            }
-                            TileValidity::AllNull => (DictCodeRef::NULL, NULL_KEY_HASH),
-                            TileValidity::Mask(mask) => {
-                                if mask[r] {
-                                    let code = u32::from(code_vals[r]);
-                                    let gh = dict_cache.resolve_hash(
-                                        flat,
-                                        entry_hashes,
-                                        code,
-                                        hasher,
-                                    )?;
-                                    (DictCodeRef::new(dict_id, code), gh)
-                                } else {
-                                    (DictCodeRef::NULL, NULL_KEY_HASH)
-                                }
-                            }
-                        };
-                        if let Some(val) = d_col.extract_i32(r)? {
-                            let vh = mix_u64(u64::from(val.cast_unsigned()));
-                            tile_hashes = tile_hashes.saturating_add(1);
-                            stage.try_push((gk, gh), (val, vh), arena, dict_registry, s, budget)?;
-                        } else {
-                            let _ = groups.try_probe_or_insert(gk, gh, dict_registry, budget)?;
-                        }
-                    }
-                    stage.try_flush(s, budget)?;
-                    Ok(tile_hashes)
+                    run_dict_key_nullable!(s, stage, extract_i32, |v: i32| mix_u64(u64::from(
+                        v.cast_unsigned()
+                    )))
                 }
                 TypedDictDistinctStream::U64(s) => {
                     let mut stage = DictDistinctSwwcStage::from_stream(s);
@@ -15454,40 +16169,7 @@ fn ingest_dict_key_single_prim_distinct(
                         stage.try_flush(s, budget)?;
                         return Ok(tile_hashes);
                     }
-                    for r in 0..num_rows {
-                        let (gk, gh) = match $codes.validity {
-                            TileValidity::AllValid => {
-                                let code = u32::from(code_vals[r]);
-                                let gh =
-                                    dict_cache.resolve_hash(flat, entry_hashes, code, hasher)?;
-                                (DictCodeRef::new(dict_id, code), gh)
-                            }
-                            TileValidity::AllNull => (DictCodeRef::NULL, NULL_KEY_HASH),
-                            TileValidity::Mask(mask) => {
-                                if mask[r] {
-                                    let code = u32::from(code_vals[r]);
-                                    let gh = dict_cache.resolve_hash(
-                                        flat,
-                                        entry_hashes,
-                                        code,
-                                        hasher,
-                                    )?;
-                                    (DictCodeRef::new(dict_id, code), gh)
-                                } else {
-                                    (DictCodeRef::NULL, NULL_KEY_HASH)
-                                }
-                            }
-                        };
-                        if let Some(val) = d_col.extract_u64(r)? {
-                            let vh = mix_u64(val);
-                            tile_hashes = tile_hashes.saturating_add(1);
-                            stage.try_push((gk, gh), (val, vh), arena, dict_registry, s, budget)?;
-                        } else {
-                            let _ = groups.try_probe_or_insert(gk, gh, dict_registry, budget)?;
-                        }
-                    }
-                    stage.try_flush(s, budget)?;
-                    Ok(tile_hashes)
+                    run_dict_key_nullable!(s, stage, extract_u64, mix_u64)
                 }
                 TypedDictDistinctStream::Bytes(_) => Err(DataFusionError::Internal(
                     "ingest_dict_key_single_prim_distinct called on Bytes stream".to_owned(),
@@ -15740,147 +16422,94 @@ fn ingest_dict_grouped_tile_for_keys(
                     d_spec.col_idx
                 ))
             })?;
+        macro_rules! push_dict_prim_stream {
+            ($stream:expr, $slice_fn:ident, $extract_fn:ident, $hash_fn:expr) => {{
+                let mut stage = DictDistinctSwwcStage::from_stream($stream);
+                let mut prev = None;
+                let mut last_pushed = None;
+                if let Some(vals) = col.$slice_fn(num_rows) {
+                    if track_presence && multi_distinct {
+                        row_any_distinct.fill(true);
+                    }
+                    for r in 0..num_rows {
+                        let gk = row_keys[r];
+                        let val = vals[r];
+                        if prev == Some((gk, val)) {
+                            continue;
+                        }
+                        let is_first = prev.is_none();
+                        prev = Some((gk, val));
+                        let vh = ($hash_fn)(val);
+                        total_val_hashes = total_val_hashes.saturating_add(1);
+                        if is_first {
+                            stage.try_push(
+                                (gk, row_hashes[r]),
+                                (val, vh),
+                                arena,
+                                dicts,
+                                $stream,
+                                budget,
+                            )?;
+                        } else {
+                            stage.try_push_skip_last(
+                                (gk, row_hashes[r]),
+                                (val, vh),
+                                arena,
+                                dicts,
+                                $stream,
+                                budget,
+                            )?;
+                        }
+                        last_pushed = Some((gk, val));
+                    }
+                    stage.set_staged_last(last_pushed);
+                } else {
+                    for r in 0..num_rows {
+                        if let Some(val) = col.$extract_fn(r)? {
+                            if track_presence && multi_distinct {
+                                row_any_distinct[r] = true;
+                            }
+                            let gk = row_keys[r];
+                            if prev == Some((gk, val)) {
+                                continue;
+                            }
+                            prev = Some((gk, val));
+                            let vh = ($hash_fn)(val);
+                            total_val_hashes = total_val_hashes.saturating_add(1);
+                            stage.try_push(
+                                (gk, row_hashes[r]),
+                                (val, vh),
+                                arena,
+                                dicts,
+                                $stream,
+                                budget,
+                            )?;
+                        } else if track_presence && !multi_distinct {
+                            let _ = groups.try_probe_or_insert(
+                                row_keys[r],
+                                row_hashes[r],
+                                dicts,
+                                budget,
+                            )?;
+                        }
+                    }
+                }
+                stage.try_flush($stream, budget)?;
+            }};
+        }
         match &mut streams[d_idx] {
             TypedDictDistinctStream::I32(stream) => {
-                let mut stage = DictDistinctSwwcStage::from_stream(stream);
-                if let Some(vals) = col.as_contiguous_i32_slice(num_rows) {
-                    if track_presence && multi_distinct {
-                        row_any_distinct.fill(true);
-                    }
-                    for r in 0..num_rows {
-                        let val = vals[r];
-                        let vh = mix_u64(u64::from(val.cast_unsigned()));
-                        total_val_hashes = total_val_hashes.saturating_add(1);
-                        stage.try_push(
-                            (row_keys[r], row_hashes[r]),
-                            (val, vh),
-                            arena,
-                            dicts,
-                            stream,
-                            budget,
-                        )?;
-                    }
-                } else {
-                    for r in 0..num_rows {
-                        if let Some(val) = col.extract_i32(r)? {
-                            if track_presence && multi_distinct {
-                                row_any_distinct[r] = true;
-                            }
-                            let vh = mix_u64(u64::from(val.cast_unsigned()));
-                            total_val_hashes = total_val_hashes.saturating_add(1);
-                            stage.try_push(
-                                (row_keys[r], row_hashes[r]),
-                                (val, vh),
-                                arena,
-                                dicts,
-                                stream,
-                                budget,
-                            )?;
-                        } else if track_presence && !multi_distinct {
-                            let _ = groups.try_probe_or_insert(
-                                row_keys[r],
-                                row_hashes[r],
-                                dicts,
-                                budget,
-                            )?;
-                        }
-                    }
-                }
-                stage.try_flush(stream, budget)?;
+                push_dict_prim_stream!(stream, as_contiguous_i32_slice, extract_i32, |v: i32| {
+                    mix_u64(u64::from(v.cast_unsigned()))
+                });
             }
             TypedDictDistinctStream::I64(stream) => {
-                let mut stage = DictDistinctSwwcStage::from_stream(stream);
-                if let Some(vals) = col.as_contiguous_i64_slice(num_rows) {
-                    if track_presence && multi_distinct {
-                        row_any_distinct.fill(true);
-                    }
-                    for r in 0..num_rows {
-                        let val = vals[r];
-                        let vh = mix_u64(val.cast_unsigned());
-                        total_val_hashes = total_val_hashes.saturating_add(1);
-                        stage.try_push(
-                            (row_keys[r], row_hashes[r]),
-                            (val, vh),
-                            arena,
-                            dicts,
-                            stream,
-                            budget,
-                        )?;
-                    }
-                } else {
-                    for r in 0..num_rows {
-                        if let Some(val) = col.extract_i64(r)? {
-                            if track_presence && multi_distinct {
-                                row_any_distinct[r] = true;
-                            }
-                            let vh = mix_u64(val.cast_unsigned());
-                            total_val_hashes = total_val_hashes.saturating_add(1);
-                            stage.try_push(
-                                (row_keys[r], row_hashes[r]),
-                                (val, vh),
-                                arena,
-                                dicts,
-                                stream,
-                                budget,
-                            )?;
-                        } else if track_presence && !multi_distinct {
-                            let _ = groups.try_probe_or_insert(
-                                row_keys[r],
-                                row_hashes[r],
-                                dicts,
-                                budget,
-                            )?;
-                        }
-                    }
-                }
-                stage.try_flush(stream, budget)?;
+                push_dict_prim_stream!(stream, as_contiguous_i64_slice, extract_i64, |v: i64| {
+                    mix_u64(v.cast_unsigned())
+                });
             }
             TypedDictDistinctStream::U64(stream) => {
-                let mut stage = DictDistinctSwwcStage::from_stream(stream);
-                if let Some(vals) = col.as_contiguous_u64_slice(num_rows) {
-                    if track_presence && multi_distinct {
-                        row_any_distinct.fill(true);
-                    }
-                    for r in 0..num_rows {
-                        let val = vals[r];
-                        let vh = mix_u64(val);
-                        total_val_hashes = total_val_hashes.saturating_add(1);
-                        stage.try_push(
-                            (row_keys[r], row_hashes[r]),
-                            (val, vh),
-                            arena,
-                            dicts,
-                            stream,
-                            budget,
-                        )?;
-                    }
-                } else {
-                    for r in 0..num_rows {
-                        if let Some(val) = col.extract_u64(r)? {
-                            if track_presence && multi_distinct {
-                                row_any_distinct[r] = true;
-                            }
-                            let vh = mix_u64(val);
-                            total_val_hashes = total_val_hashes.saturating_add(1);
-                            stage.try_push(
-                                (row_keys[r], row_hashes[r]),
-                                (val, vh),
-                                arena,
-                                dicts,
-                                stream,
-                                budget,
-                            )?;
-                        } else if track_presence && !multi_distinct {
-                            let _ = groups.try_probe_or_insert(
-                                row_keys[r],
-                                row_hashes[r],
-                                dicts,
-                                budget,
-                            )?;
-                        }
-                    }
-                }
-                stage.try_flush(stream, budget)?;
+                push_dict_prim_stream!(stream, as_contiguous_u64_slice, extract_u64, mix_u64);
             }
             TypedDictDistinctStream::Bytes(stream) => {
                 let mut stage = DictDistinctSwwcStage::from_stream(stream);
@@ -15891,21 +16520,28 @@ fn ingest_dict_grouped_tile_for_keys(
                         let flat = $dict.flat();
                         let entry_hashes = $dict.entry_hashes();
                         let code_vals = &$codes.values[..num_rows];
+                        let mut prev_pair: Option<(DictCodeRef, u32)> = None;
                         for r in 0..num_rows {
                             if tile_validity_is_valid($codes.validity, r) {
                                 if track_presence && multi_distinct {
                                     row_any_distinct[r] = true;
                                 }
+                                let gk = row_keys[r];
+                                let d_code = u32::from(code_vals[r]);
+                                if prev_pair == Some((gk, d_code)) {
+                                    continue;
+                                }
+                                prev_pair = Some((gk, d_code));
                                 let interned = dict_cache.resolve_or_intern(
                                     flat,
                                     entry_hashes,
-                                    u32::from(code_vals[r]),
+                                    d_code,
                                     arena,
                                     hasher,
                                     budget,
                                 )?;
                                 stage.try_push(
-                                    (row_keys[r], row_hashes[r]),
+                                    (gk, row_hashes[r]),
                                     (interned, interned.hash),
                                     arena,
                                     dicts,
@@ -15934,15 +16570,24 @@ fn ingest_dict_grouped_tile_for_keys(
                         push_dict_distinct_bytes!(dict, codes);
                     }
                     _ => {
+                        let mut prev_pair: Option<(DictCodeRef, ArenaStr)> = None;
                         for r in 0..num_rows {
                             if let Some(bytes) = col.extract_bytes(r)? {
                                 if track_presence && multi_distinct {
                                     row_any_distinct[r] = true;
                                 }
+                                let gk = row_keys[r];
+                                if let Some((pk, pv)) = prev_pair
+                                    && pk == gk
+                                    && arena.as_bytes(pv) == bytes
+                                {
+                                    continue;
+                                }
                                 let interned =
                                     str_interner.try_intern(bytes, arena, hasher, budget)?;
+                                prev_pair = Some((gk, interned));
                                 stage.try_push(
-                                    (row_keys[r], row_hashes[r]),
+                                    (gk, row_hashes[r]),
                                     (interned, interned.hash),
                                     arena,
                                     dicts,
@@ -16364,9 +17009,14 @@ fn ingest_global_bytes_distinct(
                             )));
                         }
                         let mut new_len = 0usize;
+                        let mut prev_code: Option<u32> = None;
                         let seen = &mut dict_cache.seen_bits;
                         for &raw_code in chunk {
                             let code_u32 = u32::from(raw_code);
+                            if prev_code == Some(code_u32) {
+                                continue;
+                            }
+                            prev_code = Some(code_u32);
                             let code = code_u32 as usize;
                             let word = code >> 6;
                             let bit = 1u64 << (code & 63);
@@ -16408,9 +17058,19 @@ fn ingest_global_bytes_distinct(
                 }
                 TileValidity::AllNull => {}
                 TileValidity::Mask(mask) => {
+                    let mut prev_code: Option<u32> = None;
                     for r in 0..num_rows {
                         if mask[r] {
                             let code = u32::from($codes.values[r]);
+                            if prev_code == Some(code) {
+                                #[cfg(test)]
+                                {
+                                    dict_cache.dedup_skips =
+                                        dict_cache.dedup_skips.saturating_add(1);
+                                }
+                                continue;
+                            }
+                            prev_code = Some(code);
                             let idx = usize::try_from(code).map_err(|_| {
                                 DataFusionError::Internal(format!(
                                     "dictionary code {code} exceeds usize for flat dict len={flat_len}"
@@ -16467,9 +17127,16 @@ fn ingest_global_bytes_distinct(
         TileColumn::DictFlatU8 { dict, codes } => ingest_dict_codes!(dict, codes),
         _ => {
             let mut stage = DistinctSwwcStage::from_stream(stream);
+            let mut prev_interned: Option<ArenaStr> = None;
             for r in 0..num_rows {
                 if let Some(bytes) = col.extract_bytes(r)? {
+                    if let Some(prev) = prev_interned
+                        && arena.as_bytes(prev) == bytes
+                    {
+                        continue;
+                    }
                     let interned = str_interner.try_intern(bytes, arena, hasher, budget)?;
+                    prev_interned = Some(interned);
                     stage.try_push(((), 0), (interned, interned.hash), arena, stream, budget)?;
                 }
             }
@@ -24659,5 +25326,639 @@ mod tests {
         assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
         drop(oom_agg);
         assert_eq!(tiny_pool.reserved(), 0);
+    }
+
+    /// Realistic-scale parity test covering adjacent-pair compaction and
+    /// direct group-slot counting across all four target shapes:
+    /// - low-cardinality numeric groups with adjacent runs, dense/sparse/null
+    ///   keys, and non-distinct riders (`Q08`/`Q09` shapes),
+    /// - dictionary-string groups with cross-dictionary identical strings and
+    ///   forced hash collisions (`Q13` shape),
+    /// - plain string distinct on both dictionary and non-dictionary inputs
+    ///   (`Q05` shape), and
+    /// - tight memory-pool cache fallback and clean OOM refusal (`reserved() == 0`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any assertion, batch construction, or test merge fails.
+    #[tokio::test]
+    async fn distinct_adjacent_compaction_and_direct_group_slot_counts_parity() {
+        use super::super::merge::Int64GroupKey;
+        use super::{
+            DedupContext, DictCodeRef, DictDistinctPair, DictLocalGroupCounts, DictRegistry,
+            IngestBudget, LocalGroupCounts, dedup_dict_partition_counts,
+        };
+        use crate::oracle::vortex_engine::memory::TrackedReservation;
+        use datafusion::arrow::array::Float64Array;
+        use std::collections::{HashMap, HashSet};
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+
+        // ---------------------------------------------------------------------
+        // 1. Q08 + Q09 shape: low-cardinality numeric groups (dense 0..64,
+        //    sparse 50_000..50_008, negative -42, and NULL) with 4x adjacent
+        //    `(group, user)` runs, NULL distinct values, and non-distinct riders.
+        // ---------------------------------------------------------------------
+        let mut g_vals: Vec<i32> = Vec::with_capacity(48_000);
+        let mut g_valid: Vec<bool> = Vec::with_capacity(48_000);
+        let mut d_vals: Vec<i64> = Vec::with_capacity(48_000);
+        let mut d_valid: Vec<bool> = Vec::with_capacity(48_000);
+        let mut r_sum_vals: Vec<i64> = Vec::with_capacity(48_000);
+        let mut r_avg_vals: Vec<i32> = Vec::with_capacity(48_000);
+
+        let mut expected_distinct: HashMap<Option<i64>, HashSet<i64>> = HashMap::new();
+        let mut expected_riders: HashMap<Option<i64>, (i64, i64, i64, i64)> = HashMap::new();
+
+        for idx in 0..12_000usize {
+            let group_opt: Option<i32> = match idx % 70 {
+                0..=59 => Some(i32::try_from(idx % 60).expect("fits i32")),
+                60..=66 => Some(50_000 + i32::try_from(idx % 7).expect("fits i32")),
+                67 => Some(-42),
+                68 => None,
+                _ => Some(99), // all-NULL distinct group below
+            };
+            let distinct_opt: Option<i64> = if group_opt == Some(99) || idx % 17 == 0 {
+                None
+            } else {
+                Some(i64::try_from((idx * 131) % 2_000).expect("fits i64"))
+            };
+            let rider_sum = i64::try_from((idx % 11) + 1).expect("fits i64");
+            let rider_avg = i32::try_from((idx % 20) + 10).expect("fits i32");
+
+            // Emit 4 consecutive identical `(group, distinct)` rows with varying
+            // rider contributions to verify adjacent compaction never drops riders.
+            for rep in 0..4i64 {
+                g_vals.push(group_opt.unwrap_or(0));
+                g_valid.push(group_opt.is_some());
+                d_vals.push(distinct_opt.unwrap_or(0));
+                d_valid.push(distinct_opt.is_some());
+                let s_val = rider_sum + rep;
+                let a_val = rider_avg + i32::try_from(rep).expect("fits i32");
+                r_sum_vals.push(s_val);
+                r_avg_vals.push(a_val);
+
+                let g_key = group_opt.map(i64::from);
+                let set = expected_distinct.entry(g_key).or_default();
+                if let Some(dv) = distinct_opt {
+                    set.insert(dv);
+                }
+                let entry = expected_riders.entry(g_key).or_insert((0, 0, 0, 0));
+                entry.0 += 1;
+                entry.1 += s_val;
+                entry.2 += i64::from(a_val);
+                entry.3 += 1;
+            }
+        }
+
+        // 1a. Q08 riderless fused numeric path (AllValid subset proves zero-scratch
+        //     fused loop skips adjacent hashes).
+        let q08_spec = FusedDistinctSpec {
+            group_col: Some((0, DataType::Int32)),
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                val_kind: DistinctValKind::I64,
+                data_type: DataType::Int64,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        let mut q08_all_valid_agg =
+            FusedDistinctAggregator::new_for_worker(q08_spec.clone(), Arc::clone(&pool), None, 0);
+        let q08_av_rows = 8_000usize;
+        let q08_av_g: Vec<i32> = (0..q08_av_rows)
+            .map(|i| i32::try_from((i / 4) % 32).expect("fits i32"))
+            .collect();
+        let q08_av_d: Vec<i64> = (0..q08_av_rows)
+            .map(|i| i64::try_from((i / 4) % 500).expect("fits i64"))
+            .collect();
+        q08_all_valid_agg
+            .ingest_tile(
+                q08_av_rows,
+                &[
+                    Some(TileColumn::I32(PrimitiveTile {
+                        values: &q08_av_g,
+                        validity: TileValidity::AllValid,
+                    })),
+                    Some(TileColumn::I64(PrimitiveTile {
+                        values: &q08_av_d,
+                        validity: TileValidity::AllValid,
+                    })),
+                ],
+            )
+            .expect("q08 all-valid ingest");
+        // 4x adjacent runs: at most 2_000 surviving pairs => <= 4_000 hashes
+        // (far below the uncompacted 16_000 group+value hashes).
+        assert!(
+            q08_all_valid_agg.hashes_computed() <= 4_000,
+            "adjacent compaction must skip hashes on consecutive identical pairs, got {}",
+            q08_all_valid_agg.hashes_computed()
+        );
+        let (q08_av_batch, q08_av_res) = merge_workers_parallel(
+            q08_spec.clone(),
+            vec![q08_all_valid_agg],
+            AggregateOutputMode::Single,
+            Arc::clone(&pool),
+            4,
+            None,
+            None,
+        )
+        .await
+        .expect("q08 all-valid merge");
+        assert_eq!(q08_av_batch.num_rows(), 32);
+        drop(q08_av_batch);
+        drop(q08_av_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // 1b. Q08 nullable 2-worker parallel merge parity.
+        let mid = g_vals.len() / 2;
+        let mut q08_w0 =
+            FusedDistinctAggregator::new_for_worker(q08_spec.clone(), Arc::clone(&pool), None, 0);
+        let mut q08_w1 =
+            FusedDistinctAggregator::new_for_worker(q08_spec.clone(), Arc::clone(&pool), None, 1);
+        q08_w0
+            .ingest_tile(
+                mid,
+                &[
+                    Some(TileColumn::I32(PrimitiveTile {
+                        values: &g_vals[..mid],
+                        validity: TileValidity::Mask(&g_valid[..mid]),
+                    })),
+                    Some(TileColumn::I64(PrimitiveTile {
+                        values: &d_vals[..mid],
+                        validity: TileValidity::Mask(&d_valid[..mid]),
+                    })),
+                ],
+            )
+            .expect("q08 w0");
+        q08_w1
+            .ingest_tile(
+                g_vals.len() - mid,
+                &[
+                    Some(TileColumn::I32(PrimitiveTile {
+                        values: &g_vals[mid..],
+                        validity: TileValidity::Mask(&g_valid[mid..]),
+                    })),
+                    Some(TileColumn::I64(PrimitiveTile {
+                        values: &d_vals[mid..],
+                        validity: TileValidity::Mask(&d_valid[mid..]),
+                    })),
+                ],
+            )
+            .expect("q08 w1");
+        let (q08_batch, q08_res) = merge_workers_parallel(
+            q08_spec,
+            vec![q08_w0, q08_w1],
+            AggregateOutputMode::Single,
+            Arc::clone(&pool),
+            4,
+            None,
+            None,
+        )
+        .await
+        .expect("q08 nullable merge");
+        let q08_keys = q08_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("q08 keys");
+        let q08_cnts = q08_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("q08 counts");
+        assert_eq!(q08_batch.num_rows(), expected_distinct.len());
+        for i in 0..q08_batch.num_rows() {
+            let k = (!q08_keys.is_null(i)).then(|| i64::from(q08_keys.value(i)));
+            let exp = i64::try_from(expected_distinct[&k].len()).expect("fits i64");
+            assert_eq!(q08_cnts.value(i), exp, "q08 mismatch for group {k:?}");
+        }
+        drop(q08_batch);
+        drop(q08_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // 1c. Q09 shape with COUNT(*), SUM, AVG riders across 2 workers.
+        let q09_spec = FusedDistinctSpec {
+            group_col: Some((0, DataType::Int32)),
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                val_kind: DistinctValKind::I64,
+                data_type: DataType::Int64,
+            }],
+            riders: vec![
+                RiderColSpec {
+                    col_idx: None,
+                    kind: RiderKind::CountStar,
+                },
+                RiderColSpec {
+                    col_idx: Some(2),
+                    kind: RiderKind::Sum {
+                        input_type: DataType::Int64,
+                        output_type: DataType::Int64,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(3),
+                    kind: RiderKind::Avg {
+                        input_type: DataType::Int32,
+                    },
+                },
+            ],
+            output_mode: AggregateOutputMode::Single,
+        };
+        let mut q09_w0 =
+            FusedDistinctAggregator::new_for_worker(q09_spec.clone(), Arc::clone(&pool), None, 0);
+        let mut q09_w1 =
+            FusedDistinctAggregator::new_for_worker(q09_spec.clone(), Arc::clone(&pool), None, 1);
+        q09_w0
+            .ingest_tile(
+                mid,
+                &[
+                    Some(TileColumn::I32(PrimitiveTile {
+                        values: &g_vals[..mid],
+                        validity: TileValidity::Mask(&g_valid[..mid]),
+                    })),
+                    Some(TileColumn::I64(PrimitiveTile {
+                        values: &d_vals[..mid],
+                        validity: TileValidity::Mask(&d_valid[..mid]),
+                    })),
+                    Some(TileColumn::I64(PrimitiveTile {
+                        values: &r_sum_vals[..mid],
+                        validity: TileValidity::AllValid,
+                    })),
+                    Some(TileColumn::I32(PrimitiveTile {
+                        values: &r_avg_vals[..mid],
+                        validity: TileValidity::AllValid,
+                    })),
+                ],
+            )
+            .expect("q09 w0");
+        q09_w1
+            .ingest_tile(
+                g_vals.len() - mid,
+                &[
+                    Some(TileColumn::I32(PrimitiveTile {
+                        values: &g_vals[mid..],
+                        validity: TileValidity::Mask(&g_valid[mid..]),
+                    })),
+                    Some(TileColumn::I64(PrimitiveTile {
+                        values: &d_vals[mid..],
+                        validity: TileValidity::Mask(&d_valid[mid..]),
+                    })),
+                    Some(TileColumn::I64(PrimitiveTile {
+                        values: &r_sum_vals[mid..],
+                        validity: TileValidity::AllValid,
+                    })),
+                    Some(TileColumn::I32(PrimitiveTile {
+                        values: &r_avg_vals[mid..],
+                        validity: TileValidity::AllValid,
+                    })),
+                ],
+            )
+            .expect("q09 w1");
+        let (q09_batch, q09_res) = merge_workers_parallel(
+            q09_spec,
+            vec![q09_w0, q09_w1],
+            AggregateOutputMode::Single,
+            Arc::clone(&pool),
+            4,
+            None,
+            None,
+        )
+        .await
+        .expect("q09 merge");
+        let q09_keys = q09_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("q09 keys");
+        let q09_dist = q09_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("q09 distinct");
+        let q09_cnt = q09_batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("q09 count*");
+        let q09_sum = q09_batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("q09 sum");
+        let q09_avg = q09_batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("q09 avg");
+        assert_eq!(q09_batch.num_rows(), expected_distinct.len());
+        for i in 0..q09_batch.num_rows() {
+            let k = (!q09_keys.is_null(i)).then(|| i64::from(q09_keys.value(i)));
+            let exp_d = i64::try_from(expected_distinct[&k].len()).expect("fits i64");
+            let (exp_c, exp_s, exp_avg_sum, exp_avg_cnt) = expected_riders[&k];
+            assert_eq!(q09_dist.value(i), exp_d, "q09 distinct mismatch for {k:?}");
+            assert_eq!(q09_cnt.value(i), exp_c, "q09 count* mismatch for {k:?}");
+            assert_eq!(q09_sum.value(i), exp_s, "q09 sum mismatch for {k:?}");
+            let exp_avg = (exp_avg_sum as f64) / (exp_avg_cnt as f64);
+            assert!(
+                (q09_avg.value(i) - exp_avg).abs() < 1e-9,
+                "q09 avg mismatch for {k:?}"
+            );
+        }
+        drop(q09_batch);
+        drop(q09_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // ---------------------------------------------------------------------
+        // 2. Direct LocalGroupCounts<Int64GroupKey> slot-cache verification
+        //    (normal pool + tight-pool graceful fallback).
+        // ---------------------------------------------------------------------
+        let arena = ByteArena::new();
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        {
+            let mut tracked = TrackedReservation::new("test::local_group_counts", &pool);
+            let mut lgc = LocalGroupCounts::<Int64GroupKey>::new();
+            let keys_cycle = [
+                Int64GroupKey(Some(3)),
+                Int64GroupKey(Some(100)),
+                Int64GroupKey(Some(50_005)),
+                Int64GroupKey(Some(-7)),
+                Int64GroupKey(None),
+            ];
+            for _ in 0..50 {
+                for &k in &keys_cycle {
+                    lgc.try_add_one(k, &arena, &hasher, &mut tracked, 0)
+                        .expect("try_add_one");
+                }
+            }
+            assert!(
+                lgc.direct_slot_hits > 200,
+                "expected direct dense/sparse/null slot hits, got {}",
+                lgc.direct_slot_hits
+            );
+            lgc.release_caches();
+            let mut emitted: HashMap<Option<i64>, u64> = HashMap::new();
+            lgc.emit_into(None, |k, c| {
+                emitted.insert(k.0, c);
+                Ok(())
+            })
+            .expect("emit_into");
+            assert_eq!(emitted.len(), 5);
+            for k in keys_cycle {
+                assert_eq!(emitted[&k.0], 50);
+            }
+            tracked.sync_exact(0).expect("release");
+        }
+        assert_eq!(pool.reserved(), 0);
+
+        // Tight pool refuses 64 KiB dense array and falls back to FlatTagTable.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024));
+        {
+            let mut tracked =
+                TrackedReservation::new("test::local_group_counts_tight", &tight_pool);
+            let mut lgc = LocalGroupCounts::<Int64GroupKey>::new();
+            for round in 0..20 {
+                for g in 0..10i64 {
+                    lgc.try_add_one(Int64GroupKey(Some(g)), &arena, &hasher, &mut tracked, 0)
+                        .expect("tight pool fallback must succeed");
+                }
+                let _ = round;
+            }
+            assert!(
+                lgc.dense_failed,
+                "8 KiB pool should refuse 64 KiB dense_slots"
+            );
+            let mut total = 0u64;
+            lgc.emit_into(None, |_k, c| {
+                total += c;
+                Ok(())
+            })
+            .expect("emit");
+            assert_eq!(total, 200);
+            tracked.sync_exact(0).expect("release");
+        }
+        assert_eq!(tight_pool.reserved(), 0);
+
+        // ---------------------------------------------------------------------
+        // 3. Q13 shape: dictionary-string groups with identical strings across
+        //    different dictionaries + forced pair_hash collisions + slot cache.
+        // ---------------------------------------------------------------------
+        let dict_a = make_test_flat_dict(&["alpha", "beta", "gamma", "delta"]);
+        let dict_b = make_test_flat_dict(&["gamma", "alpha", "epsilon", "beta"]);
+        let mut dict_reg = DictRegistry::for_worker(0);
+        let mut reg_res = TrackedReservation::new("test::dict_reg", &pool);
+        let mut reg_budget = IngestBudget::new(&mut reg_res, 0);
+        let id_a = dict_reg
+            .register_flat(&dict_a, &mut reg_budget)
+            .expect("reg dict_a");
+        let id_b = dict_reg
+            .register_flat(&dict_b, &mut reg_budget)
+            .expect("reg dict_b");
+
+        // Force identical `pair_hash` across distinct strings and cross-dict
+        // equivalents to verify collision safety and exact cross-dict merging.
+        let forced_collision_hash: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        let mut pairs: Vec<DictDistinctPair<i64>> = Vec::new();
+        for v in 0..200i64 {
+            // "alpha" in dict_a (code 0) and dict_b (code 1)
+            pairs.push(DictDistinctPair::new(
+                DictCodeRef::new(id_a, 0),
+                v,
+                forced_collision_hash,
+            ));
+            // Adjacent duplicate pair (must be skipped)
+            pairs.push(DictDistinctPair::new(
+                DictCodeRef::new(id_a, 0),
+                v,
+                forced_collision_hash,
+            ));
+            // Overlapping + unique values for "alpha" via dict_b
+            pairs.push(DictDistinctPair::new(
+                DictCodeRef::new(id_b, 1),
+                v + 100,
+                forced_collision_hash,
+            ));
+            // "gamma" in dict_a (code 2) and dict_b (code 0)
+            pairs.push(DictDistinctPair::new(
+                DictCodeRef::new(id_a, 2),
+                v,
+                forced_collision_hash,
+            ));
+            pairs.push(DictDistinctPair::new(
+                DictCodeRef::new(id_b, 0),
+                v,
+                forced_collision_hash,
+            ));
+            // "beta" in dict_a (code 1)
+            pairs.push(DictDistinctPair::new(
+                DictCodeRef::new(id_a, 1),
+                v % 50,
+                forced_collision_hash,
+            ));
+            // SQL NULL group
+            pairs.push(DictDistinctPair::new(
+                DictCodeRef::NULL,
+                v % 25,
+                forced_collision_hash,
+            ));
+        }
+
+        let ctx = DedupContext {
+            arena: &arena,
+            hasher: &hasher,
+            memory_pool: &pool,
+            ingest_res: None,
+            max_dedup_threads: 1,
+            cancel: None,
+            workers_probe: None,
+        };
+        let mut dict_counts: HashMap<Option<String>, u64> = HashMap::new();
+        dedup_dict_partition_counts(vec![pairs], &dict_reg, &ctx, |k, _h, c| {
+            let s = if k.is_null() {
+                None
+            } else {
+                Some(String::from_utf8(dict_reg.get_bytes(k).to_vec()).expect("utf8 dict entry"))
+            };
+            *dict_counts.entry(s).or_insert(0) += c;
+            Ok(())
+        })
+        .expect("dedup_dict_partition_counts");
+        assert_eq!(dict_counts[&Some("alpha".to_owned())], 300); // 0..200 U 100..300
+        assert_eq!(dict_counts[&Some("gamma".to_owned())], 200); // 0..200
+        assert_eq!(dict_counts[&Some("beta".to_owned())], 50); // 0..50
+        assert_eq!(dict_counts[&None], 25); // 0..25
+
+        // Verify DictLocalGroupCounts slot_cache_hits fires directly.
+        {
+            let mut tracked = TrackedReservation::new("test::dict_local_counts", &pool);
+            let mut dlc = DictLocalGroupCounts::new();
+            let refs = [
+                DictCodeRef::new(id_a, 0), // alpha
+                DictCodeRef::new(id_a, 1), // beta
+                DictCodeRef::new(id_b, 1), // alpha (different dict!)
+                DictCodeRef::new(id_b, 0), // gamma
+                DictCodeRef::NULL,
+            ];
+            for _ in 0..40 {
+                for &r in &refs {
+                    dlc.try_add_one(r, &dict_reg, &hasher, &mut tracked, 0)
+                        .expect("dlc add");
+                }
+            }
+            assert!(
+                dlc.slot_cache_hits > 150,
+                "expected DictLocalGroupCounts slot cache hits, got {}",
+                dlc.slot_cache_hits
+            );
+            dlc.release_cache();
+            let mut out: HashMap<Option<String>, u64> = HashMap::new();
+            dlc.emit_into(None, |k, _h, c| {
+                let s = if k.is_null() {
+                    None
+                } else {
+                    Some(String::from_utf8(dict_reg.get_bytes(k).to_vec()).expect("utf8"))
+                };
+                out.insert(s, c);
+                Ok(())
+            })
+            .expect("dlc emit");
+            assert_eq!(out[&Some("alpha".to_owned())], 80); // 40 from dict_a + 40 from dict_b
+            assert_eq!(out[&Some("beta".to_owned())], 40);
+            assert_eq!(out[&Some("gamma".to_owned())], 40);
+            assert_eq!(out[&None], 40);
+            tracked.sync_exact(0).expect("release");
+        }
+        drop(dict_reg);
+        drop(reg_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // ---------------------------------------------------------------------
+        // 4. Q05 shape: plain string distinct (dictionary + non-dictionary)
+        //    with heavy adjacent duplicate runs and NULLs.
+        // ---------------------------------------------------------------------
+        let q05_spec = FusedDistinctSpec {
+            group_col: None,
+            distincts: vec![DistinctColSpec {
+                col_idx: 0,
+                val_kind: DistinctValKind::Bytes,
+                data_type: DataType::Utf8,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        let mut q05_w0 =
+            FusedDistinctAggregator::new_for_worker(q05_spec.clone(), Arc::clone(&pool), None, 0);
+        let mut q05_w1 =
+            FusedDistinctAggregator::new_for_worker(q05_spec.clone(), Arc::clone(&pool), None, 1);
+
+        // Worker 0: dictionary tile with 8x adjacent runs + nulls.
+        let mut q05_codes = Vec::with_capacity(4_000);
+        let mut q05_valid = Vec::with_capacity(4_000);
+        for i in 0..500u32 {
+            let code = i % 4;
+            let is_valid = i % 10 != 0;
+            for _ in 0..8 {
+                q05_codes.push(code);
+                q05_valid.push(is_valid);
+            }
+        }
+        q05_w0
+            .ingest_tile(
+                q05_codes.len(),
+                &[Some(TileColumn::DictFlatU32 {
+                    dict: &dict_a,
+                    codes: PrimitiveTile {
+                        values: &q05_codes,
+                        validity: TileValidity::Mask(&q05_valid),
+                    },
+                })],
+            )
+            .expect("q05 dict tile");
+
+        // Worker 1: non-dictionary StringArray with adjacent runs + overlap + unique.
+        let mut raw_strings: Vec<Option<&str>> = Vec::with_capacity(1_000);
+        for _ in 0..200 {
+            raw_strings.push(Some("alpha"));
+        }
+        for _ in 0..200 {
+            raw_strings.push(Some("omega"));
+        }
+        for _ in 0..200 {
+            raw_strings.push(None);
+        }
+        for _ in 0..200 {
+            raw_strings.push(Some("zeta"));
+        }
+        let q05_rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)])),
+            vec![Arc::new(StringArray::from(raw_strings))],
+        )
+        .expect("q05 rb");
+        q05_w1.ingest_batch(&q05_rb).expect("q05 non-dict batch");
+        // Adjacent-run compaction on non-dict fallback hashes only 3 strings
+        // ("alpha", "omega", "zeta"), not 600.
+        assert_eq!(q05_w1.hashes_computed(), 3);
+
+        let (q05_batch, q05_res) = merge_workers_parallel(
+            q05_spec,
+            vec![q05_w0, q05_w1],
+            AggregateOutputMode::Single,
+            Arc::clone(&pool),
+            2,
+            None,
+            None,
+        )
+        .await
+        .expect("q05 merge");
+        let q05_cnt = q05_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("q05 count");
+        // {alpha, beta, gamma, delta} U {alpha, omega, zeta} = 6 distinct strings.
+        assert_eq!(q05_cnt.value(0), 6);
+        drop(q05_batch);
+        drop(q05_res);
+        assert_eq!(pool.reserved(), 0);
     }
 }

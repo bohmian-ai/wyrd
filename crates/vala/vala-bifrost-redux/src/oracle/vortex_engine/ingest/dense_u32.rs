@@ -23,7 +23,7 @@ const DENSE_U32_MIN_CAP: usize = 1_024;
 
 /// Maximum per-worker byte budget for [`DenseU32Table`] accumulator storage
 /// (8 MiB permits 131,072 slots for up to 4 aggregates at 16 B/slot).
-const DENSE_U32_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const DENSE_U32_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Lifecycle state of the `FixedU32` direct-indexed dense L2 pre-aggregator.
 pub(crate) enum DenseU32Mode {
@@ -154,12 +154,20 @@ impl DenseU32Table {
     }
 
     /// Single-pass direct accumulation for `COUNT(*)`-only plans
-    /// (`aggs.len() == 1 && matches!(aggs[0], AggKind::CountStar)`).
+    /// (`aggs.len() == 1 && matches!(aggs[0], AggKind::CountStar)`), collapsing
+    /// consecutive identical keys in registers before updating the dense slot.
     ///
     /// Returns the number of leading keys consumed (`keys.len()` on success, or
     /// the first index `pos` whose key fell outside `[base_key, base_key + max_cap)`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.accs` has fewer than `self.cap` slots (i.e. called on a
+    /// table initialized with `num_aggs == 0`).
     pub(crate) fn ingest_count_star(&mut self, keys: &[u32]) -> usize {
-        for (pos, &k) in keys.iter().enumerate() {
+        let mut pos = 0usize;
+        while pos < keys.len() {
+            let k = keys[pos];
             let off = k.wrapping_sub(self.base_key) as usize;
             if off >= self.cap {
                 if off < self.max_cap {
@@ -168,18 +176,29 @@ impl DenseU32Table {
                     return pos;
                 }
             }
+            let start = pos;
+            pos += 1;
+            while pos < keys.len() && keys[pos] == k {
+                pos += 1;
+            }
             self.occupied[off >> 6] |= 1u64 << (off & 63);
-            self.accs[off].lo = self.accs[off].lo.wrapping_add(1);
+            self.accs[off].lo = self.accs[off].lo.wrapping_add((pos - start) as u64);
         }
         keys.len()
     }
 
     /// Maps leading in-range `keys` to dense slot indices in `slot_indices`,
     /// marking occupancy bits (and lazily initializing `MinBytes`/`MaxBytes`
-    /// slots on first touch).
+    /// slots on first touch) while bypassing range/bitset work for consecutive
+    /// identical keys.
     ///
     /// Returns the number of leading keys mapped (`keys.len()` on success, or
     /// the first index `pos` whose key fell outside `[base_key, base_key + max_cap)`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a dense slot index exceeds `u32::MAX` or `aggs.len()` differs
+    /// from `self.num_aggs`.
     pub(crate) fn prepare_slots(
         &mut self,
         keys: &[u32],
@@ -188,8 +207,15 @@ impl DenseU32Table {
     ) -> usize {
         slot_indices.clear();
         slot_indices.reserve(keys.len());
+        let mut prev: Option<(u32, u32)> = None;
         if !self.has_bytes_minmax {
             for (pos, &k) in keys.iter().enumerate() {
+                if let Some((prev_k, prev_slot)) = prev
+                    && prev_k == k
+                {
+                    slot_indices.push(prev_slot);
+                    continue;
+                }
                 let off = k.wrapping_sub(self.base_key) as usize;
                 if off >= self.cap {
                     if off < self.max_cap {
@@ -199,11 +225,19 @@ impl DenseU32Table {
                     }
                 }
                 self.occupied[off >> 6] |= 1u64 << (off & 63);
-                slot_indices.push(u32::try_from(off).expect("dense slot fits in u32"));
+                let slot = u32::try_from(off).expect("dense slot fits in u32");
+                slot_indices.push(slot);
+                prev = Some((k, slot));
             }
             return keys.len();
         }
         for (pos, &k) in keys.iter().enumerate() {
+            if let Some((prev_k, prev_slot)) = prev
+                && prev_k == k
+            {
+                slot_indices.push(prev_slot);
+                continue;
+            }
             let off = k.wrapping_sub(self.base_key) as usize;
             if off >= self.cap {
                 if off < self.max_cap {
@@ -223,20 +257,27 @@ impl DenseU32Table {
                     }
                 }
             }
-            slot_indices.push(u32::try_from(off).expect("dense slot fits in u32"));
+            let slot = u32::try_from(off).expect("dense slot fits in u32");
+            slot_indices.push(slot);
+            prev = Some((k, slot));
         }
         keys.len()
     }
 
     /// Accumulates all non-distinct aggregates in `aggs` for `slot_indices`
     /// directly from Vortex `Primitive`, `Dict`, and `Constant` columns where
-    /// possible, returning a bitmask (or `Vec<usize>`) of any aggregate indices
-    /// that require fallback via [`ResolvedSegment`].
+    /// possible, returning a `Vec<usize>` of any aggregate indices that require
+    /// fallback via [`ResolvedSegment`].
     ///
     /// # Errors
     ///
     /// Returns a [`datafusion::error::DataFusionError`] if primitive dictionary
     /// decoding or FastLanes code unpacking fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any slot index in `slot_indices` is out of bounds for
+    /// `self.accs` or if any selected row index is out of bounds for `seg`.
     pub(crate) fn update_direct_aggs(
         &mut self,
         aggs: &[AggKind],
@@ -245,23 +286,15 @@ impl DenseU32Table {
         selection: RowSelection<'_>,
         scratch: &mut WorkerScratch<'_>,
     ) -> DataFusionResult<Vec<usize>> {
-        let mut fallback_aggs = Vec::new();
-        let num_aggs = self.num_aggs;
-        let row_indices = selection.prefix_slice(slot_indices.len());
-        for (agg_idx, kind) in aggs.iter().enumerate() {
-            let handled = update_single_agg_direct(
-                &mut self.accs,
-                (num_aggs, agg_idx, kind),
-                seg,
-                slot_indices,
-                row_indices,
-                scratch,
-            )?;
-            if !handled {
-                fallback_aggs.push(agg_idx);
-            }
-        }
-        Ok(fallback_aggs)
+        update_direct_aggs_slice(
+            &mut self.accs,
+            self.num_aggs,
+            aggs,
+            seg,
+            slot_indices,
+            selection,
+            scratch,
+        )
     }
 
     /// Updates fallback aggregates `fallback_aggs` from an already-resolved
@@ -324,6 +357,79 @@ impl DenseU32Table {
     }
 }
 
+/// Accumulates all non-distinct aggregates in `aggs` for `slot_indices` into
+/// any row-major [`AccSlot`] slice `accs` (shared by [`DenseU32Table`] and
+/// [`WorkerKeyState`]'s bounded L2 hash table) directly from Vortex
+/// `Primitive`, `Dict`, and `Constant` columns where possible.
+///
+/// Returns the indices of any aggregates in `aggs` that require fallback via
+/// [`ResolvedSegment`].
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if primitive dictionary
+/// decoding or FastLanes code unpacking fails.
+///
+/// # Panics
+///
+/// Panics if any slot index `s` in `slot_indices` satisfies
+/// `(s as usize + 1) * num_aggs > accs.len()`, or if any selected row index in
+/// `selection` is out of bounds for `seg`.
+pub(crate) fn update_direct_aggs_slice(
+    accs: &mut [AccSlot],
+    num_aggs: usize,
+    aggs: &[AggKind],
+    seg: &DecodedSegment,
+    slot_indices: &[u32],
+    selection: RowSelection<'_>,
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<Vec<usize>> {
+    let mut fallback_aggs = Vec::new();
+    let row_indices = selection.prefix_slice(slot_indices.len());
+    for (agg_idx, kind) in aggs.iter().enumerate() {
+        let handled = update_single_agg_direct(
+            accs,
+            (num_aggs, agg_idx, kind),
+            seg,
+            slot_indices,
+            row_indices,
+            scratch,
+        )?;
+        if !handled {
+            fallback_aggs.push(agg_idx);
+        }
+    }
+    Ok(fallback_aggs)
+}
+
+/// Accumulates one non-null count run across `slot_indices`, folding
+/// consecutive identical slot indices in a register before writing once per run.
+///
+/// # Panics
+///
+/// Panics if any slot index `s` in `slot_indices` satisfies
+/// `(s as usize) * num_aggs + agg_idx >= accs.len()`.
+#[inline]
+fn update_count_runs(accs: &mut [AccSlot], num_aggs: usize, agg_idx: usize, slot_indices: &[u32]) {
+    let Some(&first_s) = slot_indices.first() else {
+        return;
+    };
+    let mut cur_s = first_s;
+    let mut run_len = 1u64;
+    for &s in &slot_indices[1..] {
+        if s == cur_s {
+            run_len += 1;
+        } else {
+            let idx = (cur_s as usize) * num_aggs + agg_idx;
+            accs[idx].lo = accs[idx].lo.wrapping_add(run_len);
+            cur_s = s;
+            run_len = 1;
+        }
+    }
+    let idx = (cur_s as usize) * num_aggs + agg_idx;
+    accs[idx].lo = accs[idx].lo.wrapping_add(run_len);
+}
+
 /// Attempts direct zero-copy columnar accumulation of one aggregate into `accs`,
 /// returning `Ok(true)` when handled directly or `Ok(false)` when caller should
 /// fall back to [`ResolvedSegment`].
@@ -332,6 +438,12 @@ impl DenseU32Table {
 ///
 /// Returns a [`datafusion::error::DataFusionError`] if primitive dictionary
 /// decoding or FastLanes code unpacking fails.
+///
+/// # Panics
+///
+/// Panics if any slot index `s` in `slot_indices` satisfies
+/// `(s as usize) * num_aggs + agg_idx >= accs.len()`, or if `proj_col` / row
+/// indices are out of bounds for `seg`.
 fn update_single_agg_direct(
     accs: &mut [AccSlot],
     agg_layout: (usize, usize, &AggKind),
@@ -343,10 +455,7 @@ fn update_single_agg_direct(
     let (num_aggs, agg_idx, kind) = agg_layout;
     match kind {
         AggKind::CountStar => {
-            for &s in slot_indices {
-                let idx = (s as usize) * num_aggs + agg_idx;
-                accs[idx].lo = accs[idx].lo.wrapping_add(1);
-            }
+            update_count_runs(accs, num_aggs, agg_idx, slot_indices);
             Ok(true)
         }
         AggKind::Count { proj_col, .. } => match &seg.columns[*proj_col] {
@@ -354,18 +463,12 @@ fn update_single_agg_direct(
             | VortexColumn::PackedPrimitive { validity, .. }
                 if validity.all_true() =>
             {
-                for &s in slot_indices {
-                    let idx = (s as usize) * num_aggs + agg_idx;
-                    accs[idx].lo = accs[idx].lo.wrapping_add(1);
-                }
+                update_count_runs(accs, num_aggs, agg_idx, slot_indices);
                 Ok(true)
             }
             VortexColumn::Constant { scalar, .. } => {
                 if !scalar.is_null() {
-                    for &s in slot_indices {
-                        let idx = (s as usize) * num_aggs + agg_idx;
-                        accs[idx].lo = accs[idx].lo.wrapping_add(1);
-                    }
+                    update_count_runs(accs, num_aggs, agg_idx, slot_indices);
                 }
                 Ok(true)
             }
@@ -484,25 +587,50 @@ fn update_single_agg_direct(
 }
 
 /// Applies `$update` to each `(acc_slot, raw_val)` over a non-null primitive
-/// slice `vals` for either dense (`0..slot_indices.len()`) or selected rows.
+/// slice `vals` for either dense (`0..slot_indices.len()`) or selected rows,
+/// caching the active [`AccSlot`] in registers across consecutive identical
+/// slot indices to avoid repeated memory traffic on sorted/clustered runs.
 macro_rules! apply_prim_slice {
     ($accs:expr, $num_aggs:expr, $agg_idx:expr, $slot_indices:expr, $row_indices:expr, $vals:expr, |$slot:ident, $val:ident| $body:block) => {
-        if let Some(rows) = $row_indices {
-            for (&s, &r) in $slot_indices.iter().zip(rows.iter()) {
-                let $slot = &mut $accs[(s as usize) * $num_aggs + $agg_idx];
-                let $val = $vals[r as usize];
-                $body
+        if let Some(&first_s) = $slot_indices.first() {
+            let mut cur_s = first_s;
+            let mut cur_idx = (cur_s as usize) * $num_aggs + $agg_idx;
+            let mut local_slot = $accs[cur_idx];
+            if let Some(rows) = $row_indices {
+                for (&s, &r) in $slot_indices.iter().zip(rows.iter()) {
+                    if s != cur_s {
+                        $accs[cur_idx] = local_slot;
+                        cur_s = s;
+                        cur_idx = (s as usize) * $num_aggs + $agg_idx;
+                        local_slot = $accs[cur_idx];
+                    }
+                    let $slot = &mut local_slot;
+                    let $val = $vals[r as usize];
+                    $body
+                }
+            } else {
+                for (&s, &$val) in $slot_indices.iter().zip($vals.iter()) {
+                    if s != cur_s {
+                        $accs[cur_idx] = local_slot;
+                        cur_s = s;
+                        cur_idx = (s as usize) * $num_aggs + $agg_idx;
+                        local_slot = $accs[cur_idx];
+                    }
+                    let $slot = &mut local_slot;
+                    $body
+                }
             }
-        } else {
-            for (&s, &$val) in $slot_indices.iter().zip($vals.iter()) {
-                let $slot = &mut $accs[(s as usize) * $num_aggs + $agg_idx];
-                $body
-            }
+            $accs[cur_idx] = local_slot;
         }
     };
 }
 
 /// Direct `SUM` accumulation over a non-null [`PrimitiveArray`] slice.
+///
+/// # Panics
+///
+/// Panics if any slot index in `rows.0` is out of bounds for `accs` or if any
+/// row index in `rows.1` (or `offset..offset + len`) is out of bounds for `prim`.
 fn update_sum_prim(
     accs: &mut [AccSlot],
     agg_pos: (usize, usize),
@@ -730,6 +858,11 @@ fn update_sum_prim(
 ///
 /// Returns a [`datafusion::error::DataFusionError`] if FastLanes dictionary
 /// code unpacking fails.
+///
+/// # Panics
+///
+/// Panics if any slot index in `slot_indices` is out of bounds for `accs` or if
+/// a decoded dictionary code is out of bounds for `dict_vals`.
 fn update_sum_dict(
     accs: &mut [AccSlot],
     agg_pos: (usize, usize),
@@ -751,24 +884,38 @@ fn update_sum_dict(
     let vals_all_valid = vals_validity.all_true();
     macro_rules! fold_sum_dict {
         ($dv:expr, $apply:expr) => {{
-            if codes_all_valid && vals_all_valid {
-                visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                    ($apply)(
-                        &mut accs[(slot_indices[r] as usize) * num_aggs + agg_idx],
-                        $dv[code],
-                    );
-                })?;
-            } else {
-                visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                    if (codes_all_valid || codes_validity.value(offset + r))
-                        && (vals_all_valid || vals_validity.value(code))
-                    {
-                        ($apply)(
-                            &mut accs[(slot_indices[r] as usize) * num_aggs + agg_idx],
-                            $dv[code],
-                        );
-                    }
-                })?;
+            if let Some(&first_s) = slot_indices.first() {
+                let mut cur_s = first_s;
+                let mut cur_idx = (cur_s as usize) * num_aggs + agg_idx;
+                let mut local_slot = accs[cur_idx];
+                if codes_all_valid && vals_all_valid {
+                    visit_dict_codes(codes, offset, count, ctx, |r, code| {
+                        let s = slot_indices[r];
+                        if s != cur_s {
+                            accs[cur_idx] = local_slot;
+                            cur_s = s;
+                            cur_idx = (s as usize) * num_aggs + agg_idx;
+                            local_slot = accs[cur_idx];
+                        }
+                        ($apply)(&mut local_slot, $dv[code]);
+                    })?;
+                } else {
+                    visit_dict_codes(codes, offset, count, ctx, |r, code| {
+                        if (codes_all_valid || codes_validity.value(offset + r))
+                            && (vals_all_valid || vals_validity.value(code))
+                        {
+                            let s = slot_indices[r];
+                            if s != cur_s {
+                                accs[cur_idx] = local_slot;
+                                cur_s = s;
+                                cur_idx = (s as usize) * num_aggs + agg_idx;
+                                local_slot = accs[cur_idx];
+                            }
+                            ($apply)(&mut local_slot, $dv[code]);
+                        }
+                    })?;
+                }
+                accs[cur_idx] = local_slot;
             }
             Ok(true)
         }};
@@ -822,6 +969,11 @@ fn update_sum_dict(
 }
 
 /// Direct `AVG` accumulation over a non-null [`PrimitiveArray`] slice.
+///
+/// # Panics
+///
+/// Panics if any slot index in `rows.0` is out of bounds for `accs` or if any
+/// row index in `rows.1` (or `offset..offset + len`) is out of bounds for `prim`.
 fn update_avg_prim(
     accs: &mut [AccSlot],
     agg_pos: (usize, usize),
@@ -1000,6 +1152,12 @@ fn update_avg_prim(
 ///
 /// Returns a [`datafusion::error::DataFusionError`] if FastLanes dictionary
 /// code unpacking fails.
+///
+/// # Panics
+///
+/// Panics if any slot index in `slot_indices` is out of bounds for `accs`, if
+/// any selected row index is out of bounds for `codes`, or if a decoded
+/// dictionary code is out of bounds for `dict_vals`.
 fn update_avg_dict(
     accs: &mut [AccSlot],
     agg_pos: (usize, usize),
@@ -1026,27 +1184,45 @@ fn update_avg_dict(
             ($dv:expr, $to_f64:expr) => {{
                 macro_rules! run_codes {
                     ($cs:expr, $as_usize:expr) => {{
-                        if codes_all_valid && vals_all_valid {
-                            for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
-                                let code = ($as_usize)($cs[offset + r as usize]);
-                                if let Some(f) = ($to_f64)($dv[code]) {
-                                    accs[(s as usize) * num_aggs + agg_idx].update_avg_f64(f);
+                        if let Some(&first_s) = slot_indices.first() {
+                            let mut cur_s = first_s;
+                            let mut cur_idx = (cur_s as usize) * num_aggs + agg_idx;
+                            let mut local_slot = accs[cur_idx];
+                            if codes_all_valid && vals_all_valid {
+                                for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
+                                    if s != cur_s {
+                                        accs[cur_idx] = local_slot;
+                                        cur_s = s;
+                                        cur_idx = (s as usize) * num_aggs + agg_idx;
+                                        local_slot = accs[cur_idx];
+                                    }
+                                    let code = ($as_usize)($cs[offset + r as usize]);
+                                    if let Some(f) = ($to_f64)($dv[code]) {
+                                        local_slot.update_avg_f64(f);
+                                    }
+                                }
+                            } else {
+                                for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
+                                    let row_idx = offset + r as usize;
+                                    if !codes_all_valid && !codes_validity.value(row_idx) {
+                                        continue;
+                                    }
+                                    let code = ($as_usize)($cs[row_idx]);
+                                    if !vals_all_valid && !vals_validity.value(code) {
+                                        continue;
+                                    }
+                                    if let Some(f) = ($to_f64)($dv[code]) {
+                                        if s != cur_s {
+                                            accs[cur_idx] = local_slot;
+                                            cur_s = s;
+                                            cur_idx = (s as usize) * num_aggs + agg_idx;
+                                            local_slot = accs[cur_idx];
+                                        }
+                                        local_slot.update_avg_f64(f);
+                                    }
                                 }
                             }
-                        } else {
-                            for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
-                                let row_idx = offset + r as usize;
-                                if !codes_all_valid && !codes_validity.value(row_idx) {
-                                    continue;
-                                }
-                                let code = ($as_usize)($cs[row_idx]);
-                                if !vals_all_valid && !vals_validity.value(code) {
-                                    continue;
-                                }
-                                if let Some(f) = ($to_f64)($dv[code]) {
-                                    accs[(s as usize) * num_aggs + agg_idx].update_avg_f64(f);
-                                }
-                            }
+                            accs[cur_idx] = local_slot;
                         }
                         Ok(true)
                     }};
@@ -1074,21 +1250,41 @@ fn update_avg_dict(
     let count = slot_indices.len();
     macro_rules! fold_dense {
         ($dv:expr, $to_f64:expr) => {{
-            if codes_all_valid && vals_all_valid {
-                visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                    if let Some(f) = ($to_f64)($dv[code]) {
-                        accs[(slot_indices[r] as usize) * num_aggs + agg_idx].update_avg_f64(f);
-                    }
-                })?;
-            } else {
-                visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                    if (codes_all_valid || codes_validity.value(offset + r))
-                        && (vals_all_valid || vals_validity.value(code))
-                        && let Some(f) = ($to_f64)($dv[code])
-                    {
-                        accs[(slot_indices[r] as usize) * num_aggs + agg_idx].update_avg_f64(f);
-                    }
-                })?;
+            if let Some(&first_s) = slot_indices.first() {
+                let mut cur_s = first_s;
+                let mut cur_idx = (cur_s as usize) * num_aggs + agg_idx;
+                let mut local_slot = accs[cur_idx];
+                if codes_all_valid && vals_all_valid {
+                    visit_dict_codes(codes, offset, count, ctx, |r, code| {
+                        let s = slot_indices[r];
+                        if s != cur_s {
+                            accs[cur_idx] = local_slot;
+                            cur_s = s;
+                            cur_idx = (s as usize) * num_aggs + agg_idx;
+                            local_slot = accs[cur_idx];
+                        }
+                        if let Some(f) = ($to_f64)($dv[code]) {
+                            local_slot.update_avg_f64(f);
+                        }
+                    })?;
+                } else {
+                    visit_dict_codes(codes, offset, count, ctx, |r, code| {
+                        if (codes_all_valid || codes_validity.value(offset + r))
+                            && (vals_all_valid || vals_validity.value(code))
+                            && let Some(f) = ($to_f64)($dv[code])
+                        {
+                            let s = slot_indices[r];
+                            if s != cur_s {
+                                accs[cur_idx] = local_slot;
+                                cur_s = s;
+                                cur_idx = (s as usize) * num_aggs + agg_idx;
+                                local_slot = accs[cur_idx];
+                            }
+                            local_slot.update_avg_f64(f);
+                        }
+                    })?;
+                }
+                accs[cur_idx] = local_slot;
             }
             Ok(true)
         }};
@@ -1107,6 +1303,11 @@ fn update_avg_dict(
 }
 
 /// Direct `MIN`/`MAX` accumulation over a non-null [`PrimitiveArray`] slice.
+///
+/// # Panics
+///
+/// Panics if any slot index in `rows.0` is out of bounds for `accs` or if any
+/// row index in `rows.1` (or `offset..offset + len`) is out of bounds for `prim`.
 fn update_minmax_prim(
     accs: &mut [AccSlot],
     agg_pos: (usize, usize),

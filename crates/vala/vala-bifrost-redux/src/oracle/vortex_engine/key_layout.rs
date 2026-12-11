@@ -35,8 +35,8 @@ use vortex::array::arrays::ConstantArray;
 use vortex::arrow::ExecuteArrowExt as _;
 
 use super::german_str::{
-    DictHandle, GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes,
-    mix_u64, mix_u128,
+    DictHandle, GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, fp128_opt_lo,
+    hash_opt_bytes, mix_u64, mix_u128,
 };
 use super::top_k::BorrowedSortVal;
 use super::vector::{
@@ -308,9 +308,14 @@ impl GroupKey for CompactFixed64StrKey {
 
     #[inline]
     fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
-        self.fixed == other.fixed
-            && self.str_hash == other.str_hash
-            && store.eq(self.str, other.str)
+        if self.fixed != other.fixed || self.str_hash != other.str_hash {
+            return false;
+        }
+        if self.str.is_fp128() && other.str.is_fp128() {
+            return self.str.fp128_hi() == other.str.fp128_hi()
+                && self.str.is_fp128_null() == other.str.is_fp128_null();
+        }
+        store.eq(self.str, other.str)
     }
 
     #[inline]
@@ -329,14 +334,14 @@ impl GroupKey for CompactFixed64StrKey {
         decoder: &mut StrOutputDecoder,
         arena: &mut StrArena,
         arena_id: u16,
-        hasher: &LocalByteHasher,
+        _hasher: &LocalByteHasher,
     ) -> DataFusionResult<(Self, u64, bool)> {
         if !self.str.is_compressed_ref() {
             return Ok((self, 0, false));
         }
         let (new_gs, new_str_hash) = decoder.with_decoded_bytes(store, self.str, |opt| {
             let gs = GermanStr::from_opt_bytes_in_arena(opt, arena).with_arena_id(arena_id);
-            let h = hash_opt_bytes(hasher, opt);
+            let h = fp128_opt_lo(opt);
             (gs, h)
         })?;
         let h = mix_u64(self.fixed) ^ new_str_hash.rotate_left(17);
@@ -361,7 +366,14 @@ impl GroupKey for (u128, HashedGermanStr) {
     }
     #[inline]
     fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
-        self.0 == other.0 && self.1.hash == other.1.hash && store.eq(self.1.str, other.1.str)
+        if self.0 != other.0 || self.1.hash != other.1.hash {
+            return false;
+        }
+        if self.1.str.is_fp128() && other.1.str.is_fp128() {
+            return self.1.str.fp128_hi() == other.1.str.fp128_hi()
+                && self.1.str.is_fp128_null() == other.1.str.is_fp128_null();
+        }
+        store.eq(self.1.str, other.1.str)
     }
     #[inline]
     fn tag_arena_id(self, worker_idx: u16) -> Self {
@@ -374,12 +386,22 @@ impl GroupKey for (u128, HashedGermanStr) {
         decoder: &mut StrOutputDecoder,
         arena: &mut StrArena,
         arena_id: u16,
-        hasher: &LocalByteHasher,
+        _hasher: &LocalByteHasher,
     ) -> DataFusionResult<(Self, u64, bool)> {
-        let (new_s, changed) =
-            redecode_hashed_german_str(self.1, store, decoder, arena, arena_id, hasher)?;
-        let h = mix_u128(self.0) ^ new_s.hash.rotate_left(17);
-        Ok(((self.0, new_s), h, changed))
+        if !self.1.str.is_compressed_ref() {
+            return Ok((self, 0, false));
+        }
+        let (new_gs, new_str_hash) = decoder.with_decoded_bytes(store, self.1.str, |opt| {
+            let gs = GermanStr::from_opt_bytes_in_arena(opt, arena).with_arena_id(arena_id);
+            let h = fp128_opt_lo(opt);
+            (gs, h)
+        })?;
+        let h = mix_u128(self.0) ^ new_str_hash.rotate_left(17);
+        Ok((
+            (self.0, HashedGermanStr::new(new_gs, new_str_hash)),
+            h,
+            true,
+        ))
     }
 }
 

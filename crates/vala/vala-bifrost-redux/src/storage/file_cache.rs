@@ -493,10 +493,13 @@ impl NullableFlatDict {
 /// Compact per-code 128-bit fingerprint table built directly from front-coded
 /// dictionary bytes without materializing an expanded string payload image.
 ///
-/// Stores exactly 16 bytes per entry (`[lo, hi]` 128-bit keyed BLAKE3
-/// fingerprint, `[0, 0]` for NULL entries) plus an optional 1-bit-per-entry
-/// validity mask. Callers needing a 64-bit hash read `fp[0]` via
-/// [`Self::hash64`] without allocating a separate 8-byte-per-code hash array.
+/// Stores exactly 16 bytes per entry (`[lo, hi]` where `lo` is the canonical
+/// 64-bit `LocalByteHasher(BYTE_HASHER_SEED)` partition hash matching
+/// [`FlatDict::compute_entry_hashes`] / [`NullableFlatDict::compute_entry_hashes`]
+/// and `hi` is an independent 64-bit secondary fingerprint; `[0, 0]` for NULL
+/// entries) plus an optional 1-bit-per-entry validity mask. Callers needing a
+/// 64-bit partition hash read `fp[0]` via [`Self::hash64`] without allocating a
+/// separate 8-byte-per-code hash array.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictFingerprintTable {
     /// Per-code 128-bit fingerprints (`[lo, hi]`, 16 bytes/code).

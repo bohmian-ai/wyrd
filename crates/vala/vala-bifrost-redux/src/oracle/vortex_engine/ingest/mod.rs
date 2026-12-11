@@ -33,7 +33,7 @@ use super::agg_state::{
 };
 use super::german_str::{
     BorrowedDict, GermanStr, HashedGermanStr, STR_NULL_HASH, StrArena, StrOutputDecoder, StrStore,
-    hash_opt_bytes, mix_u64, mix_u128,
+    fp128_opt_lo, hash_opt_bytes, mix_u64, mix_u128,
 };
 use super::key_layout::{
     CompactFixed64StrKey, FixedKeySchema, FixedPlusStrSchema, GroupKey, KeyLayout,
@@ -1222,12 +1222,13 @@ impl WorkerState {
                     }
                     bufs.str_keys.clear();
                     bufs.str_keys.reserve(seg.len);
-                    if let Some(retained) = extract_retained_flat_dict_any(values)
-                        && let Some(entry_hashes) = retained.entry_hashes()
-                    {
-                        let (dict_slot, _) = scratch
+                    if let Some(retained) = extract_retained_flat_dict_any(values) {
+                        let (dict_slot, decoded) = scratch
                             .shared_dicts
                             .get_or_decode_varbinview(values, scratch.ctx)?;
+                        let entry_fps = scratch
+                            .shared_dicts
+                            .entry_fp128_for_decoded(dict_slot, &decoded)?;
                         if (dict_slot as usize) >= scratch.local_dicts.len() {
                             *scratch.local_dicts = scratch.shared_dicts.snapshot();
                         }
@@ -1236,11 +1237,16 @@ impl WorkerState {
                                 let c32 = u32::try_from(code).expect("dict code fits in u32");
                                 match retained.get_bytes(c32) {
                                     Some(b"") => bufs.str_keys.push((GermanStr::EMPTY, 0)),
-                                    Some(bytes) => bufs.str_keys.push((
-                                        GermanStr::from_dict_entry(bytes, dict_slot, c32),
-                                        entry_hashes[code],
-                                    )),
-                                    None => bufs.str_keys.push((GermanStr::NULL, STR_NULL_HASH)),
+                                    Some(_) => {
+                                        let [fp_lo, fp_hi] = entry_fps[code];
+                                        bufs.str_keys.push((
+                                            GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi),
+                                            fp_lo,
+                                        ));
+                                    }
+                                    None => {
+                                        bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
+                                    }
                                 }
                             })?;
                         } else {
@@ -1249,53 +1255,165 @@ impl WorkerState {
                                     let c32 = u32::try_from(code).expect("dict code fits in u32");
                                     match retained.get_bytes(c32) {
                                         Some(b"") => bufs.str_keys.push((GermanStr::EMPTY, 0)),
-                                        Some(bytes) => bufs.str_keys.push((
-                                            GermanStr::from_dict_entry(bytes, dict_slot, c32),
-                                            entry_hashes[code],
-                                        )),
+                                        Some(_) => {
+                                            let [fp_lo, fp_hi] = entry_fps[code];
+                                            bufs.str_keys.push((
+                                                GermanStr::from_fp128_dict_entry(
+                                                    dict_slot, c32, fp_hi,
+                                                ),
+                                                fp_lo,
+                                            ));
+                                        }
                                         None => {
-                                            bufs.str_keys.push((GermanStr::NULL, STR_NULL_HASH));
+                                            bufs.str_keys
+                                                .push((GermanStr::FP128_NULL, STR_NULL_HASH));
                                         }
                                     }
                                 } else {
-                                    bufs.str_keys.push((GermanStr::NULL, STR_NULL_HASH));
+                                    bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
                                 }
                             })?;
                         }
                     } else {
-                        let (cached, ctx, hasher) = scratch.get_or_decode_str_with_ctx(values)?;
-                        let null_hash = hash_opt_bytes(hasher, None);
-                        let fast_empty = cached.fast_empty_str_code();
-                        if codes_validity.all_true() {
-                            if let Some(empty_code) = fast_empty {
-                                visit_dict_codes(codes, off, seg.len, ctx, |_, code| {
-                                    if code == empty_code {
-                                        bufs.str_keys.push((GermanStr::EMPTY, 0));
-                                    } else {
-                                        bufs.str_keys.push(cached.resolve(code, hasher));
-                                    }
-                                })?;
+                        let (cached, was_hit) = scratch.dict_cache.get_or_decode_str(
+                            values,
+                            scratch.shared_dicts,
+                            scratch.ctx,
+                        )?;
+                        if !was_hit || (cached.dict_slot as usize) >= scratch.local_dicts.len() {
+                            *scratch.local_dicts = scratch.shared_dicts.snapshot();
+                        }
+                        if let BorrowedDict::Decoded(ref decoded) = cached.dict {
+                            let dict_slot = cached.dict_slot;
+                            let entry_fps = scratch
+                                .shared_dicts
+                                .entry_fp128_for_decoded(dict_slot, decoded)?;
+                            let fast_empty = cached.fast_empty_str_code();
+                            let dict_validity = &cached.validity;
+                            let dict_all_valid = dict_validity.all_true();
+                            if codes_validity.all_true() {
+                                if let Some(empty_code) = fast_empty {
+                                    visit_dict_codes(
+                                        codes,
+                                        off,
+                                        seg.len,
+                                        scratch.ctx,
+                                        |_, code| {
+                                            if code == empty_code {
+                                                bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                            } else if dict_all_valid || dict_validity.value(code) {
+                                                let c32 = u32::try_from(code)
+                                                    .expect("dict code fits in u32");
+                                                let [fp_lo, fp_hi] = entry_fps[code];
+                                                bufs.str_keys.push((
+                                                    GermanStr::from_fp128_dict_entry(
+                                                        dict_slot, c32, fp_hi,
+                                                    ),
+                                                    fp_lo,
+                                                ));
+                                            } else {
+                                                bufs.str_keys
+                                                    .push((GermanStr::FP128_NULL, STR_NULL_HASH));
+                                            }
+                                        },
+                                    )?;
+                                } else {
+                                    visit_dict_codes(
+                                        codes,
+                                        off,
+                                        seg.len,
+                                        scratch.ctx,
+                                        |_, code| {
+                                            if cached.is_empty_str_code(code) {
+                                                bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                            } else if dict_all_valid || dict_validity.value(code) {
+                                                let c32 = u32::try_from(code)
+                                                    .expect("dict code fits in u32");
+                                                let [fp_lo, fp_hi] = entry_fps[code];
+                                                bufs.str_keys.push((
+                                                    GermanStr::from_fp128_dict_entry(
+                                                        dict_slot, c32, fp_hi,
+                                                    ),
+                                                    fp_lo,
+                                                ));
+                                            } else {
+                                                bufs.str_keys
+                                                    .push((GermanStr::FP128_NULL, STR_NULL_HASH));
+                                            }
+                                        },
+                                    )?;
+                                }
                             } else {
-                                visit_dict_codes(codes, off, seg.len, ctx, |_, code| {
-                                    if cached.is_empty_str_code(code) {
-                                        bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
+                                    if codes_validity.value(off + r) {
+                                        if cached.is_empty_str_code(code) {
+                                            bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                        } else if dict_all_valid || dict_validity.value(code) {
+                                            let c32 =
+                                                u32::try_from(code).expect("dict code fits in u32");
+                                            let [fp_lo, fp_hi] = entry_fps[code];
+                                            bufs.str_keys.push((
+                                                GermanStr::from_fp128_dict_entry(
+                                                    dict_slot, c32, fp_hi,
+                                                ),
+                                                fp_lo,
+                                            ));
+                                        } else {
+                                            bufs.str_keys
+                                                .push((GermanStr::FP128_NULL, STR_NULL_HASH));
+                                        }
                                     } else {
-                                        bufs.str_keys.push(cached.resolve(code, hasher));
+                                        bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
                                     }
                                 })?;
                             }
                         } else {
-                            visit_dict_codes(codes, off, seg.len, ctx, |r, code| {
-                                if codes_validity.value(off + r) {
-                                    if cached.is_empty_str_code(code) {
-                                        bufs.str_keys.push((GermanStr::EMPTY, 0));
-                                    } else {
-                                        bufs.str_keys.push(cached.resolve(code, hasher));
-                                    }
+                            let hasher = scratch.hasher;
+                            let null_hash = hash_opt_bytes(hasher, None);
+                            let fast_empty = cached.fast_empty_str_code();
+                            if codes_validity.all_true() {
+                                if let Some(empty_code) = fast_empty {
+                                    visit_dict_codes(
+                                        codes,
+                                        off,
+                                        seg.len,
+                                        scratch.ctx,
+                                        |_, code| {
+                                            if code == empty_code {
+                                                bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                            } else {
+                                                bufs.str_keys.push(cached.resolve(code, hasher));
+                                            }
+                                        },
+                                    )?;
                                 } else {
-                                    bufs.str_keys.push((GermanStr::NULL, null_hash));
+                                    visit_dict_codes(
+                                        codes,
+                                        off,
+                                        seg.len,
+                                        scratch.ctx,
+                                        |_, code| {
+                                            if cached.is_empty_str_code(code) {
+                                                bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                            } else {
+                                                bufs.str_keys.push(cached.resolve(code, hasher));
+                                            }
+                                        },
+                                    )?;
                                 }
-                            })?;
+                            } else {
+                                visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
+                                    if codes_validity.value(off + r) {
+                                        if cached.is_empty_str_code(code) {
+                                            bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                        } else {
+                                            bufs.str_keys.push(cached.resolve(code, hasher));
+                                        }
+                                    } else {
+                                        bufs.str_keys.push((GermanStr::NULL, null_hash));
+                                    }
+                                })?;
+                            }
                         }
                     }
                     bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
@@ -1307,6 +1425,17 @@ impl WorkerState {
                     scratch,
                     &mut bufs.str_keys,
                 )?;
+                // Align non-dictionary `FixedPlusStr` hashes with `Fp128`'s `fp_lo`
+                // so mixed Dict + non-Dict stripes route identical strings to the
+                // exact same partition and merge bucket.
+                {
+                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                    for (gs, sh) in &mut bufs.str_keys {
+                        if !gs.is_empty_non_null() {
+                            *sh = store.with_bytes(*gs, fp128_opt_lo);
+                        }
+                    }
+                }
                 bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
                 if count_only {
                     match &mut fps.lane {
@@ -2485,17 +2614,9 @@ fn ingest_fixed_plus_str_dict_count_only<W: FixedPlusStrWord>(
     scratch: &mut WorkerScratch<'_>,
     fixed_keys: &[W],
 ) -> DataFusionResult<()> {
-    if let Some(retained) = extract_retained_flat_dict_any(dict.values)
-        && let Some(entry_hashes) = retained.entry_hashes()
-    {
+    if let Some(retained) = extract_retained_flat_dict_any(dict.values) {
         return ingest_fixed_plus_str_flat_dict_count_only(
-            main,
-            es,
-            dict,
-            (&retained, entry_hashes),
-            aggs,
-            scratch,
-            fixed_keys,
+            main, es, dict, &retained, aggs, scratch, fixed_keys,
         );
     }
     let (cached, was_hit) =
@@ -2504,6 +2625,174 @@ fn ingest_fixed_plus_str_dict_count_only<W: FixedPlusStrWord>(
             .get_or_decode_str(dict.values, scratch.shared_dicts, scratch.ctx)?;
     if !was_hit || (cached.dict_slot as usize) >= scratch.local_dicts.len() {
         *scratch.local_dicts = scratch.shared_dicts.snapshot();
+    }
+    if let BorrowedDict::Decoded(ref decoded) = cached.dict {
+        let dict_slot = cached.dict_slot;
+        let entry_fps = scratch
+            .shared_dicts
+            .entry_fp128_for_decoded(dict_slot, decoded)?;
+        let local_dicts: &[BorrowedDict] = scratch.local_dicts.as_slice();
+        let arena: &StrArena = scratch.arena;
+        let fast_empty = cached.fast_empty_str_code();
+        let dict_validity = &cached.validity;
+        let dict_all_valid = dict_validity.all_true();
+        let off = dict.offset;
+
+        let resolve_fp128 = |code: usize| -> (GermanStr, u64) {
+            if dict_all_valid || dict_validity.value(code) {
+                let c32 = u32::try_from(code).expect("dict code fits in u32");
+                let [fp_lo, fp_hi] = entry_fps[code];
+                (
+                    GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi),
+                    fp_lo,
+                )
+            } else {
+                (GermanStr::FP128_NULL, STR_NULL_HASH)
+            }
+        };
+
+        if main.is_scattered() && es.is_scattered() {
+            let store = StrStore::single(local_dicts, arena.as_slice());
+            let mut main_stage = IngestSwwcRunStage::<W::MainKey>::new();
+            let mut es_stage = IngestSwwcRunStage::<W>::new();
+            let mut main_prev: Option<(W::MainKey, u64)> = None;
+            let mut main_run: u16 = 0;
+            let mut es_prev: Option<W> = None;
+            let mut es_run: u16 = 0;
+
+            let mut push_es = |ek: W| {
+                if es_prev == Some(ek) && es_run < u16::MAX {
+                    es_run += 1;
+                } else {
+                    if let Some(prev_ek) = es_prev {
+                        es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
+                    }
+                    es_prev = Some(ek);
+                    es_run = 1;
+                }
+            };
+            let mut push_main = |fixed: W, gs: GermanStr, sh: u64| {
+                let key = fixed.make_main_key(gs, sh);
+                if let Some((prev_k, _)) = main_prev
+                    && prev_k.eq_key(key, &store)
+                    && main_run < u16::MAX
+                {
+                    main_run += 1;
+                } else {
+                    if let Some((prev_k, prev_h)) = main_prev {
+                        main_stage.push_run(prev_k, prev_h, main_run, main);
+                    }
+                    main_prev = Some((key, fixed.hash_main(sh)));
+                    main_run = 1;
+                }
+            };
+
+            if dict.codes_validity.all_true() {
+                if let Some(empty_code) = fast_empty {
+                    visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                        let fixed = fixed_keys[r];
+                        if code == empty_code {
+                            push_es(fixed);
+                        } else {
+                            let (gs, sh) = resolve_fp128(code);
+                            push_main(fixed, gs, sh);
+                        }
+                    })?;
+                } else {
+                    visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                        let fixed = fixed_keys[r];
+                        if cached.is_empty_str_code(code) {
+                            push_es(fixed);
+                        } else {
+                            let (gs, sh) = resolve_fp128(code);
+                            push_main(fixed, gs, sh);
+                        }
+                    })?;
+                }
+            } else {
+                visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                    let fixed = fixed_keys[r];
+                    if dict.codes_validity.value(off + r) {
+                        if cached.is_empty_str_code(code) {
+                            push_es(fixed);
+                        } else {
+                            let (gs, sh) = resolve_fp128(code);
+                            push_main(fixed, gs, sh);
+                        }
+                    } else {
+                        push_main(fixed, GermanStr::FP128_NULL, STR_NULL_HASH);
+                    }
+                })?;
+            }
+            if let Some((prev_k, prev_h)) = main_prev {
+                main_stage.push_run(prev_k, prev_h, main_run, main);
+            }
+            if let Some(prev_ek) = es_prev {
+                es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
+            }
+            main_stage.flush(main);
+            es_stage.flush(es);
+        } else if dict.codes_validity.all_true() {
+            if let Some(empty_code) = fast_empty {
+                visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                    let fixed = fixed_keys[r];
+                    if code == empty_code {
+                        es.ingest_count_only_row(
+                            fixed,
+                            fixed.hash_fixed(),
+                            aggs,
+                            local_dicts,
+                            arena,
+                        );
+                    } else {
+                        let (gs, sh) = resolve_fp128(code);
+                        let (key, h) = fixed.make_main_key_and_hash(gs, sh);
+                        main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
+                    }
+                })?;
+            } else {
+                visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                    let fixed = fixed_keys[r];
+                    if cached.is_empty_str_code(code) {
+                        es.ingest_count_only_row(
+                            fixed,
+                            fixed.hash_fixed(),
+                            aggs,
+                            local_dicts,
+                            arena,
+                        );
+                    } else {
+                        let (gs, sh) = resolve_fp128(code);
+                        let (key, h) = fixed.make_main_key_and_hash(gs, sh);
+                        main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
+                    }
+                })?;
+            }
+        } else {
+            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                let fixed = fixed_keys[r];
+                if dict.codes_validity.value(off + r) {
+                    if cached.is_empty_str_code(code) {
+                        es.ingest_count_only_row(
+                            fixed,
+                            fixed.hash_fixed(),
+                            aggs,
+                            local_dicts,
+                            arena,
+                        );
+                    } else {
+                        let (gs, sh) = resolve_fp128(code);
+                        let (key, h) = fixed.make_main_key_and_hash(gs, sh);
+                        main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
+                    }
+                } else {
+                    let (key, h) =
+                        fixed.make_main_key_and_hash(GermanStr::FP128_NULL, STR_NULL_HASH);
+                    main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
+                }
+            })?;
+        }
+        return Ok(());
     }
     let local_dicts: &[BorrowedDict] = scratch.local_dicts.as_slice();
     let arena: &StrArena = scratch.arena;
@@ -2638,35 +2927,38 @@ fn ingest_fixed_plus_str_dict_count_only<W: FixedPlusStrWord>(
 
 /// Fused single-pass `FixedPlusStr` `COUNT(*)` ingestion directly over a
 /// cache-resident [`crate::storage::file_cache::RetainedFlatDict`] (all-valid
-/// or nullable), maintaining independent destination-stream RLE state for `main`
-/// (non-empty/NULL strings) and `es` (empty strings) while caching the last
-/// resolved dictionary entry + precomputed hash in registers so repeated codes
-/// skip dictionary lookup, `GermanStr` construction, and hashing.
+/// or nullable), keying non-empty entries by their cached per-dictionary
+/// 128-bit `Fp128` (`[lo, hi]`, `exact: true`) and maintaining independent
+/// destination-stream RLE state for `main` (non-empty/NULL strings) and `es`
+/// (empty strings) while caching the last resolved dictionary code in registers.
 ///
 /// # Errors
 ///
 /// Returns a [`datafusion::error::DataFusionError`] if registering the
-/// dictionary or unpacking FastLanes codes fails.
+/// dictionary, reserving the per-dictionary `Fp128` buffer, or unpacking
+/// FastLanes codes fails.
 ///
 /// # Panics
 ///
-/// Panics if a decoded dictionary code exceeds `u32::MAX` or `entry_hashes`
+/// Panics if a decoded dictionary code exceeds `u32::MAX` or `entry_fps`
 /// bounds, or if `fixed_keys.len() < dict.len`.
 fn ingest_fixed_plus_str_flat_dict_count_only<W: FixedPlusStrWord>(
     main: &mut WorkerKeyState<W::MainKey>,
     es: &mut WorkerKeyState<W>,
     dict: DictSlice<'_>,
-    flat_dict: (&crate::storage::file_cache::RetainedFlatDict, &[u64]),
+    retained: &crate::storage::file_cache::RetainedFlatDict,
     aggs: &[AggKind],
     scratch: &mut WorkerScratch<'_>,
     fixed_keys: &[W],
 ) -> DataFusionResult<()> {
     const NULL_CODE_SENTINEL: u64 = u64::MAX;
 
-    let (retained, entry_hashes) = flat_dict;
-    let (dict_slot, _) = scratch
+    let (dict_slot, decoded) = scratch
         .shared_dicts
         .get_or_decode_varbinview(dict.values, scratch.ctx)?;
+    let entry_fps = scratch
+        .shared_dicts
+        .entry_fp128_for_decoded(dict_slot, &decoded)?;
     if (dict_slot as usize) >= scratch.local_dicts.len() {
         *scratch.local_dicts = scratch.shared_dicts.snapshot();
     }
@@ -2677,7 +2969,7 @@ fn ingest_fixed_plus_str_flat_dict_count_only<W: FixedPlusStrWord>(
 
     let mut cached_code: u64 = NULL_CODE_SENTINEL;
     let mut cached_is_empty = false;
-    let mut cached_gs = GermanStr::NULL;
+    let mut cached_gs = GermanStr::FP128_NULL;
     let mut cached_sh = STR_NULL_HASH;
 
     macro_rules! resolve_dict_code {
@@ -2689,14 +2981,15 @@ fn ingest_fixed_plus_str_flat_dict_count_only<W: FixedPlusStrWord>(
                     Some(b"") => {
                         cached_is_empty = true;
                     }
-                    Some(bytes) => {
+                    Some(_) => {
                         cached_is_empty = false;
-                        cached_gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
-                        cached_sh = entry_hashes[$code];
+                        let [fp_lo, fp_hi] = entry_fps[$code];
+                        cached_gs = GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi);
+                        cached_sh = fp_lo;
                     }
                     None => {
                         cached_is_empty = false;
-                        cached_gs = GermanStr::NULL;
+                        cached_gs = GermanStr::FP128_NULL;
                         cached_sh = STR_NULL_HASH;
                     }
                 }
@@ -2761,7 +3054,7 @@ fn ingest_fixed_plus_str_flat_dict_count_only<W: FixedPlusStrWord>(
                         push_main(fixed, cached_gs, cached_sh);
                     }
                 } else {
-                    push_main(fixed, GermanStr::NULL, STR_NULL_HASH);
+                    push_main(fixed, GermanStr::FP128_NULL, STR_NULL_HASH);
                 }
             })?;
         }
@@ -2833,7 +3126,7 @@ fn ingest_fixed_plus_str_flat_dict_count_only<W: FixedPlusStrWord>(
                         push_main(fixed, cached_gs, cached_sh);
                     }
                 } else {
-                    push_main(fixed, GermanStr::NULL, STR_NULL_HASH);
+                    push_main(fixed, GermanStr::FP128_NULL, STR_NULL_HASH);
                 }
             })?;
         }

@@ -30,9 +30,9 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures_util::StreamExt as _;
-use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt as _};
 use tokio::sync::{Notify, RwLock, watch};
 use url::Url;
 use vortex::array::IntoArray as _;
@@ -47,6 +47,11 @@ use super::{
     FusedDictGroupExec, FusedDistinctRidersExec, FusedScalarAggregateExec, FusedTwoPassTopKExec,
     FusedUnorderedLimitExec, VortexTopKScanExec,
 };
+use crate::oracle::profile::{
+    FULL_STRING_FALLBACK_ROWS_METRIC, GENERIC_DECODE_SPANS_METRIC, QueryProfile,
+    enable_work_diagnostics_for_test,
+};
+use crate::oracle::vortex_engine::VortexAggregateExec;
 
 /// Object-store URL authority shared by the contract fixture and execution
 /// contexts.
@@ -744,4 +749,449 @@ async fn fused_operator_contract_worker_scoped_zero_alloc_hot_loop() {
         tested_ops, 4,
         "expected FusedScalarAggregateExec, FusedDistinctRidersExec, VortexTopKScanExec, and FusedUnorderedLimitExec to run worker-scoped zero-alloc hot-loop proof"
     );
+}
+
+/// Returns `true` if `plan` or any descendant publishes a metric named `metric_name`.
+fn plan_publishes_metric(plan: &dyn ExecutionPlan, metric_name: &str) -> bool {
+    if let Some(metrics) = plan.metrics()
+        && metrics.iter().any(|m| m.value().name() == metric_name)
+    {
+        return true;
+    }
+    plan.children()
+        .iter()
+        .any(|child| plan_publishes_metric(child.as_ref(), metric_name))
+}
+
+/// Parametric contract proof (e): deterministic substrate work-budget gate
+/// across representative multi-file Vortex query families.
+///
+/// Executes real queries covering fixed-key aggregation, mixed-key
+/// (`FixedPlusStr`) aggregation, dictionary/CASE aggregation, grouped and
+/// global `COUNT(DISTINCT)`, scalar aggregation (unfiltered and selective),
+/// filtered/ordered Top-K, and unordered grouped `LIMIT`, folds each executed
+/// physical plan into [`QueryProfile`], and enforces exact fixture-derived
+/// substrate work, producer-presence, and memory budgets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_operator_contract_work_budgets() {
+    use std::ops::RangeInclusive;
+
+    struct WorkBudgetCase {
+        name: &'static str,
+        sql: &'static str,
+        expect_op: OperatorExtractor,
+        expected_out_rows: usize,
+        files_opened: RangeInclusive<u64>,
+        scans_built: RangeInclusive<u64>,
+        segments_scanned: RangeInclusive<u64>,
+        bytes_read: RangeInclusive<u64>,
+        hashes_computed: RangeInclusive<u64>,
+        dict_slices: RangeInclusive<u64>,
+        require_full_string_fallback_producer: bool,
+        topk_payload_rows: Option<RangeInclusive<u64>>,
+        peak_reserved_ceiling: usize,
+    }
+
+    let _iso = ZERO_ALLOC_ISOLATION.read().await;
+    let _work_diag = enable_work_diagnostics_for_test().await;
+    let fixture = ContractFixture::build().await;
+
+    let mut total_fixture_bytes = 0_u64;
+    for file_idx in 0..FIXTURE_FILES {
+        let meta = fixture
+            .raw_store
+            .head(&ObjectPath::from(format!("parts/part-{file_idx}.vortex")))
+            .await
+            .expect("head fixture vortex file");
+        total_fixture_bytes = total_fixture_bytes.saturating_add(meta.size);
+    }
+    assert!(
+        total_fixture_bytes > 0,
+        "fixture must have non-zero encoded byte size"
+    );
+
+    let total_rows = u64::try_from(FIXTURE_FILES * ROWS_PER_FILE).expect("fits u64");
+    let num_files = u64::try_from(FIXTURE_FILES).expect("fits u64");
+
+    let cases = [
+        WorkBudgetCase {
+            name: "fixed_key_agg",
+            sql: "SELECT user_id, COUNT(*), SUM(val) FROM t GROUP BY user_id",
+            expect_op: find_operator::<VortexAggregateExec>,
+            expected_out_rows: 64,
+            files_opened: num_files..=num_files,
+            scans_built: num_files..=num_files,
+            segments_scanned: num_files..=num_files,
+            bytes_read: total_fixture_bytes..=total_fixture_bytes,
+            hashes_computed: total_rows..=total_rows,
+            dict_slices: 0..=0,
+            require_full_string_fallback_producer: false,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 1024 * 1024,
+        },
+        WorkBudgetCase {
+            name: "mixed_key_agg",
+            sql: "SELECT user_id, grp, COUNT(*), SUM(val) FROM t GROUP BY user_id, grp",
+            expect_op: find_operator::<VortexAggregateExec>,
+            expected_out_rows: 64,
+            files_opened: num_files..=num_files,
+            scans_built: num_files..=num_files,
+            segments_scanned: num_files..=num_files,
+            bytes_read: total_fixture_bytes..=total_fixture_bytes,
+            hashes_computed: total_rows..=total_rows,
+            dict_slices: num_files..=num_files,
+            require_full_string_fallback_producer: true,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 1536 * 1024,
+        },
+        WorkBudgetCase {
+            name: "dict_group_agg",
+            sql: "SELECT grp, COUNT(*) FROM t GROUP BY grp",
+            expect_op: find_operator::<FusedDictGroupExec>,
+            expected_out_rows: 16,
+            files_opened: num_files..=num_files,
+            scans_built: num_files..=num_files,
+            segments_scanned: num_files..=num_files,
+            bytes_read: total_fixture_bytes..=total_fixture_bytes,
+            hashes_computed: 0..=0,
+            dict_slices: 0..=num_files,
+            require_full_string_fallback_producer: true,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 512 * 1024,
+        },
+        WorkBudgetCase {
+            name: "dict_vortex_agg",
+            sql: "SELECT grp, COUNT(*), SUM(val) FROM t GROUP BY grp",
+            expect_op: find_operator::<VortexAggregateExec>,
+            expected_out_rows: 16,
+            files_opened: num_files..=num_files,
+            scans_built: num_files..=num_files,
+            segments_scanned: num_files..=num_files,
+            bytes_read: total_fixture_bytes..=total_fixture_bytes,
+            hashes_computed: total_rows..=total_rows,
+            dict_slices: num_files..=num_files,
+            require_full_string_fallback_producer: true,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 1024 * 1024,
+        },
+        WorkBudgetCase {
+            name: "dict_case_agg",
+            sql: "SELECT CASE WHEN val > 50 THEN grp ELSE 'other' END AS k, COUNT(*) FROM t GROUP BY k",
+            expect_op: find_operator::<VortexAggregateExec>,
+            expected_out_rows: 17,
+            files_opened: num_files..=num_files,
+            scans_built: num_files..=num_files,
+            segments_scanned: num_files..=num_files,
+            bytes_read: total_fixture_bytes..=total_fixture_bytes,
+            hashes_computed: total_rows..=total_rows,
+            dict_slices: 0..=num_files,
+            require_full_string_fallback_producer: true,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 1024 * 1024,
+        },
+        WorkBudgetCase {
+            name: "grouped_distinct",
+            sql: "SELECT grp, COUNT(DISTINCT user_id), SUM(val) FROM t GROUP BY grp",
+            expect_op: find_operator::<FusedDistinctRidersExec>,
+            expected_out_rows: 16,
+            files_opened: num_files..=num_files,
+            scans_built: num_files..=num_files,
+            segments_scanned: num_files..=num_files,
+            bytes_read: total_fixture_bytes..=total_fixture_bytes,
+            // 1 non-dict string interner hash/row + 1 primitive distinct-value hash/row.
+            hashes_computed: (total_rows * 2)..=(total_rows * 2),
+            dict_slices: 0..=num_files,
+            require_full_string_fallback_producer: true,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 28 * 1024 * 1024,
+        },
+        WorkBudgetCase {
+            name: "global_distinct_dict",
+            sql: "SELECT COUNT(DISTINCT url) FROM t",
+            expect_op: find_operator::<FusedDistinctRidersExec>,
+            expected_out_rows: 1,
+            files_opened: num_files..=num_files,
+            scans_built: num_files..=num_files,
+            segments_scanned: num_files..=num_files,
+            bytes_read: total_fixture_bytes..=total_fixture_bytes,
+            // Full-dict domain hashes only the 128 unique URLs per file (512 total << 8,192).
+            hashes_computed: 512..=512,
+            dict_slices: num_files..=num_files,
+            require_full_string_fallback_producer: true,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 42 * 1024 * 1024,
+        },
+        WorkBudgetCase {
+            name: "global_distinct_prim",
+            sql: "SELECT COUNT(DISTINCT user_id) FROM t",
+            expect_op: find_operator::<FusedDistinctRidersExec>,
+            expected_out_rows: 1,
+            files_opened: num_files..=num_files,
+            scans_built: num_files..=num_files,
+            segments_scanned: num_files..=num_files,
+            bytes_read: total_fixture_bytes..=total_fixture_bytes,
+            hashes_computed: total_rows..=total_rows,
+            dict_slices: 0..=0,
+            require_full_string_fallback_producer: false,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 18 * 1024 * 1024,
+        },
+        WorkBudgetCase {
+            name: "scalar_agg_unfiltered",
+            sql: "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM t WHERE val IS NULL OR val <> 999999",
+            expect_op: find_operator::<FusedScalarAggregateExec>,
+            expected_out_rows: 1,
+            files_opened: num_files..=num_files,
+            scans_built: num_files..=num_files,
+            segments_scanned: num_files..=num_files,
+            bytes_read: total_fixture_bytes..=total_fixture_bytes,
+            hashes_computed: 0..=0,
+            dict_slices: 0..=0,
+            require_full_string_fallback_producer: false,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 512 * 1024,
+        },
+        WorkBudgetCase {
+            name: "scalar_agg_selective",
+            sql: "SELECT COUNT(*), SUM(val) FROM t WHERE event_time >= 1700006144",
+            expect_op: find_operator::<FusedScalarAggregateExec>,
+            expected_out_rows: 1,
+            files_opened: 1..=num_files,
+            scans_built: 1..=num_files,
+            // Only file 3 matches `event_time >= 1700006144`; files 0..2 are pruned.
+            segments_scanned: 1..=1,
+            bytes_read: 1..=total_fixture_bytes,
+            hashes_computed: 0..=0,
+            dict_slices: 0..=0,
+            require_full_string_fallback_producer: false,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 512 * 1024,
+        },
+        WorkBudgetCase {
+            name: "filtered_topk",
+            sql: "SELECT event_time, payload_a, payload_b FROM t WHERE event_time >= 1700004096 ORDER BY event_time ASC LIMIT 8",
+            expect_op: find_operator::<VortexTopKScanExec>,
+            expected_out_rows: 8,
+            // Phase 1 opens up to 4 files (only 2 survive filter) + Phase 2 gathers 1 winning file.
+            files_opened: 3..=6,
+            scans_built: 3..=6,
+            // Only files 2..3 match `event_time >= 1700004096`; if file 2 finishes
+            // first and tightens the shared Top-K bound, file 3 is also pruned.
+            segments_scanned: 1..=2,
+            bytes_read: 1..=(total_fixture_bytes * 2),
+            hashes_computed: 0..=0,
+            dict_slices: 0..=0,
+            require_full_string_fallback_producer: false,
+            topk_payload_rows: Some(8..=16),
+            peak_reserved_ceiling: 512 * 1024,
+        },
+        WorkBudgetCase {
+            name: "ordered_topk",
+            sql: "SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 8",
+            expect_op: find_operator::<VortexTopKScanExec>,
+            expected_out_rows: 8,
+            // Phase 1 startup wave scans file 0 (pruning files 1..3) + Phase 2 gathers file 0.
+            files_opened: 2..=2,
+            scans_built: 2..=2,
+            segments_scanned: 1..=1,
+            bytes_read: 1..=total_fixture_bytes,
+            hashes_computed: 0..=0,
+            dict_slices: 0..=0,
+            require_full_string_fallback_producer: false,
+            topk_payload_rows: Some(8..=16),
+            peak_reserved_ceiling: 512 * 1024,
+        },
+        WorkBudgetCase {
+            name: "unordered_grouped_limit",
+            sql: "SELECT user_id, phrase, COUNT(*) FROM t GROUP BY user_id, phrase LIMIT 2",
+            expect_op: find_operator::<FusedUnorderedLimitExec>,
+            expected_out_rows: 2,
+            files_opened: num_files..=num_files,
+            scans_built: num_files..=num_files,
+            segments_scanned: num_files..=num_files,
+            bytes_read: total_fixture_bytes..=total_fixture_bytes,
+            hashes_computed: 0..=0,
+            dict_slices: 0..=0,
+            require_full_string_fallback_producer: false,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 512 * 1024,
+        },
+        WorkBudgetCase {
+            name: "two_pass_topk",
+            sql: "SELECT user_id, url, phrase, COUNT(*) AS c FROM t GROUP BY user_id, url, phrase ORDER BY c DESC LIMIT 8",
+            expect_op: find_operator::<FusedTwoPassTopKExec>,
+            expected_out_rows: 8,
+            // Two-pass scans all 4 files in Pass 1 (scalar-only) and all 4 files in Pass 2.
+            files_opened: (num_files * 2)..=(num_files * 2),
+            scans_built: (num_files * 2)..=(num_files * 2),
+            segments_scanned: (num_files * 2)..=(num_files * 2),
+            bytes_read: (total_fixture_bytes * 2)..=(total_fixture_bytes * 2),
+            hashes_computed: 0..=0,
+            dict_slices: 0..=0,
+            require_full_string_fallback_producer: true,
+            topk_payload_rows: None,
+            peak_reserved_ceiling: 1024 * 1024,
+        },
+    ];
+
+    for case in &cases {
+        let plan = fixture
+            .plan_ctx
+            .sql(case.sql)
+            .await
+            .unwrap_or_else(|e| panic!("{}: sql failed: {e}", case.name))
+            .create_physical_plan()
+            .await
+            .unwrap_or_else(|e| panic!("{}: physical planning failed: {e}", case.name));
+        let fused = fuse_vortex_plans(plan);
+        assert!(
+            (case.expect_op)(&fused).is_some(),
+            "{}: fuse_vortex_plans did not produce expected operator for `{}`.\nPlan:\n{}",
+            case.name,
+            case.sql,
+            datafusion::physical_plan::displayable(fused.as_ref()).indent(true)
+        );
+
+        let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+            GENEROUS_POOL_BYTES,
+        ))));
+        let ctx = ContractFixture::exec_context(
+            Arc::clone(&fixture.raw_store),
+            Arc::clone(&pool) as Arc<dyn MemoryPool>,
+        );
+
+        let batches = collect(Arc::clone(&fused), ctx.task_ctx())
+            .await
+            .unwrap_or_else(|e| panic!("{}: execution failed: {e}", case.name));
+        let out_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(
+            out_rows, case.expected_out_rows,
+            "{}: unexpected output row count",
+            case.name
+        );
+
+        assert!(
+            plan_publishes_metric(fused.as_ref(), GENERIC_DECODE_SPANS_METRIC),
+            "{}: operator must explicitly publish `{GENERIC_DECODE_SPANS_METRIC}` when work diagnostics are enabled",
+            case.name
+        );
+        if case.require_full_string_fallback_producer {
+            assert!(
+                plan_publishes_metric(fused.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC),
+                "{}: dictionary-encoded operator must explicitly publish `{FULL_STRING_FALLBACK_ROWS_METRIC}`",
+                case.name
+            );
+        }
+
+        let profile = QueryProfile::new();
+        profile.fold_root(fused.as_ref());
+        let snap = profile.substrate_snapshot();
+        let (
+            generic_decode_spans,
+            full_string_fallback_rows,
+            topk_payload_rows_gathered,
+            _code_rows,
+        ) = profile.work_diagnostic_counts();
+        drop(profile);
+        drop(fused);
+
+        drop(batches);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "{}: post_drain_reserved_bytes must settle to 0, got {}",
+            case.name,
+            pool.reserved()
+        );
+        let peak_reserved = pool.peak_reserved();
+
+        eprintln!(
+            "work_budget[{}]: out_rows={} files_opened={} scans_built={} segments_scanned={} bytes_read={} hashes_computed={} dict_slices={} generic_decode_spans={} full_string_fallback_rows={} topk_payload_rows_gathered={} peak_reserved={} ingest_ns={} merge_ns={} scan_schedule_ns={} decode_ns={}",
+            case.name,
+            out_rows,
+            snap.files_opened,
+            snap.scans_built,
+            snap.segments_scanned,
+            snap.bytes_read,
+            snap.hashes_computed,
+            snap.dict_slices_materialized,
+            generic_decode_spans,
+            full_string_fallback_rows,
+            topk_payload_rows_gathered,
+            peak_reserved,
+            snap.ingest_ns,
+            snap.merge_ns,
+            snap.scan_schedule_ns,
+            snap.decode_ns,
+        );
+
+        assert!(
+            peak_reserved > 0 && peak_reserved <= case.peak_reserved_ceiling,
+            "{}: peak_reserved_bytes ({peak_reserved}) out of ceiling (1..={})",
+            case.name,
+            case.peak_reserved_ceiling
+        );
+        assert!(
+            case.files_opened.contains(&snap.files_opened),
+            "{}: files_opened ({}) out of expected {:?}",
+            case.name,
+            snap.files_opened,
+            case.files_opened
+        );
+        assert!(
+            case.scans_built.contains(&snap.scans_built),
+            "{}: scans_built ({}) out of expected {:?}",
+            case.name,
+            snap.scans_built,
+            case.scans_built
+        );
+        assert!(
+            case.segments_scanned.contains(&snap.segments_scanned),
+            "{}: segments_scanned ({}) out of expected {:?}",
+            case.name,
+            snap.segments_scanned,
+            case.segments_scanned
+        );
+        assert!(
+            case.bytes_read.contains(&snap.bytes_read),
+            "{}: bytes_read ({}) out of expected {:?}",
+            case.name,
+            snap.bytes_read,
+            case.bytes_read
+        );
+        assert!(
+            case.hashes_computed.contains(&snap.hashes_computed),
+            "{}: hashes_computed ({}) out of expected {:?}",
+            case.name,
+            snap.hashes_computed,
+            case.hashes_computed
+        );
+        assert!(
+            case.dict_slices.contains(&snap.dict_slices_materialized),
+            "{}: dict_slices_materialized ({}) out of expected {:?}",
+            case.name,
+            snap.dict_slices_materialized,
+            case.dict_slices
+        );
+        assert_eq!(
+            generic_decode_spans, 0,
+            "{}: generic_decode_spans must be 0",
+            case.name
+        );
+        if case.require_full_string_fallback_producer {
+            assert_eq!(
+                full_string_fallback_rows, 0,
+                "{}: full_string_fallback_rows must be 0 on dictionary-encoded query",
+                case.name
+            );
+        }
+        if let Some(ref payload_range) = case.topk_payload_rows {
+            assert!(
+                payload_range.contains(&topk_payload_rows_gathered),
+                "{}: topk_payload_rows_gathered ({topk_payload_rows_gathered}) out of expected {:?}",
+                case.name,
+                payload_range
+            );
+        }
+    }
 }

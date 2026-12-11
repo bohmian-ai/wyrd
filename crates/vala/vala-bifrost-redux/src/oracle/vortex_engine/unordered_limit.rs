@@ -240,6 +240,14 @@ pub(crate) struct PilotResult {
     pub(crate) replayed_batches: Vec<VortexScanBatch>,
     /// Memory reservation accounting for `replayed_batches` (released once workers drain them).
     pub(crate) replayed_reservation: MemoryReservation,
+    /// Number of physical files opened by the pilot.
+    pub(crate) files_opened: usize,
+    /// Number of scans built by the pilot.
+    pub(crate) scans_built: usize,
+    /// Number of scheduled bytes opened by the pilot.
+    pub(crate) bytes_read: usize,
+    /// Number of dictionary slices materialized by the pilot.
+    pub(crate) dict_slices_materialized: usize,
 }
 
 /// Parameters for running the Morsel-0 unordered-LIMIT pilot.
@@ -303,6 +311,10 @@ pub(crate) async fn run_unordered_limit_pilot(
             locked: Some(Arc::new(LockedKeys::Empty)),
             replayed_batches: Vec::new(),
             replayed_reservation,
+            files_opened: 0,
+            scans_built: 0,
+            bytes_read: 0,
+            dict_slices_materialized: 0,
         });
     }
     if matches!(layout, KeyLayout::Empty | KeyLayout::RowBytes(_)) {
@@ -310,6 +322,10 @@ pub(crate) async fn run_unordered_limit_pilot(
             locked: None,
             replayed_batches: Vec::new(),
             replayed_reservation,
+            files_opened: 0,
+            scans_built: 0,
+            bytes_read: 0,
+            dict_slices_materialized: 0,
         });
     }
 
@@ -350,11 +366,18 @@ pub(crate) async fn run_unordered_limit_pilot(
     let mut str_buf: Vec<(GermanStr, u64)> = Vec::new();
 
     let mut found_k = false;
+    let mut pilot_files_opened = 0usize;
+    let mut pilot_scans_built = 0usize;
+    let mut pilot_bytes_read = 0usize;
 
     while rows_seen < PILOT_MAX_ROWS && !found_k {
         let Some(morsel) = scheduler.pop_pilot() else {
             break;
         };
+        pilot_files_opened += 1;
+        pilot_scans_built += 1;
+        pilot_bytes_read =
+            pilot_bytes_read.saturating_add(super::morsel::file_scanned_bytes(&morsel.file));
         let open_fut = vortex_source.open_scan_batches(
             Arc::clone(object_store),
             file_scan_config,
@@ -633,6 +656,10 @@ pub(crate) async fn run_unordered_limit_pilot(
         locked,
         replayed_batches,
         replayed_reservation,
+        files_opened: pilot_files_opened,
+        scans_built: pilot_scans_built,
+        bytes_read: pilot_bytes_read,
+        dict_slices_materialized: dict_cache.slices_materialized(),
     })
 }
 

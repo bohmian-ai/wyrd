@@ -99,9 +99,13 @@ use super::memory::{
 };
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
 use super::work_diagnostics_enabled;
+use crate::oracle::profile::{
+    BYTES_READ_METRIC, FILES_OPENED_METRIC, FULL_STRING_FALLBACK_ROWS_METRIC,
+    GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
+};
 use crate::oracle::vortex_engine::agg_state::{AccSlot, AggKind};
 use crate::oracle::vortex_engine::german_str::StrStore;
-use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
+use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
 use crate::oracle::vortex_engine::vector::{
     peel_chunked_and_slice, resolve_arrow_dict_entry, slice_validity, unwrap_prim_extension,
     unwrap_shared,
@@ -144,6 +148,8 @@ struct TwoPassDiagCounters {
     pass1_arrow_fallbacks: datafusion::physical_plan::metrics::Count,
     pass2_rejected_before_decode: datafusion::physical_plan::metrics::Count,
     pass2_decoded_composite_rows: datafusion::physical_plan::metrics::Count,
+    generic_decode_spans: datafusion::physical_plan::metrics::Count,
+    full_string_fallback_rows: datafusion::physical_plan::metrics::Count,
     peak_concurrent_workers_metric: datafusion::physical_plan::metrics::Count,
     in_flight_workers: Arc<AtomicUsize>,
     peak_concurrent_workers: Arc<AtomicUsize>,
@@ -385,7 +391,8 @@ impl ExecutionPlan for FusedTwoPassTopKExec {
         let spec = Arc::clone(&self.spec);
         let schema = Arc::clone(&spec.output_schema);
         let baseline = BaselineMetrics::new(&self.metrics, partition);
-        let diag_metrics = work_diagnostics_enabled().then(|| TwoPassDiagCounters {
+        let diag_enabled = work_diagnostics_enabled();
+        let diag_metrics = diag_enabled.then(|| TwoPassDiagCounters {
             admitted_keys: MetricBuilder::new(&self.metrics)
                 .counter(TWO_PASS_ADMITTED_KEYS_METRIC, partition),
             eliminated_rows: MetricBuilder::new(&self.metrics)
@@ -400,16 +407,27 @@ impl ExecutionPlan for FusedTwoPassTopKExec {
                 .counter(TWO_PASS_PASS2_REJECTED_BEFORE_DECODE_METRIC, partition),
             pass2_decoded_composite_rows: MetricBuilder::new(&self.metrics)
                 .counter(TWO_PASS_PASS2_DECODED_COMPOSITE_ROWS_METRIC, partition),
+            generic_decode_spans: MetricBuilder::new(&self.metrics)
+                .counter(GENERIC_DECODE_SPANS_METRIC, partition),
+            full_string_fallback_rows: MetricBuilder::new(&self.metrics)
+                .counter(FULL_STRING_FALLBACK_ROWS_METRIC, partition),
             peak_concurrent_workers_metric: MetricBuilder::new(&self.metrics)
                 .counter(TWO_PASS_PEAK_CONCURRENT_WORKERS_METRIC, partition),
             in_flight_workers: Arc::new(AtomicUsize::new(0)),
             peak_concurrent_workers: Arc::new(AtomicUsize::new(0)),
         });
+        let substrate = TwoPassSubstrateMetrics {
+            files_opened: MetricBuilder::new(&self.metrics).counter(FILES_OPENED_METRIC, partition),
+            scans_built: MetricBuilder::new(&self.metrics).counter(SCANS_BUILT_METRIC, partition),
+            segments_scanned: MetricBuilder::new(&self.metrics)
+                .counter(SEGMENTS_SCANNED_METRIC, partition),
+            bytes_read: MetricBuilder::new(&self.metrics).counter(BYTES_READ_METRIC, partition),
+        };
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
             let (batch, output_reservation) =
-                execute_two_pass_top_k(spec, context, diag_metrics).await?;
+                execute_two_pass_top_k(spec, context, diag_metrics, substrate).await?;
             baseline.record_output(batch.num_rows());
             Ok((batch, output_reservation))
         };
@@ -1039,6 +1057,19 @@ fn build_two_pass_topk_spec(spec: &FusedTwoPassTopKSpec, retention: usize) -> To
     }
 }
 
+/// Substrate diagnostic counter handles emitted by [`FusedTwoPassTopKExec`].
+#[derive(Clone)]
+struct TwoPassSubstrateMetrics {
+    /// Storage files opened across Pass 1 and Pass 2 workers.
+    files_opened: datafusion::physical_plan::metrics::Count,
+    /// Physical scans built across Pass 1 and Pass 2 workers.
+    scans_built: datafusion::physical_plan::metrics::Count,
+    /// Column segments scanned across Pass 1 and Pass 2 workers.
+    segments_scanned: datafusion::physical_plan::metrics::Count,
+    /// Scheduled storage bytes scanned across Pass 1 and Pass 2 workers.
+    bytes_read: datafusion::physical_plan::metrics::Count,
+}
+
 /// Executes Pass 1 (hash-partitioned parallel scalar-only `twopass_bare` +
 /// parallel owner merge into compact `AdmitSet`) and Pass 2 (hash-partitioned
 /// parallel scalar-probe-first survivor-only aggregation + parallel owner merge
@@ -1053,6 +1084,7 @@ async fn execute_two_pass_top_k(
     spec: Arc<FusedTwoPassTopKSpec>,
     context: Arc<TaskContext>,
     diag_metrics: Option<TwoPassDiagCounters>,
+    substrate: TwoPassSubstrateMetrics,
 ) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
     if spec.admission_spec.limit() == 0 {
         return Ok((
@@ -1099,6 +1131,7 @@ async fn execute_two_pass_top_k(
             &pool,
             target_partitions,
             diag_metrics.as_ref(),
+            &substrate,
         )
         .await?,
     );
@@ -1125,16 +1158,16 @@ async fn execute_two_pass_top_k(
     // owner directly into bounded `StreamingTopK`, and drops each full
     // `CompositeGroupTable` immediately so only `<= P * (offset + limit)`
     // winning rows survive.
-    let partition_winners = run_pass2_parallel_topk(
-        Arc::clone(&spec),
-        Arc::clone(&object_store),
-        attempt_cancel.clone(),
-        &pool,
+    let pass2_cfg = Arc::new(Pass2WorkerConfig {
+        spec: Arc::clone(&spec),
+        object_store: Arc::clone(&object_store),
+        pool: Arc::clone(&pool),
         admission,
-        target_partitions,
-        diag_metrics.as_ref(),
-    )
-    .await?;
+        diag: diag_metrics.clone(),
+        substrate: substrate.clone(),
+    });
+    let partition_winners =
+        run_pass2_parallel_topk(pass2_cfg, attempt_cancel.clone(), target_partitions).await?;
 
     if let Some(diag) = &diag_metrics {
         diag.publish_peak_overlap();
@@ -2436,6 +2469,7 @@ struct Pass1WorkerConfig {
     family: ScalarKeyFamily,
     pool: Arc<dyn MemoryPool>,
     diag: Option<TwoPassDiagCounters>,
+    substrate: TwoPassSubstrateMetrics,
 }
 
 /// Mutable per-worker state passed through Pass-1 span decoding.
@@ -2463,6 +2497,7 @@ async fn run_pass1_parallel(
     pool: &Arc<dyn MemoryPool>,
     target_partitions: usize,
     diag: Option<&TwoPassDiagCounters>,
+    substrate: &TwoPassSubstrateMetrics,
 ) -> DataFusionResult<CompactAdmitSet> {
     let (scalar_scan_col, ref scalar_dt) = spec.group_scan_cols[spec.scalar_group_pos];
     let family = ScalarKeyFamily::from_data_type(scalar_dt)?;
@@ -2480,6 +2515,7 @@ async fn run_pass1_parallel(
         family,
         pool: Arc::clone(pool),
         diag: diag.cloned(),
+        substrate: substrate.clone(),
     });
 
     let (num_partitions, worker_states) = collect_parallel_morsel_workers(
@@ -2731,11 +2767,18 @@ async fn run_pass1_worker(
     let vx_session = cfg.source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
 
+    let mut w_files_opened = 0usize;
+    let mut w_scans_built = 0usize;
+    let mut w_segments_scanned = 0usize;
+    let mut w_bytes_read = 0usize;
     let mut next_morsel = Some(seed);
     while let Some(morsel) = next_morsel {
         if cancel.is_cancelled() {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
+        w_files_opened = w_files_opened.saturating_add(1);
+        w_scans_built = w_scans_built.saturating_add(1);
+        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
         let open_fut = cfg.source.open_scan_batches(
             Arc::clone(&cfg.object_store),
             &cfg.config,
@@ -2761,6 +2804,7 @@ async fn run_pass1_worker(
                 break;
             };
             let scan_batch = item?;
+            w_segments_scanned = w_segments_scanned.saturating_add(1);
             let mut span_ctx = Pass1SpanCtx {
                 state: &mut state,
                 scratch: &mut scratch,
@@ -2773,6 +2817,11 @@ async fn run_pass1_worker(
         }
         next_morsel = scheduler.next_for_worker(worker_idx);
     }
+
+    cfg.substrate.files_opened.add(w_files_opened);
+    cfg.substrate.scans_built.add(w_scans_built);
+    cfg.substrate.segments_scanned.add(w_segments_scanned);
+    cfg.substrate.bytes_read.add(w_bytes_read);
 
     drop(scratch);
     drop(scratch_res);
@@ -2798,6 +2847,7 @@ fn consume_pass1_scan_batch(
             }
             if let Some(d) = span_ctx.diag {
                 d.pass1_arrow_fallbacks.add(1);
+                d.generic_decode_spans.add(1);
             }
             ingest_pass1_arrow_array(rb.column(0).as_ref(), None, span_ctx.state, span_ctx.cancel)
         }
@@ -3021,6 +3071,7 @@ fn consume_pass1_column_span(
     // Single-column Arrow fallback (strings, booleans, or unsupported primitive encodings).
     if let Some(d) = span_ctx.diag {
         d.pass1_arrow_fallbacks.add(1);
+        d.generic_decode_spans.add(1);
     }
     let arrow_arr = sliced
         .execute_arrow(None, span_ctx.ctx)
@@ -5198,6 +5249,7 @@ struct Pass2WorkerConfig {
     pool: Arc<dyn MemoryPool>,
     admission: Arc<CompactAdmitSet>,
     diag: Option<TwoPassDiagCounters>,
+    substrate: TwoPassSubstrateMetrics,
 }
 
 /// Runs Pass 2 in parallel across [`MorselScheduler`] + `JoinSet` workers with
@@ -5212,27 +5264,19 @@ struct Pass2WorkerConfig {
 /// Returns a [`DataFusionError`] on cancellation, scan/decode error, or memory
 /// exhaustion after cancelling, aborting, and draining all sibling tasks.
 async fn run_pass2_parallel_topk(
-    spec: Arc<FusedTwoPassTopKSpec>,
-    object_store: Arc<dyn ObjectStore>,
+    shared: Arc<Pass2WorkerConfig>,
     cancel: Option<CancellationToken>,
-    pool: &Arc<dyn MemoryPool>,
-    admission: Arc<CompactAdmitSet>,
     target_partitions: usize,
-    diag: Option<&TwoPassDiagCounters>,
 ) -> DataFusionResult<Vec<WinningRows>> {
-    let admitted_key_count = admission.admitted_key_count();
+    let spec = Arc::clone(&shared.spec);
+    let pool_owned = Arc::clone(&shared.pool);
+    let pool = &pool_owned;
+    let admitted_key_count = shared.admission.admitted_key_count();
     let num_group_cols = spec.group_scan_cols.len();
     let retention_bound = spec
         .admission_spec
         .offset()
         .saturating_add(spec.admission_spec.limit());
-    let shared = Arc::new(Pass2WorkerConfig {
-        spec: Arc::clone(&spec),
-        object_store,
-        pool: Arc::clone(pool),
-        admission,
-        diag: diag.cloned(),
-    });
 
     let (num_partitions, worker_shards) = collect_parallel_morsel_workers(
         &spec.file_scan_config,
@@ -5331,11 +5375,18 @@ async fn run_pass2_worker(
     let vx_session = cfg.spec.vortex_source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
 
+    let mut w_files_opened = 0usize;
+    let mut w_scans_built = 0usize;
+    let mut w_segments_scanned = 0usize;
+    let mut w_bytes_read = 0usize;
     let mut next_morsel = Some(seed);
     while let Some(morsel) = next_morsel {
         if cancel.is_cancelled() {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
+        w_files_opened = w_files_opened.saturating_add(1);
+        w_scans_built = w_scans_built.saturating_add(1);
+        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
         let open_fut = cfg.spec.vortex_source.open_scan_batches(
             Arc::clone(&cfg.object_store),
             &cfg.spec.file_scan_config,
@@ -5361,6 +5412,7 @@ async fn run_pass2_worker(
                 break;
             };
             let scan_batch = item?;
+            w_segments_scanned = w_segments_scanned.saturating_add(1);
             let mut batch_ctx = Pass2BatchCtx {
                 spec: &cfg.spec,
                 admission: &cfg.admission,
@@ -5376,6 +5428,11 @@ async fn run_pass2_worker(
         }
         next_morsel = scheduler.next_for_worker(worker_idx);
     }
+
+    cfg.substrate.files_opened.add(w_files_opened);
+    cfg.substrate.scans_built.add(w_scans_built);
+    cfg.substrate.segments_scanned.add(w_segments_scanned);
+    cfg.substrate.bytes_read.add(w_bytes_read);
 
     drop(admitted_rows);
     drop(scratch);
@@ -5475,6 +5532,7 @@ fn consume_pass2_scan_batch(
                 // Direct Arrow batches already carry decoded composite columns,
                 // so count all rows as decoded and zero as rejected before decode.
                 d.pass2_decoded_composite_rows.add(num_rows);
+                d.generic_decode_spans.add(1);
             }
             if bctx.admitted_rows.is_empty() {
                 return Ok(());
@@ -5485,6 +5543,21 @@ fn consume_pass2_scan_batch(
                 .iter()
                 .map(|&(scan_col, _)| rb.column(scan_col).as_ref())
                 .collect();
+            if let Some(d) = bctx.diag
+                && group_arrays.iter().any(|arr| {
+                    matches!(
+                        arr.data_type(),
+                        DataType::Utf8
+                            | DataType::LargeUtf8
+                            | DataType::Utf8View
+                            | DataType::Binary
+                            | DataType::LargeBinary
+                            | DataType::BinaryView
+                    )
+                })
+            {
+                d.full_string_fallback_rows.add(bctx.admitted_rows.len());
+            }
             aggregate_admitted_arrow_rows(
                 &group_arrays,
                 None,
@@ -5579,6 +5652,7 @@ fn consume_pass2_scan_batch(
                 let mut col_inputs: Vec<Pass2ColData> =
                     Vec::with_capacity(bctx.spec.group_scan_cols.len());
                 let mut reused_full_scalar = false;
+                let mut saw_full_string_fallback = false;
                 for (pos, &(scan_col, _)) in bctx.spec.group_scan_cols.iter().enumerate() {
                     if pos == bctx.spec.scalar_group_pos
                         && let Some(arr) = scalar_arrow.as_ref()
@@ -5633,7 +5707,21 @@ fn consume_pass2_scan_batch(
                     let arrow_col = target
                         .execute_arrow(None, bctx.ctx)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    if matches!(
+                        arrow_col.data_type(),
+                        DataType::Utf8
+                            | DataType::LargeUtf8
+                            | DataType::Utf8View
+                            | DataType::Binary
+                            | DataType::LargeBinary
+                            | DataType::BinaryView
+                    ) {
+                        saw_full_string_fallback = true;
+                    }
                     col_inputs.push(Pass2ColData::Arrow(arrow_col));
+                }
+                if saw_full_string_fallback && let Some(d) = bctx.diag {
+                    d.full_string_fallback_rows.add(surviving);
                 }
 
                 drop(take_indices);
@@ -8245,6 +8333,10 @@ mod tests {
                 .counter(TWO_PASS_PASS2_REJECTED_BEFORE_DECODE_METRIC, 0),
             pass2_decoded_composite_rows: MetricBuilder::new(&metrics)
                 .counter(TWO_PASS_PASS2_DECODED_COMPOSITE_ROWS_METRIC, 0),
+            generic_decode_spans: MetricBuilder::new(&metrics)
+                .counter(GENERIC_DECODE_SPANS_METRIC, 0),
+            full_string_fallback_rows: MetricBuilder::new(&metrics)
+                .counter(FULL_STRING_FALLBACK_ROWS_METRIC, 0),
             peak_concurrent_workers_metric: MetricBuilder::new(&metrics)
                 .counter(TWO_PASS_PEAK_CONCURRENT_WORKERS_METRIC, 0),
             in_flight_workers: Arc::new(AtomicUsize::new(0)),
@@ -8302,8 +8394,40 @@ mod tests {
 
         assert_eq!(diag.pass2_decoded_composite_rows.value(), 5);
         assert_eq!(diag.pass2_rejected_before_decode.value(), 0);
+        assert_eq!(diag.generic_decode_spans.value(), 1);
+        assert_eq!(diag.full_string_fallback_rows.value(), 2);
         assert_eq!(shards.shards[0].len(), 1);
         assert_eq!(shards.shards[0].counts[0], 2);
+
+        // Also verify Pass-1 Arrow fallback increments `generic_decode_spans`.
+        let p1_schema = Arc::new(Schema::new(vec![Field::new(
+            "user_id",
+            DataType::Int64,
+            false,
+        )]));
+        let p1_rb = RecordBatch::try_new(
+            p1_schema,
+            vec![Arc::new(Int64Array::from(vec![42, 1, 42])) as ArrayRef],
+        )
+        .expect("build pass1 arrow batch");
+        let mut p1_state = Pass1WorkerState::new(ScalarKeyFamily::I64, 1, &pool);
+        let mut p1_scratch = ScalarTileScratch::default();
+        let mut p1_scratch_res = FusedReservation::new("p1_arrow_fallback_test", &pool);
+        let mut p1_span_ctx = Pass1SpanCtx {
+            state: &mut p1_state,
+            scratch: &mut p1_scratch,
+            scratch_res: &mut p1_scratch_res,
+            ctx: &mut exec_ctx,
+            cancel: None,
+            diag: Some(&diag),
+        };
+        consume_pass1_scan_batch(VortexScanBatch::Arrow(p1_rb), &mut p1_span_ctx)
+            .expect("consume pass1 arrow");
+        assert_eq!(diag.pass1_arrow_fallbacks.value(), 1);
+        assert_eq!(diag.generic_decode_spans.value(), 2);
+        drop(p1_scratch);
+        drop(p1_scratch_res);
+        drop(p1_state);
         drop(admitted_rows);
         drop(scratch);
         drop(aux_reservation);

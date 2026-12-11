@@ -915,6 +915,22 @@ impl QueryProfile {
         }
     }
 
+    /// Returns a test-only snapshot of key folded REQ-011 work-diagnostic
+    /// counters (`(generic_decode_spans, full_string_fallback_rows,
+    /// topk_payload_rows_gathered, code_domain_rows)`).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn work_diagnostic_counts(&self) -> (u64, u64, u64, u64) {
+        self.work_diagnostics.as_deref().map_or((0, 0, 0, 0), |d| {
+            (
+                d.generic_spans(),
+                d.full_string_fallback_rows(),
+                d.topk_payload_rows_gathered(),
+                d.code_domain_rows(),
+            )
+        })
+    }
+
     /// Creates a profile with explicit `enabled` state and work diagnostics
     /// disabled (used by [`DISABLED_QUERY_PROFILE`] and unit tests that
     /// inspect [`Self::events`] directly).

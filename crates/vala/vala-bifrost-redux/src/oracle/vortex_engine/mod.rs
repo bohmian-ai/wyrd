@@ -39,6 +39,7 @@ pub(crate) mod vector;
 
 use std::fmt::{self, Debug, Formatter};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use arrow::datatypes::SchemaRef;
 use datafusion::common::hash_utils::LocalByteHasher;
@@ -49,7 +50,9 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -72,7 +75,7 @@ use self::ingest::{EmptyStrKeyState, SegmentScratchBufs, WorkerKeyState, WorkerS
 use self::key_layout::{GroupKey, KeyLayout};
 use self::memory::{IngestReservationPool, TrackedReservation};
 use self::merge::{MergeRunRequest, aggregate_output_partition};
-use self::morsel::MorselScheduler;
+use self::morsel::{MorselScheduler, file_scanned_bytes};
 use self::partitions::{
     EmptyStrPartitions, IngestOutput, IngestPartitions, NUM_PARTITIONS, PartitionInput,
     PartitionSlot,
@@ -81,6 +84,12 @@ use self::top_k::TopKSpec;
 use self::unordered_limit::{PilotContext, run_unordered_limit_pilot};
 use self::vector::{DictValuesCache, WorkerScratch, peel_scan_batch};
 use super::fused::memory::FusedReservation;
+use crate::oracle::profile::{
+    BYTES_READ_METRIC, DICT_SLICES_MATERIALIZED_METRIC, FILES_OPENED_METRIC,
+    FULL_STRING_FALLBACK_ROWS_METRIC, GENERIC_DECODE_SPANS_METRIC, HASHES_COMPUTED_METRIC,
+    INGEST_NS_METRIC, MERGE_NS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
+    work_diagnostics_enabled,
+};
 
 #[cfg(test)]
 pub(crate) use super::fused::fuse_vortex_plans;
@@ -262,7 +271,26 @@ impl VortexAggregateExec {
     async fn run_ingest(
         spec: Arc<VortexAggregateSpec>,
         context: Arc<TaskContext>,
+        metrics: ExecutionPlanMetricsSet,
     ) -> Result<Arc<IngestOutput>, IngestError> {
+        let diag_timings = work_diagnostics_enabled();
+        let ingest_start = diag_timings.then(Instant::now);
+        let files_opened_metric = MetricBuilder::new(&metrics).counter(FILES_OPENED_METRIC, 0);
+        let scans_built_metric = MetricBuilder::new(&metrics).counter(SCANS_BUILT_METRIC, 0);
+        let segments_scanned_metric =
+            MetricBuilder::new(&metrics).counter(SEGMENTS_SCANNED_METRIC, 0);
+        let bytes_read_metric = MetricBuilder::new(&metrics).counter(BYTES_READ_METRIC, 0);
+        let hashes_computed_metric =
+            MetricBuilder::new(&metrics).counter(HASHES_COMPUTED_METRIC, 0);
+        let dict_slices_metric =
+            MetricBuilder::new(&metrics).counter(DICT_SLICES_MATERIALIZED_METRIC, 0);
+        let ingest_ns_metric =
+            diag_timings.then(|| MetricBuilder::new(&metrics).counter(INGEST_NS_METRIC, 0));
+        if diag_timings {
+            let _ = MetricBuilder::new(&metrics).counter(GENERIC_DECODE_SPANS_METRIC, 0);
+            let _ = MetricBuilder::new(&metrics).counter(FULL_STRING_FALLBACK_ROWS_METRIC, 0);
+        }
+
         let pool = context.memory_pool();
         let object_store = context
             .runtime_env()
@@ -335,6 +363,10 @@ impl VortexAggregateExec {
             })
             .await
             .map_err(IngestError::from_df)?;
+            files_opened_metric.add(pilot.files_opened);
+            scans_built_metric.add(pilot.scans_built);
+            bytes_read_metric.add(pilot.bytes_read);
+            dict_slices_metric.add(pilot.dict_slices_materialized);
             (
                 pilot.locked,
                 pilot.replayed_batches,
@@ -389,6 +421,12 @@ impl VortexAggregateExec {
             let locked_c = locked_keys.clone();
             let pool_c = Arc::clone(pool);
             let sess = vx_session.clone();
+            let files_opened_w = files_opened_metric.clone();
+            let scans_built_w = scans_built_metric.clone();
+            let segments_scanned_w = segments_scanned_metric.clone();
+            let bytes_read_w = bytes_read_metric.clone();
+            let hashes_computed_w = hashes_computed_metric.clone();
+            let dict_slices_w = dict_slices_metric.clone();
 
             handles.push(SpawnedTask::spawn(async move {
                 let mut state =
@@ -405,12 +443,17 @@ impl VortexAggregateExec {
                     &pool_c,
                 );
                 let mut worker_rows = 0u64;
+                let mut w_files_opened = 0usize;
+                let mut w_scans_built = 0usize;
+                let mut w_segments_scanned = 0usize;
+                let mut w_bytes_read = 0usize;
 
                 // 1. Replay any pilot batches assigned to this worker.
                 for batch in replayed {
                     let segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
                         .map_err(IngestError::from_df)?;
                     for mut seg in segs {
+                        w_segments_scanned = w_segments_scanned.saturating_add(1);
                         let mut eval_ctx = DictEvalCtx {
                             cache: &mut eval_cache,
                             shared_eval: &seval,
@@ -453,6 +496,9 @@ impl VortexAggregateExec {
 
                 // 2. Pull contiguous morsels from own deque, stealing on drain.
                 while let Some(morsel) = sched.next_for_worker(worker_idx) {
+                    w_files_opened = w_files_opened.saturating_add(1);
+                    w_scans_built = w_scans_built.saturating_add(1);
+                    w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
                     let open_fut = spec_w
                         .vortex_source
                         .open_scan_batches(
@@ -468,6 +514,7 @@ impl VortexAggregateExec {
                         let segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
                             .map_err(IngestError::from_df)?;
                         for mut seg in segs {
+                            w_segments_scanned = w_segments_scanned.saturating_add(1);
                             let mut eval_ctx = DictEvalCtx {
                                 cache: &mut eval_cache,
                                 shared_eval: &seval,
@@ -528,9 +575,16 @@ impl VortexAggregateExec {
                         .map_err(IngestError::from_df)?;
                 }
                 let saw_compressed = dict_cache.saw_compressed();
+                let w_dict_slices = dict_cache.slices_materialized();
                 dict_cache.clear();
                 eval_cache.clear();
                 state.flush_l2();
+                files_opened_w.add(w_files_opened);
+                scans_built_w.add(w_scans_built);
+                segments_scanned_w.add(w_segments_scanned);
+                bytes_read_w.add(w_bytes_read);
+                hashes_computed_w.add(bufs.hashes_computed);
+                dict_slices_w.add(w_dict_slices);
                 let final_bytes = state
                     .allocated_bytes()
                     .saturating_add(arena.allocated_bytes());
@@ -620,6 +674,10 @@ impl VortexAggregateExec {
         } else {
             assemble_ingest_partitions(worker_states, &spec.layout, &spec.aggs, &store)
         };
+
+        if let (Some(start), Some(counter)) = (ingest_start, ingest_ns_metric) {
+            counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
+        }
 
         Ok(Arc::new(IngestOutput {
             borrowed_dicts: frozen_dicts,
@@ -1006,16 +1064,20 @@ impl ExecutionPlan for VortexAggregateExec {
 
         let ingest_cell = Arc::clone(&self.ingest);
         let spec = Arc::clone(&self.spec);
+        let metrics = self.metrics.clone();
         let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let merge_ns_metric = work_diagnostics_enabled()
+            .then(|| MetricBuilder::new(&self.metrics).counter(MERGE_NS_METRIC, partition));
 
         let stream = futures_util::stream::once(async move {
             let ingest = ingest_cell
-                .get_or_init(|| Self::run_ingest(Arc::clone(&spec), Arc::clone(&context)))
+                .get_or_init(|| Self::run_ingest(Arc::clone(&spec), Arc::clone(&context), metrics))
                 .await
                 .clone()
                 .map_err(IngestError::into_df)?;
 
             let timer = baseline.elapsed_compute().timer();
+            let merge_start = merge_ns_metric.as_ref().map(|_| Instant::now());
             let batches = aggregate_output_partition(MergeRunRequest {
                 out_part: partition,
                 num_out_parts: spec.output_partitions,
@@ -1028,6 +1090,9 @@ impl ExecutionPlan for VortexAggregateExec {
                 output_schema: &spec.output_schema,
                 memory_pool: context.memory_pool(),
             })?;
+            if let (Some(start), Some(counter)) = (merge_start, merge_ns_metric) {
+                counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
+            }
             let total_rows: usize = batches
                 .iter()
                 .map(arrow::record_batch::RecordBatch::num_rows)

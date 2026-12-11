@@ -393,6 +393,8 @@ struct BoundedStringInterner {
     table: FlatTagTable<u32>,
     /// Resident interned [`ArenaStr`] handles (bounded to [`STRING_INTERNER_MAX_ENTRIES`]).
     handles: Vec<ArenaStr>,
+    /// Local per-worker count of byte hashes computed in [`Self::try_intern`].
+    hashes_computed: usize,
     /// Count of fallback string lookups satisfied without copying into [`ByteArena`].
     #[cfg(test)]
     hits: usize,
@@ -416,6 +418,7 @@ impl BoundedStringInterner {
         budget: &mut IngestBudget<'_>,
     ) -> DataFusionResult<ArenaStr> {
         let h = hasher.hash_bytes(slice);
+        self.hashes_computed = self.hashes_computed.saturating_add(1);
         let th = table_hash(h);
         let handles_ref: &[ArenaStr] = &self.handles;
         if let Some(&slot) = self.table.find(th, |&slot| {
@@ -2637,6 +2640,10 @@ struct DictCodeCache {
     /// `true` once every entry `0..flat.len()` of [`Self::bound`] has been
     /// emitted (via the unfiltered full-dictionary fast path).
     all_emitted: bool,
+    /// Number of distinct dictionary slices bound/materialized by this cache.
+    dict_binds: usize,
+    /// Number of dictionary-entry hashes actually computed on cache miss.
+    hashes_computed: usize,
     /// Number of repeated dictionary-code lookups served in `O(1)` without
     /// byte resolution, arena copy, or hashing.
     #[cfg(test)]
@@ -2704,6 +2711,7 @@ impl DictCodeCache {
                 self.cur_gen = 1;
             }
             self.all_emitted = false;
+            self.dict_binds = self.dict_binds.saturating_add(1);
             self.bound = Some(dict.clone());
         } else if self.cur_gen == 0 {
             self.cur_gen = 1;
@@ -2784,6 +2792,7 @@ impl DictCodeCache {
         if !same_dict {
             self.seen_bits[..num_words].fill(0);
             self.all_emitted = false;
+            self.dict_binds = self.dict_binds.saturating_add(1);
             self.bound = Some(dict.clone());
         }
         Ok(false)
@@ -2823,6 +2832,13 @@ impl DictCodeCache {
     /// Marks `dict` as bound with all entries `0..dict.flat().len()` emitted.
     #[inline]
     fn mark_full_dict_emitted(&mut self, dict: &RetainedFlatDict) {
+        let same_dict = self
+            .bound
+            .as_ref()
+            .is_some_and(|cur| std::ptr::eq(cur.flat(), dict.flat()));
+        if !same_dict {
+            self.dict_binds = self.dict_binds.saturating_add(1);
+        }
         self.bound = Some(dict.clone());
         self.all_emitted = true;
     }
@@ -2876,6 +2892,7 @@ impl DictCodeCache {
         let interned = if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied()) {
             try_intern_bytes_with_hash(arena, bytes, h, budget)?
         } else {
+            self.hashes_computed = self.hashes_computed.saturating_add(1);
             try_intern_bytes(arena, bytes, hasher, budget)?
         };
         self.cached[idx] = interned;
@@ -2959,6 +2976,7 @@ impl DictCodeCache {
         let interned = if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied()) {
             try_intern_bytes_with_hash(arena, bytes, h, budget)?
         } else {
+            self.hashes_computed = self.hashes_computed.saturating_add(1);
             try_intern_bytes(arena, bytes, hasher, budget)?
         };
         let slot = groups.try_probe_or_insert(
@@ -4579,6 +4597,9 @@ pub(crate) struct FusedDistinctAggregator {
     diag_rider_rows: Option<Count>,
     /// Total selected rows consumed by this aggregator.
     consumed_rows: usize,
+    /// Local per-worker count of non-dictionary key/distinct hashes computed
+    /// across ingested tiles and full-dictionary fast paths (zero per-row atomics).
+    hashes_computed: usize,
 }
 
 impl FusedDistinctAggregator {
@@ -4660,7 +4681,36 @@ impl FusedDistinctAggregator {
             rider_kinds,
             diag_rider_rows,
             consumed_rows: 0,
+            hashes_computed: 0,
         }
+    }
+
+    /// Returns total key/value hashes computed by this worker across direct
+    /// non-dictionary ingest, string interner probes, and dictionary-code cache misses.
+    #[inline]
+    #[must_use]
+    pub(crate) fn hashes_computed(&self) -> usize {
+        self.hashes_computed
+            .saturating_add(self.str_interner.hashes_computed)
+            .saturating_add(self.group_dict_cache.hashes_computed)
+            .saturating_add(
+                self.distinct_dict_caches
+                    .iter()
+                    .map(|c| c.hashes_computed)
+                    .sum::<usize>(),
+            )
+    }
+
+    /// Returns total dictionary slices bound/materialized by this worker.
+    #[inline]
+    #[must_use]
+    pub(crate) fn dict_slices_materialized(&self) -> usize {
+        self.group_dict_cache.dict_binds.saturating_add(
+            self.distinct_dict_caches
+                .iter()
+                .map(|c| c.dict_binds)
+                .sum::<usize>(),
+        )
     }
 
     /// Returns total selected rows consumed by this aggregator.
@@ -4921,6 +4971,7 @@ impl FusedDistinctAggregator {
             let flat_len = flat.len();
             let entry_hashes = dict.entry_hashes();
             let mut stage = DistinctSwwcStage::from_stream(stream);
+            let mut batch_hashes = 0usize;
             for idx in 0..flat_len {
                 if dict_cache.is_bitmap_code_seen(dict, idx) {
                     continue;
@@ -4934,6 +4985,7 @@ impl FusedDistinctAggregator {
                 let interned = if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied()) {
                     try_intern_bytes_with_hash(&mut self.arena, bytes, h, &mut budget)?
                 } else {
+                    batch_hashes = batch_hashes.saturating_add(1);
                     try_intern_bytes(&mut self.arena, bytes, &self.hasher, &mut budget)?
                 };
                 stage.try_push(
@@ -4944,6 +4996,7 @@ impl FusedDistinctAggregator {
                     &mut budget,
                 )?;
             }
+            self.hashes_computed = self.hashes_computed.saturating_add(batch_hashes);
             stage.try_flush(stream, &mut budget)?;
             dict_cache.mark_full_dict_emitted(dict);
             #[cfg(test)]
@@ -5004,6 +5057,7 @@ impl FusedDistinctAggregator {
             let mut budget = IngestBudget::new(&mut self.ingest_reservation, initial_bytes);
             let mut stage = DistinctSwwcStage::from_stream(stream);
             let all_valid = matches!(validity, vortex::mask::Mask::AllTrue(_));
+            let mut batch_hashes = 0usize;
             for idx in 0..values.len() {
                 if !all_valid && !validity.value(idx) {
                     continue;
@@ -5011,6 +5065,7 @@ impl FusedDistinctAggregator {
                 let bytes = values.bytes_at(idx);
                 let interned =
                     try_intern_bytes(&mut self.arena, bytes.as_slice(), &self.hasher, &mut budget)?;
+                batch_hashes = batch_hashes.saturating_add(1);
                 stage.try_push(
                     ((), 0),
                     (interned, interned.hash),
@@ -5019,6 +5074,10 @@ impl FusedDistinctAggregator {
                     &mut budget,
                 )?;
             }
+            self.hashes_computed = self.hashes_computed.saturating_add(batch_hashes);
+            self.distinct_dict_caches[d_idx].dict_binds = self.distinct_dict_caches[d_idx]
+                .dict_binds
+                .saturating_add(1);
             stage.try_flush(stream, &mut budget)?;
         }
 
@@ -5350,6 +5409,7 @@ impl FusedDistinctAggregator {
                     match &mut streams[d_idx] {
                         TypedDistinctStream::I32(stream) => {
                             let mut stage = DistinctSwwcStage::from_stream(stream);
+                            let mut tile_hashes = 0usize;
                             if let Some(vals) = col.as_contiguous_i32_slice(num_rows) {
                                 let mut prev: Option<i32> = None;
                                 for &val in vals {
@@ -5358,6 +5418,7 @@ impl FusedDistinctAggregator {
                                     }
                                     prev = Some(val);
                                     let vh = mix_u64(u64::from(val.cast_unsigned()));
+                                    tile_hashes = tile_hashes.saturating_add(1);
                                     stage.try_push(
                                         ((), 0),
                                         (val, vh),
@@ -5370,6 +5431,7 @@ impl FusedDistinctAggregator {
                                 for r in 0..num_rows {
                                     if let Some(val) = col.extract_i32(r)? {
                                         let vh = mix_u64(u64::from(val.cast_unsigned()));
+                                        tile_hashes = tile_hashes.saturating_add(1);
                                         stage.try_push(
                                             ((), 0),
                                             (val, vh),
@@ -5380,17 +5442,20 @@ impl FusedDistinctAggregator {
                                     }
                                 }
                             }
+                            self.hashes_computed = self.hashes_computed.saturating_add(tile_hashes);
                             stage.try_flush(stream, &mut budget)?;
                         }
                         TypedDistinctStream::I64(stream) => {
                             let mut stage = DistinctSwwcStage::from_stream(stream);
                             let mut prev: Option<i64> = None;
+                            let mut tile_hashes = 0usize;
                             let mut push_val = |val: i64| -> DataFusionResult<()> {
                                 if prev == Some(val) {
                                     return Ok(());
                                 }
                                 prev = Some(val);
                                 let vh = mix_u64(val.cast_unsigned());
+                                tile_hashes = tile_hashes.saturating_add(1);
                                 stage.try_push(((), 0), (val, vh), &self.arena, stream, &mut budget)
                             };
                             if let Some(vals) = col.as_contiguous_i64_slice(num_rows) {
@@ -5408,13 +5473,16 @@ impl FusedDistinctAggregator {
                                     }
                                 }
                             }
+                            self.hashes_computed = self.hashes_computed.saturating_add(tile_hashes);
                             stage.try_flush(stream, &mut budget)?;
                         }
                         TypedDistinctStream::U64(stream) => {
                             let mut stage = DistinctSwwcStage::from_stream(stream);
+                            let mut tile_hashes = 0usize;
                             for r in 0..num_rows {
                                 if let Some(val) = col.extract_u64(r)? {
                                     let vh = mix_u64(val);
+                                    tile_hashes = tile_hashes.saturating_add(1);
                                     stage.try_push(
                                         ((), 0),
                                         (val, vh),
@@ -5424,6 +5492,7 @@ impl FusedDistinctAggregator {
                                     )?;
                                 }
                             }
+                            self.hashes_computed = self.hashes_computed.saturating_add(tile_hashes);
                             stage.try_flush(stream, &mut budget)?;
                         }
                         TypedDistinctStream::Bytes(stream) => {
@@ -5460,6 +5529,12 @@ impl FusedDistinctAggregator {
                     &mut self.row_i64_keys_scratch,
                     &mut self.row_hashes_scratch,
                 )?;
+                let group_hashes = self
+                    .row_i64_keys_scratch
+                    .iter()
+                    .filter(|k| k.0.is_some())
+                    .count();
+                self.hashes_computed = self.hashes_computed.saturating_add(group_hashes);
 
                 let slots_prepopulated = if self.spec.riders.is_empty() {
                     false
@@ -5475,7 +5550,7 @@ impl FusedDistinctAggregator {
                     true
                 };
 
-                ingest_grouped_tile_for_keys(
+                let val_hashes = ingest_grouped_tile_for_keys(
                     &self.spec,
                     cols,
                     num_rows,
@@ -5492,6 +5567,7 @@ impl FusedDistinctAggregator {
                     &self.hasher,
                     &mut budget,
                 )?;
+                self.hashes_computed = self.hashes_computed.saturating_add(val_hashes);
             }
             DistinctStreamSet::Grouped { groups, streams } => {
                 let Some((g_idx, _)) = self.spec.group_col else {
@@ -5525,7 +5601,7 @@ impl FusedDistinctAggregator {
                                 "missing distinct column {d_col_idx} in fused distinct tile"
                             ))
                         })?;
-                    ingest_dict_grouped_single_prim_distinct(
+                    let val_hashes = ingest_dict_grouped_single_prim_distinct(
                         g_col,
                         d_col,
                         num_rows,
@@ -5536,6 +5612,7 @@ impl FusedDistinctAggregator {
                         &self.hasher,
                         &mut budget,
                     )?;
+                    self.hashes_computed = self.hashes_computed.saturating_add(val_hashes);
                 } else if is_dict_group && !self.spec.riders.is_empty() {
                     extract_tile_dict_group_keys_with_slots(
                         g_col,
@@ -5550,7 +5627,7 @@ impl FusedDistinctAggregator {
                         &mut budget,
                     )?;
 
-                    ingest_grouped_tile_for_keys(
+                    let val_hashes = ingest_grouped_tile_for_keys(
                         &self.spec,
                         cols,
                         num_rows,
@@ -5567,8 +5644,9 @@ impl FusedDistinctAggregator {
                         &self.hasher,
                         &mut budget,
                     )?;
+                    self.hashes_computed = self.hashes_computed.saturating_add(val_hashes);
                 } else {
-                    extract_tile_group_keys(
+                    let group_hashes = extract_tile_group_keys(
                         g_col,
                         num_rows,
                         &mut self.group_dict_cache,
@@ -5579,8 +5657,9 @@ impl FusedDistinctAggregator {
                         &mut self.row_hashes_scratch,
                         &mut budget,
                     )?;
+                    self.hashes_computed = self.hashes_computed.saturating_add(group_hashes);
 
-                    ingest_grouped_tile_for_keys(
+                    let val_hashes = ingest_grouped_tile_for_keys(
                         &self.spec,
                         cols,
                         num_rows,
@@ -5597,6 +5676,7 @@ impl FusedDistinctAggregator {
                         &self.hasher,
                         &mut budget,
                     )?;
+                    self.hashes_computed = self.hashes_computed.saturating_add(val_hashes);
                 }
             }
         }
@@ -6509,7 +6589,8 @@ fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
     arena: &mut ByteArena,
     hasher: &LocalByteHasher,
     budget: &mut IngestBudget<'_>,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<usize> {
+    let mut tile_hashes = 0usize;
     let num_riders = spec.riders.len();
     let num_distincts = spec.distincts.len();
 
@@ -6571,12 +6652,14 @@ fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
                         }
                         prev = Some((gk, gh, val));
                         let vh = mix_u64(u64::from(val.cast_unsigned()));
+                        tile_hashes = tile_hashes.saturating_add(1);
                         stage.try_push((gk, gh), (val, vh), arena, stream, budget)?;
                     }
                 } else {
                     for r in 0..num_rows {
                         if let Some(val) = col.extract_i32(r)? {
                             let vh = mix_u64(u64::from(val.cast_unsigned()));
+                            tile_hashes = tile_hashes.saturating_add(1);
                             stage.try_push(
                                 (row_keys[r], row_hashes[r]),
                                 (val, vh),
@@ -6616,6 +6699,7 @@ fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
                     }
                     prev = Some((gk, gh, val));
                     let vh = mix_u64(val.cast_unsigned());
+                    tile_hashes = tile_hashes.saturating_add(1);
                     stage.try_push((gk, gh), (val, vh), arena, stream, budget)
                 };
                 if let Some(vals) = col.as_contiguous_i64_slice(num_rows) {
@@ -6656,6 +6740,7 @@ fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
                 for r in 0..num_rows {
                     if let Some(val) = col.extract_u64(r)? {
                         let vh = mix_u64(val);
+                        tile_hashes = tile_hashes.saturating_add(1);
                         stage.try_push(
                             (row_keys[r], row_hashes[r]),
                             (val, vh),
@@ -6704,7 +6789,7 @@ fn ingest_grouped_tile_for_keys<K: MergeGroupKey>(
             }
         }
     }
-    Ok(())
+    Ok(tile_hashes)
 }
 
 /// One global distinct partition work item `(distinct_idx, chunks)` for parallel merge.
@@ -7468,7 +7553,7 @@ fn extract_tile_group_keys(
     keys_out: &mut Vec<FusedGroupKey>,
     hashes_out: &mut Vec<u64>,
     budget: &mut IngestBudget<'_>,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<usize> {
     macro_rules! extract_dict_codes {
         ($dict:expr, $codes:expr) => {{
             dict_cache.try_bind($dict, budget)?;
@@ -7513,7 +7598,7 @@ fn extract_tile_group_keys(
                     }
                 }
             }
-            return Ok(());
+            return Ok(0);
         }};
     }
 
@@ -7544,7 +7629,7 @@ fn extract_tile_group_keys(
                             hashes_out.push(interned.hash);
                         }
                     }
-                    return Ok(());
+                    return Ok(0);
                 }};
             }
             match array.data_type() {
@@ -7561,24 +7646,38 @@ fn extract_tile_group_keys(
                     extract_arrow_bytes_group!(BinaryViewArray, <[u8] as AsRef<[u8]>>::as_ref)
                 }
                 _ => {
+                    let mut prim_hashes = 0usize;
                     for r in 0..num_rows {
                         let gk = col.extract_group_key(r, str_interner, arena, hasher, budget)?;
                         let gh = gk.hash_key(arena, hasher);
+                        if matches!(
+                            gk,
+                            FusedGroupKey::Int64(Some(_)) | FusedGroupKey::UInt64(Some(_))
+                        ) {
+                            prim_hashes = prim_hashes.saturating_add(1);
+                        }
                         keys_out.push(gk);
                         hashes_out.push(gh);
                     }
-                    Ok(())
+                    Ok(prim_hashes)
                 }
             }
         }
         _ => {
+            let mut prim_hashes = 0usize;
             for r in 0..num_rows {
                 let gk = col.extract_group_key(r, str_interner, arena, hasher, budget)?;
                 let gh = gk.hash_key(arena, hasher);
+                if matches!(
+                    gk,
+                    FusedGroupKey::Int64(Some(_)) | FusedGroupKey::UInt64(Some(_))
+                ) {
+                    prim_hashes = prim_hashes.saturating_add(1);
+                }
                 keys_out.push(gk);
                 hashes_out.push(gh);
             }
-            Ok(())
+            Ok(prim_hashes)
         }
     }
 }
@@ -7723,13 +7822,14 @@ fn ingest_dict_grouped_single_prim_distinct(
     arena: &mut ByteArena,
     hasher: &LocalByteHasher,
     budget: &mut IngestBudget<'_>,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<usize> {
     macro_rules! run_dict_group {
         ($dict:expr, $codes:expr) => {{
             dict_cache.try_bind($dict, budget)?;
             let flat = $dict.flat();
             let entry_hashes = $dict.entry_hashes();
             let code_vals = &$codes.values[..num_rows];
+            let mut tile_hashes = 0usize;
 
             match stream {
                 TypedDistinctStream::I64(s) => {
@@ -7760,6 +7860,7 @@ fn ingest_dict_grouped_single_prim_distinct(
                                 )?;
                                 let gk = FusedGroupKey::Str(Some(interned));
                                 let vh = mix_u64(val.cast_unsigned());
+                                tile_hashes = tile_hashes.saturating_add(1);
                                 if is_first {
                                     stage.try_push(
                                         (gk, interned.hash),
@@ -7781,7 +7882,7 @@ fn ingest_dict_grouped_single_prim_distinct(
                             }
                             stage.set_staged_last(last_pushed);
                             stage.try_flush(s, budget)?;
-                            return Ok(());
+                            return Ok(tile_hashes);
                         }
                         if let Some(vals) = d_col.as_contiguous_i32_slice(num_rows) {
                             let mut prev: Option<(u32, i64)> = None;
@@ -7809,6 +7910,7 @@ fn ingest_dict_grouped_single_prim_distinct(
                                 )?;
                                 let gk = FusedGroupKey::Str(Some(interned));
                                 let vh = mix_u64(val.cast_unsigned());
+                                tile_hashes = tile_hashes.saturating_add(1);
                                 if is_first {
                                     stage.try_push(
                                         (gk, interned.hash),
@@ -7830,7 +7932,7 @@ fn ingest_dict_grouped_single_prim_distinct(
                             }
                             stage.set_staged_last(last_pushed);
                             stage.try_flush(s, budget)?;
-                            return Ok(());
+                            return Ok(tile_hashes);
                         }
                     }
                     // General validity / nullable distinct fallback for I64.
@@ -7866,13 +7968,14 @@ fn ingest_dict_grouped_single_prim_distinct(
                         };
                         if let Some(val) = d_col.extract_i64(r)? {
                             let vh = mix_u64(val.cast_unsigned());
+                            tile_hashes = tile_hashes.saturating_add(1);
                             stage.try_push((gk, gh), (val, vh), arena, s, budget)?;
                         } else {
                             let _ = groups.try_probe_or_insert(gk, gh, arena, budget)?;
                         }
                     }
                     stage.try_flush(s, budget)?;
-                    Ok(())
+                    Ok(tile_hashes)
                 }
                 TypedDistinctStream::I32(s) => {
                     let mut stage = DistinctSwwcStage::from_stream(s);
@@ -7903,6 +8006,7 @@ fn ingest_dict_grouped_single_prim_distinct(
                             )?;
                             let gk = FusedGroupKey::Str(Some(interned));
                             let vh = mix_u64(u64::from(val.cast_unsigned()));
+                            tile_hashes = tile_hashes.saturating_add(1);
                             if is_first {
                                 stage.try_push((gk, interned.hash), (val, vh), arena, s, budget)?;
                             } else {
@@ -7918,7 +8022,7 @@ fn ingest_dict_grouped_single_prim_distinct(
                         }
                         stage.set_staged_last(last_pushed);
                         stage.try_flush(s, budget)?;
-                        return Ok(());
+                        return Ok(tile_hashes);
                     }
                     for r in 0..num_rows {
                         let (gk, gh) = match $codes.validity {
@@ -7952,13 +8056,14 @@ fn ingest_dict_grouped_single_prim_distinct(
                         };
                         if let Some(val) = d_col.extract_i32(r)? {
                             let vh = mix_u64(u64::from(val.cast_unsigned()));
+                            tile_hashes = tile_hashes.saturating_add(1);
                             stage.try_push((gk, gh), (val, vh), arena, s, budget)?;
                         } else {
                             let _ = groups.try_probe_or_insert(gk, gh, arena, budget)?;
                         }
                     }
                     stage.try_flush(s, budget)?;
-                    Ok(())
+                    Ok(tile_hashes)
                 }
                 TypedDistinctStream::U64(s) => {
                     let mut stage = DistinctSwwcStage::from_stream(s);
@@ -7994,13 +8099,14 @@ fn ingest_dict_grouped_single_prim_distinct(
                         };
                         if let Some(val) = d_col.extract_u64(r)? {
                             let vh = mix_u64(val);
+                            tile_hashes = tile_hashes.saturating_add(1);
                             stage.try_push((gk, gh), (val, vh), arena, s, budget)?;
                         } else {
                             let _ = groups.try_probe_or_insert(gk, gh, arena, budget)?;
                         }
                     }
                     stage.try_flush(s, budget)?;
-                    Ok(())
+                    Ok(tile_hashes)
                 }
                 TypedDistinctStream::Bytes(_) => Err(DataFusionError::Internal(
                     "ingest_dict_grouped_single_prim_distinct called for Bytes distinct stream"
@@ -14333,5 +14439,48 @@ mod tests {
             .expect_err("sub-bucket scatter must refuse 1 byte below carried-pair bytes");
         assert!(matches!(err_sb, DataFusionError::ResourcesExhausted(_)));
         assert_eq!(sb_pool.reserved(), 0);
+    }
+
+    /// Regression: `UInt64`-grouped `COUNT(DISTINCT)` counts both the `N`
+    /// non-null `UInt64` group-key hashes and the `N` distinct-value hashes
+    /// (`2 * N` total).
+    #[test]
+    fn uint64_grouped_distinct_counts_group_key_and_value_hashes() {
+        let n = 128usize;
+        let group_arr: arrow::array::ArrayRef =
+            Arc::new(arrow::array::UInt64Array::from_iter_values(
+                (0..n).map(|i| u64::try_from(i % 16).expect("fits u64")),
+            ));
+        let val_arr: arrow::array::ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..n).map(|i| i64::try_from(i % 64).expect("fits i64")),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::UInt64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![group_arr, val_arr]).expect("batch");
+        let spec = FusedDistinctSpec {
+            group_col: Some((0, DataType::UInt64)),
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                val_kind: DistinctValKind::I64,
+                data_type: DataType::Int64,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let mut agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
+        agg.ingest_batch(&batch)
+            .expect("ingest UInt64 grouped batch");
+        assert_eq!(
+            agg.hashes_computed(),
+            2 * n,
+            "UInt64 grouped distinct must count N group-key hashes + N distinct-value hashes"
+        );
+        let out = agg.finish_final().expect("finish");
+        assert_eq!(out.num_rows(), 16);
+        drop(out);
+        assert_eq!(pool.reserved(), 0);
     }
 }

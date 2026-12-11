@@ -28,6 +28,18 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::error::Result as DataFusionResult;
+
+/// Returns the scheduled byte span of `file`: its explicit [`FileRange`] length
+/// when present, otherwise its full `object_meta.size` (saturated to `usize::MAX`).
+#[inline]
+#[must_use]
+pub(crate) fn file_scanned_bytes(file: &PartitionedFile) -> usize {
+    let bytes_u64 = match &file.range {
+        Some(range) if range.end >= range.start => (range.end - range.start).cast_unsigned(),
+        _ => file.object_meta.size,
+    };
+    usize::try_from(bytes_u64).unwrap_or(usize::MAX)
+}
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::scalar::ScalarValue;
 use vortex_datafusion::VortexAccessPlan;

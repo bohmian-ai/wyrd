@@ -68,7 +68,12 @@ use vortex::session::{SessionExt as _, VortexSession};
 use vortex_datafusion::{VortexAccessPlan, VortexScanBatch, VortexSource};
 use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
 
-use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
+use crate::oracle::profile::{
+    BYTES_READ_METRIC, DICT_SLICES_MATERIALIZED_METRIC, FILES_OPENED_METRIC,
+    FULL_STRING_FALLBACK_ROWS_METRIC, GENERIC_DECODE_SPANS_METRIC, HASHES_COMPUTED_METRIC,
+    INGEST_NS_METRIC, MERGE_NS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
+};
+use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
 use crate::oracle::vortex_engine::vector::{
     peel_chunked_and_slice, slice_validity, unwrap_prim_extension, unwrap_shared,
 };
@@ -449,9 +454,31 @@ impl ExecutionPlan for FusedDistinctRidersExec {
 
         // Allocate REQ-011 work-diagnostic counter ONLY when explicitly opted
         // in via `WYRD_ORACLE_WORK_DIAGNOSTICS=1`.
-        let diag_rider_rows = work_diagnostics_enabled().then(|| {
+        let diag_enabled = work_diagnostics_enabled();
+        let diag_rider_rows = diag_enabled.then(|| {
             MetricBuilder::new(&self.metrics).counter(FUSED_DISTINCT_RIDER_ROWS_METRIC, partition)
         });
+        if diag_enabled {
+            let _ =
+                MetricBuilder::new(&self.metrics).counter(GENERIC_DECODE_SPANS_METRIC, partition);
+            let _ = MetricBuilder::new(&self.metrics)
+                .counter(FULL_STRING_FALLBACK_ROWS_METRIC, partition);
+        }
+        let substrate = DistinctSubstrateMetrics {
+            files_opened: MetricBuilder::new(&self.metrics).counter(FILES_OPENED_METRIC, partition),
+            scans_built: MetricBuilder::new(&self.metrics).counter(SCANS_BUILT_METRIC, partition),
+            segments_scanned: MetricBuilder::new(&self.metrics)
+                .counter(SEGMENTS_SCANNED_METRIC, partition),
+            bytes_read: MetricBuilder::new(&self.metrics).counter(BYTES_READ_METRIC, partition),
+            hashes_computed: MetricBuilder::new(&self.metrics)
+                .counter(HASHES_COMPUTED_METRIC, partition),
+            dict_slices_materialized: MetricBuilder::new(&self.metrics)
+                .counter(DICT_SLICES_MATERIALIZED_METRIC, partition),
+            ingest_ns: diag_enabled
+                .then(|| MetricBuilder::new(&self.metrics).counter(INGEST_NS_METRIC, partition)),
+            merge_ns: diag_enabled
+                .then(|| MetricBuilder::new(&self.metrics).counter(MERGE_NS_METRIC, partition)),
+        };
 
         #[cfg(test)]
         let scan_probe = self.scan_probe.clone();
@@ -464,6 +491,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
                 context,
                 partition_filter,
                 diag_rider_rows,
+                substrate,
                 #[cfg(test)]
                 scan_probe,
             )
@@ -1039,6 +1067,28 @@ pub(super) fn scan_batch_to_record_batch(
     }
 }
 
+/// Per-partition substrate diagnostic counter handles emitted by
+/// [`FusedDistinctRidersExec`].
+#[derive(Clone)]
+struct DistinctSubstrateMetrics {
+    /// Storage files opened across workers.
+    files_opened: datafusion::physical_plan::metrics::Count,
+    /// Physical scans built across workers.
+    scans_built: datafusion::physical_plan::metrics::Count,
+    /// Column segments scanned across workers.
+    segments_scanned: datafusion::physical_plan::metrics::Count,
+    /// Scheduled storage bytes scanned across workers.
+    bytes_read: datafusion::physical_plan::metrics::Count,
+    /// Key/distinct hashes computed across workers.
+    hashes_computed: datafusion::physical_plan::metrics::Count,
+    /// Dictionary slices materialized/bound across workers.
+    dict_slices_materialized: datafusion::physical_plan::metrics::Count,
+    /// Nanoseconds spent in ingest (allocated only when `work_diagnostics_enabled()`).
+    ingest_ns: Option<datafusion::physical_plan::metrics::Count>,
+    /// Nanoseconds spent in merge (allocated only when `work_diagnostics_enabled()`).
+    merge_ns: Option<datafusion::physical_plan::metrics::Count>,
+}
+
 /// Executes the fused distinct+rider scan across all files (or only
 /// `partition_filter`'s file group in `Partial` mode) using bounded parallel
 /// `MorselScheduler` + `tokio::task::JoinSet` workers (`W = min(target_partitions, morsels)`)
@@ -1056,6 +1106,7 @@ async fn execute_distinct_riders_scan(
     context: Arc<TaskContext>,
     partition_filter: Option<usize>,
     diag_rider_rows: Option<datafusion::physical_plan::metrics::Count>,
+    substrate: DistinctSubstrateMetrics,
     #[cfg(test)] scan_probe: Option<Arc<ParallelScanProbe>>,
 ) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
     let pool = Arc::clone(context.memory_pool());
@@ -1152,6 +1203,10 @@ async fn execute_distinct_riders_scan(
             None => CancellationToken::new(),
         };
         let _cancel_on_drop = CancelOnDropGuard(invocation_cancel.clone());
+        let ingest_start = substrate
+            .ingest_ns
+            .as_ref()
+            .map(|_| std::time::Instant::now());
         let mut join_set: tokio::task::JoinSet<DataFusionResult<FusedDistinctAggregator>> =
             tokio::task::JoinSet::new();
 
@@ -1164,6 +1219,12 @@ async fn execute_distinct_riders_scan(
             let sess_w = vx_session.clone();
             let cancel_w = Some(invocation_cancel.clone());
             let diag_w = diag_rider_rows.clone();
+            let files_opened_w = substrate.files_opened.clone();
+            let scans_built_w = substrate.scans_built.clone();
+            let segments_scanned_w = substrate.segments_scanned.clone();
+            let bytes_read_w = substrate.bytes_read.clone();
+            let hashes_computed_w = substrate.hashes_computed.clone();
+            let dict_slices_w = substrate.dict_slices_materialized.clone();
             #[cfg(test)]
             let probe_w = scan_probe.clone();
 
@@ -1188,6 +1249,10 @@ async fn execute_distinct_riders_scan(
                     needed_w.iter().map(|_| ColTileScratch::default()).collect();
                 let mut tile_cols = TileColsScratch::with_capacity(spec_w.raw_schema.fields().len());
                 let mut ctx = sess_w.create_execution_ctx();
+                let mut w_files_opened = 0usize;
+                let mut w_scans_built = 0usize;
+                let mut w_segments_scanned = 0usize;
+                let mut w_bytes_read = 0usize;
 
                 #[cfg(test)]
                 if let Some(ref probe) = probe_w {
@@ -1210,18 +1275,27 @@ async fn execute_distinct_riders_scan(
                             && let Some(d_col_idx) = aggregator.is_global_single_bytes_distinct()
                         {
                             let col_field = spec_w.raw_schema.field(d_col_idx);
-                            if try_ingest_file_full_dict_domain(
-                                &morsel.file,
-                                col_field,
-                                &sess_w,
-                                &store_w,
-                                &mut scratch_res,
-                                &mut aggregator,
-                                &mut ctx,
-                                cancel_w.as_ref(),
-                            )
-                            .await?
-                            {
+                            let (admitted, opened_file, full_dict_segs) =
+                                try_ingest_file_full_dict_domain(
+                                    &morsel.file,
+                                    col_field,
+                                    &sess_w,
+                                    &store_w,
+                                    &mut scratch_res,
+                                    &mut aggregator,
+                                    &mut ctx,
+                                    cancel_w.as_ref(),
+                                )
+                                .await?;
+                            if opened_file {
+                                w_files_opened = w_files_opened.saturating_add(1);
+                            }
+                            if admitted {
+                                w_scans_built = w_scans_built.saturating_add(1);
+                                w_segments_scanned =
+                                    w_segments_scanned.saturating_add(full_dict_segs);
+                                w_bytes_read =
+                                    w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
                                 #[cfg(test)]
                                 if let Some(ref probe) = probe_w {
                                     probe
@@ -1238,6 +1312,10 @@ async fn execute_distinct_riders_scan(
                                 .scan_fallback_files
                                 .fetch_add(1, AtomicOrdering::SeqCst);
                         }
+                        w_files_opened = w_files_opened.saturating_add(1);
+                        w_scans_built = w_scans_built.saturating_add(1);
+                        w_bytes_read =
+                            w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
                         let actual_group_idx = partition_filter.unwrap_or(morsel.group_idx);
                         let open_fut = spec_w.vortex_source.open_scan_batches(
                             Arc::clone(&store_w),
@@ -1270,6 +1348,7 @@ async fn execute_distinct_riders_scan(
                                 break;
                             };
                             let scan_batch = item?;
+                            w_segments_scanned = w_segments_scanned.saturating_add(1);
                             consume_distinct_scan_batch_inner(
                                 scan_batch,
                                 &spec_w.raw_schema,
@@ -1298,6 +1377,12 @@ async fn execute_distinct_riders_scan(
                 drop(col_scratches);
                 drop(scratch_res);
                 scan_res?;
+                files_opened_w.add(w_files_opened);
+                scans_built_w.add(w_scans_built);
+                segments_scanned_w.add(w_segments_scanned);
+                bytes_read_w.add(w_bytes_read);
+                hashes_computed_w.add(aggregator.hashes_computed());
+                dict_slices_w.add(aggregator.dict_slices_materialized());
                 Ok(aggregator)
             });
         }
@@ -1333,8 +1418,15 @@ async fn execute_distinct_riders_scan(
         }
         drop(scheduler);
         drop(scheduler_res);
+        if let (Some(start), Some(counter)) = (ingest_start, substrate.ingest_ns.as_ref()) {
+            counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
+        }
 
-        merge_workers_parallel(
+        let merge_start = substrate
+            .merge_ns
+            .as_ref()
+            .map(|_| std::time::Instant::now());
+        let merged = merge_workers_parallel(
             spec.distinct_spec.clone(),
             workers,
             merge_mode,
@@ -1343,7 +1435,11 @@ async fn execute_distinct_riders_scan(
             Some(&invocation_cancel),
             effective_top_k,
         )
-        .await?
+        .await?;
+        if let (Some(start), Some(counter)) = (merge_start, substrate.merge_ns.as_ref()) {
+            counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
+        }
+        merged
     };
 
     if raw_batch.num_rows() == 0
@@ -2466,9 +2562,9 @@ async fn try_ingest_file_full_dict_domain(
     aggregator: &mut FusedDistinctAggregator,
     ctx: &mut ExecutionCtx,
     cancel: Option<&CancellationToken>,
-) -> DataFusionResult<bool> {
+) -> DataFusionResult<(bool, bool, usize)> {
     if file.range.is_some() || file.extensions.get::<VortexAccessPlan>().is_some() {
-        return Ok(false);
+        return Ok((false, false, 0));
     }
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -2488,13 +2584,14 @@ async fn try_ingest_file_full_dict_domain(
     };
 
     if opened.row_count() == 0 {
-        return Ok(true);
+        return Ok((true, true, 0));
     }
 
     let mut slices = Vec::new();
     if !collect_column_full_dict_slices(opened.footer().layout(), col_field.name(), &mut slices) {
-        return Ok(false);
+        return Ok((false, true, 0));
     }
+    let slice_count = slices.len();
 
     let reader_ctx = LayoutReaderContext::default();
     let onpair_cache = crate::oracle::vortex_scan::session_decoded_onpair_cache(session);
@@ -2635,7 +2732,7 @@ async fn try_ingest_file_full_dict_domain(
         }
     }
 
-    Ok(true)
+    Ok((true, true, slice_count))
 }
 
 /// Attempts to extract a full, unmasked, non-null [`RetainedFlatDict`] whose
@@ -5557,7 +5654,7 @@ mod tests {
             None,
         );
         let mut exec_ctx = session.create_execution_ctx();
-        let admitted_byte_range = super::try_ingest_file_full_dict_domain(
+        let (admitted_byte_range, _, _) = super::try_ingest_file_full_dict_domain(
             &pf_byte_range,
             schema.field(0),
             &session,
@@ -5792,7 +5889,7 @@ mod tests {
         let generous_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
         let mut gen_scratch = FusedReservation::new("test_sec_b_gen", &generous_pool);
         let mut gen_agg = FusedDistinctAggregator::new(spec, Arc::clone(&generous_pool), None);
-        let admitted = super::try_ingest_file_full_dict_domain(
+        let (admitted, _, _) = super::try_ingest_file_full_dict_domain(
             &pf,
             schema.field(0),
             &session,

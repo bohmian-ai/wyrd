@@ -62,7 +62,11 @@ use super::{
     CODE_DOMAIN_ROWS_METRIC, DEFERRED_MATERIALIZATIONS_METRIC, FULL_STRING_FALLBACK_ROWS_METRIC,
     work_diagnostics_enabled,
 };
-use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
+use crate::oracle::profile::{
+    BYTES_READ_METRIC, FILES_OPENED_METRIC, GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC,
+    SEGMENTS_SCANNED_METRIC,
+};
+use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
 
 /// Minimum total cross-worker group count required to trigger parallel
 /// radix-partitioned merging by cached 64-bit hash.
@@ -379,7 +383,8 @@ impl ExecutionPlan for FusedDictGroupExec {
 
         // Allocate REQ-011 work-diagnostic counters ONLY when explicitly opted
         // in via `WYRD_ORACLE_WORK_DIAGNOSTICS=1` (or scoped test capture).
-        let work_diag = work_diagnostics_enabled().then(|| DictWorkDiagnosticCounts {
+        let diag_enabled = work_diagnostics_enabled();
+        let work_diag = diag_enabled.then(|| DictWorkDiagnosticCounts {
             code_domain_rows: MetricBuilder::new(&self.metrics)
                 .counter(CODE_DOMAIN_ROWS_METRIC, partition),
             deferred_materializations: MetricBuilder::new(&self.metrics)
@@ -387,6 +392,17 @@ impl ExecutionPlan for FusedDictGroupExec {
             full_string_fallback_rows: MetricBuilder::new(&self.metrics)
                 .counter(FULL_STRING_FALLBACK_ROWS_METRIC, partition),
         });
+        if diag_enabled {
+            let _ =
+                MetricBuilder::new(&self.metrics).counter(GENERIC_DECODE_SPANS_METRIC, partition);
+        }
+        let substrate = DictGroupSubstrateMetrics {
+            files_opened: MetricBuilder::new(&self.metrics).counter(FILES_OPENED_METRIC, partition),
+            scans_built: MetricBuilder::new(&self.metrics).counter(SCANS_BUILT_METRIC, partition),
+            segments_scanned: MetricBuilder::new(&self.metrics)
+                .counter(SEGMENTS_SCANNED_METRIC, partition),
+            bytes_read: MetricBuilder::new(&self.metrics).counter(BYTES_READ_METRIC, partition),
+        };
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
@@ -396,6 +412,7 @@ impl ExecutionPlan for FusedDictGroupExec {
                 partition_filter,
                 top_k,
                 work_diag,
+                substrate,
                 #[cfg(test)]
                 test_hooks,
             )
@@ -407,6 +424,19 @@ impl ExecutionPlan for FusedDictGroupExec {
 
         Ok(Box::pin(RetainedBatchStream::new(schema, fut)))
     }
+}
+
+/// Substrate diagnostic counter handles emitted by [`FusedDictGroupExec`].
+#[derive(Clone)]
+struct DictGroupSubstrateMetrics {
+    /// Storage files opened across workers.
+    files_opened: datafusion::physical_plan::metrics::Count,
+    /// Physical scans built across workers.
+    scans_built: datafusion::physical_plan::metrics::Count,
+    /// Column segments scanned across workers.
+    segments_scanned: datafusion::physical_plan::metrics::Count,
+    /// Scheduled storage bytes scanned across workers.
+    bytes_read: datafusion::physical_plan::metrics::Count,
 }
 
 /// Shared immutable context passed to each spawned [`run_morsel_worker`] task.
@@ -421,6 +451,8 @@ struct MorselWorkerShared {
     cancel: Option<CancellationToken>,
     /// Optional REQ-011 work-diagnostic counters.
     work_diag: Option<DictWorkDiagnosticCounts>,
+    /// Substrate diagnostic counter handles.
+    substrate: DictGroupSubstrateMetrics,
     /// Query memory pool for worker-local [`FusedReservation`].
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     /// Optional execution-local barrier for overlap and cancellation tests.
@@ -472,6 +504,10 @@ async fn run_morsel_worker(
     let vx_session = shared.spec.vortex_source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
 
+    let mut w_files_opened = 0usize;
+    let mut w_scans_built = 0usize;
+    let mut w_segments_scanned = 0usize;
+    let mut w_bytes_read = 0usize;
     let mut next_morsel: Option<Morsel> = Some(seed_morsel);
     while let Some(morsel) = next_morsel {
         if shared
@@ -482,6 +518,9 @@ async fn run_morsel_worker(
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
 
+        w_files_opened = w_files_opened.saturating_add(1);
+        w_scans_built = w_scans_built.saturating_add(1);
+        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
         let open_fut = shared.spec.vortex_source.open_scan_batches(
             Arc::clone(&shared.object_store),
             &shared.spec.file_scan_config,
@@ -515,6 +554,7 @@ async fn run_morsel_worker(
                 break;
             };
             let batch = item?;
+            w_segments_scanned = w_segments_scanned.saturating_add(1);
             let mut scan_ctx = DictScanBatchCtx {
                 source_scan_col: shared.spec.source_scan_col,
                 source_field: &shared.spec.source_field,
@@ -535,6 +575,10 @@ async fn run_morsel_worker(
 
     // Flush the final retained dictionary counts into this worker's accumulator
     // before releasing scratch and returning.
+    shared.substrate.files_opened.add(w_files_opened);
+    shared.substrate.scans_built.add(w_scans_built);
+    shared.substrate.segments_scanned.add(w_segments_scanned);
+    shared.substrate.bytes_read.add(w_bytes_read);
     dict_state.flush(
         &mut acc,
         &scratch,
@@ -1511,6 +1555,8 @@ struct CompactMorselWorkerShared {
     cancel: Option<CancellationToken>,
     /// Optional REQ-011 work-diagnostic counters.
     work_diag: Option<DictWorkDiagnosticCounts>,
+    /// Substrate diagnostic counter handles.
+    substrate: DictGroupSubstrateMetrics,
     /// Query memory pool for worker-local [`FusedReservation`].
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     /// Optional execution-local barrier for overlap and cancellation tests.
@@ -1563,6 +1609,10 @@ async fn run_compact_morsel_worker(
     let vx_session = shared.spec.vortex_source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
 
+    let mut w_files_opened = 0usize;
+    let mut w_scans_built = 0usize;
+    let mut w_segments_scanned = 0usize;
+    let mut w_bytes_read = 0usize;
     let mut next_morsel: Option<Morsel> = Some(seed_morsel);
     while let Some(morsel) = next_morsel {
         if shared
@@ -1573,6 +1623,9 @@ async fn run_compact_morsel_worker(
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
 
+        w_files_opened = w_files_opened.saturating_add(1);
+        w_scans_built = w_scans_built.saturating_add(1);
+        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
         let open_fut = shared.spec.vortex_source.open_scan_batches(
             Arc::clone(&shared.object_store),
             &shared.spec.file_scan_config,
@@ -1606,6 +1659,7 @@ async fn run_compact_morsel_worker(
                 break;
             };
             let batch = item?;
+            w_segments_scanned = w_segments_scanned.saturating_add(1);
             let mut scan_ctx = CompactDictScanBatchCtx {
                 source_scan_col: shared.spec.source_scan_col,
                 source_field: &shared.spec.source_field,
@@ -1623,6 +1677,10 @@ async fn run_compact_morsel_worker(
         next_morsel = shared.scheduler.next_for_worker(worker_idx);
     }
 
+    shared.substrate.files_opened.add(w_files_opened);
+    shared.substrate.scans_built.add(w_scans_built);
+    shared.substrate.segments_scanned.add(w_segments_scanned);
+    shared.substrate.bytes_read.add(w_bytes_read);
     dict_state.flush_compact(
         &mut collector,
         &scratch,
@@ -1651,6 +1709,8 @@ struct CompactTopKExecCtx<'a> {
     top_k: DictTopKSpec,
     /// Optional REQ-011 work-diagnostic counters.
     work_diag: Option<&'a DictWorkDiagnosticCounts>,
+    /// Substrate diagnostic counter handles.
+    substrate: &'a DictGroupSubstrateMetrics,
     /// Parent execution cancellation token (child token is created locally so
     /// OOM fallback does not cancel the parent execution).
     exec_cancel: &'a CancellationToken,
@@ -1685,6 +1745,7 @@ async fn execute_compact_fingerprint_top_k(
     let target_partitions = ctx.target_partitions;
     let top_k = ctx.top_k;
     let work_diag = ctx.work_diag;
+    let substrate = ctx.substrate;
     let pool = ctx.pool;
     #[cfg(test)]
     let test_hooks = ctx.test_hooks;
@@ -1726,6 +1787,7 @@ async fn execute_compact_fingerprint_top_k(
         num_parts,
         cancel: Some(compact_cancel.clone()),
         work_diag: work_diag.cloned(),
+        substrate: substrate.clone(),
         pool: Arc::clone(pool),
         #[cfg(test)]
         worker_barrier: test_hooks.and_then(|h| h.worker_barrier.clone()),
@@ -2009,6 +2071,7 @@ async fn execute_dict_group_scan(
     partition_filter: Option<usize>,
     top_k: Option<DictTopKSpec>,
     work_diag: Option<DictWorkDiagnosticCounts>,
+    substrate: DictGroupSubstrateMetrics,
     #[cfg(test)] test_hooks: Option<DictExecTestHooks>,
 ) -> DataFusionResult<RetainedBatches> {
     let pool = Arc::clone(context.memory_pool());
@@ -2073,6 +2136,7 @@ async fn execute_dict_group_scan(
             target_partitions,
             top_k: compact_top_k,
             work_diag: work_diag.as_ref(),
+            substrate: &substrate,
             exec_cancel: &exec_cancel,
             pool: &pool,
             #[cfg(test)]
@@ -2125,6 +2189,7 @@ async fn execute_dict_group_scan(
         object_store: Arc::clone(&object_store),
         cancel: Some(exec_cancel.clone()),
         work_diag: work_diag.clone(),
+        substrate,
         pool: Arc::clone(&pool),
         #[cfg(test)]
         worker_barrier: test_hooks.as_ref().and_then(|h| h.worker_barrier.clone()),

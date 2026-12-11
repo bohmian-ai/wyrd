@@ -234,7 +234,7 @@ impl ComputedColSpec {
 /// - `date_part('second' | 'minute' | 'hour', to_timestamp_seconds(col0))`
 ///   (or `CAST(col0 AS Timestamp(Second, None))` / direct `Timestamp(Second, None)`).
 /// - `regexp_replace(col0, '^https?://(?:www\.)?([^/]+)/.*$', '\1')` (and without `www.`).
-fn detect_native_kernel(
+pub(crate) fn detect_native_kernel(
     expr: &Arc<dyn PhysicalExpr>,
     input_schema: &SchemaRef,
 ) -> Option<NativeKernel> {
@@ -2597,7 +2597,7 @@ fn eval_native_prefix_delim_inner(
 /// When `check_tail_newline` is `false`, the caller guarantees `bytes`
 /// contains no `b'\n'`, skipping any scan of the trailing path bytes.
 #[inline]
-fn extract_prefix_delim_bytes(
+pub(crate) fn extract_prefix_delim_bytes(
     bytes: &[u8],
     pattern: PrefixDelimPattern,
     check_tail_newline: bool,

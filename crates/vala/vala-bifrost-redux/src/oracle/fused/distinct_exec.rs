@@ -2904,9 +2904,9 @@ async fn try_ingest_file_full_dict_domain(
                 let validity = cached.validity_mask(ctx)?;
                 let (entry_hashes, precomputed_hashes) =
                     cache.entry_hashes_or_init(&cached, &validity);
-                aggregator.ingest_global_full_varbinview(
+                aggregator.ingest_global_full_cached_varbinview(
                     0,
-                    cached.array(),
+                    &cached,
                     &validity,
                     entry_hashes,
                     precomputed_hashes,
@@ -2916,6 +2916,7 @@ async fn try_ingest_file_full_dict_domain(
             drop(cached);
             scratch_res.sync_exact(prior_scratch)?;
         } else {
+            let prior_scratch = scratch_res.reserved();
             let est =
                 estimate_vortex_decoded_array_bytes(&values_arr, col_field.data_type(), values_len)
                     .max(MIN_SCRATCH_RESERVATION_BYTES);
@@ -2927,14 +2928,17 @@ async fn try_ingest_file_full_dict_domain(
                 .validity()
                 .and_then(|v| v.execute_mask(vbv.len(), ctx))
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            aggregator.ingest_global_full_varbinview(
+            let cached = Arc::new(crate::storage::CachedDecodedVarBinView::new_uncached(vbv));
+            aggregator.ingest_global_full_cached_varbinview(
                 0,
-                &vbv,
+                &cached,
                 &validity,
                 None,
                 0,
                 slice.row_count,
             )?;
+            drop(cached);
+            scratch_res.sync_exact(prior_scratch)?;
         }
     }
 

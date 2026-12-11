@@ -1394,6 +1394,7 @@ pub(super) mod tests {
                         ),
                     }],
                     None,
+                    None,
                     *FIXTURE_TENANT,
                     &schema,
                     Some(&requirements),

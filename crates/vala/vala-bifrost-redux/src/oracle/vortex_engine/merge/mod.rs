@@ -5628,7 +5628,7 @@ mod tests {
                 sf_strings.len() * size_of::<[u64; 2]>() + size_of::<Vec<[u64; 2]>>();
 
             let barrier = Barrier::new(4);
-            let results: Vec<Arc<Vec<[u64; 2]>>> = std::thread::scope(|scope| {
+            let results: Vec<_> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(4);
                 for _ in 0..4 {
                     let reg_ref = &reg;

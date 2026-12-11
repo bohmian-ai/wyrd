@@ -854,11 +854,14 @@ impl Scribe {
                 .tail_service()
                 .expect("constructed Scribe must retain a valid UUID stream identity"),
         );
-        let fragment_follower = Arc::new(PhysicalPlanFollower::new(ScribeTailResolver::new(
-            Arc::clone(&tail_service),
-            Arc::clone(&catalog),
-            resources.oracle_partitioning(),
-        )));
+        let fragment_follower = Arc::new(PhysicalPlanFollower::new(
+            ScribeTailResolver::new(
+                Arc::clone(&tail_service),
+                Arc::clone(&catalog),
+                resources.oracle_partitioning(),
+            )
+            .with_decode_depot(resources.decode_depot()),
+        ));
         // A WAL that faulted during boot replay never advertises ready.
         let advertise_ready = Arc::new(AtomicBool::new(
             activated && !ingest.wal_fault().is_cancelled(),

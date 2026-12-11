@@ -413,6 +413,9 @@ pub struct ScribeTailResolver<T = FetchLiveTailService> {
     /// The pod's Oracle partition sizing, the one the leader sized the query
     /// with; memtable batches are dealt by it.
     partitioning: crate::scan_sizing::OraclePartitioning,
+    /// Shared, pool-governed cross-query decode buffer depot plumbed into
+    /// staged Vortex scans.
+    decode_depot: Option<crate::resources::DecodeBufferDepot>,
 }
 
 /// Closed Scribe schema source separating production catalog IO from unit fixtures.
@@ -460,7 +463,16 @@ impl ScribeTailResolver<FetchLiveTailService> {
                 schemas: std::sync::RwLock::default(),
             },
             partitioning,
+            decode_depot: None,
         }
+    }
+
+    /// Attaches the pod's shared, pool-governed cross-query
+    /// [`crate::resources::DecodeBufferDepot`] for staged Vortex scans.
+    #[must_use]
+    pub fn with_decode_depot(mut self, decode_depot: crate::resources::DecodeBufferDepot) -> Self {
+        self.decode_depot = Some(decode_depot);
+        self
     }
 }
 
@@ -475,6 +487,7 @@ impl<T> ScribeTailResolver<T> {
                 4,
                 crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
             ),
+            decode_depot: None,
         }
     }
 }
@@ -568,6 +581,7 @@ impl<T> ScribeTailResolver<T> {
             let staged = staged_scan(
                 files,
                 lease,
+                self.decode_depot.clone(),
                 assignment.binding.tenant_id,
                 required_schema,
                 requirements,
@@ -603,6 +617,7 @@ impl<T> ScribeTailResolver<T> {
 pub(super) fn staged_scan(
     files: Vec<super::exec::HotFileSource>,
     lease: Option<Arc<crate::scribe::hot_source::StagedSourceLease>>,
+    decode_depot: Option<crate::resources::DecodeBufferDepot>,
     tenant: DataTenantId,
     required_schema: &SchemaRef,
     requirements: Option<&ReadRequirements>,
@@ -625,7 +640,10 @@ pub(super) fn staged_scan(
         effective_partitions,
         options.optimizer.repartition_file_min_size,
     ));
-    let objects = super::exec::HotObjects::Staged(lease);
+    let objects = super::exec::HotObjects::Staged {
+        lease,
+        decode_depot,
+    };
     let mut staged = super::exec::hot_file_scan(
         super::vortex_scan::vortex_source_with_options(
             &objects,

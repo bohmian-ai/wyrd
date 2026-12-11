@@ -2902,10 +2902,14 @@ async fn try_ingest_file_full_dict_domain(
                 aggregator.ingest_global_full_dict(0, retained, slice.row_count)?;
             } else {
                 let validity = cached.validity_mask(ctx)?;
+                let (entry_hashes, precomputed_hashes) =
+                    cache.entry_hashes_or_init(&cached, &validity);
                 aggregator.ingest_global_full_varbinview(
                     0,
                     cached.array(),
                     &validity,
+                    entry_hashes,
+                    precomputed_hashes,
                     slice.row_count,
                 )?;
             }
@@ -2923,7 +2927,14 @@ async fn try_ingest_file_full_dict_domain(
                 .validity()
                 .and_then(|v| v.execute_mask(vbv.len(), ctx))
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            aggregator.ingest_global_full_varbinview(0, &vbv, &validity, slice.row_count)?;
+            aggregator.ingest_global_full_varbinview(
+                0,
+                &vbv,
+                &validity,
+                None,
+                0,
+                slice.row_count,
+            )?;
         }
     }
 

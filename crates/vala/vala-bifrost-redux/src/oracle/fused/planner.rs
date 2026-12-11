@@ -1464,7 +1464,7 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
     };
 
     // Resolve sort expressions back to `outer_agg` output column indices
-    // (`0..group_len` = group keys, `group_len` = COUNT(*)).
+    // (`0..group_len` = group keys, `group_len..` = aggregate outputs).
     let map_sort_col_to_agg = |se: &PhysicalSortExpr| -> Option<usize> {
         let col = (se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
         let idx = col.index();
@@ -1476,7 +1476,17 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
 
     let primary_se = sort_exprs.first();
     let primary_agg_col = map_sort_col_to_agg(primary_se);
-    let primary_order = if primary_agg_col == Some(group_len) && primary_se.options.descending {
+    let primary_count_star_aggr_idx = primary_agg_col.and_then(|col_idx| {
+        if col_idx >= group_len && primary_se.options.descending {
+            let aggr_idx = col_idx - group_len;
+            let aggr = outer_agg.aggr_expr().get(aggr_idx)?;
+            if !aggr.is_distinct() && aggr.order_bys().is_empty() && is_count_star_aggr(aggr) {
+                return Some(aggr_idx);
+            }
+        }
+        None
+    });
+    let primary_order = if primary_count_star_aggr_idx.is_some() {
         PrimaryOrderKind::CountStarDesc
     } else {
         PrimaryOrderKind::Other
@@ -1506,14 +1516,16 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
         _ => (None, None),
     };
 
-    // Shared check: no FILTER, no DISTINCT, no GROUPING SETS, single COUNT(*) aggregate.
-    let is_single_count_star_agg = |agg: &AggregateExec| -> bool {
+    // Shared clause check: no GROUPING SETS, no FILTER, no DISTINCT, no
+    // aggregate ORDER BY, and at least one aggregate expression.
+    let has_supported_two_pass_clauses = |agg: &AggregateExec| -> bool {
         agg.group_expr().groups().len() <= 1
             && agg.filter_expr().iter().all(Option::is_none)
-            && agg.aggr_expr().len() == 1
-            && !agg.aggr_expr()[0].is_distinct()
-            && agg.aggr_expr()[0].order_bys().is_empty()
-            && is_count_star_aggr(&agg.aggr_expr()[0])
+            && !agg.aggr_expr().is_empty()
+            && agg
+                .aggr_expr()
+                .iter()
+                .all(|a| !a.is_distinct() && a.order_bys().is_empty())
     };
 
     // Verify this aggregate sits over a Vortex leaf (or over a distributed
@@ -1522,7 +1534,7 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
     let (output_mode, bottom_agg) = match outer_agg.mode() {
         AggregateMode::Final | AggregateMode::FinalPartitioned => {
             if crossed_network_boundary || passes_through_network_boundary(outer_agg.input()) {
-                if is_single_count_star_agg(outer_agg)
+                if has_supported_two_pass_clauses(outer_agg)
                     && primary_order == PrimaryOrderKind::CountStarDesc
                     && secondary_scalar_order.is_some()
                 {
@@ -1546,7 +1558,9 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
 
     let leaf = match_vortex_leaf(bottom_agg.input())?;
 
-    if !is_single_count_star_agg(bottom_agg) {
+    if !has_supported_two_pass_clauses(bottom_agg)
+        || bottom_agg.aggr_expr().len() != outer_agg.aggr_expr().len()
+    {
         return decline();
     }
 
@@ -1583,6 +1597,34 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
     let Ok(admission_spec) = TwoPassAdmissionSpec::try_new(eligibility) else {
         return decline();
     };
+
+    let Some(primary_aggr_idx) = primary_count_star_aggr_idx else {
+        return decline();
+    };
+    if !bottom_agg
+        .aggr_expr()
+        .get(primary_aggr_idx)
+        .is_some_and(is_count_star_aggr)
+    {
+        return decline();
+    }
+
+    // Match the primary `COUNT(*)` plus 0 or more ordinary scalar rider
+    // aggregates (`COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`).
+    let mut riders: Vec<RiderColSpec> = Vec::new();
+    let mut aggr_col_map: Vec<TwoPassOutputCol> = Vec::with_capacity(bottom_agg.aggr_expr().len());
+    for (aggr_idx, aggr_expr) in bottom_agg.aggr_expr().iter().enumerate() {
+        if aggr_idx == primary_aggr_idx || is_count_star_aggr(aggr_expr) {
+            aggr_col_map.push(TwoPassOutputCol::CountStar);
+        } else {
+            let Some(rider) = match_two_pass_rider_aggr(aggr_expr, &leaf) else {
+                return decline();
+            };
+            let r_idx = riders.len();
+            riders.push(rider);
+            aggr_col_map.push(TwoPassOutputCol::Rider(r_idx));
+        }
+    }
 
     // Resolve all group columns directly to raw scan columns of supported types.
     let mut group_scan_cols = Vec::with_capacity(group_len);
@@ -1645,6 +1687,15 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
             }
         })
         .collect();
+    let rider_col_count = riders.iter().filter(|r| r.col_idx.is_some()).count();
+    let rider_work_weight: u128 = riders
+        .iter()
+        .filter_map(|r| r.col_idx)
+        .map(|scan_idx| {
+            let dt = leaf.raw_schema.field(scan_idx).data_type();
+            u128::from(super::admission::default_column_byte_width(dt) as u64).saturating_add(8)
+        })
+        .sum();
     let cost_input = super::admission::TwoPassCostInput {
         columns: &cost_columns,
         pinned_scalar_pos,
@@ -1652,6 +1703,8 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
         estimated_rows,
         has_filter: leaf.vortex_source.predicate().is_some(),
         memory_budget_bytes: None,
+        rider_col_count,
+        rider_work_weight,
     };
     let Ok(scalar_group_pos) =
         super::admission::select_profitable_scalar_key_with_cost(&cost_input)
@@ -1660,7 +1713,7 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
     };
 
     // Build output column mapping from `outer_agg` through `between_proj` and `outer_proj_map`.
-    let agg_col_count = group_len + 1;
+    let agg_col_count = group_len + aggr_col_map.len();
     let after_between: Vec<usize> = match &between_proj {
         Some(m) => m.clone(),
         None => (0..agg_col_count).collect(),
@@ -1679,17 +1732,28 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
     }
     let mut output_col_map = Vec::with_capacity(final_agg_indices.len());
     for (out_idx, &agg_idx) in final_agg_indices.iter().enumerate() {
-        match agg_idx.cmp(&group_len) {
-            std::cmp::Ordering::Equal => {
-                if *out_schema.field(out_idx).data_type() != DataType::Int64 {
-                    return decline();
+        if agg_idx < group_len {
+            output_col_map.push(TwoPassOutputCol::GroupCol(agg_idx));
+        } else {
+            let Some(&mapped) = aggr_col_map.get(agg_idx - group_len) else {
+                return decline();
+            };
+            let actual_dt = out_schema.field(out_idx).data_type();
+            match mapped {
+                TwoPassOutputCol::CountStar => {
+                    if *actual_dt != DataType::Int64 {
+                        return decline();
+                    }
                 }
-                output_col_map.push(TwoPassOutputCol::CountStar);
+                TwoPassOutputCol::Rider(r_idx) => {
+                    let expected_dt = two_pass_rider_output_type(&riders[r_idx].kind);
+                    if *actual_dt != expected_dt {
+                        return decline();
+                    }
+                }
+                TwoPassOutputCol::GroupCol(_) => return decline(),
             }
-            std::cmp::Ordering::Less => {
-                output_col_map.push(TwoPassOutputCol::GroupCol(agg_idx));
-            }
-            std::cmp::Ordering::Greater => return decline(),
+            output_col_map.push(mapped);
         }
     }
 
@@ -1717,6 +1781,7 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
             raw_schema: leaf.raw_schema,
             group_scan_cols,
             scalar_group_pos,
+            riders,
             admission_spec,
             output_col_map,
             output_schema: out_schema,
@@ -1724,6 +1789,44 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
             has_filter,
         },
     )))
+}
+
+/// Matches a built-in ordinary scalar rider aggregate (`COUNT(col)`, `SUM(col)`,
+/// `AVG(col)`, `MIN(col)`, `MAX(col)`) for [`FusedTwoPassTopKExec`], rejecting
+/// custom UDAFs that merely share a built-in name and declining `Float32`
+/// `MIN`/`MAX` so `f32::total_cmp` and NaN payload semantics are never altered
+/// by widening to `f64`.
+fn match_two_pass_rider_aggr(
+    aggr: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
+    leaf: &MatchedLeaf,
+) -> Option<RiderColSpec> {
+    if aggr.is_distinct() || !aggr.order_bys().is_empty() {
+        return None;
+    }
+    let _ = identify_builtin_scalar_aggr(aggr)?;
+    let rider = match_distinct_rider_aggr(aggr, leaf)?;
+    if matches!(
+        rider.kind,
+        RiderKind::Min {
+            data_type: DataType::Float32
+        } | RiderKind::Max {
+            data_type: DataType::Float32
+        }
+    ) {
+        return None;
+    }
+    Some(rider)
+}
+
+/// Returns the finalized Arrow output [`DataType`] of a two-pass rider
+/// aggregate (`Single` / `Final` mode).
+fn two_pass_rider_output_type(kind: &RiderKind) -> DataType {
+    match kind {
+        RiderKind::CountStar | RiderKind::Count { .. } => DataType::Int64,
+        RiderKind::Sum { output_type, .. } => output_type.clone(),
+        RiderKind::Avg { .. } => DataType::Float64,
+        RiderKind::Min { data_type } | RiderKind::Max { data_type } => data_type.clone(),
+    }
 }
 
 // ---------------------------------------------------------------------------

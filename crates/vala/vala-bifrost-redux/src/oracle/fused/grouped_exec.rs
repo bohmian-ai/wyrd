@@ -1895,7 +1895,7 @@ async fn execute_compact_fingerprint_top_k(
         let cancel_w = merge_cancel.clone();
 
         merge_join.spawn(async move {
-            let mut table = CompactHashBucketTable::new();
+            let mut table = CompactHashBucketTable::with_top_k_limit(Some(top_k.limit));
             let mut table_res = FusedReservation::new(
                 format!("FusedDictGroupExec[compact_merge:{merge_idx}]"),
                 &pool_w,

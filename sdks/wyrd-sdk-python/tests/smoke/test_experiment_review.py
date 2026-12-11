@@ -31,6 +31,7 @@ from ._experiment_fixtures import (
     REQUIRED_REVIEW_TOOLS,
     REVIEW_PROMPT_SHA256,
     WORK_PLOT_DESTINATION,
+    ExperimentReviewFailure,
     _ReviewGatewayCallRow,
     build_benchmark_scorecard,
     format_benchmark_scorecard,
@@ -166,10 +167,16 @@ def test_experiment_review_live_openai_gpt_6_luna() -> None:
     passed = 0
     turns_list: list[int] = []
     tokens_list: list[int] = []
+    cached_list: list[int] = []
+    uncached_list: list[int] = []
+    costs_list: list[float] = []
     elapsed_list: list[float] = []
+    trial_records: list[dict[str, object]] = []
     failures: list[str] = []
 
     for trial in range(1, trials + 1):
+        trial_usage = None
+        trial_error: str | None = None
         try:
             outcome = run_experiment_review_journey(config)
             assert outcome.recorder is None
@@ -178,20 +185,57 @@ def test_experiment_review_live_openai_gpt_6_luna() -> None:
             assert outcome.usage.output_tokens > 0
             assert outcome.usage.elapsed_seconds > 0.0
             passed += 1
-            turns_list.append(outcome.usage.requests)
-            tokens_list.append(outcome.usage.input_tokens)
-            elapsed_list.append(outcome.usage.elapsed_seconds)
+            trial_usage = outcome.usage
+        except AssertionError as exc:
+            trial_error = str(exc)
+            failures.append(f"trial {trial}/{trials}: {exc}")
+            if isinstance(exc, ExperimentReviewFailure):
+                trial_usage = exc.usage
+
+        record: dict[str, object] = {
+            "trial": trial,
+            "outcome": "pass" if trial_error is None else "fail",
+        }
+        if trial_error is not None:
+            record["error"] = trial_error
+        if trial_usage is not None:
+            turns_list.append(trial_usage.requests)
+            tokens_list.append(trial_usage.input_tokens)
+            if trial_usage.cached_input_tokens is not None:
+                cached_list.append(trial_usage.cached_input_tokens)
+            if trial_usage.uncached_input_tokens is not None:
+                uncached_list.append(trial_usage.uncached_input_tokens)
+            if trial_usage.cost is not None:
+                costs_list.append(float(trial_usage.cost))
+            elapsed_list.append(trial_usage.elapsed_seconds)
+            record.update(
+                {
+                    "turns": trial_usage.requests,
+                    "input_tokens": trial_usage.input_tokens,
+                    "cached_input_tokens": trial_usage.cached_input_tokens,
+                    "uncached_input_tokens": trial_usage.uncached_input_tokens,
+                    "output_tokens": trial_usage.output_tokens,
+                    "reasoning_tokens": trial_usage.reasoning_tokens,
+                    "cost": trial_usage.cost,
+                    "currency": trial_usage.currency,
+                    "elapsed_seconds": round(trial_usage.elapsed_seconds, 2),
+                }
+            )
+        trial_records.append(record)
+        if trial_error is None and trial_usage is not None:
             print(
                 f"experiment_review_live trial={trial}/{trials} outcome=pass "
-                f"model={config.model} requests={outcome.usage.requests} "
-                f"input_tokens={outcome.usage.input_tokens} "
-                f"output_tokens={outcome.usage.output_tokens} "
-                f"reasoning_tokens={outcome.usage.reasoning_tokens} "
-                f"elapsed_seconds={outcome.usage.elapsed_seconds:.2f}"
+                f"model={config.model} requests={trial_usage.requests} "
+                f"input_tokens={trial_usage.input_tokens} "
+                f"cached_input_tokens={trial_usage.cached_input_tokens} "
+                f"uncached_input_tokens={trial_usage.uncached_input_tokens} "
+                f"output_tokens={trial_usage.output_tokens} "
+                f"reasoning_tokens={trial_usage.reasoning_tokens} "
+                f"cost={trial_usage.cost} currency={trial_usage.currency} "
+                f"elapsed_seconds={trial_usage.elapsed_seconds:.2f}"
             )
-        except AssertionError as exc:
-            failures.append(f"trial {trial}/{trials}: {exc}")
-            print(f"experiment_review_live trial={trial}/{trials} outcome=fail error={exc}")
+        else:
+            print(f"experiment_review_live trial={trial}/{trials} outcome=fail error={trial_error}")
 
     if trials > 1:
         summary = {
@@ -205,10 +249,23 @@ def test_experiment_review_live_openai_gpt_6_luna() -> None:
             "turns_range": [min(turns_list), max(turns_list)] if turns_list else None,
             "input_tokens_median": statistics.median(tokens_list) if tokens_list else None,
             "input_tokens_range": [min(tokens_list), max(tokens_list)] if tokens_list else None,
+            "cached_input_tokens_median": statistics.median(cached_list) if cached_list else None,
+            "uncached_input_tokens_median": (
+                statistics.median(uncached_list) if uncached_list else None
+            ),
+            "cost_median": (
+                round(statistics.median(costs_list), 6) if len(costs_list) == trials else None
+            ),
+            "cost_range": (
+                [round(min(costs_list), 6), round(max(costs_list), 6)]
+                if len(costs_list) == trials
+                else None
+            ),
             "elapsed_median": round(statistics.median(elapsed_list), 2) if elapsed_list else None,
             "elapsed_range": (
                 [round(min(elapsed_list), 2), round(max(elapsed_list), 2)] if elapsed_list else None
             ),
+            "per_trial": trial_records,
         }
         print(json.dumps(summary, sort_keys=True))
 
@@ -256,8 +313,13 @@ def test_benchmark_scorecard_tracks_per_turn_bloat_and_latency_split() -> None:
             terminal_at=t0 + timedelta(seconds=1.2),
             usage=[
                 {"dimension": "input_tokens", "quantity": 1000},
+                {"dimension": "cache_read_input_tokens", "quantity": 0},
                 {"dimension": "output_tokens", "quantity": 40},
+                {"dimension": "reasoning_output_tokens", "quantity": 12},
             ],
+            cost="0.0012",
+            currency="USD",
+            pricing_versions=["catalog:rev1"],
             request_payload={"input": [{"role": "user", "content": "review"}]},
             response_payload={
                 "output": [
@@ -274,8 +336,13 @@ def test_benchmark_scorecard_tracks_per_turn_bloat_and_latency_split() -> None:
             terminal_at=t0 + timedelta(seconds=3.0),
             usage=[
                 {"dimension": "input_tokens", "quantity": 2600},
+                {"dimension": "cache_read_input_tokens", "quantity": 900},
                 {"dimension": "output_tokens", "quantity": 90},
+                {"dimension": "reasoning_output_tokens", "quantity": 30},
             ],
+            cost="0.0023",
+            currency="USD",
+            pricing_versions=["catalog:rev1"],
             request_payload={"input": []},
             response_payload={
                 "output": [
@@ -292,8 +359,13 @@ def test_benchmark_scorecard_tracks_per_turn_bloat_and_latency_split() -> None:
             terminal_at=t0 + timedelta(seconds=5.5),
             usage=[
                 {"dimension": "input_tokens", "quantity": 4100},
+                {"dimension": "cache_read_input_tokens", "quantity": 2500},
                 {"dimension": "output_tokens", "quantity": 60},
+                {"dimension": "reasoning_output_tokens", "quantity": 18},
             ],
+            cost="0.0035",
+            currency="USD",
+            pricing_versions=["catalog:rev1"],
             request_payload={
                 "input": [
                     {
@@ -315,7 +387,17 @@ def test_benchmark_scorecard_tracks_per_turn_bloat_and_latency_split() -> None:
     )
     assert usage.requests == 3
     assert usage.input_tokens == 7700
+    assert usage.cached_input_tokens == 3400
+    assert usage.uncached_input_tokens == 4300
+    assert usage.reasoning_tokens == 60
+    assert usage.cost == "0.007"
+    assert usage.currency == "USD"
     assert scorecard.prompt_sha256 == REVIEW_PROMPT_SHA256
+    assert scorecard.cached_input_tokens == 3400
+    assert scorecard.uncached_input_tokens == 4300
+    assert scorecard.cost == "0.007"
+    assert scorecard.currency == "USD"
+    assert scorecard.pricing_versions == ("catalog:rev1",)
     assert scorecard.initial_input_tokens == 1000
     assert scorecard.peak_input_tokens == 4100
     assert scorecard.discovery_input_delta == 1600
@@ -327,4 +409,9 @@ def test_benchmark_scorecard_tracks_per_turn_bloat_and_latency_split() -> None:
     parsed = json.loads(rendered.splitlines()[-1])
     assert parsed["event"] == "experiment_review_scorecard"
     assert parsed["prompt_sha256"] == REVIEW_PROMPT_SHA256
+    assert parsed["cached_input_tokens"] == 3400
+    assert parsed["uncached_input_tokens"] == 4300
+    assert parsed["reasoning_tokens"] == 60
+    assert parsed["cost"] == "0.007"
+    assert parsed["currency"] == "USD"
     assert [t["delta_input_tokens"] for t in parsed["per_turn"]] == [0, 1600, 1500]

@@ -574,11 +574,11 @@ pub struct WyrdTestServerBuilder {
     /// variable, which is what every journey that never resolves a Vault
     /// credential wants.
     gateway_vault_backend: Option<(Url, String)>,
-    /// Price catalog document URL of the attached gateway; `None` points the
-    /// refresh at an unreachable local address so no test reaches the
-    /// public catalog. Boxed so the builder, which journeys hold across
+    /// Price catalog config of the attached gateway; `None` points the
+    /// refresh at an unreachable local address so offline tests never reach
+    /// the public catalog. Boxed so the builder, which journeys hold across
     /// awaits, stays small.
-    gateway_price_catalog: Option<Box<Url>>,
+    gateway_price_catalog: Option<Box<wyrd_server::config::GatewayPriceCatalogConfig>>,
     /// Replace the serve task with a cancellation-resistant test task.
     stalled_drain_for_test: Option<Arc<AtomicBool>>,
     /// Optional bounded drain budget copied into the bound server's config.
@@ -5089,7 +5089,12 @@ impl WyrdTestServerBuilder {
     /// provider. Delegates to [`Self::with_gateway_endpoints_for_test`] with
     /// no overrides, so each adapter keeps its production base URL.
     #[must_use]
-    pub fn with_live_gateway_providers_for_test(self) -> Self {
+    pub fn with_live_gateway_providers_for_test(mut self) -> Self {
+        if self.gateway_price_catalog.is_none() {
+            self.gateway_price_catalog = Some(Box::new(
+                wyrd_server::config::GatewayPriceCatalogConfig::default(),
+            ));
+        }
         self.with_gateway_endpoints_for_test(BuiltinEndpoints::default())
     }
 
@@ -5123,7 +5128,11 @@ impl WyrdTestServerBuilder {
     /// failed fetch, and no test ever reaches the public catalog.
     #[must_use]
     pub fn with_gateway_price_catalog_for_test(mut self, url: Url) -> Self {
-        self.gateway_price_catalog = Some(Box::new(url));
+        self.gateway_price_catalog =
+            Some(Box::new(wyrd_server::config::GatewayPriceCatalogConfig {
+                url,
+                refresh_interval_seconds: std::num::NonZeroU64::MIN,
+            }));
         self
     }
 
@@ -5996,9 +6005,8 @@ impl WyrdTestServerBuilder {
         if let Some(endpoints) = self.gateway_endpoints {
             config.gateway.endpoints = endpoints;
         }
-        if let Some(url) = &self.gateway_price_catalog {
-            config.gateway.price_catalog.url = Url::clone(url);
-            config.gateway.price_catalog.refresh_interval_seconds = std::num::NonZeroU64::MIN;
+        if let Some(catalog) = self.gateway_price_catalog {
+            config.gateway.price_catalog = *catalog;
         }
         if let Some(social) = &self.social {
             config.social = social.clone();

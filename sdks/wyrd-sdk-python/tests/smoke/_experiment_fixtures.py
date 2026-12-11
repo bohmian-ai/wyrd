@@ -27,6 +27,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -949,8 +950,8 @@ def _deploy_openai_for_review(admin: WyrdClient, config: ExperimentReviewConfig)
 # or code-mode mechanics, so turns/tokens measure Wyrd's own tool/execution plumbing.
 REVIEW_INSTRUCTIONS = (
     "You are an experiment review verifier. Inspect the latest finished Run of the named "
-    "Experiment, locate its plot PNG and CSV table outputs, download at least one original "
-    "file into /work and open that /work path, and inspect both the plot image and CSV table. "
+    "Experiment, locate its plot PNG and CSV table outputs, and inspect both the plot image "
+    "and CSV table. "
     "Return a passing Verdict whose data holds: selected_run_id, plot_max_category (largest bar "
     "label from the plot), plot_max_value (its integer value from the plot), table_selected_count "
     f"(integer count for segment '{TABLE_TARGET_SEGMENT}' from the table), table_total (integer "
@@ -1012,19 +1013,25 @@ class _ReviewGatewayCallRow(BaseModel):
     started_at: datetime | None = None
     terminal_at: datetime | None = None
     usage: list[dict[str, Any]] | None = None
+    cost: str | float | Decimal | None = None
+    currency: str | None = None
+    pricing_versions: list[str] | None = None
     request_payload: Any = None
     response_payload: Any = None
 
 
 @dataclass(frozen=True)
 class TurnTelemetry:
-    """Per-turn token growth, latency, and tool activity for context-bloat benchmarking."""
+    """Per-turn token growth, cache/cost accounting, latency, and tool activity."""
 
     turn: int
     input_tokens: int
+    cached_input_tokens: int | None
+    uncached_input_tokens: int | None
     delta_input_tokens: int
     output_tokens: int
     reasoning_tokens: int
+    cost: str | None
     llm_seconds: float
     calls: tuple[str, ...]
     has_image_input: bool
@@ -1040,8 +1047,13 @@ class ExperimentReviewScorecard:
     outcome: Literal["pass", "fail"]
     turns: int
     input_tokens: int
+    cached_input_tokens: int | None
+    uncached_input_tokens: int | None
     output_tokens: int
     reasoning_tokens: int
+    cost: str | None
+    currency: str | None
+    pricing_versions: tuple[str, ...]
     initial_input_tokens: int
     peak_input_tokens: int
     discovery_input_delta: int
@@ -1056,13 +1068,32 @@ class ExperimentReviewScorecard:
 
 @dataclass(frozen=True)
 class ExperimentReviewUsage:
-    """Aggregate gateway usage and elapsed time measured for one review execution."""
+    """Aggregate gateway usage, cost, and elapsed time measured for one review execution."""
 
     requests: int
     input_tokens: int
     output_tokens: int
     reasoning_tokens: int
     elapsed_seconds: float
+    cached_input_tokens: int | None = None
+    uncached_input_tokens: int | None = None
+    cost: str | None = None
+    currency: str | None = None
+
+
+class ExperimentReviewFailure(AssertionError):
+    """Assertion failure carrying the trial's measured usage and scorecard."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        usage: ExperimentReviewUsage,
+        scorecard: ExperimentReviewScorecard,
+    ) -> None:
+        super().__init__(message)
+        self.usage = usage
+        self.scorecard = scorecard
 
 
 @dataclass(frozen=True)
@@ -1153,8 +1184,14 @@ def build_benchmark_scorecard(
     """Compute aggregate usage and per-turn context-bloat/latency scorecard from gateway calls."""
     per_turn: list[TurnTelemetry] = []
     total_in = 0
+    total_cached = 0
+    any_cached_reported = False
     total_out = 0
     total_reasoning = 0
+    total_cost = Decimal(0)
+    all_rows_priced = bool(rows)
+    currencies: set[str] = set()
+    pricing_versions: set[str] = set()
     total_llm_seconds = 0.0
     prev_in: int | None = None
     discovery_delta = 0
@@ -1166,6 +1203,7 @@ def build_benchmark_scorecard(
 
     for idx, row in enumerate(rows, start=1):
         turn_in = 0
+        turn_cached: int | None = None
         turn_out = 0
         turn_reasoning = 0
         for entry in row.usage or []:
@@ -1173,13 +1211,30 @@ def build_benchmark_scorecard(
             qty = int(float(entry.get("quantity", 0)))
             if dim == "input_tokens":
                 turn_in += qty
+            elif dim == "cache_read_input_tokens":
+                turn_cached = (turn_cached or 0) + qty
+                any_cached_reported = True
             elif dim == "output_tokens":
                 turn_out += qty
-            elif dim == "reasoning_tokens":
+            elif dim in ("reasoning_output_tokens", "reasoning_tokens"):
                 turn_reasoning += qty
         total_in += turn_in
+        if turn_cached is not None:
+            total_cached += turn_cached
         total_out += turn_out
         total_reasoning += turn_reasoning
+
+        turn_cost_str: str | None = None
+        if row.cost is not None:
+            turn_cost = Decimal(str(row.cost))
+            total_cost += turn_cost
+            turn_cost_str = format(turn_cost.normalize(), "f")
+            if row.currency:
+                currencies.add(row.currency)
+        else:
+            all_rows_priced = False
+        for pv in row.pricing_versions or []:
+            pricing_versions.add(str(pv))
 
         delta_in = 0 if prev_in is None else turn_in - prev_in
         has_image = _request_has_image_input(row.request_payload)
@@ -1213,25 +1268,42 @@ def build_benchmark_scorecard(
                 call_counts["direct_tool"] += 1
         prev_calls = calls
 
+        turn_uncached = max(turn_in - turn_cached, 0) if turn_cached is not None else None
         per_turn.append(
             TurnTelemetry(
                 turn=idx,
                 input_tokens=turn_in,
+                cached_input_tokens=turn_cached,
+                uncached_input_tokens=turn_uncached,
                 delta_input_tokens=delta_in,
                 output_tokens=turn_out,
                 reasoning_tokens=turn_reasoning,
+                cost=turn_cost_str,
                 llm_seconds=round(llm_sec, 3),
                 calls=calls,
                 has_image_input=has_image,
             )
         )
 
+    agg_cached = total_cached if any_cached_reported else None
+    agg_uncached = max(total_in - total_cached, 0) if any_cached_reported else None
+    agg_currency = next(iter(currencies)) if len(currencies) == 1 else None
+    agg_cost = (
+        format(total_cost.normalize(), "f")
+        if all_rows_priced and (agg_currency is not None or not currencies)
+        else None
+    )
+
     usage = ExperimentReviewUsage(
         requests=len(rows),
         input_tokens=total_in,
+        cached_input_tokens=agg_cached,
+        uncached_input_tokens=agg_uncached,
         output_tokens=total_out,
         reasoning_tokens=total_reasoning,
         elapsed_seconds=elapsed_seconds,
+        cost=agg_cost,
+        currency=agg_currency,
     )
     scorecard = ExperimentReviewScorecard(
         model=model,
@@ -1240,8 +1312,13 @@ def build_benchmark_scorecard(
         outcome=outcome,
         turns=len(per_turn),
         input_tokens=total_in,
+        cached_input_tokens=agg_cached,
+        uncached_input_tokens=agg_uncached,
         output_tokens=total_out,
         reasoning_tokens=total_reasoning,
+        cost=agg_cost,
+        currency=agg_currency,
+        pricing_versions=tuple(sorted(pricing_versions)),
         initial_input_tokens=per_turn[0].input_tokens if per_turn else 0,
         peak_input_tokens=max((t.input_tokens for t in per_turn), default=0),
         discovery_input_delta=discovery_delta,
@@ -1258,21 +1335,36 @@ def build_benchmark_scorecard(
 
 def format_benchmark_scorecard(scorecard: ExperimentReviewScorecard) -> str:
     """Format a compact per-turn context-bloat table and JSON scorecard line."""
+    cache_part = (
+        f"cached={scorecard.cached_input_tokens} uncached={scorecard.uncached_input_tokens}"
+        if scorecard.cached_input_tokens is not None
+        else "cached=unknown"
+    )
+    cost_part = (
+        f"cost={scorecard.cost} {scorecard.currency or ''}".strip()
+        if scorecard.cost is not None
+        else "cost=unknown"
+    )
     lines = [
         f"experiment_review_benchmark outcome={scorecard.outcome} model={scorecard.model} "
         f"effort={scorecard.reasoning_effort} prompt_sha={scorecard.prompt_sha256} "
-        f"turns={scorecard.turns} in={scorecard.input_tokens} out={scorecard.output_tokens} "
-        f"reasoning={scorecard.reasoning_tokens} elapsed={scorecard.elapsed_seconds:.2f}s "
-        f"(llm={scorecard.llm_seconds:.2f}s, tools={scorecard.tool_and_overhead_seconds:.2f}s) "
+        f"turns={scorecard.turns} in={scorecard.input_tokens} ({cache_part}) "
+        f"out={scorecard.output_tokens} reasoning={scorecard.reasoning_tokens} {cost_part} "
+        f"elapsed={scorecard.elapsed_seconds:.2f}s "
+        f"(llm={scorecard.llm_seconds:.2f}s, overhead={scorecard.tool_and_overhead_seconds:.2f}s) "
         f"bloat=(init={scorecard.initial_input_tokens}, peak={scorecard.peak_input_tokens}, "
         f"disc_delta={scorecard.discovery_input_delta}, exec_delta={scorecard.execution_input_delta}, "
         f"img_delta={scorecard.image_turn_input_delta}) calls={scorecard.call_counts}"
     ]
     for turn in scorecard.per_turn:
         img_tag = " [img]" if turn.has_image_input else ""
+        cached_tag = (
+            f" cached={turn.cached_input_tokens}" if turn.cached_input_tokens is not None else ""
+        )
         lines.append(
-            f"  turn={turn.turn:02d} in={turn.input_tokens} ({turn.delta_input_tokens:+d}) "
-            f"out={turn.output_tokens} llm={turn.llm_seconds:.2f}s{img_tag} -> {', '.join(turn.calls)}"
+            f"  turn={turn.turn:02d} in={turn.input_tokens} ({turn.delta_input_tokens:+d}){cached_tag} "
+            f"out={turn.output_tokens} rsn={turn.reasoning_tokens} llm={turn.llm_seconds:.2f}s{img_tag} "
+            f"-> {', '.join(turn.calls)}"
         )
     payload = {
         "event": "experiment_review_scorecard",
@@ -1282,8 +1374,13 @@ def format_benchmark_scorecard(scorecard: ExperimentReviewScorecard) -> str:
         "prompt_sha256": scorecard.prompt_sha256,
         "turns": scorecard.turns,
         "input_tokens": scorecard.input_tokens,
+        "cached_input_tokens": scorecard.cached_input_tokens,
+        "uncached_input_tokens": scorecard.uncached_input_tokens,
         "output_tokens": scorecard.output_tokens,
         "reasoning_tokens": scorecard.reasoning_tokens,
+        "cost": scorecard.cost,
+        "currency": scorecard.currency,
+        "pricing_versions": list(scorecard.pricing_versions),
         "initial_input_tokens": scorecard.initial_input_tokens,
         "peak_input_tokens": scorecard.peak_input_tokens,
         "discovery_input_delta": scorecard.discovery_input_delta,
@@ -1297,9 +1394,12 @@ def format_benchmark_scorecard(scorecard: ExperimentReviewScorecard) -> str:
             {
                 "turn": t.turn,
                 "input_tokens": t.input_tokens,
+                "cached_input_tokens": t.cached_input_tokens,
+                "uncached_input_tokens": t.uncached_input_tokens,
                 "delta_input_tokens": t.delta_input_tokens,
                 "output_tokens": t.output_tokens,
                 "reasoning_tokens": t.reasoning_tokens,
+                "cost": t.cost,
                 "llm_seconds": t.llm_seconds,
                 "calls": list(t.calls),
                 "has_image_input": t.has_image_input,
@@ -1319,9 +1419,10 @@ def _measure_gateway_usage_and_scorecard(
     elapsed_seconds: float,
     outcome: Literal["pass", "fail"],
 ) -> tuple[ExperimentReviewUsage, ExperimentReviewScorecard]:
-    """Query ``bifrost.gateway.calls`` for per-turn context bloat, latency, and aggregate usage."""
+    """Query ``bifrost.gateway.calls`` for per-turn context bloat, cache/cost, and latency."""
     rows: list[_ReviewGatewayCallRow] = Bifrost(client=admin).sql(
-        "SELECT started_at, terminal_at, usage, request_payload, response_payload "
+        "SELECT started_at, terminal_at, usage, cost, currency, pricing_versions, "
+        "request_payload, response_payload "
         "FROM bifrost.gateway.calls WHERE run_id = $1 ORDER BY started_at",
         [subject_run_id],
         model=_ReviewGatewayCallRow,
@@ -1443,8 +1544,15 @@ def _is_work_open(call: Mapping[str, Any]) -> bool:
     )
 
 
-def run_experiment_review_journey(config: ExperimentReviewConfig) -> ExperimentReviewOutcome:
+def run_experiment_review_journey(
+    config: ExperimentReviewConfig,
+    *,
+    require_work_download: bool | None = None,
+) -> ExperimentReviewOutcome:
     """Execute the full public Python Experiment review journey in offline or live mode."""
+    enforce_work_download = (
+        (not config.live) if require_work_download is None else require_work_download
+    )
     experiment_name = "region-segment-review"
     outcome: ExperimentReviewOutcome | None = None
     with (
@@ -1521,171 +1629,177 @@ def run_experiment_review_journey(config: ExperimentReviewConfig) -> ExperimentR
         tool_calls: Sequence[Mapping[str, Any]] = list(req_details.get("tool_calls") or [])
         report = req_result.get("data")
 
-        assert status["status"] == "completed", _format_review_diagnostics(
-            stage="delivery",
-            detail=f"execution status was {status['status']!r}",
-            older_run_id=older_run_id,
-            latest_run_id=latest_run_id,
-            report=report,
-            tool_calls=tool_calls,
-            usage=usage,
-        )
-        assert result.verdict == "passed", _format_review_diagnostics(
-            stage="interpretation",
-            detail=f"verdict was {result.verdict!r}: {req_result.get('reason')}",
-            older_run_id=older_run_id,
-            latest_run_id=latest_run_id,
-            report=report,
-            tool_calls=tool_calls,
-            usage=usage,
-        )
-        assert report is not None, _format_review_diagnostics(
-            stage="interpretation",
-            detail="missing structured report data",
-            older_run_id=older_run_id,
-            latest_run_id=latest_run_id,
-            report=None,
-            tool_calls=tool_calls,
-            usage=usage,
-        )
-
-        # Selection assertions.
-        assert report.selected_run_id == latest_run_id, _format_review_diagnostics(
-            stage="selection",
-            detail=f"selected Run {report.selected_run_id!r} != latest {latest_run_id!r}",
-            older_run_id=older_run_id,
-            latest_run_id=latest_run_id,
-            report=report,
-            tool_calls=tool_calls,
-            usage=usage,
-        )
-        assert report.selected_run_id != older_run_id
-        assert (report.plot_artifact_uid, report.plot_artifact_version) == (
-            latest_plot_ref.uid,
-            latest_plot_ref.version,
-        ), _format_review_diagnostics(
-            stage="selection",
-            detail="reported plot Artifact version/UID disagreed with latest Run plot",
-            older_run_id=older_run_id,
-            latest_run_id=latest_run_id,
-            report=report,
-            tool_calls=tool_calls,
-            usage=usage,
-        )
-        assert (report.table_artifact_uid, report.table_artifact_version) == (
-            latest_table_ref.uid,
-            latest_table_ref.version,
-        ), _format_review_diagnostics(
-            stage="selection",
-            detail="reported table Artifact version/UID disagreed with latest Run table",
-            older_run_id=older_run_id,
-            latest_run_id=latest_run_id,
-            report=report,
-            tool_calls=tool_calls,
-            usage=usage,
-        )
-
-        # Delivery assertions: required tools ran, downloaded to /work, opened /work path.
-        called_tools = {str(call["tool"]) for call in tool_calls if not call.get("error")}
-        for required_tool in (
-            "experiments.search_runs",
-            "experiments.list_artifacts",
-            "artifacts.download",
-            "artifacts.open",
-        ):
-            assert required_tool in called_tools, _format_review_diagnostics(
+        try:
+            assert status["status"] == "completed", _format_review_diagnostics(
                 stage="delivery",
-                detail=f"required tool {required_tool!r} did not succeed",
+                detail=f"execution status was {status['status']!r}",
                 older_run_id=older_run_id,
                 latest_run_id=latest_run_id,
                 report=report,
                 tool_calls=tool_calls,
                 usage=usage,
             )
-        download_calls = [
-            call
-            for call in tool_calls
-            if call["tool"] == "artifacts.download" and not call.get("error")
-        ]
-        assert any(_is_work_download(call) for call in download_calls), _format_review_diagnostics(
-            stage="delivery",
-            detail="no successful artifacts.download to /work recorded",
-            older_run_id=older_run_id,
-            latest_run_id=latest_run_id,
-            report=report,
-            tool_calls=tool_calls,
-            usage=usage,
-        )
-        open_calls = [
-            call
-            for call in tool_calls
-            if call["tool"] == "artifacts.open" and not call.get("error")
-        ]
-        assert any(_is_work_open(call) for call in open_calls), _format_review_diagnostics(
-            stage="delivery",
-            detail="no successful artifacts.open of a downloaded /work path recorded",
-            older_run_id=older_run_id,
-            latest_run_id=latest_run_id,
-            report=report,
-            tool_calls=tool_calls,
-            usage=usage,
-        )
-
-        # Interpretation assertions: exact plot-only and table-only facts + valid citations.
-        assert (report.plot_max_category.strip().lower(), report.plot_max_value) == (
-            LATEST_TRIAL.plot_max_category,
-            LATEST_TRIAL.plot_max_value,
-        ), _format_review_diagnostics(
-            stage="interpretation",
-            detail="plot max category/value did not match latest plot",
-            older_run_id=older_run_id,
-            latest_run_id=latest_run_id,
-            report=report,
-            tool_calls=tool_calls,
-            usage=usage,
-        )
-        assert (report.table_selected_count, report.table_total) == (
-            LATEST_TRIAL.table_selected_count,
-            LATEST_TRIAL.table_total,
-        ), _format_review_diagnostics(
-            stage="interpretation",
-            detail="table selected count / total did not match latest table",
-            older_run_id=older_run_id,
-            latest_run_id=latest_run_id,
-            report=report,
-            tool_calls=tool_calls,
-            usage=usage,
-        )
-        citations = req_result.get("citations") or []
-        rejected_citations = req_result.get("rejected_citations") or []
-        assert citations and not rejected_citations, _format_review_diagnostics(
-            stage="interpretation",
-            detail=f"citations={citations} rejected={rejected_citations}",
-            older_run_id=older_run_id,
-            latest_run_id=latest_run_id,
-            report=report,
-            tool_calls=tool_calls,
-            usage=usage,
-        )
-        evidence_slots = details["outcome"]["evidence"]
-        cited_uids: set[str] = set()
-        for citation in citations:
-            ev = evidence_slots.get(citation["slot"])
-            if ev is not None and ev["kind"] == "artifact":
-                uid = ev["artifact"].get("uid")
-                if uid is not None:
-                    cited_uids.add(uid)
-        assert latest_plot_ref.uid in cited_uids and latest_table_ref.uid in cited_uids, (
-            _format_review_diagnostics(
+            assert result.verdict == "passed", _format_review_diagnostics(
                 stage="interpretation",
-                detail=f"citations did not cover both latest plot and table Artifacts; cited_uids={cited_uids}",
+                detail=f"verdict was {result.verdict!r}: {req_result.get('reason')}",
                 older_run_id=older_run_id,
                 latest_run_id=latest_run_id,
                 report=report,
                 tool_calls=tool_calls,
                 usage=usage,
             )
-        )
+            assert report is not None, _format_review_diagnostics(
+                stage="interpretation",
+                detail="missing structured report data",
+                older_run_id=older_run_id,
+                latest_run_id=latest_run_id,
+                report=None,
+                tool_calls=tool_calls,
+                usage=usage,
+            )
+
+            # Selection assertions.
+            assert report.selected_run_id == latest_run_id, _format_review_diagnostics(
+                stage="selection",
+                detail=f"selected Run {report.selected_run_id!r} != latest {latest_run_id!r}",
+                older_run_id=older_run_id,
+                latest_run_id=latest_run_id,
+                report=report,
+                tool_calls=tool_calls,
+                usage=usage,
+            )
+            assert report.selected_run_id != older_run_id
+            assert (report.plot_artifact_uid, report.plot_artifact_version) == (
+                latest_plot_ref.uid,
+                latest_plot_ref.version,
+            ), _format_review_diagnostics(
+                stage="selection",
+                detail="reported plot Artifact version/UID disagreed with latest Run plot",
+                older_run_id=older_run_id,
+                latest_run_id=latest_run_id,
+                report=report,
+                tool_calls=tool_calls,
+                usage=usage,
+            )
+            assert (report.table_artifact_uid, report.table_artifact_version) == (
+                latest_table_ref.uid,
+                latest_table_ref.version,
+            ), _format_review_diagnostics(
+                stage="selection",
+                detail="reported table Artifact version/UID disagreed with latest Run table",
+                older_run_id=older_run_id,
+                latest_run_id=latest_run_id,
+                report=report,
+                tool_calls=tool_calls,
+                usage=usage,
+            )
+
+            # Delivery assertions: required tools ran (and /work download+open when enforced).
+            called_tools = {str(call["tool"]) for call in tool_calls if not call.get("error")}
+            required_tools = (
+                "experiments.search_runs",
+                "experiments.list_artifacts",
+                "artifacts.open",
+            ) + (("artifacts.download",) if enforce_work_download else ())
+            for required_tool in required_tools:
+                assert required_tool in called_tools, _format_review_diagnostics(
+                    stage="delivery",
+                    detail=f"required tool {required_tool!r} did not succeed",
+                    older_run_id=older_run_id,
+                    latest_run_id=latest_run_id,
+                    report=report,
+                    tool_calls=tool_calls,
+                    usage=usage,
+                )
+            if enforce_work_download:
+                download_calls = [
+                    call
+                    for call in tool_calls
+                    if call["tool"] == "artifacts.download" and not call.get("error")
+                ]
+                assert any(_is_work_download(call) for call in download_calls), (
+                    _format_review_diagnostics(
+                        stage="delivery",
+                        detail="no successful artifacts.download to /work recorded",
+                        older_run_id=older_run_id,
+                        latest_run_id=latest_run_id,
+                        report=report,
+                        tool_calls=tool_calls,
+                        usage=usage,
+                    )
+                )
+                open_calls = [
+                    call
+                    for call in tool_calls
+                    if call["tool"] == "artifacts.open" and not call.get("error")
+                ]
+                assert any(_is_work_open(call) for call in open_calls), _format_review_diagnostics(
+                    stage="delivery",
+                    detail="no successful artifacts.open of a downloaded /work path recorded",
+                    older_run_id=older_run_id,
+                    latest_run_id=latest_run_id,
+                    report=report,
+                    tool_calls=tool_calls,
+                    usage=usage,
+                )
+
+            # Interpretation assertions: exact plot-only and table-only facts + valid citations.
+            assert (report.plot_max_category.strip().lower(), report.plot_max_value) == (
+                LATEST_TRIAL.plot_max_category,
+                LATEST_TRIAL.plot_max_value,
+            ), _format_review_diagnostics(
+                stage="interpretation",
+                detail="plot max category/value did not match latest plot",
+                older_run_id=older_run_id,
+                latest_run_id=latest_run_id,
+                report=report,
+                tool_calls=tool_calls,
+                usage=usage,
+            )
+            assert (report.table_selected_count, report.table_total) == (
+                LATEST_TRIAL.table_selected_count,
+                LATEST_TRIAL.table_total,
+            ), _format_review_diagnostics(
+                stage="interpretation",
+                detail="table selected count / total did not match latest table",
+                older_run_id=older_run_id,
+                latest_run_id=latest_run_id,
+                report=report,
+                tool_calls=tool_calls,
+                usage=usage,
+            )
+            citations = req_result.get("citations") or []
+            rejected_citations = req_result.get("rejected_citations") or []
+            assert citations and not rejected_citations, _format_review_diagnostics(
+                stage="interpretation",
+                detail=f"citations={citations} rejected={rejected_citations}",
+                older_run_id=older_run_id,
+                latest_run_id=latest_run_id,
+                report=report,
+                tool_calls=tool_calls,
+                usage=usage,
+            )
+            evidence_slots = details["outcome"]["evidence"]
+            cited_uids: set[str] = set()
+            for citation in citations:
+                ev = evidence_slots.get(citation["slot"])
+                if ev is not None and ev["kind"] == "artifact":
+                    uid = ev["artifact"].get("uid")
+                    if uid is not None:
+                        cited_uids.add(uid)
+            assert latest_plot_ref.uid in cited_uids and latest_table_ref.uid in cited_uids, (
+                _format_review_diagnostics(
+                    stage="interpretation",
+                    detail=f"citations did not cover both latest plot and table Artifacts; cited_uids={cited_uids}",
+                    older_run_id=older_run_id,
+                    latest_run_id=latest_run_id,
+                    report=report,
+                    tool_calls=tool_calls,
+                    usage=usage,
+                )
+            )
+        except AssertionError as exc:
+            raise ExperimentReviewFailure(str(exc), usage=usage, scorecard=scorecard) from exc
 
         # Agreement with Bifrost experiment artifacts and storage objects.
         _assert_bifrost_artifact_agreement(admin, latest_run_id, latest_plot_ref, latest_table_ref)

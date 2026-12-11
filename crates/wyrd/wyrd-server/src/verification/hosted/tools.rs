@@ -1588,13 +1588,14 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
             }, "required": ["card"], "additionalProperties": false}),
         ),
         BuiltinTool::ArtifactsDownload => (
-            "Copy one file of an exact Artifact `card`, at its `path`, into `destination`, a \
-             new file path under /work, as its verified original; an existing destination is \
-             refused, never replaced. The bytes are checked against the stored size and \
-             digest before they appear, and count against the /work budget. Returns the \
-             `/work` `path`, the exact `card` with its UID, `artifact_path`, `size_bytes`, \
-             and `sha256`. artifacts.open on the returned path reports this original while \
-             the file is unchanged.",
+            "Materialize one Artifact file into /work for script or code.run processing (not \
+             needed just to inspect a file — call artifacts.open directly). Copies an exact \
+             Artifact `card`, at its `path`, into `destination`, a new file path under /work, as \
+             its verified original; an existing destination is refused, never replaced. The bytes \
+             are checked against the stored size and digest before they appear, and count against \
+             the /work budget. Returns the `/work` `path`, the exact `card` with its UID, \
+             `artifact_path`, `size_bytes`, and `sha256`. artifacts.open on the returned path \
+             reports this original while the file is unchanged.",
             json!({"type": "object", "properties": {
                 "card": card_ref(),
                 "path": {"type": "string", "description": "Card-relative file path artifacts.list_files reports."},
@@ -1602,7 +1603,9 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
             }, "required": ["card", "path", "destination"], "additionalProperties": false}),
         ),
         BuiltinTool::ArtifactsOpen => (
-            "Open a bounded selection of one file and see it: `source` is exactly one of \
+            "Open an Artifact file directly using its Card reference and path, or open a /work, \
+             /inputs, or external file, to inspect its image pixels, table rows, or text without \
+             downloading first. `source` is exactly one of \
              `artifact` (an exact Artifact `card` and file `path`), `workspace` (an /inputs \
              or /work `path`), or `external` (the `handle` of a file a registered server's \
              tool returned in this step, listed in that result's `files`). `selection` is the \

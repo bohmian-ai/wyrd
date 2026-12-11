@@ -2,6 +2,9 @@
 //! [`super::TrackedReservation`] accounting for fused `COUNT(DISTINCT)` +
 //! ordinary rider aggregation.
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
@@ -85,6 +88,11 @@ pub(crate) struct MergeTable<K: MergeGroupKey> {
     /// integrated owner folding; incremented only by parallel sub-bucket merge).
     #[cfg(test)]
     post_dedup_group_reprobes: usize,
+    /// Count of actual post-dedup group-table lookups executed against this
+    /// table across [`Self::find_slot`], [`Self::try_fold_distinct_one`],
+    /// [`Self::try_fold_distinct_value`], and [`Self::record_post_dedup_probe`].
+    #[cfg(test)]
+    group_table_lookups: AtomicUsize,
 }
 
 impl<K: MergeGroupKey> MergeTable<K> {
@@ -111,6 +119,8 @@ impl<K: MergeGroupKey> MergeTable<K> {
             dense_int_failed: false,
             #[cfg(test)]
             post_dedup_group_reprobes: 0,
+            #[cfg(test)]
+            group_table_lookups: AtomicUsize::new(0),
         }
     }
 
@@ -183,6 +193,8 @@ impl<K: MergeGroupKey> MergeTable<K> {
             dense_int_failed: false,
             #[cfg(test)]
             post_dedup_group_reprobes: 0,
+            #[cfg(test)]
+            group_table_lookups: AtomicUsize::new(0),
         }
     }
 
@@ -208,12 +220,25 @@ impl<K: MergeGroupKey> MergeTable<K> {
         self.post_dedup_group_reprobes
     }
 
+    /// Returns the total number of actual post-dedup group-table lookups
+    /// recorded on this table across [`Self::find_slot`],
+    /// [`Self::try_fold_distinct_one`], [`Self::try_fold_distinct_value`], and
+    /// [`Self::record_post_dedup_probe`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn group_table_lookups(&self) -> usize {
+        self.group_table_lookups.load(AtomicOrdering::Relaxed)
+    }
+
     /// Records a post-dedup group probe outcome: increments
+    /// `group_table_lookups` unconditionally for every probe, and increments
     /// `post_dedup_group_reprobes` whenever a post-dedup fold call probes an
     /// already-present group in [`MergeTable`].
     #[cfg(test)]
     #[inline]
     pub(crate) fn record_post_dedup_probe(&mut self, inserted: bool) {
+        self.group_table_lookups
+            .fetch_add(1, AtomicOrdering::Relaxed);
         if !inserted {
             self.post_dedup_group_reprobes = self.post_dedup_group_reprobes.saturating_add(1);
         }
@@ -237,6 +262,11 @@ impl<K: MergeGroupKey> MergeTable<K> {
         arena: &ByteArena,
         hasher: &LocalByteHasher,
     ) -> Option<usize> {
+        #[cfg(test)]
+        {
+            self.group_table_lookups
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
         if !self.dense_int_slots.is_empty()
             && let Some(dense_idx) = small_nonneg_int_key(key)
         {
@@ -459,6 +489,11 @@ impl<K: MergeGroupKey> MergeTable<K> {
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<()> {
+        #[cfg(test)]
+        {
+            self.group_table_lookups
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
         if let Some((last_k, last_slot)) = self.last_slot
             && last_k.eq_key(key, arena)
         {
@@ -537,6 +572,11 @@ impl<K: MergeGroupKey> MergeTable<K> {
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<()> {
+        #[cfg(test)]
+        {
+            self.group_table_lookups
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
         let slot = if let Some((last_k, last_slot)) = self.last_slot
             && last_k.eq_key(key, arena)
         {

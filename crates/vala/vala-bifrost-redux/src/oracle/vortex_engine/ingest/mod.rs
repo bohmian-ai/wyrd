@@ -216,14 +216,14 @@ impl SegmentScratchBufs {
     }
 }
 
-/// Narrow 64-bit (24-byte [`CompactFixed64StrKey`] + 8-byte `u64`) or wide
-/// 128-bit (48-byte `(u128, HashedGermanStr)` + 16-byte `u128`) worker-local
+/// Narrow 64-bit (32-byte carried-hash [`CompactFixed64StrKey`] + 8-byte `u64`)
+/// or wide 128-bit (48-byte `(u128, HashedGermanStr)` + 16-byte `u128`) worker-local
 /// `FixedPlusStr` state pairing `main` and lazy `empty_str` in one enum so
 /// lane mismatches are unrepresentable.
 pub(crate) enum FixedPlusStrLane {
     /// Compact 64-bit fixed-key lane (`total_bits <= 64`).
     U64 {
-        /// Main 24-byte [`CompactFixed64StrKey`] state for `NULL` and non-empty strings.
+        /// Main 32-byte carried-hash [`CompactFixed64StrKey`] state for `NULL` and non-empty strings.
         main: WorkerKeyState<CompactFixed64StrKey>,
         /// Lazily allocated 8-byte `u64` state for non-null `""` strings.
         empty_str: Option<Box<WorkerKeyState<u64>>>,
@@ -2335,7 +2335,7 @@ type EmptySideSlot<'a, E> = (
 );
 
 /// Fixed-width key word and paired `FixedPlusStr` main-lane [`GroupKey`]
-/// unifying narrow 64-bit ([`CompactFixed64StrKey`], 24 B) and wide 128-bit
+/// unifying narrow 64-bit ([`CompactFixed64StrKey`], 32 B) and wide 128-bit
 /// (`(u128, HashedGermanStr)`, 48 B) execution without duplicating ingest loops.
 trait FixedPlusStrWord: FixedIntKey {
     /// Main-lane [`GroupKey`] for non-empty and `NULL` strings.
@@ -2359,14 +2359,14 @@ impl FixedPlusStrWord for u64 {
     #[inline]
     fn make_main_key_and_hash(self, gs: GermanStr, str_hash: u64) -> (Self::MainKey, u64) {
         (
-            CompactFixed64StrKey::new(self, gs),
+            CompactFixed64StrKey::new(self, gs, str_hash),
             self.hash_main(str_hash),
         )
     }
 
     #[inline]
-    fn make_main_key(self, gs: GermanStr, _str_hash: u64) -> Self::MainKey {
-        CompactFixed64StrKey::new(self, gs)
+    fn make_main_key(self, gs: GermanStr, str_hash: u64) -> Self::MainKey {
+        CompactFixed64StrKey::new(self, gs, str_hash)
     }
 
     #[inline]
@@ -3662,9 +3662,10 @@ mod tests {
         use crate::oracle::fused::test_support::count_thread_allocation_stats;
 
         // 1. Compile-time and runtime key-width invariants.
-        const { assert!(size_of::<CompactFixed64StrKey>() <= 24) };
+        const { assert!(size_of::<CompactFixed64StrKey>() <= 32) };
         const { assert!(size_of::<CompactFixed64StrKey>() < size_of::<(u128, HashedGermanStr)>()) };
-        assert_eq!(size_of::<CompactFixed64StrKey>(), 24);
+        assert_eq!(size_of::<CompactFixed64StrKey>(), 32);
+        const { assert!(<CompactFixed64StrKey as super::super::key_layout::GroupKey>::CHEAP_REHASH) };
 
         // 2. Direct Q14/Q18 shape ingest + merge work-budget verification.
         let key_cols = vec![

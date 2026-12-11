@@ -13,13 +13,16 @@
 //! When [`super::work_diagnostics_enabled`] is `false`, zero work-diagnostic
 //! counter state is allocated or registered on the operator's `MetricsSet`.
 
+use std::collections::HashMap;
 use std::fmt::{self, Debug, Formatter};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
@@ -33,13 +36,13 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream,
 };
-use futures_util::StreamExt as _;
+use futures_util::{Stream, StreamExt as _};
 use object_store::ObjectStore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex::array::VortexSessionExecute as _;
 use vortex::encodings::fastlanes::PrimitiveTileScratch;
-use vortex_datafusion::VortexSource;
+use vortex_datafusion::{VortexAccessPlan, VortexScanBatch, VortexSource};
 
 use super::dictionary::countwalk::{
     CompactConfirmedWinner, CompactEmitOpts, CompactFingerprintCollector, CompactHashBucketTable,
@@ -85,6 +88,8 @@ pub(crate) struct DictExecTestHooks {
     pub(crate) worker_barrier: Option<Arc<tokio::sync::Barrier>>,
     /// Exact number of workers spawned for this execution.
     pub(crate) spawned_workers: Arc<AtomicUsize>,
+    /// Exact number of workers that actively processed at least one scan batch.
+    pub(crate) active_workers: Arc<AtomicUsize>,
     /// Optional cancellation token injected directly into the execution for
     /// in-flight cancellation settlement tests.
     pub(crate) cancel_override: Option<CancellationToken>,
@@ -466,6 +471,18 @@ impl ExecutionPlan for FusedDictGroupExec {
     }
 }
 
+/// Process-wide monotonic counter of physical Vortex scans built by
+/// [`FusedDictGroupExec`] workers across passes.
+static GROUPED_EXEC_SCANS_BUILT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the cumulative number of physical Vortex scans built by
+/// [`FusedDictGroupExec`] workers.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn grouped_exec_scans_built_count() -> u64 {
+    GROUPED_EXEC_SCANS_BUILT.load(Ordering::Relaxed)
+}
+
 /// Substrate diagnostic counter handles emitted by [`FusedDictGroupExec`].
 #[derive(Clone)]
 struct DictGroupSubstrateMetrics {
@@ -479,10 +496,894 @@ struct DictGroupSubstrateMetrics {
     bytes_read: datafusion::physical_plan::metrics::Count,
 }
 
+/// Worker-local scan counters updated once per physical file open by
+/// [`SharedFileScanPool::get_or_open`].
+#[derive(Default)]
+struct WorkerScanCounts {
+    /// Physical files opened by this worker.
+    files_opened: usize,
+    /// Physical Vortex scans built by this worker.
+    scans_built: usize,
+    /// Scheduled storage bytes attributed to this worker's opened files.
+    bytes_read: usize,
+}
+
+/// Returns the exact hashbrown backing-table byte footprint for `entries`
+/// `(K, V)` items (`((entries * 8) / 7).next_power_of_two() * (size_of::<(K, V)>() + 1)`).
+#[inline]
+#[must_use]
+fn hashbrown_table_bytes<K, V>(entries: usize) -> usize {
+    if entries == 0 {
+        return 0;
+    }
+    let buckets = entries
+        .saturating_mul(8)
+        .div_ceil(7)
+        .next_power_of_two()
+        .max(4);
+    buckets.saturating_mul(size_of::<(K, V)>().saturating_add(1))
+}
+
+/// Per-worker accumulated counts for front-coded fingerprint-only dictionary
+/// batches (`16 B/code` [`crate::storage::file_cache::DictFingerprintTable`]
+/// without expanding full string payloads).
+///
+/// Keys counts strictly by `(dict_slot, code)` so distinct codes are never
+/// merged by fingerprint alone during ingest, and charges real hashbrown bucket
+/// capacity and registry storage against the worker's [`FusedReservation`].
+#[derive(Default)]
+struct FpOnlyWorkerCounts {
+    /// Distinct retained front-coded fingerprint entries observed by this worker.
+    dicts: Vec<Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>>,
+    /// Map from `(dict_slot, code)` to summed row count.
+    counts: HashMap<(u32, u32), u64>,
+    /// Total NULL rows observed in fingerprint-only batches.
+    null_count: u64,
+    /// Whether any NULL row was observed in fingerprint-only batches.
+    has_null: bool,
+}
+
+impl FpOnlyWorkerCounts {
+    /// Returns the heap byte footprint currently retained by this accumulator,
+    /// including hashbrown power-of-two bucket storage.
+    #[must_use]
+    fn allocated_bytes(&self) -> usize {
+        let dicts_bytes = self.dicts.capacity().saturating_mul(size_of::<
+            Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        >());
+        let counts_bytes = hashbrown_table_bytes::<(u32, u32), u64>(self.counts.capacity());
+        dicts_bytes.saturating_add(counts_bytes)
+    }
+
+    /// Returns whether this worker observed zero non-null fingerprint counts.
+    #[inline]
+    #[must_use]
+    fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
+
+    /// Registers `entry` (reusing its existing slot by pointer identity when
+    /// already present), pre-admitting vector growth against `reservation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` rejects
+    /// registry growth.
+    fn register_dict(
+        &mut self,
+        entry: Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        reservation: &mut FusedReservation,
+        external_bytes: usize,
+    ) -> DataFusionResult<u32> {
+        for (idx, existing) in self.dicts.iter().enumerate() {
+            if Arc::ptr_eq(existing, &entry) {
+                return Ok(u32::try_from(idx).unwrap_or(u32::MAX));
+            }
+        }
+        if self.dicts.len() == self.dicts.capacity() {
+            let next_cap = self.dicts.capacity().saturating_mul(2).max(4);
+            let extra = next_cap
+                .saturating_sub(self.dicts.capacity())
+                .saturating_mul(size_of::<
+                    Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+                >());
+            reservation.sync_exact(
+                external_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(extra),
+            )?;
+            self.dicts.reserve(next_cap - self.dicts.len());
+        }
+        let slot = u32::try_from(self.dicts.len()).unwrap_or(u32::MAX);
+        self.dicts.push(entry);
+        Ok(slot)
+    }
+
+    /// Increments the count for `(dict_slot, code)`, pre-admitting real
+    /// hashbrown bucket capacity against `reservation` BEFORE calling
+    /// `HashMap::reserve`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` rejects
+    /// table growth.
+    fn record_code(
+        &mut self,
+        dict_slot: u32,
+        code: u32,
+        reservation: &mut FusedReservation,
+        external_bytes: usize,
+    ) -> DataFusionResult<()> {
+        if let Some(cnt) = self.counts.get_mut(&(dict_slot, code)) {
+            *cnt = cnt.saturating_add(1);
+            return Ok(());
+        }
+        if self.counts.len() >= self.counts.capacity() {
+            let next_entries = self.counts.capacity().saturating_mul(2).max(64);
+            let cur_table_bytes = hashbrown_table_bytes::<(u32, u32), u64>(self.counts.capacity());
+            let next_table_bytes = hashbrown_table_bytes::<(u32, u32), u64>(next_entries);
+            // Pre-admit old + new table peak during HashMap::reserve reallocation.
+            let peak_extra = next_table_bytes;
+            reservation.sync_exact(
+                external_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(peak_extra),
+            )?;
+            self.counts.reserve(next_entries - self.counts.len());
+            let _ = cur_table_bytes;
+            reservation.sync_exact(external_bytes.saturating_add(self.allocated_bytes()))?;
+        }
+        self.counts.insert((dict_slot, code), 1);
+        Ok(())
+    }
+}
+
+/// Exact-byte-verified entry inside a 128-bit fingerprint merge bucket.
+enum FpMergeGroup {
+    /// Single `(dict_entry, code)` identity with deferred exact-byte resolution
+    /// until Top-K winner emission.
+    Deferred {
+        entry: Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        code: u32,
+        count: u64,
+    },
+    /// Exact resolved UTF-8/binary key bytes with summed count (used when
+    /// multiple dictionaries share a fingerprint or on a deliberate collision).
+    Resolved { key_bytes: Vec<u8>, count: u64 },
+}
+
+/// Merges per-worker [`FpOnlyWorkerCounts`] into exact-byte-verified
+/// [`CompactConfirmedWinner`]s using 16 B/code 128-bit fingerprints, keeping
+/// colliding distinct keys strictly separate via deferred single-block
+/// `resolve_entry_bytes` and pre-admitting all merge scratch (`fp_buckets`,
+/// collision maps, `groups`, and `winners`) against `pool` BEFORE allocating.
+///
+/// When `top_k_limit` is `Some(k)`, single-identity buckets defer byte
+/// resolution until after Top-K cutoff selection; when `None` (mixed-route
+/// merge), every group is resolved unpruned so exact-key counts combine cleanly
+/// with generic partitions before final Top-K selection.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `pool` rejects merge
+/// scratch or winner storage, or propagates any Vortex block-decode error.
+fn merge_fp_only_counts_to_winners(
+    fp_workers: Vec<FpOnlyWorkerCounts>,
+    top_k_limit: Option<usize>,
+    ctx: &mut vortex::array::ExecutionCtx,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> DataFusionResult<(Vec<CompactConfirmedWinner>, FusedReservation)> {
+    type RawFpEntry = (
+        Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        u32,
+        u64,
+    );
+    type RawFpBucket = Vec<RawFpEntry>;
+
+    let total_entries: usize = fp_workers.iter().map(|w| w.counts.len()).sum();
+    if total_entries == 0 {
+        return Ok((
+            Vec::new(),
+            FusedReservation::new("FusedDictGroupExec[fp_winners]", pool),
+        ));
+    }
+
+    let mut merge_res = FusedReservation::new("FusedDictGroupExec[fp_merge]", pool);
+    let buckets_bytes = hashbrown_table_bytes::<[u64; 2], RawFpBucket>(total_entries)
+        .saturating_add(total_entries.saturating_mul(size_of::<RawFpEntry>()));
+    merge_res.sync_exact(buckets_bytes)?;
+
+    let mut fp_buckets: HashMap<[u64; 2], RawFpBucket> = HashMap::with_capacity(total_entries);
+    for worker in fp_workers {
+        for ((dict_slot, code), cnt) in worker.counts {
+            let Some(entry) = worker.dicts.get(dict_slot as usize) else {
+                continue;
+            };
+            let Some(fp) = entry.table.fp128(code) else {
+                continue;
+            };
+            let bucket = fp_buckets.entry(fp).or_default();
+            if let Some(existing) = bucket
+                .iter_mut()
+                .find(|(e, c, _)| Arc::ptr_eq(e, entry) && *c == code)
+            {
+                existing.2 = existing.2.saturating_add(cnt);
+            } else {
+                bucket.try_reserve_exact(1).map_err(|err| {
+                    DataFusionError::ResourcesExhausted(format!(
+                        "failed to reserve exact fp merge bucket entry: {err}"
+                    ))
+                })?;
+                bucket.push((Arc::clone(entry), code, cnt));
+            }
+        }
+    }
+
+    // Pre-admit `groups` to the exact worst-case `total_entries` upper bound so
+    // collision expansion can never trigger uncharged Vec reallocation.
+    let groups_bytes = total_entries.saturating_mul(size_of::<FpMergeGroup>());
+    merge_res.sync_exact(buckets_bytes.saturating_add(groups_bytes))?;
+    let mut groups: Vec<FpMergeGroup> = Vec::new();
+    groups.try_reserve_exact(total_entries).map_err(|err| {
+        DataFusionError::ResourcesExhausted(format!(
+            "failed to reserve exact fp merge groups: {err}"
+        ))
+    })?;
+    let mut resolved_payload_bytes = 0_usize;
+    let mut resolve_scratch: Vec<u8> = Vec::new();
+
+    for (_, mut entries) in fp_buckets {
+        if entries.len() == 1 {
+            let (entry, code, count) = entries.pop().expect("non-empty bucket");
+            groups.push(FpMergeGroup::Deferred { entry, code, count });
+        } else {
+            let exact_table_bytes = hashbrown_table_bytes::<Vec<u8>, u64>(entries.len());
+            merge_res.sync_exact(
+                buckets_bytes
+                    .saturating_add(groups_bytes)
+                    .saturating_add(resolved_payload_bytes)
+                    .saturating_add(exact_table_bytes)
+                    .saturating_add(resolve_scratch.capacity()),
+            )?;
+            // Multiple dicts or deliberate fingerprint collision: verify exact
+            // bytes via reusable scratch so identical keys sum and distinct
+            // colliding keys remain strictly separate.
+            let mut exact: HashMap<Vec<u8>, u64> = HashMap::with_capacity(entries.len());
+            for (entry, code, cnt) in entries {
+                let base_merge_bytes = buckets_bytes
+                    .saturating_add(groups_bytes)
+                    .saturating_add(resolved_payload_bytes)
+                    .saturating_add(exact_table_bytes);
+                let mut oom_err: Option<DataFusionError> = None;
+                let resolved = entry.resolve_entry_bytes_into(
+                    code,
+                    &mut resolve_scratch,
+                    ctx,
+                    &mut |needed_len| {
+                        if let Err(err) =
+                            merge_res.sync_exact(base_merge_bytes.saturating_add(needed_len))
+                        {
+                            oom_err = Some(err);
+                            return Err(vortex::error::vortex_err!(
+                                "query memory pool exhausted growing front-coded block scratch"
+                            ));
+                        }
+                        Ok(())
+                    },
+                );
+                if let Some(err) = oom_err {
+                    return Err(err);
+                }
+                if !resolved.map_err(|e| DataFusionError::External(Box::new(e)))? {
+                    continue;
+                }
+                if let Some(existing_cnt) = exact.get_mut(resolve_scratch.as_slice()) {
+                    *existing_cnt = existing_cnt.saturating_add(cnt);
+                } else {
+                    let key_len = resolve_scratch.len();
+                    let next_payload = resolved_payload_bytes.saturating_add(key_len);
+                    merge_res.sync_exact(
+                        buckets_bytes
+                            .saturating_add(groups_bytes)
+                            .saturating_add(next_payload)
+                            .saturating_add(exact_table_bytes)
+                            .saturating_add(resolve_scratch.capacity()),
+                    )?;
+                    let mut key_bytes = Vec::new();
+                    key_bytes.try_reserve_exact(key_len).map_err(|err| {
+                        DataFusionError::ResourcesExhausted(format!(
+                            "failed to reserve exact resolved collision key: {err}"
+                        ))
+                    })?;
+                    key_bytes.extend_from_slice(&resolve_scratch);
+                    resolved_payload_bytes =
+                        resolved_payload_bytes.saturating_add(key_bytes.capacity());
+                    exact.insert(key_bytes, cnt);
+                }
+            }
+            for (key_bytes, count) in exact {
+                groups.push(FpMergeGroup::Resolved { key_bytes, count });
+            }
+        }
+    }
+    merge_res.sync_exact(
+        groups_bytes
+            .saturating_add(resolved_payload_bytes)
+            .saturating_add(resolve_scratch.capacity()),
+    )?;
+
+    let group_count = |g: &FpMergeGroup| match g {
+        FpMergeGroup::Deferred { count, .. } | FpMergeGroup::Resolved { count, .. } => *count,
+    };
+    let cutoff = if let Some(limit) = top_k_limit {
+        groups.sort_unstable_by_key(|g| std::cmp::Reverse(group_count(g)));
+        if limit == 0 {
+            u64::MAX
+        } else {
+            groups.get(limit.saturating_sub(1)).map_or(0, group_count)
+        }
+    } else {
+        0
+    };
+
+    let expected_winners = if top_k_limit.is_some() {
+        groups
+            .iter()
+            .take_while(|g| group_count(g) >= cutoff)
+            .count()
+    } else {
+        groups.len()
+    };
+    let mut winners: Vec<CompactConfirmedWinner> = Vec::new();
+    let mut winners_res = FusedReservation::new("FusedDictGroupExec[fp_winners]", pool);
+    let winners_header_bytes = expected_winners.saturating_mul(size_of::<CompactConfirmedWinner>());
+    winners_res.sync_exact(winners_header_bytes)?;
+    winners.try_reserve_exact(expected_winners).map_err(|err| {
+        DataFusionError::ResourcesExhausted(format!(
+            "failed to reserve exact fp winners vector: {err}"
+        ))
+    })?;
+    let mut total_winner_payload_bytes = 0_usize;
+
+    for group in groups {
+        let cnt = group_count(&group);
+        if top_k_limit.is_some() && cnt < cutoff {
+            break;
+        }
+        let key_bytes = match group {
+            FpMergeGroup::Deferred { entry, code, .. } => {
+                let base_merge_bytes = groups_bytes.saturating_add(resolved_payload_bytes);
+                let mut oom_err: Option<DataFusionError> = None;
+                let resolved = entry.resolve_entry_bytes_into(
+                    code,
+                    &mut resolve_scratch,
+                    ctx,
+                    &mut |needed_len| {
+                        if let Err(err) =
+                            merge_res.sync_exact(base_merge_bytes.saturating_add(needed_len))
+                        {
+                            oom_err = Some(err);
+                            return Err(vortex::error::vortex_err!(
+                                "query memory pool exhausted growing front-coded block scratch"
+                            ));
+                        }
+                        Ok(())
+                    },
+                );
+                if let Some(err) = oom_err {
+                    return Err(err);
+                }
+                if !resolved.map_err(|e| DataFusionError::External(Box::new(e)))? {
+                    continue;
+                }
+                let key_len = resolve_scratch.len();
+                winners_res.sync_exact(
+                    winners_header_bytes
+                        .saturating_add(total_winner_payload_bytes)
+                        .saturating_add(key_len),
+                )?;
+                let mut owned = Vec::new();
+                owned.try_reserve_exact(key_len).map_err(|err| {
+                    DataFusionError::ResourcesExhausted(format!(
+                        "failed to reserve exact winner key bytes: {err}"
+                    ))
+                })?;
+                owned.extend_from_slice(&resolve_scratch);
+                owned
+            }
+            FpMergeGroup::Resolved { key_bytes, .. } => {
+                winners_res.sync_exact(
+                    winners_header_bytes
+                        .saturating_add(total_winner_payload_bytes)
+                        .saturating_add(key_bytes.capacity()),
+                )?;
+                key_bytes
+            }
+        };
+        total_winner_payload_bytes =
+            total_winner_payload_bytes.saturating_add(key_bytes.capacity());
+        winners.push(CompactConfirmedWinner {
+            key_bytes,
+            count: cnt,
+        });
+    }
+    drop(resolve_scratch);
+    drop(merge_res);
+    winners_res.sync_exact(compact_winners_allocated_bytes(&winners))?;
+    Ok((winners, winners_res))
+}
+
+/// Computes the effective per-partition [`DictTopKSpec`] for
+/// [`CompactHashBucketTable::resolve_exact_top_k`]: keeps `top_k` intact on
+/// pure generic routes, and disables premature per-partition pruning
+/// (`limit = usize::MAX`) on mixed generic + fingerprint-only routes so exact
+/// key counts combine cleanly before final Top-K selection.
+#[inline]
+#[must_use]
+const fn effective_compact_merge_top_k(
+    top_k: DictTopKSpec,
+    is_mixed_fp_route: bool,
+) -> DictTopKSpec {
+    if is_mixed_fp_route {
+        DictTopKSpec {
+            limit: usize::MAX,
+            ..top_k
+        }
+    } else {
+        top_k
+    }
+}
+
+/// Attempts to consume `batch` directly through the 16-byte-per-code
+/// [`crate::storage::file_cache::DictFingerprintTable`] attached via
+/// `FrontCodedFingerprintsOwner` without materializing expanded dictionary
+/// string payloads.
+///
+/// Returns `Ok(true)` if every dictionary span in `batch` was consumed via its
+/// compact fingerprint table, or `Ok(false)` when `batch` requires standard
+/// [`consume_dict_scan_batch_compact`] handling.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` rejects
+/// fingerprint-counter growth, or propagates any Vortex struct or code-array
+/// execution error.
+fn try_consume_front_coded_fingerprint_batch(
+    batch: &VortexScanBatch,
+    source_scan_col: usize,
+    fp_counts: &mut FpOnlyWorkerCounts,
+    ctx: &mut vortex::array::ExecutionCtx,
+    reservation: &mut FusedReservation,
+    external_bytes: usize,
+) -> DataFusionResult<bool> {
+    use vortex::array::arrays::dict::DictArraySlotsExt as _;
+    use vortex::array::arrays::struct_::StructArrayExt as _;
+    use vortex::array::arrays::{Dict, PrimitiveArray, StructArray};
+    use vortex::array::dtype::PType;
+
+    let VortexScanBatch::Vortex(chunk) = batch else {
+        return Ok(false);
+    };
+    if chunk.is_empty() {
+        return Ok(true);
+    }
+    let Some(struct_view) = chunk.as_opt::<vortex::array::arrays::Struct>() else {
+        return Ok(false);
+    };
+    let struct_arr: StructArray = struct_view.into_owned();
+    let col_arr = struct_arr.unmasked_field(source_scan_col);
+    let Some(dict) = col_arr.as_opt::<Dict>() else {
+        return Ok(false);
+    };
+    let values = dict.values().clone();
+    let Some(fp_entry) = crate::oracle::vortex_scan::extract_front_coded_fingerprints(&values)
+    else {
+        return Ok(false);
+    };
+    let struct_mask = struct_arr
+        .as_ref()
+        .validity()
+        .and_then(|v| v.execute_mask(struct_arr.len(), ctx))
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let codes_arr = dict
+        .codes()
+        .clone()
+        .execute::<PrimitiveArray>(ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let codes_mask = codes_arr
+        .as_ref()
+        .validity()
+        .and_then(|v| v.execute_mask(codes_arr.len(), ctx))
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+    let dict_slot = fp_counts.register_dict(Arc::clone(&fp_entry), reservation, external_bytes)?;
+    let n = codes_arr.len();
+    let all_struct_valid = struct_mask.all_true();
+    let all_codes_valid = codes_mask.all_true();
+    let table = &fp_entry.table;
+
+    let mut tally_code = |row_idx: usize, code: u32| -> DataFusionResult<()> {
+        if (!all_struct_valid && !struct_mask.value(row_idx))
+            || (!all_codes_valid && !codes_mask.value(row_idx))
+            || !table.is_valid(code)
+        {
+            fp_counts.null_count = fp_counts.null_count.saturating_add(1);
+            fp_counts.has_null = true;
+            return Ok(());
+        }
+        fp_counts.record_code(dict_slot, code, reservation, external_bytes)
+    };
+
+    match codes_arr.ptype() {
+        PType::U8 => {
+            for (row_idx, &c) in codes_arr.as_slice::<u8>().iter().take(n).enumerate() {
+                tally_code(row_idx, u32::from(c))?;
+            }
+        }
+        PType::U16 => {
+            for (row_idx, &c) in codes_arr.as_slice::<u16>().iter().take(n).enumerate() {
+                tally_code(row_idx, u32::from(c))?;
+            }
+        }
+        PType::U32 => {
+            for (row_idx, &c) in codes_arr.as_slice::<u32>().iter().take(n).enumerate() {
+                tally_code(row_idx, c)?;
+            }
+        }
+        PType::U64 => {
+            for (row_idx, &c) in codes_arr.as_slice::<u64>().iter().take(n).enumerate() {
+                if let Ok(code) = u32::try_from(c) {
+                    tally_code(row_idx, code)?;
+                }
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Pulls the next [`VortexScanBatch`] from `stream_mutex` while honoring
+/// cooperative cancellation on both lock acquisition and stream polling.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or propagates any
+/// stream error.
+async fn next_shared_scan_batch(
+    stream_mutex: &tokio::sync::Mutex<BoxedScanBatchStream>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Option<VortexScanBatch>> {
+    let mut guard = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            g = stream_mutex.lock() => g,
+        },
+        None => stream_mutex.lock().await,
+    };
+    let next_item = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            item = guard.next() => item,
+        },
+        None => guard.next().await,
+    };
+    drop(guard);
+    next_item.transpose()
+}
+
+/// Boxed asynchronous stream of [`VortexScanBatch`] items shared across all
+/// workers claiming intra-file morsels of the same physical file.
+type BoxedScanBatchStream = Pin<Box<dyn Stream<Item = DataFusionResult<VortexScanBatch>> + Send>>;
+
+/// Single-flight per-span scan slot opening ONE coalesced Vortex scan per
+/// contiguous file span per pass and distributing batches across all workers
+/// claiming intra-file morsels within that span.
+struct SharedFileScanSlot {
+    /// Original `file_group` index for metrics attribution.
+    group_idx: usize,
+    /// Exact byte-range start covered by this slot (`0` for whole-file slots).
+    span_start: i64,
+    /// Exact byte-range exclusive end covered by this slot (`file_size` for
+    /// whole-file slots).
+    span_end: i64,
+    /// Physical file size in bytes (matching `MorselScheduler` coalescing key).
+    file_size: u64,
+    /// Partition values (matching `MorselScheduler` coalescing key).
+    partition_values: Vec<datafusion::scalar::ScalarValue>,
+    /// Coalesced [`PartitionedFile`] covering `[span_start..span_end)`.
+    coalesced_file: PartitionedFile,
+    /// Lazily opened single-flight scan stream guarded by an async mutex so
+    /// multiple workers pull distinct [`VortexScanBatch`]es concurrently
+    /// without opening duplicate scans.
+    stream: tokio::sync::OnceCell<tokio::sync::Mutex<BoxedScanBatchStream>>,
+}
+
+/// Per-pass registry of [`SharedFileScanSlot`]s keyed by physical file
+/// `location` matching [`MorselScheduler::try_new_per_file_reserved`]'s exact
+/// cross-group contiguous-range coalescing semantics:
+///
+/// - Contiguous or overlapping byte [`FileRange`]s for the same physical file
+///   (even across different `FileGroup`s) coalesce into ONE slot.
+/// - Disconnected byte [`FileRange`]s for the same physical file remain
+///   SEPARATE slots so gaps are never scanned.
+/// - Files carrying an explicit [`VortexAccessPlan`] bypass range coalescing.
+struct SharedFileScanPool {
+    /// Per-location list of disjoint coalesced [`SharedFileScanSlot`]s.
+    slots_by_location: HashMap<String, Vec<SharedFileScanSlot>>,
+}
+
+impl SharedFileScanPool {
+    /// Builds a per-pass [`SharedFileScanPool`] from `file_scan_config` and
+    /// pre-admits its slot storage against `reservation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` rejects
+    /// the pool's slot metadata footprint.
+    fn try_new_reserved(
+        file_scan_config: &FileScanConfig,
+        reservation: &mut FusedReservation,
+    ) -> DataFusionResult<Self> {
+        // Zero-allocation pre-counting pass to pre-admit entries, coalescing
+        // workspace, and cloned path/partition payload bytes BEFORE allocating.
+        let mut eligible_count = 0_usize;
+        let mut owned_payload_bytes = 0_usize;
+        for fg in &file_scan_config.file_groups {
+            for file in fg.files() {
+                if file.extensions.get::<VortexAccessPlan>().is_none() {
+                    eligible_count = eligible_count.saturating_add(1);
+                    let path_len = file.object_meta.location.as_ref().len();
+                    let part_bytes: usize = file
+                        .partition_values
+                        .iter()
+                        .map(datafusion::scalar::ScalarValue::size)
+                        .fold(0_usize, usize::saturating_add);
+                    owned_payload_bytes = owned_payload_bytes
+                        .saturating_add(path_len.saturating_mul(2))
+                        .saturating_add(part_bytes.saturating_mul(2));
+                }
+            }
+        }
+        let base_reserved = reservation.reserved();
+        let workspace_bytes = eligible_count
+            .saturating_mul(size_of::<(usize, &PartitionedFile)>())
+            .saturating_add(hashbrown_table_bytes::<&str, Vec<usize>>(eligible_count))
+            .saturating_add(eligible_count.saturating_mul(size_of::<usize>()))
+            .saturating_add(eligible_count)
+            .saturating_add(eligible_count.saturating_mul(size_of::<(i64, i64)>()));
+        let retained_bytes =
+            hashbrown_table_bytes::<String, Vec<SharedFileScanSlot>>(eligible_count)
+                .saturating_add(eligible_count.saturating_mul(size_of::<SharedFileScanSlot>()))
+                .saturating_add(owned_payload_bytes);
+        reservation.sync_exact(
+            base_reserved
+                .saturating_add(retained_bytes)
+                .saturating_add(workspace_bytes),
+        )?;
+
+        let mut entries: Vec<(usize, &PartitionedFile)> = Vec::with_capacity(eligible_count);
+        for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
+            for file in fg.files() {
+                if file.extensions.get::<VortexAccessPlan>().is_none() {
+                    entries.push((group_idx, file));
+                }
+            }
+        }
+
+        let mut by_location: HashMap<&str, Vec<usize>> = HashMap::with_capacity(eligible_count);
+        for (idx, (_, file)) in entries.iter().enumerate() {
+            let loc_entries = by_location
+                .entry(file.object_meta.location.as_ref())
+                .or_default();
+            loc_entries.try_reserve_exact(1).map_err(|err| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "failed to reserve exact location index entry: {err}"
+                ))
+            })?;
+            loc_entries.push(idx);
+        }
+
+        let mut slots_by_location: HashMap<String, Vec<SharedFileScanSlot>> =
+            HashMap::with_capacity(by_location.len());
+        let mut consumed = vec![false; entries.len()];
+
+        for (idx, &(group_idx, file)) in entries.iter().enumerate() {
+            if consumed[idx] {
+                continue;
+            }
+            let loc = file.object_meta.location.as_ref();
+            let file_size = file.object_meta.size;
+            let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
+
+            let mut ranges: Vec<(i64, i64)> = Vec::new();
+            let mut has_whole = false;
+            if let Some(indices) = by_location.get(loc) {
+                for &entry_idx in indices {
+                    if consumed[entry_idx] {
+                        continue;
+                    }
+                    let candidate = entries[entry_idx].1;
+                    if candidate.object_meta.size == file_size
+                        && candidate.partition_values == file.partition_values
+                    {
+                        consumed[entry_idx] = true;
+                        match &candidate.range {
+                            Some(r) => {
+                                let s = r.start.max(0);
+                                let e = r.end.min(size_i64);
+                                if e > s {
+                                    ranges.push((s, e));
+                                }
+                            }
+                            None => has_whole = true,
+                        }
+                    }
+                }
+            } else {
+                consumed[idx] = true;
+                match &file.range {
+                    Some(r) => {
+                        let s = r.start.max(0);
+                        let e = r.end.min(size_i64);
+                        if e > s {
+                            ranges.push((s, e));
+                        }
+                    }
+                    None => has_whole = true,
+                }
+            }
+
+            let merged: Vec<(i64, i64)> = if has_whole {
+                vec![(0, size_i64)]
+            } else {
+                ranges.sort_unstable();
+                let mut acc: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+                for (s, e) in ranges {
+                    if let Some(last) = acc.last_mut()
+                        && s <= last.1
+                    {
+                        last.1 = last.1.max(e);
+                    } else {
+                        acc.push((s, e));
+                    }
+                }
+                acc
+            };
+
+            let loc_slots = slots_by_location.entry(loc.to_owned()).or_default();
+            loc_slots.try_reserve_exact(merged.len()).map_err(|err| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "failed to reserve exact scan slot vector: {err}"
+                ))
+            })?;
+            for (s, e) in merged {
+                let mut coalesced = file.clone();
+                coalesced.range = if s == 0 && e >= size_i64 {
+                    None
+                } else {
+                    Some(FileRange { start: s, end: e })
+                };
+                loc_slots.push(SharedFileScanSlot {
+                    group_idx,
+                    span_start: s,
+                    span_end: e,
+                    file_size,
+                    partition_values: file.partition_values.clone(),
+                    coalesced_file: coalesced,
+                    stream: tokio::sync::OnceCell::new(),
+                });
+            }
+        }
+        drop(consumed);
+        drop(by_location);
+        drop(entries);
+        let actual_slot_bytes: usize = slots_by_location
+            .values()
+            .map(|v| v.capacity().saturating_mul(size_of::<SharedFileScanSlot>()))
+            .sum();
+        let actual_retained =
+            hashbrown_table_bytes::<String, Vec<SharedFileScanSlot>>(slots_by_location.capacity())
+                .saturating_add(actual_slot_bytes)
+                .saturating_add(owned_payload_bytes);
+        let _ = reservation.sync_exact(base_reserved.saturating_add(actual_retained));
+        Ok(Self { slots_by_location })
+    }
+
+    /// Returns the total number of distinct coalesced scan slots held by this
+    /// pool (used in unit tests to verify cross-group coalescing and
+    /// disconnected-range preservation).
+    #[cfg(test)]
+    #[must_use]
+    fn slot_count(&self) -> usize {
+        self.slots_by_location.values().map(Vec::len).sum()
+    }
+
+    /// Returns the shared async stream mutex for the coalesced slot containing
+    /// `morsel`'s exact byte range, opening that slot's Vortex scan at most
+    /// once across all workers and crediting `counts` only to the single worker
+    /// that opens it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation or propagates
+    /// any Vortex open error.
+    async fn get_or_open<'a>(
+        &'a self,
+        morsel: &Morsel,
+        vortex_source: &VortexSource,
+        object_store: &Arc<dyn ObjectStore>,
+        file_scan_config: &FileScanConfig,
+        cancel: Option<&CancellationToken>,
+        counts: &mut WorkerScanCounts,
+    ) -> DataFusionResult<Option<&'a tokio::sync::Mutex<BoxedScanBatchStream>>> {
+        if morsel.file.extensions.get::<VortexAccessPlan>().is_some() {
+            return Ok(None);
+        }
+        let loc = morsel.file.object_meta.location.as_ref();
+        let Some(slots) = self.slots_by_location.get(loc) else {
+            return Ok(None);
+        };
+        let file_size = morsel.file.object_meta.size;
+        let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
+        let (m_start, m_end) = match &morsel.file.range {
+            Some(r) => (r.start.max(0), r.end.min(size_i64)),
+            None => (0, size_i64),
+        };
+        let Some(slot) = slots.iter().find(|s| {
+            s.file_size == file_size
+                && s.partition_values == morsel.file.partition_values
+                && s.span_start <= m_start
+                && m_end <= s.span_end
+        }) else {
+            return Ok(None);
+        };
+        let mut opened_here = false;
+        let stream_mutex = slot
+            .stream
+            .get_or_try_init(|| async {
+                let open_fut = vortex_source.open_scan_batches(
+                    Arc::clone(object_store),
+                    file_scan_config,
+                    slot.group_idx,
+                    slot.coalesced_file.clone(),
+                )?;
+                let batch_stream = match cancel {
+                    Some(token) => tokio::select! {
+                        biased;
+                        () = token.cancelled() => {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        res = open_fut => res?,
+                    },
+                    None => open_fut.await?,
+                };
+                opened_here = true;
+                Ok::<_, DataFusionError>(tokio::sync::Mutex::new(batch_stream))
+            })
+            .await?;
+        if opened_here {
+            counts.files_opened = counts.files_opened.saturating_add(1);
+            counts.scans_built = counts.scans_built.saturating_add(1);
+            counts.bytes_read = counts
+                .bytes_read
+                .saturating_add(file_scanned_bytes(&slot.coalesced_file));
+        }
+        Ok(Some(stream_mutex))
+    }
+}
+
 /// Shared immutable context passed to each spawned [`run_morsel_worker`] task.
 struct MorselWorkerShared {
     /// Work-stealing contiguous morsel scheduler.
     scheduler: Arc<MorselScheduler>,
+    /// Per-pass shared file-scan pool opening one Vortex scan per physical file.
+    scan_pool: Arc<SharedFileScanPool>,
     /// Immutable grouped-scan specification.
     spec: Arc<FusedDictGroupSpec>,
     /// Object store backing the Vortex files.
@@ -502,6 +1403,10 @@ struct MorselWorkerShared {
     /// Optional execution-local barrier for overlap and cancellation tests.
     #[cfg(test)]
     worker_barrier: Option<Arc<tokio::sync::Barrier>>,
+    /// Optional execution-local counter incremented once per worker that
+    /// processes at least one scan batch.
+    #[cfg(test)]
+    active_workers: Option<Arc<AtomicUsize>>,
 }
 
 /// Runs one pinned work-stealing morsel worker starting with its pre-claimed
@@ -549,10 +1454,8 @@ async fn run_morsel_worker(
     let vx_session = shared.spec.vortex_source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
 
-    let mut w_files_opened = 0usize;
-    let mut w_scans_built = 0usize;
+    let mut scan_counts = WorkerScanCounts::default();
     let mut w_segments_scanned = 0usize;
-    let mut w_bytes_read = 0usize;
     let mut next_morsel: Option<Morsel> = Some(seed_morsel);
     while let Some(morsel) = next_morsel {
         if shared
@@ -563,67 +1466,112 @@ async fn run_morsel_worker(
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
 
-        w_files_opened = w_files_opened.saturating_add(1);
-        w_scans_built = w_scans_built.saturating_add(1);
-        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
-        let open_fut = shared.spec.vortex_source.open_scan_batches(
-            Arc::clone(&shared.object_store),
-            &shared.spec.file_scan_config,
-            morsel.group_idx,
-            morsel.file,
-        )?;
+        if let Some(stream_mutex) = shared
+            .scan_pool
+            .get_or_open(
+                &morsel,
+                &shared.spec.vortex_source,
+                &shared.object_store,
+                &shared.spec.file_scan_config,
+                shared.cancel.as_ref(),
+                &mut scan_counts,
+            )
+            .await?
+        {
+            while let Some(batch) =
+                next_shared_scan_batch(stream_mutex, shared.cancel.as_ref()).await?
+            {
+                w_segments_scanned = w_segments_scanned.saturating_add(1);
+                let mut scan_ctx = DictScanBatchCtx {
+                    source_scan_col: shared.spec.source_scan_col,
+                    source_field: &shared.spec.source_field,
+                    key_expr: shared.spec.key_expr.as_ref(),
+                    acc: &mut acc,
+                    scratch: &mut scratch,
+                    dict_state: &mut dict_state,
+                    ctx: &mut ctx,
+                    cancel: shared.cancel.as_ref(),
+                    work_diag: shared.work_diag.as_ref(),
+                    reservation: &mut reservation,
+                };
+                consume_dict_scan_batch(batch, &mut scan_ctx)?;
+            }
+        } else {
+            scan_counts.files_opened = scan_counts.files_opened.saturating_add(1);
+            scan_counts.scans_built = scan_counts.scans_built.saturating_add(1);
+            scan_counts.bytes_read = scan_counts
+                .bytes_read
+                .saturating_add(file_scanned_bytes(&morsel.file));
+            let open_fut = shared.spec.vortex_source.open_scan_batches(
+                Arc::clone(&shared.object_store),
+                &shared.spec.file_scan_config,
+                morsel.group_idx,
+                morsel.file,
+            )?;
 
-        let mut batch_stream = match &shared.cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                res = open_fut => res?,
-            },
-            None => open_fut.await?,
-        };
-
-        loop {
-            let next_item = match &shared.cancel {
+            let mut batch_stream = match &shared.cancel {
                 Some(token) => tokio::select! {
                     biased;
                     () = token.cancelled() => {
                         return Err(DataFusionError::Execution("query cancelled".to_owned()));
                     }
-                    item = batch_stream.next() => item,
+                    res = open_fut => res?,
                 },
-                None => batch_stream.next().await,
+                None => open_fut.await?,
             };
-            let Some(item) = next_item else {
-                break;
-            };
-            let batch = item?;
-            w_segments_scanned = w_segments_scanned.saturating_add(1);
-            let mut scan_ctx = DictScanBatchCtx {
-                source_scan_col: shared.spec.source_scan_col,
-                source_field: &shared.spec.source_field,
-                key_expr: shared.spec.key_expr.as_ref(),
-                acc: &mut acc,
-                scratch: &mut scratch,
-                dict_state: &mut dict_state,
-                ctx: &mut ctx,
-                cancel: shared.cancel.as_ref(),
-                work_diag: shared.work_diag.as_ref(),
-                reservation: &mut reservation,
-            };
-            consume_dict_scan_batch(batch, &mut scan_ctx)?;
+
+            loop {
+                let next_item = match &shared.cancel {
+                    Some(token) => tokio::select! {
+                        biased;
+                        () = token.cancelled() => {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        item = batch_stream.next() => item,
+                    },
+                    None => batch_stream.next().await,
+                };
+                let Some(item) = next_item else {
+                    break;
+                };
+                let batch = item?;
+                w_segments_scanned = w_segments_scanned.saturating_add(1);
+                let mut scan_ctx = DictScanBatchCtx {
+                    source_scan_col: shared.spec.source_scan_col,
+                    source_field: &shared.spec.source_field,
+                    key_expr: shared.spec.key_expr.as_ref(),
+                    acc: &mut acc,
+                    scratch: &mut scratch,
+                    dict_state: &mut dict_state,
+                    ctx: &mut ctx,
+                    cancel: shared.cancel.as_ref(),
+                    work_diag: shared.work_diag.as_ref(),
+                    reservation: &mut reservation,
+                };
+                consume_dict_scan_batch(batch, &mut scan_ctx)?;
+            }
         }
 
         next_morsel = shared.scheduler.next_for_worker(worker_idx);
     }
 
+    if w_segments_scanned > 0 {
+        #[cfg(test)]
+        if let Some(active) = &shared.active_workers {
+            active.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     // Flush the final retained dictionary counts into this worker's accumulator
     // before releasing scratch and returning.
-    shared.substrate.files_opened.add(w_files_opened);
-    shared.substrate.scans_built.add(w_scans_built);
+    shared.substrate.files_opened.add(scan_counts.files_opened);
+    shared.substrate.scans_built.add(scan_counts.scans_built);
+    GROUPED_EXEC_SCANS_BUILT.fetch_add(
+        u64::try_from(scan_counts.scans_built).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     shared.substrate.segments_scanned.add(w_segments_scanned);
-    shared.substrate.bytes_read.add(w_bytes_read);
+    shared.substrate.bytes_read.add(scan_counts.bytes_read);
     dict_state.flush(
         &mut acc,
         &scratch,
@@ -1632,6 +2580,8 @@ fn choose_compact_partition_count(
 struct CompactMorselWorkerShared {
     /// Work-stealing contiguous morsel scheduler.
     scheduler: Arc<MorselScheduler>,
+    /// Per-pass shared file-scan pool opening one Vortex scan per physical file.
+    scan_pool: Arc<SharedFileScanPool>,
     /// Immutable grouped-scan specification.
     spec: Arc<FusedDictGroupSpec>,
     /// Object store backing the Vortex files.
@@ -1649,6 +2599,10 @@ struct CompactMorselWorkerShared {
     /// Optional execution-local barrier for overlap and cancellation tests.
     #[cfg(test)]
     worker_barrier: Option<Arc<tokio::sync::Barrier>>,
+    /// Optional execution-local counter incremented once per worker that
+    /// processes at least one scan batch.
+    #[cfg(test)]
+    active_workers: Option<Arc<AtomicUsize>>,
 }
 
 /// Runs one work-stealing morsel worker for the compact fingerprint-count Top-K
@@ -1665,8 +2619,13 @@ async fn run_compact_morsel_worker(
     worker_idx: usize,
     seed_morsel: Morsel,
     shared: Arc<CompactMorselWorkerShared>,
-) -> DataFusionResult<(FusedReservation, CompactFingerprintCollector)> {
+) -> DataFusionResult<(
+    FusedReservation,
+    CompactFingerprintCollector,
+    FpOnlyWorkerCounts,
+)> {
     let mut collector = CompactFingerprintCollector::new(&shared.spec.aggs, shared.num_parts);
+    let mut fp_counts = FpOnlyWorkerCounts::default();
     let mut reservation = FusedReservation::new(
         format!("FusedDictGroupExec[compact_w:{worker_idx}]"),
         &shared.pool,
@@ -1696,10 +2655,8 @@ async fn run_compact_morsel_worker(
     let vx_session = shared.spec.vortex_source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
 
-    let mut w_files_opened = 0usize;
-    let mut w_scans_built = 0usize;
+    let mut scan_counts = WorkerScanCounts::default();
     let mut w_segments_scanned = 0usize;
-    let mut w_bytes_read = 0usize;
     let mut next_morsel: Option<Morsel> = Some(seed_morsel);
     while let Some(morsel) = next_morsel {
         if shared
@@ -1710,64 +2667,134 @@ async fn run_compact_morsel_worker(
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
 
-        w_files_opened = w_files_opened.saturating_add(1);
-        w_scans_built = w_scans_built.saturating_add(1);
-        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
-        let open_fut = shared.spec.vortex_source.open_scan_batches(
-            Arc::clone(&shared.object_store),
-            &shared.spec.file_scan_config,
-            morsel.group_idx,
-            morsel.file,
-        )?;
-
-        let mut batch_stream = match &shared.cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        if let Some(stream_mutex) = shared
+            .scan_pool
+            .get_or_open(
+                &morsel,
+                &shared.spec.vortex_source,
+                &shared.object_store,
+                &shared.spec.file_scan_config,
+                shared.cancel.as_ref(),
+                &mut scan_counts,
+            )
+            .await?
+        {
+            while let Some(batch) =
+                next_shared_scan_batch(stream_mutex, shared.cancel.as_ref()).await?
+            {
+                w_segments_scanned = w_segments_scanned.saturating_add(1);
+                let fp_external = required_scratch
+                    .saturating_add(collector.allocated_bytes())
+                    .saturating_add(dict_state.allocated_bytes());
+                if try_consume_front_coded_fingerprint_batch(
+                    &batch,
+                    shared.spec.source_scan_col,
+                    &mut fp_counts,
+                    &mut ctx,
+                    &mut reservation,
+                    fp_external,
+                )? {
+                    continue;
                 }
-                res = open_fut => res?,
-            },
-            None => open_fut.await?,
-        };
+                let mut scan_ctx = CompactDictScanBatchCtx {
+                    source_scan_col: shared.spec.source_scan_col,
+                    source_field: &shared.spec.source_field,
+                    collector: &mut collector,
+                    scratch: &mut scratch,
+                    dict_state: &mut dict_state,
+                    ctx: &mut ctx,
+                    cancel: shared.cancel.as_ref(),
+                    work_diag: shared.work_diag.as_ref(),
+                    reservation: &mut reservation,
+                };
+                consume_dict_scan_batch_compact(batch, &mut scan_ctx)?;
+            }
+        } else {
+            scan_counts.files_opened = scan_counts.files_opened.saturating_add(1);
+            scan_counts.scans_built = scan_counts.scans_built.saturating_add(1);
+            scan_counts.bytes_read = scan_counts
+                .bytes_read
+                .saturating_add(file_scanned_bytes(&morsel.file));
+            let open_fut = shared.spec.vortex_source.open_scan_batches(
+                Arc::clone(&shared.object_store),
+                &shared.spec.file_scan_config,
+                morsel.group_idx,
+                morsel.file,
+            )?;
 
-        loop {
-            let next_item = match &shared.cancel {
+            let mut batch_stream = match &shared.cancel {
                 Some(token) => tokio::select! {
                     biased;
                     () = token.cancelled() => {
                         return Err(DataFusionError::Execution("query cancelled".to_owned()));
                     }
-                    item = batch_stream.next() => item,
+                    res = open_fut => res?,
                 },
-                None => batch_stream.next().await,
+                None => open_fut.await?,
             };
-            let Some(item) = next_item else {
-                break;
-            };
-            let batch = item?;
-            w_segments_scanned = w_segments_scanned.saturating_add(1);
-            let mut scan_ctx = CompactDictScanBatchCtx {
-                source_scan_col: shared.spec.source_scan_col,
-                source_field: &shared.spec.source_field,
-                collector: &mut collector,
-                scratch: &mut scratch,
-                dict_state: &mut dict_state,
-                ctx: &mut ctx,
-                cancel: shared.cancel.as_ref(),
-                work_diag: shared.work_diag.as_ref(),
-                reservation: &mut reservation,
-            };
-            consume_dict_scan_batch_compact(batch, &mut scan_ctx)?;
+
+            loop {
+                let next_item = match &shared.cancel {
+                    Some(token) => tokio::select! {
+                        biased;
+                        () = token.cancelled() => {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        item = batch_stream.next() => item,
+                    },
+                    None => batch_stream.next().await,
+                };
+                let Some(item) = next_item else {
+                    break;
+                };
+                let batch = item?;
+                w_segments_scanned = w_segments_scanned.saturating_add(1);
+                let fp_external = required_scratch
+                    .saturating_add(collector.allocated_bytes())
+                    .saturating_add(dict_state.allocated_bytes());
+                if try_consume_front_coded_fingerprint_batch(
+                    &batch,
+                    shared.spec.source_scan_col,
+                    &mut fp_counts,
+                    &mut ctx,
+                    &mut reservation,
+                    fp_external,
+                )? {
+                    continue;
+                }
+                let mut scan_ctx = CompactDictScanBatchCtx {
+                    source_scan_col: shared.spec.source_scan_col,
+                    source_field: &shared.spec.source_field,
+                    collector: &mut collector,
+                    scratch: &mut scratch,
+                    dict_state: &mut dict_state,
+                    ctx: &mut ctx,
+                    cancel: shared.cancel.as_ref(),
+                    work_diag: shared.work_diag.as_ref(),
+                    reservation: &mut reservation,
+                };
+                consume_dict_scan_batch_compact(batch, &mut scan_ctx)?;
+            }
         }
 
         next_morsel = shared.scheduler.next_for_worker(worker_idx);
     }
 
-    shared.substrate.files_opened.add(w_files_opened);
-    shared.substrate.scans_built.add(w_scans_built);
+    if w_segments_scanned > 0 {
+        #[cfg(test)]
+        if let Some(active) = &shared.active_workers {
+            active.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    shared.substrate.files_opened.add(scan_counts.files_opened);
+    shared.substrate.scans_built.add(scan_counts.scans_built);
+    GROUPED_EXEC_SCANS_BUILT.fetch_add(
+        u64::try_from(scan_counts.scans_built).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     shared.substrate.segments_scanned.add(w_segments_scanned);
-    shared.substrate.bytes_read.add(w_bytes_read);
+    shared.substrate.bytes_read.add(scan_counts.bytes_read);
     dict_state.flush_compact(
         &mut collector,
         &scratch,
@@ -1778,11 +2805,15 @@ async fn run_compact_morsel_worker(
     drop(dict_state);
     drop(scratch);
     collector.finalize_fallback_into_partitions(&mut reservation)?;
-    reservation.sync_exact(collector.allocated_bytes())?;
-    // Return `(reservation, collector)` so Rust's forward tuple drop order
-    // releases `reservation` BEFORE `collector` drops and parks blocks in
+    reservation.sync_exact(
+        collector
+            .allocated_bytes()
+            .saturating_add(fp_counts.allocated_bytes()),
+    )?;
+    // Return `(reservation, collector, fp_counts)` so Rust's forward tuple drop
+    // order releases `reservation` BEFORE `collector` drops and parks blocks in
     // `oracle_region_depot()` if a completed JoinSet result is discarded.
-    Ok((reservation, collector))
+    Ok((reservation, collector, fp_counts))
 }
 
 /// Borrowed execution context for [`execute_compact_fingerprint_top_k`].
@@ -1911,12 +2942,27 @@ async fn execute_compact_fingerprint_top_k(
     let compact_cancel = ctx.exec_cancel.child_token();
     let _compact_cancel_guard = CancelOnDropGuard(compact_cancel.clone());
 
+    let hash_only_col_id = spec
+        .source_field
+        .metadata()
+        .get("PARQUET:field_id")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or_else(|| u32::try_from(spec.source_scan_col).unwrap_or(0));
+    let _hash_only_guard = crate::oracle::vortex_scan::bind_source_hash_only_cols(
+        &spec.vortex_source,
+        [hash_only_col_id],
+    );
+
     let mut scheduler_reservation = FusedReservation::new("FusedDictGroupExec[scheduler]", pool);
     let seed_bytes = target_partitions.saturating_mul(size_of::<(usize, Morsel)>());
-    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
+    let scheduler = Arc::new(MorselScheduler::try_new_per_file_reserved(
         filtered_config,
         target_partitions,
         seed_bytes,
+        &mut scheduler_reservation,
+    )?);
+    let scan_pool = Arc::new(SharedFileScanPool::try_new_reserved(
+        filtered_config,
         &mut scheduler_reservation,
     )?);
 
@@ -1940,6 +2986,7 @@ async fn execute_compact_fingerprint_top_k(
 
     let shared_worker = Arc::new(CompactMorselWorkerShared {
         scheduler: Arc::clone(&scheduler),
+        scan_pool: Arc::clone(&scan_pool),
         spec: Arc::clone(spec),
         object_store: Arc::clone(object_store),
         num_parts,
@@ -1949,9 +2996,16 @@ async fn execute_compact_fingerprint_top_k(
         pool: Arc::clone(pool),
         #[cfg(test)]
         worker_barrier: test_hooks.and_then(|h| h.worker_barrier.clone()),
+        #[cfg(test)]
+        active_workers: test_hooks.map(|h| Arc::clone(&h.active_workers)),
     });
-    let mut scan_join: JoinSet<DataFusionResult<(FusedReservation, CompactFingerprintCollector)>> =
-        JoinSet::new();
+    let mut scan_join: JoinSet<
+        DataFusionResult<(
+            FusedReservation,
+            CompactFingerprintCollector,
+            FpOnlyWorkerCounts,
+        )>,
+    > = JoinSet::new();
     for (worker_idx, seed_morsel) in seeds {
         scan_join.spawn(run_compact_morsel_worker(
             worker_idx,
@@ -1966,6 +3020,8 @@ async fn execute_compact_fingerprint_top_k(
     // `part_chunks` drops and parks `CompactPartitionBlocks` in `oracle_region_depot()`.
     let mut part_chunks: Vec<CompactPartChunkList> = (0..num_parts).map(|_| Vec::new()).collect();
     let mut worker_reservations: Vec<FusedReservation> = Vec::with_capacity(worker_count);
+    let mut fp_workers: Vec<FpOnlyWorkerCounts> = Vec::new();
+    let mut fp_worker_reservations: Vec<FusedReservation> = Vec::new();
     let mut total_null_count = 0_u64;
     let mut has_null_group = false;
 
@@ -1977,8 +3033,8 @@ async fn execute_compact_fingerprint_top_k(
         }
         res = scan_join.join_next() => res,
     } {
-        let (res, collector) = match joined {
-            Ok(Ok(pair)) => pair,
+        let (res, collector, fp_worker) = match joined {
+            Ok(Ok(triple)) => triple,
             Ok(Err(err)) => {
                 compact_cancel.cancel();
                 abort_and_drain_join_set(&mut scan_join).await;
@@ -1992,7 +3048,16 @@ async fn execute_compact_fingerprint_top_k(
                 )));
             }
         };
+        total_null_count = total_null_count.saturating_add(fp_worker.null_count);
+        has_null_group |= fp_worker.has_null;
+        let has_fp = !fp_worker.is_empty();
+        if has_fp {
+            fp_workers.push(fp_worker);
+        }
         if collector.is_empty() {
+            if has_fp {
+                fp_worker_reservations.push(res);
+            }
             continue;
         }
         let w_u32 = u32::try_from(worker_registries.len()).expect("worker index fits in u32");
@@ -2009,6 +3074,7 @@ async fn execute_compact_fingerprint_top_k(
     }
 
     drop(shared_worker);
+    drop(scan_pool);
     drop(scheduler);
     drop(scheduler_reservation);
 
@@ -2021,9 +3087,14 @@ async fn execute_compact_fingerprint_top_k(
     if non_empty_parts.is_empty() {
         drop(worker_registries);
         drop(worker_reservations);
+        let vx_session = spec.vortex_source.vortex_session().clone();
+        let mut resolve_ctx = vx_session.create_execution_ctx();
+        let (fp_winners, fp_winners_res) =
+            merge_fp_only_counts_to_winners(fp_workers, Some(top_k.limit), &mut resolve_ctx, pool)?;
+        drop(fp_worker_reservations);
         let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", pool);
         let batch = merge_and_emit_compact_top_k(
-            Vec::new(),
+            fp_winners,
             &CompactEmitOpts {
                 total_null_count,
                 has_null_group,
@@ -2034,8 +3105,12 @@ async fn execute_compact_fingerprint_top_k(
             },
             &mut output_res,
         )?;
+        drop(fp_winners_res);
         return Ok(RetainedBatches::single(batch, output_res));
     }
+
+    let is_mixed_fp_route = !fp_workers.is_empty();
+    let merge_top_k = effective_compact_merge_top_k(top_k, is_mixed_fp_route);
 
     let registries_arc = Arc::new(worker_registries);
     let worker_reservations_arc: Arc<Vec<std::sync::Mutex<FusedReservation>>> = Arc::new(
@@ -2103,7 +3178,7 @@ async fn execute_compact_fingerprint_top_k(
                 let (mut part_winners, part_winners_res) = table.resolve_exact_top_k(
                     &chunks_guard.chunks,
                     &registries_w,
-                    top_k,
+                    merge_top_k,
                     Some(&cancel_w),
                     &pool_w,
                 )?;
@@ -2132,7 +3207,7 @@ async fn execute_compact_fingerprint_top_k(
                     local_winners_res
                         .sync_exact(compact_winners_allocated_bytes(&local_winners))?;
                 }
-                if local_winners.len() > top_k.limit.saturating_mul(2) {
+                if !is_mixed_fp_route && local_winners.len() > top_k.limit.saturating_mul(2) {
                     local_winners.sort_unstable_by(|a, b| {
                         b.count.cmp(&a.count).then_with(|| {
                             if key_descending {
@@ -2207,6 +3282,65 @@ async fn execute_compact_fingerprint_top_k(
     drop(shared_parts);
     drop(registries_arc);
     drop(worker_reservations_arc);
+
+    if is_mixed_fp_route {
+        let vx_session = spec.vortex_source.vortex_session().clone();
+        let mut resolve_ctx = vx_session.create_execution_ctx();
+        let (fp_winners, fp_winners_res) =
+            merge_fp_only_counts_to_winners(fp_workers, None, &mut resolve_ctx, pool)?;
+        drop(fp_worker_reservations);
+        let max_keys = all_winners.len().saturating_add(fp_winners.len());
+        let by_key_table_bytes = hashbrown_table_bytes::<Vec<u8>, u64>(max_keys);
+        let fp_payload_bytes: usize = fp_winners.iter().map(|w| w.key_bytes.capacity()).sum();
+        let cur_winners_bytes = compact_winners_allocated_bytes(&all_winners);
+        all_winners_res.sync_exact(
+            cur_winners_bytes
+                .saturating_add(by_key_table_bytes)
+                .saturating_add(fp_payload_bytes),
+        )?;
+        let mut by_key: HashMap<Vec<u8>, u64> = HashMap::new();
+        by_key.try_reserve(max_keys).map_err(|err| {
+            DataFusionError::ResourcesExhausted(format!(
+                "failed to reserve mixed-route combine table: {err}"
+            ))
+        })?;
+        for w in all_winners.drain(..) {
+            by_key
+                .entry(w.key_bytes)
+                .and_modify(|c| *c = c.saturating_add(w.count))
+                .or_insert(w.count);
+        }
+        for w in fp_winners {
+            by_key
+                .entry(w.key_bytes)
+                .and_modify(|c| *c = c.saturating_add(w.count))
+                .or_insert(w.count);
+        }
+        let combined_header_bytes = by_key
+            .len()
+            .saturating_mul(size_of::<CompactConfirmedWinner>());
+        all_winners_res.sync_exact(
+            cur_winners_bytes
+                .saturating_add(by_key_table_bytes)
+                .saturating_add(fp_payload_bytes)
+                .saturating_add(combined_header_bytes),
+        )?;
+        let mut combined: Vec<CompactConfirmedWinner> = Vec::new();
+        combined.try_reserve_exact(by_key.len()).map_err(|err| {
+            DataFusionError::ResourcesExhausted(format!(
+                "failed to reserve exact combined mixed-route winners: {err}"
+            ))
+        })?;
+        for (key_bytes, count) in by_key {
+            combined.push(CompactConfirmedWinner { key_bytes, count });
+        }
+        all_winners = combined;
+        drop(fp_winners_res);
+        all_winners_res.sync_exact(compact_winners_allocated_bytes(&all_winners))?;
+    } else {
+        drop(fp_workers);
+        drop(fp_worker_reservations);
+    }
 
     let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", pool);
     let batch = merge_and_emit_compact_top_k(
@@ -2359,10 +3493,14 @@ async fn execute_dict_group_scan(ctx: DictGroupScanCtx) -> DataFusionResult<Reta
 
     let mut scheduler_reservation = FusedReservation::new("FusedDictGroupExec[scheduler]", &pool);
     let seed_bytes = target_partitions.saturating_mul(size_of::<(usize, Morsel)>());
-    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
+    let scheduler = Arc::new(MorselScheduler::try_new_per_file_reserved(
         &filtered_config,
         target_partitions,
         seed_bytes,
+        &mut scheduler_reservation,
+    )?);
+    let scan_pool = Arc::new(SharedFileScanPool::try_new_reserved(
+        &filtered_config,
         &mut scheduler_reservation,
     )?);
 
@@ -2398,6 +3536,7 @@ async fn execute_dict_group_scan(ctx: DictGroupScanCtx) -> DataFusionResult<Reta
     let worker_count = seeds.len();
     let shared_worker = Arc::new(MorselWorkerShared {
         scheduler: Arc::clone(&scheduler),
+        scan_pool: Arc::clone(&scan_pool),
         spec: Arc::clone(&spec),
         object_store: Arc::clone(&object_store),
         cancel: Some(exec_cancel.clone()),
@@ -2407,6 +3546,8 @@ async fn execute_dict_group_scan(ctx: DictGroupScanCtx) -> DataFusionResult<Reta
         derived_key_cache,
         #[cfg(test)]
         worker_barrier: test_hooks.as_ref().and_then(|h| h.worker_barrier.clone()),
+        #[cfg(test)]
+        active_workers: test_hooks.as_ref().map(|h| Arc::clone(&h.active_workers)),
     });
     let mut join_set: JoinSet<DataFusionResult<(DictGroupAccumulator, FusedReservation)>> =
         JoinSet::new();
@@ -4664,6 +5805,793 @@ mod tests {
                 "avg length mismatch for key {k:?}: actual={act_l} expected={exp_l}"
             );
         }
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Wave R1 realistic-scale acceptance test covering:
+    /// 1. `D` immutable front-coded `VarBin` dictionary identities under a
+    ///    fitting [`ImmutableFileCache`]: `cold_dictionary_builds == D`,
+    ///    `warm_dictionary_builds == 0` (plus an eviction sub-check proving
+    ///    `warm_dictionary_builds == 1` on rebuild), and zero `VarBinViewArray`
+    ///    staging copies (`staged_varbinview_copies == 0`).
+    /// 2. Direct single-pass front-coded decode writes exact expanded payload
+    ///    bytes (`direct_decode_payload_bytes`) and `(entries + 1) * 4` offset
+    ///    bytes (`direct_decode_offset_bytes`) with exact byte parity, while
+    ///    the separated 16 B/code fingerprint-only route builds exact 128-bit
+    ///    fingerprints with governed `MemoryReservation` retention, deferred
+    ///    single-block byte resolution, and zero full string expansion.
+    /// 3. Per-file per-pass scan reuse in [`FusedDictGroupExec`] with full
+    ///    intra-file parallelism: `scans_built == F * P` across `W in [1..=4]`
+    ///    on split byte-range files, plus 18-file/16-core (`spawned_workers ==
+    ///    16`, `scans_built == 18`) and 4-file/16-core (`spawned_workers == 16`,
+    ///    `scans_built == 4`) saturation proofs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_wave_r1_front_coded_direct_decode_and_scan_reuse_budget() {
+        use std::collections::HashMap;
+        use std::sync::RwLock;
+
+        use datafusion::datasource::listing::FileRange;
+        use datafusion::physical_plan::ExecutionPlan;
+        use vortex::array::IntoArray as _;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::{PrimitiveArray, VarBinArray};
+        use vortex::array::dtype::{DType, Nullability};
+        use vortex::array::validity::Validity;
+        use vortex::buffer::ByteBuffer;
+        use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, FrontCodedDictCache as _};
+
+        use super::grouped_exec_scans_built_count;
+        use crate::oracle::profile::SCANS_BUILT_METRIC;
+        use crate::oracle::vortex_scan::{
+            FrontCodedDictCache, VortexAttemptContext, fp128_bytes, oracle_vortex_session,
+        };
+        use crate::storage::file_cache::{
+            DictFingerprintTable, ImmutableFileCache, ObjectIdentity,
+            extract_retained_flat_dict_any,
+        };
+        use crate::storage::{SegmentExternalOwner, SegmentIdentity};
+        use wyrd_spec::DataTenantId;
+
+        // --- Part 1 & 2: Direct front-coded VarBin decode + 16 B/code Fp128 separation ---
+        const NUM_DICTS: usize = 4;
+        const ENTRIES_PER_DICT: usize = 2_048;
+
+        let tenant_id = DataTenantId::new_v7();
+        let session = oracle_vortex_session();
+        let mut exec_ctx = session.create_execution_ctx();
+        let file_cache = Arc::new(ImmutableFileCache::new(64 * 1024 * 1024, None));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let attempt = VortexAttemptContext::new();
+        attempt.bind(None, Some(Arc::clone(&pool)));
+        let fc_cache = FrontCodedDictCache::new(
+            Arc::clone(&file_cache),
+            Arc::clone(&attempt),
+            Arc::new(RwLock::new(HashMap::new())),
+        );
+
+        let build_tagged_front_coded_varbin =
+            |dict_idx: usize,
+             ctx: &mut vortex::array::ExecutionCtx|
+             -> (vortex::array::ArrayRef, Vec<String>, usize) {
+                let strings: Vec<String> = (0..ENTRIES_PER_DICT)
+                .map(|i| {
+                    format!(
+                        "https://analytics.wyrd.internal/tenant-{dict_idx:02}/shard-{:02}/url-entry-{i:06}",
+                        i / 64
+                    )
+                })
+                .collect();
+                let expected_payload_bytes: usize = strings.iter().map(String::len).sum();
+                let mut offsets: Vec<u32> = Vec::with_capacity(ENTRIES_PER_DICT + 1);
+                offsets.push(0);
+                let mut raw_bytes: Vec<u8> = Vec::new();
+                let mut prev: Option<&str> = None;
+                for (idx, cur) in strings.iter().enumerate() {
+                    if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+                        raw_bytes.extend_from_slice(cur.as_bytes());
+                    } else if let Some(p) = prev {
+                        let shared = p
+                            .bytes()
+                            .zip(cur.bytes())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        assert!(shared < 127, "fixture prefix fits single-byte header");
+                        raw_bytes.push(u8::try_from(shared).expect("u8"));
+                        raw_bytes.extend_from_slice(&cur.as_bytes()[shared..]);
+                    }
+                    offsets.push(u32::try_from(raw_bytes.len()).expect("u32 offset"));
+                    prev = Some(cur.as_str());
+                }
+                let path = format!("tenant/wave_r1_dict_{dict_idx}.vortex");
+                let tagged_bytes = SegmentExternalOwner::tag_buffer(
+                    ByteBuffer::from(raw_bytes),
+                    SegmentIdentity {
+                        tenant_id,
+                        object: ObjectIdentity::from_path(&path, None),
+                        segment_id: u32::try_from(100 + dict_idx).expect("u32"),
+                    },
+                    *blake3::hash(path.as_bytes()).as_bytes(),
+                );
+                let offsets_arr = PrimitiveArray::from_iter(offsets).into_array();
+                let varbin = VarBinArray::new(
+                    offsets_arr,
+                    tagged_bytes,
+                    DType::Utf8(Nullability::NonNullable),
+                    Validity::NonNullable,
+                    ctx,
+                )
+                .into_array();
+                (varbin, strings, expected_payload_bytes)
+            };
+
+        let mut fixtures = Vec::with_capacity(NUM_DICTS);
+        let mut expected_total_payload_bytes = 0_u64;
+        let expected_total_offset_bytes =
+            (NUM_DICTS * (ENTRIES_PER_DICT + 1) * size_of::<u32>()) as u64;
+        for d in 0..NUM_DICTS {
+            let (arr, strs, payload_bytes) = build_tagged_front_coded_varbin(d, &mut exec_ctx);
+            expected_total_payload_bytes += u64::try_from(payload_bytes).expect("u64");
+            fixtures.push((arr, strs));
+        }
+
+        // Exercise 16 B/code fingerprint-only identity consumption BEFORE any full FlatDict
+        // expansion: must retain governed MemoryReservation while live, match exact 128-bit
+        // fingerprints, support deferred single-block byte resolution, and release pool on drop.
+        let mut fp_entries = Vec::with_capacity(NUM_DICTS);
+        for (dict_idx, (arr, expected_strs)) in fixtures.iter().enumerate() {
+            let fp = fc_cache
+                .decode_front_coded_fingerprints_sync(arr, &mut exec_ctx)
+                .expect("direct fingerprint table build");
+            assert_eq!(fp.table.len(), ENTRIES_PER_DICT);
+            assert_eq!(
+                fp.table.retained_bytes(),
+                size_of::<DictFingerprintTable>() + ENTRIES_PER_DICT * 16,
+                "DictFingerprintTable must store exactly 16 B/code"
+            );
+            for (code, expected) in expected_strs.iter().enumerate() {
+                let code_u32 = u32::try_from(code).expect("u32");
+                let expected_fp = fp128_bytes(expected.as_bytes());
+                assert_eq!(
+                    fp.table.fp128(code_u32),
+                    Some(expected_fp),
+                    "128-bit fingerprint mismatch at dict={dict_idx} code={code}"
+                );
+                assert_eq!(fp.table.hash64(code_u32), Some(expected_fp[0]));
+            }
+            // Verify deferred single-block exact-byte resolution without full expansion.
+            for sample_code in [0_u32, 31, 32, 1_023, 2_047] {
+                let resolved = fp
+                    .resolve_entry_bytes(sample_code, &mut exec_ctx)
+                    .expect("deferred resolve")
+                    .expect("valid entry");
+                assert_eq!(
+                    resolved,
+                    expected_strs[sample_code as usize].as_bytes(),
+                    "deferred single-block decode mismatch at dict={dict_idx} code={sample_code}"
+                );
+            }
+            fp_entries.push(fp);
+        }
+        assert!(
+            pool.reserved() >= NUM_DICTS * ENTRIES_PER_DICT * 16,
+            "retained DictFingerprintTable entries must hold governed execution pool charge"
+        );
+        // Warm repeat of fingerprint-only lookups must hit weak cache with zero rebuilds.
+        for (idx, (arr, _)) in fixtures.iter().enumerate() {
+            let fp_warm = fc_cache
+                .decode_front_coded_fingerprints_sync(arr, &mut exec_ctx)
+                .expect("warm fingerprint lookup");
+            assert!(Arc::ptr_eq(&fp_entries[idx], &fp_warm));
+        }
+        let after_fp = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            after_fp.fingerprint_only_builds, NUM_DICTS as u64,
+            "fingerprint-only route must build exactly D tables across cold + warm lookups"
+        );
+        assert_eq!(
+            after_fp.cold_dictionary_builds, 0,
+            "fingerprint-only route must not trigger full FlatDict expansion"
+        );
+        assert_eq!(
+            after_fp.direct_decode_payload_bytes, 0,
+            "fingerprint-only route must write zero expanded string payload bytes"
+        );
+        assert_eq!(
+            after_fp.staged_varbinview_copies, 0,
+            "direct VarBin front-coded fingerprint decode must not stage a VarBinViewArray copy"
+        );
+        drop(fp_entries);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "dropping retained DictFingerprintTable entries must release all pool reservations"
+        );
+
+        // Cold full decode of all D immutable dictionary identities.
+        for (idx, (arr, expected_strs)) in fixtures.iter().enumerate() {
+            let decoded = fc_cache
+                .decode_front_coded(arr.clone(), &mut exec_ctx)
+                .expect("cold direct front-coded decode");
+            let retained = extract_retained_flat_dict_any(&decoded)
+                .expect("decoded front-coded dict must be backed by cached FlatDict");
+            assert_eq!(retained.flat().len(), ENTRIES_PER_DICT);
+            for (code, expected) in expected_strs.iter().enumerate() {
+                assert_eq!(
+                    retained.flat().get_bytes(u32::try_from(code).expect("u32")),
+                    Some(expected.as_bytes()),
+                    "direct single-pass decode mismatch at dict={idx} code={code}"
+                );
+            }
+        }
+
+        let after_cold = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            after_cold.cold_dictionary_builds, NUM_DICTS as u64,
+            "cold pass over D immutable dictionary identities must build exactly D times"
+        );
+        assert_eq!(
+            after_cold.warm_dictionary_builds, 0,
+            "cold pass must record 0 warm dictionary builds"
+        );
+        assert_eq!(
+            after_cold.staged_varbinview_copies, 0,
+            "direct VarBin front-coded decode must perform zero staged VarBinViewArray copies"
+        );
+        assert_eq!(
+            after_cold.direct_decode_payload_bytes, expected_total_payload_bytes,
+            "direct decode payload bytes must equal exact expanded payload bytes across D dicts"
+        );
+        assert_eq!(
+            after_cold.direct_decode_offset_bytes, expected_total_offset_bytes,
+            "direct decode offset bytes must equal sum((entries + 1) * 4)"
+        );
+
+        // Warm pass over all D dictionaries (2x each): zero additional builds.
+        for _ in 0..2 {
+            for (arr, _) in &fixtures {
+                let decoded = fc_cache
+                    .decode_front_coded(arr.clone(), &mut exec_ctx)
+                    .expect("warm cached front-coded decode");
+                assert_eq!(decoded.len(), ENTRIES_PER_DICT);
+            }
+        }
+        let after_warm = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            after_warm.cold_dictionary_builds, NUM_DICTS as u64,
+            "warm pass must not trigger additional cold builds"
+        );
+        assert_eq!(
+            after_warm.warm_dictionary_builds, 0,
+            "warm pass under fitting cache must record 0 warm dictionary builds"
+        );
+        assert_eq!(
+            after_warm.direct_decode_payload_bytes, expected_total_payload_bytes,
+            "warm hits must write 0 additional payload bytes"
+        );
+        assert!(
+            after_warm.flat_dict_hits >= (NUM_DICTS * 2) as u64,
+            "warm passes must hit ImmutableFileCache"
+        );
+
+        // Non-vacuous check: trigger real CLOCK eviction (without calling `clear()`, which resets
+        // test-only `seen_dict_keys`) by capping `flat_dicts` to ~2 dicts and decoding extra dicts
+        // so `fixtures[0]` is evicted, then re-decoding `fixtures[0]` -> `warm_dictionary_builds == 1`.
+        let one_dict_est = usize::try_from(expected_total_payload_bytes / NUM_DICTS as u64)
+            .expect("usize")
+            .saturating_add((ENTRIES_PER_DICT + 1) * size_of::<u32>())
+            .saturating_add(4096);
+        file_cache.set_flat_dicts_cap_for_test(Some(one_dict_est.saturating_mul(2)));
+        for extra_d in NUM_DICTS..(NUM_DICTS + 4) {
+            let (extra_arr, _, _) = build_tagged_front_coded_varbin(extra_d, &mut exec_ctx);
+            let _ = fc_cache
+                .decode_front_coded(extra_arr, &mut exec_ctx)
+                .expect("decode extra dict to drive eviction");
+        }
+        file_cache.set_flat_dicts_cap_for_test(None);
+        let _rebuilt = fc_cache
+            .decode_front_coded(fixtures[0].0.clone(), &mut exec_ctx)
+            .expect("rebuild after eviction");
+        assert_eq!(
+            file_cache.dict_hot_path_stats().warm_dictionary_builds,
+            1,
+            "rebuilding a previously built identity after eviction must increment warm_dictionary_builds"
+        );
+
+        // --- Part 3: Per-file per-pass scan reuse (`scans_built == F * P`) across varying W ---
+        let num_files: usize = 4;
+        let num_passes: usize = 2;
+
+        let (store, base_file_groups, schema, scan_session) =
+            build_multi_file_vortex_fixture(num_files, 2_000, 64).await;
+
+        // Deliberately split each physical file into 3 contiguous byte-range
+        // PartitionedFile slices (12 morsel slices for 4 files) to prove
+        // FusedDictGroupExec coalesces per physical file and opens 1 scan per
+        // file per pass (`scans_built == F * P`) across every worker count.
+        let split_file_groups: Vec<FileGroup> = base_file_groups
+            .iter()
+            .map(|fg| {
+                let mut split_files = Vec::new();
+                for file in fg.files() {
+                    let sz = i64::try_from(file.object_meta.size).expect("i64 size");
+                    let cut1 = sz / 3;
+                    let cut2 = (sz * 2) / 3;
+                    for (start, end) in [(0, cut1), (cut1, cut2), (cut2, sz)] {
+                        let mut slice = file.clone();
+                        slice.range = Some(FileRange { start, end });
+                        split_files.push(slice);
+                    }
+                }
+                FileGroup::new(split_files)
+            })
+            .collect();
+
+        let url = ObjectStoreUrl::parse("memory://test").expect("url");
+        let mut baseline_map: Option<BTreeMap<Option<String>, i64>> = None;
+
+        for width in [1_usize, 2, 3, 4] {
+            let mut total_plan_scans_built = 0_usize;
+            let atomic_before = grouped_exec_scans_built_count();
+
+            for _pass in 0..num_passes {
+                let run_pool: Arc<dyn MemoryPool> =
+                    Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+                let rt = RuntimeEnvBuilder::new()
+                    .with_memory_pool(Arc::clone(&run_pool))
+                    .build_arc()
+                    .expect("runtime");
+                rt.register_object_store(url.as_ref(), Arc::clone(&store));
+                let ctx = SessionContext::new_with_config_rt(
+                    SessionConfig::new().with_target_partitions(width),
+                    rt,
+                );
+                let exec = Arc::new(make_exec(
+                    &schema,
+                    split_file_groups.clone(),
+                    &scan_session,
+                    AggregateOutputMode::Single,
+                    None,
+                ));
+                let batches = collect(Arc::clone(&exec) as Arc<dyn ExecutionPlan>, ctx.task_ctx())
+                    .await
+                    .expect("collect split-range per-file scan");
+                assert_eq!(run_pool.reserved(), 0, "pool must settle to 0");
+
+                let metrics = exec.metrics().expect("metrics");
+                let pass_scans = metrics
+                    .sum_by_name(SCANS_BUILT_METRIC)
+                    .map_or(0, |v| v.as_usize());
+                assert_eq!(
+                    pass_scans, num_files,
+                    "each pass with W={width} must build exactly F={num_files} scans, got {pass_scans}"
+                );
+                total_plan_scans_built += pass_scans;
+
+                let map = batches_to_map(&batches);
+                assert_eq!(
+                    map.values().sum::<i64>(),
+                    i64::try_from(num_files * 2_000).expect("i64")
+                );
+                if let Some(ref expected) = baseline_map {
+                    assert_eq!(&map, expected, "output parity across W={width}");
+                } else {
+                    baseline_map = Some(map);
+                }
+            }
+
+            let atomic_delta = grouped_exec_scans_built_count() - atomic_before;
+            assert_eq!(
+                total_plan_scans_built,
+                num_files * num_passes,
+                "plan scans_built must equal F * P across W={width}"
+            );
+            assert!(
+                atomic_delta >= (num_files * num_passes) as u64,
+                "atomic grouped_exec_scans_built_count must track at least F * P scans"
+            );
+        }
+
+        // --- Part 4: 18-file / 16-core and 4-file / 16-core intra-file parallelism saturation ---
+        // Write one real >= 32 MiB Vortex file ONCE and share its Bytes zero-copy
+        // across 18 paths (so tail splitting genuinely triggers for both 18/16 and 4/16
+        // while `SharedFileScanPool` keeps `scans_built == F`).
+        let sat_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("pad", DataType::Binary, false),
+        ]));
+        let sat_rows = 4_096_usize;
+        let sat_k: Vec<Option<String>> = (0..sat_rows)
+            .map(|r| Some(format!("sat-key-{:03}", r % 32)))
+            .collect();
+        let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut pad_backing = vec![0_u8; sat_rows * 8_400];
+        for chunk in pad_backing.as_chunks_mut::<8>().0 {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            *chunk = rng_state.to_le_bytes();
+        }
+        let sat_pad: Vec<&[u8]> = pad_backing
+            .as_chunks::<8_400>()
+            .0
+            .iter()
+            .map(<[u8; 8_400]>::as_slice)
+            .collect();
+        let sat_batch = RecordBatch::try_new(
+            Arc::clone(&sat_schema),
+            vec![
+                Arc::new(StringArray::from(sat_k)) as arrow::array::ArrayRef,
+                Arc::new(arrow::array::BinaryArray::from(sat_pad)) as arrow::array::ArrayRef,
+            ],
+        )
+        .expect("sat batch");
+        let sat_session = oracle_vortex_session();
+        let sat_vx_arr = sat_session
+            .arrow()
+            .from_arrow_record_batch(sat_batch, &sat_schema)
+            .expect("sat vortex array");
+        let mut sat_buf = Vec::new();
+        {
+            use vortex::file::WriteOptionsSessionExt as _;
+            sat_session
+                .write_options()
+                .write(&mut sat_buf, sat_vx_arr.to_array_stream())
+                .await
+                .expect("write >= 32 MiB saturation vortex file");
+        }
+        assert!(
+            sat_buf.len() >= 32 * 1024 * 1024,
+            "saturation fixture must be >= 32 MiB so tail splitting produces 8 slices per tail file (got {} B)",
+            sat_buf.len()
+        );
+        let sat_bytes = bytes::Bytes::from(sat_buf);
+        let sat_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for f in 0..18_usize {
+            let p = ObjectPath::from(format!("sat_part_{f:02}.vortex"));
+            sat_store
+                .put(&p, sat_bytes.clone().into())
+                .await
+                .expect("put sat file");
+        }
+
+        for (file_count, target_w) in [(18_usize, 16_usize), (4_usize, 16_usize)] {
+            let fgs: Vec<FileGroup> = (0..file_count)
+                .map(|f| {
+                    FileGroup::new(vec![PartitionedFile::new(
+                        format!("sat_part_{f:02}.vortex"),
+                        sat_bytes.len() as u64,
+                    )])
+                })
+                .collect();
+            let sat_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024));
+            let rt = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&sat_pool))
+                .build_arc()
+                .expect("runtime");
+            rt.register_object_store(url.as_ref(), Arc::clone(&sat_store));
+            let ctx = SessionContext::new_with_config_rt(
+                SessionConfig::new().with_target_partitions(target_w),
+                rt,
+            );
+            let hooks = DictExecTestHooks::default();
+            let exec = Arc::new(
+                make_exec(
+                    &sat_schema,
+                    fgs,
+                    &sat_session,
+                    AggregateOutputMode::Single,
+                    Some(DictTopKSpec {
+                        limit: 10,
+                        count_agg_idx: 0,
+                        key_tie_break: Some((false, false)),
+                    }),
+                )
+                .with_test_hooks(hooks.clone()),
+            );
+            let batches = collect(Arc::clone(&exec) as Arc<dyn ExecutionPlan>, ctx.task_ctx())
+                .await
+                .expect("collect saturation run");
+            assert_eq!(
+                hooks.spawned_workers.load(Ordering::Relaxed),
+                target_w,
+                "{file_count} files / {target_w} cores must saturate all {target_w} workers"
+            );
+            assert!(
+                hooks.active_workers.load(Ordering::Relaxed) >= file_count.min(target_w),
+                "{file_count} files / {target_w} cores must have multiple workers actively processing batches (active={})",
+                hooks.active_workers.load(Ordering::Relaxed)
+            );
+            let metrics = exec.metrics().expect("metrics");
+            let scans = metrics
+                .sum_by_name(SCANS_BUILT_METRIC)
+                .map_or(0, |v| v.as_usize());
+            assert_eq!(
+                scans, file_count,
+                "{file_count} files / {target_w} cores must build strictly F={file_count} scans, got {scans}"
+            );
+            let map = batches_to_map(&batches);
+            assert_eq!(map.len(), 10, "Top-10 must return 10 groups");
+            let expected_per_key = i64::try_from(file_count * (sat_rows / 32)).expect("i64");
+            for count in map.values() {
+                assert_eq!(
+                    *count, expected_per_key,
+                    "exact count parity for {file_count}/{target_w}"
+                );
+            }
+            assert_eq!(sat_pool.reserved(), 0, "pool must settle to 0");
+        }
+
+        // --- Part 5: Cross-group coalescing, disconnected-range isolation, tight-pool refusal,
+        //     deliberate fingerprint collision separation, and real production mixed-route Top-K ---
+        {
+            use super::super::dictionary::countwalk::{
+                CompactEmitOpts, CompactFingerprintCollector, CompactHashBucketTable,
+                DictGroupAggKind, merge_and_emit_compact_top_k,
+            };
+            use super::{
+                CompactConfirmedWinner, FpOnlyWorkerCounts, SharedFileScanPool,
+                effective_compact_merge_top_k, merge_fp_only_counts_to_winners,
+            };
+            use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+            use crate::storage::file_cache::DictFingerprintTable;
+
+            // (a) Cross-group contiguous slices coalesce to 1 slot; disconnected ranges stay 2 slots,
+            //     and tight memory pool refuses BEFORE allocating entries/workspace.
+            let mut f_cross_0 = PartitionedFile::new("cross_group.vortex", 4_000);
+            f_cross_0.range = Some(FileRange {
+                start: 0,
+                end: 2_000,
+            });
+            let mut f_cross_1 = PartitionedFile::new("cross_group.vortex", 4_000);
+            f_cross_1.range = Some(FileRange {
+                start: 2_000,
+                end: 4_000,
+            });
+            let mut f_disc_0 = PartitionedFile::new("disconnected.vortex", 4_000);
+            f_disc_0.range = Some(FileRange {
+                start: 0,
+                end: 1_000,
+            });
+            let mut f_disc_1 = PartitionedFile::new("disconnected.vortex", 4_000);
+            f_disc_1.range = Some(FileRange {
+                start: 2_000,
+                end: 4_000,
+            });
+            let range_cfg = FileScanConfigBuilder::new(
+                url.clone(),
+                Arc::new(VortexSource::new(
+                    Arc::clone(&schema).into(),
+                    scan_session.clone(),
+                )) as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+            )
+            .with_file_groups(vec![
+                FileGroup::new(vec![f_cross_0, f_disc_0]),
+                FileGroup::new(vec![f_cross_1, f_disc_1]),
+            ])
+            .build();
+            let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+            let mut tiny_res = FusedReservation::new("SharedFileScanPool[tiny]", &tiny_pool);
+            assert!(
+                matches!(
+                    SharedFileScanPool::try_new_reserved(&range_cfg, &mut tiny_res),
+                    Err(DataFusionError::ResourcesExhausted(_))
+                ),
+                "tight pool must refuse SharedFileScanPool pre-admission"
+            );
+            drop(tiny_res);
+            assert_eq!(tiny_pool.reserved(), 0);
+
+            let mut pool_res = FusedReservation::new("SharedFileScanPool[test]", &pool);
+            let scan_pool = SharedFileScanPool::try_new_reserved(&range_cfg, &mut pool_res)
+                .expect("reserve shared scan pool");
+            assert_eq!(
+                scan_pool.slot_count(),
+                3,
+                "1 cross-group coalesced slot + 2 disconnected slots must equal 3 total slots"
+            );
+            drop(scan_pool);
+            drop(pool_res);
+
+            // (b) Tight-pool refusal on FpOnlyWorkerCounts::record_code & merge_fp_only_counts_to_winners.
+            let coll_entry = fc_cache
+                .decode_front_coded_fingerprints_sync(&fixtures[0].0, &mut exec_ctx)
+                .expect("fp entry for collision test");
+            let mut tight_fp_w = FpOnlyWorkerCounts::default();
+            let mut tight_fp_res = FusedReservation::new("fp_tight", &tiny_pool);
+            let tight_slot = tight_fp_w
+                .register_dict(Arc::clone(&coll_entry), &mut tight_fp_res, 0)
+                .expect("tiny dict registry fits");
+            assert!(
+                matches!(
+                    tight_fp_w.record_code(tight_slot, 0, &mut tight_fp_res, 0),
+                    Err(DataFusionError::ResourcesExhausted(_))
+                ),
+                "tight pool must refuse FpOnlyWorkerCounts HashMap growth before reserve"
+            );
+            drop(tight_fp_w);
+            drop(tight_fp_res);
+            assert_eq!(tiny_pool.reserved(), 0);
+
+            // (c) Deliberate 128-bit fingerprint collision separation + tight-pool merge refusal.
+            let forced_fp = [0xDEAD_BEEF_CAFE_BABE_u64, 0x0123_4567_89AB_CDEF_u64];
+            let colliding_table = DictFingerprintTable {
+                fingerprints: vec![forced_fp; ENTRIES_PER_DICT].into_boxed_slice(),
+                validity: None,
+            };
+            let colliding_entry = Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(
+                colliding_table,
+                fixtures[0].0.clone(),
+            ));
+            let mut fp_w = FpOnlyWorkerCounts::default();
+            let mut fp_res = FusedReservation::new("fp_coll_test", &pool);
+            let slot = fp_w
+                .register_dict(Arc::clone(&colliding_entry), &mut fp_res, 0)
+                .expect("register colliding dict");
+            for _ in 0..7 {
+                fp_w.record_code(slot, 0, &mut fp_res, 0).expect("code 0");
+            }
+            for _ in 0..5 {
+                fp_w.record_code(slot, 1, &mut fp_res, 0).expect("code 1");
+            }
+            assert!(
+                matches!(
+                    merge_fp_only_counts_to_winners(
+                        vec![{
+                            let mut probe = FpOnlyWorkerCounts::default();
+                            let mut probe_res = FusedReservation::new("probe", &pool);
+                            let ps = probe
+                                .register_dict(Arc::clone(&colliding_entry), &mut probe_res, 0)
+                                .expect("probe reg");
+                            probe
+                                .record_code(ps, 0, &mut probe_res, 0)
+                                .expect("probe rec");
+                            drop(probe_res);
+                            probe
+                        }],
+                        None,
+                        &mut exec_ctx,
+                        &tiny_pool,
+                    ),
+                    Err(DataFusionError::ResourcesExhausted(_))
+                ),
+                "tight pool must refuse merge_fp_only_counts_to_winners scratch pre-admission"
+            );
+            assert_eq!(tiny_pool.reserved(), 0);
+
+            let (coll_winners, coll_res) =
+                merge_fp_only_counts_to_winners(vec![fp_w], None, &mut exec_ctx, &pool)
+                    .expect("merge colliding fingerprints");
+            assert_eq!(
+                coll_winners.len(),
+                2,
+                "deliberate 128-bit fingerprint collision must keep distinct keys strictly separate"
+            );
+            let coll_map: HashMap<Vec<u8>, u64> = coll_winners
+                .iter()
+                .map(|w| (w.key_bytes.clone(), w.count))
+                .collect();
+            assert_eq!(coll_map.get(fixtures[0].1[0].as_bytes()), Some(&7));
+            assert_eq!(coll_map.get(fixtures[0].1[1].as_bytes()), Some(&5));
+
+            // (d) Real production mixed-route Top-K: ingest k0:9, k1:8, k2:3 into a real
+            //     CompactFingerprintCollector + CompactHashBucketTable, resolve via
+            //     `effective_compact_merge_top_k(top_k, true)` (limit=2), combine with fp-only
+            //     `k2:10`, and emit via `merge_and_emit_compact_top_k`. Removing
+            //     `merge_top_k.limit = usize::MAX` prunes k2 before combining and fails this test.
+            let mut gen_strs: Vec<&str> = Vec::with_capacity(20);
+            gen_strs.extend(std::iter::repeat_n(fixtures[0].1[0].as_str(), 9));
+            gen_strs.extend(std::iter::repeat_n(fixtures[0].1[1].as_str(), 8));
+            gen_strs.extend(std::iter::repeat_n(fixtures[0].1[2].as_str(), 3));
+            let gen_col: arrow::array::ArrayRef = Arc::new(StringArray::from(gen_strs));
+            let aggs = vec![DictGroupAggKind::CountStar];
+            let mut gen_collector = CompactFingerprintCollector::new(&aggs, 1);
+            let mut gen_res = FusedReservation::new("gen_mixed_test", &pool);
+            let key_field = Arc::new(Field::new("k", DataType::Utf8, true));
+            let flush_ctx = super::DictFlushCtx {
+                source_field: &key_field,
+                key_expr: None,
+                work_diag: None,
+                cancel: None,
+            };
+            gen_collector
+                .consume_fallback_arrow_with_reservation(
+                    &gen_col,
+                    None,
+                    &flush_ctx,
+                    Some((&mut gen_res, 0)),
+                )
+                .expect("ingest generic arrow counts");
+            gen_collector
+                .finalize_fallback_into_partitions(&mut gen_res)
+                .expect("finalize generic partitions");
+            let (gen_reg, gen_parts, _, _) = gen_collector.into_parts();
+            let gen_regs = vec![gen_reg];
+            let chunks = vec![(0_u32, gen_parts.into_iter().next().expect("part 0"))];
+            let mut bucket_table = CompactHashBucketTable::new();
+            let mut tbl_res = FusedReservation::new("tbl_mixed_test", &pool);
+            bucket_table
+                .ingest_partition(&chunks, &mut tbl_res, 0, None)
+                .expect("ingest generic partition");
+            let mixed_top_k = DictTopKSpec {
+                limit: 2,
+                count_agg_idx: 0,
+                key_tie_break: Some((false, false)),
+            };
+            let merge_top_k = effective_compact_merge_top_k(mixed_top_k, true);
+            let (generic_winners, generic_winners_res) = bucket_table
+                .resolve_exact_top_k(&chunks, &gen_regs, merge_top_k, None, &pool)
+                .expect("resolve unpruned generic winners on mixed route");
+
+            let mut fp_mixed = FpOnlyWorkerCounts::default();
+            let mix_slot = fp_mixed
+                .register_dict(Arc::clone(&coll_entry), &mut fp_res, 0)
+                .expect("register mix dict");
+            for _ in 0..10 {
+                fp_mixed
+                    .record_code(mix_slot, 2, &mut fp_res, 0)
+                    .expect("code 2");
+            }
+            let (mix_fp_winners, mix_fp_res) =
+                merge_fp_only_counts_to_winners(vec![fp_mixed], None, &mut exec_ctx, &pool)
+                    .expect("unpruned mixed fp winners");
+
+            let mut combined_map: HashMap<Vec<u8>, u64> = HashMap::new();
+            for w in generic_winners.into_iter().chain(mix_fp_winners) {
+                combined_map
+                    .entry(w.key_bytes)
+                    .and_modify(|c| *c = c.saturating_add(w.count))
+                    .or_insert(w.count);
+            }
+            let combined_winners: Vec<CompactConfirmedWinner> = combined_map
+                .into_iter()
+                .map(|(key_bytes, count)| CompactConfirmedWinner { key_bytes, count })
+                .collect();
+            let out_schema = Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Utf8, true),
+                Field::new("cnt", DataType::Int64, false),
+            ]));
+            let mut emit_res = FusedReservation::new("emit_mixed_test", &pool);
+            let mixed_batch = merge_and_emit_compact_top_k(
+                combined_winners,
+                &CompactEmitOpts {
+                    total_null_count: 0,
+                    has_null_group: false,
+                    aggs: &aggs,
+                    top_k: mixed_top_k,
+                    output_schema: &out_schema,
+                    key_output_type: &DataType::Utf8,
+                },
+                &mut emit_res,
+            )
+            .expect("emit mixed top-2 batch");
+            let mixed_map = batches_to_map(&[mixed_batch]);
+            assert_eq!(mixed_map.len(), 2, "Top-2 must emit exactly 2 winners");
+            assert_eq!(
+                mixed_map.get(&Some(fixtures[0].1[2].clone())),
+                Some(&13),
+                "k2 (3 generic + 10 fp-only = 13) must win #1 without premature generic pruning"
+            );
+            assert_eq!(
+                mixed_map.get(&Some(fixtures[0].1[0].clone())),
+                Some(&9),
+                "k0 (9 generic) must place #2"
+            );
+
+            drop(emit_res);
+            drop(mix_fp_res);
+            drop(generic_winners_res);
+            drop(bucket_table);
+            drop(tbl_res);
+            drop(chunks);
+            drop(gen_regs);
+            drop(gen_res);
+            drop(coll_winners);
+            drop(coll_res);
+            drop(fp_res);
+            drop(coll_entry);
+            drop(colliding_entry);
+        }
+
         assert_eq!(pool.reserved(), 0);
     }
 }

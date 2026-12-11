@@ -490,6 +490,98 @@ impl NullableFlatDict {
     }
 }
 
+/// Compact per-code 128-bit fingerprint table built directly from front-coded
+/// dictionary bytes without materializing an expanded string payload image.
+///
+/// Stores exactly 16 bytes per entry (`[lo, hi]` 128-bit keyed BLAKE3
+/// fingerprint, `[0, 0]` for NULL entries) plus an optional 1-bit-per-entry
+/// validity mask. Callers needing a 64-bit hash read `fp[0]` via
+/// [`Self::hash64`] without allocating a separate 8-byte-per-code hash array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictFingerprintTable {
+    /// Per-code 128-bit fingerprints (`[lo, hi]`, 16 bytes/code).
+    pub fingerprints: Box<[[u64; 2]]>,
+    /// Optional 1-bit-per-entry validity bitmask (`None` when all valid).
+    pub validity: Option<vortex::buffer::BitBuffer>,
+}
+
+impl DictFingerprintTable {
+    /// Returns the number of dictionary entries covered by this table.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.fingerprints.len()
+    }
+
+    /// Returns whether the table contains zero dictionary entries.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fingerprints.is_empty()
+    }
+
+    /// Returns `true` when `code` is in bounds and non-null.
+    #[inline]
+    #[must_use]
+    pub fn is_valid(&self, code: u32) -> bool {
+        let Ok(idx) = usize::try_from(code) else {
+            return false;
+        };
+        if idx >= self.fingerprints.len() {
+            return false;
+        }
+        self.validity.as_ref().is_none_or(|bits| bits.value(idx))
+    }
+
+    /// Returns the 128-bit fingerprint `[lo, hi]` for `code`, or `None` if
+    /// `code` is out of bounds or NULL.
+    #[inline]
+    #[must_use]
+    pub fn fp128(&self, code: u32) -> Option<[u64; 2]> {
+        if !self.is_valid(code) {
+            return None;
+        }
+        let idx = usize::try_from(code).ok()?;
+        self.fingerprints.get(idx).copied()
+    }
+
+    /// Returns a 64-bit hash for `code` derived directly from its 128-bit
+    /// fingerprint (`fp[0]`), or `STR_NULL_HASH` for NULL codes, or `None` if
+    /// `code` is out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn hash64(&self, code: u32) -> Option<u64> {
+        let idx = usize::try_from(code).ok()?;
+        let fp = *self.fingerprints.get(idx)?;
+        if self.validity.as_ref().is_some_and(|bits| !bits.value(idx)) {
+            Some(crate::oracle::vortex_engine::german_str::STR_NULL_HASH)
+        } else {
+            Some(fp[0])
+        }
+    }
+
+    /// Borrows the per-code 128-bit fingerprint slice (16 bytes/code).
+    #[inline]
+    #[must_use]
+    pub fn fingerprints(&self) -> &[[u64; 2]] {
+        &self.fingerprints
+    }
+
+    /// Returns the retained heap footprint in bytes for this table
+    /// (`size_of::<Self>() + len * 16 + validity_bytes`).
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        let fp_bytes = self
+            .fingerprints
+            .len()
+            .saturating_mul(size_of::<[u64; 2]>());
+        let validity_bytes = self.validity.as_ref().map_or(0, |b| b.inner().len());
+        std::mem::size_of::<Self>()
+            .saturating_add(fp_bytes)
+            .saturating_add(validity_bytes)
+    }
+}
+
 /// Computes the canonical 32-byte BLAKE3 path hash used for storage provenance.
 #[must_use]
 pub fn path_hash_of(path: &str) -> [u8; 32] {
@@ -1247,15 +1339,36 @@ impl CacheStats {
 }
 
 /// Lightweight atomic counters tracking hot-path dictionary build, fallback,
-/// and prefix-scan activity on [`ImmutableFileCache`].
+/// direct-decode byte, staging, fingerprint-only, and prefix-scan activity on
+/// [`ImmutableFileCache`].
 #[derive(Debug, Default)]
 struct DictHotPathStats {
     /// Total [`FlatDict`] constructions executed (front-coded or `VarBinView`).
     flat_dict_builds: AtomicU64,
+    /// Total cold dictionary builds executed on cache misses.
+    cold_dictionary_builds: AtomicU64,
+    /// Total unexpected warm dictionary rebuilds for already-resident identities.
+    warm_dictionary_builds: AtomicU64,
+    /// Cumulative expanded payload bytes written directly by single-pass
+    /// front-coded decoding into final [`FlatDict::bytes`] buffers.
+    direct_decode_payload_bytes: AtomicU64,
+    /// Cumulative offset bytes (`(entries + 1) * size_of::<u32>()`) written
+    /// directly by front-coded decoding into final [`FlatDict::offsets`] buffers.
+    direct_decode_offset_bytes: AtomicU64,
+    /// Total canonical `VarBinViewArray` staging copies materialized for
+    /// compressed front-coded leaves.
+    staged_varbinview_copies: AtomicU64,
+    /// Total compact [`DictFingerprintTable`] builds performed directly from
+    /// front-coded bytes without expanding full string payloads.
+    fingerprint_only_builds: AtomicU64,
     /// Total fallbacks to legacy `VarBinView` decoding.
     legacy_dict_fallbacks: AtomicU64,
     /// Total front-coded dictionary prefix scans performed for payload estimation.
     prefix_scans: AtomicU64,
+    /// Distinct [`FlatDictKey`] identities previously built in this cache
+    /// (test-only so production retains zero unbounded telemetry state).
+    #[cfg(test)]
+    seen_dict_keys: std::sync::Mutex<std::collections::HashSet<FlatDictKey>>,
 }
 
 /// Point-in-time snapshot of hot-path dictionary telemetry on
@@ -1264,6 +1377,22 @@ struct DictHotPathStats {
 pub struct DictHotPathStatsSnapshot {
     /// Total [`FlatDict`] constructions executed (front-coded or `VarBinView`).
     pub flat_dict_builds: u64,
+    /// Total cold dictionary builds executed on cache misses.
+    pub cold_dictionary_builds: u64,
+    /// Total unexpected warm dictionary rebuilds for already-resident identities.
+    pub warm_dictionary_builds: u64,
+    /// Cumulative expanded payload bytes written directly by front-coded
+    /// decoding into final [`FlatDict::bytes`] buffers.
+    pub direct_decode_payload_bytes: u64,
+    /// Cumulative offset bytes (`(entries + 1) * size_of::<u32>()`) written
+    /// directly by front-coded decoding into final [`FlatDict::offsets`] buffers.
+    pub direct_decode_offset_bytes: u64,
+    /// Total canonical `VarBinViewArray` staging copies materialized for
+    /// compressed front-coded leaves.
+    pub staged_varbinview_copies: u64,
+    /// Total compact [`DictFingerprintTable`] builds performed directly from
+    /// front-coded bytes without expanding full string payloads.
+    pub fingerprint_only_builds: u64,
     /// Total [`FlatDict`] cache hits served from the unified cache.
     pub flat_dict_hits: u64,
     /// Total fallbacks to legacy `VarBinView` decoding (NULLs, `>4 GiB`, or
@@ -3021,6 +3150,71 @@ impl ImmutableFileCache {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records one dictionary build for `key`, incrementing
+    /// `cold_dictionary_builds` on the first build of `key` and (under
+    /// `cfg(test)`) `warm_dictionary_builds` if `key` is rebuilt after
+    /// eviction or refusal.
+    pub fn record_dictionary_build_for_key(&self, key: FlatDictKey) {
+        #[cfg(test)]
+        {
+            let is_first = self
+                .dict_hot_path_stats
+                .seen_dict_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key);
+            if is_first {
+                self.dict_hot_path_stats
+                    .cold_dictionary_builds
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.dict_hot_path_stats
+                    .warm_dictionary_builds
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(test))]
+        {
+            let _ = key;
+            self.dict_hot_path_stats
+                .cold_dictionary_builds
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records exact expanded payload and offset bytes written directly into
+    /// final [`FlatDict`] buffers by front-coded decoding.
+    pub fn record_direct_decode_bytes(&self, payload_bytes: usize, offset_bytes: usize) {
+        self.dict_hot_path_stats
+            .direct_decode_payload_bytes
+            .fetch_add(
+                u64::try_from(payload_bytes).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        self.dict_hot_path_stats
+            .direct_decode_offset_bytes
+            .fetch_add(
+                u64::try_from(offset_bytes).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+    }
+
+    /// Records one canonical `VarBinViewArray` staging copy materialized from
+    /// a compressed front-coded leaf.
+    pub fn record_staged_varbinview_copy(&self) {
+        self.dict_hot_path_stats
+            .staged_varbinview_copies
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one compact [`DictFingerprintTable`] build performed directly
+    /// from front-coded bytes without expanding full string payloads.
+    pub fn record_fingerprint_only_build(&self) {
+        self.dict_hot_path_stats
+            .fingerprint_only_builds
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records one fallback from [`FlatDict`] caching to legacy `VarBinView`
     /// decoding.
     pub fn record_legacy_dict_fallback(&self) {
@@ -3045,6 +3239,30 @@ impl ImmutableFileCache {
                 .dict_hot_path_stats
                 .flat_dict_builds
                 .load(Ordering::Relaxed),
+            cold_dictionary_builds: self
+                .dict_hot_path_stats
+                .cold_dictionary_builds
+                .load(Ordering::Relaxed),
+            warm_dictionary_builds: self
+                .dict_hot_path_stats
+                .warm_dictionary_builds
+                .load(Ordering::Relaxed),
+            direct_decode_payload_bytes: self
+                .dict_hot_path_stats
+                .direct_decode_payload_bytes
+                .load(Ordering::Relaxed),
+            direct_decode_offset_bytes: self
+                .dict_hot_path_stats
+                .direct_decode_offset_bytes
+                .load(Ordering::Relaxed),
+            staged_varbinview_copies: self
+                .dict_hot_path_stats
+                .staged_varbinview_copies
+                .load(Ordering::Relaxed),
+            fingerprint_only_builds: self
+                .dict_hot_path_stats
+                .fingerprint_only_builds
+                .load(Ordering::Relaxed),
             flat_dict_hits: self.stats[CacheKind::FlatDict.index()].snapshot().hits,
             legacy_dict_fallbacks: self
                 .dict_hot_path_stats
@@ -3059,6 +3277,12 @@ impl ImmutableFileCache {
 
     /// Drops every cached entry across all entry classes.
     pub fn clear(&self) {
+        #[cfg(test)]
+        self.dict_hot_path_stats
+            .seen_dict_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let drained: Vec<UnifiedCacheValue> = {
             let mut state = self
                 .state

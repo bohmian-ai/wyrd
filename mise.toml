@@ -566,7 +566,7 @@ cargo build --locked --profile dist -p wyrd-server --bin wyrd-server --features 
 
 [tasks."bench:build:release"]
 hide = true
-description = "Builds release-profile (no LTO, codegen-units=4) wyrd-server and capacity driver with frame pointers (and x86-64-v3 on Linux x86_64) into target/profiling/release for fast paired benchmark triage before dist LTO."
+description = "Builds release-profile (no LTO, codegen-units=16) wyrd-server and capacity driver with frame pointers (and x86-64-v3 on Linux x86_64) into target/profiling/release for fast paired benchmark triage before dist LTO."
 run = """
 flags="-C force-frame-pointers=yes"
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
@@ -574,6 +574,7 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
 fi
 export RUSTFLAGS="$flags"
 export CARGO_PROFILE_RELEASE_DEBUG="line-tables-only"
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16"
 cargo build --locked --profile release -p wyrd-server --bin wyrd-server --features bench -p wyrd-capacity --bin capacity --target-dir target/profiling
 """
 
@@ -708,8 +709,15 @@ description = "Complete Bifrost change gate: fmt, Clippy, dependency and tenant-
 depends = ["check", "check:deps", "check:tenant-isolation", "test:bifrost"]
 
 [tasks."verify:bifrost:cost-contracts"]
-description = "Deterministic Oracle executable cost contracts: layout ceilings, allocator and reservation budgets, and encoded-route fallback counts. Fails when the selection is empty."
-run = "cargo nextest run --locked -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/cost_contracts::|derived_countwalk_96m_rows|dictionary_topk_100m_rows|distinct_owner_runs_100m_rows|fixed_plus_str_compact_scatter|persisted_compressed_vortex_global_distinct|topk_immutable_sortedness_cache/)'"
+description = "Deterministic Oracle executable cost contracts in release profile: layout ceilings, allocator/byte/reservation budgets, decode/scan reuse, composite carried-hash, bounded dict tables, and grouped distinct. Separate fail-on-empty gates per mandatory family."
+run = [
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/cost_contracts::|oracle::fused::contract_tests::/)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(test_wave_r1_front_coded_direct_decode_and_scan_reuse_budget)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_wave_r2_compact_fixed64_carried_hash_zero_rehash_budget|fixed_plus_str_compact_scatter/)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_wave_r3_presized_compact_hash_table_zero_relocation_and_overflow|derived_countwalk_96m_rows|dictionary_topk_100m_rows/)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_wave_r4_grouped_distinct_single_hash_sparse_batch_fold_budget|distinct_owner_runs_100m_rows|persisted_compressed_vortex_global_distinct/)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(topk_immutable_sortedness_cache)'",
+]
 
 [tasks."verify:python-sdk"]
 description = """Complete Python SDK gate: fmt, Clippy, codegen, Python format/lint/types, the wheel boundary, and

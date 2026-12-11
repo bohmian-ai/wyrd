@@ -89,6 +89,102 @@ const DISTINCT_SUB_BUCKETS: usize = 64;
 /// sub-buckets in parallel across worker threads.
 pub(crate) const DISTINCT_PARALLEL_THRESHOLD: usize = 512_000;
 
+/// Test-only counters for grouped distinct scatter hashing, sparse parallel
+/// slot-delta folding, and batched [`DictMergeTable`] folding.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DistinctFoldTelemetrySnapshot {
+    /// Total records routed by [`scatter_typed_distinct_by_bits`].
+    routed_records: usize,
+    /// Group hash evaluations executed during the histogram pass of
+    /// [`scatter_typed_distinct_by_bits`].
+    histogram_group_hash_evals: usize,
+    /// Group hash evaluations executed during the copy/compaction pass of
+    /// [`scatter_typed_distinct_by_bits`] (always `0`).
+    copy_group_hash_evals: usize,
+    /// Bytes zero-initialized for dense per-worker slot-delta arrays (always `0`).
+    dense_slot_delta_initialized_bytes: usize,
+    /// Slot entries scanned across dense per-worker slot-delta arrays (always `0`).
+    dense_slot_delta_scan_visits: usize,
+    /// Sparse `(slot, delta)` entries merged back from [`SparseSlotDeltas`]
+    /// (`O(touched_slots)`).
+    sparse_slot_delta_merged_entries: usize,
+    /// Actual [`DictMergeTable`] group-table lookup invocations during distinct folding.
+    dict_merge_table_fold_lookups: usize,
+    /// Emitted group batches folded into [`DictMergeTable`] during distinct folding.
+    dict_emitted_group_batches: usize,
+    /// Input pair records entering first-stage SWWC ingest scatter.
+    first_scatter_input_records: usize,
+    /// Surviving pair records entering second-stage sub-bucket scatter.
+    second_scatter_input_records: usize,
+}
+
+/// Total records routed across [`scatter_typed_distinct_by_bits`] calls.
+#[cfg(test)]
+static SCATTER_ROUTED_RECORDS: AtomicUsize = AtomicUsize::new(0);
+/// Total group-hash evaluations in Pass 1 (histogram) of [`scatter_typed_distinct_by_bits`].
+#[cfg(test)]
+static SCATTER_HISTOGRAM_GROUP_HASH_EVALS: AtomicUsize = AtomicUsize::new(0);
+/// Total group-hash evaluations in Pass 2 (copy/compaction) of [`scatter_typed_distinct_by_bits`].
+#[cfg(test)]
+static SCATTER_COPY_GROUP_HASH_EVALS: AtomicUsize = AtomicUsize::new(0);
+/// Total bytes zero-initialized for dense per-worker slot-delta arrays (always `0`).
+#[cfg(test)]
+static DENSE_SLOT_DELTA_INITIALIZED_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Total slot entries scanned across dense per-worker slot-delta arrays (always `0`).
+#[cfg(test)]
+static DENSE_SLOT_DELTA_SCAN_VISITS: AtomicUsize = AtomicUsize::new(0);
+/// Total sparse `(slot, delta)` entries merged back from [`SparseSlotDeltas`].
+#[cfg(test)]
+static SPARSE_SLOT_DELTA_MERGED_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+/// Total [`DictMergeTable`] group-table lookup invocations during distinct folding.
+#[cfg(test)]
+static DICT_MERGE_TABLE_FOLD_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+/// Total emitted group batches folded into [`DictMergeTable`] during distinct folding.
+#[cfg(test)]
+static DICT_EMITTED_GROUP_BATCHES: AtomicUsize = AtomicUsize::new(0);
+/// Total input pair records entering first-stage SWWC ingest scatter.
+#[cfg(test)]
+static FIRST_SCATTER_INPUT_RECORDS: AtomicUsize = AtomicUsize::new(0);
+/// Total surviving pair records entering second-stage sub-bucket scatter.
+#[cfg(test)]
+static SECOND_SCATTER_INPUT_RECORDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Resets all grouped distinct fold telemetry counters for deterministic test
+/// phase assertions.
+#[cfg(test)]
+fn reset_distinct_fold_telemetry() {
+    SCATTER_ROUTED_RECORDS.store(0, Ordering::SeqCst);
+    SCATTER_HISTOGRAM_GROUP_HASH_EVALS.store(0, Ordering::SeqCst);
+    SCATTER_COPY_GROUP_HASH_EVALS.store(0, Ordering::SeqCst);
+    DENSE_SLOT_DELTA_INITIALIZED_BYTES.store(0, Ordering::SeqCst);
+    DENSE_SLOT_DELTA_SCAN_VISITS.store(0, Ordering::SeqCst);
+    SPARSE_SLOT_DELTA_MERGED_ENTRIES.store(0, Ordering::SeqCst);
+    DICT_MERGE_TABLE_FOLD_LOOKUPS.store(0, Ordering::SeqCst);
+    DICT_EMITTED_GROUP_BATCHES.store(0, Ordering::SeqCst);
+    FIRST_SCATTER_INPUT_RECORDS.store(0, Ordering::SeqCst);
+    SECOND_SCATTER_INPUT_RECORDS.store(0, Ordering::SeqCst);
+}
+
+/// Captures a consistent snapshot of all grouped distinct fold telemetry
+/// counters.
+#[cfg(test)]
+fn snapshot_distinct_fold_telemetry() -> DistinctFoldTelemetrySnapshot {
+    DistinctFoldTelemetrySnapshot {
+        routed_records: SCATTER_ROUTED_RECORDS.load(Ordering::SeqCst),
+        histogram_group_hash_evals: SCATTER_HISTOGRAM_GROUP_HASH_EVALS.load(Ordering::SeqCst),
+        copy_group_hash_evals: SCATTER_COPY_GROUP_HASH_EVALS.load(Ordering::SeqCst),
+        dense_slot_delta_initialized_bytes: DENSE_SLOT_DELTA_INITIALIZED_BYTES
+            .load(Ordering::SeqCst),
+        dense_slot_delta_scan_visits: DENSE_SLOT_DELTA_SCAN_VISITS.load(Ordering::SeqCst),
+        sparse_slot_delta_merged_entries: SPARSE_SLOT_DELTA_MERGED_ENTRIES.load(Ordering::SeqCst),
+        dict_merge_table_fold_lookups: DICT_MERGE_TABLE_FOLD_LOOKUPS.load(Ordering::SeqCst),
+        dict_emitted_group_batches: DICT_EMITTED_GROUP_BATCHES.load(Ordering::SeqCst),
+        first_scatter_input_records: FIRST_SCATTER_INPUT_RECORDS.load(Ordering::SeqCst),
+        second_scatter_input_records: SECOND_SCATTER_INPUT_RECORDS.load(Ordering::SeqCst),
+    }
+}
+
 /// Minimum pair count in a single grouped partition before skew-aware parallel
 /// `pair_hash` sub-bucket work-stealing activates for that partition.
 const HEAVY_PART_THRESHOLD: usize = 65_536;
@@ -3286,6 +3382,261 @@ impl DictLocalGroupCounts {
     }
 }
 
+/// Partition-local accumulator batching deduplicated [`DistinctScalar`] lists
+/// per [`DictCodeRef`] group key before emitting into [`DictMergeTable`] in
+/// `Partial` mode.
+struct DictLocalGroupValues {
+    /// Open-addressed table mapping `group_hash -> dense group index`.
+    table: FlatTagTable<u32>,
+    /// Unique dictionary group keys.
+    keys: Vec<DictCodeRef>,
+    /// Cached 64-bit group hashes parallel to `keys`.
+    hashes: Vec<u64>,
+    /// Deduplicated scalar lists parallel to `keys`.
+    values: Vec<Vec<DistinctScalar>>,
+    /// Running heap bytes for inner `values` vectors and scalar payloads.
+    inner_bytes: usize,
+    /// 1-slot MRU cache `(last_key, last_slot)`.
+    last: Option<(DictCodeRef, usize)>,
+    /// Dedicated slot index for SQL `NULL` (`DictCodeRef::NULL`).
+    null_slot: Option<u32>,
+    /// Lazily pre-admitted direct-mapped `(DictCodeRef -> local_slot)` cache.
+    code_slot_cache: Vec<DictCodeSlotEntry>,
+    /// Set to `true` when the memory pool refuses lazy cache admission.
+    cache_failed: bool,
+}
+
+impl DictLocalGroupValues {
+    /// Creates an empty [`DictLocalGroupValues`].
+    #[must_use]
+    fn new() -> Self {
+        Self {
+            table: FlatTagTable::new(),
+            keys: Vec::new(),
+            hashes: Vec::new(),
+            values: Vec::new(),
+            inner_bytes: 0,
+            last: None,
+            null_slot: None,
+            code_slot_cache: Vec::new(),
+            cache_failed: false,
+        }
+    }
+
+    /// Releases the transient `(DictCodeRef -> local_slot)` lookup cache once
+    /// accumulation finishes and before emitting into [`DictMergeTable`].
+    fn release_cache(&mut self) {
+        self.code_slot_cache = Vec::new();
+    }
+
+    /// Returns heap bytes currently retained by this accumulator.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        self.table
+            .allocation_size()
+            .saturating_add(
+                self.keys
+                    .capacity()
+                    .saturating_mul(size_of::<DictCodeRef>()),
+            )
+            .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(
+                self.values
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<DistinctScalar>>()),
+            )
+            .saturating_add(self.inner_bytes)
+            .saturating_add(
+                self.code_slot_cache
+                    .capacity()
+                    .saturating_mul(size_of::<DictCodeSlotEntry>()),
+            )
+    }
+
+    /// Appends one deduplicated `(key, scalar)` into its local group bucket,
+    /// pre-admitting table, vector, cache, and scalar payload growth against
+    /// `tracked` before mutating state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct groups in one partition exceeds
+    /// `u32::MAX`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dict-local partial group-value append passing key, payload size, builder, dicts, hasher, reservation, and base bytes"
+    )]
+    fn try_add_value(
+        &mut self,
+        key: DictCodeRef,
+        payload_bytes: usize,
+        build_scalar: impl FnOnce() -> DistinctScalar,
+        dicts: &DictRegistry,
+        hasher: &LocalByteHasher,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<()> {
+        let slot = if let Some((lk, lslot)) = self.last
+            && lk == key
+        {
+            lslot
+        } else if key.is_null()
+            && let Some(slot_u32) = self.null_slot
+        {
+            let s = slot_u32 as usize;
+            self.last = Some((key, s));
+            s
+        } else if !key.is_null() && !self.code_slot_cache.is_empty() && {
+            let cidx = dict_code_slot_cache_index(key);
+            let cached = self.code_slot_cache[cidx];
+            cached.slot != u32::MAX && cached.key == key
+        } {
+            let cidx = dict_code_slot_cache_index(key);
+            let s = self.code_slot_cache[cidx].slot as usize;
+            self.last = Some((key, s));
+            s
+        } else {
+            let h = dicts.hash_ref(key, hasher);
+            let th = table_hash(h);
+            let keys_ref = &self.keys;
+            let hashes_ref = &self.hashes;
+            let resolved = if let Some(&slot_u32) = self.table.find(th, |&idx| {
+                let s = idx as usize;
+                hashes_ref[s] == h && dicts.eq_ref(keys_ref[s], key)
+            }) {
+                slot_u32 as usize
+            } else {
+                let table_peak = flat_tag_table_next_growth_peak(&self.table);
+                let vec_growth = vec_growth_bytes_for(&self.keys, 1)
+                    .saturating_add(vec_growth_bytes_for(&self.hashes, 1))
+                    .saturating_add(vec_growth_bytes_for(&self.values, 1));
+                let total_peak = table_peak.saturating_add(vec_growth);
+                let old_table_bytes = if table_peak > 0 {
+                    self.table.allocation_size()
+                } else {
+                    0
+                };
+                if total_peak > 0 {
+                    tracked.try_grow_to(
+                        base_bytes
+                            .saturating_add(self.allocated_bytes())
+                            .saturating_add(total_peak),
+                    )?;
+                }
+                let next_idx =
+                    u32::try_from(self.keys.len()).expect("local group count fits in u32");
+                let keys_ref = &self.keys;
+                let hashes_ref = &self.hashes;
+                let (&mut idx, inserted) = self.table.get_or_insert_with(
+                    th,
+                    |&s| {
+                        let si = s as usize;
+                        hashes_ref[si] == h && dicts.eq_ref(keys_ref[si], key)
+                    },
+                    |&s| table_hash(hashes_ref[s as usize]),
+                    || next_idx,
+                );
+                if inserted {
+                    self.keys.push(key);
+                    self.hashes.push(h);
+                    self.values.push(Vec::new());
+                    if old_table_bytes > 0 {
+                        tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
+                    }
+                }
+                idx as usize
+            };
+            let slot_u32 = u32::try_from(resolved).expect("local group slot fits in u32");
+            if key.is_null() {
+                self.null_slot = Some(slot_u32);
+            } else {
+                if self.code_slot_cache.is_empty() && !self.cache_failed && self.keys.len() >= 2 {
+                    let cache_bytes =
+                        DICT_LOCAL_SLOT_CACHE_SLOTS.saturating_mul(size_of::<DictCodeSlotEntry>());
+                    if tracked
+                        .try_grow_to(
+                            base_bytes
+                                .saturating_add(self.allocated_bytes())
+                                .saturating_add(cache_bytes),
+                        )
+                        .is_ok()
+                    {
+                        let mut cache = vec![DictCodeSlotEntry::EMPTY; DICT_LOCAL_SLOT_CACHE_SLOTS];
+                        for (existing_slot, &existing_key) in self.keys.iter().enumerate() {
+                            if !existing_key.is_null() {
+                                let idx = dict_code_slot_cache_index(existing_key);
+                                cache[idx] = DictCodeSlotEntry {
+                                    key: existing_key,
+                                    slot: u32::try_from(existing_slot)
+                                        .expect("local group slot fits in u32"),
+                                };
+                            }
+                        }
+                        self.code_slot_cache = cache;
+                    } else {
+                        self.cache_failed = true;
+                    }
+                }
+                if !self.code_slot_cache.is_empty() {
+                    let cidx = dict_code_slot_cache_index(key);
+                    self.code_slot_cache[cidx] = DictCodeSlotEntry {
+                        key,
+                        slot: slot_u32,
+                    };
+                }
+            }
+            self.last = Some((key, resolved));
+            resolved
+        };
+        let cur_alloc = self.allocated_bytes();
+        let dst = &mut self.values[slot];
+        let inner_growth = vec_growth_bytes_for(dst, 1);
+        let need = inner_growth.saturating_add(payload_bytes);
+        if need > 0 {
+            tracked.try_grow_to(base_bytes.saturating_add(cur_alloc).saturating_add(need))?;
+        }
+        let scalar = build_scalar();
+        let cap_before = dst.capacity();
+        dst.push(scalar);
+        let cap_delta = dst.capacity().saturating_sub(cap_before);
+        self.inner_bytes = self
+            .inner_bytes
+            .saturating_add(cap_delta.saturating_mul(size_of::<DistinctScalar>()))
+            .saturating_add(payload_bytes);
+        Ok(())
+    }
+
+    /// Emits all accumulated `(key, hash, scalars)` group batches into
+    /// `on_group`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation or propagates
+    /// errors from `on_group`.
+    fn emit_into(
+        self,
+        cancel: Option<&CancellationToken>,
+        mut on_group: impl FnMut(DictCodeRef, u64, Vec<DistinctScalar>) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        for (i, ((key, hash), scalars)) in self
+            .keys
+            .into_iter()
+            .zip(self.hashes)
+            .zip(self.values)
+            .enumerate()
+        {
+            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            on_group(key, hash, scalars)?;
+        }
+        Ok(())
+    }
+}
+
 /// Scatters [`DictDistinctPair<V>`] chunks into 64 L2-resident sub-buckets by
 /// `pair_hash` top bits (`pair_hash >> 58`), draining `ingest_res` as input
 /// chunks are consumed.
@@ -3359,7 +3710,6 @@ fn scatter_dict_pairs_into_sub_buckets<V: DistinctValue>(
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
 /// [`DataFusionError::Execution`] on cancellation.
-#[cfg(test)]
 fn dedup_dict_partition_counts<V: DistinctValue>(
     mut chunks: Vec<Vec<DictDistinctPair<V>>>,
     dicts: &DictRegistry,
@@ -3411,6 +3761,9 @@ fn dedup_dict_partition_counts<V: DistinctValue>(
                 p1.release(freed);
             }
         }
+        drop(dedup);
+        local_counts.release_cache();
+        tracked.sync(local_counts.allocated_bytes())?;
         local_counts.emit_into(ctx.cancel, on_unique_count)?;
         tracked.sync_exact(0)?;
         return Ok(());
@@ -3458,6 +3811,9 @@ fn dedup_dict_partition_counts<V: DistinctValue>(
                 .saturating_add(local_counts.allocated_bytes()),
         )?;
     }
+    drop(dedup);
+    local_counts.release_cache();
+    tracked.sync(local_counts.allocated_bytes())?;
     local_counts.emit_into(ctx.cancel, on_unique_count)?;
     tracked.sync_exact(0)?;
     Ok(())
@@ -4587,16 +4943,10 @@ struct DictMergeTable {
     /// [`Self::try_probe_or_insert`] (tests only; verifies logarithmic growth).
     #[cfg(test)]
     reservation_grows: usize,
-    /// One-slot MRU cache `(DictCodeRef, slot)` avoiding repeated probes for
-    /// consecutive surviving pairs of the same dictionary code.
-    last_slot: Option<(DictCodeRef, usize)>,
-    /// Lazily pre-admitted direct-mapped `(DictCodeRef -> slot)` cache
-    /// eliminating repeated semantic string hashing and [`FlatTagTable`]
-    /// probing during integrated owner folding.
-    slot_cache: Vec<DictCodeSlotEntry>,
-    /// Sticky flag preventing repeated reservation checks if the pool refuses
-    /// lazy `slot_cache` admission.
-    slot_cache_failed: bool,
+    /// Number of actual group-table lookup invocations executed via
+    /// [`Self::try_probe_or_insert`] (tests only).
+    #[cfg(test)]
+    group_table_lookups: usize,
 }
 
 impl DictMergeTable {
@@ -4656,10 +5006,17 @@ impl DictMergeTable {
             distinct_val_bytes: 0,
             #[cfg(test)]
             reservation_grows: 0,
-            last_slot: None,
-            slot_cache: Vec::new(),
-            slot_cache_failed: false,
+            #[cfg(test)]
+            group_table_lookups: 0,
         }
+    }
+
+    /// Returns the total number of actual [`DictMergeTable`] group-table
+    /// lookups recorded on this table (tests only).
+    #[cfg(test)]
+    #[must_use]
+    const fn group_table_lookups(&self) -> usize {
+        self.group_table_lookups
     }
 
     /// Returns heap bytes currently retained by this merge table in `O(1)`.
@@ -4689,11 +5046,6 @@ impl DictMergeTable {
                     .saturating_mul(size_of::<Vec<DistinctScalar>>()),
             )
             .saturating_add(self.distinct_val_bytes)
-            .saturating_add(
-                self.slot_cache
-                    .capacity()
-                    .saturating_mul(size_of::<DictCodeSlotEntry>()),
-            )
     }
 
     /// Estimates `(table_peak, vec_growth)` if inserting one new group triggers
@@ -4739,6 +5091,10 @@ impl DictMergeTable {
         tracked: &mut TrackedReservation,
         base_bytes: usize,
     ) -> DataFusionResult<usize> {
+        #[cfg(test)]
+        {
+            self.group_table_lookups = self.group_table_lookups.saturating_add(1);
+        }
         let th = table_hash(hash);
         let (table_peak, vec_growth) = self.next_insert_peak_growth_bytes();
         let total_peak = table_peak.saturating_add(vec_growth);
@@ -4793,138 +5149,6 @@ impl DictMergeTable {
             }
         }
         Ok(slot)
-    }
-
-    /// Resolves `key` to its dense group slot using the 1-slot MRU cache and
-    /// lazy direct-mapped `(DictCodeRef -> slot)` cache before falling back to
-    /// exact semantic hash + [`FlatTagTable`] probe via
-    /// [`Self::try_probe_or_insert`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new group
-    /// exceeds the query memory pool.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the number of distinct groups in one partition exceeds
-    /// `u32::MAX`.
-    #[inline]
-    fn try_resolve_slot_for_fold(
-        &mut self,
-        key: DictCodeRef,
-        rider_kinds: &[RiderKind],
-        dicts: &DictRegistry,
-        hasher: &LocalByteHasher,
-        tracked: &mut TrackedReservation,
-        base_bytes: usize,
-    ) -> DataFusionResult<usize> {
-        if let Some((last_k, last_slot)) = self.last_slot
-            && last_k == key
-        {
-            return Ok(last_slot);
-        }
-        if !self.slot_cache.is_empty() {
-            let cidx = dict_code_slot_cache_index(key);
-            let cached = self.slot_cache[cidx];
-            if cached.slot != u32::MAX && cached.key == key {
-                let slot = cached.slot as usize;
-                self.last_slot = Some((key, slot));
-                return Ok(slot);
-            }
-        }
-        let hash = dicts.hash_ref(key, hasher);
-        let slot = self.try_probe_or_insert(key, hash, rider_kinds, dicts, tracked, base_bytes)?;
-        if self.slot_cache.is_empty() && !self.slot_cache_failed && self.keys.len() >= 2 {
-            let cache_bytes =
-                DICT_LOCAL_SLOT_CACHE_SLOTS.saturating_mul(size_of::<DictCodeSlotEntry>());
-            if tracked
-                .try_grow_to(
-                    base_bytes
-                        .saturating_add(self.allocated_bytes())
-                        .saturating_add(cache_bytes),
-                )
-                .is_ok()
-            {
-                self.slot_cache = vec![DictCodeSlotEntry::EMPTY; DICT_LOCAL_SLOT_CACHE_SLOTS];
-            } else {
-                self.slot_cache_failed = true;
-            }
-        }
-        if !self.slot_cache.is_empty() {
-            let cidx = dict_code_slot_cache_index(key);
-            self.slot_cache[cidx] = DictCodeSlotEntry {
-                key,
-                slot: u32::try_from(slot).expect("partition groups fit in u32"),
-            };
-        }
-        self.last_slot = Some((key, slot));
-        Ok(slot)
-    }
-
-    /// Folds one newly deduplicated `(key, distinct_val)` survivor directly
-    /// into `self` in `Single`/`Final` mode without any intermediate
-    /// [`DictLocalGroupCounts`] table or post-dedup group re-probing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the number of distinct groups in one partition exceeds
-    /// `u32::MAX` or `distinct_idx >= self.num_distincts`.
-    #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "direct dict owner fold passing key, distinct index, rider kinds, dicts, hasher, reservation, and base bytes"
-    )]
-    fn try_fold_distinct_one(
-        &mut self,
-        key: DictCodeRef,
-        distinct_idx: usize,
-        rider_kinds: &[RiderKind],
-        dicts: &DictRegistry,
-        hasher: &LocalByteHasher,
-        tracked: &mut TrackedReservation,
-        base_bytes: usize,
-    ) -> DataFusionResult<()> {
-        let slot =
-            self.try_resolve_slot_for_fold(key, rider_kinds, dicts, hasher, tracked, base_bytes)?;
-        self.add_distinct_count(slot, distinct_idx, 1);
-        Ok(())
-    }
-
-    /// Folds one newly deduplicated `(key, scalar)` survivor directly into
-    /// `self` in `Partial` mode without post-dedup group re-probing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the number of distinct groups in one partition exceeds
-    /// `u32::MAX` or `distinct_idx >= self.num_distincts`.
-    #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "direct dict owner partial fold passing key, distinct index, scalar, rider kinds, dicts, hasher, reservation, and base bytes"
-    )]
-    fn try_fold_distinct_value(
-        &mut self,
-        key: DictCodeRef,
-        distinct_idx: usize,
-        scalar: DistinctScalar,
-        rider_kinds: &[RiderKind],
-        dicts: &DictRegistry,
-        hasher: &LocalByteHasher,
-        tracked: &mut TrackedReservation,
-        base_bytes: usize,
-    ) -> DataFusionResult<()> {
-        let slot =
-            self.try_resolve_slot_for_fold(key, rider_kinds, dicts, hasher, tracked, base_bytes)?;
-        self.try_add_distinct_value(slot, distinct_idx, scalar, tracked, base_bytes)
     }
 
     /// Merges all groups from one [`DictRiderChunk`] into this table.
@@ -5020,8 +5244,6 @@ impl DictMergeTable {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        self.last_slot = None;
-        self.slot_cache = Vec::new();
         let n = self.keys.len();
         let num_riders = self.num_riders;
         let num_distincts = self.num_distincts;
@@ -5067,10 +5289,10 @@ impl DictMergeTable {
     }
 }
 
-/// Deduplicates one partition of [`DictDistinctPair<V>`] chunks and folds each
-/// surviving pair directly into `table`'s owner-local group states without
-/// allocating an intermediate [`DictLocalGroupCounts`] table or re-probing
-/// groups after deduplication.
+/// Deduplicates one partition of [`DictDistinctPair<V>`] chunks, batches
+/// surviving unique pairs by [`DictCodeRef`] group key, and folds each group
+/// batch into `table` with one [`DictMergeTable::try_probe_or_insert`] lookup
+/// per emitted group batch rather than per surviving pair.
 ///
 /// Retains exact collision verification (`dicts.eq_ref` + `val.eq_val`) and
 /// L2-resident 64-sub-bucket subdivision for high-cardinality partitions.
@@ -5081,7 +5303,7 @@ impl DictMergeTable {
 /// [`DataFusionError::Execution`] on cancellation.
 #[expect(
     clippy::too_many_arguments,
-    reason = "integrated dict owner fold passing chunks, distinct index, merge table, riders, dicts, dedup ctx, and table reservation"
+    reason = "batched dict fold passing chunks, distinct index, merge table, riders, dicts, dedup ctx, and table reservation"
 )]
 fn fold_dict_partition_into_table<V: DistinctValue>(
     mut chunks: Vec<Vec<DictDistinctPair<V>>>,
@@ -5101,7 +5323,27 @@ fn fold_dict_partition_into_table<V: DistinctValue>(
         return Ok(());
     }
 
+    #[cfg(test)]
+    let lookups_before = table.group_table_lookups();
+
+    if !collect_values {
+        dedup_dict_partition_counts(chunks, dicts, ctx, |gk, gh, delta| {
+            let slot = table.try_probe_or_insert(gk, gh, rider_kinds, dicts, table_tracked, 0)?;
+            table.add_distinct_count(slot, d_idx, delta);
+            #[cfg(test)]
+            DICT_EMITTED_GROUP_BATCHES.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })?;
+        #[cfg(test)]
+        {
+            let fold_lookups = table.group_table_lookups().saturating_sub(lookups_before);
+            DICT_MERGE_TABLE_FOLD_LOOKUPS.fetch_add(fold_lookups, Ordering::Relaxed);
+        }
+        return Ok(());
+    }
+
     let mut dedup_tracked = TrackedReservation::new("FusedDistinct::dict_dedup", ctx.memory_pool);
+    let mut local_values = DictLocalGroupValues::new();
     if total_pairs <= DISTINCT_DIRECT_THRESHOLD {
         let init_cap = total_pairs.min(16_384);
         dedup_tracked.sync_exact(DictDedupScratch::<V>::estimate_capacity_bytes(init_cap))?;
@@ -5121,115 +5363,107 @@ fn fold_dict_partition_into_table<V: DistinctValue>(
                 {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
-                if dedup.try_insert_pair(entry, ctx.arena, dicts, &mut dedup_tracked, 0)? {
-                    if collect_values {
-                        let payload = entry.val.scalar_extra_heap_bytes(ctx.arena);
-                        if payload > 0 {
-                            dedup_tracked
-                                .try_grow_to(dedup.allocated_bytes().saturating_add(payload))?;
-                        }
-                        let scalar = entry.val.to_scalar(ctx.arena);
-                        if payload > 0 {
-                            dedup_tracked.shrink_up_to(payload);
-                        }
-                        table.try_fold_distinct_value(
-                            entry.key,
-                            d_idx,
-                            scalar,
-                            rider_kinds,
-                            dicts,
-                            ctx.hasher,
-                            table_tracked,
-                            0,
-                        )?;
-                    } else {
-                        table.try_fold_distinct_one(
-                            entry.key,
-                            d_idx,
-                            rider_kinds,
-                            dicts,
-                            ctx.hasher,
-                            table_tracked,
-                            0,
-                        )?;
-                    }
+                let values_bytes = local_values.allocated_bytes();
+                if dedup.try_insert_pair(
+                    entry,
+                    ctx.arena,
+                    dicts,
+                    &mut dedup_tracked,
+                    values_bytes,
+                )? {
+                    let dedup_bytes = dedup.allocated_bytes();
+                    let payload = entry.val.scalar_extra_heap_bytes(ctx.arena);
+                    local_values.try_add_value(
+                        entry.key,
+                        payload,
+                        || entry.val.to_scalar(ctx.arena),
+                        dicts,
+                        ctx.hasher,
+                        &mut dedup_tracked,
+                        dedup_bytes,
+                    )?;
                 }
             }
             if let Some(p1) = ctx.ingest_res {
                 p1.release(freed);
             }
         }
-        dedup_tracked.sync_exact(0)?;
-        return Ok(());
-    }
+        drop(dedup);
+    } else {
+        let (mut sub_buckets, sb_bytes) = scatter_dict_pairs_into_sub_buckets(
+            chunks,
+            total_pairs,
+            &mut dedup_tracked,
+            ctx.ingest_res,
+            ctx.cancel,
+        )?;
 
-    let (mut sub_buckets, sb_bytes) = scatter_dict_pairs_into_sub_buckets(
-        chunks,
-        total_pairs,
-        &mut dedup_tracked,
-        ctx.ingest_res,
-        ctx.cancel,
-    )?;
-
-    let mut remaining_sb_bytes = sb_bytes;
-    let mut dedup = DictDedupScratch::new();
-    for bucket in sub_buckets.drain(..) {
-        if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        let bucket_cap_bytes = bucket
-            .capacity()
-            .saturating_mul(size_of::<DictDistinctPair<V>>());
-        if !bucket.is_empty() {
-            dedup.reset();
-            dedup.dedup_bucket_append_with(
-                &bucket,
-                ctx.arena,
-                dicts,
-                &mut dedup_tracked,
-                remaining_sb_bytes,
-                0,
-                ctx.cancel,
-                |k, v, tr, base_plus_dedup| {
-                    if collect_values {
+        let mut remaining_sb_bytes = sb_bytes;
+        let mut dedup = DictDedupScratch::new();
+        for bucket in sub_buckets.drain(..) {
+            if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let bucket_cap_bytes = bucket
+                .capacity()
+                .saturating_mul(size_of::<DictDistinctPair<V>>());
+            if !bucket.is_empty() {
+                dedup.reset();
+                dedup.dedup_bucket_append_with(
+                    &bucket,
+                    ctx.arena,
+                    dicts,
+                    &mut dedup_tracked,
+                    remaining_sb_bytes,
+                    local_values.allocated_bytes(),
+                    ctx.cancel,
+                    |k, v, tr, base_plus_dedup| {
                         let payload = v.scalar_extra_heap_bytes(ctx.arena);
-                        if payload > 0 {
-                            tr.try_grow_to(base_plus_dedup.saturating_add(payload))?;
-                        }
-                        let scalar = v.to_scalar(ctx.arena);
-                        if payload > 0 {
-                            tr.shrink_up_to(payload);
-                        }
-                        table.try_fold_distinct_value(
+                        local_values.try_add_value(
                             k,
-                            d_idx,
-                            scalar,
-                            rider_kinds,
+                            payload,
+                            || v.to_scalar(ctx.arena),
                             dicts,
                             ctx.hasher,
-                            table_tracked,
-                            0,
+                            tr,
+                            base_plus_dedup,
                         )?;
-                    } else {
-                        table.try_fold_distinct_one(
-                            k,
-                            d_idx,
-                            rider_kinds,
-                            dicts,
-                            ctx.hasher,
-                            table_tracked,
-                            0,
-                        )?;
-                    }
-                    Ok(0)
-                },
+                        Ok(local_values.allocated_bytes())
+                    },
+                )?;
+            }
+            drop(bucket);
+            remaining_sb_bytes = remaining_sb_bytes.saturating_sub(bucket_cap_bytes);
+            dedup_tracked.sync(
+                remaining_sb_bytes
+                    .saturating_add(dedup.allocated_bytes())
+                    .saturating_add(local_values.allocated_bytes()),
             )?;
         }
-        drop(bucket);
-        remaining_sb_bytes = remaining_sb_bytes.saturating_sub(bucket_cap_bytes);
-        dedup_tracked.sync(remaining_sb_bytes.saturating_add(dedup.allocated_bytes()))?;
+        drop(dedup);
     }
+
+    local_values.release_cache();
+    dedup_tracked.sync(local_values.allocated_bytes())?;
+    local_values.emit_into(ctx.cancel, |gk, gh, scalars| {
+        let slot = table.try_probe_or_insert(gk, gh, rider_kinds, dicts, table_tracked, 0)?;
+        #[cfg(test)]
+        DICT_EMITTED_GROUP_BATCHES.fetch_add(1, Ordering::Relaxed);
+        for scalar in scalars {
+            let payload = scalar.extra_heap_bytes();
+            if payload > 0 {
+                dedup_tracked.shrink_up_to(payload);
+            }
+            table.try_add_distinct_value(slot, d_idx, scalar, table_tracked, 0)?;
+        }
+        Ok(())
+    })?;
     dedup_tracked.sync_exact(0)?;
+    #[cfg(test)]
+    {
+        let fold_lookups = table.group_table_lookups().saturating_sub(lookups_before);
+        DICT_MERGE_TABLE_FOLD_LOOKUPS.fetch_add(fold_lookups, Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -5401,8 +5635,8 @@ fn merge_dict_partition(
 enum HeavyDictSubBucketPayload {
     /// Batched unique counts (`Single`/`Final`).
     Counts(DictLocalGroupCounts),
-    /// Deduplicated `(group_key, group_hash, scalar)` triples (`Partial`).
-    Values(Vec<(DictCodeRef, u64, DistinctScalar)>),
+    /// Batched per-group deduplicated scalar lists (`Partial`).
+    Values(DictLocalGroupValues),
 }
 
 /// Completed sub-bucket work result for a heavy dictionary-grouped partition.
@@ -5476,7 +5710,7 @@ fn dedup_heavy_dict_sub_bucket<V: DistinctValue>(
             release_scatter_shard_bytes(&shard.sb_res, freed)?;
         }
         let payload = if mode.is_partial() {
-            HeavyDictSubBucketPayload::Values(Vec::new())
+            HeavyDictSubBucketPayload::Values(DictLocalGroupValues::new())
         } else {
             HeavyDictSubBucketPayload::Counts(DictLocalGroupCounts::new())
         };
@@ -5489,8 +5723,7 @@ fn dedup_heavy_dict_sub_bucket<V: DistinctValue>(
     tracked.sync(dedup.allocated_bytes())?;
 
     if mode.is_partial() {
-        let mut vals: Vec<(DictCodeRef, u64, DistinctScalar)> = Vec::new();
-        let mut val_bytes = 0usize;
+        let mut local_values = DictLocalGroupValues::new();
         for shard in shards {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -5505,28 +5738,29 @@ fn dedup_heavy_dict_sub_bucket<V: DistinctValue>(
                 dicts,
                 &mut tracked,
                 0,
-                val_bytes,
+                local_values.allocated_bytes(),
                 cancel,
                 |k, v, tr, base_plus_dedup| {
-                    let h = dicts.hash_ref(k, hasher);
                     let extra = v.scalar_extra_heap_bytes(arena);
-                    push_admitted_vec_with(
-                        &mut vals,
+                    local_values.try_add_value(
+                        k,
                         extra,
-                        &mut val_bytes,
-                        base_plus_dedup,
+                        || v.to_scalar(arena),
+                        dicts,
+                        hasher,
                         tr,
-                        || (k, h, v.to_scalar(arena)),
+                        base_plus_dedup,
                     )?;
-                    Ok(val_bytes)
+                    Ok(local_values.allocated_bytes())
                 },
             )?;
             drop(shard.pairs);
             release_scatter_shard_bytes(&shard.sb_res, freed)?;
         }
         drop(dedup);
-        tracked.sync_exact(val_bytes)?;
-        Ok((HeavyDictSubBucketPayload::Values(vals), tracked))
+        local_values.release_cache();
+        tracked.sync_exact(local_values.allocated_bytes())?;
+        Ok((HeavyDictSubBucketPayload::Values(local_values), tracked))
     } else {
         let mut local_counts = DictLocalGroupCounts::new();
         for shard in shards {
@@ -5628,6 +5862,9 @@ fn fold_heavy_dict_partition(
         }
     }
 
+    #[cfg(test)]
+    let lookups_before = table.group_table_lookups();
+
     for sub in sub_results {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -5643,28 +5880,41 @@ fn fold_heavy_dict_partition(
                     let slot =
                         table.try_probe_or_insert(gk, gh, rider_kinds, dicts, &mut tracked, 0)?;
                     table.add_distinct_count(slot, distinct_idx, delta);
+                    #[cfg(test)]
+                    DICT_EMITTED_GROUP_BATCHES.fetch_add(1, Ordering::Relaxed);
                     Ok(())
                 })?;
                 reservation.sync_exact(0)?;
             }
-            HeavyDictSubBucketPayload::Values(vals) => {
-                for (i, (gk, gh, scalar)) in vals.into_iter().enumerate() {
-                    if i.is_multiple_of(4_096)
-                        && cancel.is_some_and(CancellationToken::is_cancelled)
-                    {
-                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                    }
+            HeavyDictSubBucketPayload::Values(local_values) => {
+                local_values.emit_into(cancel, |gk, gh, scalars| {
                     let slot =
                         table.try_probe_or_insert(gk, gh, rider_kinds, dicts, &mut tracked, 0)?;
-                    let payload_bytes = scalar.extra_heap_bytes();
-                    table.try_add_distinct_value(slot, distinct_idx, scalar, &mut tracked, 0)?;
-                    if payload_bytes > 0 {
-                        reservation.shrink_up_to(payload_bytes);
+                    #[cfg(test)]
+                    DICT_EMITTED_GROUP_BATCHES.fetch_add(1, Ordering::Relaxed);
+                    for scalar in scalars {
+                        let payload_bytes = scalar.extra_heap_bytes();
+                        if payload_bytes > 0 {
+                            reservation.shrink_up_to(payload_bytes);
+                        }
+                        table.try_add_distinct_value(
+                            slot,
+                            distinct_idx,
+                            scalar,
+                            &mut tracked,
+                            0,
+                        )?;
                     }
-                }
+                    Ok(())
+                })?;
                 reservation.sync_exact(0)?;
             }
         }
+    }
+    #[cfg(test)]
+    {
+        let fold_lookups = table.group_table_lookups().saturating_sub(lookups_before);
+        DICT_MERGE_TABLE_FOLD_LOOKUPS.fetch_add(fold_lookups, Ordering::Relaxed);
     }
 
     let out = table.try_drain_groups(&mut tracked, cancel)?;
@@ -6923,6 +7173,8 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
         arena: &ByteArena,
         stream: &mut DistinctWorkerStream<K, V>,
     ) {
+        #[cfg(test)]
+        FIRST_SCATTER_INPUT_RECORDS.fetch_add(1, Ordering::Relaxed);
         if let Some((lk, lv)) = stream.last
             && lk.eq_key(group_key, arena)
             && lv.eq_val(val, arena)
@@ -8625,12 +8877,130 @@ where
     worker_results.into_iter().collect()
 }
 
-/// Thread-local direct-indexed accumulator used by parallel sub-bucket folding
-/// against a read-only rider-populated [`MergeTable`].
+/// Sparse per-worker accumulator mapping touched [`MergeTable`] slot indices
+/// (`u32`) to unique distinct count deltas (`u64`) in `O(touched_slots)` space
+/// and merge time, avoiding `O(workers * existing_groups)` dense arrays.
+struct SparseSlotDeltas {
+    /// Open-addressed tag table mapping mixed `slot` -> dense local entry index.
+    table: FlatTagTable<u32>,
+    /// Touched [`MergeTable`] slot indices.
+    slots: Vec<u32>,
+    /// Accumulated unique distinct count deltas parallel to `slots`.
+    deltas: Vec<u64>,
+}
+
+impl SparseSlotDeltas {
+    /// Creates an empty [`SparseSlotDeltas`] with zero heap allocation.
+    #[must_use]
+    fn new() -> Self {
+        Self {
+            table: FlatTagTable::new(),
+            slots: Vec::new(),
+            deltas: Vec::new(),
+        }
+    }
+
+    /// Returns heap bytes currently retained by this sparse accumulator.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        self.table
+            .allocation_size()
+            .saturating_add(self.slots.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.deltas.capacity().saturating_mul(size_of::<u64>()))
+    }
+
+    /// Increments an already-resolved local delta entry by `1`.
+    #[inline]
+    fn increment_local(&mut self, local_idx: usize) {
+        self.deltas[local_idx] = self.deltas[local_idx].saturating_add(1);
+    }
+
+    /// Increments the delta for existing [`MergeTable`] `slot` by `1`,
+    /// pre-admitting any table or vector growth against `tracked`, and returns
+    /// the dense local index for MRU caching.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if growing the sparse
+    /// accumulator exceeds the query memory pool.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slot` or the number of touched slots exceeds `u32::MAX`.
+    #[inline]
+    fn try_add_one(
+        &mut self,
+        slot: usize,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<usize> {
+        let slot_u32 = u32::try_from(slot).expect("merge table slot fits in u32");
+        let th = table_hash(mix_u64(u64::from(slot_u32)));
+        let slots_ref = &self.slots;
+        if let Some(&local_u32) = self
+            .table
+            .find(th, |&li| slots_ref[li as usize] == slot_u32)
+        {
+            let local_idx = local_u32 as usize;
+            self.deltas[local_idx] = self.deltas[local_idx].saturating_add(1);
+            return Ok(local_idx);
+        }
+
+        let table_peak = flat_tag_table_next_growth_peak(&self.table);
+        let vec_growth = vec_growth_bytes_for(&self.slots, 1)
+            .saturating_add(vec_growth_bytes_for(&self.deltas, 1));
+        let total_peak = table_peak.saturating_add(vec_growth);
+        let old_table_bytes = if table_peak > 0 {
+            self.table.allocation_size()
+        } else {
+            0
+        };
+        if total_peak > 0 {
+            tracked.try_grow_to(
+                base_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(total_peak),
+            )?;
+        }
+
+        let next_local = u32::try_from(self.slots.len()).expect("touched slots fit in u32");
+        let slots_ref = &self.slots;
+        let (&mut idx, inserted) = self.table.get_or_insert_with(
+            th,
+            |&li| slots_ref[li as usize] == slot_u32,
+            |&li| table_hash(mix_u64(u64::from(slots_ref[li as usize]))),
+            || next_local,
+        );
+        let local_idx = idx as usize;
+        if inserted {
+            self.slots.push(slot_u32);
+            self.deltas.push(1);
+            if old_table_bytes > 0 {
+                tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
+            }
+        } else {
+            self.deltas[local_idx] = self.deltas[local_idx].saturating_add(1);
+        }
+        Ok(local_idx)
+    }
+
+    /// Consumes this accumulator, yielding `(merge_table_slot, delta)` pairs
+    /// for touched slots only (`O(touched_slots)`).
+    #[inline]
+    fn into_pairs(self) -> impl Iterator<Item = (usize, u64)> {
+        self.slots
+            .into_iter()
+            .zip(self.deltas)
+            .map(|(slot, delta)| (slot as usize, delta))
+    }
+}
+
+/// Thread-local sparse slot-delta accumulator used by parallel sub-bucket
+/// folding against a read-only rider-populated [`MergeTable`].
 struct ParallelSlotFold<K: MergeGroupKey> {
-    /// Direct-indexed unique counts for existing `MergeTable` slots.
-    slot_deltas: Vec<u64>,
-    /// One-slot MRU cache `(key, slot)` per worker thread.
+    /// Sparse `(slot, delta)` unique counts for touched `MergeTable` slots.
+    slot_deltas: SparseSlotDeltas,
+    /// One-slot MRU cache `(key, local_idx)` into `slot_deltas` per worker thread.
     last: Option<(K, usize)>,
     /// Fallback accumulator for rare keys absent from `MergeTable`.
     overflow: LocalGroupCounts<K>,
@@ -8640,8 +9010,7 @@ impl<K: MergeGroupKey> ParallelSlotFold<K> {
     /// Returns heap bytes currently retained by this worker fold.
     fn allocated_bytes(&self) -> usize {
         self.slot_deltas
-            .capacity()
-            .saturating_mul(size_of::<u64>())
+            .allocated_bytes()
             .saturating_add(self.overflow.allocated_bytes())
     }
 }
@@ -9121,9 +9490,8 @@ fn fold_partition_into_merge_table<K: MergeGroupKey, V: DistinctValue>(
             }
         } else if table.len() > 0 {
             // Rider-populated `MergeTable`: probe `&table` read-only across
-            // worker threads into direct-indexed `slot_deltas` (eliminating
-            // `LocalGroupCounts` and post-dedup `MergeTable` re-probing!).
-            let num_existing = table.len();
+            // worker threads into sparse `SparseSlotDeltas` (`O(touched_slots)`
+            // space and merge time, zero dense `8 * existing_groups` arrays).
             let table_ref: &MergeTable<K> = table;
             let results = run_parallel_sub_bucket_dedup(
                 sub_buckets,
@@ -9132,32 +9500,28 @@ fn fold_partition_into_merge_table<K: MergeGroupKey, V: DistinctValue>(
                 num_workers,
                 &dedup_ctx,
                 || ParallelSlotFold {
-                    slot_deltas: Vec::new(),
+                    slot_deltas: SparseSlotDeltas::new(),
                     last: None,
                     overflow: LocalGroupCounts::<K>::new(),
                 },
                 |acc, k, _v, tr, base_plus_dedup| {
-                    if let Some((lk, lslot)) = acc.last
+                    if let Some((lk, local_idx)) = acc.last
                         && lk.eq_key(k, arena)
                     {
-                        acc.slot_deltas[lslot] += 1;
+                        acc.slot_deltas.increment_local(local_idx);
                         return Ok(acc.allocated_bytes());
                     }
                     if let Some(slot) = table_ref.find_slot(k, arena, hasher) {
-                        if acc.slot_deltas.is_empty() {
-                            let need = num_existing.saturating_mul(size_of::<u64>());
-                            tr.try_grow_to(
-                                base_plus_dedup
-                                    .saturating_add(acc.allocated_bytes())
-                                    .saturating_add(need),
-                            )?;
-                            acc.slot_deltas = vec![0u64; num_existing];
-                        }
-                        acc.slot_deltas[slot] += 1;
-                        acc.last = Some((k, slot));
+                        let overflow_bytes = acc.overflow.allocated_bytes();
+                        let local_idx = acc.slot_deltas.try_add_one(
+                            slot,
+                            tr,
+                            base_plus_dedup.saturating_add(overflow_bytes),
+                        )?;
+                        acc.last = Some((k, local_idx));
                         return Ok(acc.allocated_bytes());
                     }
-                    let delta_bytes = acc.slot_deltas.capacity().saturating_mul(size_of::<u64>());
+                    let delta_bytes = acc.slot_deltas.allocated_bytes();
                     acc.overflow.try_add_one(
                         k,
                         arena,
@@ -9170,11 +9534,18 @@ fn fold_partition_into_merge_table<K: MergeGroupKey, V: DistinctValue>(
                 ParallelSlotFold::allocated_bytes,
             )?;
             for (fold, mut w_tracked) in results {
-                for (slot, delta) in fold.slot_deltas.into_iter().enumerate() {
-                    if delta > 0 {
-                        table.add_distinct_count(slot, distinct_idx, delta);
+                #[cfg(test)]
+                let mut merged_sparse_entries = 0usize;
+                for (slot, delta) in fold.slot_deltas.into_pairs() {
+                    table.add_distinct_count(slot, distinct_idx, delta);
+                    #[cfg(test)]
+                    {
+                        merged_sparse_entries += 1;
                     }
                 }
+                #[cfg(test)]
+                SPARSE_SLOT_DELTA_MERGED_ENTRIES
+                    .fetch_add(merged_sparse_entries, Ordering::Relaxed);
                 fold.overflow.emit_into(cancel, |group_key, delta| {
                     let h = group_key.hash_key(arena, hasher);
                     let (slot, inserted) = table.try_probe_or_insert(
@@ -9662,6 +10033,8 @@ fn scatter_into_dedup_sub_buckets<K: MergeGroupKey, V: DistinctValue>(
     let mut counts = [0usize; DISTINCT_SUB_BUCKETS];
     let sb_shift = DISTINCT_PARTITIONS.trailing_zeros();
     let sb_mask = (DISTINCT_SUB_BUCKETS - 1) as u64;
+    #[cfg(test)]
+    let mut visited = 0usize;
     for chunk in &chunks {
         for slice in chunk.chunks(4_096) {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -9671,9 +10044,15 @@ fn scatter_into_dedup_sub_buckets<K: MergeGroupKey, V: DistinctValue>(
                 let sb = usize::try_from((entry.pair_hash >> sb_shift) & sb_mask)
                     .expect("sub-bucket index fits in usize");
                 counts[sb] += 1;
+                #[cfg(test)]
+                {
+                    visited += 1;
+                }
             }
         }
     }
+    #[cfg(test)]
+    SECOND_SCATTER_INPUT_RECORDS.fetch_add(visited, Ordering::Relaxed);
 
     let est_sb_bytes = total_pairs.saturating_mul(size_of::<DistinctPair<K, V>>());
     tracked.sync_exact(est_sb_bytes)?;
@@ -9739,10 +10118,67 @@ type DistinctPairBuckets<K, V> = Vec<Vec<DistinctPair<K, V>>>;
 /// covering all standard 32-way and 64-way fanouts without heap allocation.
 const DISTINCT_SCATTER_STACK_HIST_MAX: usize = 64;
 
+/// Slice width for stack-resident in-place bucket permutation inside
+/// [`scatter_typed_distinct_by_bits`], matching [`DISTINCT_BLOCK_CAP`] so
+/// every standard ingest block is permuted in one L2-resident pass with zero
+/// heap routing allocation.
+const DISTINCT_SCATTER_SLICE_LEN: usize = DISTINCT_BLOCK_CAP;
+
+/// Number of per-slice `[u16; 64]` histograms held on the stack before
+/// spilling to a tiny pre-admitted heap `Vec` (`64 * 8,192 = 524,288` pairs
+/// with `0` bytes of heap routing metadata).
+const DISTINCT_SCATTER_STACK_SLICES: usize = 64;
+
+/// In-place counting-sort (American-flag-sort) permutation of `slice` by
+/// `slice_buckets[0..slice.len()]` into contiguous `0..num_buckets` runs using
+/// only stack cursors and zero heap allocation.
+///
+/// # Panics
+///
+/// Panics if `num_buckets > DISTINCT_SCATTER_STACK_HIST_MAX`, if
+/// `slice_buckets.len() < slice.len()`, or if the sum of
+/// `slice_counts[..num_buckets]` disagrees with `slice.len()`.
+#[inline]
+fn permute_slice_by_buckets_in_place<T>(
+    slice: &mut [T],
+    slice_buckets: &mut [u8],
+    slice_counts: &[u16; DISTINCT_SCATTER_STACK_HIST_MAX],
+    num_buckets: usize,
+) {
+    let mut ends = [0usize; DISTINCT_SCATTER_STACK_HIST_MAX];
+    let mut cursors = [0usize; DISTINCT_SCATTER_STACK_HIST_MAX];
+    let mut off = 0usize;
+    for b in 0..num_buckets {
+        cursors[b] = off;
+        off += usize::from(slice_counts[b]);
+        ends[b] = off;
+    }
+    for b in 0..num_buckets {
+        while cursors[b] < ends[b] {
+            let cur = cursors[b];
+            let target_b = usize::from(slice_buckets[cur]);
+            if target_b == b {
+                cursors[b] += 1;
+            } else {
+                let dst = cursors[target_b];
+                cursors[target_b] += 1;
+                slice.swap(cur, dst);
+                slice_buckets.swap(cur, dst);
+            }
+        }
+    }
+}
+
 /// Scatters typed `(group_key, val)` chunks into `spec.num_buckets` power-of-two
 /// radix buckets by `(group_hash >> spec.shift) & (num_buckets - 1)` using a
 /// 2-pass exact-count scatter so destination buckets are allocated once at
 /// exact capacity with zero exponential `Vec` doubling churn.
+///
+/// Computes each record's group hash strictly ONCE during Pass 1 and permutes
+/// each `<= 8,192`-element slice in place into contiguous bucket runs (using
+/// stack-resident scratch for standard `<= 64`-bucket fanouts, or a pre-admitted
+/// routing buffer for `> 64`-bucket fanouts), so Pass 2 bulk-copies runs with
+/// `0` group-hash evaluations and `1.0x` peak payload reservation.
 ///
 /// When a single input chunk is skewed into one bucket (`100%`), ownership is
 /// transferred with zero allocation and zero element copies; when a single
@@ -9783,20 +10219,29 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
         return Ok(((0..spec.num_buckets).map(|_| Vec::new()).collect(), 0));
     }
 
-    // Pass 1: count exact per-bucket pair totals into a stack-resident
-    // histogram (falling back to heap only if `num_buckets > 64`).
-    let mut stack_counts = [0usize; DISTINCT_SCATTER_STACK_HIST_MAX];
-    let mut heap_counts = if spec.num_buckets > DISTINCT_SCATTER_STACK_HIST_MAX {
-        vec![0usize; spec.num_buckets]
-    } else {
-        Vec::new()
-    };
-    let counts: &mut [usize] = if spec.num_buckets <= DISTINCT_SCATTER_STACK_HIST_MAX {
-        &mut stack_counts[..spec.num_buckets]
-    } else {
-        &mut heap_counts
-    };
+    if spec.num_buckets <= DISTINCT_SCATTER_STACK_HIST_MAX {
+        return scatter_typed_distinct_by_bits_in_place_runs(
+            chunks,
+            total_pairs,
+            spec,
+            arena,
+            hasher,
+            accounting,
+            cancel,
+        );
+    }
 
+    // Wide fanout fallback (`spec.num_buckets > 64`): store resolved bucket
+    // indices in a pre-admitted `Vec<usize>` so Pass 2 still performs 0 hashes.
+    let est_routing_bytes = total_pairs.saturating_mul(size_of::<usize>());
+    accounting.try_grow_with(est_routing_bytes)?;
+    let mut routing: Vec<usize> = Vec::with_capacity(total_pairs);
+    let routing_bytes = routing.capacity().saturating_mul(size_of::<usize>());
+    accounting.try_grow_with(routing_bytes)?;
+
+    let mut counts = vec![0usize; spec.num_buckets];
+    #[cfg(test)]
+    let mut hash_evals = 0usize;
     for chunk in &chunks {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -9806,17 +10251,175 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
             let h = entry.key.hash_key(arena, hasher);
+            #[cfg(test)]
+            {
+                hash_evals += 1;
+            }
             let b = spec.bucket_for_hash(h);
             counts[b] += 1;
+            routing.push(b);
         }
     }
+    #[cfg(test)]
+    {
+        SCATTER_HISTOGRAM_GROUP_HASH_EVALS.fetch_add(hash_evals, Ordering::Relaxed);
+        SECOND_SCATTER_INPUT_RECORDS.fetch_add(hash_evals, Ordering::Relaxed);
+    }
+
+    let est_bucket_bytes = total_pairs.saturating_mul(size_of::<DistinctPair<K, V>>());
+    accounting.sync_with(routing_bytes.saturating_add(est_bucket_bytes))?;
+    let mut buckets: DistinctPairBuckets<K, V> = counts
+        .iter()
+        .map(|&cnt| {
+            if cnt > 0 {
+                Vec::with_capacity(cnt)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let bucket_bytes: usize = buckets
+        .iter()
+        .map(|b| b.capacity().saturating_mul(size_of::<DistinctPair<K, V>>()))
+        .sum();
+    accounting.sync_with(routing_bytes.saturating_add(bucket_bytes))?;
+
+    let mut route_idx = 0usize;
+    for chunk in chunks.drain(..) {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        let freed = chunk
+            .capacity()
+            .saturating_mul(size_of::<DistinctPair<K, V>>());
+        for (i, entry) in chunk.into_iter().enumerate() {
+            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let b = routing[route_idx];
+            route_idx += 1;
+            debug_assert!(buckets[b].len() < buckets[b].capacity());
+            buckets[b].push(entry);
+        }
+        accounting.release_drained(freed);
+        accounting.sync_with(routing_bytes.saturating_add(bucket_bytes))?;
+    }
+    #[cfg(test)]
+    SCATTER_ROUTED_RECORDS.fetch_add(route_idx, Ordering::Relaxed);
+    drop(routing);
+    accounting.sync_with(bucket_bytes)?;
+    Ok((buckets, bucket_bytes))
+}
+
+/// Standard `<= 64`-bucket single-hash 2-pass exact scatter: Pass 1 hashes
+/// each record once and permutes each `<= 8,192`-element slice in place into
+/// contiguous bucket runs; Pass 2 bulk-copies runs with zero hash evaluations
+/// and `1.0x` peak payload memory.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if destination admission
+/// exceeds `accounting.tracked`, or [`DataFusionError::Execution`] on
+/// cancellation.
+///
+/// # Panics
+///
+/// Panics if `spec.num_buckets > DISTINCT_SCATTER_STACK_HIST_MAX`.
+fn scatter_typed_distinct_by_bits_in_place_runs<K: MergeGroupKey, V: DistinctValue>(
+    mut chunks: DistinctPairBuckets<K, V>,
+    total_pairs: usize,
+    spec: RadixSplitSpec,
+    arena: &ByteArena,
+    hasher: &LocalByteHasher,
+    accounting: &mut ScatterAccounting<'_>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<(DistinctPairBuckets<K, V>, usize)> {
+    let total_slices: usize = chunks
+        .iter()
+        .map(|c| c.len().div_ceil(DISTINCT_SCATTER_SLICE_LEN))
+        .sum();
+    let use_heap_slices = total_slices > DISTINCT_SCATTER_STACK_SLICES;
+    let mut stack_slice_counts =
+        [[0u16; DISTINCT_SCATTER_STACK_HIST_MAX]; DISTINCT_SCATTER_STACK_SLICES];
+    let mut heap_slice_counts: Vec<[u16; DISTINCT_SCATTER_STACK_HIST_MAX]> = if use_heap_slices {
+        let est_meta =
+            total_slices.saturating_mul(size_of::<[u16; DISTINCT_SCATTER_STACK_HIST_MAX]>());
+        accounting.try_grow_with(est_meta)?;
+        Vec::with_capacity(total_slices)
+    } else {
+        Vec::new()
+    };
+    let meta_bytes = heap_slice_counts
+        .capacity()
+        .saturating_mul(size_of::<[u16; DISTINCT_SCATTER_STACK_HIST_MAX]>());
+    if meta_bytes > 0 {
+        accounting.try_grow_with(meta_bytes)?;
+    }
+
+    let mut counts = [0usize; DISTINCT_SCATTER_STACK_HIST_MAX];
+    let mut slice_buckets = [0u8; DISTINCT_SCATTER_SLICE_LEN];
+    let mut slice_idx = 0usize;
+    #[cfg(test)]
+    let mut hash_evals = 0usize;
+
+    for chunk in &mut chunks {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        for slice in chunk.chunks_mut(DISTINCT_SCATTER_SLICE_LEN) {
+            let mut local_counts = [0u16; DISTINCT_SCATTER_STACK_HIST_MAX];
+            let mut max_local = 0u16;
+            for (i, entry) in slice.iter().enumerate() {
+                if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                let h = entry.key.hash_key(arena, hasher);
+                #[cfg(test)]
+                {
+                    hash_evals += 1;
+                }
+                let b = spec.bucket_for_hash(h);
+                slice_buckets[i] = u8::try_from(b).expect("bucket index fits in u8");
+                local_counts[b] += 1;
+                if local_counts[b] > max_local {
+                    max_local = local_counts[b];
+                }
+                counts[b] += 1;
+            }
+            if usize::from(max_local) < slice.len() {
+                permute_slice_by_buckets_in_place(
+                    slice,
+                    &mut slice_buckets[..slice.len()],
+                    &local_counts,
+                    spec.num_buckets,
+                );
+            }
+            if use_heap_slices {
+                heap_slice_counts.push(local_counts);
+            } else {
+                stack_slice_counts[slice_idx] = local_counts;
+            }
+            slice_idx += 1;
+        }
+    }
+    #[cfg(test)]
+    {
+        SCATTER_HISTOGRAM_GROUP_HASH_EVALS.fetch_add(hash_evals, Ordering::Relaxed);
+        SECOND_SCATTER_INPUT_RECORDS.fetch_add(hash_evals, Ordering::Relaxed);
+    }
+
+    let slice_counts_ref: &[[u16; DISTINCT_SCATTER_STACK_HIST_MAX]] = if use_heap_slices {
+        &heap_slice_counts
+    } else {
+        &stack_slice_counts[..slice_idx]
+    };
 
     // Fast paths for a single input chunk (always the case on recursive radix
     // splits at depth >= 1): avoid re-allocating and copying a dominant skewed
     // heavy-hitter bucket.
     if chunks.len() == 1 {
         let (mut max_b, mut max_count) = (0usize, 0usize);
-        for (b, &cnt) in counts.iter().enumerate() {
+        for (b, &cnt) in counts[..spec.num_buckets].iter().enumerate() {
             if cnt > max_count {
                 max_b = b;
                 max_count = cnt;
@@ -9827,10 +10430,15 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
             .saturating_mul(size_of::<DistinctPair<K, V>>());
 
         if max_count == total_pairs {
-            accounting.try_grow_with(chunk_bytes)?;
-            let chunk = chunks.pop().expect("single chunk verified");
+            drop(heap_slice_counts);
+            // Transfer the existing `chunk_bytes` charge out of the input
+            // owner before syncing the destination so we never double-charge
+            // the retained buffer (`0` genuinely new bytes allocated).
             accounting.release_drained(chunk_bytes);
             accounting.sync_with(chunk_bytes)?;
+            let chunk = chunks.pop().expect("single chunk verified");
+            #[cfg(test)]
+            SCATTER_ROUTED_RECORDS.fetch_add(chunk.len(), Ordering::Relaxed);
             let mut buckets: DistinctPairBuckets<K, V> =
                 (0..spec.num_buckets).map(|_| Vec::new()).collect();
             buckets[max_b] = chunk;
@@ -9840,9 +10448,17 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
         if max_count >= (total_pairs / 4).saturating_mul(3) {
             let other_pairs = total_pairs.saturating_sub(max_count);
             let other_bytes = other_pairs.saturating_mul(size_of::<DistinctPair<K, V>>());
-            accounting.try_grow_with(chunk_bytes.saturating_add(other_bytes))?;
+            // Transfer the retained dominant `chunk_bytes` charge first so we
+            // pre-admit only genuinely new storage (`meta_bytes + other_bytes`)
+            // without double-charging `chunk_bytes`.
+            accounting.release_drained(chunk_bytes);
+            accounting.try_grow_with(
+                meta_bytes
+                    .saturating_add(chunk_bytes)
+                    .saturating_add(other_bytes),
+            )?;
 
-            let mut buckets: DistinctPairBuckets<K, V> = counts
+            let mut buckets: DistinctPairBuckets<K, V> = counts[..spec.num_buckets]
                 .iter()
                 .enumerate()
                 .map(|(b, &cnt)| {
@@ -9858,30 +10474,45 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
                 .map(|b| b.capacity().saturating_mul(size_of::<DistinctPair<K, V>>()))
                 .sum();
             let actual_total_bytes = chunk_bytes.saturating_add(actual_other_bytes);
-            accounting.try_grow_with(actual_total_bytes)?;
+            accounting.try_grow_with(meta_bytes.saturating_add(actual_total_bytes))?;
 
             let mut chunk = chunks.pop().expect("single chunk verified");
             let mut write_idx = 0usize;
-            for read_idx in 0..chunk.len() {
-                if read_idx.is_multiple_of(4_096)
-                    && cancel.is_some_and(CancellationToken::is_cancelled)
-                {
+            let mut slice_start = 0usize;
+            #[cfg(test)]
+            let mut routed = 0usize;
+            for sc in slice_counts_ref {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
-                let pair = chunk[read_idx];
-                let h = pair.key.hash_key(arena, hasher);
-                let b = spec.bucket_for_hash(h);
-                if b == max_b {
-                    chunk[write_idx] = pair;
-                    write_idx += 1;
-                } else {
-                    debug_assert!(buckets[b].len() < buckets[b].capacity());
-                    buckets[b].push(pair);
+                let mut off = slice_start;
+                for (b, &cnt_u16) in sc[..spec.num_buckets].iter().enumerate() {
+                    let cnt = usize::from(cnt_u16);
+                    if cnt == 0 {
+                        continue;
+                    }
+                    if b == max_b {
+                        if write_idx != off {
+                            chunk.copy_within(off..off + cnt, write_idx);
+                        }
+                        write_idx += cnt;
+                    } else {
+                        debug_assert!(buckets[b].len() + cnt <= buckets[b].capacity());
+                        buckets[b].extend_from_slice(&chunk[off..off + cnt]);
+                    }
+                    #[cfg(test)]
+                    {
+                        routed += cnt;
+                    }
+                    off += cnt;
                 }
+                slice_start = off;
             }
+            #[cfg(test)]
+            SCATTER_ROUTED_RECORDS.fetch_add(routed, Ordering::Relaxed);
+            drop(heap_slice_counts);
             chunk.truncate(write_idx);
             buckets[max_b] = chunk;
-            accounting.release_drained(chunk_bytes);
             accounting.sync_with(actual_total_bytes)?;
             return Ok((buckets, actual_total_bytes));
         }
@@ -9889,10 +10520,10 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
 
     // General path: pre-admit exact total capacity once, allocate each
     // non-empty bucket at its exact size (0 bytes for empty buckets), and
-    // scatter without reallocations while stream-freeing drained chunks.
+    // bulk-copy contiguous bucket runs with 0 hash evaluations.
     let est_bucket_bytes = total_pairs.saturating_mul(size_of::<DistinctPair<K, V>>());
-    accounting.sync_with(est_bucket_bytes)?;
-    let mut buckets: DistinctPairBuckets<K, V> = counts
+    accounting.sync_with(meta_bytes.saturating_add(est_bucket_bytes))?;
+    let mut buckets: DistinctPairBuckets<K, V> = counts[..spec.num_buckets]
         .iter()
         .map(|&cnt| {
             if cnt > 0 {
@@ -9906,8 +10537,11 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
         .iter()
         .map(|b| b.capacity().saturating_mul(size_of::<DistinctPair<K, V>>()))
         .sum();
-    accounting.sync_with(bucket_bytes)?;
+    accounting.sync_with(meta_bytes.saturating_add(bucket_bytes))?;
 
+    let mut cur_slice = 0usize;
+    #[cfg(test)]
+    let mut routed = 0usize;
     for chunk in chunks.drain(..) {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -9915,18 +10549,35 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
         let freed = chunk
             .capacity()
             .saturating_mul(size_of::<DistinctPair<K, V>>());
-        for (i, entry) in chunk.into_iter().enumerate() {
-            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+        for slice in chunk.chunks(DISTINCT_SCATTER_SLICE_LEN) {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            let h = entry.key.hash_key(arena, hasher);
-            let b = spec.bucket_for_hash(h);
-            debug_assert!(buckets[b].len() < buckets[b].capacity());
-            buckets[b].push(entry);
+            let sc = &slice_counts_ref[cur_slice];
+            cur_slice += 1;
+            let mut off = 0usize;
+            for (b, &cnt_u16) in sc[..spec.num_buckets].iter().enumerate() {
+                let cnt = usize::from(cnt_u16);
+                if cnt == 0 {
+                    continue;
+                }
+                debug_assert!(buckets[b].len() + cnt <= buckets[b].capacity());
+                buckets[b].extend_from_slice(&slice[off..off + cnt]);
+                #[cfg(test)]
+                {
+                    routed += cnt;
+                }
+                off += cnt;
+            }
         }
+        drop(chunk);
         accounting.release_drained(freed);
-        accounting.sync_with(bucket_bytes)?;
+        accounting.sync_with(meta_bytes.saturating_add(bucket_bytes))?;
     }
+    #[cfg(test)]
+    SCATTER_ROUTED_RECORDS.fetch_add(routed, Ordering::Relaxed);
+    drop(heap_slice_counts);
+    accounting.sync_with(bucket_bytes)?;
     Ok((buckets, bucket_bytes))
 }
 
@@ -22217,3 +22868,1164 @@ fn emit_numeric_minmax_column<G: MergedGroupView>(
 #[cfg(test)]
 #[path = "distinct_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave_r4_tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, UnboundedMemoryPool};
+    use vortex::buffer::Buffer;
+
+    use super::*;
+    use crate::storage::file_cache::{FlatDict, RetainedFlatDict, UncachedFlatDictReservation};
+
+    /// Builds an uncached [`RetainedFlatDict`] from UTF-8 dictionary strings
+    /// for realistic-scale grouped distinct tests.
+    fn make_wave_r4_flat_dict(entries: &[String]) -> RetainedFlatDict {
+        let mut offsets = Vec::with_capacity(entries.len() + 1);
+        let mut bytes = Vec::new();
+        offsets.push(0u32);
+        for s in entries {
+            bytes.extend_from_slice(s.as_bytes());
+            offsets.push(u32::try_from(bytes.len()).expect("test dict fits in u32"));
+        }
+        RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
+            flat: FlatDict {
+                offsets: Buffer::from_iter(offsets),
+                bytes,
+                is_binary: false,
+                is_sorted: false,
+                empty_code: entries
+                    .iter()
+                    .position(String::is_empty)
+                    .map(|p| u32::try_from(p).expect("index fits in u32")),
+            },
+            reservation: None,
+        }))
+    }
+
+    /// Verifies Wave R4 grouped distinct single-hash scatter, sparse parallel
+    /// slot-delta folding, batched [`DictMergeTable`] folding, accurate
+    /// [`MergeTable`] lookup instrumentation, bounded-pool skew transfer, two
+    /// distinct lanes, dictionary parallel & `Partial` (`DictLocalGroupValues`)
+    /// folding, explicit first/second-scatter input counts, and exactness under
+    /// deliberate pair-hash and group-hash collisions.
+    #[test]
+    fn test_wave_r4_grouped_distinct_single_hash_sparse_batch_fold_budget() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let arena = ByteArena::new();
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+        // =====================================================================
+        // 1. Numeric (`Int64GroupKey`), `i64` values, EMPTY `MergeTable`,
+        //    `>= DISTINCT_PARALLEL_THRESHOLD` (512,000) pairs across 4
+        //    overlapping workers with uniform + hot-group skew.
+        //    Exercises `scatter_typed_distinct_by_bits` general multi-chunk
+        //    path and verifies single group-hash evaluation per routed record
+        //    (`copy_group_hash_evals == 0`) + accurate `MergeTable` lookup count.
+        // =====================================================================
+        {
+            reset_distinct_fold_telemetry();
+            let mut p0_groups: Vec<Option<i64>> = Vec::with_capacity(256);
+            let mut candidate = 0i64;
+            while p0_groups.len() < 256 {
+                let gk = Int64GroupKey(Some(candidate));
+                if (gk.hash_key(&arena, &hasher) & ((DISTINCT_PARTITIONS - 1) as u64)) == 0 {
+                    p0_groups.push(Some(candidate));
+                }
+                candidate += 1;
+            }
+            let hot_group = p0_groups[0];
+
+            // 4 overlapping workers: each emits 500 pairs for each of 256 groups
+            // (= 128,000 pairs/worker) + 8,000 extra hot-group pairs/worker
+            // => 544,000 total pairs (> DISTINCT_PARALLEL_THRESHOLD = 512,000).
+            let mut overlapping_chunks: DistinctPairBuckets<Int64GroupKey, i64> = Vec::new();
+            let mut expected: HashMap<Option<i64>, HashSet<i64>> = HashMap::new();
+            let mut total_emitted = 0usize;
+            for worker in 0..4i64 {
+                let mut chunk = Vec::with_capacity(136_000);
+                for (gi, &g) in p0_groups.iter().enumerate() {
+                    let gk = Int64GroupKey(g);
+                    let gh = gk.hash_key(&arena, &hasher);
+                    for r in 0..500i64 {
+                        let v = (r * 7 + worker * 13 + i64::try_from(gi).expect("fits")) % 199;
+                        let ph = combine_pair_hash(gh, mix_u64(v.cast_unsigned()));
+                        chunk.push(DistinctPair::new(gk, v, ph));
+                        expected.entry(g).or_default().insert(v);
+                        total_emitted += 1;
+                    }
+                }
+                let hot_gk = Int64GroupKey(hot_group);
+                let hot_gh = hot_gk.hash_key(&arena, &hasher);
+                for r in 0..8_000i64 {
+                    let v = 10_000 + ((r * 11 + worker * 5) % 4_000);
+                    let ph = combine_pair_hash(hot_gh, mix_u64(v.cast_unsigned()));
+                    chunk.push(DistinctPair::new(hot_gk, v, ph));
+                    expected.entry(hot_group).or_default().insert(v);
+                    total_emitted += 1;
+                }
+                overlapping_chunks.push(chunk);
+            }
+            assert!(
+                total_emitted > DISTINCT_PARALLEL_THRESHOLD,
+                "must cross 512,000 parallel threshold"
+            );
+
+            let mut empty_table =
+                MergeTable::<Int64GroupKey>::with_capacity(p0_groups.len(), &[], 1, false);
+            let mut empty_tracked = TrackedReservation::new("wave_r4::empty_parallel", &pool);
+            empty_tracked
+                .sync_exact(empty_table.allocated_bytes())
+                .expect("init empty_table res");
+            let empty_ctx = PartitionMergeContext {
+                rider_kinds: &[],
+                num_distincts: 1,
+                mode: AggregateOutputMode::Single,
+                arena: &arena,
+                hasher: &hasher,
+                memory_pool: &pool,
+                ingest_res: None,
+                max_dedup_threads: 4,
+                cancel: None,
+                top_k: None,
+            };
+            let workers_probe = AtomicUsize::new(0);
+            fold_partition_into_merge_table(
+                overlapping_chunks,
+                0,
+                &mut empty_table,
+                &empty_ctx,
+                &mut empty_tracked,
+                0,
+                DISTINCT_PARALLEL_THRESHOLD,
+                Some(&workers_probe),
+            )
+            .expect("empty-table parallel fold must succeed");
+
+            let snap = snapshot_distinct_fold_telemetry();
+            assert!(
+                workers_probe.load(AtomicOrdering::SeqCst) > 1,
+                "parallel empty-table fold must run across multiple workers"
+            );
+            assert_eq!(snap.routed_records, total_emitted);
+            assert_eq!(
+                snap.histogram_group_hash_evals, snap.routed_records,
+                "every routed record must be group-hashed exactly once in histogram pass"
+            );
+            assert_eq!(
+                snap.copy_group_hash_evals, 0,
+                "copy pass must perform 0 group-hash evaluations"
+            );
+            assert_eq!(empty_table.post_dedup_group_reprobes(), 0);
+            assert_eq!(
+                empty_table.group_table_lookups(),
+                p0_groups.len(),
+                "empty-table parallel group-hash fold must record exactly one lookup per group"
+            );
+
+            let drained = empty_table
+                .try_drain_groups(&mut empty_tracked, 0, None)
+                .expect("drain empty_table");
+            assert_eq!(drained.len(), p0_groups.len());
+            for g in &drained {
+                assert_eq!(
+                    g.distinct_counts[0],
+                    u64::try_from(expected[&g.key.0].len()).expect("fits")
+                );
+            }
+            drop(drained);
+            drop(empty_table);
+            drop(empty_tracked);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // =====================================================================
+        // 2. Single-chunk `>= 75%` heavy-hitter compaction fast path in
+        //    `scatter_typed_distinct_by_bits` (`> 32,768` pairs): verifies 0
+        //    group-hash evaluations during in-place compaction.
+        // =====================================================================
+        {
+            reset_distinct_fold_telemetry();
+            let mut single_chunk: Vec<DistinctPair<Int64GroupKey, i32>> =
+                Vec::with_capacity(40_000);
+            let hot_k = Int64GroupKey(Some(7));
+            let hot_gh = hot_k.hash_key(&arena, &hasher);
+            for i in 0..32_000i32 {
+                single_chunk.push(DistinctPair::new(
+                    hot_k,
+                    i,
+                    combine_pair_hash(hot_gh, mix_u64(i64::from(i).cast_unsigned())),
+                ));
+            }
+            for i in 0..8_000i32 {
+                let gk = Int64GroupKey(Some(100 + i64::from(i % 64)));
+                let gh = gk.hash_key(&arena, &hasher);
+                single_chunk.push(DistinctPair::new(
+                    gk,
+                    i,
+                    combine_pair_hash(gh, mix_u64(i64::from(i).cast_unsigned())),
+                ));
+            }
+            let mut tracked = TrackedReservation::new("wave_r4::compaction_scatter", &pool);
+            let mut accounting = ScatterAccounting {
+                tracked: &mut tracked,
+                base_bytes: 0,
+                ingest_res: None,
+            };
+            let spec = RadixSplitSpec {
+                num_buckets: DISTINCT_SUB_BUCKETS,
+                shift: DISTINCT_PARTITIONS.trailing_zeros(),
+            };
+            let (buckets, _bytes) = scatter_typed_distinct_by_bits(
+                vec![single_chunk],
+                spec,
+                &arena,
+                &hasher,
+                &mut accounting,
+                None,
+            )
+            .expect("single-chunk compaction scatter must succeed");
+            let total_out: usize = buckets.iter().map(Vec::len).sum();
+            assert_eq!(total_out, 40_000);
+            let snap = snapshot_distinct_fold_telemetry();
+            assert_eq!(snap.routed_records, 40_000);
+            assert_eq!(snap.histogram_group_hash_evals, 40_000);
+            assert_eq!(snap.copy_group_hash_evals, 0);
+            drop(buckets);
+            tracked.sync_exact(0).expect("release");
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // =====================================================================
+        // 3. Numeric (`Int64GroupKey`), `i32` values, RIDER-POPULATED
+        //    `MergeTable` with 20,000 existing groups and `>= 512,000` pairs
+        //    touching a sparse subset of groups across 4 parallel workers.
+        //    Verifies:
+        //    - `dense_slot_delta_initialized_bytes == 0`
+        //    - `dense_slot_delta_scan_visits == 0`
+        //    - `find_slot` accurately records real `group_table_lookups > 0`
+        //    - exact distinct counts.
+        // =====================================================================
+        {
+            reset_distinct_fold_telemetry();
+            let rider_kinds = [RiderKind::CountStar];
+            let existing_groups = 20_000usize;
+            let mut rider_table =
+                MergeTable::<Int64GroupKey>::with_capacity(existing_groups, &rider_kinds, 1, false);
+            let mut rider_tracked = TrackedReservation::new("wave_r4::rider_parallel", &pool);
+            rider_tracked
+                .sync_exact(rider_table.allocated_bytes())
+                .expect("init rider_table res");
+
+            let mut p0_seeded: Vec<Option<i64>> = Vec::with_capacity(existing_groups);
+            let mut c = 0i64;
+            while p0_seeded.len() < existing_groups {
+                let gk = Int64GroupKey(Some(c));
+                let gh = gk.hash_key(&arena, &hasher);
+                if (gh & ((DISTINCT_PARTITIONS - 1) as u64)) == 0 {
+                    let _ = rider_table
+                        .try_probe_or_insert(
+                            gk,
+                            gh,
+                            &rider_kinds,
+                            &arena,
+                            &hasher,
+                            &mut rider_tracked,
+                            0,
+                        )
+                        .expect("seed rider group");
+                    p0_seeded.push(Some(c));
+                }
+                c += 1;
+            }
+            assert_eq!(rider_table.len(), existing_groups);
+            assert_eq!(rider_table.group_table_lookups(), 0);
+
+            // Emit 520,000 pairs (> 512,000) touching only 500 of the 20,000
+            // existing groups (including a hot group) across 4 worker chunks.
+            let touched_groups = &p0_seeded[..500];
+            let mut chunks: DistinctPairBuckets<Int64GroupKey, i32> = Vec::new();
+            let mut expected: HashMap<Option<i64>, HashSet<i32>> = HashMap::new();
+            let mut total_pairs = 0usize;
+            for worker in 0..4i32 {
+                let mut chunk = Vec::with_capacity(130_000);
+                for (gi, &g) in touched_groups.iter().enumerate() {
+                    let gk = Int64GroupKey(g);
+                    let gh = gk.hash_key(&arena, &hasher);
+                    for r in 0..250i32 {
+                        let v = (r * 5 + worker * 17 + i32::try_from(gi).expect("fits")) % 113;
+                        let ph = combine_pair_hash(gh, mix_u64(i64::from(v).cast_unsigned()));
+                        chunk.push(DistinctPair::new(gk, v, ph));
+                        expected.entry(g).or_default().insert(v);
+                        total_pairs += 1;
+                    }
+                }
+                let hot_gk = Int64GroupKey(touched_groups[0]);
+                let hot_gh = hot_gk.hash_key(&arena, &hasher);
+                for r in 0..5_000i32 {
+                    let v = 10_000 + ((r * 3 + worker * 7) % 1_500);
+                    let ph = combine_pair_hash(hot_gh, mix_u64(i64::from(v).cast_unsigned()));
+                    chunk.push(DistinctPair::new(hot_gk, v, ph));
+                    expected.entry(touched_groups[0]).or_default().insert(v);
+                    total_pairs += 1;
+                }
+                chunks.push(chunk);
+            }
+            assert!(
+                total_pairs > DISTINCT_PARALLEL_THRESHOLD,
+                "must cross 512,000 parallel threshold"
+            );
+
+            let par_ctx = PartitionMergeContext {
+                rider_kinds: &rider_kinds,
+                num_distincts: 1,
+                mode: AggregateOutputMode::Single,
+                arena: &arena,
+                hasher: &hasher,
+                memory_pool: &pool,
+                ingest_res: None,
+                max_dedup_threads: 4,
+                cancel: None,
+                top_k: None,
+            };
+            let workers_probe = AtomicUsize::new(0);
+            fold_partition_into_merge_table(
+                chunks,
+                0,
+                &mut rider_table,
+                &par_ctx,
+                &mut rider_tracked,
+                0,
+                DISTINCT_PARALLEL_THRESHOLD,
+                Some(&workers_probe),
+            )
+            .expect("rider-populated parallel sparse fold must succeed");
+
+            let snap = snapshot_distinct_fold_telemetry();
+            assert!(
+                workers_probe.load(AtomicOrdering::SeqCst) > 1,
+                "rider-populated parallel fold must run across multiple workers"
+            );
+            assert_eq!(snap.dense_slot_delta_initialized_bytes, 0);
+            assert_eq!(snap.dense_slot_delta_scan_visits, 0);
+            assert!(
+                snap.sparse_slot_delta_merged_entries > 0
+                    && snap.sparse_slot_delta_merged_entries <= 4 * touched_groups.len()
+                    && snap.sparse_slot_delta_merged_entries < existing_groups,
+                "sparse slot-delta merge must visit O(touched_slots) ({}) rather than O(workers * existing_groups) ({})",
+                snap.sparse_slot_delta_merged_entries,
+                4 * existing_groups
+            );
+            assert!(
+                rider_table.group_table_lookups() > 0,
+                "find_slot must accurately record real group-table lookups (not 0)"
+            );
+            assert_eq!(rider_table.post_dedup_group_reprobes(), 0);
+
+            let drained = rider_table
+                .try_drain_groups(&mut rider_tracked, 0, None)
+                .expect("drain rider_table");
+            assert_eq!(drained.len(), existing_groups);
+            for g in &drained {
+                let exp = expected.get(&g.key.0).map_or(0, HashSet::len);
+                assert_eq!(g.distinct_counts[0], u64::try_from(exp).expect("fits"));
+            }
+            drop(drained);
+            drop(rider_table);
+            drop(rider_tracked);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // =====================================================================
+        // 4. Direct (`<= 32,768`) `try_fold_distinct_one` lookup proxy fix +
+        //    deliberate `pair_hash` collisions on numeric `MergeTable`.
+        // =====================================================================
+        {
+            let mut direct_table = MergeTable::<Int64GroupKey>::with_capacity(64, &[], 1, false);
+            let mut direct_tracked = TrackedReservation::new("wave_r4::direct_collision", &pool);
+            direct_tracked
+                .sync_exact(direct_table.allocated_bytes())
+                .expect("init direct_table res");
+
+            // Force 100% identical `pair_hash` across 32 groups x 250 values
+            // (with 2x duplicates = 16,000 input pairs <= 32,768 direct).
+            let forced_hash: u64 = 0xDEAD_BEEF_CAFE_BABE;
+            let mut chunk: Vec<DistinctPair<Int64GroupKey, i64>> = Vec::with_capacity(16_000);
+            let mut expected: HashMap<Option<i64>, HashSet<i64>> = HashMap::new();
+            for g in 0..32i64 {
+                let gk = Int64GroupKey(Some(g));
+                for v in 0..250i64 {
+                    chunk.push(DistinctPair::new(gk, v, forced_hash));
+                    chunk.push(DistinctPair::new(gk, v, forced_hash));
+                    expected.entry(Some(g)).or_default().insert(v);
+                }
+            }
+            let unique_survivors: usize = expected.values().map(HashSet::len).sum();
+            let direct_ctx = PartitionMergeContext {
+                rider_kinds: &[],
+                num_distincts: 1,
+                mode: AggregateOutputMode::Single,
+                arena: &arena,
+                hasher: &hasher,
+                memory_pool: &pool,
+                ingest_res: None,
+                max_dedup_threads: 1,
+                cancel: None,
+                top_k: None,
+            };
+            fold_partition_into_merge_table(
+                vec![chunk],
+                0,
+                &mut direct_table,
+                &direct_ctx,
+                &mut direct_tracked,
+                0,
+                DISTINCT_PARALLEL_THRESHOLD,
+                None,
+            )
+            .expect("direct collision fold must succeed");
+
+            assert_eq!(
+                direct_table.group_table_lookups(),
+                unique_survivors,
+                "try_fold_distinct_one must record every real group-table lookup"
+            );
+            let drained = direct_table
+                .try_drain_groups(&mut direct_tracked, 0, None)
+                .expect("drain direct_table");
+            assert_eq!(drained.len(), 32);
+            for g in &drained {
+                assert_eq!(
+                    g.distinct_counts[0],
+                    u64::try_from(expected[&g.key.0].len()).expect("fits")
+                );
+            }
+            drop(drained);
+            drop(direct_table);
+            drop(direct_tracked);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // =====================================================================
+        // 5. Dictionary (`DictCodeRef`) groups crossing `32,768` direct and
+        //    64-sub-bucket thresholds, `i32` + `i64` values, empty +
+        //    rider-populated `DictMergeTable`, uniform + hot-group skew +
+        //    deliberate `DictCodeSlotEntry` cache collisions (`code` spaced by
+        //    `DICT_LOCAL_SLOT_CACHE_SLOTS = 4096`) + deliberate `pair_hash`
+        //    collisions.
+        //    Asserts:
+        //    - actual `DictMergeTable` group-table lookups == emitted group batches
+        //      (strictly less than unique pair survivors!)
+        //    - exact distinct counts under deliberate hash & cache collisions.
+        // =====================================================================
+        {
+            // Build a dictionary large enough to hold codes 0, 4096, 8192, 12288
+            // so `dict_code_slot_cache_index` deliberately collides on slot 0..63.
+            let dict_len = DICT_LOCAL_SLOT_CACHE_SLOTS * 3 + 64;
+            let entries: Vec<String> = (0..dict_len).map(|i| format!("grp_{i:05}")).collect();
+            let flat_dict = make_wave_r4_flat_dict(&entries);
+            let mut dict_reg = DictRegistry::for_worker(0);
+            let mut reg_res = TrackedReservation::new("wave_r4::dict_reg", &pool);
+            let mut reg_budget = IngestBudget::new(&mut reg_res, 0);
+            let dict_id = dict_reg
+                .register_flat(&flat_dict, &mut reg_budget)
+                .expect("register dict");
+
+            // Select 96 codes that collide in `DICT_LOCAL_SLOT_CACHE_SLOTS`
+            // (32 base slots x 3 colliding codes each) + SQL NULL.
+            let mut dict_codes: Vec<DictCodeRef> = Vec::with_capacity(97);
+            for slot in 0..32u32 {
+                for stride in 0..3u32 {
+                    let code =
+                        slot + stride * u32::try_from(DICT_LOCAL_SLOT_CACHE_SLOTS).expect("fits");
+                    dict_codes.push(DictCodeRef::new(dict_id, code));
+                }
+            }
+            dict_codes.push(DictCodeRef::NULL);
+
+            let dedup_ctx = DedupContext {
+                arena: &arena,
+                hasher: &hasher,
+                memory_pool: &pool,
+                ingest_res: None,
+                max_dedup_threads: 1,
+                cancel: None,
+                workers_probe: None,
+            };
+
+            // 5a. Empty `DictMergeTable`, > 32,768 pairs (64-sub-bucket path),
+            //     `i64` values, uniform + hot group + cache collisions.
+            reset_distinct_fold_telemetry();
+            let mut table = DictMergeTable::with_capacity(128, 0, 1, false);
+            let mut table_tracked = TrackedReservation::new("wave_r4::dict_empty", &pool);
+            table_tracked
+                .sync_exact(table.allocated_bytes())
+                .expect("init dict table");
+
+            let mut pairs: Vec<DictDistinctPair<i64>> = Vec::with_capacity(50_000);
+            let mut expected: HashMap<Option<String>, HashSet<i64>> = HashMap::new();
+            for (gi, &code) in dict_codes.iter().enumerate() {
+                let gh = dict_reg.hash_ref(code, &hasher);
+                let label = if code.is_null() {
+                    None
+                } else {
+                    Some(String::from_utf8(dict_reg.get_bytes(code).to_vec()).expect("utf8"))
+                };
+                // 400 pairs per group (38,800) + 10,000 hot-group pairs = 48,800 (> 32,768).
+                let count = if gi == 0 { 10_400i64 } else { 400i64 };
+                for r in 0..count {
+                    let v = (r * 7 + i64::try_from(gi).expect("fits")) % 251;
+                    let ph = combine_pair_hash(gh, mix_u64(v.cast_unsigned()));
+                    pairs.push(DictDistinctPair::new(code, v, ph));
+                    expected.entry(label.clone()).or_default().insert(v);
+                }
+            }
+            assert!(
+                pairs.len() > DISTINCT_DIRECT_THRESHOLD,
+                "dict fold must cross 32,768 direct threshold"
+            );
+            let unique_survivors: usize = expected.values().map(HashSet::len).sum();
+
+            fold_dict_partition_into_table(
+                vec![pairs],
+                0,
+                &mut table,
+                &[],
+                false,
+                &dict_reg,
+                &dedup_ctx,
+                &mut table_tracked,
+            )
+            .expect("empty dict batched fold must succeed");
+
+            let snap = snapshot_distinct_fold_telemetry();
+            assert_eq!(snap.dict_emitted_group_batches, dict_codes.len());
+            assert_eq!(
+                snap.dict_merge_table_fold_lookups, snap.dict_emitted_group_batches,
+                "DictMergeTable lookups must equal emitted group batches"
+            );
+            assert!(
+                snap.dict_merge_table_fold_lookups < unique_survivors,
+                "DictMergeTable lookups ({}) must be strictly less than unique pair survivors ({})",
+                snap.dict_merge_table_fold_lookups,
+                unique_survivors
+            );
+
+            let drained = table
+                .try_drain_groups(&mut table_tracked, None)
+                .expect("drain dict table");
+            assert_eq!(drained.len(), dict_codes.len());
+            for g in &drained {
+                let label = if g.key.is_null() {
+                    None
+                } else {
+                    Some(String::from_utf8(dict_reg.get_bytes(g.key).to_vec()).expect("utf8"))
+                };
+                assert_eq!(
+                    g.distinct_counts[0],
+                    u64::try_from(expected[&label].len()).expect("fits")
+                );
+            }
+            drop(drained);
+            table_tracked.sync_exact(0).expect("release");
+
+            // 5b. Rider-populated `DictMergeTable`, direct (`<= 32,768`) path,
+            //     `i32` values, deliberate 100% `pair_hash` collisions + cache
+            //     collisions, verifying batched lookup equality & exact counts.
+            reset_distinct_fold_telemetry();
+            let rider_kinds = [RiderKind::CountStar];
+            let mut rider_dict_table = DictMergeTable::with_capacity(128, 1, 1, false);
+            let mut rider_dict_tracked =
+                TrackedReservation::new("wave_r4::dict_rider_collision", &pool);
+            rider_dict_tracked
+                .sync_exact(rider_dict_table.allocated_bytes())
+                .expect("init rider dict table");
+            for &code in &dict_codes {
+                let gh = dict_reg.hash_ref(code, &hasher);
+                let _ = rider_dict_table
+                    .try_probe_or_insert(
+                        code,
+                        gh,
+                        &rider_kinds,
+                        &dict_reg,
+                        &mut rider_dict_tracked,
+                        0,
+                    )
+                    .expect("seed rider dict group");
+            }
+
+            let forced_dict_hash: u64 = 0x1234_5678_9ABC_DEF0;
+            let mut colliding_pairs: Vec<DictDistinctPair<i32>> = Vec::with_capacity(20_000);
+            let mut exp_colliding: HashMap<Option<String>, HashSet<i32>> = HashMap::new();
+            for (gi, &code) in dict_codes.iter().enumerate() {
+                let label = if code.is_null() {
+                    None
+                } else {
+                    Some(String::from_utf8(dict_reg.get_bytes(code).to_vec()).expect("utf8"))
+                };
+                for r in 0..100i32 {
+                    let v = (r * 3 + i32::try_from(gi).expect("fits")) % 67;
+                    colliding_pairs.push(DictDistinctPair::new(code, v, forced_dict_hash));
+                    colliding_pairs.push(DictDistinctPair::new(code, v, forced_dict_hash));
+                    exp_colliding.entry(label.clone()).or_default().insert(v);
+                }
+            }
+            let colliding_survivors: usize = exp_colliding.values().map(HashSet::len).sum();
+
+            fold_dict_partition_into_table(
+                vec![colliding_pairs],
+                0,
+                &mut rider_dict_table,
+                &rider_kinds,
+                false,
+                &dict_reg,
+                &dedup_ctx,
+                &mut rider_dict_tracked,
+            )
+            .expect("rider dict collision fold must succeed");
+
+            let snap_col = snapshot_distinct_fold_telemetry();
+            assert_eq!(snap_col.dict_emitted_group_batches, dict_codes.len());
+            assert_eq!(
+                snap_col.dict_merge_table_fold_lookups, snap_col.dict_emitted_group_batches,
+                "rider-populated DictMergeTable fold lookups must equal emitted group batches"
+            );
+            assert!(snap_col.dict_merge_table_fold_lookups < colliding_survivors);
+
+            let drained_col = rider_dict_table
+                .try_drain_groups(&mut rider_dict_tracked, None)
+                .expect("drain rider dict table");
+            assert_eq!(drained_col.len(), dict_codes.len());
+            for g in &drained_col {
+                let label = if g.key.is_null() {
+                    None
+                } else {
+                    Some(String::from_utf8(dict_reg.get_bytes(g.key).to_vec()).expect("utf8"))
+                };
+                assert_eq!(
+                    g.distinct_counts[0],
+                    u64::try_from(exp_colliding[&label].len()).expect("fits")
+                );
+            }
+            drop(drained_col);
+            rider_dict_tracked.sync_exact(0).expect("release");
+
+            // 5c. `DictLocalGroupValues` `Partial` mode batched folding across
+            //     > 32,768 pairs (64-sub-bucket path) + heavy parallel dict
+            //     sub-bucket folding (`Single` and `Partial`) + deliberate
+            //     group-hash collisions in `DictMergeTable`.
+            reset_distinct_fold_telemetry();
+            let mut partial_dict_table = DictMergeTable::with_capacity(128, 0, 1, true);
+            let mut partial_dict_tracked =
+                TrackedReservation::new("wave_r4::dict_partial_batch", &pool);
+            partial_dict_tracked
+                .sync_exact(partial_dict_table.allocated_bytes())
+                .expect("init partial dict table");
+
+            let mut partial_pairs: Vec<DictDistinctPair<i32>> = Vec::with_capacity(40_000);
+            let mut exp_partial: HashMap<Option<String>, HashSet<i32>> = HashMap::new();
+            for (gi, &code) in dict_codes.iter().enumerate() {
+                let gh = dict_reg.hash_ref(code, &hasher);
+                let label = if code.is_null() {
+                    None
+                } else {
+                    Some(String::from_utf8(dict_reg.get_bytes(code).to_vec()).expect("utf8"))
+                };
+                for r in 0..420i32 {
+                    let v = (r * 11 + i32::try_from(gi).expect("fits")) % 89;
+                    let ph = combine_pair_hash(gh, mix_u64(i64::from(v).cast_unsigned()));
+                    partial_pairs.push(DictDistinctPair::new(code, v, ph));
+                    exp_partial.entry(label.clone()).or_default().insert(v);
+                }
+            }
+            assert!(partial_pairs.len() > DISTINCT_DIRECT_THRESHOLD);
+            let partial_survivors: usize = exp_partial.values().map(HashSet::len).sum();
+
+            fold_dict_partition_into_table(
+                vec![partial_pairs.clone()],
+                0,
+                &mut partial_dict_table,
+                &[],
+                true,
+                &dict_reg,
+                &dedup_ctx,
+                &mut partial_dict_tracked,
+            )
+            .expect("partial dict batched fold must succeed");
+
+            let snap_partial = snapshot_distinct_fold_telemetry();
+            assert_eq!(snap_partial.dict_emitted_group_batches, dict_codes.len());
+            assert_eq!(
+                snap_partial.dict_merge_table_fold_lookups,
+                snap_partial.dict_emitted_group_batches
+            );
+            assert!(snap_partial.dict_merge_table_fold_lookups < partial_survivors);
+            let drained_partial = partial_dict_table
+                .try_drain_groups(&mut partial_dict_tracked, None)
+                .expect("drain partial dict table");
+            assert_eq!(drained_partial.len(), dict_codes.len());
+            for g in &drained_partial {
+                let label = if g.key.is_null() {
+                    None
+                } else {
+                    Some(String::from_utf8(dict_reg.get_bytes(g.key).to_vec()).expect("utf8"))
+                };
+                let got: HashSet<i32> = g.distinct_values[0]
+                    .iter()
+                    .map(|s| match *s {
+                        DistinctScalar::I32(v) => v,
+                        ref other => panic!("expected I32 scalar, got {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(got, exp_partial[&label]);
+            }
+            drop(drained_partial);
+            partial_dict_tracked.sync_exact(0).expect("release");
+
+            // 5d. Heavy parallel dictionary sub-bucket folding (`Partial` and
+            //     `Single`) across `{1, 4}` real worker threads via
+            //     `dedup_heavy_dict_sub_bucket` + `fold_heavy_dict_partition`:
+            //     verifies real multi-worker participation and batched folding.
+            for num_workers in [1usize, 4usize] {
+                for mode in [AggregateOutputMode::Single, AggregateOutputMode::Partial] {
+                    reset_distinct_fold_telemetry();
+                    let mut sb_tracked = TrackedReservation::new("wave_r4::heavy_dict_sb", &pool);
+                    let (sub_buckets, sb_bytes) = scatter_dict_pairs_into_sub_buckets(
+                        vec![partial_pairs.clone()],
+                        partial_pairs.len(),
+                        &mut sb_tracked,
+                        None,
+                        None,
+                    )
+                    .expect("scatter dict pairs into 64 sub-buckets");
+                    assert!(sb_bytes > 0);
+                    let shared_sb_res = Arc::new(Mutex::new((sb_tracked, sb_bytes)));
+                    let work_items: Vec<Mutex<Option<Vec<DictDistinctPair<i32>>>>> = sub_buckets
+                        .into_iter()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| Mutex::new(Some(b)))
+                        .collect();
+                    let next_item = AtomicUsize::new(0);
+                    let workers_mask = AtomicUsize::new(0);
+                    let results_vec: Mutex<Vec<HeavyDictSubBucketResult>> =
+                        Mutex::new(Vec::with_capacity(work_items.len()));
+
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(num_workers);
+                        for worker_idx in 0..num_workers {
+                            let next_ref = &next_item;
+                            let items_ref = &work_items;
+                            let mask_ref = &workers_mask;
+                            let results_ref = &results_vec;
+                            let sb_res_ref = &shared_sb_res;
+                            let arena_ref = &arena;
+                            let dicts_ref = &dict_reg;
+                            let hasher_ref = &hasher;
+                            let pool_ref = &pool;
+                            handles.push(scope.spawn(move || {
+                                loop {
+                                    let idx = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                                    if idx >= items_ref.len() {
+                                        break;
+                                    }
+                                    let Some(bucket) =
+                                        items_ref[idx].lock().expect("item lock").take()
+                                    else {
+                                        continue;
+                                    };
+                                    mask_ref
+                                        .fetch_or(1usize << worker_idx, AtomicOrdering::Relaxed);
+                                    let shard = DictScatteredSubBucketShard {
+                                        pairs: bucket,
+                                        sb_res: Arc::clone(sb_res_ref),
+                                    };
+                                    let (payload, reservation) = dedup_heavy_dict_sub_bucket(
+                                        vec![shard],
+                                        mode,
+                                        arena_ref,
+                                        dicts_ref,
+                                        hasher_ref,
+                                        pool_ref,
+                                        None,
+                                    )
+                                    .expect("dedup heavy dict sub-bucket");
+                                    results_ref.lock().expect("results lock").push(
+                                        HeavyDictSubBucketResult {
+                                            distinct_idx: 0,
+                                            payload,
+                                            reservation,
+                                        },
+                                    );
+                                }
+                            }));
+                        }
+                        for h in handles {
+                            h.join().expect("dict parallel worker joined");
+                        }
+                    });
+
+                    let active_workers = workers_mask.load(AtomicOrdering::SeqCst).count_ones();
+                    if num_workers > 1 {
+                        assert!(
+                            active_workers > 1,
+                            "4-worker parallel dict fold must execute across multiple workers (got {active_workers})"
+                        );
+                    } else {
+                        assert_eq!(active_workers, 1);
+                    }
+                    let sub_results = results_vec.into_inner().expect("results");
+                    let (mut sb_res_final, rem_sb) = Arc::try_unwrap(shared_sb_res)
+                        .ok()
+                        .expect("single owner")
+                        .into_inner()
+                        .expect("lock");
+                    assert_eq!(rem_sb, 0);
+                    sb_res_final.sync_exact(0).expect("release sb_res");
+
+                    let (heavy_groups, heavy_res) = fold_heavy_dict_partition(
+                        Vec::new(),
+                        sub_results,
+                        &[],
+                        1,
+                        mode,
+                        None,
+                        &dict_reg,
+                        &pool,
+                        None,
+                        None,
+                    )
+                    .expect("fold heavy dict partition");
+                    let snap_heavy = snapshot_distinct_fold_telemetry();
+                    assert_eq!(
+                        snap_heavy.dict_merge_table_fold_lookups,
+                        snap_heavy.dict_emitted_group_batches
+                    );
+                    assert_eq!(heavy_groups.len(), dict_codes.len());
+                    for g in &heavy_groups {
+                        let label = if g.key.is_null() {
+                            None
+                        } else {
+                            Some(
+                                String::from_utf8(dict_reg.get_bytes(g.key).to_vec())
+                                    .expect("utf8"),
+                            )
+                        };
+                        assert_eq!(
+                            g.distinct_counts[0],
+                            u64::try_from(exp_partial[&label].len()).expect("fits")
+                        );
+                    }
+                    drop(heavy_groups);
+                    drop(heavy_res);
+                }
+            }
+
+            // 5e. Deliberate GROUP-HASH collision in `DictMergeTable`: feed
+            //     distinct `DictCodeRef` keys with identical `group_hash` into
+            //     `try_probe_or_insert` and verify exact key separation and
+            //     counts.
+            {
+                let mut gcol_table = DictMergeTable::with_capacity(16, 0, 1, false);
+                let mut gcol_tracked =
+                    TrackedReservation::new("wave_r4::dict_group_hash_collision", &pool);
+                gcol_tracked
+                    .sync_exact(gcol_table.allocated_bytes())
+                    .expect("init gcol table");
+                let colliding_group_hash: u64 = 0xCAFE_BABE_1111_2222;
+                for (i, &code) in dict_codes.iter().take(16).enumerate() {
+                    let slot = gcol_table
+                        .try_probe_or_insert(
+                            code,
+                            colliding_group_hash,
+                            &[],
+                            &dict_reg,
+                            &mut gcol_tracked,
+                            0,
+                        )
+                        .expect("insert colliding group key");
+                    gcol_table.add_distinct_count(slot, 0, u64::try_from(i + 1).expect("fits"));
+                }
+                // Re-probing the same colliding keys must resolve to their
+                // exact original slots without merging distinct keys.
+                for (i, &code) in dict_codes.iter().take(16).enumerate() {
+                    let slot = gcol_table
+                        .try_probe_or_insert(
+                            code,
+                            colliding_group_hash,
+                            &[],
+                            &dict_reg,
+                            &mut gcol_tracked,
+                            0,
+                        )
+                        .expect("re-probe colliding group key");
+                    gcol_table.add_distinct_count(slot, 0, u64::try_from(i + 1).expect("fits"));
+                }
+                let drained_gcol = gcol_table
+                    .try_drain_groups(&mut gcol_tracked, None)
+                    .expect("drain gcol table");
+                assert_eq!(drained_gcol.len(), 16);
+                for (i, g) in drained_gcol.iter().enumerate() {
+                    assert_eq!(g.key, dict_codes[i]);
+                    assert_eq!(
+                        g.distinct_counts[0],
+                        u64::try_from(2 * (i + 1)).expect("fits")
+                    );
+                }
+                drop(drained_gcol);
+                gcol_tracked.sync_exact(0).expect("release");
+            }
+
+            drop(dict_reg);
+            drop(reg_res);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // =====================================================================
+        // 6. Bounded-pool already-reserved skew transfer tests: prove 100%-skew
+        //    and >=75%-skew fast paths never double-charge retained `chunk_bytes`.
+        // =====================================================================
+        {
+            let hot_k = Int64GroupKey(Some(42));
+            let hot_gh = hot_k.hash_key(&arena, &hasher);
+            let spec = RadixSplitSpec {
+                num_buckets: DISTINCT_SUB_BUCKETS,
+                shift: DISTINCT_PARTITIONS.trailing_zeros(),
+            };
+
+            // 6a. 100%-skew with pool cap == exact `chunk_bytes` and input
+            //     already reserved in `base_bytes`: must succeed with 0 new bytes.
+            let skew_chunk: Vec<DistinctPair<Int64GroupKey, i64>> = (0..8_192i64)
+                .map(|v| {
+                    DistinctPair::new(
+                        hot_k,
+                        v,
+                        combine_pair_hash(hot_gh, mix_u64(v.cast_unsigned())),
+                    )
+                })
+                .collect();
+            let chunk_bytes = skew_chunk
+                .capacity()
+                .saturating_mul(size_of::<DistinctPair<Int64GroupKey, i64>>());
+            let exact_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(chunk_bytes));
+            let mut tracked = TrackedReservation::new("wave_r4::skew_100_exact", &exact_pool);
+            tracked
+                .sync_exact(chunk_bytes)
+                .expect("pre-reserve retained input chunk");
+            let mut acc = ScatterAccounting {
+                tracked: &mut tracked,
+                base_bytes: chunk_bytes,
+                ingest_res: None,
+            };
+            let (buckets, out_bytes) = scatter_typed_distinct_by_bits(
+                vec![skew_chunk],
+                spec,
+                &arena,
+                &hasher,
+                &mut acc,
+                None,
+            )
+            .expect("100%-skew must transfer without double-charging retained input");
+            assert_eq!(out_bytes, chunk_bytes);
+            assert_eq!(exact_pool.reserved(), chunk_bytes);
+            drop(buckets);
+            tracked.sync_exact(0).expect("release");
+            assert_eq!(exact_pool.reserved(), 0);
+
+            // 6b. >=75%-skew with pool cap == `chunk_bytes + other_bytes` and
+            //     input already reserved in `base_bytes`: must admit only
+            //     `other_bytes` without double-charging `chunk_bytes`.
+            let mut dom_chunk: Vec<DistinctPair<Int64GroupKey, i32>> = Vec::with_capacity(8_192);
+            for i in 0..7_000i32 {
+                dom_chunk.push(DistinctPair::new(
+                    hot_k,
+                    i,
+                    combine_pair_hash(hot_gh, mix_u64(i64::from(i).cast_unsigned())),
+                ));
+            }
+            for i in 0..1_192i32 {
+                let gk = Int64GroupKey(Some(1_000 + i64::from(i % 16)));
+                let gh = gk.hash_key(&arena, &hasher);
+                dom_chunk.push(DistinctPair::new(
+                    gk,
+                    i,
+                    combine_pair_hash(gh, mix_u64(i64::from(i).cast_unsigned())),
+                ));
+            }
+            let dom_chunk_bytes = dom_chunk
+                .capacity()
+                .saturating_mul(size_of::<DistinctPair<Int64GroupKey, i32>>());
+            let other_bytes =
+                1_192usize.saturating_mul(size_of::<DistinctPair<Int64GroupKey, i32>>());
+            let dom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(
+                dom_chunk_bytes.saturating_add(other_bytes),
+            ));
+            let mut dom_tracked = TrackedReservation::new("wave_r4::skew_75_exact", &dom_pool);
+            dom_tracked
+                .sync_exact(dom_chunk_bytes)
+                .expect("pre-reserve dominant input chunk");
+            let mut dom_acc = ScatterAccounting {
+                tracked: &mut dom_tracked,
+                base_bytes: dom_chunk_bytes,
+                ingest_res: None,
+            };
+            let (dom_buckets, dom_out_bytes) = scatter_typed_distinct_by_bits(
+                vec![dom_chunk],
+                spec,
+                &arena,
+                &hasher,
+                &mut dom_acc,
+                None,
+            )
+            .expect(">=75%-skew must admit only minority other_bytes without double-charging chunk_bytes");
+            assert!(dom_out_bytes <= dom_chunk_bytes.saturating_add(other_bytes));
+            drop(dom_buckets);
+            dom_tracked.sync_exact(0).expect("release");
+            assert_eq!(dom_pool.reserved(), 0);
+        }
+
+        // =====================================================================
+        // 7. Two distinct lanes (`num_distincts = 2`: lane 0 `i64`, lane 1
+        //    `i32`) crossing `DISTINCT_DIRECT_THRESHOLD` (32,768) in partition
+        //    0 so BOTH first-stage SWWC scatter and second-stage sub-bucket
+        //    scatter genuinely execute and record real counters:
+        //    - `first_scatter_input_records == rows * lanes`
+        //    - `second_scatter_input_records == first_stage_survivors`
+        //    - `final_distinct_pairs == fixture_unique_pairs`
+        // =====================================================================
+        {
+            reset_distinct_fold_telemetry();
+            let mut p0_keys: Vec<Option<i64>> = Vec::with_capacity(32);
+            let mut cand = 0i64;
+            while p0_keys.len() < 32 {
+                let gk = Int64GroupKey(Some(cand));
+                if (gk.hash_key(&arena, &hasher) & ((DISTINCT_PARTITIONS - 1) as u64)) == 0 {
+                    p0_keys.push(Some(cand));
+                }
+                cand += 1;
+            }
+
+            let rows = 40_000usize;
+            let lanes = 2usize;
+            let input_pairs = rows * lanes;
+
+            let mut lane0_stream: DistinctWorkerStream<Int64GroupKey, i64> =
+                DistinctWorkerStream::new(false);
+            let mut lane1_stream: DistinctWorkerStream<Int64GroupKey, i32> =
+                DistinctWorkerStream::new(false);
+            let mut lane0_stage = DistinctSwwcStage::new();
+            let mut lane1_stage = DistinctSwwcStage::new();
+            let mut exp_l0: HashMap<Option<i64>, HashSet<i64>> = HashMap::new();
+            let mut exp_l1: HashMap<Option<i64>, HashSet<i32>> = HashMap::new();
+
+            for r in 0..rows {
+                let g = p0_keys[r % p0_keys.len()];
+                let gk = Int64GroupKey(g);
+                let gh = gk.hash_key(&arena, &hasher);
+                let v0 = i64::try_from((r * 7) % 257).expect("fits");
+                let v1 = i32::try_from((r * 13) % 193).expect("fits");
+                lane0_stage.push(
+                    gk,
+                    gh,
+                    v0,
+                    mix_u64(v0.cast_unsigned()),
+                    &arena,
+                    &mut lane0_stream,
+                );
+                lane1_stage.push(
+                    gk,
+                    gh,
+                    v1,
+                    mix_u64(i64::from(v1).cast_unsigned()),
+                    &arena,
+                    &mut lane1_stream,
+                );
+                exp_l0.entry(g).or_default().insert(v0);
+                exp_l1.entry(g).or_default().insert(v1);
+            }
+            lane0_stage.flush(&mut lane0_stream);
+            lane1_stage.flush(&mut lane1_stream);
+
+            let mut parts0 = lane0_stream.finish();
+            let mut parts1 = lane1_stream.finish();
+            let p0 = std::mem::take(&mut parts0[0]);
+            let p1 = std::mem::take(&mut parts1[0]);
+            let p0_len: usize = p0.iter().map(Vec::len).sum();
+            let p1_len: usize = p1.iter().map(Vec::len).sum();
+            assert!(
+                p0_len > DISTINCT_DIRECT_THRESHOLD && p1_len > DISTINCT_DIRECT_THRESHOLD,
+                "both lanes must cross 32,768 direct threshold so second scatter executes"
+            );
+            let first_stage_survivors = p0_len + p1_len;
+            let fixture_unique_pairs: usize = exp_l0.values().map(HashSet::len).sum::<usize>()
+                + exp_l1.values().map(HashSet::len).sum::<usize>();
+
+            let two_lane_ctx = PartitionMergeContext {
+                rider_kinds: &[],
+                num_distincts: 2,
+                mode: AggregateOutputMode::Single,
+                arena: &arena,
+                hasher: &hasher,
+                memory_pool: &pool,
+                ingest_res: None,
+                max_dedup_threads: 1,
+                cancel: None,
+                top_k: None,
+            };
+
+            let mut tbl = MergeTable::<Int64GroupKey>::with_capacity(32, &[], 2, false);
+            let mut tr = TrackedReservation::new("wave_r4::two_lane", &pool);
+            tr.sync_exact(tbl.allocated_bytes()).expect("init two_lane");
+            fold_partition_into_merge_table(
+                p0,
+                0,
+                &mut tbl,
+                &two_lane_ctx,
+                &mut tr,
+                0,
+                DISTINCT_PARALLEL_THRESHOLD,
+                None,
+            )
+            .expect("lane 0 fold");
+            fold_partition_into_merge_table(
+                p1,
+                1,
+                &mut tbl,
+                &two_lane_ctx,
+                &mut tr,
+                0,
+                DISTINCT_PARALLEL_THRESHOLD,
+                None,
+            )
+            .expect("lane 1 fold");
+
+            let snap_two_lane = snapshot_distinct_fold_telemetry();
+            assert_eq!(snap_two_lane.first_scatter_input_records, input_pairs);
+            assert_eq!(
+                snap_two_lane.second_scatter_input_records,
+                first_stage_survivors
+            );
+
+            let drained = tbl
+                .try_drain_groups(&mut tr, 0, None)
+                .expect("drain two_lane");
+            let mut final_distinct_pairs = 0usize;
+            for g in &drained {
+                let e0 = u64::try_from(exp_l0[&g.key.0].len()).expect("fits");
+                let e1 = u64::try_from(exp_l1[&g.key.0].len()).expect("fits");
+                assert_eq!(g.distinct_counts[0], e0);
+                assert_eq!(g.distinct_counts[1], e1);
+                final_distinct_pairs +=
+                    usize::try_from(g.distinct_counts[0] + g.distinct_counts[1]).expect("fits");
+            }
+            assert_eq!(final_distinct_pairs, fixture_unique_pairs);
+            drop(drained);
+            drop(tbl);
+            tr.sync_exact(0).expect("release two_lane");
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+}

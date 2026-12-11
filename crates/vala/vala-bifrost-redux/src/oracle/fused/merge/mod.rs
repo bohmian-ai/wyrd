@@ -1098,6 +1098,10 @@ pub(crate) struct MergeSplitDiagnostics {
     /// Post-dedup group re-probes performed against [`MergeTable`] (`0` on
     /// direct and serial integrated owner-folding paths).
     pub(crate) post_dedup_group_reprobes: usize,
+    /// Total actual post-dedup group-table lookups performed against
+    /// [`MergeTable`] across `find_slot`, `try_fold_distinct_one`,
+    /// `try_fold_distinct_value`, and post-dedup `try_probe_or_insert` calls.
+    pub(crate) group_table_lookups: usize,
 }
 
 #[cfg(test)]
@@ -1117,6 +1121,9 @@ impl MergeSplitDiagnostics {
         self.post_dedup_group_reprobes = self
             .post_dedup_group_reprobes
             .saturating_add(other.post_dedup_group_reprobes);
+        self.group_table_lookups = self
+            .group_table_lookups
+            .saturating_add(other.group_table_lookups);
     }
 }
 
@@ -1819,6 +1826,7 @@ fn merge_partition_impl<K: MergeGroupKey>(
             used_parallel: false,
             min_leaf_base_bytes: None,
             post_dedup_group_reprobes: table.post_dedup_group_reprobes(),
+            group_table_lookups: table.group_table_lookups(),
         };
         let out = table.try_drain_groups(&mut tracked, 0, ctx.cancel)?;
         drop(table);
@@ -1889,6 +1897,7 @@ fn merge_partition_impl<K: MergeGroupKey>(
         used_parallel: false,
         min_leaf_base_bytes: None,
         post_dedup_group_reprobes: 0,
+        group_table_lookups: 0,
     };
 
     if buckets.len() > 1
@@ -2399,6 +2408,7 @@ fn merge_radix_bucket_recursive<'arena, K: MergeGroupKey>(
                 .map_or(base_bytes, |prev| prev.min(base_bytes)),
         );
         sink.split_diag.post_dedup_group_reprobes = sink.table.post_dedup_group_reprobes();
+        sink.split_diag.group_table_lookups = sink.table.group_table_lookups();
     }
     let drained = sink
         .table

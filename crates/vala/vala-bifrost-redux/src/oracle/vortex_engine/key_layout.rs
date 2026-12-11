@@ -9,7 +9,7 @@
 //! 4. [`KeyLayout::FixedU128`] — packed fixed-width keys fitting in `65..=128` bits.
 //! 5. [`KeyLayout::GermanStr`] — single UTF-8/binary key as 16-byte [`GermanStr`].
 //! 6. [`KeyLayout::FixedPlusStr`] — fixed-width key(s) fitting in `u64`
-//!    (24-byte [`CompactFixed64StrKey`]) or `u128` (48-byte
+//!    (32-byte carried-hash [`CompactFixed64StrKey`]) or `u128` (48-byte
 //!    `(u128, HashedGermanStr)`) plus one [`GermanStr`] key, with column-order
 //!    normalization and structural separation of `NULL` vs `""`.
 //! 7. [`KeyLayout::RowBytes`] — arbitrary multi-column or wide fallback encoded
@@ -253,58 +253,71 @@ impl GroupKey for HashedGermanStr {
     }
 }
 
-/// Compact 24-byte `FixedPlusStr` scatter/merge key for fixed-width key(s)
+/// Compact 32-byte `FixedPlusStr` scatter/merge key for fixed-width key(s)
 /// fitting in `<= 64` bits (such as `CounterID` or non-null `UserID`) paired
-/// with a 16-byte [`GermanStr`] handle.
+/// with a 16-byte [`GermanStr`] handle and its precomputed 8-byte string hash.
 ///
-/// Halves scatter and radix-merge key bandwidth relative to the 48-byte
-/// `(u128, HashedGermanStr)` wide fallback while preserving exact hash and
-/// equality semantics across inline, dictionary-borrowed, arena-backed, and
-/// compressed string handles.
+/// Reduces scatter and radix-merge key bandwidth relative to the 48-byte
+/// `(u128, HashedGermanStr)` wide fallback while carrying the precomputed
+/// string hash inline (`CHEAP_REHASH = true`, `STORES_HASH = false`) so
+/// scatter and merge never rehash string bytes through `StrStore::hash_with`,
+/// eliminate side hash scratch arrays, and preserve cached-hash fast-reject
+/// alongside exact byte-level collision equality.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CompactFixed64StrKey {
     /// Packed fixed-width key bits (`total_bits <= 64`).
     pub(crate) fixed: u64,
+    /// Precomputed 64-bit hash of [`Self::str`], carried inline to avoid
+    /// string-byte rehashing during scatter and merge.
+    pub(crate) str_hash: u64,
     /// Compact 16-byte string handle (inline, dict-borrowed, or arena-backed).
     pub(crate) str: GermanStr,
 }
 
-const _: () = assert!(size_of::<CompactFixed64StrKey>() <= 24);
+const _: () = assert!(size_of::<CompactFixed64StrKey>() <= 32);
 const _: () = assert!(size_of::<CompactFixed64StrKey>() < size_of::<(u128, HashedGermanStr)>());
 
 impl CompactFixed64StrKey {
-    /// Creates a new [`CompactFixed64StrKey`] from packed 64-bit `fixed` bits
-    /// and a 16-byte [`GermanStr`] handle.
+    /// Creates a new [`CompactFixed64StrKey`] from packed 64-bit `fixed` bits,
+    /// a 16-byte [`GermanStr`] handle, and its precomputed 64-bit `str_hash`.
     #[inline]
     #[must_use]
-    pub(crate) const fn new(fixed: u64, str: GermanStr) -> Self {
-        Self { fixed, str }
+    pub(crate) const fn new(fixed: u64, str: GermanStr, str_hash: u64) -> Self {
+        Self {
+            fixed,
+            str_hash,
+            str,
+        }
     }
 }
 
 impl GroupKey for CompactFixed64StrKey {
-    const STORES_HASH: bool = true;
-    const CHEAP_REHASH: bool = false;
+    const STORES_HASH: bool = false;
+    const CHEAP_REHASH: bool = true;
     const ZERO: Self = Self {
         fixed: 0,
+        str_hash: 0,
         str: GermanStr::NULL,
     };
 
     #[inline]
-    fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64 {
-        mix_u64(self.fixed) ^ store.hash_with(self.str, hasher).rotate_left(17)
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u64(self.fixed) ^ self.str_hash.rotate_left(17)
     }
 
     #[inline]
     fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
-        self.fixed == other.fixed && store.eq(self.str, other.str)
+        self.fixed == other.fixed
+            && self.str_hash == other.str_hash
+            && store.eq(self.str, other.str)
     }
 
     #[inline]
     fn tag_arena_id(self, worker_idx: u16) -> Self {
         Self {
             fixed: self.fixed,
+            str_hash: self.str_hash,
             str: self.str.with_arena_id(worker_idx),
         }
     }
@@ -327,7 +340,7 @@ impl GroupKey for CompactFixed64StrKey {
             (gs, h)
         })?;
         let h = mix_u64(self.fixed) ^ new_str_hash.rotate_left(17);
-        Ok((Self::new(self.fixed, new_gs), h, true))
+        Ok((Self::new(self.fixed, new_gs, new_str_hash), h, true))
     }
 }
 
@@ -609,8 +622,8 @@ pub(crate) struct FixedPlusStrSchema {
 
 impl FixedPlusStrSchema {
     /// Returns `true` when the packed fixed-width key(s) fit in `<= 64` bits
-    /// and therefore execute on the compact 24-byte [`CompactFixed64StrKey`]
-    /// scatter/merge lane.
+    /// and therefore execute on the compact 32-byte carried-hash
+    /// [`CompactFixed64StrKey`] scatter/merge lane.
     #[inline]
     #[must_use]
     pub(crate) const fn is_narrow_fixed(&self) -> bool {

@@ -482,6 +482,9 @@ main() {
     clickbench_json="${results_dir}/${machine_slug}.json"
     emit_clickbench_json "$result_json_path" "$clickbench_json" "$machine"
     echo "clickbench_json: ${clickbench_json}"
+    if [[ -n "${WYRD_POST_BENCH_HOOK:-}" && -x "${WYRD_POST_BENCH_HOOK}" ]]; then
+      "${WYRD_POST_BENCH_HOOK}" "$(dirname "$result_json_path")"
+    fi
   fi
 
   exit "$run_status"

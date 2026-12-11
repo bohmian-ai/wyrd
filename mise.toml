@@ -717,6 +717,7 @@ run = [
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_wave_r3_presized_compact_hash_table_zero_relocation_and_overflow|derived_countwalk_96m_rows|dictionary_topk_100m_rows/)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_wave_r4_grouped_distinct_single_hash_sparse_batch_fold_budget|distinct_owner_runs_100m_rows|persisted_compressed_vortex_global_distinct/)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(topk_immutable_sortedness_cache)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(test_wave_s5_cross_query_fp128_cache_and_budget_derived_recycler)'",
 ]
 
 [tasks."verify:python-sdk"]

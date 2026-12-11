@@ -1484,20 +1484,6 @@ struct ChargedSlotHashes {
     _reservation: MemoryReservation,
 }
 
-/// Charged per-entry keyed 128-bit `Fp128` fingerprint buffer (`[lo, hi]` per
-/// code) for a decoded dictionary slot.
-///
-/// Computed once per dictionary (never per row) and retains its own
-/// [`MemoryReservation`] on the query [`MemoryPool`] until the owning
-/// [`SharedBorrowedDictRegistry`] / [`SharedBorrowedDicts`] drops.
-struct ChargedSlotFp128 {
-    /// Per-entry keyed 128-bit fingerprints (`[lo, hi]`) computed once per code
-    /// directly into a single exact-capacity `Vec` (zero conversion copy peak).
-    fps: Arc<Vec<[u64; 2]>>,
-    /// Retained memory reservation covering `fps.len() * size_of::<[u64; 2]>() + size_of::<Vec<[u64; 2]>>()`.
-    _reservation: MemoryReservation,
-}
-
 /// Borrowed or owned per-entry 64-bit semantic hashes for a decoded dictionary.
 pub(crate) enum DictEntryHashes<'a> {
     /// Zero-copy slice borrowed from a cached [`crate::storage::RetainedFlatDict`].
@@ -1534,7 +1520,7 @@ struct BorrowedDictRegistryState {
     /// Lazily populated charged per-entry keyed 128-bit `Fp128` buffers aligned
     /// with [`Self::dicts`], computed once per dictionary for exact `Fp128`
     /// composite grouping.
-    slot_fp128: Vec<Option<ChargedSlotFp128>>,
+    slot_fp128: Vec<Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>>,
     /// Per-key single-flight gates for compressed `OnPair` unpacking so
     /// concurrent workers never redundantly unpack the same dictionary.
     in_flight_compressed: Vec<(VortexArrayRef, Arc<crate::storage::SingleFlightGate>)>,
@@ -2364,30 +2350,45 @@ impl SharedBorrowedDictRegistry {
         self.fp128_build_count.load(AtomicOrdering::Relaxed)
     }
 
-    /// Returns per-entry keyed 128-bit fingerprints (`[lo, hi]` per code) for
-    /// decoded dictionary `slot`, computing them strictly once per dictionary
-    /// via per-slot single-flight coordination and [`crate::oracle::vortex_scan::fp128_bytes`],
-    /// allocating a single exact-capacity `Vec` (`Arc<Vec<[u64; 2]>>`, zero 2×
-    /// conversion copy peak), and charging the exact footprint against
-    /// [`Self::memory_pool`].
+    /// Returns the memory-governed per-entry keyed 128-bit fingerprint table
+    /// (`Arc<FlatDictFp128Table>`, `[lo, hi]` per code) for decoded dictionary
+    /// `slot`.
+    ///
+    /// - When `values` is backed by a cache-resident [`crate::storage::RetainedFlatDict`]
+    ///   (`Cached` or `CachedNullable`), reads or lazily builds the table
+    ///   directly on the owning [`crate::storage::ImmutableFileCache`] entry
+    ///   via single-flight coordination, charging the cache's unified byte
+    ///   ceiling (with CLOCK eviction) and [`crate::resources::OracleMetadataResources`]
+    ///   instead of [`Self::memory_pool`], and bypassing registry slot lookup.
+    /// - When `values` is an uncached [`crate::storage::RetainedFlatDict`] or
+    ///   a plain `VarBinViewArray`, validates that `slot` is in bounds and
+    ///   computes the exact-capacity table once per query via per-slot
+    ///   single-flight coordination and [`crate::oracle::vortex_scan::fp128_bytes`]
+    ///   (zero 2× conversion copy peak), charging [`Self::memory_pool`] and
+    ///   coupling the [`MemoryReservation`] inside the returned `Arc`.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving or allocating
-    /// the fingerprint buffer exceeds the query memory pool, or
-    /// [`DataFusionError::Execution`] if cancelled, lock-poisoned, or `slot` is
-    /// out of bounds.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving or
+    /// allocating the fingerprint table exceeds the governing cache ceiling or
+    /// memory pool, or [`DataFusionError::Execution`] if cancelled,
+    /// lock-poisoned, or `slot` is out of bounds on the uncached path.
     pub(crate) fn entry_fp128_for_decoded(
         &self,
         slot: u32,
         values: &CachedDecodedVarBinView,
-    ) -> DataFusionResult<Arc<Vec<[u64; 2]>>> {
+    ) -> DataFusionResult<Arc<crate::storage::file_cache::FlatDictFp128Table>> {
+        if let Some(retained) = values.retained_flat_dict()
+            && retained.is_cached()
+        {
+            return retained.entry_fp128(&self.pool, self.cancellation.as_ref());
+        }
         let slot_idx = slot as usize;
         loop {
             /// Per-slot single-flight coordination outcome for `Fp128` table construction.
             enum FlightRole {
                 /// Registry already holds a cached `Fp128` table for `slot`.
-                Hit(Arc<Vec<[u64; 2]>>),
+                Hit(Arc<crate::storage::file_cache::FlatDictFp128Table>),
                 /// Another worker is currently building `slot`; wait on its gate.
                 Wait(Arc<crate::storage::SingleFlightGate>),
                 /// This caller owns building and caching `slot` and must signal the gate.
@@ -2400,7 +2401,7 @@ impl SharedBorrowedDictRegistry {
                     )
                 })?;
                 if let Some(Some(existing)) = guard.slot_fp128.get(slot_idx) {
-                    FlightRole::Hit(Arc::clone(&existing.fps))
+                    FlightRole::Hit(Arc::clone(existing))
                 } else if slot_idx >= guard.dicts.len() {
                     return Err(DataFusionError::Execution(format!(
                         "shared dictionary slot {slot} out of bounds"
@@ -2439,42 +2440,53 @@ impl SharedBorrowedDictRegistry {
                         slot,
                         gate,
                     };
-                    let len = values.len();
-                    let fp_bytes = len
-                        .checked_mul(size_of::<[u64; 2]>())
-                        .and_then(|b| b.checked_add(size_of::<Vec<[u64; 2]>>()))
-                        .ok_or_else(|| {
-                            DataFusionError::Execution(
-                                "dictionary fp128 buffer size overflow".to_owned(),
+                    let fps = if let Some(retained) = values.retained_flat_dict() {
+                        let table = retained.entry_fp128(&self.pool, self.cancellation.as_ref())?;
+                        #[cfg(test)]
+                        self.fp128_build_count.fetch_add(1, AtomicOrdering::Relaxed);
+                        table
+                    } else {
+                        let len = values.len();
+                        let fp_bytes = len
+                            .checked_mul(size_of::<[u64; 2]>())
+                            .and_then(|b| b.checked_add(size_of::<Vec<[u64; 2]>>()))
+                            .ok_or_else(|| {
+                                DataFusionError::Execution(
+                                    "dictionary fp128 buffer size overflow".to_owned(),
+                                )
+                            })?;
+                        let fp_res = MemoryConsumer::new("VortexAggregateExec[dict_entry_fp128]")
+                            .register(&self.pool);
+                        fp_res.try_grow(fp_bytes)?;
+                        let mut buf: Vec<[u64; 2]> = Vec::new();
+                        buf.try_reserve_exact(len).map_err(|_| {
+                            DataFusionError::ResourcesExhausted(
+                                "failed to allocate dictionary fp128 buffer".to_owned(),
                             )
                         })?;
-                    let fp_res = MemoryConsumer::new("VortexAggregateExec[dict_entry_fp128]")
-                        .register(&self.pool);
-                    fp_res.try_grow(fp_bytes)?;
-                    let mut buf: Vec<[u64; 2]> = Vec::new();
-                    buf.try_reserve_exact(len).map_err(|_| {
-                        DataFusionError::ResourcesExhausted(
-                            "failed to allocate dictionary fp128 buffer".to_owned(),
-                        )
-                    })?;
-                    #[cfg(test)]
-                    self.fp128_build_count.fetch_add(1, AtomicOrdering::Relaxed);
-                    for idx in 0..len {
-                        if idx.trailing_zeros() >= 12
-                            && self
-                                .cancellation
-                                .as_ref()
-                                .is_some_and(CancellationToken::is_cancelled)
-                        {
-                            return Err(DataFusionError::Execution(
-                                "dictionary fp128 computation cancelled".to_owned(),
+                        #[cfg(test)]
+                        self.fp128_build_count.fetch_add(1, AtomicOrdering::Relaxed);
+                        for idx in 0..len {
+                            if idx.trailing_zeros() >= 12
+                                && self
+                                    .cancellation
+                                    .as_ref()
+                                    .is_some_and(CancellationToken::is_cancelled)
+                            {
+                                return Err(DataFusionError::Execution(
+                                    "dictionary fp128 computation cancelled".to_owned(),
+                                ));
+                            }
+                            buf.push(crate::oracle::vortex_scan::fp128_bytes(
+                                values.bytes_at(idx),
                             ));
                         }
-                        buf.push(crate::oracle::vortex_scan::fp128_bytes(
-                            values.bytes_at(idx),
-                        ));
-                    }
-                    let fps = Arc::new(buf);
+                        Arc::new(
+                            crate::storage::file_cache::FlatDictFp128Table::from_query_pool(
+                                buf, fp_bytes, fp_res,
+                            ),
+                        )
+                    };
                     let mut guard = self.inner.lock().map_err(|_| {
                         DataFusionError::Execution(
                             "SharedBorrowedDictRegistry lock poisoned".to_owned(),
@@ -2485,10 +2497,7 @@ impl SharedBorrowedDictRegistry {
                             "shared dictionary slot {slot} out of bounds"
                         )));
                     }
-                    guard.slot_fp128[slot_idx] = Some(ChargedSlotFp128 {
-                        fps: Arc::clone(&fps),
-                        _reservation: fp_res,
-                    });
+                    guard.slot_fp128[slot_idx] = Some(Arc::clone(&fps));
                     return Ok(fps);
                 }
             }
@@ -2548,7 +2557,7 @@ pub(crate) struct SharedBorrowedDicts {
     _slot_hashes: Vec<Option<ChargedSlotHashes>>,
     /// Retained charged keyed 128-bit `Fp128` buffers, released when the last
     /// consumer drops [`SharedBorrowedDicts`].
-    _slot_fp128: Vec<Option<ChargedSlotFp128>>,
+    _slot_fp128: Vec<Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>>,
     /// Retained memory reservation released when `SharedBorrowedDicts` drops.
     _reservation: MemoryReservation,
 }

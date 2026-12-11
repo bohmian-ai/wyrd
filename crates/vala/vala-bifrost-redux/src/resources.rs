@@ -15,7 +15,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -916,6 +916,9 @@ struct ResourceState {
     process_charge: wyrd_runtime::resources::ByteCharge,
     /// Held bytes attributed to each [`MemoryHolder`].
     held_bytes: [usize; MEMORY_HOLDER_COUNT],
+    /// Governed capacity reserved for the shared [`DecodeBufferDepot`] while
+    /// active (`0` while suspended, trimmed, or dropped).
+    decode_depot_reserved_bytes: usize,
     /// Infallible `DataFusion` overshoot above the cap, released on shrink.
     infallible_headroom_bytes: usize,
     /// Live Interactive queries; each holds one local slot unit.
@@ -948,6 +951,7 @@ impl ResourceState {
         Self {
             process_charge,
             held_bytes: [0; MEMORY_HOLDER_COUNT],
+            decode_depot_reserved_bytes: 0,
             infallible_headroom_bytes: 0,
             oracle_interactive_queries: 0,
             oracle_analytical_queries: 0,
@@ -983,11 +987,11 @@ impl ResourceState {
     /// infallible growth, so the saturating sum only saturates on a ledger the
     /// reconciliation check already rejects.
     fn governed_total(&self) -> usize {
-        self.held_bytes
-            .iter()
-            .fold(self.infallible_headroom_bytes, |total, bytes| {
-                total.saturating_add(*bytes)
-            })
+        self.held_bytes.iter().fold(
+            self.infallible_headroom_bytes
+                .saturating_add(self.decode_depot_reserved_bytes),
+            |total, bytes| total.saturating_add(*bytes),
+        )
     }
 }
 
@@ -1428,6 +1432,14 @@ impl ScribeResources {
     #[must_use]
     pub fn oracle_partitioning(&self) -> OraclePartitioning {
         self.governor.plan().oracle_partitioning()
+    }
+
+    /// Returns the pod's shared, pool-governed cross-query Vortex decode buffer
+    /// depot (`managed_memory_bytes / 32`), shared with Oracle hot scans and
+    /// trimmed automatically under memory pressure.
+    #[must_use]
+    pub fn decode_depot(&self) -> DecodeBufferDepot {
+        self.governor.decode_depot()
     }
 
     /// Builds an isolated Scribe capability over a production-floor test root.
@@ -2203,6 +2215,21 @@ struct ResourceGovernorInner {
     process: wyrd_runtime::resources::ProcessResources,
     /// Lock-free first-poison signal observed by application supervision.
     health: BifrostResourceHealth,
+    /// Lazily initialized shared cross-query decode buffer depot governed by
+    /// this root's memory cap and automatically trimmed on pool pressure.
+    decode_depot: OnceLock<DecodeBufferDepot>,
+    /// Atomic mirror of `ResourceState::decode_depot_reserved_bytes` for
+    /// lock-free `DecodeBufferDepot::reserved_bytes()` and fast-path
+    /// activation checks (zero strong back-reference, preventing `Arc` cycles).
+    decode_depot_reserved_bytes: AtomicUsize,
+}
+
+impl Drop for ResourceGovernorInner {
+    fn drop(&mut self) {
+        if let Some(depot) = self.decode_depot.get() {
+            depot.inner.recycler.set_max_retained_bytes(0);
+        }
+    }
 }
 
 /// Resolves the server headroom and the one shared Bifrost cap.
@@ -2398,6 +2425,8 @@ impl BifrostResourceGovernor {
                 oracle_capacity_changed: Notify::new(),
                 process,
                 health: BifrostResourceHealth::default(),
+                decode_depot: OnceLock::new(),
+                decode_depot_reserved_bytes: AtomicUsize::new(0),
             }),
         };
         root.record_plan_metrics();
@@ -2448,11 +2477,18 @@ impl BifrostResourceGovernor {
     pub(crate) fn snapshot(&self) -> Result<ResourceSnapshot, BifrostResourceError> {
         let state = self.lock_state()?;
         self.validate_scribe_reconciliation(&state)?;
+        let plan = self.plan();
         Ok(ResourceSnapshot {
-            plan: self.plan(),
+            plan,
             governed_memory_used_bytes: state.governed_total(),
             scribe_memory_used_bytes: state.held(MemoryHolder::Scribe),
-            oracle_memory_used_bytes: state.held(MemoryHolder::Oracle),
+            oracle_memory_used_bytes: if plan.oracle_enabled {
+                state
+                    .held(MemoryHolder::Oracle)
+                    .saturating_add(state.decode_depot_reserved_bytes)
+            } else {
+                state.held(MemoryHolder::Oracle)
+            },
             forge_memory_used_bytes: state.held(MemoryHolder::Forge),
             transport_memory_used_bytes: state.held(MemoryHolder::Transport),
             oracle_active_queries: state.oracle_active_queries(),
@@ -2504,9 +2540,12 @@ impl BifrostResourceGovernor {
             .try_fold(0usize, |total, bytes| {
                 total.checked_add(*bytes).ok_or_else(accounting_overflow)
             })?;
-        let held_total = state.held_bytes.iter().try_fold(0usize, |total, bytes| {
-            total.checked_add(*bytes).ok_or_else(accounting_overflow)
-        })?;
+        let held_total = state
+            .held_bytes
+            .iter()
+            .try_fold(state.decode_depot_reserved_bytes, |total, bytes| {
+                total.checked_add(*bytes).ok_or_else(accounting_overflow)
+            })?;
         let plan = self.plan();
         let scribe = state.held(MemoryHolder::Scribe);
         if category_total != scribe
@@ -2787,6 +2826,102 @@ impl BifrostResourceGovernor {
         })
     }
 
+    /// Returns the shared, role-agnostic, pool-governed cross-query
+    /// [`DecodeBufferDepot`] owned by this governor (infallible; lazily
+    /// initialized suspended at `0` bytes and usable on both Oracle and
+    /// Scribe-only roots).
+    #[must_use]
+    fn decode_depot(&self) -> DecodeBufferDepot {
+        self.inner
+            .decode_depot
+            .get_or_init(|| {
+                let budget = derive_decode_depot_budget(self.plan().managed_memory_bytes);
+                DecodeBufferDepot::new(budget, Arc::downgrade(&self.inner))
+            })
+            .clone()
+    }
+
+    /// Activates the shared [`DecodeBufferDepot`] if currently suspended by
+    /// reserving its configured capacity (`managed_memory_bytes / 32`) in both
+    /// [`ResourceState`] and the process memory ledger, then enabling
+    /// `recycler.set_max_retained_bytes(cap)`.
+    ///
+    /// If memory is already tight, leaves the depot suspended at `0` bytes
+    /// without failing the caller.
+    fn activate_decode_depot(&self) {
+        if self
+            .inner
+            .decode_depot_reserved_bytes
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            return;
+        }
+        let Ok(mut state) = self.lock_state() else {
+            return;
+        };
+        if state.decode_depot_reserved_bytes > 0 {
+            return;
+        }
+        let Some(depot) = self.inner.decode_depot.get() else {
+            return;
+        };
+        let cap = depot.inner.configured_budget_bytes;
+        if cap == 0 {
+            return;
+        }
+        let Some(next_total) = state.governed_total().checked_add(cap) else {
+            return;
+        };
+        if next_total > self.plan().managed_memory_bytes {
+            return;
+        }
+        let Ok(cap_u64) = u64::try_from(cap) else {
+            return;
+        };
+        if state.process_charge.try_grow(cap_u64).is_err() {
+            return;
+        }
+        state.decode_depot_reserved_bytes = cap;
+        self.inner
+            .decode_depot_reserved_bytes
+            .store(cap, std::sync::atomic::Ordering::Release);
+        depot.inner.recycler.set_max_retained_bytes(cap);
+    }
+
+    /// Suspends the shared [`DecodeBufferDepot`] (setting
+    /// `max_retained_bytes = 0` and clearing all parked blocks first so no
+    /// in-flight buffer can park afterward) and releases its governed
+    /// reservation from both [`ResourceState`] and the process memory ledger.
+    ///
+    /// Returns `true` when non-zero governed capacity was released.
+    fn release_decode_depot_locked(&self, state: &mut ResourceState) -> bool {
+        if let Some(depot) = self.inner.decode_depot.get() {
+            depot.inner.recycler.set_max_retained_bytes(0);
+        }
+        let released = state.decode_depot_reserved_bytes;
+        if released == 0 {
+            return false;
+        }
+        state.decode_depot_reserved_bytes = 0;
+        state.process_charge.shrink(released as u64);
+        self.inner
+            .decode_depot_reserved_bytes
+            .store(0, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// Suspends and trims the shared [`DecodeBufferDepot`] and releases its
+    /// governed reservation from both [`ResourceState`] and the process memory
+    /// ledger.
+    fn release_decode_depot_reservation(&self) {
+        if let Ok(mut state) = self.lock_state() {
+            let _ = self.release_decode_depot_locked(&mut state);
+        } else if let Some(depot) = self.inner.decode_depot.get() {
+            depot.inner.recycler.set_max_retained_bytes(0);
+        }
+    }
+
     /// Acquires an exact Oracle-role memory owner against the shared cap.
     ///
     /// # Errors
@@ -2854,11 +2989,18 @@ impl BifrostResourceGovernor {
         holder: MemoryHolder,
         bytes: usize,
     ) -> Result<usize, BifrostResourceError> {
-        let next_total = state
+        let cap = self.plan().managed_memory_bytes;
+        let mut next_total = state
             .governed_total()
             .checked_add(bytes)
             .ok_or_else(accounting_overflow)?;
-        if next_total > self.plan().managed_memory_bytes {
+        if next_total > cap && self.release_decode_depot_locked(state) {
+            next_total = state
+                .governed_total()
+                .checked_add(bytes)
+                .ok_or_else(accounting_overflow)?;
+        }
+        if next_total > cap {
             return Err(BifrostResourceError::Occupied {
                 detail: format!(
                     "{} memory request exceeds the shared Bifrost cap",
@@ -2870,15 +3012,18 @@ impl BifrostResourceGovernor {
             .held(holder)
             .checked_add(bytes)
             .ok_or_else(accounting_overflow)?;
-        state
-            .process_charge
-            .try_grow(u64::try_from(bytes).map_err(|_| accounting_overflow())?)
-            .map_err(|refusal| BifrostResourceError::Occupied {
+        let bytes_u64 = u64::try_from(bytes).map_err(|_| accounting_overflow())?;
+        if let Err(first_refusal) = state.process_charge.try_grow(bytes_u64)
+            && (!self.release_decode_depot_locked(state)
+                || state.process_charge.try_grow(bytes_u64).is_err())
+        {
+            return Err(BifrostResourceError::Occupied {
                 detail: format!(
-                    "{} memory request exceeds process memory other capabilities share: {refusal}",
+                    "{} memory request exceeds process memory other capabilities share: {first_refusal}",
                     holder.label()
                 ),
-            })?;
+            });
+        }
         state.held_bytes[holder as usize] = next;
         Ok(next)
     }
@@ -3607,6 +3752,154 @@ impl Drop for ScribeMemoryLease {
     }
 }
 
+/// Divisor applied to the node's configured `managed_memory_bytes` to derive
+/// the retained-byte ceiling of the shared cross-query [`DecodeBufferDepot`].
+///
+/// Equals `1 / 16` of the `managed_memory_bytes / 2` Oracle query budget
+/// (`managed_memory_bytes / 32`), scaling strictly proportionally with the
+/// configured memory budget with zero hardcoded ceiling.
+pub const DECODE_DEPOT_MANAGED_MEMORY_DIVISOR: usize = 32;
+
+/// Derives the retained-byte ceiling of a [`DecodeBufferDepot`] directly from
+/// the configured `managed_memory_bytes` budget (`managed_memory_bytes / 32`).
+///
+/// Scales strictly proportionally with `managed_memory_bytes` with zero
+/// hardcoded cap and returns `0` when `managed_memory_bytes == 0`.
+#[must_use]
+pub const fn derive_decode_depot_budget(managed_memory_bytes: usize) -> usize {
+    managed_memory_bytes / DECODE_DEPOT_MANAGED_MEMORY_DIVISOR
+}
+
+/// Inner state of a shared, pool-governed cross-query [`DecodeBufferDepot`].
+#[derive(Debug)]
+struct DecodeBufferDepotInner {
+    /// Per-size-class spinlocked recycling allocator retaining freed Vortex
+    /// decode buffers across queries. Starts suspended (`max_retained_bytes == 0`)
+    /// until activated on scan attach, and returns to `0` on trim/pressure/drop.
+    recycler: vortex::array::memory::RecyclingBufferAllocator,
+    /// Budget-derived capacity (`managed_memory_bytes / 32`) reserved in both
+    /// [`ResourceState`] and the process memory ledger while active.
+    configured_budget_bytes: usize,
+    /// Weak link to the owning [`ResourceGovernorInner`] for activation and
+    /// trim transitions (zero strong back-reference, preventing `Arc` cycles).
+    governor: Weak<ResourceGovernorInner>,
+}
+
+impl Drop for DecodeBufferDepotInner {
+    fn drop(&mut self) {
+        self.recycler.set_max_retained_bytes(0);
+    }
+}
+
+/// Shared, pool-governed cross-query depot of parked Vortex decode buffers.
+///
+/// Owned by [`BifrostResourceGovernor`] and shared across all hot, staged, and
+/// distributed scans on the same resource root (both Oracle and Scribe-only
+/// pods) so consecutive queries reuse warm decode buffers with zero backing
+/// allocations and zero global governor mutex on warm `allocate()` /
+/// `deallocate()` calls. Starts suspended at `0` bytes; activates lazily on
+/// scan attach by reserving its budget-derived capacity (`managed_memory_bytes / 32`)
+/// in both [`ResourceState`] and the process memory ledger, and atomically
+/// suspends (`set_max_retained_bytes(0)`) and releases 100% of its reservation
+/// under memory pressure, explicit [`Self::trim`] / [`Self::clear`], or owner
+/// drop.
+#[derive(Debug, Clone)]
+pub struct DecodeBufferDepot {
+    /// Shared depot state dropped when the owning governor and all handles drop.
+    inner: Arc<DecodeBufferDepotInner>,
+}
+
+impl DecodeBufferDepot {
+    /// Creates a new suspended [`DecodeBufferDepot`] with configured budget
+    /// `configured_budget_bytes` governed by `governor`.
+    #[must_use]
+    fn new(configured_budget_bytes: usize, governor: Weak<ResourceGovernorInner>) -> Self {
+        Self {
+            inner: Arc::new(DecodeBufferDepotInner {
+                recycler: vortex::array::memory::RecyclingBufferAllocator::new(0),
+                configured_budget_bytes,
+                governor,
+            }),
+        }
+    }
+
+    /// Activates this depot if suspended by reserving its configured capacity
+    /// in both [`ResourceState`] and the process memory ledger and raising the
+    /// underlying recycler's `max_retained_bytes` to that capacity.
+    ///
+    /// Fast-paths via a single atomic load once active; if memory is already
+    /// tight, leaves the depot suspended at `0` bytes without failing the scan.
+    pub fn activate(&self) {
+        if let Some(gov) = self.inner.governor.upgrade() {
+            BifrostResourceGovernor { inner: gov }.activate_decode_depot();
+        }
+    }
+
+    /// Wraps this depot's recycling allocator directly in a
+    /// [`vortex::array::memory::BufferAllocatorRef`] for forked scan session
+    /// injection with zero global mutex on warm allocations or deallocations.
+    #[must_use]
+    pub fn as_allocator_ref(&self) -> vortex::array::memory::BufferAllocatorRef {
+        self.inner.recycler.as_allocator_ref()
+    }
+
+    /// Returns the budget-derived maximum retained backing bytes configured
+    /// for this depot (`managed_memory_bytes / 32`).
+    #[must_use]
+    pub fn max_retained_bytes(&self) -> usize {
+        self.inner.configured_budget_bytes
+    }
+
+    /// Returns the live parked backing bytes currently retained by this depot
+    /// via a single atomic load.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.inner.recycler.stats().retained_bytes
+    }
+
+    /// Returns a point-in-time snapshot of allocation, reuse, and retention
+    /// counters for this depot.
+    #[must_use]
+    pub fn stats(&self) -> vortex::array::memory::RecyclingBufferAllocatorStats {
+        self.inner.recycler.stats()
+    }
+
+    /// Resets monotonic allocation/hit/miss counters while preserving retained
+    /// buffers (test-only helper).
+    #[cfg(test)]
+    pub fn reset_stats(&self) {
+        self.inner.recycler.reset_stats();
+    }
+
+    /// Returns the exact governed capacity currently reserved by this depot
+    /// in both [`ResourceState`] and the process memory ledger (`0` while
+    /// suspended, trimmed, or dropped).
+    #[must_use]
+    pub fn reserved_bytes(&self) -> usize {
+        self.inner.governor.upgrade().map_or(0, |gov| {
+            gov.decode_depot_reserved_bytes
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
+    /// Suspends parking (`max_retained_bytes = 0`), frees all parked decode
+    /// buffers back to the global allocator, and releases 100% of the depot's
+    /// governed reservation from both [`ResourceState`] and the process memory
+    /// ledger.
+    pub fn trim(&self) {
+        self.inner.recycler.set_max_retained_bytes(0);
+        if let Some(gov) = self.inner.governor.upgrade() {
+            BifrostResourceGovernor { inner: gov }.release_decode_depot_reservation();
+        }
+    }
+
+    /// Suspends parking, frees all parked decode buffers, and releases the
+    /// governed reservation (alias for [`Self::trim`]).
+    pub fn clear(&self) {
+        self.trim();
+    }
+}
+
 /// Focused issuer for retained decoded-metadata bytes.
 ///
 /// Footer decodes charge nothing up front: the decode itself is bounded by the
@@ -3619,6 +3912,32 @@ pub struct OracleMetadataResources {
 }
 
 impl OracleMetadataResources {
+    /// Returns the shared, pool-governed cross-query [`DecodeBufferDepot`]
+    /// owned by this resource root.
+    #[must_use]
+    pub fn decode_depot(&self) -> DecodeBufferDepot {
+        self.governor.decode_depot()
+    }
+
+    /// Captures exact live ownership across every role sharing this root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostResourceError::Poisoned`] when a trustworthy live
+    /// snapshot is unavailable.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> Result<ResourceSnapshot, BifrostResourceError> {
+        self.governor.snapshot()
+    }
+
+    /// Returns the exact bytes currently charged to the process memory ledger
+    /// (test-only helper).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn process_memory_used_bytes(&self) -> u64 {
+        self.governor.inner.process.memory().used()
+    }
+
     /// Reserves exact retained-metadata bytes against the same shared pool.
     ///
     /// This is the ownership of bytes the node intends to keep and share after

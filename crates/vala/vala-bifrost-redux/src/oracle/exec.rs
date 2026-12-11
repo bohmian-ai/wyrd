@@ -1244,8 +1244,14 @@ pub(crate) enum HotObjects {
     Warehouse(Arc<BifrostIcebergStorage>),
     /// Scribe staged runs on this node's disk. They are rewritable, so their
     /// footers are never cached; the lease, when present, keeps them on disk
-    /// for as long as the plan holds its files.
-    Staged(Option<Arc<StagedSourceLease>>),
+    /// for as long as the plan holds its files, and `decode_depot` shares the
+    /// pod's pool-governed cross-query decode buffer depot.
+    Staged {
+        /// Optional lease keeping staged run files pinned on disk.
+        lease: Option<Arc<StagedSourceLease>>,
+        /// Shared, pool-governed cross-query decode buffer depot.
+        decode_depot: Option<crate::resources::DecodeBufferDepot>,
+    },
 }
 
 /// The Parquet reference scan of `files`: `DataFusion`'s `ParquetSource`
@@ -1270,7 +1276,7 @@ pub(super) fn hot_parquet_scan(
         HotObjects::Warehouse(store) => {
             TenantWarehouseReads::new(Arc::clone(store), tenant).reader_factory()
         }
-        HotObjects::Staged(_) => Arc::new(TenantParquetReaderFactory {
+        HotObjects::Staged { .. } => Arc::new(TenantParquetReaderFactory {
             inner: Arc::new(DefaultParquetFileReaderFactory::new(Arc::new(
                 datafusion::object_store::local::LocalFileSystem::new(),
             ))),
@@ -1393,7 +1399,7 @@ fn hot_file_scan_with_statistics(
                 HotObjects::Warehouse(store) => store
                     .relativize(&file.location)
                     .map_err(|error| DataFusionError::External(Box::new(error)))?,
-                HotObjects::Staged(_) => file.location.clone(),
+                HotObjects::Staged { .. } => file.location.clone(),
             };
             let prepared_index = match (objects, tenant) {
                 (HotObjects::Warehouse(store), Some(tenant)) => store
@@ -1438,7 +1444,10 @@ fn hot_file_scan_with_statistics(
             if let Some(statistics) = statistics {
                 partitioned = partitioned.with_statistics(Arc::new(statistics));
             }
-            if let HotObjects::Staged(Some(lease)) = objects {
+            if let HotObjects::Staged {
+                lease: Some(lease), ..
+            } = objects
+            {
                 partitioned = partitioned.with_extension(Arc::clone(lease));
             }
             if let Some(evidence) = sort_evidence {
@@ -6606,7 +6615,10 @@ pub(super) mod tests {
         );
 
         // 4. Staged run (HotObjects::Staged) -> hot_file_scan stays Inexact.
-        let staged_objects = HotObjects::Staged(None);
+        let staged_objects = HotObjects::Staged {
+            lease: None,
+            decode_depot: None,
+        };
         let staged_source =
             super::super::vortex_scan::vortex_source(&staged_objects, tenant, &write_schema);
         let staged_scan = hot_file_scan(

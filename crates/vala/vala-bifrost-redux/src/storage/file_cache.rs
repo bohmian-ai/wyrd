@@ -33,11 +33,12 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 #[cfg(test)]
 use std::sync::{Condvar, Mutex};
 
-use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -57,6 +58,10 @@ use crate::storage::single_flight::{SingleFlightCancelled, SingleFlightGate};
 /// against an exhausted shared pool.
 const MAX_POOL_EVICTION_ROUNDS: usize = 4;
 
+/// Monotonic entry identity counter so secondary table admission and rollback
+/// always match the exact [`ChargedEntryCore`] instance rather than key alone.
+static NEXT_CACHE_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Number of logical entry classes tracked in [`ImmutableFileCache`].
 const CACHE_KIND_COUNT: usize = 5;
 
@@ -64,6 +69,19 @@ const CACHE_KIND_COUNT: usize = 5;
 /// runs `VarBinArray::new` validation (UTF-8 + monotonic offsets).
 #[cfg(test)]
 static VARBIN_ARRAY_BUILD_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only counter tracking how many times a [`FlatDict`] or
+/// [`NullableFlatDict`] `Fp128` fingerprint table is built.
+#[cfg(test)]
+static FLAT_DICT_FP128_BUILD_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the cumulative number of [`FlatDict`] / [`NullableFlatDict`]
+/// `Fp128` fingerprint tables built in this process (test-only telemetry).
+#[cfg(test)]
+#[must_use]
+pub fn flat_dict_fp128_builds() -> u64 {
+    FLAT_DICT_FP128_BUILD_COUNT.load(Ordering::Relaxed)
+}
 
 /// Internal trait computing exact retained heap bytes for a cached value so
 /// admission always charges actual retained memory rather than caller estimates.
@@ -591,6 +609,107 @@ pub fn path_hash_of(path: &str) -> [u8; 32] {
     *blake3::hash(path.as_bytes()).as_bytes()
 }
 
+/// Governing pool reservation owned directly inside a [`FlatDictFp128Table`].
+///
+/// Storing the reservation inside the shared `Arc<FlatDictFp128Table>` ensures
+/// the reservation can never drop while any caller still holds a reference to
+/// the fingerprint table, even if the owning [`ImmutableFileCache`] entry is
+/// evicted or cleared.
+#[derive(Debug)]
+enum Fp128TableReservation {
+    /// Unpooled table (cache constructed without [`OracleMetadataResources`]).
+    None,
+    /// Cache-resident metadata pool reservation.
+    Metadata {
+        /// Retained metadata reservation dropped with the table.
+        _reservation: MetadataReservation,
+    },
+    /// Uncached query-execution [`MemoryPool`] reservation.
+    Query {
+        /// Retained query-pool reservation dropped with the table.
+        _reservation: MemoryReservation,
+    },
+}
+
+/// Memory-governed, immutable per-code keyed 128-bit fingerprint table
+/// (`[lo, hi]` per dictionary code, allocated once via `try_reserve_exact` —
+/// zero 2× conversion copy peak).
+///
+/// Couples its governing memory reservation directly inside the shared `Arc`
+/// allocation so the reservation remains held until the last borrower drops.
+#[derive(Debug)]
+pub struct FlatDictFp128Table {
+    /// Exact-capacity keyed 128-bit fingerprints (`[lo, hi]` per code).
+    fps: Vec<[u64; 2]>,
+    /// Exact byte charge (`len * 16 + size_of::<Vec<[u64; 2]>>()`).
+    charged_bytes: usize,
+    /// Governing pool reservation released only when the final `Arc` drops.
+    _reservation: Fp128TableReservation,
+}
+
+impl FlatDictFp128Table {
+    /// Constructs a query-pool-governed [`FlatDictFp128Table`] from an
+    /// exact-capacity `fps` vector and its [`MemoryReservation`].
+    #[must_use]
+    pub(crate) fn from_query_pool(
+        fps: Vec<[u64; 2]>,
+        charged_bytes: usize,
+        reservation: MemoryReservation,
+    ) -> Self {
+        Self {
+            fps,
+            charged_bytes,
+            _reservation: Fp128TableReservation::Query {
+                _reservation: reservation,
+            },
+        }
+    }
+
+    /// Borrows the underlying `[lo, hi]` fingerprint slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[[u64; 2]] {
+        &self.fps
+    }
+
+    /// Returns the number of dictionary entries covered by this table.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.fps.len()
+    }
+
+    /// Returns whether the table contains zero entries.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fps.is_empty()
+    }
+
+    /// Returns the allocated element capacity of the backing vector.
+    #[inline]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.fps.capacity()
+    }
+
+    /// Returns the exact byte footprint charged to the governing pool.
+    #[inline]
+    #[must_use]
+    pub const fn charged_bytes(&self) -> usize {
+        self.charged_bytes
+    }
+}
+
+impl std::ops::Deref for FlatDictFp128Table {
+    type Target = [[u64; 2]];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.fps
+    }
+}
+
 /// Retained backing for one contiguous [`FlatDict`] or [`NullableFlatDict`]
 /// dictionary slice, either borrower-pinned in [`ImmutableFileCache`] or held
 /// uncached with an optional query-execution [`MemoryReservation`] on cache
@@ -696,6 +815,14 @@ impl RetainedFlatDict {
         }
     }
 
+    /// Returns `true` when this dictionary is cache-resident inside
+    /// [`ImmutableFileCache`] (either all-valid or nullable).
+    #[inline]
+    #[must_use]
+    pub const fn is_cached(&self) -> bool {
+        matches!(self, Self::Cached(_) | Self::CachedNullable(_))
+    }
+
     /// Returns the lazily cached per-entry 64-bit hash slice when this
     /// dictionary is cache-resident in [`ImmutableFileCache`], or `None` when
     /// uncached.
@@ -717,6 +844,52 @@ impl RetainedFlatDict {
         match self {
             Self::Cached(entry) => entry.entry_hashes_bytes(),
             Self::CachedNullable(entry) => entry.entry_hashes_bytes(),
+            Self::Uncached(_) | Self::UncachedNullable(_) => 0,
+        }
+    }
+
+    /// Returns the memory-governed per-entry keyed 128-bit fingerprint table
+    /// (`Arc<FlatDictFp128Table>`) for this dictionary.
+    ///
+    /// For [`Self::Cached`] and [`Self::CachedNullable`], the table is built
+    /// lazily once via single-flight coordination on the cache entry, admitted
+    /// against [`ImmutableFileCache`]'s unified byte ceiling (running CLOCK
+    /// eviction if needed) and [`OracleMetadataResources`], and reused across
+    /// queries until eviction or clear. For [`Self::Uncached`] and
+    /// [`Self::UncachedNullable`], the table is charged to `pool` and coupled
+    /// with its [`MemoryReservation`] inside the returned `Arc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving or
+    /// allocating the fingerprint buffer exceeds the cache ceiling or
+    /// governing pool, or [`DataFusionError::Execution`] if cancelled or
+    /// lock-poisoned.
+    pub fn entry_fp128(
+        &self,
+        pool: &Arc<dyn MemoryPool>,
+        cancellation: Option<&CancellationToken>,
+    ) -> DataFusionResult<Arc<FlatDictFp128Table>> {
+        match self {
+            Self::Cached(entry) => entry.entry_fp128(cancellation),
+            Self::CachedNullable(entry) => entry.entry_fp128(cancellation),
+            Self::Uncached(uncached) => {
+                build_uncached_flat_dict_fp128(&uncached.flat, pool, cancellation)
+            }
+            Self::UncachedNullable(uncached) => {
+                build_uncached_flat_dict_fp128(&uncached.dict.flat, pool, cancellation)
+            }
+        }
+    }
+
+    /// Returns the heap bytes currently retained by the cached `Fp128` table
+    /// (`0` when uncached or before first access).
+    #[inline]
+    #[must_use]
+    pub fn entry_fp128_bytes(&self) -> usize {
+        match self {
+            Self::Cached(entry) => entry.entry_fp128_bytes(),
+            Self::CachedNullable(entry) => entry.entry_fp128_bytes(),
             Self::Uncached(_) | Self::UncachedNullable(_) => 0,
         }
     }
@@ -1134,6 +1307,527 @@ struct FlatDictVarBinViews {
     nullable: OnceLock<VortexArrayRef>,
 }
 
+/// Computes the exact retained byte footprint of a `Vec<[u64; 2]>` holding
+/// `len` keyed 128-bit fingerprints (`len * 16 + size_of::<Vec<[u64; 2]>>()`).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on arithmetic overflow.
+fn fp128_table_bytes(len: usize) -> DataFusionResult<usize> {
+    len.checked_mul(size_of::<[u64; 2]>())
+        .and_then(|b| b.checked_add(size_of::<Vec<[u64; 2]>>()))
+        .ok_or_else(|| {
+            DataFusionError::Execution("dictionary fp128 buffer size overflow".to_owned())
+        })
+}
+
+/// Allocates and populates one exact-capacity `Vec<[u64; 2]>` of keyed
+/// 128-bit fingerprints over `flat` (zero 2× conversion copy peak), checking
+/// `cancellation` periodically.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `try_reserve_exact` fails
+/// or [`DataFusionError::Execution`] if `cancellation` fires mid-build.
+fn build_flat_dict_fp128_vec(
+    flat: &FlatDict,
+    cancellation: Option<&CancellationToken>,
+) -> DataFusionResult<Vec<[u64; 2]>> {
+    let len = flat.len();
+    let mut buf: Vec<[u64; 2]> = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        DataFusionError::ResourcesExhausted("failed to allocate dictionary fp128 buffer".to_owned())
+    })?;
+    #[cfg(test)]
+    FLAT_DICT_FP128_BUILD_COUNT.fetch_add(1, Ordering::Relaxed);
+    for idx in 0..len {
+        if idx.trailing_zeros() >= 12 && cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution(
+                "dictionary fp128 computation cancelled".to_owned(),
+            ));
+        }
+        let code = u32::try_from(idx).expect("FlatDict entry index fits in u32");
+        let bytes = flat.get_bytes(code).unwrap_or(&[]);
+        buf.push(crate::oracle::vortex_scan::fp128_bytes(bytes));
+    }
+    Ok(buf)
+}
+
+/// Reserves `fp128_table_bytes(flat.len())` on the query `pool` and builds an
+/// uncached [`FlatDictFp128Table`] whose [`MemoryReservation`] is owned inside
+/// the returned `Arc`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if reserving or allocating
+/// exceeds `pool`, or [`DataFusionError::Execution`] on overflow or cancellation.
+fn build_uncached_flat_dict_fp128(
+    flat: &FlatDict,
+    pool: &Arc<dyn MemoryPool>,
+    cancellation: Option<&CancellationToken>,
+) -> DataFusionResult<Arc<FlatDictFp128Table>> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(DataFusionError::Execution(
+            "dictionary fp128 computation cancelled".to_owned(),
+        ));
+    }
+    let fp_bytes = fp128_table_bytes(flat.len())?;
+    let fp_res = MemoryConsumer::new("VortexAggregateExec[dict_entry_fp128]").register(pool);
+    fp_res.try_grow(fp_bytes)?;
+    let fps = build_flat_dict_fp128_vec(flat, cancellation)?;
+    Ok(Arc::new(FlatDictFp128Table::from_query_pool(
+        fps, fp_bytes, fp_res,
+    )))
+}
+
+/// Shared handle allowing lazily-built secondary tables (such as `Fp128`) on a
+/// cached [`ChargedEntry`] to charge [`ImmutableFileCache`]'s unified byte
+/// ceiling, trigger CLOCK eviction when needed, and reserve from
+/// [`OracleMetadataResources`] without creating any `Arc` reference cycle.
+struct SecondaryCacheOwner {
+    /// Unified CLOCK cache state shared with [`ImmutableFileCache`].
+    state: Arc<RwLock<UnifiedCacheState>>,
+    /// Single shared byte budget across all entry classes.
+    budget_bytes: usize,
+    /// Shared Oracle memory pool issuer (strictly fallible `try_reserve_metadata`).
+    resources: Option<OracleMetadataResources>,
+    /// Per-class telemetry counters shared with [`ImmutableFileCache`].
+    stats: Arc<[CacheStats; CACHE_KIND_COUNT]>,
+    /// Optional test-only per-class capacity overrides shared with [`ImmutableFileCache`].
+    #[cfg(test)]
+    kind_cap_override_bytes: Arc<[std::sync::atomic::AtomicUsize; CACHE_KIND_COUNT]>,
+}
+
+impl std::fmt::Debug for SecondaryCacheOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecondaryCacheOwner")
+            .field("budget_bytes", &self.budget_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+/// RAII rollback guard for secondary bytes added to a resident cache entry
+/// before the secondary table finishes constructing.
+struct SecondaryBytesGuard<'a> {
+    /// Owning cache accounting handle.
+    owner: &'a SecondaryCacheOwner,
+    /// Resident entry key whose `retained_bytes` was incremented.
+    key: UnifiedCacheKey,
+    /// Unique monotonic identity of the resident entry that was charged.
+    entry_id: u64,
+    /// Bytes added to `resident_bytes` / `kind_resident_bytes` / `entry.retained_bytes`.
+    added_bytes: usize,
+    /// Whether the secondary table build succeeded and committed.
+    committed: bool,
+}
+
+impl SecondaryBytesGuard<'_> {
+    /// Marks the secondary byte addition permanently attached to the entry.
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SecondaryBytesGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed && self.added_bytes > 0 {
+            let mut state = self
+                .owner
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = state.entries.get_mut(&self.key)
+                && entry.entry_id == self.entry_id
+            {
+                let rollback = self.added_bytes.min(entry.retained_bytes);
+                entry.retained_bytes = entry.retained_bytes.saturating_sub(rollback);
+                state.resident_bytes = state.resident_bytes.saturating_sub(rollback);
+                let kind_idx = self.key.kind().index();
+                state.kind_resident_bytes[kind_idx] =
+                    state.kind_resident_bytes[kind_idx].saturating_sub(rollback);
+            }
+        }
+    }
+}
+
+impl SecondaryCacheOwner {
+    /// Evicts cold entries other than `skip_key` via the CLOCK hand until at
+    /// least `target_bytes` are reclaimed, dropping evicted values outside the
+    /// write lock.
+    fn evict_bytes_except(&self, skip_key: UnifiedCacheKey, target_bytes: usize) -> usize {
+        if target_bytes == 0 {
+            return 0;
+        }
+        let mut evicted_batch = Vec::new();
+        let mut freed = 0_usize;
+        {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while freed < target_bytes {
+                let Some((kind, bytes, value)) = state.pop_coldest_except(skip_key) else {
+                    break;
+                };
+                self.stats[kind.index()]
+                    .evictions
+                    .fetch_add(1, Ordering::Relaxed);
+                freed = freed.saturating_add(bytes);
+                evicted_batch.push(value);
+            }
+        }
+        drop(evicted_batch);
+        freed
+    }
+
+    /// Admits `secondary_bytes` for a secondary table attached to `key`:
+    /// enforces the unified `budget_bytes` (and any test per-kind override)
+    /// with CLOCK eviction, increments resident weight when `key` is still
+    /// resident, and acquires a [`MetadataReservation`] (retrying with CLOCK
+    /// eviction on pool pressure).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the cache ceiling or
+    /// metadata pool cannot cover `secondary_bytes`, leaving cache weight and
+    /// pool reservations unchanged.
+    fn admit_secondary_bytes(
+        &self,
+        key: UnifiedCacheKey,
+        entry_id: u64,
+        secondary_bytes: usize,
+    ) -> DataFusionResult<(Option<MetadataReservation>, SecondaryBytesGuard<'_>)> {
+        let kind = key.kind();
+        let kind_idx = kind.index();
+        #[cfg(test)]
+        let kind_override = {
+            let cap = self.kind_cap_override_bytes[kind_idx].load(Ordering::Acquire);
+            (cap != usize::MAX).then_some(cap)
+        };
+        #[cfg(test)]
+        let exceeds_kind = kind_override.is_some_and(|cap| cap == 0 || secondary_bytes > cap);
+        #[cfg(not(test))]
+        let exceeds_kind = false;
+
+        if self.budget_bytes == 0 || secondary_bytes > self.budget_bytes || exceeds_kind {
+            self.stats[kind_idx]
+                .refusals
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "dictionary fp128 cache ceiling refused ({secondary_bytes} bytes > {} budget)",
+                self.budget_bytes
+            )));
+        }
+
+        let mut evicted_batch = Vec::new();
+        let added_bytes = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let is_resident = state
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.entry_id == entry_id);
+            if is_resident {
+                #[cfg(test)]
+                if let Some(cap) = kind_override {
+                    while state.kind_resident_bytes[kind_idx]
+                        .saturating_add(state.kind_in_flight_bytes[kind_idx])
+                        .saturating_add(secondary_bytes)
+                        > cap
+                    {
+                        let Some((ev_kind, _, evicted)) =
+                            state.pop_coldest_of_kind_except(kind, key)
+                        else {
+                            break;
+                        };
+                        self.stats[ev_kind.index()]
+                            .evictions
+                            .fetch_add(1, Ordering::Relaxed);
+                        evicted_batch.push(evicted);
+                    }
+                }
+                while state
+                    .resident_bytes
+                    .saturating_add(state.in_flight_bytes)
+                    .saturating_add(secondary_bytes)
+                    > self.budget_bytes
+                {
+                    let Some((ev_kind, _, evicted)) = state.pop_coldest_except(key) else {
+                        break;
+                    };
+                    self.stats[ev_kind.index()]
+                        .evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                    evicted_batch.push(evicted);
+                }
+
+                let fits_total = state
+                    .resident_bytes
+                    .saturating_add(state.in_flight_bytes)
+                    .saturating_add(secondary_bytes)
+                    <= self.budget_bytes;
+                #[cfg(test)]
+                let fits_kind = kind_override.is_none_or(|cap| {
+                    state.kind_resident_bytes[kind_idx]
+                        .saturating_add(state.kind_in_flight_bytes[kind_idx])
+                        .saturating_add(secondary_bytes)
+                        <= cap
+                });
+                #[cfg(not(test))]
+                let fits_kind = true;
+
+                if !fits_total || !fits_kind {
+                    drop(state);
+                    drop(evicted_batch);
+                    self.stats[kind_idx]
+                        .refusals
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(DataFusionError::ResourcesExhausted(format!(
+                        "dictionary fp128 cache ceiling refused ({secondary_bytes} bytes)"
+                    )));
+                }
+                if let Some(entry) = state.entries.get_mut(&key)
+                    && entry.entry_id == entry_id
+                {
+                    entry.retained_bytes = entry.retained_bytes.saturating_add(secondary_bytes);
+                    state.resident_bytes = state.resident_bytes.saturating_add(secondary_bytes);
+                    state.kind_resident_bytes[kind_idx] =
+                        state.kind_resident_bytes[kind_idx].saturating_add(secondary_bytes);
+                    secondary_bytes
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        };
+        drop(evicted_batch);
+
+        let guard = SecondaryBytesGuard {
+            owner: self,
+            key,
+            entry_id,
+            added_bytes,
+            committed: false,
+        };
+
+        let reservation = if let Some(res) = &self.resources {
+            if let Ok(r) = res.try_reserve_metadata(secondary_bytes) {
+                Some(r)
+            } else {
+                let mut acquired = None;
+                for _ in 0..MAX_POOL_EVICTION_ROUNDS {
+                    let freed = self.evict_bytes_except(key, secondary_bytes);
+                    if freed == 0 {
+                        break;
+                    }
+                    if let Ok(r) = res.try_reserve_metadata(secondary_bytes) {
+                        acquired = Some(r);
+                        break;
+                    }
+                }
+                if let Some(r) = acquired {
+                    Some(r)
+                } else {
+                    self.stats[kind_idx]
+                        .refusals
+                        .fetch_add(1, Ordering::Relaxed);
+                    drop(guard);
+                    return Err(DataFusionError::ResourcesExhausted(format!(
+                        "dictionary fp128 metadata reservation refused ({secondary_bytes} bytes)"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        Ok((reservation, guard))
+    }
+}
+
+/// Mutable single-flight coordination state inside [`LazyFp128Slot`].
+#[derive(Default)]
+struct Fp128SlotState {
+    /// Populated cached `Fp128` table (which owns its own reservation inside
+    /// the `Arc`).
+    cached: Option<Arc<FlatDictFp128Table>>,
+    /// Active single-flight leader gate while the table is being built.
+    in_flight: Option<Arc<SingleFlightGate>>,
+}
+
+/// Drop guard clearing [`Fp128SlotState::in_flight`] and waking all waiting
+/// followers even if the leader errors, cancels, or panics.
+struct Fp128SlotFlightGuard<'a> {
+    /// Owning slot mutex.
+    state: &'a std::sync::Mutex<Fp128SlotState>,
+    /// Completion gate signalled on drop.
+    gate: Arc<SingleFlightGate>,
+}
+
+impl Drop for Fp128SlotFlightGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight = None;
+        }
+        self.gate.resolve(());
+    }
+}
+
+/// Lazily initialized, single-flight, memory-governed `Fp128` table slot owned
+/// by a [`ChargedEntryCore`].
+///
+/// Warm hits read [`Self::ready`] lock-free with a single `Arc::clone`; cold
+/// misses coalesce concurrent workers onto one leader without holding any lock
+/// across CPU hashing, admit exact bytes against [`ImmutableFileCache`]'s
+/// unified ceiling + CLOCK eviction and [`OracleMetadataResources`] before
+/// allocating, and couple the [`MetadataReservation`] directly inside the
+/// returned `Arc<FlatDictFp128Table>` so no caller can ever outlive its
+/// reservation.
+#[derive(Default)]
+struct LazyFp128Slot {
+    /// Lock-free warm-hit cache once populated.
+    ready: OnceLock<Arc<FlatDictFp128Table>>,
+    /// Single-flight leader state.
+    state: std::sync::Mutex<Fp128SlotState>,
+}
+
+impl std::fmt::Debug for LazyFp128Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazyFp128Slot")
+            .field("initialized", &self.ready.get().is_some())
+            .field("cached_bytes", &self.cached_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LazyFp128Slot {
+    /// Returns the cached [`FlatDictFp128Table`] for `flat`, building and
+    /// charging it once under single-flight coordination on first access.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if cache ceiling,
+    /// metadata reservation, or `try_reserve_exact` fails, or
+    /// [`DataFusionError::Execution`] if `cancellation` fires or the slot
+    /// mutex is poisoned.
+    fn get_or_init(
+        &self,
+        flat: &FlatDict,
+        cache_owner: Option<&Weak<SecondaryCacheOwner>>,
+        cache_key: Option<UnifiedCacheKey>,
+        entry_id: u64,
+        resources: Option<&OracleMetadataResources>,
+        cancellation: Option<&CancellationToken>,
+    ) -> DataFusionResult<Arc<FlatDictFp128Table>> {
+        if let Some(fps) = self.ready.get() {
+            return Ok(Arc::clone(fps));
+        }
+        loop {
+            /// Single-flight coordination role for lazy `Fp128` table
+            /// construction on one cache entry.
+            enum FlightRole {
+                /// Table is already initialized and ready for immediate reuse.
+                Hit(Arc<FlatDictFp128Table>),
+                /// Another thread is building the table; wait on its gate.
+                Wait(Arc<SingleFlightGate>),
+                /// This thread leads the build and resolves the gate on drop.
+                Lead(Arc<SingleFlightGate>),
+            }
+            let role = {
+                let mut guard = self.state.lock().map_err(|_| {
+                    DataFusionError::Execution("FlatDict Fp128 slot lock poisoned".to_owned())
+                })?;
+                if let Some(existing) = &guard.cached {
+                    FlightRole::Hit(Arc::clone(existing))
+                } else if let Some(existing_gate) = &guard.in_flight {
+                    FlightRole::Wait(Arc::clone(existing_gate))
+                } else {
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(DataFusionError::Execution(
+                            "dictionary fp128 computation cancelled".to_owned(),
+                        ));
+                    }
+                    let gate = Arc::new(SingleFlightGate::new());
+                    guard.in_flight = Some(Arc::clone(&gate));
+                    FlightRole::Lead(gate)
+                }
+            };
+            match role {
+                FlightRole::Hit(fps) => return Ok(fps),
+                FlightRole::Wait(gate) => {
+                    gate.wait(cancellation).map_err(|_| {
+                        DataFusionError::Execution(
+                            "dictionary fp128 computation cancelled".to_owned(),
+                        )
+                    })?;
+                }
+                FlightRole::Lead(gate) => {
+                    let _guard = Fp128SlotFlightGuard {
+                        state: &self.state,
+                        gate,
+                    };
+                    let fp_bytes = fp128_table_bytes(flat.len())?;
+                    let upgraded_owner = cache_owner.and_then(Weak::upgrade);
+                    let (reservation, secondary_guard) = if let (Some(owner), Some(key)) =
+                        (upgraded_owner.as_ref(), cache_key)
+                    {
+                        let (res, guard) = owner.admit_secondary_bytes(key, entry_id, fp_bytes)?;
+                        (res, Some(guard))
+                    } else {
+                        let res = match resources {
+                                Some(r) => Some(r.try_reserve_metadata(fp_bytes).map_err(
+                                    |err| {
+                                        DataFusionError::ResourcesExhausted(format!(
+                                            "dictionary fp128 metadata reservation refused ({fp_bytes} bytes): {err}"
+                                        ))
+                                    },
+                                )?),
+                                None => None,
+                            };
+                        (res, None)
+                    };
+                    let fps_vec = build_flat_dict_fp128_vec(flat, cancellation)?;
+                    let table = Arc::new(FlatDictFp128Table {
+                        fps: fps_vec,
+                        charged_bytes: fp_bytes,
+                        _reservation: match reservation {
+                            Some(res) => Fp128TableReservation::Metadata { _reservation: res },
+                            None => Fp128TableReservation::None,
+                        },
+                    });
+                    let mut guard = self.state.lock().map_err(|_| {
+                        DataFusionError::Execution("FlatDict Fp128 slot lock poisoned".to_owned())
+                    })?;
+                    if let Some(existing) = &guard.cached {
+                        return Ok(Arc::clone(existing));
+                    }
+                    let _ = self.ready.set(Arc::clone(&table));
+                    guard.cached = Some(Arc::clone(&table));
+                    if let Some(sec_guard) = secondary_guard {
+                        sec_guard.commit();
+                    }
+                    return Ok(table);
+                }
+            }
+        }
+    }
+
+    /// Returns the heap bytes currently retained by the initialized `Fp128`
+    /// table (`0` before first access).
+    #[inline]
+    #[must_use]
+    fn cached_bytes(&self) -> usize {
+        self.ready.get().map_or(0, |table| table.charged_bytes())
+    }
+}
+
 /// Immutable payload and borrower-held [`MetadataReservation`] shared between
 /// a [`ChargedEntry`] and any zero-copy cached views derived from it.
 #[derive(Debug)]
@@ -1144,9 +1838,23 @@ struct ChargedEntryCore<V> {
     retained_bytes: usize,
     /// Pool reservation released only when the final `Arc` drops.
     reservation: Option<MetadataReservation>,
+    /// Shared Oracle metadata-memory issuer fallback when `cache_owner` is dropped.
+    resources: Option<OracleMetadataResources>,
+    /// Weak reference back to the owning [`ImmutableFileCache`] accounting
+    /// handle so lazily-built secondary tables charge the cache ceiling and
+    /// trigger CLOCK eviction without forming a reference cycle.
+    cache_owner: Option<Weak<SecondaryCacheOwner>>,
+    /// Cache key of this entry in the owning [`ImmutableFileCache`].
+    cache_key: Option<UnifiedCacheKey>,
+    /// Unique monotonic identity of this cache entry instance.
+    entry_id: u64,
     /// Lazily computed per-entry 64-bit hashes for [`FlatDict`] entries,
     /// shared across all borrowers and zero-copy leaf views.
     entry_hashes: OnceLock<Box<[u64]>>,
+    /// Lazily computed, single-flight, memory-governed per-entry keyed 128-bit
+    /// fingerprint table for [`FlatDict`] and [`NullableFlatDict`] entries,
+    /// shared across queries until this entry is evicted or cleared.
+    entry_fp128: LazyFp128Slot,
 }
 
 /// Cached payload coupled with its borrower-held [`MetadataReservation`].
@@ -1168,15 +1876,29 @@ pub struct ChargedEntry<V> {
 }
 
 impl<V> ChargedEntry<V> {
-    /// Creates a new [`ChargedEntry`] owning `value` and its optional
-    /// [`MetadataReservation`].
-    fn new(value: V, retained_bytes: usize, reservation: Option<MetadataReservation>) -> Self {
+    /// Creates a new [`ChargedEntry`] owning `value`, its optional
+    /// [`MetadataReservation`], its optional [`OracleMetadataResources`]
+    /// issuer, and a weak handle to its owning cache for secondary table
+    /// accounting.
+    fn new(
+        value: V,
+        retained_bytes: usize,
+        reservation: Option<MetadataReservation>,
+        resources: Option<OracleMetadataResources>,
+        cache_owner: Option<Weak<SecondaryCacheOwner>>,
+        cache_key: Option<UnifiedCacheKey>,
+    ) -> Self {
         Self {
             core: Arc::new(ChargedEntryCore {
                 value,
                 retained_bytes,
                 reservation,
+                resources,
+                cache_owner,
+                cache_key,
+                entry_id: NEXT_CACHE_ENTRY_ID.fetch_add(1, Ordering::Relaxed),
                 entry_hashes: OnceLock::new(),
+                entry_fp128: LazyFp128Slot::default(),
             }),
             flat_dict_views: FlatDictVarBinViews::default(),
         }
@@ -1192,6 +1914,12 @@ impl<V> ChargedEntry<V> {
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
         self.core.retained_bytes
+    }
+
+    /// Returns the unique monotonic identity of this cache entry instance.
+    #[must_use]
+    fn entry_id(&self) -> u64 {
+        self.core.entry_id
     }
 
     /// Returns whether this entry holds an active pool reservation.
@@ -1223,6 +1951,41 @@ impl ChargedEntry<FlatDict> {
             .get()
             .map_or(0, |h| h.len().saturating_mul(size_of::<u64>()))
     }
+
+    /// Returns the lazily cached, single-flight, memory-governed per-entry
+    /// keyed 128-bit fingerprint table (`Arc<FlatDictFp128Table>`) for this
+    /// [`FlatDict`], charging [`ImmutableFileCache`] (unified ceiling + CLOCK
+    /// eviction) and [`OracleMetadataResources`] once on first access and
+    /// reusing the table across queries until eviction or clear.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if cache ceiling,
+    /// metadata reservation, or `try_reserve_exact` fails, or
+    /// [`DataFusionError::Execution`] if `cancellation` fires or the slot lock
+    /// is poisoned.
+    #[inline]
+    pub fn entry_fp128(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> DataFusionResult<Arc<FlatDictFp128Table>> {
+        self.core.entry_fp128.get_or_init(
+            &self.core.value,
+            self.core.cache_owner.as_ref(),
+            self.core.cache_key,
+            self.core.entry_id,
+            self.core.resources.as_ref(),
+            cancellation,
+        )
+    }
+
+    /// Returns the heap bytes currently retained by the initialized
+    /// [`Self::entry_fp128`] table (`0` before first access).
+    #[inline]
+    #[must_use]
+    pub fn entry_fp128_bytes(&self) -> usize {
+        self.core.entry_fp128.cached_bytes()
+    }
 }
 
 impl ChargedEntry<NullableFlatDict> {
@@ -1247,6 +2010,41 @@ impl ChargedEntry<NullableFlatDict> {
             .entry_hashes
             .get()
             .map_or(0, |h| h.len().saturating_mul(size_of::<u64>()))
+    }
+
+    /// Returns the lazily cached, single-flight, memory-governed per-entry
+    /// keyed 128-bit fingerprint table (`Arc<FlatDictFp128Table>`) for this
+    /// [`NullableFlatDict`], charging [`ImmutableFileCache`] (unified ceiling
+    /// and CLOCK eviction) and [`OracleMetadataResources`] once on first access
+    /// and reusing the table across queries until eviction or clear.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if cache ceiling,
+    /// metadata reservation, or `try_reserve_exact` fails, or
+    /// [`DataFusionError::Execution`] if `cancellation` fires or the slot lock
+    /// is poisoned.
+    #[inline]
+    pub fn entry_fp128(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> DataFusionResult<Arc<FlatDictFp128Table>> {
+        self.core.entry_fp128.get_or_init(
+            &self.core.value.flat,
+            self.core.cache_owner.as_ref(),
+            self.core.cache_key,
+            self.core.entry_id,
+            self.core.resources.as_ref(),
+            cancellation,
+        )
+    }
+
+    /// Returns the heap bytes currently retained by the initialized
+    /// [`Self::entry_fp128`] table (`0` before first access).
+    #[inline]
+    #[must_use]
+    pub fn entry_fp128_bytes(&self) -> usize {
+        self.core.entry_fp128.cached_bytes()
     }
 }
 
@@ -1715,6 +2513,8 @@ impl Drop for InFlightGuard<'_> {
 struct UnifiedResidentEntry {
     /// Typed `Arc<ChargedEntry<T>>` payload.
     value: UnifiedCacheValue,
+    /// Unique monotonic identity of the resident [`ChargedEntryCore`] instance.
+    entry_id: u64,
     /// Exact retained byte charge accounted in `resident_bytes`.
     retained_bytes: usize,
     /// CLOCK second-chance reference bit set atomically on shared-read hits.
@@ -1805,6 +2605,86 @@ impl UnifiedCacheState {
         self.remove_at_ring_index(0)
     }
 
+    /// Evicts one cold entry other than `skip_key` via the CLOCK second-chance
+    /// sweep so secondary table admission never evicts the entry being grown.
+    fn pop_coldest_except(
+        &mut self,
+        skip_key: UnifiedCacheKey,
+    ) -> Option<(CacheKind, usize, UnifiedCacheValue)> {
+        let len = self.ring.len();
+        if len == 0 {
+            return None;
+        }
+        for _ in 0..len.saturating_mul(2) {
+            if self.clock_hand >= self.ring.len() {
+                self.clock_hand = 0;
+            }
+            let key = self.ring[self.clock_hand];
+            if key == skip_key {
+                self.clock_hand += 1;
+                if self.clock_hand >= self.ring.len() {
+                    self.clock_hand = 0;
+                }
+                continue;
+            }
+            let was_referenced = self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.referenced.swap(false, Ordering::Relaxed));
+            if was_referenced {
+                self.clock_hand += 1;
+                if self.clock_hand >= self.ring.len() {
+                    self.clock_hand = 0;
+                }
+            } else {
+                let victim_idx = self.clock_hand;
+                return self.remove_at_ring_index(victim_idx);
+            }
+        }
+        None
+    }
+
+    /// Test-only helper evicting one cold entry of `target_kind` other than
+    /// `skip_key`.
+    #[cfg(test)]
+    fn pop_coldest_of_kind_except(
+        &mut self,
+        target_kind: CacheKind,
+        skip_key: UnifiedCacheKey,
+    ) -> Option<(CacheKind, usize, UnifiedCacheValue)> {
+        let len = self.ring.len();
+        if len == 0 {
+            return None;
+        }
+        for _ in 0..len.saturating_mul(2) {
+            if self.clock_hand >= self.ring.len() {
+                self.clock_hand = 0;
+            }
+            let key = self.ring[self.clock_hand];
+            if key.kind() != target_kind || key == skip_key {
+                self.clock_hand += 1;
+                if self.clock_hand >= self.ring.len() {
+                    self.clock_hand = 0;
+                }
+                continue;
+            }
+            let was_referenced = self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.referenced.swap(false, Ordering::Relaxed));
+            if was_referenced {
+                self.clock_hand += 1;
+                if self.clock_hand >= self.ring.len() {
+                    self.clock_hand = 0;
+                }
+            } else {
+                let victim_idx = self.clock_hand;
+                return self.remove_at_ring_index(victim_idx);
+            }
+        }
+        None
+    }
+
     /// Test-only helper evicting one cold entry belonging to `target_kind`
     /// when a per-kind test cap override is active.
     #[cfg(test)]
@@ -1852,12 +2732,14 @@ impl UnifiedCacheState {
         &mut self,
         key: UnifiedCacheKey,
         value: UnifiedCacheValue,
+        entry_id: u64,
         retained_bytes: usize,
     ) -> Option<UnifiedCacheValue> {
         let kind_idx = key.kind().index();
         if let Some(existing) = self.entries.get_mut(&key) {
             let old_bytes = existing.retained_bytes;
             let old_value = std::mem::replace(&mut existing.value, value);
+            existing.entry_id = entry_id;
             existing.retained_bytes = retained_bytes;
             existing.referenced.store(true, Ordering::Relaxed);
             self.resident_bytes = self
@@ -1875,6 +2757,7 @@ impl UnifiedCacheState {
                 key,
                 UnifiedResidentEntry {
                     value,
+                    entry_id,
                     retained_bytes,
                     referenced: AtomicBool::new(true),
                     ring_index,
@@ -2036,13 +2919,16 @@ enum ReserveOutcome {
 /// 5. Per-file granule condition masks ([`ConditionEntry`])
 pub struct ImmutableFileCache {
     /// Unified CLOCK cache state (`RwLock` allows concurrent lock-free warm hits).
-    state: RwLock<UnifiedCacheState>,
+    state: Arc<RwLock<UnifiedCacheState>>,
     /// Single shared byte budget across all five entry classes.
     budget_bytes: usize,
     /// Shared Oracle memory pool issuer (strictly fallible `try_reserve_metadata`).
     resources: Option<OracleMetadataResources>,
     /// Per-class telemetry counters (`[segments, indexes, flat_dicts, filters, conditions]`).
-    stats: [CacheStats; CACHE_KIND_COUNT],
+    stats: Arc<[CacheStats; CACHE_KIND_COUNT]>,
+    /// Shared accounting handle referenced weakly by cached entries for
+    /// secondary table admission (e.g. lazy `Fp128` tables).
+    secondary_owner: Arc<SecondaryCacheOwner>,
     /// Atomic counters tracking hot-path dictionary build, fallback, and prefix-scan activity.
     dict_hot_path_stats: DictHotPathStats,
     /// Optional test-only per-class pause hooks for deterministic single-flight tests.
@@ -2050,7 +2936,7 @@ pub struct ImmutableFileCache {
     flight_pause: [Mutex<Option<Arc<TestFlightPause>>>; CACHE_KIND_COUNT],
     /// Optional test-only per-class capacity overrides (`usize::MAX` means inactive).
     #[cfg(test)]
-    kind_cap_override_bytes: [std::sync::atomic::AtomicUsize; CACHE_KIND_COUNT],
+    kind_cap_override_bytes: Arc<[std::sync::atomic::AtomicUsize; CACHE_KIND_COUNT]>,
 }
 
 impl std::fmt::Debug for ImmutableFileCache {
@@ -2068,18 +2954,31 @@ impl ImmutableFileCache {
     /// issuer.
     #[must_use]
     pub fn new(budget_bytes: usize, resources: Option<OracleMetadataResources>) -> Self {
+        let state = Arc::new(RwLock::new(UnifiedCacheState::default()));
+        let stats = Arc::new(std::array::from_fn(|_| CacheStats::default()));
+        #[cfg(test)]
+        let kind_cap_override_bytes = Arc::new(std::array::from_fn(|_| {
+            std::sync::atomic::AtomicUsize::new(usize::MAX)
+        }));
+        let secondary_owner = Arc::new(SecondaryCacheOwner {
+            state: Arc::clone(&state),
+            budget_bytes,
+            resources: resources.clone(),
+            stats: Arc::clone(&stats),
+            #[cfg(test)]
+            kind_cap_override_bytes: Arc::clone(&kind_cap_override_bytes),
+        });
         Self {
-            state: RwLock::new(UnifiedCacheState::default()),
+            state,
             budget_bytes,
             resources,
-            stats: std::array::from_fn(|_| CacheStats::default()),
+            stats,
+            secondary_owner,
             dict_hot_path_stats: DictHotPathStats::default(),
             #[cfg(test)]
             flight_pause: std::array::from_fn(|_| Mutex::new(None)),
             #[cfg(test)]
-            kind_cap_override_bytes: std::array::from_fn(|_| {
-                std::sync::atomic::AtomicUsize::new(usize::MAX)
-            }),
+            kind_cap_override_bytes,
         }
     }
 
@@ -2315,7 +3214,14 @@ impl ImmutableFileCache {
         }
 
         let mut evicted_batch = Vec::new();
-        let entry = Arc::new(ChargedEntry::new(value, actual_bytes, reservation));
+        let entry = Arc::new(ChargedEntry::new(
+            value,
+            actual_bytes,
+            reservation,
+            self.resources.clone(),
+            Some(Arc::downgrade(&self.secondary_owner)),
+            Some(key),
+        ));
         let unified_value = V::into_unified_value(Arc::clone(&entry));
         let admitted = {
             let mut state = self
@@ -2386,7 +3292,8 @@ impl ImmutableFileCache {
             let fits_kind = true;
 
             if fits_total && fits_kind {
-                if let Some(replaced) = state.insert_entry(key, unified_value.clone(), actual_bytes)
+                if let Some(replaced) =
+                    state.insert_entry(key, unified_value.clone(), entry.entry_id(), actual_bytes)
                 {
                     self.stats[kind_idx]
                         .evictions

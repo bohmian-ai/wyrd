@@ -255,6 +255,9 @@ impl BifrostStorage {
         if let Some(cache) = &self.immutable_file_cache {
             cache.clear();
         }
+        if let Some(resources) = &self.metadata_resources {
+            resources.decode_depot().clear();
+        }
     }
 
     /// Returns the validated policy this owner applies.

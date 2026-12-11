@@ -982,6 +982,66 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
     }
 }
 
+impl DistinctSwwcStage<(), ArenaStr> {
+    /// Deduplicates a global byte value `(slice, val_hash)` against both the
+    /// consecutive-run register (`staged_last`) and `stream.dedup_front` BEFORE
+    /// copying bytes into `arena`, verifying exact byte equality on every hash
+    /// match so forced hash collisions never alias.
+    ///
+    /// Only on a miss (or when `dedup_front` is uninitialized / in adaptive
+    /// bypass) are the bytes pre-admitted and copied once into `arena`, then
+    /// staged into the SWWC buffer via [`Self::try_push_skip_last`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if arena growth, lazy
+    /// `LocalDedupFront` allocation, or rolling a new 8,192-pair block exceeds
+    /// the query memory pool.
+    ///
+    /// # Panics
+    ///
+    /// Never panics because `LOCAL_DEDUP_DIRECT_SLOTS - 1` fits in `usize`.
+    #[inline]
+    fn try_push_global_bytes(
+        &mut self,
+        slice: &[u8],
+        val_hash: u64,
+        arena: &mut ByteArena,
+        stream: &mut DistinctWorkerStream<(), ArenaStr>,
+        budget: &mut IngestBudget<'_>,
+    ) -> DataFusionResult<()> {
+        if let Some(((), lv)) = self.staged_last
+            && lv.hash == val_hash
+            && arena.as_bytes(lv) == slice
+        {
+            return Ok(());
+        }
+        let ph = combine_pair_hash(0, val_hash);
+        let nz_hash = if ph == 0 { 1 } else { ph };
+        if stream.dedup_front.bypass_remaining == 0 && !stream.dedup_front.slots.is_empty() {
+            let slot_idx = usize::try_from(nz_hash & ((LOCAL_DEDUP_DIRECT_SLOTS - 1) as u64))
+                .expect("direct dedup slot index fits in usize");
+            let slot = &stream.dedup_front.slots[slot_idx];
+            if slot.hash == nz_hash
+                && slot.val.hash == val_hash
+                && arena.as_bytes(slot.val) == slice
+            {
+                stream.dedup_front.miss_streak = 0;
+                #[cfg(test)]
+                {
+                    stream.dedup_front.hits = stream.dedup_front.hits.saturating_add(1);
+                }
+                self.staged_last = Some(((), slot.val));
+                return Ok(());
+            }
+        }
+        let interned = try_intern_bytes_with_hash(arena, slice, val_hash, budget)?;
+        self.try_push_skip_last(((), 0), (interned, val_hash), arena, stream, budget)?;
+        self.staged_last = Some(((), interned));
+        Ok(())
+    }
+}
+
 /// One worker's isolated `COUNT(DISTINCT)` stream for a single distinct
 /// aggregate and concrete value type `V`, using a bounded L2-resident
 /// [`LocalDedupFront`] ahead of fixed-capacity 8,192-entry radix blocks.
@@ -4982,16 +5042,16 @@ impl FusedDistinctAggregator {
                         "dictionary code {code} out of bounds for flat dict len={flat_len}"
                     ))
                 })?;
-                let interned = if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied()) {
-                    try_intern_bytes_with_hash(&mut self.arena, bytes, h, &mut budget)?
+                let val_hash = if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied()) {
+                    h
                 } else {
                     batch_hashes = batch_hashes.saturating_add(1);
-                    try_intern_bytes(&mut self.arena, bytes, &self.hasher, &mut budget)?
+                    self.hasher.hash_bytes(bytes)
                 };
-                stage.try_push(
-                    ((), 0),
-                    (interned, interned.hash),
-                    &self.arena,
+                stage.try_push_global_bytes(
+                    bytes,
+                    val_hash,
+                    &mut self.arena,
                     stream,
                     &mut budget,
                 )?;
@@ -5023,8 +5083,11 @@ impl FusedDistinctAggregator {
     ///
     /// Used when a full-dictionary slice is not backed by a cached
     /// [`RetainedFlatDict`] (for example, an uncompressed `VarBinView` or a
-    /// dictionary containing nullable value entries). Any entry with
-    /// `!validity.value(idx)` is skipped so SQL `COUNT(DISTINCT)` excludes
+    /// dictionary containing nullable value entries). Reuses precomputed
+    /// canonical `entry_hashes` when provided, accesses string bytes zero-copy
+    /// through `views` + `data_buffers`, probes the consecutive-run register
+    /// and local dedup front before copying bytes into `self.arena`, and skips
+    /// any entry with `!validity.value(idx)` so SQL `COUNT(DISTINCT)` excludes
     /// `NULL`s identically to row-by-row scanning.
     ///
     /// # Errors
@@ -5037,6 +5100,8 @@ impl FusedDistinctAggregator {
         d_idx: usize,
         values: &vortex::array::arrays::VarBinViewArray,
         validity: &vortex::mask::Mask,
+        entry_hashes: Option<&[u64]>,
+        precomputed_hashes: usize,
         num_rows: usize,
     ) -> DataFusionResult<()> {
         if num_rows == 0 {
@@ -5057,28 +5122,44 @@ impl FusedDistinctAggregator {
             let mut budget = IngestBudget::new(&mut self.ingest_reservation, initial_bytes);
             let mut stage = DistinctSwwcStage::from_stream(stream);
             let all_valid = matches!(validity, vortex::mask::Mask::AllTrue(_));
+            let views = values.views();
+            let buffers: Vec<&[u8]> = (0..values.data_buffers().len())
+                .map(|idx| values.buffer(idx).as_slice())
+                .collect();
             let mut batch_hashes = 0usize;
-            for idx in 0..values.len() {
+            for (idx, view) in views.iter().enumerate() {
                 if !all_valid && !validity.value(idx) {
                     continue;
                 }
-                let bytes = values.bytes_at(idx);
-                let interned =
-                    try_intern_bytes(&mut self.arena, bytes.as_slice(), &self.hasher, &mut budget)?;
-                batch_hashes = batch_hashes.saturating_add(1);
-                stage.try_push(
-                    ((), 0),
-                    (interned, interned.hash),
-                    &self.arena,
+                let slice: &[u8] = if view.is_inlined() {
+                    view.as_inlined().value()
+                } else {
+                    let vref = view.as_view();
+                    &buffers[vref.buffer_index as usize][vref.as_range()]
+                };
+                let val_hash = if let Some(h) = entry_hashes.and_then(|hs| hs.get(idx).copied()) {
+                    h
+                } else {
+                    batch_hashes = batch_hashes.saturating_add(1);
+                    self.hasher.hash_bytes(slice)
+                };
+                stage.try_push_global_bytes(
+                    slice,
+                    val_hash,
+                    &mut self.arena,
                     stream,
                     &mut budget,
                 )?;
             }
-            self.hashes_computed = self.hashes_computed.saturating_add(batch_hashes);
+            self.hashes_computed = self
+                .hashes_computed
+                .saturating_add(precomputed_hashes.saturating_add(batch_hashes));
             self.distinct_dict_caches[d_idx].dict_binds = self.distinct_dict_caches[d_idx]
                 .dict_binds
                 .saturating_add(1);
             stage.try_flush(stream, &mut budget)?;
+        } else if precomputed_hashes > 0 {
+            self.hashes_computed = self.hashes_computed.saturating_add(precomputed_hashes);
         }
 
         self.consumed_rows = self.consumed_rows.saturating_add(num_rows);
@@ -14481,6 +14562,119 @@ mod tests {
         let out = agg.finish_final().expect("finish");
         assert_eq!(out.num_rows(), 16);
         drop(out);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies [`FusedDistinctAggregator::ingest_global_full_varbinview`] with
+    /// precomputed `entry_hashes`:
+    /// 1. Warm reuse (`precomputed_hashes == 0`) computes zero inline hashes
+    ///    while preserving exact `NULL` exclusion;
+    /// 2. Duplicate entries across slices hit `dedup_front` BEFORE copying bytes
+    ///    into `self.arena` (zero arena growth on repeated slices);
+    /// 3. Forced hash collisions (distinct strings assigned the exact same
+    ///    precomputed `u64` hash) verify exact byte equality so both survive
+    ///    into the final `COUNT(DISTINCT)`.
+    #[test]
+    fn ingest_global_full_varbinview_precomputed_hashes_nulls_dedup_and_collisions() {
+        use datafusion::common::hash_utils::LocalByteHasher;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::mask::Mask;
+
+        let spec = FusedDistinctSpec {
+            group_col: None,
+            distincts: vec![DistinctColSpec {
+                col_idx: 0,
+                val_kind: DistinctValKind::Bytes,
+                data_type: DataType::Utf8,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let mut agg = FusedDistinctAggregator::new(spec.clone(), Arc::clone(&pool), None);
+
+        // Slice 1: mix of inlined (<12B), out-of-line (>12B), and NULL entries.
+        let slice_vals = VarBinViewArray::from_iter_nullable_str([
+            Some("alpha"),
+            None,
+            Some("longer-search-phrase-number-one"),
+            Some("beta"),
+            None,
+            Some("longer-search-phrase-number-two"),
+        ]);
+        let validity = Mask::from_iter([true, false, true, true, false, true]);
+        let hasher =
+            LocalByteHasher::with_seed(crate::oracle::fused::keys::strings::BYTE_HASHER_SEED);
+        let precomputed: Vec<u64> = (0..slice_vals.len())
+            .map(|i| hasher.hash_bytes(slice_vals.bytes_at(i).as_slice()))
+            .collect();
+
+        // Warm ingestion: precomputed hashes reused -> 0 hashes computed.
+        agg.ingest_global_full_varbinview(0, &slice_vals, &validity, Some(&precomputed), 0, 1_000)
+            .expect("first slice ingest");
+        assert_eq!(agg.hashes_computed(), 0);
+        let arena_after_first = agg.arena.allocated_bytes();
+
+        // Second identical slice: every non-null entry hits dedup_front BEFORE
+        // copying into self.arena -> arena bytes must not grow at all!
+        agg.ingest_global_full_varbinview(0, &slice_vals, &validity, Some(&precomputed), 0, 1_000)
+            .expect("second identical slice ingest");
+        assert_eq!(agg.hashes_computed(), 0);
+        assert_eq!(
+            agg.arena.allocated_bytes(),
+            arena_after_first,
+            "cross-slice duplicates hitting dedup_front must not copy bytes into arena"
+        );
+        assert!(
+            agg.total_dedup_front_hits() >= 3,
+            "expected dedup_front hits on repeated slice, got {}",
+            agg.total_dedup_front_hits()
+        );
+
+        let out = agg.finish_final().expect("finish");
+        assert_eq!(
+            out.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64")
+                .value(0),
+            4,
+            "4 distinct non-null strings must be counted, excluding NULLs"
+        );
+        drop(out);
+        assert_eq!(pool.reserved(), 0);
+
+        // Forced hash collision: 3 distinct strings all assigned the exact same u64 hash!
+        let mut coll_agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
+        let colliding = VarBinViewArray::from_iter_str([
+            "collision-alpha-payload-1",
+            "collision-beta-payload-2",
+            "collision-alpha-payload-1",
+            "collision-gamma-payload-3",
+        ]);
+        let forced_same_hash = [0xDEAD_BEEF_CAFE_BABEu64; 4];
+        coll_agg
+            .ingest_global_full_varbinview(
+                0,
+                &colliding,
+                &Mask::AllTrue(4),
+                Some(&forced_same_hash),
+                0,
+                400,
+            )
+            .expect("colliding slice ingest");
+        let coll_out = coll_agg.finish_final().expect("finish collision");
+        assert_eq!(
+            coll_out
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64")
+                .value(0),
+            3,
+            "forced hash collisions must verify byte equality and preserve all 3 distinct strings"
+        );
+        drop(coll_out);
         assert_eq!(pool.reserved(), 0);
     }
 }

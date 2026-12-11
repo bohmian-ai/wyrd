@@ -230,6 +230,17 @@ fn is_high_cardinality_fixed_type(dt: &DataType) -> bool {
     )
 }
 
+/// Returns `true` when `dt` is a 64-bit fixed-width integer or timestamp key
+/// whose large domain supports high singleton elimination on all-fixed-width
+/// grouped Top-K shapes with scalar riders (such as `(WatchID, ClientIP)`).
+#[inline]
+fn is_64bit_high_cardinality_fixed_type(dt: &DataType) -> bool {
+    matches!(
+        logical_key_type(dt),
+        DataType::Int64 | DataType::UInt64 | DataType::Date64 | DataType::Timestamp(_, _)
+    )
+}
+
 /// Returns the fixed-width bit size of a non-variable-length key type (used to
 /// detect shapes already handled by single-pass `FixedPlusStr` in
 /// `VortexAggregateExec`).
@@ -316,6 +327,10 @@ pub(crate) struct TwoPassCostInput<'a> {
     pub(crate) has_filter: bool,
     /// Optional memory budget / grant in bytes, when known at plan time.
     pub(crate) memory_budget_bytes: Option<usize>,
+    /// Number of distinct non-`COUNT(*)` rider columns deferred to Pass 2.
+    pub(crate) rider_col_count: usize,
+    /// Estimated per-row read/decode/accumulate work weight of deferred riders.
+    pub(crate) rider_work_weight: u128,
 }
 
 /// Evaluates whether two-pass grouped Top-K can eliminate enough composite
@@ -365,17 +380,22 @@ pub(crate) fn select_profitable_scalar_key_with_cost(
         }
     }
 
-    // All fixed-width keys (e.g., Q40, Q41): packed fixed-key single-pass
-    // aggregation is strictly cheaper than scanning twice.
-    if varlen_count == 0 {
+    // All fixed-width keys without riders (e.g., Q40, Q41): packed fixed-key
+    // single-pass aggregation is strictly cheaper than scanning twice.
+    if varlen_count == 0 && input.rider_col_count == 0 {
         return Err(TwoPassDeclineReason::UnprofitableShape);
     }
 
     // Single variable-length key + fixed-width key(s) fitting in `FixedPlusStr`
-    // (<= 128 bits, e.g., Q14, Q16): single-pass `VortexAggregateExec` handles
-    // empty strings and dictionaries in one pass without a second scan and
-    // avoids unbounded Pass-1 64-bit key accumulation on high-cardinality scans.
-    if varlen_count == 1 && all_non_varlen_fit_fixed && fixed_bits <= 128 {
+    // without riders (<= 128 bits, e.g., Q14, Q16): single-pass
+    // `VortexAggregateExec` handles empty strings and dictionaries in one pass
+    // without a second scan and avoids unbounded Pass-1 64-bit key accumulation
+    // on high-cardinality scans.
+    if varlen_count == 1
+        && all_non_varlen_fit_fixed
+        && fixed_bits <= 128
+        && input.rider_col_count == 0
+    {
         return Err(TwoPassDeclineReason::UnprofitableShape);
     }
 
@@ -396,7 +416,11 @@ pub(crate) fn select_profitable_scalar_key_with_cost(
     // Per-column cost model: evaluate whether choosing `pos` as the Pass-1
     // scalar key yields lower total scan+hash+decode cost than single-pass
     // aggregation and fits the known memory budget.
-    let total_width_cost: u128 = columns.iter().map(column_work_weight).sum();
+    let total_width_cost: u128 = columns
+        .iter()
+        .map(column_work_weight)
+        .sum::<u128>()
+        .saturating_add(input.rider_work_weight);
 
     let evaluate_candidate = |pos: usize| -> Option<u128> {
         let col = columns.get(pos)?;
@@ -405,7 +429,9 @@ pub(crate) fn select_profitable_scalar_key_with_cost(
         }
         let is_varlen = is_varlen_key_type(&col.data_type);
         let other_varlen = varlen_count.saturating_sub(usize::from(is_varlen));
-        if other_varlen == 0 {
+        if other_varlen == 0
+            && (input.rider_col_count == 0 || !is_64bit_high_cardinality_fixed_type(&col.data_type))
+        {
             return None;
         }
 
@@ -586,6 +612,8 @@ pub(crate) fn select_profitable_scalar_key(
         estimated_rows: None,
         has_filter: false,
         memory_budget_bytes: None,
+        rider_col_count: 0,
+        rider_work_weight: 0,
     })
 }
 
@@ -1825,6 +1853,8 @@ mod tests {
                 estimated_rows: Some(100_000),
                 has_filter: false,
                 memory_budget_bytes: Some(64 * 1024 * 1024),
+                rider_col_count: 0,
+                rider_work_weight: 0,
             }),
             Ok(0)
         );
@@ -1841,6 +1871,8 @@ mod tests {
                 estimated_rows: Some(100_000),
                 has_filter: false,
                 memory_budget_bytes: Some(64 * 1024 * 1024),
+                rider_col_count: 0,
+                rider_work_weight: 0,
             }),
             Err(TwoPassDeclineReason::UnprofitableShape)
         );
@@ -1856,6 +1888,8 @@ mod tests {
                 estimated_rows: Some(100_000),
                 has_filter: false,
                 memory_budget_bytes: Some(64 * 1024 * 1024),
+                rider_col_count: 0,
+                rider_work_weight: 0,
             }),
             Err(TwoPassDeclineReason::UnprofitableShape)
         );
@@ -1869,6 +1903,8 @@ mod tests {
                 estimated_rows: Some(100_000),
                 has_filter: false,
                 memory_budget_bytes: Some(64 * 1024 * 1024),
+                rider_col_count: 0,
+                rider_work_weight: 0,
             }),
             Err(TwoPassDeclineReason::UnprofitableShape)
         );
@@ -1887,6 +1923,8 @@ mod tests {
                 estimated_rows: None,
                 has_filter: false,
                 memory_budget_bytes: None,
+                rider_col_count: 0,
+                rider_work_weight: 0,
             }),
             Err(TwoPassDeclineReason::UnprofitableShape)
         );
@@ -1900,6 +1938,8 @@ mod tests {
                 estimated_rows: Some(100_000),
                 has_filter: false,
                 memory_budget_bytes: Some(64 * 1024),
+                rider_col_count: 0,
+                rider_work_weight: 0,
             }),
             Err(TwoPassDeclineReason::UnprofitableShape)
         );
@@ -1924,6 +1964,8 @@ mod tests {
                 estimated_rows: Some(100_000_000),
                 has_filter: false,
                 memory_budget_bytes: None,
+                rider_col_count: 0,
+                rider_work_weight: 0,
             }),
             Err(TwoPassDeclineReason::UnprofitableShape)
         );
@@ -1936,6 +1978,8 @@ mod tests {
                 estimated_rows: Some(500),
                 has_filter: false,
                 memory_budget_bytes: None,
+                rider_col_count: 0,
+                rider_work_weight: 0,
             }),
             Err(TwoPassDeclineReason::UnprofitableShape)
         );
@@ -1957,6 +2001,8 @@ mod tests {
                 estimated_rows: Some(100_000),
                 has_filter: false,
                 memory_budget_bytes: Some(64 * 1024 * 1024),
+                rider_col_count: 0,
+                rider_work_weight: 0,
             }),
             Err(TwoPassDeclineReason::UnprofitableShape)
         );
@@ -1973,6 +2019,8 @@ mod tests {
                 estimated_rows: Some(100_000_000),
                 has_filter: true,
                 memory_budget_bytes: None,
+                rider_col_count: 0,
+                rider_work_weight: 0,
             }),
             Err(TwoPassDeclineReason::UnprofitableShape)
         );

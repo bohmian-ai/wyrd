@@ -4543,12 +4543,270 @@ struct CompactHashBucket {
     /// Distinct-source counter (`0` = empty, `1` = single exact source stored
     /// inline, `>= 2` = multiple sources requiring exact-equality collection
     /// only if selected as a Top-K candidate).
-    contrib_count: u32,
+    contrib_count: u16,
+    /// Index of this bucket inside [`TopKInsertTracker::candidates`], or
+    /// [`TOP_K_UNTRACKED`] when not currently tracked.
+    top_k_slot: u16,
 }
 
 const _: () = {
     assert!(size_of::<CompactHashBucket>() == 32);
 };
+
+/// Sentinel [`CompactHashBucket::top_k_slot`] indicating the bucket is not
+/// currently present in [`TopKInsertTracker::candidates`].
+const TOP_K_UNTRACKED: u16 = u16::MAX;
+
+/// Maximum Top-K `limit` (`LIMIT + OFFSET`) for which
+/// [`CompactHashBucketTable`] maintains an inline insertion-time candidate set.
+///
+/// Larger limits fall back seamlessly to the terminal heap scan in
+/// [`CompactHashBucketTable::resolve_exact_top_k`] so insertion overhead and
+/// per-partition tracker memory stay strictly bounded (`<= 6 KiB`).
+const MAX_INSERTION_TOP_K: usize = 256;
+
+/// One tracked candidate bucket inside [`TopKInsertTracker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TopKCandidate {
+    /// Current exact `total_count` of the bucket at `slot_idx`.
+    total_count: u64,
+    /// 64-bit hash key of the bucket (used to remap `slot_idx` on `grow_to`).
+    hash: u64,
+    /// Current index of the bucket inside [`CompactHashBucketTable::slots`].
+    slot_idx: usize,
+}
+
+/// Bounded insertion-maintained Top-K candidate tracker for
+/// [`CompactHashBucketTable`].
+///
+/// Invariant after every insertion:
+/// - `candidates` holds at most `limit` distinct occupied slots with exact
+///   `total_count`, `hash`, and `slot_idx`.
+/// - When `candidates.len() < limit`, every occupied slot in the table is in
+///   `candidates`, `min_threshold == 0`, and `max_untracked_count == 0`.
+/// - When `candidates.len() == limit`, `min_threshold` equals the minimum
+///   `total_count` in `candidates` (at `min_pos`), and every occupied slot NOT
+///   in `candidates` has `total_count <= max_untracked_count <= min_threshold`.
+/// - When disabled (`limit == 0`), `min_threshold == u64::MAX` so the hot-path
+///   insertion check `new_count <= min_threshold` never invokes
+///   [`Self::on_above_threshold`].
+struct TopKInsertTracker {
+    /// Maximum number of candidates to maintain (`0` = disabled).
+    limit: usize,
+    /// Minimum `total_count` among `candidates` when full, `0` when filling, or
+    /// `u64::MAX` when disabled.
+    min_threshold: u64,
+    /// Index of the current minimum entry in `candidates` (valid when full).
+    min_pos: usize,
+    /// Exact upper bound on `total_count` of every occupied bucket NOT present
+    /// in `candidates`.
+    max_untracked_count: u64,
+    /// Pre-admitted candidate buffer (length `<= limit`, zero initial
+    /// allocation).
+    candidates: Vec<TopKCandidate>,
+}
+
+impl TopKInsertTracker {
+    /// Creates a disabled tracker with zero allocation and `min_threshold ==
+    /// u64::MAX`.
+    #[must_use]
+    const fn disabled() -> Self {
+        Self {
+            limit: 0,
+            min_threshold: u64::MAX,
+            min_pos: 0,
+            max_untracked_count: 0,
+            candidates: Vec::new(),
+        }
+    }
+
+    /// Creates a tracker for `top_k_limit`, disabling insertion tracking when
+    /// `None`, `Some(0)`, or above [`MAX_INSERTION_TOP_K`].
+    #[must_use]
+    const fn new(top_k_limit: Option<usize>) -> Self {
+        match top_k_limit {
+            Some(limit) if limit > 0 && limit <= MAX_INSERTION_TOP_K => Self {
+                limit,
+                min_threshold: 0,
+                min_pos: 0,
+                max_untracked_count: 0,
+                candidates: Vec::new(),
+            },
+            _ => Self::disabled(),
+        }
+    }
+
+    /// Returns exact heap bytes currently allocated by [`Self::candidates`].
+    #[inline]
+    #[must_use]
+    fn allocated_bytes(&self) -> usize {
+        self.candidates
+            .capacity()
+            .saturating_mul(size_of::<TopKCandidate>())
+    }
+
+    /// Clears tracked candidates and resets thresholds while retaining backing
+    /// capacity for reuse across radix partitions.
+    #[inline]
+    fn clear_retain_capacity(&mut self) {
+        self.candidates.clear();
+        self.min_threshold = if self.limit > 0 { 0 } else { u64::MAX };
+        self.min_pos = 0;
+        self.max_untracked_count = 0;
+    }
+
+    /// Pre-admits and reserves [`Self::candidates`] to `self.limit` before the
+    /// first insertion so hot-path updates never allocate uncharged memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` or
+    /// fallible allocation rejects the candidate buffer.
+    #[cold]
+    #[inline(never)]
+    fn ensure_capacity(
+        &mut self,
+        reservation: &mut FusedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<()> {
+        if self.limit == 0 || self.candidates.capacity() >= self.limit {
+            return Ok(());
+        }
+        let target_bytes = self.limit.saturating_mul(size_of::<TopKCandidate>());
+        reservation.sync_exact(base_bytes.saturating_add(target_bytes))?;
+        let additional = self.limit.saturating_sub(self.candidates.len());
+        self.candidates.try_reserve_exact(additional).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!(
+                "CompactHashBucketTable Top-K tracker allocation failed for {} entries: {e}",
+                self.limit
+            ))
+        })?;
+        reservation.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
+        Ok(())
+    }
+
+    /// Records the updated monotonic `new_count` for `slot_idx` (`hash`).
+    ///
+    /// Fast path: one comparison (`new_count <= self.min_threshold`) rejects
+    /// all sub-threshold inserts without touching `candidates`.
+    #[inline]
+    fn record_count(
+        &mut self,
+        slots: &mut [CompactHashBucket],
+        slot_idx: usize,
+        hash: u64,
+        new_count: u64,
+    ) {
+        if new_count <= self.min_threshold {
+            if new_count > self.max_untracked_count {
+                self.max_untracked_count = new_count;
+            }
+        } else {
+            self.on_above_threshold(slots, slot_idx, hash, new_count);
+        }
+    }
+
+    /// Cold path executed only when `new_count > self.min_threshold`:
+    /// - If `slots[slot_idx]` is already tracked (`top_k_slot != TOP_K_UNTRACKED`),
+    ///   updates `candidates[pos]` in O(1) without scanning `candidates`, and
+    ///   only recomputes `(min_pos, min_threshold)` when `pos == min_pos` and
+    ///   the tracker is full.
+    /// - Otherwise, appends directly when `candidates.len() < limit` or evicts
+    ///   `candidates[min_pos]` (clearing the evicted bucket's `top_k_slot` and
+    ///   recording its count in `max_untracked_count`) and recomputes the min.
+    #[cold]
+    #[inline(never)]
+    fn on_above_threshold(
+        &mut self,
+        slots: &mut [CompactHashBucket],
+        slot_idx: usize,
+        hash: u64,
+        new_count: u64,
+    ) {
+        debug_assert!(self.limit > 0);
+        let cur_slot = slots[slot_idx].top_k_slot;
+        if cur_slot != TOP_K_UNTRACKED {
+            let pos = usize::from(cur_slot);
+            debug_assert_eq!(self.candidates[pos].slot_idx, slot_idx);
+            debug_assert_eq!(self.candidates[pos].hash, hash);
+            self.candidates[pos].total_count = new_count;
+            if self.candidates.len() == self.limit && pos == self.min_pos {
+                self.recompute_min();
+            }
+            return;
+        }
+        if self.candidates.len() < self.limit {
+            debug_assert!(self.candidates.len() < self.candidates.capacity());
+            let pos = self.candidates.len();
+            self.candidates.push(TopKCandidate {
+                total_count: new_count,
+                hash,
+                slot_idx,
+            });
+            slots[slot_idx].top_k_slot =
+                u16::try_from(pos).expect("MAX_INSERTION_TOP_K fits in u16");
+            if self.candidates.len() == self.limit {
+                self.recompute_min();
+            }
+            return;
+        }
+        let evicted = self.candidates[self.min_pos];
+        debug_assert_eq!(evicted.total_count, self.min_threshold);
+        debug_assert_ne!(evicted.slot_idx, slot_idx);
+        slots[evicted.slot_idx].top_k_slot = TOP_K_UNTRACKED;
+        if evicted.total_count > self.max_untracked_count {
+            self.max_untracked_count = evicted.total_count;
+        }
+        self.candidates[self.min_pos] = TopKCandidate {
+            total_count: new_count,
+            hash,
+            slot_idx,
+        };
+        slots[slot_idx].top_k_slot =
+            u16::try_from(self.min_pos).expect("MAX_INSERTION_TOP_K fits in u16");
+        self.recompute_min();
+    }
+
+    /// Recomputes `min_pos` and `min_threshold` across `self.candidates`.
+    #[inline]
+    fn recompute_min(&mut self) {
+        let mut min_pos = 0_usize;
+        let mut min_val = self.candidates[0].total_count;
+        for (i, entry) in self.candidates.iter().enumerate().skip(1) {
+            if entry.total_count < min_val {
+                min_val = entry.total_count;
+                min_pos = i;
+            }
+        }
+        self.min_pos = min_pos;
+        self.min_threshold = min_val;
+    }
+
+    /// Updates tracked `slot_idx` values after [`CompactHashBucketTable::grow_to`]
+    /// rehashes buckets into `new_slots`.
+    fn remap_slots_after_grow(&mut self, new_slots: &[CompactHashBucket]) {
+        if self.candidates.is_empty() {
+            return;
+        }
+        let mask = new_slots.len() - 1;
+        for (pos, entry) in self.candidates.iter_mut().enumerate() {
+            let mut idx = usize::try_from(entry.hash).unwrap_or(0) & mask;
+            loop {
+                let bucket = &new_slots[idx];
+                debug_assert!(
+                    bucket.total_count > 0,
+                    "tracked Top-K hash missing after CompactHashBucketTable::grow_to"
+                );
+                if bucket.hash == entry.hash {
+                    debug_assert_eq!(usize::from(bucket.top_k_slot), pos);
+                    entry.slot_idx = idx;
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    }
+}
 
 /// Tight, memory-reserved open-addressed `(hash -> total_count)` aggregation
 /// table reused across owner radix partitions on one merge worker.
@@ -4560,26 +4818,49 @@ pub(crate) struct CompactHashBucketTable {
     /// Maximum occupied count before the next insert triggers a 2x rehash
     /// (`floor(slots.len() * 7 / 10)`, or `0` when empty).
     growth_limit: usize,
+    /// Optional insertion-maintained Top-K candidate tracker used to skip the
+    /// terminal full-table scan in [`Self::resolve_exact_top_k`].
+    top_k: TopKInsertTracker,
 }
 
 impl CompactHashBucketTable {
-    /// Creates an empty hash-bucket table with zero initial allocation.
+    /// Creates an empty hash-bucket table with zero initial allocation and
+    /// insertion-time Top-K tracking disabled (test baseline for full-table
+    /// scan parity).
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn new() -> Self {
+        Self::with_top_k_limit(None)
+    }
+
+    /// Creates an empty hash-bucket table with zero initial allocation and
+    /// optional insertion-maintained Top-K tracking for `top_k_limit`.
+    #[must_use]
+    pub(crate) const fn with_top_k_limit(top_k_limit: Option<usize>) -> Self {
         Self {
             slots: Vec::new(),
             occupied: 0,
             growth_limit: 0,
+            top_k: TopKInsertTracker::new(top_k_limit),
         }
     }
 
     /// Returns exact heap bytes currently allocated by [`Self::slots`].
     #[inline]
     #[must_use]
-    pub(crate) fn allocated_bytes(&self) -> usize {
+    fn slots_allocated_bytes(&self) -> usize {
         self.slots
             .capacity()
             .saturating_mul(size_of::<CompactHashBucket>())
+    }
+
+    /// Returns exact heap bytes currently allocated by [`Self::slots`] and the
+    /// insertion-time Top-K tracker.
+    #[inline]
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.slots_allocated_bytes()
+            .saturating_add(self.top_k.allocated_bytes())
     }
 
     /// Zeroes all slots in place while retaining the backing allocation for
@@ -4589,6 +4870,7 @@ impl CompactHashBucketTable {
             self.slots.fill(CompactHashBucket::default());
             self.occupied = 0;
         }
+        self.top_k.clear_retain_capacity();
     }
 
     /// Grows the open-addressed slot array to `new_cap` (power of two),
@@ -4637,6 +4919,7 @@ impl CompactHashBucketTable {
                 idx = (idx + 1) & mask;
             }
         }
+        self.top_k.remap_slots_after_grow(&new_slots);
         self.slots = new_slots;
         self.growth_limit = new_cap.saturating_mul(7) / 10;
         reservation.sync_exact(external_bytes.saturating_add(self.allocated_bytes()))?;
@@ -4657,6 +4940,10 @@ impl CompactHashBucketTable {
         reservation: &mut FusedReservation,
         external_bytes: usize,
     ) -> DataFusionResult<()> {
+        self.top_k.ensure_capacity(
+            reservation,
+            external_bytes.saturating_add(self.slots_allocated_bytes()),
+        )?;
         let cap = self.slots.len();
         let new_cap = if cap == 0 {
             1_024
@@ -4667,8 +4954,8 @@ impl CompactHashBucketTable {
     }
 
     /// Inserts non-zero `rec` into the already-sized slot array (`self.occupied
-    /// < self.growth_limit`), updating `total_count` and single-source
-    /// provenance (`contrib_count == 1` vs `>= 2`).
+    /// < self.growth_limit`), updating `total_count`, single-source provenance
+    /// (`contrib_count == 1` vs `>= 2`), and the insertion-time Top-K tracker.
     #[inline]
     fn insert_no_grow(&mut self, rec: CompactHashRecord, worker_idx: u32) {
         let slots = self.slots.as_mut_slice();
@@ -4683,11 +4970,14 @@ impl CompactHashBucketTable {
                 slot.first_dict_slot = rec.dict_slot;
                 slot.first_code = rec.code;
                 slot.contrib_count = 1;
+                slot.top_k_slot = TOP_K_UNTRACKED;
                 self.occupied = self.occupied.saturating_add(1);
+                self.top_k.record_count(slots, idx, rec.hash, rec.count);
                 return;
             }
             if slot.hash == rec.hash {
-                slot.total_count = slot.total_count.saturating_add(rec.count);
+                let new_count = slot.total_count.saturating_add(rec.count);
+                slot.total_count = new_count;
                 if slot.contrib_count == 1
                     && (slot.first_worker_idx != worker_idx
                         || slot.first_dict_slot != rec.dict_slot
@@ -4695,6 +4985,7 @@ impl CompactHashBucketTable {
                 {
                     slot.contrib_count = 2;
                 }
+                self.top_k.record_count(slots, idx, rec.hash, new_count);
                 return;
             }
             idx = (idx + 1) & mask;
@@ -4818,87 +5109,120 @@ impl CompactHashBucketTable {
         let mut scratch_res = FusedReservation::new("FusedDictGroupExec[compact_resolve]", pool);
         let mut resolved_hashes: HashSet<u64> = HashSet::new();
         let mut batch_size = limit.max(16).saturating_mul(2).min(self.occupied);
+        let mut use_insertion_candidates = self.top_k.limit >= limit && self.top_k.limit > 0;
 
         loop {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            let threshold = if confirmed_state.heap.len() == limit {
-                confirmed_state.heap.peek().map_or(0, |w| w.winner.count)
-            } else {
-                0
-            };
+            let used_insertion_fast_path = use_insertion_candidates;
+            let (batch, max_remaining_unresolved, batch_base_bytes) = if use_insertion_candidates {
+                use_insertion_candidates = false;
+                let cand_len = self.top_k.candidates.len();
+                if cand_len == 0 {
+                    break;
+                }
+                let next_resolved_cap = resolved_hashes
+                    .capacity()
+                    .max(resolved_hashes.len().saturating_add(cand_len));
+                let base_bytes = cand_len
+                    .saturating_mul(size_of::<(u64, u64, usize)>())
+                    .saturating_add(next_resolved_cap.saturating_mul(size_of::<u64>() * 2));
+                scratch_res.sync_exact(base_bytes)?;
 
-            // Pre-admit candidate heap, batch vector, and next resolved_hashes
-            // growth BEFORE allocating any of them. Multi-source candidate maps
-            // and contribution vectors are admitted lazily only if any
-            // unresolved Top-K candidate has `contrib_count > 1`.
-            let cand_heap_cap = batch_size.saturating_add(1);
-            let next_resolved_cap = resolved_hashes
-                .capacity()
-                .max(resolved_hashes.len().saturating_add(batch_size));
-            let batch_base_bytes = cand_heap_cap
-                .saturating_mul(size_of::<std::cmp::Reverse<(u64, u64, usize)>>())
-                .saturating_add(batch_size.saturating_mul(size_of::<(u64, u64, usize)>()))
-                .saturating_add(next_resolved_cap.saturating_mul(size_of::<u64>() * 2));
-            scratch_res.sync_exact(batch_base_bytes)?;
-
-            let mut cand_heap_buf: Vec<std::cmp::Reverse<(u64, u64, usize)>> = Vec::new();
-            cand_heap_buf
-                .try_reserve_exact(cand_heap_cap)
-                .map_err(|e| {
+                let mut batch: Vec<(u64, u64, usize)> = Vec::new();
+                batch.try_reserve_exact(cand_len).map_err(|e| {
                     DataFusionError::ResourcesExhausted(format!(
-                        "compact candidate heap allocation failed: {e}"
+                        "compact candidate batch allocation failed: {e}"
                     ))
                 })?;
-            let mut cand_heap: BinaryHeap<std::cmp::Reverse<(u64, u64, usize)>> =
-                BinaryHeap::from(cand_heap_buf);
-            let mut max_remaining_unresolved = 0_u64;
+                for c in &self.top_k.candidates {
+                    debug_assert_eq!(self.slots[c.slot_idx].hash, c.hash);
+                    debug_assert_eq!(self.slots[c.slot_idx].total_count, c.total_count);
+                    batch.push((c.total_count, c.hash, c.slot_idx));
+                }
+                batch.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                (batch, self.top_k.max_untracked_count, base_bytes)
+            } else {
+                let threshold = if confirmed_state.heap.len() == limit {
+                    confirmed_state.heap.peek().map_or(0, |w| w.winner.count)
+                } else {
+                    0
+                };
 
-            for (slot_idx, bucket) in self.slots.iter().enumerate() {
-                if (slot_idx & RADIX_CANCEL_POLL_MASK) == 0
-                    && cancel.is_some_and(CancellationToken::is_cancelled)
-                {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                if bucket.total_count == 0 {
-                    continue;
-                }
-                if confirmed_state.heap.len() == limit && bucket.total_count < threshold {
-                    continue;
-                }
-                if resolved_hashes.contains(&bucket.hash) {
-                    continue;
-                }
-                if cand_heap.len() < batch_size {
-                    cand_heap.push(std::cmp::Reverse((
-                        bucket.total_count,
-                        bucket.hash,
-                        slot_idx,
-                    )));
-                } else if let Some(&std::cmp::Reverse((min_cnt, _, _))) = cand_heap.peek() {
-                    if bucket.total_count > min_cnt {
-                        if let Some(std::cmp::Reverse((evicted_cnt, _, _))) = cand_heap.pop() {
-                            max_remaining_unresolved = max_remaining_unresolved.max(evicted_cnt);
-                        }
+                // Pre-admit candidate heap, batch vector, and next
+                // resolved_hashes growth BEFORE allocating any of them.
+                // Multi-source candidate maps and contribution vectors are
+                // admitted lazily only if any unresolved Top-K candidate has
+                // `contrib_count > 1`.
+                let cand_heap_cap = batch_size.saturating_add(1);
+                let next_resolved_cap = resolved_hashes
+                    .capacity()
+                    .max(resolved_hashes.len().saturating_add(batch_size));
+                let base_bytes = cand_heap_cap
+                    .saturating_mul(size_of::<std::cmp::Reverse<(u64, u64, usize)>>())
+                    .saturating_add(batch_size.saturating_mul(size_of::<(u64, u64, usize)>()))
+                    .saturating_add(next_resolved_cap.saturating_mul(size_of::<u64>() * 2));
+                scratch_res.sync_exact(base_bytes)?;
+
+                let mut cand_heap_buf: Vec<std::cmp::Reverse<(u64, u64, usize)>> = Vec::new();
+                cand_heap_buf
+                    .try_reserve_exact(cand_heap_cap)
+                    .map_err(|e| {
+                        DataFusionError::ResourcesExhausted(format!(
+                            "compact candidate heap allocation failed: {e}"
+                        ))
+                    })?;
+                let mut cand_heap: BinaryHeap<std::cmp::Reverse<(u64, u64, usize)>> =
+                    BinaryHeap::from(cand_heap_buf);
+                let mut max_remaining = 0_u64;
+
+                for (slot_idx, bucket) in self.slots.iter().enumerate() {
+                    if (slot_idx & RADIX_CANCEL_POLL_MASK) == 0
+                        && cancel.is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    if bucket.total_count == 0 {
+                        continue;
+                    }
+                    if confirmed_state.heap.len() == limit && bucket.total_count < threshold {
+                        continue;
+                    }
+                    if resolved_hashes.contains(&bucket.hash) {
+                        continue;
+                    }
+                    if cand_heap.len() < batch_size {
                         cand_heap.push(std::cmp::Reverse((
                             bucket.total_count,
                             bucket.hash,
                             slot_idx,
                         )));
-                    } else {
-                        max_remaining_unresolved = max_remaining_unresolved.max(bucket.total_count);
+                    } else if let Some(&std::cmp::Reverse((min_cnt, _, _))) = cand_heap.peek() {
+                        if bucket.total_count > min_cnt {
+                            if let Some(std::cmp::Reverse((evicted_cnt, _, _))) = cand_heap.pop() {
+                                max_remaining = max_remaining.max(evicted_cnt);
+                            }
+                            cand_heap.push(std::cmp::Reverse((
+                                bucket.total_count,
+                                bucket.hash,
+                                slot_idx,
+                            )));
+                        } else {
+                            max_remaining = max_remaining.max(bucket.total_count);
+                        }
                     }
                 }
-            }
 
-            if cand_heap.is_empty() {
-                break;
-            }
+                if cand_heap.is_empty() {
+                    break;
+                }
 
-            let mut batch: Vec<(u64, u64, usize)> = Vec::with_capacity(cand_heap.len());
-            batch.extend(cand_heap.into_iter().map(|std::cmp::Reverse(entry)| entry));
-            batch.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut batch: Vec<(u64, u64, usize)> = Vec::with_capacity(cand_heap.len());
+                batch.extend(cand_heap.into_iter().map(|std::cmp::Reverse(entry)| entry));
+                batch.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                (batch, max_remaining, base_bytes)
+            };
 
             // Phase A: resolve leading single-source (`contrib_count == 1`)
             // candidates directly from inline bucket provenance with ZERO
@@ -5185,7 +5509,9 @@ impl CompactHashBucketTable {
             if max_remaining_unresolved == 0 {
                 break;
             }
-            batch_size = batch_size.saturating_mul(2).min(self.occupied);
+            if !used_insertion_fast_path {
+                batch_size = batch_size.saturating_mul(2).min(self.occupied);
+            }
         }
 
         drop(resolved_hashes);
@@ -8459,6 +8785,324 @@ mod tests {
 
         drop(parts);
         drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies insertion-maintained Top-K candidate tracking in
+    /// [`CompactHashBucketTable`] against full-table scan parity across:
+    /// - skewed distributions (confirming zero-scan fast path),
+    /// - exact ties at the K-th boundary (ASC and DESC tie-breaking),
+    /// - `OFFSET` (`limit = limit + offset`) and small-partition reuse via
+    ///   `clear_retain_capacity`,
+    /// - multi-generation `grow_to` rehashes mid-ingestion (`1024 -> 2048 -> 4096`),
+    /// - forced 64-bit hash collisions splitting top candidates below
+    ///   `min_threshold`, and
+    /// - tight `MemoryPool` rejection with `pool.reserved() == 0` on drop.
+    #[test]
+    fn compact_insertion_maintained_top_k_parity_grow_ties_offset_and_collisions() {
+        use super::{
+            CompactHashBucketTable, CompactHashRecord, CompactWorkerRegistry, DictRegistry,
+        };
+        use crate::oracle::fused::memory::FusedReservation;
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+
+        // Helper: build one dictionary registry with `n` distinct keys.
+        let mut build_workers = |vals: &[String]| {
+            let refs: Vec<Option<&str>> = vals.iter().map(|s| Some(s.as_str())).collect();
+            let vbv = VarBinViewArray::from_iter_nullable_str(refs);
+            let validity = vbv
+                .validity()
+                .and_then(|v| v.execute_mask(vbv.len(), &mut ctx))
+                .expect("mask");
+            let mut reg = DictRegistry::default();
+            let slot = reg.register(DictValuesSlice::VarBinView {
+                values: vbv,
+                validity,
+            });
+            (
+                vec![CompactWorkerRegistry::from_registry_for_test(reg)],
+                slot,
+            )
+        };
+
+        let run_and_assert_parity =
+            |chunks: &[(u32, Vec<CompactHashRecord>)],
+             workers: &[CompactWorkerRegistry],
+             spec: DictTopKSpec,
+             expect_no_boundary_tie: bool| {
+                let mut full_table = CompactHashBucketTable::new();
+                let mut full_res = FusedReservation::new("full_scan", &pool);
+                full_table
+                    .ingest_partition(chunks, &mut full_res, 0, None)
+                    .expect("full ingest");
+                let (full_w, full_w_res) = full_table
+                    .resolve_exact_top_k(chunks, workers, spec, None, &pool)
+                    .expect("full resolve");
+
+                let mut tracked_table = CompactHashBucketTable::with_top_k_limit(Some(spec.limit));
+                let mut tracked_res = FusedReservation::new("tracked", &pool);
+                tracked_table
+                    .ingest_partition(chunks, &mut tracked_res, 0, None)
+                    .expect("tracked ingest");
+                assert_eq!(tracked_res.reserved(), tracked_table.allocated_bytes());
+                if expect_no_boundary_tie && tracked_table.occupied >= spec.limit {
+                    assert_eq!(tracked_table.top_k.candidates.len(), spec.limit);
+                    assert!(
+                        tracked_table.top_k.max_untracked_count < tracked_table.top_k.min_threshold,
+                        "expected strict separation: max_untracked={} < min_threshold={}",
+                        tracked_table.top_k.max_untracked_count,
+                        tracked_table.top_k.min_threshold
+                    );
+                }
+                let (tracked_w, tracked_w_res) = tracked_table
+                    .resolve_exact_top_k(chunks, workers, spec, None, &pool)
+                    .expect("tracked resolve");
+
+                let to_pairs = |ws: &[super::CompactConfirmedWinner]| {
+                    ws.iter()
+                        .map(|w| (String::from_utf8_lossy(&w.key_bytes).into_owned(), w.count))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(to_pairs(&tracked_w), to_pairs(&full_w));
+
+                drop(full_w);
+                drop(full_w_res);
+                drop(tracked_w);
+                drop(tracked_w_res);
+                drop(full_table);
+                drop(full_res);
+                drop(tracked_table);
+                drop(tracked_res);
+            };
+
+        // 1. Skewed distribution + multi-generation `grow_to` (2,500 keys forces
+        //    1024 -> 2048 -> 4096 rehashes) with top winners updated both before
+        //    and after rehashes.
+        let n_keys = 2_500_usize;
+        let vals: Vec<String> = (0..n_keys).map(|i| format!("url_{i:05}")).collect();
+        let (workers, slot) = build_workers(&vals);
+        let mut records = Vec::with_capacity(n_keys + 50);
+        // Seed initial heavy hitters before the first rehash.
+        for rank in 0..10_u32 {
+            records.push(CompactHashRecord {
+                hash: 0xAA00_0000_0000_0000 + u64::from(rank),
+                count: 500 + u64::from(10 - rank) * 100,
+                dict_slot: slot,
+                code: rank,
+            });
+        }
+        // Insert 2,490 background keys to force `grow_to` twice (2048, 4096).
+        for i in 10..u32::try_from(n_keys).expect("fits u32") {
+            records.push(CompactHashRecord {
+                hash: 0xBB00_0000_0000_0000 + u64::from(i).wrapping_mul(0x9E37_79B9),
+                count: u64::from((i % 37) + 1),
+                dict_slot: slot,
+                code: i,
+            });
+        }
+        // Increment some heavy hitters again AFTER rehashes and promote a late key.
+        records.push(CompactHashRecord {
+            hash: 0xAA00_0000_0000_0005,
+            count: 2_000,
+            dict_slot: slot,
+            code: 5,
+        });
+        records.push(CompactHashRecord {
+            hash: 0xBB00_0000_0000_0000 + u64::from(2_400_u32).wrapping_mul(0x9E37_79B9),
+            count: 950,
+            dict_slot: slot,
+            code: 2_400,
+        });
+        let skewed_chunks = vec![(0_u32, records)];
+        run_and_assert_parity(
+            &skewed_chunks,
+            &workers,
+            DictTopKSpec {
+                limit: 10,
+                count_agg_idx: 0,
+                key_tie_break: Some((false, false)),
+            },
+            true,
+        );
+        // Also test OFFSET shape (`LIMIT 10 OFFSET 15` => `spec.limit = 25`).
+        run_and_assert_parity(
+            &skewed_chunks,
+            &workers,
+            DictTopKSpec {
+                limit: 25,
+                count_agg_idx: 0,
+                key_tie_break: Some((true, false)),
+            },
+            false,
+        );
+
+        // 2. Ties at the K-th boundary (both ASC and DESC tie-breaking):
+        //    top 2 are 100, 90; 8 keys all tie at count 50; limit = 4.
+        let mut tie_records = Vec::new();
+        tie_records.push(CompactHashRecord {
+            hash: 1,
+            count: 100,
+            dict_slot: slot,
+            code: 100,
+        });
+        tie_records.push(CompactHashRecord {
+            hash: 2,
+            count: 90,
+            dict_slot: slot,
+            code: 101,
+        });
+        for i in 0..8_u32 {
+            tie_records.push(CompactHashRecord {
+                hash: 10 + u64::from(i),
+                count: 50,
+                dict_slot: slot,
+                code: 200 + i,
+            });
+        }
+        for i in 0..50_u32 {
+            tie_records.push(CompactHashRecord {
+                hash: 100 + u64::from(i),
+                count: 10,
+                dict_slot: slot,
+                code: 300 + i,
+            });
+        }
+        let tie_chunks = vec![(0_u32, tie_records)];
+        run_and_assert_parity(
+            &tie_chunks,
+            &workers,
+            DictTopKSpec {
+                limit: 4,
+                count_agg_idx: 0,
+                key_tie_break: Some((false, false)),
+            },
+            false,
+        );
+        run_and_assert_parity(
+            &tie_chunks,
+            &workers,
+            DictTopKSpec {
+                limit: 4,
+                count_agg_idx: 0,
+                key_tie_break: Some((true, false)),
+            },
+            false,
+        );
+
+        // 3. Forced 64-bit hash collisions where the top tracked buckets split
+        //    below `max_untracked_count`, verifying seamless fallback to the
+        //    full-table scan discovers the exact untracked winners.
+        let mut coll_records = Vec::new();
+        // 5 colliding buckets: each has total_count = 100 (two strings of 50).
+        for i in 0..5_u32 {
+            let h = 0xDEAD_0000 + u64::from(i);
+            coll_records.push(CompactHashRecord {
+                hash: h,
+                count: 50,
+                dict_slot: slot,
+                code: 400 + i * 2,
+            });
+            coll_records.push(CompactHashRecord {
+                hash: h,
+                count: 50,
+                dict_slot: slot,
+                code: 400 + i * 2 + 1,
+            });
+        }
+        // 3 true uncollided winners sitting BELOW total_count=100 (count 80, 75, 70).
+        for (idx, cnt) in [(0_u32, 80_u64), (1, 75), (2, 70)] {
+            coll_records.push(CompactHashRecord {
+                hash: 0xBEEF_0000 + u64::from(idx),
+                count: cnt,
+                dict_slot: slot,
+                code: 500 + idx,
+            });
+        }
+        let coll_chunks = vec![(0_u32, coll_records)];
+        run_and_assert_parity(
+            &coll_chunks,
+            &workers,
+            DictTopKSpec {
+                limit: 3,
+                count_agg_idx: 0,
+                key_tie_break: Some((false, false)),
+            },
+            false,
+        );
+
+        // 4. Reuse across partitions (`clear_retain_capacity` after a 4096-slot
+        //    partition followed by a tiny 2-key partition with `limit = 10`).
+        let mut reuse_table = CompactHashBucketTable::with_top_k_limit(Some(10));
+        let mut reuse_res = FusedReservation::new("reuse", &pool);
+        reuse_table
+            .ingest_partition(&skewed_chunks, &mut reuse_res, 0, None)
+            .expect("big partition");
+        assert!(reuse_table.slots.len() >= 4096);
+        let small_chunks = vec![(
+            0_u32,
+            vec![
+                CompactHashRecord {
+                    hash: 0x1111,
+                    count: 7,
+                    dict_slot: slot,
+                    code: 0,
+                },
+                CompactHashRecord {
+                    hash: 0x2222,
+                    count: 19,
+                    dict_slot: slot,
+                    code: 1,
+                },
+            ],
+        )];
+        reuse_table
+            .ingest_partition(&small_chunks, &mut reuse_res, 0, None)
+            .expect("small partition after big");
+        assert_eq!(reuse_table.top_k.candidates.len(), 2);
+        assert_eq!(reuse_table.top_k.max_untracked_count, 0);
+        let (small_w, small_w_res) = reuse_table
+            .resolve_exact_top_k(
+                &small_chunks,
+                &workers,
+                DictTopKSpec {
+                    limit: 10,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((false, false)),
+                },
+                None,
+                &pool,
+            )
+            .expect("resolve small");
+        assert_eq!(small_w.len(), 2);
+        assert_eq!(small_w[0].key_bytes, b"url_00001");
+        assert_eq!(small_w[0].count, 19);
+        assert_eq!(small_w[1].key_bytes, b"url_00000");
+        assert_eq!(small_w[1].count, 7);
+        drop(small_w);
+        drop(small_w_res);
+        drop(reuse_table);
+        drop(reuse_res);
+
+        // 5. Tight MemoryPool rejection on Top-K tracker pre-admission settles
+        //    cleanly to 0 reserved bytes.
+        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+        let mut tight_table = CompactHashBucketTable::with_top_k_limit(Some(10));
+        let mut tight_res = FusedReservation::new("tight_tracker", &tiny_pool);
+        let err = tight_table
+            .ingest_partition(&small_chunks, &mut tight_res, 0, None)
+            .expect_err("64-byte pool must reject Top-K tracker pre-admission");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got: {err}"
+        );
+        drop(tight_table);
+        drop(tight_res);
+        assert_eq!(tiny_pool.reserved(), 0);
         assert_eq!(pool.reserved(), 0);
     }
 }

@@ -772,6 +772,7 @@ fn estimate_unordered_limit_output_bytes(
     for (out_idx, mapping) in output_col_map.iter().enumerate() {
         let col_bytes = match mapping {
             TwoPassOutputCol::CountStar => n.saturating_mul(size_of::<i64>()),
+            TwoPassOutputCol::Rider(_) => 0,
             TwoPassOutputCol::GroupCol(pos) => {
                 let dt = output_schema.field(out_idx).data_type();
                 match dt {
@@ -3230,6 +3231,11 @@ async fn execute_unordered_limit_inner(
                     Arc::new(Int64Array::from(vals))
                 }
                 TwoPassOutputCol::GroupCol(pos) => emit_unordered_key_column(out_dt, &rows, *pos)?,
+                TwoPassOutputCol::Rider(_) => {
+                    return Err(DataFusionError::Internal(
+                        "FusedUnorderedLimitExec does not support rider columns".to_owned(),
+                    ));
+                }
             };
             columns.push(col);
         }
@@ -3438,6 +3444,11 @@ async fn execute_unordered_limit_inner(
                 Arc::new(Int64Array::from(vals))
             }
             TwoPassOutputCol::GroupCol(pos) => emit_unordered_key_column(out_dt, &rows, *pos)?,
+            TwoPassOutputCol::Rider(_) => {
+                return Err(DataFusionError::Internal(
+                    "FusedUnorderedLimitExec does not support rider columns".to_owned(),
+                ));
+            }
         };
         columns.push(col);
     }

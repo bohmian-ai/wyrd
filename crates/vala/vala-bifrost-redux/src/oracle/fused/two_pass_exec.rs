@@ -38,11 +38,12 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, BinaryViewBuilder, BooleanArray,
-    BooleanBuilder, Date32Array, Date64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    LargeBinaryArray, LargeBinaryBuilder, LargeStringArray, LargeStringBuilder, RecordBatch,
-    StringArray, StringBuilder, StringViewArray, StringViewBuilder, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
+    BooleanBuilder, Date32Array, Date64Array, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, LargeBinaryArray, LargeBinaryBuilder, LargeStringArray,
+    LargeStringBuilder, RecordBatch, StringArray, StringBuilder, StringViewArray,
+    StringViewBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
 };
 use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::hash_utils::LocalByteHasher;
@@ -90,6 +91,7 @@ use super::admission::{
 };
 use super::aggregate::update::{SignedTileInt, UnsignedTileInt};
 use super::dictionary::countwalk::{DictRegistry, DictValuesSlice};
+use super::distinct::RiderColSpec;
 use super::keys::strings::{
     BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, STRING_ARENA_SLAB_BYTES,
     StringArena,
@@ -97,6 +99,7 @@ use super::keys::strings::{
 use super::memory::{
     CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
 };
+use super::merge::{RiderKind, RiderState};
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
 use super::work_diagnostics_enabled;
 use crate::oracle::profile::{
@@ -208,6 +211,9 @@ pub(crate) enum TwoPassOutputCol {
     GroupCol(usize),
     /// Emits the `Int64` `COUNT(*)` column.
     CountStar,
+    /// Emits ordinary scalar rider aggregate `idx` from
+    /// [`FusedTwoPassTopKSpec::riders`].
+    Rider(usize),
 }
 
 /// Immutable physical specification of one [`FusedTwoPassTopKExec`].
@@ -223,9 +229,13 @@ pub(crate) struct FusedTwoPassTopKSpec {
     pub(crate) group_scan_cols: Vec<(usize, DataType)>,
     /// Index into [`Self::group_scan_cols`] for the pass-1 scalar key column.
     pub(crate) scalar_group_pos: usize,
+    /// Ordinary scalar rider aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`)
+    /// accumulated ONLY in Pass 2 on surviving rows (never projected in Pass 1).
+    pub(crate) riders: Vec<RiderColSpec>,
     /// Validated restricted two-pass admission specification.
     pub(crate) admission_spec: TwoPassAdmissionSpec,
-    /// Maps each output column in [`Self::output_schema`] to a group column or `COUNT(*)`.
+    /// Maps each output column in [`Self::output_schema`] to a group column,
+    /// `COUNT(*)`, or a rider aggregate.
     pub(crate) output_col_map: Vec<TwoPassOutputCol>,
     /// Exact Arrow output schema emitted by this operator.
     pub(crate) output_schema: SchemaRef,
@@ -308,6 +318,7 @@ impl Debug for FusedTwoPassTopKExec {
             .field("limit", &self.spec.admission_spec.limit())
             .field("offset", &self.spec.admission_spec.offset())
             .field("group_cols", &self.spec.group_scan_cols.len())
+            .field("riders", &self.spec.riders.len())
             .field("has_filter", &self.spec.has_filter)
             .finish_non_exhaustive()
     }
@@ -317,10 +328,11 @@ impl DisplayAs for FusedTwoPassTopKExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "FusedTwoPassTopKExec: limit={}, offset={}, group_cols={}, filter={}",
+            "FusedTwoPassTopKExec: limit={}, offset={}, group_cols={}, riders={}, filter={}",
             self.spec.admission_spec.limit(),
             self.spec.admission_spec.offset(),
             self.spec.group_scan_cols.len(),
+            self.spec.riders.len(),
             self.spec.has_filter,
         )
     }
@@ -610,13 +622,16 @@ fn pass2_owner_partition_count(
     worker_count: usize,
     admitted_key_count: usize,
     num_group_cols: usize,
+    num_riders: usize,
     retention_bound: usize,
 ) -> usize {
     if worker_count <= 1 {
         return 1;
     }
     let est_groups = admitted_key_count.max(retention_bound).max(1);
-    let est_bytes_per_group = 64usize.saturating_add(num_group_cols.saturating_mul(24));
+    let est_bytes_per_group = 64usize
+        .saturating_add(num_group_cols.saturating_mul(24))
+        .saturating_add(num_riders.saturating_mul(size_of::<RiderState>()));
     let est_working_set = est_groups.saturating_mul(est_bytes_per_group);
     let mem_parts = est_working_set
         .div_ceil(TARGET_OWNER_PARTITION_BYTES)
@@ -1159,6 +1174,7 @@ async fn execute_two_pass_top_k(
     // `CompositeGroupTable` immediately so only `<= P * (offset + limit)`
     // winning rows survive.
     let pass2_cfg = Arc::new(Pass2WorkerConfig {
+        rider_kinds: spec.riders.iter().map(|r| r.kind.clone()).collect(),
         spec: Arc::clone(&spec),
         object_store: Arc::clone(&object_store),
         pool: Arc::clone(&pool),
@@ -3896,6 +3912,11 @@ struct CompositeGroupTable {
     table: FlatTagTable<u32>,
     hashes: Vec<u64>,
     counts: Vec<u64>,
+    /// Shared immutable descriptor of ordinary scalar rider kinds accumulated
+    /// per group (allocated once per execution and shared across all shards).
+    rider_kinds: Arc<[RiderKind]>,
+    /// Flat row-major ordinary scalar rider states (`counts.len() * rider_kinds.len()`).
+    riders: Vec<RiderState>,
     cols: Vec<CompactKeyCol>,
     arena: StringArena,
     /// Exact payload bytes written into [`Self::arena`] to prevent phantom
@@ -3910,14 +3931,31 @@ struct CompositeGroupTable {
 }
 
 impl CompositeGroupTable {
-    /// Creates an empty [`CompositeGroupTable`] for `group_scan_cols`.
+    /// Creates an empty [`CompositeGroupTable`] for `group_scan_cols` without
+    /// ordinary scalar riders.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if any group column type is
     /// unsupported.
+    #[cfg(test)]
     fn try_new(
         group_scan_cols: &[(usize, DataType)],
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<Self> {
+        Self::try_new_with_riders(group_scan_cols, Arc::from([]), pool)
+    }
+
+    /// Creates an empty [`CompositeGroupTable`] for `group_scan_cols` and
+    /// `rider_kinds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if any group column type is
+    /// unsupported.
+    fn try_new_with_riders(
+        group_scan_cols: &[(usize, DataType)],
+        rider_kinds: Arc<[RiderKind]>,
         pool: &Arc<dyn MemoryPool>,
     ) -> DataFusionResult<Self> {
         let mut cols = Vec::with_capacity(group_scan_cols.len());
@@ -3928,6 +3966,8 @@ impl CompositeGroupTable {
             table: FlatTagTable::new(),
             hashes: Vec::new(),
             counts: Vec::new(),
+            rider_kinds,
+            riders: Vec::new(),
             cols,
             arena: StringArena::default(),
             arena_used_bytes: 0,
@@ -3959,6 +3999,11 @@ impl CompositeGroupTable {
             .allocation_size()
             .saturating_add(self.hashes.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.counts.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(
+                self.riders
+                    .capacity()
+                    .saturating_mul(size_of::<RiderState>()),
+            )
             .saturating_add(col_bytes)
             .saturating_add(self.arena.allocated_bytes())
             .saturating_add(self.dicts.allocated_bytes())
@@ -4006,6 +4051,26 @@ impl CompositeGroupTable {
         } else {
             projected_cap.saturating_mul(per_row_total)
         };
+        let num_riders = self.rider_kinds.len();
+        let next_riders_len = next_len.saturating_mul(num_riders);
+        let riders_growing = num_riders > 0 && next_riders_len > self.riders.capacity();
+        let projected_riders_cap = if riders_growing {
+            self.riders
+                .capacity()
+                .saturating_mul(2)
+                .max(16usize.saturating_mul(num_riders))
+                .max(next_riders_len)
+        } else {
+            self.riders.capacity()
+        };
+        let riders_est = if riders_growing {
+            self.riders
+                .capacity()
+                .saturating_add(projected_riders_cap)
+                .saturating_mul(size_of::<RiderState>())
+        } else {
+            projected_riders_cap.saturating_mul(size_of::<RiderState>())
+        };
         let cur_arena = self.arena.allocated_bytes();
         let arena_projected =
             cur_arena.saturating_add(self.arena.estimate_growth_for_lengths(extra_arena_lengths));
@@ -4017,18 +4082,21 @@ impl CompositeGroupTable {
             .saturating_add(extra_dict_payload_bytes);
         let projected = table_est
             .saturating_add(vecs_est)
+            .saturating_add(riders_est)
             .saturating_add(arena_projected)
             .saturating_add(dict_est);
         self.reservation.sync(projected)?;
         Ok(table_growing
             || vec_growing
+            || riders_growing
             || arena_growing
             || extra_dict_slots > 0
             || extra_dict_payload_bytes > 0)
     }
 
     /// Probes or inserts borrowed composite key `vals` with precomputed `hash`,
-    /// preserving zero-copy dictionary representatives from `worker_dicts`.
+    /// preserving zero-copy dictionary representatives from `worker_dicts` and
+    /// returning the group's dense slot index.
     ///
     /// # Errors
     ///
@@ -4040,7 +4108,7 @@ impl CompositeGroupTable {
         worker_dicts: Option<&DictRegistry>,
         hash: u64,
         delta: u64,
-    ) -> DataFusionResult<()> {
+    ) -> DataFusionResult<usize> {
         if let Some(&slot) = self.table.find(hash, |&s| {
             let idx = s as usize;
             if self.hashes[idx] != hash {
@@ -4055,7 +4123,7 @@ impl CompositeGroupTable {
         }) {
             let idx = slot as usize;
             self.counts[idx] = self.counts[idx].saturating_add(delta);
-            return Ok(());
+            return Ok(idx);
         }
 
         let mut extra_arena = 0usize;
@@ -4111,11 +4179,91 @@ impl CompositeGroupTable {
         self.arena_used_bytes = self.arena_used_bytes.saturating_add(extra_arena);
         self.hashes.push(hash);
         self.counts.push(delta);
+        for kind in self.rider_kinds.iter() {
+            self.riders.push(RiderState::for_kind(kind));
+        }
         let hashes_ref = &self.hashes;
         self.table
             .insert_unique(hash, slot, |&s| hashes_ref[s as usize]);
         if grew {
             self.reservation.sync_exact(self.allocated_bytes())?;
+        }
+        Ok(slot as usize)
+    }
+
+    /// Updates all ordinary scalar rider accumulators for group `slot` from
+    /// full-span Arrow arrays at `row`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on unsupported rider array types or
+    /// mismatched rider state.
+    #[inline]
+    fn update_riders_from_arrow(
+        &mut self,
+        slot: usize,
+        rider_arrays: &[Option<&dyn Array>],
+        row: usize,
+        row_valid: bool,
+    ) -> DataFusionResult<()> {
+        let num_riders = self.rider_kinds.len();
+        if num_riders == 0 {
+            return Ok(());
+        }
+        let base = slot * num_riders;
+        for (r_idx, kind) in self.rider_kinds.iter().enumerate() {
+            update_rider_state_from_arrow(
+                &mut self.riders[base + r_idx],
+                kind,
+                rider_arrays[r_idx],
+                row,
+                row_valid,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Updates all ordinary scalar rider accumulators for group `slot` from
+    /// Pass-2 decoded rider columns (which may be either `take`-compacted at
+    /// `compact_idx` or full-span at `orig_row`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on unsupported rider array types or
+    /// mismatched rider state.
+    #[inline]
+    fn update_riders_from_pass2_cols(
+        &mut self,
+        slot: usize,
+        rider_cols: &[Option<Pass2RiderCol>],
+        orig_row: usize,
+        compact_idx: usize,
+        row_valid: bool,
+    ) -> DataFusionResult<()> {
+        let num_riders = self.rider_kinds.len();
+        if num_riders == 0 {
+            return Ok(());
+        }
+        let base = slot * num_riders;
+        for (r_idx, kind) in self.rider_kinds.iter().enumerate() {
+            let (arr_opt, row) = match &rider_cols[r_idx] {
+                Some(rc) => (
+                    Some(rc.array.as_ref()),
+                    if rc.is_full_span {
+                        orig_row
+                    } else {
+                        compact_idx
+                    },
+                ),
+                None => (None, orig_row),
+            };
+            update_rider_state_from_arrow(
+                &mut self.riders[base + r_idx],
+                kind,
+                arr_opt,
+                row,
+                row_valid,
+            )?;
         }
         Ok(())
     }
@@ -4232,6 +4380,14 @@ impl CompositeGroupTable {
             }) {
                 let idx = slot as usize;
                 self.counts[idx] = self.counts[idx].saturating_add(cnt);
+                let num_riders = self.rider_kinds.len();
+                if num_riders > 0 {
+                    let dst_base = idx * num_riders;
+                    let src_base = src_slot * num_riders;
+                    for r in 0..num_riders {
+                        self.riders[dst_base + r].merge_from(&other.riders[src_base + r]);
+                    }
+                }
                 continue;
             }
 
@@ -4263,6 +4419,12 @@ impl CompositeGroupTable {
             self.arena_used_bytes = self.arena_used_bytes.saturating_add(extra_arena);
             self.hashes.push(hash);
             self.counts.push(cnt);
+            let num_riders = self.rider_kinds.len();
+            if num_riders > 0 {
+                let src_base = src_slot * num_riders;
+                self.riders
+                    .extend_from_slice(&other.riders[src_base..src_base + num_riders]);
+            }
             let hashes_ref = &self.hashes;
             self.table
                 .insert_unique(hash, slot, |&s| hashes_ref[s as usize]);
@@ -4307,21 +4469,43 @@ struct Pass2WorkerShards {
 }
 
 impl Pass2WorkerShards {
-    /// Creates `num_partitions` empty Pass-2 shards for `group_scan_cols`.
+    /// Creates `num_partitions` empty Pass-2 shards for `group_scan_cols`
+    /// without ordinary scalar riders.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if any group column type is
     /// unsupported.
+    #[cfg(test)]
     fn try_new(
         group_scan_cols: &[(usize, DataType)],
+        num_partitions: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<Self> {
+        Self::try_new_with_riders(group_scan_cols, Arc::from([]), num_partitions, pool)
+    }
+
+    /// Creates `num_partitions` empty Pass-2 shards for `group_scan_cols` and
+    /// `rider_kinds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if any group column type is
+    /// unsupported.
+    fn try_new_with_riders(
+        group_scan_cols: &[(usize, DataType)],
+        rider_kinds: Arc<[RiderKind]>,
         num_partitions: usize,
         pool: &Arc<dyn MemoryPool>,
     ) -> DataFusionResult<Self> {
         let p = num_partitions.max(1);
         let mut shards = Vec::with_capacity(p);
         for _ in 0..p {
-            shards.push(CompositeGroupTable::try_new(group_scan_cols, pool)?);
+            shards.push(CompositeGroupTable::try_new_with_riders(
+                group_scan_cols,
+                Arc::clone(&rider_kinds),
+                pool,
+            )?);
         }
         Ok(Self {
             shards,
@@ -4372,11 +4556,22 @@ impl Pass2WorkerShards {
     /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new group
     /// exceeds the memory pool.
     #[inline]
-    fn add_group(&mut self, vals: &[BorrowedKeyVal<'_>], delta: u64) -> DataFusionResult<()> {
+    fn add_group_with_riders(
+        &mut self,
+        vals: &[BorrowedKeyVal<'_>],
+        delta: u64,
+        rider_arrays: &[Option<&dyn Array>],
+        row: usize,
+        row_valid: bool,
+    ) -> DataFusionResult<()> {
         let hash = hash_composite_probe(vals, &self.hasher);
         let part = partition_for_hash(hash, self.part_mask);
         let worker_dicts = (!self.worker_dicts.dicts().is_empty()).then_some(&self.worker_dicts);
-        self.shards[part].add_group_with_hash(vals, worker_dicts, hash, delta)
+        let slot = self.shards[part].add_group_with_hash(vals, worker_dicts, hash, delta)?;
+        if !rider_arrays.is_empty() {
+            self.shards[part].update_riders_from_arrow(slot, rider_arrays, row, row_valid)?;
+        }
+        Ok(())
     }
 }
 
@@ -4386,6 +4581,10 @@ impl Pass2WorkerShards {
 struct WinningRows {
     cols: Vec<CompactKeyCol>,
     counts: Vec<u64>,
+    /// Flat row-major finalized rider states (`counts.len() * num_riders`).
+    riders: Vec<RiderState>,
+    /// Number of ordinary scalar rider accumulators stored per winning row.
+    num_riders: usize,
     arena: StringArena,
     dicts: DictRegistry,
     _reservation: FusedReservation,
@@ -4455,8 +4654,13 @@ impl WinningRows {
             .worst_case_growth_bytes(dict_count)
             .saturating_add(dict_payload_bytes);
         let slot_map_bytes = src_dict_len.saturating_mul(size_of::<u32>());
+        let num_riders = table.rider_kinds.len();
+        let riders_est_bytes = n
+            .saturating_mul(num_riders)
+            .saturating_mul(size_of::<RiderState>());
         let est_bytes = n
             .saturating_mul(size_of::<u64>())
+            .saturating_add(riders_est_bytes)
             .saturating_add(col_vec_bytes)
             .saturating_add(arena_needed)
             .saturating_add(dict_growth)
@@ -4481,6 +4685,7 @@ impl WinningRows {
             .map(|c| CompactKeyCol::with_capacity(c.family(), n))
             .collect();
         let mut counts = Vec::with_capacity(n);
+        let mut riders = Vec::with_capacity(n.saturating_mul(num_riders));
         let mut arena = StringArena::with_capacity(arena_needed);
         for (i, (&slot, acc)) in winning_slots.iter().zip(winning_acc).enumerate() {
             if (i & CANCEL_POLL_MASK) == 0 {
@@ -4490,6 +4695,10 @@ impl WinningRows {
                 dst_col.push_from_other(&mut arena, src_col, slot, &table.arena, &dict_slot_map)?;
             }
             counts.push(acc.lo);
+            if num_riders > 0 {
+                let base = slot * num_riders;
+                riders.extend_from_slice(&table.riders[base..base + num_riders]);
+            }
         }
         drop(dict_slot_map);
         let actual: usize = cols
@@ -4497,12 +4706,15 @@ impl WinningRows {
             .map(CompactKeyCol::allocated_bytes)
             .sum::<usize>()
             .saturating_add(counts.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(riders.capacity().saturating_mul(size_of::<RiderState>()))
             .saturating_add(arena.allocated_bytes())
             .saturating_add(dicts.allocated_bytes());
         reservation.sync_exact(actual)?;
         Ok(Self {
             cols,
             counts,
+            riders,
+            num_riders,
             arena,
             dicts,
             _reservation: reservation,
@@ -4569,8 +4781,13 @@ impl WinningRows {
             .worst_case_growth_bytes(raw_ref_count)
             .saturating_add(dict_payload_upper_bound);
         let remap_bytes = estimate_hashmap_bytes::<(usize, u32), u32>(raw_ref_count);
+        let num_riders = parts.first().map_or(0, |p| p.num_riders);
+        let riders_est_bytes = n
+            .saturating_mul(num_riders)
+            .saturating_mul(size_of::<RiderState>());
         let est_bytes = n
             .saturating_mul(size_of::<u64>())
+            .saturating_add(riders_est_bytes)
             .saturating_add(col_vec_bytes)
             .saturating_add(arena_needed)
             .saturating_add(dict_growth)
@@ -4610,6 +4827,7 @@ impl WinningRows {
             Vec::with_capacity(num_cols)
         };
         let mut counts = Vec::with_capacity(n);
+        let mut riders = Vec::with_capacity(n.saturating_mul(num_riders));
         let mut arena = StringArena::with_capacity(arena_needed);
         for (i, &(p_idx, row_idx)) in refs.iter().enumerate() {
             if (i & CANCEL_POLL_MASK) == 0 {
@@ -4657,6 +4875,10 @@ impl WinningRows {
                 }
             }
             counts.push(part.counts[row_idx]);
+            if num_riders > 0 {
+                let base = row_idx * num_riders;
+                riders.extend_from_slice(&part.riders[base..base + num_riders]);
+            }
         }
         drop(remap);
         let actual: usize = cols
@@ -4664,12 +4886,15 @@ impl WinningRows {
             .map(CompactKeyCol::allocated_bytes)
             .sum::<usize>()
             .saturating_add(counts.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(riders.capacity().saturating_mul(size_of::<RiderState>()))
             .saturating_add(arena.allocated_bytes())
             .saturating_add(dicts.allocated_bytes());
         reservation.sync_exact(actual)?;
         Ok(Self {
             cols,
             counts,
+            riders,
+            num_riders,
             arena,
             dicts,
             _reservation: reservation,
@@ -4813,6 +5038,7 @@ fn estimate_output_batch_bytes_inner(
         .saturating_mul(size_of::<ArrayRef>());
     let mut seen_group = vec![false; spec.group_scan_cols.len()];
     let mut seen_count = false;
+    let mut seen_rider = vec![false; spec.riders.len()];
     let null_bitmap_bytes = num_rows.div_ceil(8).saturating_add(64);
 
     for (out_idx, mapping) in spec.output_col_map.iter().enumerate() {
@@ -4826,6 +5052,34 @@ fn estimate_output_batch_bytes_inner(
                 total = total
                     .saturating_add(num_rows.saturating_mul(size_of::<i64>()))
                     .saturating_add(64);
+            }
+            TwoPassOutputCol::Rider(r_idx) => {
+                if seen_rider[r_idx] {
+                    continue;
+                }
+                seen_rider[r_idx] = true;
+                let dt = spec.output_schema.field(out_idx).data_type();
+                let col_est = match dt {
+                    DataType::Int8 | DataType::UInt8 => num_rows
+                        .saturating_mul(size_of::<Option<i8>>() + size_of::<i8>())
+                        .saturating_add(null_bitmap_bytes)
+                        .saturating_add(64),
+                    DataType::Int16 | DataType::UInt16 => num_rows
+                        .saturating_mul(size_of::<Option<i16>>() + size_of::<i16>())
+                        .saturating_add(null_bitmap_bytes)
+                        .saturating_add(64),
+                    DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => {
+                        num_rows
+                            .saturating_mul(size_of::<Option<i32>>() + size_of::<i32>())
+                            .saturating_add(null_bitmap_bytes)
+                            .saturating_add(64)
+                    }
+                    _ => num_rows
+                        .saturating_mul(size_of::<Option<i64>>() + size_of::<i64>())
+                        .saturating_add(null_bitmap_bytes)
+                        .saturating_add(64),
+                };
+                total = total.saturating_add(col_est);
             }
             TwoPassOutputCol::GroupCol(pos) => {
                 if seen_group[pos] {
@@ -4999,7 +5253,12 @@ fn fold_bounded_owner_subpartition(
     split_path: u64,
 ) -> DataFusionResult<()> {
     check_cancelled(Some(ctx.cancel))?;
-    let mut dst = CompositeGroupTable::try_new(&ctx.spec.group_scan_cols, ctx.pool)?;
+    let rider_kinds = ctx
+        .shards
+        .first()
+        .map_or_else(|| Arc::from([]), |s| Arc::clone(&s.rider_kinds));
+    let mut dst =
+        CompositeGroupTable::try_new_with_riders(&ctx.spec.group_scan_cols, rider_kinds, ctx.pool)?;
     let enforce_limit = ctx.owner_group_limit.max(1);
     let mut overflowed = false;
     for src in ctx.shards {
@@ -5245,6 +5504,7 @@ fn borrowed_col_sort_val<'a>(
 /// Shared immutable configuration for Pass-2 parallel workers.
 struct Pass2WorkerConfig {
     spec: Arc<FusedTwoPassTopKSpec>,
+    rider_kinds: Arc<[RiderKind]>,
     object_store: Arc<dyn ObjectStore>,
     pool: Arc<dyn MemoryPool>,
     admission: Arc<CompactAdmitSet>,
@@ -5273,6 +5533,7 @@ async fn run_pass2_parallel_topk(
     let pool = &pool_owned;
     let admitted_key_count = shared.admission.admitted_key_count();
     let num_group_cols = spec.group_scan_cols.len();
+    let num_riders = spec.riders.len();
     let retention_bound = spec
         .admission_spec
         .offset()
@@ -5288,6 +5549,7 @@ async fn run_pass2_parallel_topk(
                 worker_count,
                 admitted_key_count,
                 num_group_cols,
+                num_riders,
                 retention_bound,
             )
         },
@@ -5367,8 +5629,12 @@ async fn run_pass2_worker(
     cfg: Arc<Pass2WorkerConfig>,
 ) -> DataFusionResult<Pass2WorkerShards> {
     let _overlap_guard = cfg.diag.as_ref().map(TwoPassDiagCounters::enter_worker);
-    let mut shards =
-        Pass2WorkerShards::try_new(&cfg.spec.group_scan_cols, num_partitions, &cfg.pool)?;
+    let mut shards = Pass2WorkerShards::try_new_with_riders(
+        &cfg.spec.group_scan_cols,
+        Arc::clone(&cfg.rider_kinds),
+        num_partitions,
+        &cfg.pool,
+    )?;
     let mut aux_reservation = FusedReservation::new("FusedTwoPassTopK::pass2_aux", &cfg.pool);
     let mut scratch = ScalarTileScratch::default();
     let mut admitted_rows: Vec<u32> = Vec::new();
@@ -5474,11 +5740,16 @@ fn pre_admit_pass2_aux(
         next_admitted_cap.saturating_mul(size_of::<u32>())
     };
     let num_group_cols = bctx.spec.group_scan_cols.len();
-    let aux_vecs_bytes = num_group_cols.saturating_mul(
-        size_of::<BorrowedKeyVal<'_>>()
-            .saturating_add(size_of::<ArrayRef>())
-            .saturating_add(size_of::<&dyn Array>()),
-    );
+    let num_riders = bctx.spec.riders.len();
+    let aux_vecs_bytes = num_group_cols
+        .saturating_mul(
+            size_of::<BorrowedKeyVal<'_>>()
+                .saturating_add(size_of::<ArrayRef>())
+                .saturating_add(size_of::<&dyn Array>()),
+        )
+        .saturating_add(num_riders.saturating_mul(
+            size_of::<Option<Pass2RiderCol>>().saturating_add(size_of::<Option<&dyn Array>>()),
+        ));
     let peak = tile_scratch_bytes
         .saturating_add(admitted_bytes)
         .saturating_add(aux_vecs_bytes);
@@ -5543,6 +5814,12 @@ fn consume_pass2_scan_batch(
                 .iter()
                 .map(|&(scan_col, _)| rb.column(scan_col).as_ref())
                 .collect();
+            let rider_arrays: Vec<Option<&dyn Array>> = bctx
+                .spec
+                .riders
+                .iter()
+                .map(|r| r.col_idx.map(|scan_col| rb.column(scan_col).as_ref()))
+                .collect();
             if let Some(d) = bctx.diag
                 && group_arrays.iter().any(|arr| {
                     matches!(
@@ -5560,6 +5837,7 @@ fn consume_pass2_scan_batch(
             }
             aggregate_admitted_arrow_rows(
                 &group_arrays,
+                &rider_arrays,
                 None,
                 bctx.admitted_rows,
                 bctx.shards,
@@ -5724,6 +6002,67 @@ fn consume_pass2_scan_batch(
                     d.full_string_fallback_rows.add(surviving);
                 }
 
+                // 3. Decode ONLY surviving rows of ordinary scalar rider columns
+                //    (never projected in Pass 1!), reusing any already-decoded
+                //    Arrow array for the same `scan_col`.
+                let mut rider_cols: Vec<Option<Pass2RiderCol>> =
+                    Vec::with_capacity(bctx.spec.riders.len());
+                for (r_idx, rider) in bctx.spec.riders.iter().enumerate() {
+                    let Some(scan_col) = rider.col_idx else {
+                        rider_cols.push(None);
+                        continue;
+                    };
+                    // Reuse an earlier rider column that decoded the same `scan_col`.
+                    if let Some(prev) = bctx.spec.riders[..r_idx].iter().enumerate().find_map(
+                        |(prev_idx, prev_r)| {
+                            (prev_r.col_idx == Some(scan_col))
+                                .then(|| rider_cols[prev_idx].as_ref())
+                                .flatten()
+                        },
+                    ) {
+                        rider_cols.push(Some(prev.clone()));
+                        continue;
+                    }
+                    // Reuse an already-decoded Arrow group column for the same `scan_col`.
+                    if let Some((g_pos, Pass2ColData::Arrow(arr))) =
+                        bctx.spec.group_scan_cols.iter().enumerate().find_map(
+                            |(pos, &(g_col, _))| {
+                                (g_col == scan_col).then(|| (pos, &col_inputs[pos]))
+                            },
+                        )
+                    {
+                        let is_full_span = !use_take
+                            || (reused_full_scalar && g_pos == bctx.spec.scalar_group_pos);
+                        rider_cols.push(Some(Pass2RiderCol {
+                            array: Arc::clone(arr),
+                            is_full_span,
+                        }));
+                        continue;
+                    }
+                    let field_arr = struct_arr.unmasked_field(scan_col);
+                    let sliced = if base_off == 0 && base_len == field_arr.len() {
+                        field_arr.clone()
+                    } else {
+                        field_arr
+                            .slice(base_off..base_off + base_len)
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    };
+                    let target = if let Some(ref idx_arr) = take_indices {
+                        sliced
+                            .take(idx_arr.clone())
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    } else {
+                        sliced
+                    };
+                    let arrow_col = target
+                        .execute_arrow(None, bctx.ctx)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    rider_cols.push(Some(Pass2RiderCol {
+                        array: arrow_col,
+                        is_full_span: !use_take,
+                    }));
+                }
+
                 drop(take_indices);
                 if take_bytes > 0 {
                     bctx.aux_reservation.sync_exact(base_aux)?;
@@ -5732,8 +6071,8 @@ fn consume_pass2_scan_batch(
                 if use_take {
                     aggregate_taken_pass2_cols(
                         &col_inputs,
-                        bctx.spec.scalar_group_pos,
-                        reused_full_scalar,
+                        &rider_cols,
+                        reused_full_scalar.then_some(bctx.spec.scalar_group_pos),
                         ancestor_mask.as_ref(),
                         bctx.admitted_rows,
                         bctx.shards,
@@ -5742,6 +6081,7 @@ fn consume_pass2_scan_batch(
                 } else {
                     aggregate_admitted_pass2_cols(
                         &col_inputs,
+                        &rider_cols,
                         ancestor_mask.as_ref(),
                         bctx.admitted_rows,
                         bctx.shards,
@@ -6240,6 +6580,16 @@ enum Pass2ColData {
     Dict { codes: ArrayRef, dict_slot: u32 },
 }
 
+/// Decoded rider column input for Pass-2 survivor aggregation.
+#[derive(Clone)]
+struct Pass2RiderCol {
+    /// Decoded Arrow array for this rider column.
+    array: ArrayRef,
+    /// `true` when `array` is indexed by `orig_row` (full span), `false` when
+    /// `take`-compacted and indexed by `compact_idx`.
+    is_full_span: bool,
+}
+
 /// Resolves an unwrapped Vortex dictionary `values` array into a zero-copy
 /// [`DictValuesSlice`], returning `Ok(None)` for non-string/binary value types.
 ///
@@ -6361,8 +6711,8 @@ fn extract_pass2_col_val<'a>(
 /// Returns a [`DataFusionError`] on decode, cancellation, or memory exhaustion.
 fn aggregate_taken_pass2_cols(
     cols: &[Pass2ColData],
-    scalar_group_pos: usize,
-    reused_full_scalar: bool,
+    rider_cols: &[Option<Pass2RiderCol>],
+    reused_full_scalar_pos: Option<usize>,
     ancestor_mask: Option<&vortex::mask::Mask>,
     admitted_rows: &[u32],
     shards: &mut Pass2WorkerShards,
@@ -6378,7 +6728,7 @@ fn aggregate_taken_pass2_cols(
         let valid = ancestor_is_valid(ancestor_mask, orig_row);
         for (pos, col) in cols.iter().enumerate() {
             if valid {
-                let row = if reused_full_scalar && pos == scalar_group_pos {
+                let row = if reused_full_scalar_pos == Some(pos) {
                     orig_row
                 } else {
                     compact_idx
@@ -6392,7 +6742,16 @@ fn aggregate_taken_pass2_cols(
         let part = partition_for_hash(hash, shards.part_mask);
         let worker_dicts =
             (!shards.worker_dicts.dicts().is_empty()).then_some(&shards.worker_dicts);
-        shards.shards[part].add_group_with_hash(&probe_buf, worker_dicts, hash, 1)?;
+        let slot = shards.shards[part].add_group_with_hash(&probe_buf, worker_dicts, hash, 1)?;
+        if !rider_cols.is_empty() {
+            shards.shards[part].update_riders_from_pass2_cols(
+                slot,
+                rider_cols,
+                orig_row,
+                compact_idx,
+                valid,
+            )?;
+        }
     }
     Ok(())
 }
@@ -6406,6 +6765,7 @@ fn aggregate_taken_pass2_cols(
 /// Returns a [`DataFusionError`] on decode, cancellation, or memory exhaustion.
 fn aggregate_admitted_pass2_cols(
     cols: &[Pass2ColData],
+    rider_cols: &[Option<Pass2RiderCol>],
     ancestor_mask: Option<&vortex::mask::Mask>,
     admitted_rows: &[u32],
     shards: &mut Pass2WorkerShards,
@@ -6430,7 +6790,10 @@ fn aggregate_admitted_pass2_cols(
         let part = partition_for_hash(hash, shards.part_mask);
         let worker_dicts =
             (!shards.worker_dicts.dicts().is_empty()).then_some(&shards.worker_dicts);
-        shards.shards[part].add_group_with_hash(&probe_buf, worker_dicts, hash, 1)?;
+        let slot = shards.shards[part].add_group_with_hash(&probe_buf, worker_dicts, hash, 1)?;
+        if !rider_cols.is_empty() {
+            shards.shards[part].update_riders_from_pass2_cols(slot, rider_cols, row, row, valid)?;
+        }
     }
     Ok(())
 }
@@ -6444,6 +6807,7 @@ fn aggregate_admitted_pass2_cols(
 /// Returns a [`DataFusionError`] on decode, cancellation, or memory exhaustion.
 fn aggregate_admitted_arrow_rows(
     group_arrays: &[&dyn Array],
+    rider_arrays: &[Option<&dyn Array>],
     ancestor_mask: Option<&vortex::mask::Mask>,
     admitted_rows: &[u32],
     shards: &mut Pass2WorkerShards,
@@ -6464,7 +6828,7 @@ fn aggregate_admitted_arrow_rows(
                 probe_buf.push(BorrowedKeyVal::Null);
             }
         }
-        shards.add_group(&probe_buf, 1)?;
+        shards.add_group_with_riders(&probe_buf, 1, rider_arrays, row, valid)?;
     }
     Ok(())
 }
@@ -6583,6 +6947,274 @@ fn extract_borrowed_val(array: &dyn Array, row: usize) -> DataFusionResult<Borro
     }
 }
 
+/// Extracts an optional signed 64-bit integer (including narrow signed/unsigned
+/// integers, dates, and timestamps) from `array` at `row` for scalar rider
+/// accumulation, unwrapping Arrow dictionary encoding when present.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `array` has an unsupported type or
+/// an invalid dictionary index.
+fn extract_rider_i64(array: &dyn Array, row: usize) -> DataFusionResult<Option<i64>> {
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        let (values, Some(idx)) = resolve_arrow_dict_entry(array, row)? else {
+            return Ok(None);
+        };
+        return extract_rider_i64(values, idx);
+    }
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    let val = match array.data_type() {
+        DataType::Int8 => i64::from(downcast_arr::<Int8Array>(array)?.value(row)),
+        DataType::Int16 => i64::from(downcast_arr::<Int16Array>(array)?.value(row)),
+        DataType::Int32 => i64::from(downcast_arr::<Int32Array>(array)?.value(row)),
+        DataType::Int64 => downcast_arr::<Int64Array>(array)?.value(row),
+        DataType::UInt8 => i64::from(downcast_arr::<UInt8Array>(array)?.value(row)),
+        DataType::UInt16 => i64::from(downcast_arr::<UInt16Array>(array)?.value(row)),
+        DataType::UInt32 => i64::from(downcast_arr::<UInt32Array>(array)?.value(row)),
+        DataType::Date32 => i64::from(downcast_arr::<Date32Array>(array)?.value(row)),
+        DataType::Date64 => downcast_arr::<Date64Array>(array)?.value(row),
+        DataType::Timestamp(unit, _) => match unit {
+            TimeUnit::Second => downcast_arr::<TimestampSecondArray>(array)?.value(row),
+            TimeUnit::Millisecond => downcast_arr::<TimestampMillisecondArray>(array)?.value(row),
+            TimeUnit::Microsecond => downcast_arr::<TimestampMicrosecondArray>(array)?.value(row),
+            TimeUnit::Nanosecond => downcast_arr::<TimestampNanosecondArray>(array)?.value(row),
+        },
+        other => {
+            return Err(DataFusionError::Execution(format!(
+                "unsupported two-pass i64 rider input type: {other:?}"
+            )));
+        }
+    };
+    Ok(Some(val))
+}
+
+/// Extracts an optional unsigned 64-bit integer from `array` at `row` for
+/// scalar rider accumulation, unwrapping Arrow dictionary encoding when present.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `array` has an unsupported type or
+/// an invalid dictionary index.
+fn extract_rider_u64(array: &dyn Array, row: usize) -> DataFusionResult<Option<u64>> {
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        let (values, Some(idx)) = resolve_arrow_dict_entry(array, row)? else {
+            return Ok(None);
+        };
+        return extract_rider_u64(values, idx);
+    }
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    let val = match array.data_type() {
+        DataType::UInt8 => u64::from(downcast_arr::<UInt8Array>(array)?.value(row)),
+        DataType::UInt16 => u64::from(downcast_arr::<UInt16Array>(array)?.value(row)),
+        DataType::UInt32 => u64::from(downcast_arr::<UInt32Array>(array)?.value(row)),
+        DataType::UInt64 => downcast_arr::<UInt64Array>(array)?.value(row),
+        other => {
+            return Err(DataFusionError::Execution(format!(
+                "unsupported two-pass u64 rider input type: {other:?}"
+            )));
+        }
+    };
+    Ok(Some(val))
+}
+
+/// Extracts an optional `f64` from any numeric Arrow `array` at `row` for
+/// `SUM(f64)` / `AVG` / `MIN` / `MAX` rider accumulation, unwrapping Arrow
+/// dictionary encoding when present.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `array` has an unsupported type or
+/// an invalid dictionary index.
+fn extract_rider_f64(array: &dyn Array, row: usize) -> DataFusionResult<Option<f64>> {
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        let (values, Some(idx)) = resolve_arrow_dict_entry(array, row)? else {
+            return Ok(None);
+        };
+        return extract_rider_f64(values, idx);
+    }
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    let val = match array.data_type() {
+        DataType::Int8 => f64::from(downcast_arr::<Int8Array>(array)?.value(row)),
+        DataType::Int16 => f64::from(downcast_arr::<Int16Array>(array)?.value(row)),
+        DataType::Int32 => f64::from(downcast_arr::<Int32Array>(array)?.value(row)),
+        DataType::Int64 => downcast_arr::<Int64Array>(array)?.value(row) as f64,
+        DataType::UInt8 => f64::from(downcast_arr::<UInt8Array>(array)?.value(row)),
+        DataType::UInt16 => f64::from(downcast_arr::<UInt16Array>(array)?.value(row)),
+        DataType::UInt32 => f64::from(downcast_arr::<UInt32Array>(array)?.value(row)),
+        DataType::UInt64 => downcast_arr::<UInt64Array>(array)?.value(row) as f64,
+        DataType::Float32 => f64::from(downcast_arr::<Float32Array>(array)?.value(row)),
+        DataType::Float64 => downcast_arr::<Float64Array>(array)?.value(row),
+        other => {
+            return Err(DataFusionError::Execution(format!(
+                "unsupported two-pass f64 rider input type: {other:?}"
+            )));
+        }
+    };
+    Ok(Some(val))
+}
+
+/// Returns `true` when `array` at `row` is non-null (unwrapping dictionary
+/// encoding when present).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on an invalid dictionary index.
+fn rider_array_is_valid(array: &dyn Array, row: usize) -> DataFusionResult<bool> {
+    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
+        let (values, Some(idx)) = resolve_arrow_dict_entry(array, row)? else {
+            return Ok(false);
+        };
+        return rider_array_is_valid(values, idx);
+    }
+    Ok(!array.is_null(row))
+}
+
+/// Updates one [`RiderState`] accumulator from an Arrow rider column at `row`,
+/// preserving exact SQL `NULL`, overflow, and `total_cmp` semantics.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] if a non-`COUNT(*)` rider is missing
+/// its input array or mismatches `kind`, or [`DataFusionError::Execution`] on
+/// unsupported column types.
+fn update_rider_state_from_arrow(
+    state: &mut RiderState,
+    kind: &RiderKind,
+    array: Option<&dyn Array>,
+    row: usize,
+    row_valid: bool,
+) -> DataFusionResult<()> {
+    match (kind, state) {
+        (RiderKind::CountStar, RiderState::Count(dst)) => {
+            *dst = dst.wrapping_add(1);
+            return Ok(());
+        }
+        (_, _) if !row_valid => return Ok(()),
+        (RiderKind::Count { .. }, RiderState::Count(dst)) => {
+            let arr = array.ok_or_else(|| {
+                DataFusionError::Internal("COUNT(col) rider missing input array".to_owned())
+            })?;
+            if rider_array_is_valid(arr, row)? {
+                *dst = dst.wrapping_add(1);
+            }
+        }
+        (RiderKind::Sum { .. }, RiderState::SumI64 { sum, has_value }) => {
+            let arr = array.ok_or_else(|| {
+                DataFusionError::Internal("SUM(i64) rider missing input array".to_owned())
+            })?;
+            if let Some(v) = extract_rider_i64(arr, row)? {
+                *sum = sum.wrapping_add(v);
+                *has_value = true;
+            }
+        }
+        (RiderKind::Sum { .. }, RiderState::SumU64 { sum, has_value }) => {
+            let arr = array.ok_or_else(|| {
+                DataFusionError::Internal("SUM(u64) rider missing input array".to_owned())
+            })?;
+            if let Some(v) = extract_rider_u64(arr, row)? {
+                *sum = sum.wrapping_add(v);
+                *has_value = true;
+            }
+        }
+        (RiderKind::Sum { .. }, RiderState::SumF64 { sum, has_value }) => {
+            let arr = array.ok_or_else(|| {
+                DataFusionError::Internal("SUM(f64) rider missing input array".to_owned())
+            })?;
+            if let Some(v) = extract_rider_f64(arr, row)? {
+                *sum += v;
+                *has_value = true;
+            }
+        }
+        (RiderKind::Avg { .. }, RiderState::Avg { sum, count }) => {
+            let arr = array.ok_or_else(|| {
+                DataFusionError::Internal("AVG(col) rider missing input array".to_owned())
+            })?;
+            if let Some(v) = extract_rider_f64(arr, row)? {
+                *sum += v;
+                *count = count.saturating_add(1);
+            }
+        }
+        (RiderKind::Min { .. }, RiderState::MinI64 { value, has_value }) => {
+            let arr = array.ok_or_else(|| {
+                DataFusionError::Internal("MIN(i64) rider missing input array".to_owned())
+            })?;
+            if let Some(v) = extract_rider_i64(arr, row)? {
+                if !*has_value || v < *value {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (RiderKind::Min { .. }, RiderState::MinU64 { value, has_value }) => {
+            let arr = array.ok_or_else(|| {
+                DataFusionError::Internal("MIN(u64) rider missing input array".to_owned())
+            })?;
+            if let Some(v) = extract_rider_u64(arr, row)? {
+                if !*has_value || v < *value {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (RiderKind::Min { .. }, RiderState::MinF64 { value, has_value }) => {
+            let arr = array.ok_or_else(|| {
+                DataFusionError::Internal("MIN(f64) rider missing input array".to_owned())
+            })?;
+            if let Some(v) = extract_rider_f64(arr, row)? {
+                if !*has_value || v.total_cmp(value) == Ordering::Less {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (RiderKind::Max { .. }, RiderState::MaxI64 { value, has_value }) => {
+            let arr = array.ok_or_else(|| {
+                DataFusionError::Internal("MAX(i64) rider missing input array".to_owned())
+            })?;
+            if let Some(v) = extract_rider_i64(arr, row)? {
+                if !*has_value || v > *value {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (RiderKind::Max { .. }, RiderState::MaxU64 { value, has_value }) => {
+            let arr = array.ok_or_else(|| {
+                DataFusionError::Internal("MAX(u64) rider missing input array".to_owned())
+            })?;
+            if let Some(v) = extract_rider_u64(arr, row)? {
+                if !*has_value || v > *value {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (RiderKind::Max { .. }, RiderState::MaxF64 { value, has_value }) => {
+            let arr = array.ok_or_else(|| {
+                DataFusionError::Internal("MAX(f64) rider missing input array".to_owned())
+            })?;
+            if let Some(v) = extract_rider_f64(arr, row)? {
+                if !*has_value || v.total_cmp(value) == Ordering::Greater {
+                    *value = v;
+                }
+                *has_value = true;
+            }
+        }
+        (kind, other) => {
+            return Err(DataFusionError::Internal(format!(
+                "mismatched two-pass rider kind {kind:?} and state {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Emits the final sorted and sliced Top-K [`RecordBatch`] from a single
 /// [`WinningRows`] partition for ONLY `indices`, reusing built `ArrayRef`s for
 /// duplicate output projections and sizing every Arrow builder explicitly.
@@ -6614,6 +7246,7 @@ fn emit_multi_partition_winners_batch(
 ) -> DataFusionResult<RecordBatch> {
     let mut built_groups: Vec<Option<ArrayRef>> = vec![None; spec.group_scan_cols.len()];
     let mut built_count: Option<ArrayRef> = None;
+    let mut built_riders: Vec<Option<ArrayRef>> = vec![None; spec.riders.len()];
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(spec.output_col_map.len());
     for (out_idx, mapping) in spec.output_col_map.iter().enumerate() {
         let out_dt = spec.output_schema.field(out_idx).data_type();
@@ -6640,11 +7273,337 @@ fn emit_multi_partition_winners_batch(
                     arr
                 }
             }
+            TwoPassOutputCol::Rider(r_idx) => {
+                if let Some(ref cached) = built_riders[r_idx] {
+                    Arc::clone(cached)
+                } else {
+                    let arr =
+                        emit_rider_column(&spec.riders[r_idx].kind, out_dt, parts, r_idx, refs)?;
+                    built_riders[r_idx] = Some(Arc::clone(&arr));
+                    arr
+                }
+            }
         };
         columns.push(col);
     }
     RecordBatch::try_new(Arc::clone(&spec.output_schema), columns)
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+}
+
+/// Emits one finalized ordinary scalar rider column across `parts` at
+/// `rider_idx` for `refs` matching `out_dt`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on rider state/type mismatch or
+/// narrowing overflow.
+fn emit_rider_column(
+    kind: &RiderKind,
+    out_dt: &DataType,
+    parts: &[WinningRows],
+    rider_idx: usize,
+    refs: &[(usize, usize)],
+) -> DataFusionResult<ArrayRef> {
+    let n = refs.len();
+    let rider_at = |p_idx: usize, row_idx: usize| -> &RiderState {
+        let part = &parts[p_idx];
+        &part.riders[row_idx * part.num_riders + rider_idx]
+    };
+    match kind {
+        RiderKind::CountStar | RiderKind::Count { .. } => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                match rider_at(p_idx, row_idx) {
+                    RiderState::Count(c) => vals.push(*c),
+                    other => {
+                        return Err(DataFusionError::Internal(format!(
+                            "mismatched two-pass count rider state: {other:?}"
+                        )));
+                    }
+                }
+            }
+            Ok(Arc::new(Int64Array::from(vals)))
+        }
+        RiderKind::Sum { output_type, .. } => match output_type {
+            DataType::UInt64 => {
+                let mut vals: Vec<Option<u64>> = Vec::with_capacity(n);
+                for &(p_idx, row_idx) in refs {
+                    match rider_at(p_idx, row_idx) {
+                        RiderState::SumU64 { sum, has_value } => {
+                            vals.push(has_value.then_some(*sum));
+                        }
+                        other => {
+                            return Err(DataFusionError::Internal(format!(
+                                "mismatched two-pass SumU64 rider state: {other:?}"
+                            )));
+                        }
+                    }
+                }
+                Ok(Arc::new(UInt64Array::from(vals)))
+            }
+            DataType::Float64 => {
+                let mut vals: Vec<Option<f64>> = Vec::with_capacity(n);
+                for &(p_idx, row_idx) in refs {
+                    match rider_at(p_idx, row_idx) {
+                        RiderState::SumF64 { sum, has_value } => {
+                            vals.push(has_value.then_some(*sum));
+                        }
+                        other => {
+                            return Err(DataFusionError::Internal(format!(
+                                "mismatched two-pass SumF64 rider state: {other:?}"
+                            )));
+                        }
+                    }
+                }
+                Ok(Arc::new(Float64Array::from(vals)))
+            }
+            _ => {
+                let mut vals: Vec<Option<i64>> = Vec::with_capacity(n);
+                for &(p_idx, row_idx) in refs {
+                    match rider_at(p_idx, row_idx) {
+                        RiderState::SumI64 { sum, has_value } => {
+                            vals.push(has_value.then_some(*sum));
+                        }
+                        other => {
+                            return Err(DataFusionError::Internal(format!(
+                                "mismatched two-pass SumI64 rider state: {other:?}"
+                            )));
+                        }
+                    }
+                }
+                Ok(Arc::new(Int64Array::from(vals)))
+            }
+        },
+        RiderKind::Avg { .. } => {
+            let mut vals: Vec<Option<f64>> = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                match rider_at(p_idx, row_idx) {
+                    RiderState::Avg { sum, count } => {
+                        vals.push((*count > 0).then(|| *sum / (*count as f64)));
+                    }
+                    other => {
+                        return Err(DataFusionError::Internal(format!(
+                            "mismatched two-pass Avg rider state: {other:?}"
+                        )));
+                    }
+                }
+            }
+            Ok(Arc::new(Float64Array::from(vals)))
+        }
+        RiderKind::Min { .. } | RiderKind::Max { .. } => {
+            emit_rider_minmax_column(out_dt, parts, rider_idx, refs)
+        }
+    }
+}
+
+/// Emits one finalized numeric/temporal `MIN`/`MAX` rider column across
+/// `parts` at `rider_idx` for `refs` matching `dt`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] on rider state/type mismatch or
+/// narrowing overflow, or [`DataFusionError::Execution`] on unsupported types.
+fn emit_rider_minmax_column(
+    dt: &DataType,
+    parts: &[WinningRows],
+    rider_idx: usize,
+    refs: &[(usize, usize)],
+) -> DataFusionResult<ArrayRef> {
+    let n = refs.len();
+    let rider_at = |p_idx: usize, row_idx: usize| -> &RiderState {
+        let part = &parts[p_idx];
+        &part.riders[row_idx * part.num_riders + rider_idx]
+    };
+    let i64_opt = |p_idx: usize, row_idx: usize| -> DataFusionResult<Option<i64>> {
+        match rider_at(p_idx, row_idx) {
+            RiderState::MinI64 { value, has_value } | RiderState::MaxI64 { value, has_value } => {
+                Ok(has_value.then_some(*value))
+            }
+            other => Err(DataFusionError::Internal(format!(
+                "mismatched two-pass i64 minmax rider state for {dt:?}: {other:?}"
+            ))),
+        }
+    };
+    let u64_opt = |p_idx: usize, row_idx: usize| -> DataFusionResult<Option<u64>> {
+        match rider_at(p_idx, row_idx) {
+            RiderState::MinU64 { value, has_value } | RiderState::MaxU64 { value, has_value } => {
+                Ok(has_value.then_some(*value))
+            }
+            other => Err(DataFusionError::Internal(format!(
+                "mismatched two-pass u64 minmax rider state for {dt:?}: {other:?}"
+            ))),
+        }
+    };
+    let f64_opt = |p_idx: usize, row_idx: usize| -> DataFusionResult<Option<f64>> {
+        match rider_at(p_idx, row_idx) {
+            RiderState::MinF64 { value, has_value } | RiderState::MaxF64 { value, has_value } => {
+                Ok(has_value.then_some(*value))
+            }
+            other => Err(DataFusionError::Internal(format!(
+                "mismatched two-pass f64 minmax rider state for {dt:?}: {other:?}"
+            ))),
+        }
+    };
+
+    match dt {
+        DataType::Int8 => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(
+                    i64_opt(p_idx, row_idx)?
+                        .map(|v| {
+                            i8::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("i8 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()?,
+                );
+            }
+            Ok(Arc::new(Int8Array::from(vals)))
+        }
+        DataType::Int16 => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(
+                    i64_opt(p_idx, row_idx)?
+                        .map(|v| {
+                            i16::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("i16 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()?,
+                );
+            }
+            Ok(Arc::new(Int16Array::from(vals)))
+        }
+        DataType::Int32 => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(
+                    i64_opt(p_idx, row_idx)?
+                        .map(|v| {
+                            i32::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("i32 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()?,
+                );
+            }
+            Ok(Arc::new(Int32Array::from(vals)))
+        }
+        DataType::Int64 => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(i64_opt(p_idx, row_idx)?);
+            }
+            Ok(Arc::new(Int64Array::from(vals)))
+        }
+        DataType::Date32 => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(
+                    i64_opt(p_idx, row_idx)?
+                        .map(|v| {
+                            i32::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("Date32 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()?,
+                );
+            }
+            Ok(Arc::new(Date32Array::from(vals)))
+        }
+        DataType::Date64 => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(i64_opt(p_idx, row_idx)?);
+            }
+            Ok(Arc::new(Date64Array::from(vals)))
+        }
+        DataType::Timestamp(unit, tz) => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(i64_opt(p_idx, row_idx)?);
+            }
+            let arr: ArrayRef = match unit {
+                TimeUnit::Second => {
+                    Arc::new(TimestampSecondArray::from(vals).with_timezone_opt(tz.clone()))
+                }
+                TimeUnit::Millisecond => {
+                    Arc::new(TimestampMillisecondArray::from(vals).with_timezone_opt(tz.clone()))
+                }
+                TimeUnit::Microsecond => {
+                    Arc::new(TimestampMicrosecondArray::from(vals).with_timezone_opt(tz.clone()))
+                }
+                TimeUnit::Nanosecond => {
+                    Arc::new(TimestampNanosecondArray::from(vals).with_timezone_opt(tz.clone()))
+                }
+            };
+            Ok(arr)
+        }
+        DataType::UInt8 => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(
+                    u64_opt(p_idx, row_idx)?
+                        .map(|v| {
+                            u8::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("u8 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()?,
+                );
+            }
+            Ok(Arc::new(UInt8Array::from(vals)))
+        }
+        DataType::UInt16 => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(
+                    u64_opt(p_idx, row_idx)?
+                        .map(|v| {
+                            u16::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("u16 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()?,
+                );
+            }
+            Ok(Arc::new(UInt16Array::from(vals)))
+        }
+        DataType::UInt32 => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(
+                    u64_opt(p_idx, row_idx)?
+                        .map(|v| {
+                            u32::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("u32 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()?,
+                );
+            }
+            Ok(Arc::new(UInt32Array::from(vals)))
+        }
+        DataType::UInt64 => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(u64_opt(p_idx, row_idx)?);
+            }
+            Ok(Arc::new(UInt64Array::from(vals)))
+        }
+        DataType::Float64 => {
+            let mut vals = Vec::with_capacity(n);
+            for &(p_idx, row_idx) in refs {
+                vals.push(f64_opt(p_idx, row_idx)?);
+            }
+            Ok(Arc::new(Float64Array::from(vals)))
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported emitted two-pass minmax rider type: {other:?}"
+        ))),
+    }
 }
 
 /// Computes exact total byte length and out-of-line (`> 12 B`) byte length of
@@ -9102,6 +10061,7 @@ mod tests {
                     (7, DataType::Utf8),
                 ],
                 scalar_group_pos: 0,
+                riders: Vec::new(),
                 admission_spec,
                 output_col_map: vec![
                     TwoPassOutputCol::GroupCol(0),
@@ -9826,7 +10786,7 @@ mod tests {
                 dict_slot: slot1,
             },
         ];
-        aggregate_admitted_pass2_cols(&cols1, None, &[0, 1, 2, 3, 4], &mut w1, None)
+        aggregate_admitted_pass2_cols(&cols1, &[], None, &[0, 1, 2, 3, 4], &mut w1, None)
             .expect("aggregate w1");
         assert_eq!(
             w1.shards[0].arena.allocated_bytes(),
@@ -9870,7 +10830,8 @@ mod tests {
                 dict_slot: slot2,
             },
         ];
-        aggregate_admitted_pass2_cols(&cols2, None, &[0, 1], &mut w2, None).expect("aggregate w2");
+        aggregate_admitted_pass2_cols(&cols2, &[], None, &[0, 1], &mut w2, None)
+            .expect("aggregate w2");
         assert_eq!(w2.shards[0].arena.allocated_bytes(), 0);
 
         // Merge w2 into w1: overlapping group (10, alpha) merges to count 4,
@@ -9949,12 +10910,12 @@ mod tests {
         // 1. Pass-2 partition sizing stays tiny for small working sets and
         //    scales up to full `worker_count.next_power_of_two()` for large
         //    working sets without hardcoded 16 / 256/W caps.
-        let p_small = pass2_owner_partition_count(32, 200, 3, 10);
+        let p_small = pass2_owner_partition_count(32, 200, 3, 0, 10);
         assert_eq!(
             p_small, 1,
             "small working set at 32c must stay compact (got P={p_small})"
         );
-        let p_large = pass2_owner_partition_count(32, 10_000_000, 3, 10);
+        let p_large = pass2_owner_partition_count(32, 10_000_000, 3, 0, 10);
         assert_eq!(
             p_large, 32,
             "large working set at 32c must scale to worker_count without throttling (got P={p_large})"
@@ -10005,6 +10966,7 @@ mod tests {
             raw_schema: Arc::clone(&output_schema),
             group_scan_cols: group_scan_cols.clone(),
             scalar_group_pos: 0,
+            riders: Vec::new(),
             admission_spec,
             output_col_map: vec![
                 TwoPassOutputCol::GroupCol(0),
@@ -11258,5 +12220,290 @@ mod tests {
 
         drop(src_table);
         assert_eq!(src_pool.reserved(), 0);
+    }
+
+    /// End-to-end Vortex parity and resource-accounting test for Q32-shaped
+    /// two-pass grouped Top-K with ordinary scalar rider aggregates (`COUNT`,
+    /// `SUM`, `AVG`, `MIN`, `MAX`), verifying:
+    /// - `FusedTwoPassTopKExec` admission and `pass1_projected_columns == 1`
+    ///   (rider columns are NEVER projected in Pass 1).
+    /// - Exact row-by-row parity against ordinary DataFusion execution with
+    ///   ties, NULL rider values, all-NULL rider groups, `OFFSET`, arbitrary
+    ///   `COUNT(*)` aggregate position, and outer projection omitting `COUNT(*)`.
+    /// - Zero memory leaks (`pool.reserved() == 0`) on completion and on
+    ///   `CompositeGroupTable` rider OOM refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn q32_scalar_riders_two_pass_exact_parity_and_resource_accounting() {
+        type HitsRow = (
+            Option<i64>,
+            Option<i32>,
+            Option<i16>,
+            Option<i16>,
+            Option<f64>,
+        );
+
+        let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let fixture = ParityFixture::new();
+        let tenant = DataTenantId::new_v7();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("watch_id", DataType::Int64, true),
+            Field::new("client_ip", DataType::Int32, true),
+            Field::new("is_refresh", DataType::Int16, true),
+            Field::new("resolution_width", DataType::Int16, true),
+            Field::new("score", DataType::Float64, true),
+        ]));
+
+        // Write 2 Vortex files with overlapping hot groups, ties, NULL rider
+        // values, an all-NULL rider group, NULL watch_id rows, and many
+        // singleton watch_id rows eliminated by Pass 1.
+        let write_hits_file = |rel_path: &str, base_ts: i64, rows: Vec<HitsRow>| {
+            let schema = Arc::clone(&schema);
+            let warehouse = Arc::clone(&fixture.warehouse);
+            let rel_path = rel_path.to_owned();
+            async move {
+                let n = rows.len();
+                let batch = RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(
+                            TimestampMicrosecondArray::from(
+                                (0..n)
+                                    .map(|i| base_ts + i64::try_from(i).expect("row index"))
+                                    .collect::<Vec<_>>(),
+                            )
+                            .with_timezone("UTC"),
+                        ),
+                        Arc::new(Int64Array::from(
+                            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(Int32Array::from(
+                            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(Int16Array::from(
+                            rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(Int16Array::from(
+                            rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(Float64Array::from(
+                            rows.iter().map(|r| r.4).collect::<Vec<_>>(),
+                        )),
+                    ],
+                )
+                .expect("hits batch");
+                let mut writer = BifrostVortexWriter::try_new_with_options(
+                    Vec::new(),
+                    batch.schema_ref(),
+                    &rel_path,
+                    VortexWriterOptions {
+                        time_column: Some("ts"),
+                        two_layer_compact: false,
+                        ..VortexWriterOptions::default()
+                    },
+                )
+                .expect("writer");
+                writer.write(&batch).expect("write batch");
+                let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish vortex");
+                let bytes = Bytes::from(raw_bytes);
+                let len = bytes.len();
+                warehouse
+                    .storage()
+                    .objects()
+                    .put(&ObjectPath::from(rel_path.as_str()), bytes.into())
+                    .await
+                    .expect("put vortex");
+                (rel_path, len)
+            }
+        };
+
+        let mut rows_f1 = vec![
+            // Top group (watch_id=10, client_ip=100): 4 rows across both files
+            (Some(10), Some(100), Some(1), Some(1920), Some(1.5)),
+            (Some(10), Some(100), None, Some(1280), Some(-2.0)),
+            // Tied count=3 group A (watch_id=20, client_ip=200): all-NULL riders
+            (Some(20), Some(200), None, None, None),
+            (Some(20), Some(200), None, None, None),
+            // Tied count=3 group B (watch_id=30, client_ip=300): mixed NULLs
+            (Some(30), Some(300), Some(0), Some(800), Some(10.0)),
+            (Some(30), Some(300), Some(1), None, Some(20.0)),
+            // Count=2 group with NULL watch_id
+            (None, Some(400), Some(1), Some(1024), Some(3.25)),
+            (None, Some(400), Some(0), Some(2048), None),
+            // Same watch_id=10, different client_ip=101 (count=2)
+            (Some(10), Some(101), Some(1), Some(640), Some(0.5)),
+        ];
+        // Add 60 singleton watch_id rows in file 1.
+        for s in 1_000_i64..1_060 {
+            rows_f1.push((
+                Some(s),
+                Some((s % 17) as i32),
+                Some((s % 2) as i16),
+                Some(1000 + (s % 50) as i16),
+                Some(s as f64 * 0.1),
+            ));
+        }
+
+        let mut rows_f2 = vec![
+            // Remaining rows for (10, 100) -> total count=4
+            (Some(10), Some(100), Some(1), Some(1600), Some(4.5)),
+            (Some(10), Some(100), Some(0), None, Some(2.0)),
+            // Remaining row for (20, 200) -> total count=3, still all-NULL riders
+            (Some(20), Some(200), None, None, None),
+            // Remaining row for (30, 300) -> total count=3
+            (Some(30), Some(300), Some(1), Some(1200), Some(5.0)),
+            // Remaining row for (10, 101) -> total count=2
+            (Some(10), Some(101), Some(0), Some(800), Some(-1.5)),
+            // Another count=2 group (watch_id=40, client_ip=NULL)
+            (Some(40), None, Some(1), Some(1440), Some(7.0)),
+            (Some(40), None, Some(1), Some(1440), Some(9.0)),
+        ];
+        // Add 60 more singleton watch_id rows in file 2.
+        for s in 2_000_i64..2_060 {
+            rows_f2.push((
+                Some(s),
+                Some((s % 19) as i32),
+                Some((s % 2) as i16),
+                Some(900 + (s % 40) as i16),
+                Some(s as f64 * 0.2),
+            ));
+        }
+
+        let f1 = write_hits_file("tenant/q32_f1.vortex", 1_700_000_000_000_000, rows_f1).await;
+        let f2 = write_hits_file("tenant/q32_f2.vortex", 1_700_000_001_000_000, rows_f2).await;
+
+        let config = SessionConfig::new().with_target_partitions(4);
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_table(
+            "hits",
+            Arc::new(MultiFileTable {
+                schema: Arc::clone(&schema),
+                warehouse: Arc::clone(&fixture.warehouse),
+                tenant,
+                files: vec![f1, f2],
+                max_partitions: Some(4),
+            }),
+        )
+        .expect("register hits");
+
+        let queries = [
+            (
+                "Q32 exact shape",
+                "SELECT watch_id, client_ip, COUNT(*) AS c, SUM(is_refresh), AVG(resolution_width) \
+                 FROM hits GROUP BY watch_id, client_ip ORDER BY c DESC, watch_id ASC LIMIT 10",
+            ),
+            (
+                "Q32 OFFSET + all 5 rider kinds + COUNT(*) last",
+                "SELECT watch_id, client_ip, SUM(is_refresh) AS s_ref, COUNT(is_refresh) AS c_ref, \
+                        AVG(resolution_width) AS avg_w, MIN(score) AS min_s, MAX(score) AS max_s, \
+                        COUNT(*) AS c \
+                 FROM hits GROUP BY watch_id, client_ip ORDER BY c DESC, watch_id ASC LIMIT 5 OFFSET 2",
+            ),
+            (
+                "Q32 COUNT(*) omitted from SELECT",
+                "SELECT watch_id, client_ip, SUM(is_refresh), AVG(resolution_width) \
+                 FROM hits GROUP BY watch_id, client_ip ORDER BY COUNT(*) DESC, watch_id ASC LIMIT 6",
+            ),
+        ];
+
+        for (label, sql) in queries {
+            let baseline = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = fuse_vortex_plans(Arc::clone(&baseline));
+            let display = format!("{}", displayable(fused.as_ref()).indent(true));
+            assert!(
+                display.contains("FusedTwoPassTopKExec"),
+                "{label} must fuse into FusedTwoPassTopKExec, got:\n{display}"
+            );
+
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+            let runtime = Arc::new(
+                datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                    .with_memory_pool(Arc::clone(&pool))
+                    .build()
+                    .expect("runtime"),
+            );
+            let task_ctx = Arc::new(TaskContext::new(
+                None,
+                "q32_parity".to_owned(),
+                ctx.copied_config(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                runtime,
+            ));
+
+            let expected_batches = collect(baseline, Arc::clone(&task_ctx))
+                .await
+                .expect("baseline collect");
+            let actual_batches = collect(Arc::clone(&fused), Arc::clone(&task_ctx))
+                .await
+                .expect("fused collect");
+
+            let expected_str = format!(
+                "{}",
+                arrow::util::pretty::pretty_format_batches(&expected_batches).expect("format")
+            );
+            let actual_str = format!(
+                "{}",
+                arrow::util::pretty::pretty_format_batches(&actual_batches).expect("format")
+            );
+            assert_eq!(
+                actual_str, expected_str,
+                "{label} exact row-by-row parity mismatch"
+            );
+
+            let pass1_cols = plan_metric_sum(fused.as_ref(), TWO_PASS_PASS1_PROJECTED_COLS_METRIC);
+            assert_eq!(
+                pass1_cols, 1,
+                "{label} must project exactly 1 column in Pass 1 (got {pass1_cols})"
+            );
+
+            drop(expected_batches);
+            drop(actual_batches);
+            drop(fused);
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "{label} must settle pool.reserved() == 0 after drop"
+            );
+        }
+
+        // Verify rider accumulator bytes are pre-admitted on CompositeGroupTable
+        // and settle cleanly to 0 on OOM refusal.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128));
+        let group_cols = [(0_usize, DataType::Int64), (1_usize, DataType::Int32)];
+        let rider_kinds: Arc<[RiderKind]> = Arc::from([
+            RiderKind::Sum {
+                input_type: DataType::Int16,
+                output_type: DataType::Int64,
+            },
+            RiderKind::Avg {
+                input_type: DataType::Int16,
+            },
+        ]);
+        let mut table =
+            CompositeGroupTable::try_new_with_riders(&group_cols, rider_kinds, &tight_pool)
+                .expect("new table with riders");
+        let vals = [BorrowedKeyVal::Int64(1), BorrowedKeyVal::Int64(2)];
+        let h = hash_composite_probe(&vals, &table.hasher);
+        let res = table.add_group_with_hash(&vals, None, h, 1);
+        assert!(
+            matches!(res, Err(DataFusionError::ResourcesExhausted(_))),
+            "tiny 128B pool must refuse CompositeGroupTable rider growth, got {res:?}"
+        );
+        drop(table);
+        assert_eq!(tight_pool.reserved(), 0);
     }
 }

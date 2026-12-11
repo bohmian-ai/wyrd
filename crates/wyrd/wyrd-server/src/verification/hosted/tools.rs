@@ -1552,13 +1552,13 @@ fn descriptor(tool: BuiltinTool) -> (String, Value) {
             }, "required": ["path", "content"], "additionalProperties": false}),
         ),
         BuiltinTool::CodeRun => (
-            "Run sandboxed Python with /inputs read-only and /work writable; returns printed output \
-             and the repr of the last expression, both cut at the result limit. No network, host \
-             files, or packages. `await call_tool(name, arguments)` runs another tool this Agent \
-             declares (dotted name such as 'fs.read', JSON object arguments) and returns its JSON \
-             result, so the program can filter results before you see them; nested calls share \
-             this Agent's tool budget, and a failed call raises RuntimeError carrying the JSON \
-             problem with its stable `code`.",
+            "Run sandboxed Python that chains multiple selected JSON tools in one turn via \
+             `await call_tool(name, arguments)` (with /inputs read-only and /work writable) to \
+             filter, join, and compute before returning compact output. Returns printed output \
+             and the repr of the last expression, both cut at the result limit; no network, host \
+             files, or packages. Nested `call_tool` calls return JSON only (invoke media/image \
+             tools directly via wyrd_tool), share this Agent's tool budget, and raise \
+             RuntimeError carrying the JSON problem with its stable `code` on failure.",
             json!({"type": "object", "properties": {"source": {"type": "string"}}, "required": ["source"], "additionalProperties": false}),
         ),
         BuiltinTool::Publish => (

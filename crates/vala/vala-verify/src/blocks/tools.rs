@@ -1324,21 +1324,27 @@ impl Control {
     const fn description(self) -> &'static str {
         match self {
             Self::Search => {
-                "Find the tools selected for this Agent. Send words or an exact tool ID as \
-                 query, or {} to browse every selected tool by ID; source keeps only `wyrd` \
-                 built-ins or one Mcp Card's tools; pass next_cursor back with the same query \
-                 for more. Then call wyrd_describe_tool for a tool's exact argument schema and \
-                 wyrd_tool to invoke it. Every request counts toward the tool-call allowance."
+                "Browse or search the tools selected for this Agent; call {\"limit\": 20} once \
+                 to list up to 20 selected tools at once instead of repeated keyword searches, \
+                 or filter by query/source and pass next_cursor for more. Batch independent \
+                 wyrd_describe_tool or wyrd_tool calls in one response; if a code-execution tool \
+                 (such as code.run) is listed, prefer chaining multi-step JSON tool calls in one \
+                 script and invoke media/image tools directly. Every request counts toward the \
+                 tool-call allowance."
             }
             Self::Describe => {
                 "Return one selected tool's exact description, argument JSON Schema, result \
-                 schema, source, and effect. Call wyrd_tool with arguments matching that \
-                 schema. Describing grants nothing: the tool authorizes its target when invoked."
+                 schema, source, and effect. Emit multiple wyrd_describe_tool calls in the same \
+                 response when you need several schemas; a tool whose ID and arguments are \
+                 already known needs no re-description. Describing grants nothing: the tool \
+                 authorizes its target when invoked."
             }
             Self::Invoke => {
                 "Invoke one selected tool with {\"tool\": <ID from wyrd_search_tools>, \
-                 \"arguments\": <object matching its schema from wyrd_describe_tool>}. Returns \
-                 that tool's own result or error. A known ID needs no search first."
+                 \"arguments\": <object matching its schema from wyrd_describe_tool>}; \
+                 independent wyrd_tool calls may be emitted in parallel in one response. Returns \
+                 that tool's own result or error. A tool whose ID and argument contract are \
+                 already known needs no search or describe first."
             }
         }
     }

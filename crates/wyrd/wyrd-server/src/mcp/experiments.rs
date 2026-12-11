@@ -135,14 +135,14 @@ pub(crate) fn descriptors_unscoped() -> Vec<Tool> {
         tool::<RunQuery, Page<RunSummary>>(
             SEARCH_RUNS,
             "Search Experiment Runs",
-            "Find Runs where every given filter holds: experiment (a name or exact reference), \
-             statuses, labels and parameters by equality, metrics by comparison (eq, ne, lt, \
-             le, gt, ge) of each series' latest value, registered cards, source repository and \
-             commit, and parent_run_id. A Run without a metric satisfies no comparison on it. \
-             The latest finished Run comes first unless sort orders by started_at, ended_at \
-             or a metric with a direction; missing values sort last. For the latest finished \
-             result pass statuses [finished]. Pass next_cursor back as cursor with the same \
-             query to continue; limit defaults to 50, at most 200. Requires cards:read.",
+            "Search Experiment Runs newest-finished first (pass experiment, statuses [finished], \
+             and limit 1 for the latest finished Run). Filters by experiment (a name or exact \
+             reference), statuses, labels and parameters by equality, metrics by comparison (eq, \
+             ne, lt, le, gt, ge) of each series' latest value, registered cards, source \
+             repository and commit, and parent_run_id; a Run without a metric satisfies no \
+             comparison on it. Sort may override ordering by started_at, ended_at, or a metric \
+             with direction (missing values sort last); pass next_cursor back as cursor to \
+             continue (limit defaults to 50, at most 200). Requires cards:read.",
             true,
         ),
         tool::<MetricHistoryArgs, Page<MetricPoint>>(

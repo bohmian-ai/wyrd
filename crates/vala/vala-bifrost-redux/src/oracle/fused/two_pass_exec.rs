@@ -70,9 +70,15 @@ use futures_util::StreamExt as _;
 use object_store::ObjectStore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use vortex::array::arrays::bool::BoolArrayExt as _;
 use vortex::array::arrays::dict::DictArraySlotsExt as _;
+use vortex::array::arrays::extension::ExtensionArrayExt as _;
+use vortex::array::arrays::runend::{RunEndArrayExt as _, RunEndArraySlotsExt as _};
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{Dict, PrimitiveArray, StructArray, VarBinView, VarBinViewArray};
+use vortex::array::arrays::{
+    BoolArray, Dict, ExtensionArray, PrimitiveArray, RunEnd, StructArray, VarBinView,
+    VarBinViewArray,
+};
 use vortex::array::validity::Validity;
 use vortex::array::{
     ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _, VortexSessionExecute as _,
@@ -107,7 +113,7 @@ use crate::oracle::profile::{
     GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
 };
 use crate::oracle::vortex_engine::agg_state::{AccSlot, AggKind};
-use crate::oracle::vortex_engine::german_str::StrStore;
+use crate::oracle::vortex_engine::german_str::{StrStore, varbinview_bytes_at};
 use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
 use crate::oracle::vortex_engine::vector::{
     peel_chunked_and_slice, resolve_arrow_dict_entry, slice_validity, unwrap_prim_extension,
@@ -958,7 +964,7 @@ where
     let max_workers = target_partitions.max(1);
     let mut scheduler_reservation = FusedReservation::new("FusedTwoPassTopK::scheduler", pool);
     let seed_bytes = max_workers.saturating_mul(size_of::<Morsel>());
-    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
+    let scheduler = Arc::new(MorselScheduler::try_new_per_file_reserved(
         file_scan_config,
         max_workers,
         seed_bytes,
@@ -2719,7 +2725,8 @@ impl ScalarTileScratch {
     }
 
     /// Pre-admits `size_of::<PrimitiveTileScratch<T>>()` on `res` before
-    /// boxing a new scratch slot when `slot` is `None`.
+    /// boxing a new scratch slot when `slot` is `None`, never shrinking `res`
+    /// below any other live allocations (such as `admitted_rows`) sharing `res`.
     ///
     /// # Errors
     ///
@@ -2731,11 +2738,49 @@ impl ScalarTileScratch {
         res: &mut FusedReservation,
     ) -> DataFusionResult<&'a mut PrimitiveTileScratch<T>> {
         if slot.is_none() {
-            let needed = cur_total.saturating_add(size_of::<PrimitiveTileScratch<T>>());
-            res.sync(needed)?;
+            let next_scratch = cur_total.saturating_add(size_of::<PrimitiveTileScratch<T>>());
+            let prev_covered = cur_total.max(size_of::<PrimitiveTileScratch<i64>>());
+            let delta = next_scratch.saturating_sub(prev_covered);
+            let target = res.reserved().saturating_add(delta).max(next_scratch);
+            if target > res.reserved() {
+                res.sync(target)?;
+            }
             *slot = Some(Box::default());
         }
         Ok(slot.as_deref_mut().expect("just initialized"))
+    }
+}
+
+/// Grows `res` by `extra` bytes to pre-admit temporary decode buffers without
+/// shrinking any live buffers sharing `res`, returning the previous reserved
+/// byte count for reconciliation once temporary buffers drop.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit
+/// `extra` bytes.
+#[inline]
+fn reserve_temp_decode(res: &mut FusedReservation, extra: usize) -> DataFusionResult<usize> {
+    let prev = res.reserved();
+    if extra > 0 {
+        res.sync(prev.saturating_add(extra))?;
+    }
+    Ok(prev)
+}
+
+/// Reconciles `res` after temporary decode buffers drop while preserving
+/// `prev_reserved` and any newly allocated [`ScalarTileScratch`] growth.
+#[inline]
+fn release_temp_decode(
+    res: &mut FusedReservation,
+    prev_reserved: usize,
+    scratch_before: usize,
+    scratch_after: usize,
+) {
+    let scratch_delta = scratch_after.saturating_sub(scratch_before);
+    let target = prev_reserved.saturating_add(scratch_delta);
+    if res.reserved() > target {
+        let _ = res.sync_exact(target);
     }
 }
 
@@ -3403,8 +3448,1149 @@ fn consume_pass1_scan_batch(
     }
 }
 
+/// Unwraps a primitive-backed extension array (including composite encodings
+/// such as `DateTimeParts` whose storage dtype is primitive) into its
+/// primitive storage array without converting to Arrow, pre-admitting
+/// temporary decode bytes against `res` before executing composite encodings.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit the
+/// decoded storage buffer, or [`DataFusionError::External`] if Vortex fails to
+/// execute a composite extension encoding to its canonical [`ExtensionArray`].
+fn unwrap_or_exec_prim_extension(
+    array: VortexArrayRef,
+    ctx: &mut ExecutionCtx,
+    res: &mut FusedReservation,
+) -> DataFusionResult<VortexArrayRef> {
+    let unwrapped = unwrap_prim_extension(unwrap_shared(array));
+    if let DType::Extension(ext_dtype) = unwrapped.dtype()
+        && let DType::Primitive(ptype, _) = *ext_dtype.storage_dtype()
+    {
+        let est_bytes = unwrapped
+            .len()
+            .saturating_mul(ptype.byte_width())
+            .saturating_add(unwrapped.len().div_ceil(8));
+        let _ = reserve_temp_decode(res, est_bytes)?;
+        let ext_arr = unwrapped
+            .execute::<ExtensionArray>(ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        return Ok(ext_arr.storage_array().clone());
+    }
+    Ok(unwrapped)
+}
+
+/// Conservatively estimates [`PreparedPrimitive<T>::try_new`] peak auxiliary
+/// bytes (descriptor + 2 validity bitmaps + `len * size_of::<u64>()` covering
+/// potential RLE values/indices, widened offsets, or materialized patches).
+#[inline]
+const fn prepared_primitive_aux_bytes<T: FastLanesChunkUnpack>(len: usize) -> usize {
+    size_of::<PreparedPrimitive<T>>()
+        .saturating_add(len.div_ceil(8).saturating_mul(2))
+        .saturating_add(len.saturating_mul(size_of::<u64>()))
+}
+
+/// Prepares a [`PreparedPrimitive`] for an unsigned dictionary `codes` array,
+/// pre-admitting preparation auxiliary bytes (conjoined validity mask +
+/// descriptor + RLE/offset/patch peak) and any temporary canonicalization bytes
+/// against `res` BEFORE calling [`PreparedPrimitive::try_new`], retained until
+/// the caller's `release_temp_decode` after `prepared` drops.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit the
+/// preparation or decoded codes buffers, or [`DataFusionError::External`] if
+/// Vortex preparation or execution fails.
+fn prepare_dict_codes_unsigned<C: FastLanesChunkUnpack>(
+    codes: &VortexArrayRef,
+    ancestors: &[Validity],
+    ctx: &mut ExecutionCtx,
+    res: &mut FusedReservation,
+) -> DataFusionResult<Option<PreparedPrimitive<C>>> {
+    let prep_aux_bytes = prepared_primitive_aux_bytes::<C>(codes.len());
+    let _ = reserve_temp_decode(res, prep_aux_bytes)?;
+    if let Some(p) = PreparedPrimitive::<C>::try_new(codes.clone(), ancestors, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+    {
+        return Ok(Some(p));
+    }
+    let est_bytes = codes
+        .len()
+        .saturating_mul(size_of::<C>())
+        .saturating_add(codes.len().div_ceil(8));
+    let _ = reserve_temp_decode(res, est_bytes)?;
+    let prim = codes
+        .clone()
+        .execute::<PrimitiveArray>(ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    PreparedPrimitive::<C>::try_new(prim.into_array(), ancestors, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
+/// Reads an `i64` value at `idx` from a signed integer [`PrimitiveArray`],
+/// returning `None` if `idx` is out of bounds or `arr` is not a signed integer.
+#[inline]
+fn prim_array_i64(arr: &PrimitiveArray, idx: usize) -> Option<i64> {
+    match arr.ptype() {
+        PType::I8 => arr.as_slice::<i8>().get(idx).copied().map(i64::from),
+        PType::I16 => arr.as_slice::<i16>().get(idx).copied().map(i64::from),
+        PType::I32 => arr.as_slice::<i32>().get(idx).copied().map(i64::from),
+        PType::I64 => arr.as_slice::<i64>().get(idx).copied(),
+        _ => None,
+    }
+}
+
+/// Reads a `u64` value at `idx` from an unsigned integer [`PrimitiveArray`],
+/// returning `None` if `idx` is out of bounds or `arr` is not an unsigned
+/// integer.
+#[inline]
+fn prim_array_u64(arr: &PrimitiveArray, idx: usize) -> Option<u64> {
+    match arr.ptype() {
+        PType::U8 => arr.as_slice::<u8>().get(idx).copied().map(u64::from),
+        PType::U16 => arr.as_slice::<u16>().get(idx).copied().map(u64::from),
+        PType::U32 => arr.as_slice::<u32>().get(idx).copied().map(u64::from),
+        PType::U64 => arr.as_slice::<u64>().get(idx).copied(),
+        _ => None,
+    }
+}
+
+/// Reads a `usize` run-end boundary at `idx` from a `RunEnd` `ends` array,
+/// returning `None` if `idx` is out of bounds, negative, or non-integer.
+#[inline]
+fn run_end_usize(ends: &PrimitiveArray, idx: usize) -> Option<usize> {
+    match ends.ptype() {
+        PType::U8 => ends.as_slice::<u8>().get(idx).copied().map(usize::from),
+        PType::U16 => ends.as_slice::<u16>().get(idx).copied().map(usize::from),
+        PType::U32 => ends
+            .as_slice::<u32>()
+            .get(idx)
+            .copied()
+            .and_then(|v| usize::try_from(v).ok()),
+        PType::U64 => ends
+            .as_slice::<u64>()
+            .get(idx)
+            .copied()
+            .and_then(|v| usize::try_from(v).ok()),
+        PType::I8 => ends
+            .as_slice::<i8>()
+            .get(idx)
+            .copied()
+            .and_then(|v| usize::try_from(v).ok()),
+        PType::I16 => ends
+            .as_slice::<i16>()
+            .get(idx)
+            .copied()
+            .and_then(|v| usize::try_from(v).ok()),
+        PType::I32 => ends
+            .as_slice::<i32>()
+            .get(idx)
+            .copied()
+            .and_then(|v| usize::try_from(v).ok()),
+        PType::I64 => ends
+            .as_slice::<i64>()
+            .get(idx)
+            .copied()
+            .and_then(|v| usize::try_from(v).ok()),
+        _ => None,
+    }
+}
+
+/// Returns a [`DataFusionError::Execution`] for a valid (non-NULL) dictionary
+/// code that exceeds `dict_len`.
+#[inline]
+fn dict_code_oob_error(code: u64, dict_len: usize) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "dictionary code {code} out of bounds for dictionary of length {dict_len}"
+    ))
+}
+
+/// Consumes a primitive-valued `Dict` span in Pass 1 by decoding its compact
+/// dictionary `values` once and scanning `codes` in `<= 1,024`-row tiles into
+/// `span_ctx.scratch`, with zero Arrow conversion.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, out-of-bounds valid
+/// dictionary code, decode error, or memory exhaustion.
+fn try_pass1_dict_primitive(
+    sliced: &VortexArrayRef,
+    ancestor: &Validity,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    let Some(dict_arr) = sliced.as_opt::<Dict>() else {
+        return Ok(false);
+    };
+    let prev_reserved = span_ctx.scratch_res.reserved();
+    let scratch_before = span_ctx.scratch.allocated_bytes();
+    let values_raw = unwrap_or_exec_prim_extension(
+        dict_arr.values().clone(),
+        span_ctx.ctx,
+        span_ctx.scratch_res,
+    )?;
+    let DType::Primitive(val_ptype, _) = *values_raw.dtype() else {
+        release_temp_decode(
+            span_ctx.scratch_res,
+            prev_reserved,
+            scratch_before,
+            span_ctx.scratch.allocated_bytes(),
+        );
+        return Ok(false);
+    };
+    let values_est = values_raw
+        .len()
+        .saturating_mul(val_ptype.byte_width())
+        .saturating_add(values_raw.len().div_ceil(8));
+    let _ = reserve_temp_decode(span_ctx.scratch_res, values_est)?;
+    let values_prim = values_raw
+        .execute::<PrimitiveArray>(span_ctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let val_mask = values_prim
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(values_prim.len(), span_ctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let codes = dict_arr.codes().clone();
+    let DType::Primitive(code_ptype, _) = codes.dtype() else {
+        release_temp_decode(
+            span_ctx.scratch_res,
+            prev_reserved,
+            scratch_before,
+            span_ctx.scratch.allocated_bytes(),
+        );
+        return Ok(false);
+    };
+    let ancestors = std::slice::from_ref(ancestor);
+    let cur_scratch_bytes = span_ctx.scratch.allocated_bytes();
+
+    macro_rules! scan_dict_codes {
+        ($code_ty:ty, $slot:ident, $is_signed:expr) => {{
+            let Some(prepared) = prepare_dict_codes_unsigned::<$code_ty>(
+                &codes,
+                ancestors,
+                span_ctx.ctx,
+                span_ctx.scratch_res,
+            )?
+            else {
+                return Ok(false);
+            };
+            let scratch = ScalarTileScratch::get_or_alloc(
+                &mut span_ctx.scratch.$slot,
+                cur_scratch_bytes,
+                span_ctx.scratch_res,
+            )?;
+            let len = prepared.len();
+            if $is_signed {
+                let Pass1WorkerState::I64(scatter) = &mut *span_ctx.state else {
+                    return Ok(false);
+                };
+                let mut row = 0usize;
+                let mut prev: Option<i64> = None;
+                let mut run_dup = false;
+                while row < len {
+                    check_cancelled(span_ctx.cancel)?;
+                    let end = (row + FL_CHUNK_SIZE).min(len);
+                    let tile = prepared
+                        .decode_tile(row..end, scratch)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    if let Some(d) = span_ctx.diag {
+                        d.pass1_prepared_tiles.add(1);
+                    }
+                    match tile.validity {
+                        TileValidity::AllNull => {
+                            if let Some(p) = prev.take() {
+                                scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+                                run_dup = false;
+                            }
+                            if !tile.values.is_empty() {
+                                scatter.record_null();
+                            }
+                        }
+                        TileValidity::AllValid => {
+                            for &raw_code in tile.values {
+                                let raw_u64 = raw_code.into_u64();
+                                let code = usize::try_from(raw_u64)
+                                    .map_err(|_| dict_code_oob_error(raw_u64, values_prim.len()))?;
+                                if code >= values_prim.len() {
+                                    return Err(dict_code_oob_error(raw_u64, values_prim.len()));
+                                }
+                                if !val_mask.value(code) {
+                                    if let Some(p) = prev.take() {
+                                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+                                        run_dup = false;
+                                    }
+                                    scatter.record_null();
+                                    continue;
+                                }
+                                let Some(v) = prim_array_i64(&values_prim, code) else {
+                                    return Ok(false);
+                                };
+                                if prev == Some(v) {
+                                    run_dup = true;
+                                } else {
+                                    if let Some(p) = prev {
+                                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+                                    }
+                                    prev = Some(v);
+                                    run_dup = false;
+                                }
+                            }
+                        }
+                        TileValidity::Mask(mask) => {
+                            for (&raw_code, &is_valid) in tile.values.iter().zip(mask.iter()) {
+                                if !is_valid {
+                                    if let Some(p) = prev.take() {
+                                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+                                        run_dup = false;
+                                    }
+                                    scatter.record_null();
+                                    continue;
+                                }
+                                let raw_u64 = raw_code.into_u64();
+                                let code = usize::try_from(raw_u64)
+                                    .map_err(|_| dict_code_oob_error(raw_u64, values_prim.len()))?;
+                                if code >= values_prim.len() {
+                                    return Err(dict_code_oob_error(raw_u64, values_prim.len()));
+                                }
+                                if !val_mask.value(code) {
+                                    if let Some(p) = prev.take() {
+                                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+                                        run_dup = false;
+                                    }
+                                    scatter.record_null();
+                                    continue;
+                                }
+                                let Some(v) = prim_array_i64(&values_prim, code) else {
+                                    return Ok(false);
+                                };
+                                if prev == Some(v) {
+                                    run_dup = true;
+                                } else {
+                                    if let Some(p) = prev {
+                                        scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+                                    }
+                                    prev = Some(v);
+                                    run_dup = false;
+                                }
+                            }
+                        }
+                    }
+                    row = end;
+                }
+                if let Some(p) = prev {
+                    scatter.record_run(p, p.cast_unsigned(), run_dup)?;
+                }
+                Ok(true)
+            } else {
+                let Pass1WorkerState::U64(scatter) = &mut *span_ctx.state else {
+                    return Ok(false);
+                };
+                let mut row = 0usize;
+                let mut prev: Option<u64> = None;
+                let mut run_dup = false;
+                while row < len {
+                    check_cancelled(span_ctx.cancel)?;
+                    let end = (row + FL_CHUNK_SIZE).min(len);
+                    let tile = prepared
+                        .decode_tile(row..end, scratch)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    if let Some(d) = span_ctx.diag {
+                        d.pass1_prepared_tiles.add(1);
+                    }
+                    match tile.validity {
+                        TileValidity::AllNull => {
+                            if let Some(p) = prev.take() {
+                                scatter.record_run(p, p, run_dup)?;
+                                run_dup = false;
+                            }
+                            if !tile.values.is_empty() {
+                                scatter.record_null();
+                            }
+                        }
+                        TileValidity::AllValid => {
+                            for &raw_code in tile.values {
+                                let raw_u64 = raw_code.into_u64();
+                                let code = usize::try_from(raw_u64)
+                                    .map_err(|_| dict_code_oob_error(raw_u64, values_prim.len()))?;
+                                if code >= values_prim.len() {
+                                    return Err(dict_code_oob_error(raw_u64, values_prim.len()));
+                                }
+                                if !val_mask.value(code) {
+                                    if let Some(p) = prev.take() {
+                                        scatter.record_run(p, p, run_dup)?;
+                                        run_dup = false;
+                                    }
+                                    scatter.record_null();
+                                    continue;
+                                }
+                                let Some(v) = prim_array_u64(&values_prim, code) else {
+                                    return Ok(false);
+                                };
+                                if prev == Some(v) {
+                                    run_dup = true;
+                                } else {
+                                    if let Some(p) = prev {
+                                        scatter.record_run(p, p, run_dup)?;
+                                    }
+                                    prev = Some(v);
+                                    run_dup = false;
+                                }
+                            }
+                        }
+                        TileValidity::Mask(mask) => {
+                            for (&raw_code, &is_valid) in tile.values.iter().zip(mask.iter()) {
+                                if !is_valid {
+                                    if let Some(p) = prev.take() {
+                                        scatter.record_run(p, p, run_dup)?;
+                                        run_dup = false;
+                                    }
+                                    scatter.record_null();
+                                    continue;
+                                }
+                                let raw_u64 = raw_code.into_u64();
+                                let code = usize::try_from(raw_u64)
+                                    .map_err(|_| dict_code_oob_error(raw_u64, values_prim.len()))?;
+                                if code >= values_prim.len() {
+                                    return Err(dict_code_oob_error(raw_u64, values_prim.len()));
+                                }
+                                if !val_mask.value(code) {
+                                    if let Some(p) = prev.take() {
+                                        scatter.record_run(p, p, run_dup)?;
+                                        run_dup = false;
+                                    }
+                                    scatter.record_null();
+                                    continue;
+                                }
+                                let Some(v) = prim_array_u64(&values_prim, code) else {
+                                    return Ok(false);
+                                };
+                                if prev == Some(v) {
+                                    run_dup = true;
+                                } else {
+                                    if let Some(p) = prev {
+                                        scatter.record_run(p, p, run_dup)?;
+                                    }
+                                    prev = Some(v);
+                                    run_dup = false;
+                                }
+                            }
+                        }
+                    }
+                    row = end;
+                }
+                if let Some(p) = prev {
+                    scatter.record_run(p, p, run_dup)?;
+                }
+                Ok(true)
+            }
+        }};
+    }
+
+    let is_signed = matches!(
+        values_prim.ptype(),
+        PType::I8 | PType::I16 | PType::I32 | PType::I64
+    );
+    let is_unsigned = matches!(
+        values_prim.ptype(),
+        PType::U8 | PType::U16 | PType::U32 | PType::U64
+    );
+    if !is_signed && !is_unsigned {
+        release_temp_decode(
+            span_ctx.scratch_res,
+            prev_reserved,
+            scratch_before,
+            span_ctx.scratch.allocated_bytes(),
+        );
+        return Ok(false);
+    }
+
+    let result = match code_ptype {
+        PType::U8 => scan_dict_codes!(u8, u8, is_signed),
+        PType::U16 => scan_dict_codes!(u16, u16, is_signed),
+        PType::U32 => scan_dict_codes!(u32, u32, is_signed),
+        PType::U64 => scan_dict_codes!(u64, u64, is_signed),
+        _ => Ok(false),
+    };
+    drop(values_prim);
+    drop(val_mask);
+    release_temp_decode(
+        span_ctx.scratch_res,
+        prev_reserved,
+        scratch_before,
+        span_ctx.scratch.allocated_bytes(),
+    );
+    result
+}
+
+/// Consumes a primitive-valued `RunEnd` span in Pass 1 run-by-run without
+/// expanding runs or converting to Arrow.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn try_pass1_run_end_primitive(
+    sliced: &VortexArrayRef,
+    ancestor: &Validity,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    let Some(ree) = sliced.as_opt::<RunEnd>() else {
+        return Ok(false);
+    };
+    let DType::Primitive(val_ptype, _) = *ree.values().dtype() else {
+        return Ok(false);
+    };
+    let span_len = ree.len();
+    if span_len == 0 {
+        return Ok(true);
+    }
+    let ends_width = match ree.ends().dtype() {
+        DType::Primitive(p, _) => p.byte_width(),
+        _ => size_of::<u64>(),
+    };
+    let num_runs_est = ree.ends().len();
+    let est_bytes = num_runs_est
+        .saturating_mul(ends_width.saturating_add(val_ptype.byte_width()))
+        .saturating_add(num_runs_est.div_ceil(8))
+        .saturating_add(span_len.div_ceil(8));
+    let prev_reserved = reserve_temp_decode(span_ctx.scratch_res, est_bytes)?;
+    let scratch_before = span_ctx.scratch.allocated_bytes();
+
+    let ends = ree
+        .ends()
+        .clone()
+        .execute::<PrimitiveArray>(span_ctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let values = ree
+        .values()
+        .clone()
+        .execute::<PrimitiveArray>(span_ctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let val_mask = values
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(values.len(), span_ctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let ancestor_mask = match ancestor {
+        Validity::NonNullable | Validity::AllValid => None,
+        _ => Some(
+            ancestor
+                .execute_mask(span_len, span_ctx.ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        ),
+    };
+
+    let base_offset = ree.offset();
+    let window_end = base_offset.saturating_add(span_len);
+    let num_runs = ends.len();
+
+    let mut run_idx = {
+        let mut lo = 0usize;
+        let mut hi = num_runs;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some(end_val) = run_end_usize(&ends, mid) else {
+                release_temp_decode(
+                    span_ctx.scratch_res,
+                    prev_reserved,
+                    scratch_before,
+                    span_ctx.scratch.allocated_bytes(),
+                );
+                return Ok(false);
+            };
+            if end_val <= base_offset {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+
+    let mut pos = base_offset;
+    let res = match &mut *span_ctx.state {
+        Pass1WorkerState::I64(scatter) => {
+            while pos < window_end && run_idx < num_runs {
+                check_cancelled(span_ctx.cancel)?;
+                let Some(end_val) = run_end_usize(&ends, run_idx) else {
+                    return Ok(false);
+                };
+                let run_hi = end_val.min(window_end);
+                if run_hi > pos {
+                    let local_start = pos - base_offset;
+                    let local_end = run_hi - base_offset;
+                    if val_mask.value(run_idx) {
+                        let Some(v) = prim_array_i64(&values, run_idx) else {
+                            return Ok(false);
+                        };
+                        let valid_count = match ancestor_mask.as_ref() {
+                            None => local_end - local_start,
+                            Some(mask) => {
+                                let mut cnt = 0usize;
+                                let mut saw_null = false;
+                                for r in local_start..local_end {
+                                    if mask.value(r) {
+                                        cnt += 1;
+                                    } else {
+                                        saw_null = true;
+                                    }
+                                }
+                                if saw_null {
+                                    scatter.record_null();
+                                }
+                                cnt
+                            }
+                        };
+                        if valid_count > 0 {
+                            scatter.record_run(v, v.cast_unsigned(), valid_count > 1)?;
+                        }
+                    } else {
+                        scatter.record_null();
+                    }
+                    pos = run_hi;
+                }
+                run_idx += 1;
+            }
+            if let Some(d) = span_ctx.diag {
+                d.pass1_prepared_tiles.add(1);
+            }
+            Ok(true)
+        }
+        Pass1WorkerState::U64(scatter) => {
+            while pos < window_end && run_idx < num_runs {
+                check_cancelled(span_ctx.cancel)?;
+                let Some(end_val) = run_end_usize(&ends, run_idx) else {
+                    return Ok(false);
+                };
+                let run_hi = end_val.min(window_end);
+                if run_hi > pos {
+                    let local_start = pos - base_offset;
+                    let local_end = run_hi - base_offset;
+                    if val_mask.value(run_idx) {
+                        let Some(v) = prim_array_u64(&values, run_idx) else {
+                            return Ok(false);
+                        };
+                        let valid_count = match ancestor_mask.as_ref() {
+                            None => local_end - local_start,
+                            Some(mask) => {
+                                let mut cnt = 0usize;
+                                let mut saw_null = false;
+                                for r in local_start..local_end {
+                                    if mask.value(r) {
+                                        cnt += 1;
+                                    } else {
+                                        saw_null = true;
+                                    }
+                                }
+                                if saw_null {
+                                    scatter.record_null();
+                                }
+                                cnt
+                            }
+                        };
+                        if valid_count > 0 {
+                            scatter.record_run(v, v, valid_count > 1)?;
+                        }
+                    } else {
+                        scatter.record_null();
+                    }
+                    pos = run_hi;
+                }
+                run_idx += 1;
+            }
+            if let Some(d) = span_ctx.diag {
+                d.pass1_prepared_tiles.add(1);
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    };
+    drop(ends);
+    drop(values);
+    drop(val_mask);
+    drop(ancestor_mask);
+    release_temp_decode(
+        span_ctx.scratch_res,
+        prev_reserved,
+        scratch_before,
+        span_ctx.scratch.allocated_bytes(),
+    );
+    res
+}
+
+/// Consumes a string/binary `Dict` span in Pass 1 by resolving the dictionary
+/// values slice once and scanning `codes` via [`PreparedPrimitive`] tiles into
+/// `span_ctx.scratch`, with zero Arrow conversion.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn try_pass1_dict_bytes(
+    sliced: &VortexArrayRef,
+    ancestor: &Validity,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    let Some(dict_arr) = sliced.as_opt::<Dict>() else {
+        return Ok(false);
+    };
+    let Some(dict_slice) = resolve_pass2_dict_values_slice(dict_arr.values(), span_ctx.ctx)? else {
+        return Ok(false);
+    };
+    let codes = dict_arr.codes().clone();
+    let DType::Primitive(code_ptype, _) = codes.dtype() else {
+        return Ok(false);
+    };
+    let prev_reserved = span_ctx.scratch_res.reserved();
+    let scratch_before = span_ctx.scratch.allocated_bytes();
+    let ancestors = std::slice::from_ref(ancestor);
+    let cur_scratch_bytes = span_ctx.scratch.allocated_bytes();
+
+    macro_rules! scan_dict_bytes_codes {
+        ($code_ty:ty, $slot:ident) => {{
+            let Some(prepared) = prepare_dict_codes_unsigned::<$code_ty>(
+                &codes,
+                ancestors,
+                span_ctx.ctx,
+                span_ctx.scratch_res,
+            )?
+            else {
+                return Ok(false);
+            };
+            let scratch = ScalarTileScratch::get_or_alloc(
+                &mut span_ctx.scratch.$slot,
+                cur_scratch_bytes,
+                span_ctx.scratch_res,
+            )?;
+            let Pass1WorkerState::Bytes {
+                shards,
+                part_mask,
+                hasher,
+            } = &mut *span_ctx.state
+            else {
+                return Ok(false);
+            };
+            let mask = *part_mask;
+            let len = prepared.len();
+            let mut row = 0usize;
+            let mut last_code: Option<u32> = None;
+            let mut last_slot: Option<(usize, usize)> = None;
+            while row < len {
+                check_cancelled(span_ctx.cancel)?;
+                let end = (row + FL_CHUNK_SIZE).min(len);
+                let tile = prepared
+                    .decode_tile(row..end, scratch)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                if let Some(d) = span_ctx.diag {
+                    d.pass1_prepared_tiles.add(1);
+                }
+                match tile.validity {
+                    TileValidity::AllNull => {
+                        last_code = None;
+                        last_slot = None;
+                        if !tile.values.is_empty() {
+                            shards[0].record_null();
+                        }
+                    }
+                    TileValidity::AllValid => {
+                        for &raw_code in tile.values {
+                            let raw_u64 = raw_code.into_u64();
+                            let code = u32::try_from(raw_u64)
+                                .map_err(|_| dict_code_oob_error(raw_u64, dict_slice.len()))?;
+                            if last_code == Some(code)
+                                && let Some((part, slot)) = last_slot
+                            {
+                                shards[part].mark_slot_dup(slot);
+                                continue;
+                            }
+                            match dict_slice.get_opt_bytes(code)? {
+                                None => {
+                                    last_code = None;
+                                    last_slot = None;
+                                    shards[0].record_null();
+                                }
+                                Some(b) => {
+                                    let h = HashedStringKey::hash_bytes(b, hasher);
+                                    let part = partition_for_hash(h, mask);
+                                    let slot = shards[part].record_bytes_with_hash(b, h)?;
+                                    last_code = Some(code);
+                                    last_slot = Some((part, slot));
+                                }
+                            }
+                        }
+                    }
+                    TileValidity::Mask(tile_mask) => {
+                        for (&raw_code, &is_valid) in tile.values.iter().zip(tile_mask.iter()) {
+                            if !is_valid {
+                                last_code = None;
+                                last_slot = None;
+                                shards[0].record_null();
+                                continue;
+                            }
+                            let raw_u64 = raw_code.into_u64();
+                            let code = u32::try_from(raw_u64)
+                                .map_err(|_| dict_code_oob_error(raw_u64, dict_slice.len()))?;
+                            if last_code == Some(code)
+                                && let Some((part, slot)) = last_slot
+                            {
+                                shards[part].mark_slot_dup(slot);
+                                continue;
+                            }
+                            match dict_slice.get_opt_bytes(code)? {
+                                None => {
+                                    last_code = None;
+                                    last_slot = None;
+                                    shards[0].record_null();
+                                }
+                                Some(b) => {
+                                    let h = HashedStringKey::hash_bytes(b, hasher);
+                                    let part = partition_for_hash(h, mask);
+                                    let slot = shards[part].record_bytes_with_hash(b, h)?;
+                                    last_code = Some(code);
+                                    last_slot = Some((part, slot));
+                                }
+                            }
+                        }
+                    }
+                }
+                row = end;
+            }
+            Ok(true)
+        }};
+    }
+
+    let res = match code_ptype {
+        PType::U8 => scan_dict_bytes_codes!(u8, u8),
+        PType::U16 => scan_dict_bytes_codes!(u16, u16),
+        PType::U32 => scan_dict_bytes_codes!(u32, u32),
+        PType::U64 => scan_dict_bytes_codes!(u64, u64),
+        _ => Ok(false),
+    };
+    release_temp_decode(
+        span_ctx.scratch_res,
+        prev_reserved,
+        scratch_before,
+        span_ctx.scratch.allocated_bytes(),
+    );
+    res
+}
+
+/// Consumes a `DType::Utf8` or `DType::Binary` span in Pass 1 directly via
+/// [`VarBinViewArray`] without Arrow conversion.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn try_pass1_varbinview_bytes(
+    sliced: &VortexArrayRef,
+    ancestor: &Validity,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    if !matches!(sliced.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+        return Ok(false);
+    }
+    let est_bytes = sliced
+        .len()
+        .saturating_mul(16)
+        .saturating_add(sliced.len().div_ceil(8).saturating_mul(2));
+    let prev_reserved = reserve_temp_decode(span_ctx.scratch_res, est_bytes)?;
+    let scratch_before = span_ctx.scratch.allocated_bytes();
+    let Pass1WorkerState::Bytes {
+        shards,
+        part_mask,
+        hasher,
+    } = &mut *span_ctx.state
+    else {
+        release_temp_decode(
+            span_ctx.scratch_res,
+            prev_reserved,
+            scratch_before,
+            span_ctx.scratch.allocated_bytes(),
+        );
+        return Ok(false);
+    };
+    let vbv = sliced
+        .clone()
+        .execute::<VarBinViewArray>(span_ctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let len = vbv.len();
+    let val_mask = vbv
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(len, span_ctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let anc_mask = match ancestor {
+        Validity::NonNullable | Validity::AllValid => None,
+        _ => Some(
+            ancestor
+                .execute_mask(len, span_ctx.ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        ),
+    };
+    let mask = *part_mask;
+    let mut last_slot: Option<(usize, usize)> = None;
+    let mut last_bytes: Option<&[u8]> = None;
+    for row in 0..len {
+        if (row & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(span_ctx.cancel)?;
+        }
+        if !ancestor_is_valid(anc_mask.as_ref(), row) || !val_mask.value(row) {
+            last_slot = None;
+            last_bytes = None;
+            shards[0].record_null();
+            continue;
+        }
+        let b = varbinview_bytes_at(&vbv, row);
+        if let (Some((part, slot)), Some(prev_b)) = (last_slot, last_bytes)
+            && prev_b == b
+        {
+            shards[part].mark_slot_dup(slot);
+            continue;
+        }
+        let h = HashedStringKey::hash_bytes(b, hasher);
+        let part = partition_for_hash(h, mask);
+        let slot = shards[part].record_bytes_with_hash(b, h)?;
+        last_slot = Some((part, slot));
+        last_bytes = Some(b);
+    }
+    drop(vbv);
+    drop(val_mask);
+    drop(anc_mask);
+    release_temp_decode(
+        span_ctx.scratch_res,
+        prev_reserved,
+        scratch_before,
+        span_ctx.scratch.allocated_bytes(),
+    );
+    Ok(true)
+}
+
+/// Consumes a `DType::Bool` span in Pass 1 directly via [`BoolArray`] without
+/// Arrow conversion.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation or decode error.
+fn try_pass1_bool(
+    sliced: &VortexArrayRef,
+    ancestor: &Validity,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    if !matches!(sliced.dtype(), DType::Bool(_)) {
+        return Ok(false);
+    }
+    let est_bytes = sliced.len().div_ceil(8).saturating_mul(3);
+    let prev_reserved = reserve_temp_decode(span_ctx.scratch_res, est_bytes)?;
+    let scratch_before = span_ctx.scratch.allocated_bytes();
+    let Pass1WorkerState::Bool {
+        false_state,
+        true_state,
+        has_null,
+    } = &mut *span_ctx.state
+    else {
+        release_temp_decode(
+            span_ctx.scratch_res,
+            prev_reserved,
+            scratch_before,
+            span_ctx.scratch.allocated_bytes(),
+        );
+        return Ok(false);
+    };
+    let bool_arr = sliced
+        .clone()
+        .execute::<BoolArray>(span_ctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let len = bool_arr.len();
+    let val_mask = bool_arr
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(len, span_ctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let anc_mask = match ancestor {
+        Validity::NonNullable | Validity::AllValid => None,
+        _ => Some(
+            ancestor
+                .execute_mask(len, span_ctx.ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        ),
+    };
+    let bits = bool_arr.to_bit_buffer();
+    for row in 0..len {
+        if (row & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(span_ctx.cancel)?;
+        }
+        if !ancestor_is_valid(anc_mask.as_ref(), row) || !val_mask.value(row) {
+            *has_null = true;
+            continue;
+        }
+        if bits.value(row) {
+            *true_state = true_state.saturating_add(1).min(2);
+        } else {
+            *false_state = false_state.saturating_add(1).min(2);
+        }
+    }
+    drop(bits);
+    drop(bool_arr);
+    drop(val_mask);
+    drop(anc_mask);
+    release_temp_decode(
+        span_ctx.scratch_res,
+        prev_reserved,
+        scratch_before,
+        span_ctx.scratch.allocated_bytes(),
+    );
+    Ok(true)
+}
+
+/// Dispatches a `DType::Primitive` array through [`PreparedPrimitive`] into
+/// `span_ctx.scratch`, returning `Ok(true)` if consumed.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, decode error, or memory
+/// exhaustion.
+fn try_pass1_prepared_primitive_dispatch(
+    sliced: &VortexArrayRef,
+    ptype: PType,
+    ancestor: &Validity,
+    span_ctx: &mut Pass1SpanCtx<'_>,
+) -> DataFusionResult<bool> {
+    let prep_aux_bytes = prepared_primitive_aux_bytes::<i64>(sliced.len());
+    let _ = reserve_temp_decode(span_ctx.scratch_res, prep_aux_bytes)?;
+    let cur_scratch_bytes = span_ctx.scratch.allocated_bytes();
+    match (ptype, &mut *span_ctx.state) {
+        (PType::I8, Pass1WorkerState::I64(scatter)) => {
+            let buf = ScalarTileScratch::get_or_alloc(
+                &mut span_ctx.scratch.i8,
+                cur_scratch_bytes,
+                span_ctx.scratch_res,
+            )?;
+            try_pass1_prepared_signed::<i8>(
+                sliced,
+                ancestor,
+                scatter,
+                buf,
+                span_ctx.ctx,
+                (span_ctx.cancel, span_ctx.diag),
+            )
+        }
+        (PType::I16, Pass1WorkerState::I64(scatter)) => {
+            let buf = ScalarTileScratch::get_or_alloc(
+                &mut span_ctx.scratch.i16,
+                cur_scratch_bytes,
+                span_ctx.scratch_res,
+            )?;
+            try_pass1_prepared_signed::<i16>(
+                sliced,
+                ancestor,
+                scatter,
+                buf,
+                span_ctx.ctx,
+                (span_ctx.cancel, span_ctx.diag),
+            )
+        }
+        (PType::I32, Pass1WorkerState::I64(scatter)) => {
+            let buf = ScalarTileScratch::get_or_alloc(
+                &mut span_ctx.scratch.i32,
+                cur_scratch_bytes,
+                span_ctx.scratch_res,
+            )?;
+            try_pass1_prepared_signed::<i32>(
+                sliced,
+                ancestor,
+                scatter,
+                buf,
+                span_ctx.ctx,
+                (span_ctx.cancel, span_ctx.diag),
+            )
+        }
+        (PType::I64, Pass1WorkerState::I64(scatter)) => {
+            let buf = ScalarTileScratch::get_or_alloc(
+                &mut span_ctx.scratch.i64,
+                cur_scratch_bytes,
+                span_ctx.scratch_res,
+            )?;
+            try_pass1_prepared_signed::<i64>(
+                sliced,
+                ancestor,
+                scatter,
+                buf,
+                span_ctx.ctx,
+                (span_ctx.cancel, span_ctx.diag),
+            )
+        }
+        (PType::U8, Pass1WorkerState::U64(scatter)) => {
+            let buf = ScalarTileScratch::get_or_alloc(
+                &mut span_ctx.scratch.u8,
+                cur_scratch_bytes,
+                span_ctx.scratch_res,
+            )?;
+            try_pass1_prepared_unsigned::<u8>(
+                sliced,
+                ancestor,
+                scatter,
+                buf,
+                span_ctx.ctx,
+                (span_ctx.cancel, span_ctx.diag),
+            )
+        }
+        (PType::U16, Pass1WorkerState::U64(scatter)) => {
+            let buf = ScalarTileScratch::get_or_alloc(
+                &mut span_ctx.scratch.u16,
+                cur_scratch_bytes,
+                span_ctx.scratch_res,
+            )?;
+            try_pass1_prepared_unsigned::<u16>(
+                sliced,
+                ancestor,
+                scatter,
+                buf,
+                span_ctx.ctx,
+                (span_ctx.cancel, span_ctx.diag),
+            )
+        }
+        (PType::U32, Pass1WorkerState::U64(scatter)) => {
+            let buf = ScalarTileScratch::get_or_alloc(
+                &mut span_ctx.scratch.u32,
+                cur_scratch_bytes,
+                span_ctx.scratch_res,
+            )?;
+            try_pass1_prepared_unsigned::<u32>(
+                sliced,
+                ancestor,
+                scatter,
+                buf,
+                span_ctx.ctx,
+                (span_ctx.cancel, span_ctx.diag),
+            )
+        }
+        (PType::U64, Pass1WorkerState::U64(scatter)) => {
+            let buf = ScalarTileScratch::get_or_alloc(
+                &mut span_ctx.scratch.u64,
+                cur_scratch_bytes,
+                span_ctx.scratch_res,
+            )?;
+            try_pass1_prepared_unsigned::<u64>(
+                sliced,
+                ancestor,
+                scatter,
+                buf,
+                span_ctx.ctx,
+                (span_ctx.cancel, span_ctx.diag),
+            )
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Consumes one peeled Vortex column span in Pass 1, preferring
-/// [`PreparedPrimitive`] zero-Arrow tiles when supported.
+/// [`PreparedPrimitive`] zero-Arrow tiles, direct `Dict`/`RunEnd` decoders, and
+/// canonical Vortex array execution so primitive, temporal, dictionary, string,
+/// and boolean columns never fall back to generic Arrow conversion.
 ///
 /// # Errors
 ///
@@ -3417,7 +4603,9 @@ fn consume_pass1_column_span(
     ancestor: Validity,
     span_ctx: &mut Pass1SpanCtx<'_>,
 ) -> DataFusionResult<()> {
-    let unwrapped = unwrap_prim_extension(unwrap_shared(col_leaf));
+    let span_prev_reserved = span_ctx.scratch_res.reserved();
+    let span_scratch_before = span_ctx.scratch.allocated_bytes();
+    let unwrapped = unwrap_or_exec_prim_extension(col_leaf, span_ctx.ctx, span_ctx.scratch_res)?;
     let sliced = if span_off == 0 && span_len == unwrapped.len() {
         unwrapped
     } else {
@@ -3426,137 +4614,90 @@ fn consume_pass1_column_span(
             .map_err(|e| DataFusionError::External(Box::new(e)))?
     };
 
-    if let DType::Primitive(ptype, _) = sliced.dtype() {
-        let cur_scratch_bytes = span_ctx.scratch.allocated_bytes();
-        let consumed = match (ptype, &mut *span_ctx.state) {
-            (PType::I8, Pass1WorkerState::I64(scatter)) => {
-                let buf = ScalarTileScratch::get_or_alloc(
-                    &mut span_ctx.scratch.i8,
-                    cur_scratch_bytes,
-                    span_ctx.scratch_res,
-                )?;
-                try_pass1_prepared_signed::<i8>(
-                    &sliced,
-                    &ancestor,
-                    scatter,
-                    buf,
-                    span_ctx.ctx,
-                    (span_ctx.cancel, span_ctx.diag),
-                )?
-            }
-            (PType::I16, Pass1WorkerState::I64(scatter)) => {
-                let buf = ScalarTileScratch::get_or_alloc(
-                    &mut span_ctx.scratch.i16,
-                    cur_scratch_bytes,
-                    span_ctx.scratch_res,
-                )?;
-                try_pass1_prepared_signed::<i16>(
-                    &sliced,
-                    &ancestor,
-                    scatter,
-                    buf,
-                    span_ctx.ctx,
-                    (span_ctx.cancel, span_ctx.diag),
-                )?
-            }
-            (PType::I32, Pass1WorkerState::I64(scatter)) => {
-                let buf = ScalarTileScratch::get_or_alloc(
-                    &mut span_ctx.scratch.i32,
-                    cur_scratch_bytes,
-                    span_ctx.scratch_res,
-                )?;
-                try_pass1_prepared_signed::<i32>(
-                    &sliced,
-                    &ancestor,
-                    scatter,
-                    buf,
-                    span_ctx.ctx,
-                    (span_ctx.cancel, span_ctx.diag),
-                )?
-            }
-            (PType::I64, Pass1WorkerState::I64(scatter)) => {
-                let buf = ScalarTileScratch::get_or_alloc(
-                    &mut span_ctx.scratch.i64,
-                    cur_scratch_bytes,
-                    span_ctx.scratch_res,
-                )?;
-                try_pass1_prepared_signed::<i64>(
-                    &sliced,
-                    &ancestor,
-                    scatter,
-                    buf,
-                    span_ctx.ctx,
-                    (span_ctx.cancel, span_ctx.diag),
-                )?
-            }
-            (PType::U8, Pass1WorkerState::U64(scatter)) => {
-                let buf = ScalarTileScratch::get_or_alloc(
-                    &mut span_ctx.scratch.u8,
-                    cur_scratch_bytes,
-                    span_ctx.scratch_res,
-                )?;
-                try_pass1_prepared_unsigned::<u8>(
-                    &sliced,
-                    &ancestor,
-                    scatter,
-                    buf,
-                    span_ctx.ctx,
-                    (span_ctx.cancel, span_ctx.diag),
-                )?
-            }
-            (PType::U16, Pass1WorkerState::U64(scatter)) => {
-                let buf = ScalarTileScratch::get_or_alloc(
-                    &mut span_ctx.scratch.u16,
-                    cur_scratch_bytes,
-                    span_ctx.scratch_res,
-                )?;
-                try_pass1_prepared_unsigned::<u16>(
-                    &sliced,
-                    &ancestor,
-                    scatter,
-                    buf,
-                    span_ctx.ctx,
-                    (span_ctx.cancel, span_ctx.diag),
-                )?
-            }
-            (PType::U32, Pass1WorkerState::U64(scatter)) => {
-                let buf = ScalarTileScratch::get_or_alloc(
-                    &mut span_ctx.scratch.u32,
-                    cur_scratch_bytes,
-                    span_ctx.scratch_res,
-                )?;
-                try_pass1_prepared_unsigned::<u32>(
-                    &sliced,
-                    &ancestor,
-                    scatter,
-                    buf,
-                    span_ctx.ctx,
-                    (span_ctx.cancel, span_ctx.diag),
-                )?
-            }
-            (PType::U64, Pass1WorkerState::U64(scatter)) => {
-                let buf = ScalarTileScratch::get_or_alloc(
-                    &mut span_ctx.scratch.u64,
-                    cur_scratch_bytes,
-                    span_ctx.scratch_res,
-                )?;
-                try_pass1_prepared_unsigned::<u64>(
-                    &sliced,
-                    &ancestor,
-                    scatter,
-                    buf,
-                    span_ctx.ctx,
-                    (span_ctx.cancel, span_ctx.diag),
-                )?
-            }
-            _ => false,
-        };
+    if let DType::Primitive(ptype, _) = *sliced.dtype() {
+        if try_pass1_prepared_primitive_dispatch(&sliced, ptype, &ancestor, span_ctx)? {
+            release_temp_decode(
+                span_ctx.scratch_res,
+                span_prev_reserved,
+                span_scratch_before,
+                span_ctx.scratch.allocated_bytes(),
+            );
+            return Ok(());
+        }
+        if try_pass1_dict_primitive(&sliced, &ancestor, span_ctx)? {
+            release_temp_decode(
+                span_ctx.scratch_res,
+                span_prev_reserved,
+                span_scratch_before,
+                span_ctx.scratch.allocated_bytes(),
+            );
+            return Ok(());
+        }
+        if try_pass1_run_end_primitive(&sliced, &ancestor, span_ctx)? {
+            release_temp_decode(
+                span_ctx.scratch_res,
+                span_prev_reserved,
+                span_scratch_before,
+                span_ctx.scratch.allocated_bytes(),
+            );
+            return Ok(());
+        }
+        // Other Vortex primitive encodings (Filter, Masked, ALP, Pco, Delta,
+        // ZigZag, Sequence, Sparse): pre-admit canonical buffer bytes, execute
+        // directly to Vortex `PrimitiveArray`, and stream through
+        // `PreparedPrimitive` tiles into `ScalarTileScratch` without crossing
+        // into Arrow conversion.
+        let est_bytes = sliced
+            .len()
+            .saturating_mul(ptype.byte_width())
+            .saturating_add(sliced.len().div_ceil(8));
+        let _ = reserve_temp_decode(span_ctx.scratch_res, est_bytes)?;
+        let prim = sliced
+            .clone()
+            .execute::<PrimitiveArray>(span_ctx.ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let consumed =
+            try_pass1_prepared_primitive_dispatch(&prim.into_array(), ptype, &ancestor, span_ctx)?;
+        release_temp_decode(
+            span_ctx.scratch_res,
+            span_prev_reserved,
+            span_scratch_before,
+            span_ctx.scratch.allocated_bytes(),
+        );
         if consumed {
             return Ok(());
         }
+    } else if matches!(*span_ctx.state, Pass1WorkerState::Bytes { .. }) {
+        if try_pass1_dict_bytes(&sliced, &ancestor, span_ctx)?
+            || try_pass1_varbinview_bytes(&sliced, &ancestor, span_ctx)?
+        {
+            release_temp_decode(
+                span_ctx.scratch_res,
+                span_prev_reserved,
+                span_scratch_before,
+                span_ctx.scratch.allocated_bytes(),
+            );
+            return Ok(());
+        }
+    } else if matches!(*span_ctx.state, Pass1WorkerState::Bool { .. })
+        && try_pass1_bool(&sliced, &ancestor, span_ctx)?
+    {
+        release_temp_decode(
+            span_ctx.scratch_res,
+            span_prev_reserved,
+            span_scratch_before,
+            span_ctx.scratch.allocated_bytes(),
+        );
+        return Ok(());
     }
+    release_temp_decode(
+        span_ctx.scratch_res,
+        span_prev_reserved,
+        span_scratch_before,
+        span_ctx.scratch.allocated_bytes(),
+    );
 
-    // Single-column Arrow fallback (strings, booleans, or unsupported primitive encodings).
+    // Single-column Arrow fallback (only reachable for unsupported dtypes).
     if let Some(d) = span_ctx.diag {
         d.pass1_arrow_fallbacks.add(1);
         d.generic_decode_spans.add(1);
@@ -6551,12 +7692,554 @@ fn consume_pass2_scan_batch(
 
 /// Context passed into prepared primitive tile probing in Pass 2.
 struct PreparedProbeCtx<'a, T: FastLanesChunkUnpack> {
+    /// Starting row offset of this peeled column span within the outer struct span.
+    local_start: usize,
+    /// Whether `NULL` scalar keys are admitted by Pass 1.
+    admit_null: bool,
+    /// Reusable worker-local `<= 1,024`-value primitive tile scratch buffer.
+    scratch: &'a mut PrimitiveTileScratch<T>,
+    /// Output buffer collecting admitted row indices relative to `0..base_len`.
+    admitted_rows: &'a mut Vec<u32>,
+    /// Vortex execution context used for one-time tile preparation.
+    ctx: &'a mut ExecutionCtx,
+    /// Optional cooperative cancellation token checked between tiles.
+    cancel: Option<&'a CancellationToken>,
+}
+
+/// Probes a primitive-valued `Dict` span in Pass 2 by pre-probing its compact
+/// dictionary `values` once into a boolean table and scanning `codes` in
+/// `<= 1,024`-row tiles into `bctx.scratch`, with zero Arrow conversion.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, out-of-bounds valid
+/// dictionary code, decode error, or memory exhaustion.
+fn try_probe_dict_primitive(
+    sliced: &VortexArrayRef,
+    span_ancestor: &Validity,
     local_start: usize,
     admit_null: bool,
-    scratch: &'a mut PrimitiveTileScratch<T>,
-    admitted_rows: &'a mut Vec<u32>,
-    ctx: &'a mut ExecutionCtx,
-    cancel: Option<&'a CancellationToken>,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<bool> {
+    let Some(dict_arr) = sliced.as_opt::<Dict>() else {
+        return Ok(false);
+    };
+    let prev_reserved = bctx.aux_reservation.reserved();
+    let scratch_before = bctx.scratch.allocated_bytes();
+    let values_raw =
+        unwrap_or_exec_prim_extension(dict_arr.values().clone(), bctx.ctx, bctx.aux_reservation)?;
+    let DType::Primitive(val_ptype, _) = *values_raw.dtype() else {
+        release_temp_decode(
+            bctx.aux_reservation,
+            prev_reserved,
+            scratch_before,
+            bctx.scratch.allocated_bytes(),
+        );
+        return Ok(false);
+    };
+    let dict_len_est = values_raw.len();
+    let est_bytes = dict_len_est
+        .saturating_mul(val_ptype.byte_width().saturating_add(size_of::<bool>()))
+        .saturating_add(dict_len_est.div_ceil(8));
+    let _ = reserve_temp_decode(bctx.aux_reservation, est_bytes)?;
+    let values_prim = values_raw
+        .execute::<PrimitiveArray>(bctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let val_mask = values_prim
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(values_prim.len(), bctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+    let dict_len = values_prim.len();
+    let mut dict_admit = Vec::with_capacity(dict_len);
+    match bctx.admission {
+        CompactAdmitSet::I64(set) => {
+            for idx in 0..dict_len {
+                let ok = if val_mask.value(idx) {
+                    let Some(v) = prim_array_i64(&values_prim, idx) else {
+                        release_temp_decode(
+                            bctx.aux_reservation,
+                            prev_reserved,
+                            scratch_before,
+                            bctx.scratch.allocated_bytes(),
+                        );
+                        return Ok(false);
+                    };
+                    set.is_admitted(v.cast_unsigned())
+                } else {
+                    admit_null
+                };
+                dict_admit.push(ok);
+            }
+        }
+        CompactAdmitSet::U64(set) => {
+            for idx in 0..dict_len {
+                let ok = if val_mask.value(idx) {
+                    let Some(v) = prim_array_u64(&values_prim, idx) else {
+                        release_temp_decode(
+                            bctx.aux_reservation,
+                            prev_reserved,
+                            scratch_before,
+                            bctx.scratch.allocated_bytes(),
+                        );
+                        return Ok(false);
+                    };
+                    set.is_admitted(v)
+                } else {
+                    admit_null
+                };
+                dict_admit.push(ok);
+            }
+        }
+        _ => {
+            release_temp_decode(
+                bctx.aux_reservation,
+                prev_reserved,
+                scratch_before,
+                bctx.scratch.allocated_bytes(),
+            );
+            return Ok(false);
+        }
+    }
+
+    let codes = dict_arr.codes().clone();
+    let DType::Primitive(code_ptype, _) = codes.dtype() else {
+        release_temp_decode(
+            bctx.aux_reservation,
+            prev_reserved,
+            scratch_before,
+            bctx.scratch.allocated_bytes(),
+        );
+        return Ok(false);
+    };
+    let ancestors = std::slice::from_ref(span_ancestor);
+    let cur_scratch_bytes = bctx.scratch.allocated_bytes();
+
+    macro_rules! probe_dict_codes {
+        ($code_ty:ty, $slot:ident) => {{
+            let Some(prepared) = prepare_dict_codes_unsigned::<$code_ty>(
+                &codes,
+                ancestors,
+                bctx.ctx,
+                bctx.aux_reservation,
+            )?
+            else {
+                return Ok(false);
+            };
+            let scratch = ScalarTileScratch::get_or_alloc(
+                &mut bctx.scratch.$slot,
+                cur_scratch_bytes,
+                bctx.aux_reservation,
+            )?;
+            let len = prepared.len();
+            let mut row = 0usize;
+            while row < len {
+                check_cancelled(bctx.cancel)?;
+                let end = (row + FL_CHUNK_SIZE).min(len);
+                let tile = prepared
+                    .decode_tile(row..end, scratch)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let tile_base = local_start + row;
+                match tile.validity {
+                    TileValidity::AllNull => {
+                        if admit_null {
+                            for i in 0..tile.values.len() {
+                                bctx.admitted_rows
+                                    .push(u32::try_from(tile_base + i).unwrap_or(u32::MAX));
+                            }
+                        }
+                    }
+                    TileValidity::AllValid => {
+                        for (i, &raw_code) in tile.values.iter().enumerate() {
+                            let raw_u64 = raw_code.into_u64();
+                            let code = usize::try_from(raw_u64)
+                                .map_err(|_| dict_code_oob_error(raw_u64, dict_admit.len()))?;
+                            let &admitted = dict_admit
+                                .get(code)
+                                .ok_or_else(|| dict_code_oob_error(raw_u64, dict_admit.len()))?;
+                            if admitted {
+                                bctx.admitted_rows
+                                    .push(u32::try_from(tile_base + i).unwrap_or(u32::MAX));
+                            }
+                        }
+                    }
+                    TileValidity::Mask(mask) => {
+                        for (i, (&raw_code, &is_valid)) in
+                            tile.values.iter().zip(mask.iter()).enumerate()
+                        {
+                            let admitted = if is_valid {
+                                let raw_u64 = raw_code.into_u64();
+                                let code = usize::try_from(raw_u64)
+                                    .map_err(|_| dict_code_oob_error(raw_u64, dict_admit.len()))?;
+                                *dict_admit
+                                    .get(code)
+                                    .ok_or_else(|| dict_code_oob_error(raw_u64, dict_admit.len()))?
+                            } else {
+                                admit_null
+                            };
+                            if admitted {
+                                bctx.admitted_rows
+                                    .push(u32::try_from(tile_base + i).unwrap_or(u32::MAX));
+                            }
+                        }
+                    }
+                }
+                row = end;
+            }
+            Ok(true)
+        }};
+    }
+
+    let res = match code_ptype {
+        PType::U8 => probe_dict_codes!(u8, u8),
+        PType::U16 => probe_dict_codes!(u16, u16),
+        PType::U32 => probe_dict_codes!(u32, u32),
+        PType::U64 => probe_dict_codes!(u64, u64),
+        _ => Ok(false),
+    };
+    drop(dict_admit);
+    drop(values_prim);
+    drop(val_mask);
+    release_temp_decode(
+        bctx.aux_reservation,
+        prev_reserved,
+        scratch_before,
+        bctx.scratch.allocated_bytes(),
+    );
+    res
+}
+
+/// Probes a primitive-valued `RunEnd` span in Pass 2 by checking admission once
+/// per run and emitting admitted row indices without Arrow conversion.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, decode failure, or memory
+/// exhaustion.
+fn try_probe_run_end_primitive(
+    sliced: &VortexArrayRef,
+    span_ancestor: &Validity,
+    local_start: usize,
+    admit_null: bool,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<bool> {
+    let Some(ree) = sliced.as_opt::<RunEnd>() else {
+        return Ok(false);
+    };
+    let DType::Primitive(val_ptype, _) = *ree.values().dtype() else {
+        return Ok(false);
+    };
+    let span_len = ree.len();
+    if span_len == 0 {
+        return Ok(true);
+    }
+    let ends_width = match ree.ends().dtype() {
+        DType::Primitive(p, _) => p.byte_width(),
+        _ => size_of::<u64>(),
+    };
+    let num_runs_est = ree.ends().len();
+    let est_bytes = num_runs_est
+        .saturating_mul(ends_width.saturating_add(val_ptype.byte_width()))
+        .saturating_add(num_runs_est.div_ceil(8))
+        .saturating_add(span_len.div_ceil(8));
+    let prev_reserved = reserve_temp_decode(bctx.aux_reservation, est_bytes)?;
+    let scratch_before = bctx.scratch.allocated_bytes();
+
+    let ends = ree
+        .ends()
+        .clone()
+        .execute::<PrimitiveArray>(bctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let values = ree
+        .values()
+        .clone()
+        .execute::<PrimitiveArray>(bctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let val_mask = values
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(values.len(), bctx.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let anc_mask = match span_ancestor {
+        Validity::NonNullable | Validity::AllValid => None,
+        _ => Some(
+            span_ancestor
+                .execute_mask(span_len, bctx.ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        ),
+    };
+
+    let base_offset = ree.offset();
+    let window_end = base_offset.saturating_add(span_len);
+    let num_runs = ends.len();
+    let mut run_idx = {
+        let mut lo = 0usize;
+        let mut hi = num_runs;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some(end_val) = run_end_usize(&ends, mid) else {
+                release_temp_decode(
+                    bctx.aux_reservation,
+                    prev_reserved,
+                    scratch_before,
+                    bctx.scratch.allocated_bytes(),
+                );
+                return Ok(false);
+            };
+            if end_val <= base_offset {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+
+    let mut pos = base_offset;
+    while pos < window_end && run_idx < num_runs {
+        check_cancelled(bctx.cancel)?;
+        let Some(end_val) = run_end_usize(&ends, run_idx) else {
+            release_temp_decode(
+                bctx.aux_reservation,
+                prev_reserved,
+                scratch_before,
+                bctx.scratch.allocated_bytes(),
+            );
+            return Ok(false);
+        };
+        let run_hi = end_val.min(window_end);
+        if run_hi > pos {
+            let run_local_start = pos - base_offset;
+            let run_local_end = run_hi - base_offset;
+            let val_admitted = if val_mask.value(run_idx) {
+                match bctx.admission {
+                    CompactAdmitSet::I64(set) => {
+                        let Some(v) = prim_array_i64(&values, run_idx) else {
+                            release_temp_decode(
+                                bctx.aux_reservation,
+                                prev_reserved,
+                                scratch_before,
+                                bctx.scratch.allocated_bytes(),
+                            );
+                            return Ok(false);
+                        };
+                        set.is_admitted(v.cast_unsigned())
+                    }
+                    CompactAdmitSet::U64(set) => {
+                        let Some(v) = prim_array_u64(&values, run_idx) else {
+                            release_temp_decode(
+                                bctx.aux_reservation,
+                                prev_reserved,
+                                scratch_before,
+                                bctx.scratch.allocated_bytes(),
+                            );
+                            return Ok(false);
+                        };
+                        set.is_admitted(v)
+                    }
+                    _ => {
+                        release_temp_decode(
+                            bctx.aux_reservation,
+                            prev_reserved,
+                            scratch_before,
+                            bctx.scratch.allocated_bytes(),
+                        );
+                        return Ok(false);
+                    }
+                }
+            } else {
+                admit_null
+            };
+            match anc_mask.as_ref() {
+                None => {
+                    if val_admitted {
+                        for r in run_local_start..run_local_end {
+                            bctx.admitted_rows
+                                .push(u32::try_from(local_start + r).unwrap_or(u32::MAX));
+                        }
+                    }
+                }
+                Some(mask) => {
+                    for r in run_local_start..run_local_end {
+                        let ok = if mask.value(r) {
+                            val_admitted
+                        } else {
+                            admit_null
+                        };
+                        if ok {
+                            bctx.admitted_rows
+                                .push(u32::try_from(local_start + r).unwrap_or(u32::MAX));
+                        }
+                    }
+                }
+            }
+            pos = run_hi;
+        }
+        run_idx += 1;
+    }
+    drop(ends);
+    drop(values);
+    drop(val_mask);
+    drop(anc_mask);
+    release_temp_decode(
+        bctx.aux_reservation,
+        prev_reserved,
+        scratch_before,
+        bctx.scratch.allocated_bytes(),
+    );
+    Ok(true)
+}
+
+/// Dispatches a `DType::Primitive` array through [`PreparedPrimitive`] probing
+/// in Pass 2.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation or tile decode failure.
+fn try_probe_prepared_primitive_dispatch(
+    sliced: &VortexArrayRef,
+    ptype: PType,
+    span_ancestor: &Validity,
+    local_start: usize,
+    admit_null: bool,
+    bctx: &mut Pass2BatchCtx<'_>,
+) -> DataFusionResult<bool> {
+    let prep_aux_bytes = prepared_primitive_aux_bytes::<i64>(sliced.len());
+    let _ = reserve_temp_decode(bctx.aux_reservation, prep_aux_bytes)?;
+    match (ptype, bctx.admission) {
+        (PType::I8, CompactAdmitSet::I64(set)) => {
+            let buf = bctx.scratch.i8.get_or_insert_with(Box::default);
+            try_probe_prepared_signed::<i8>(
+                sliced,
+                span_ancestor,
+                set,
+                PreparedProbeCtx {
+                    local_start,
+                    admit_null,
+                    scratch: buf,
+                    admitted_rows: bctx.admitted_rows,
+                    ctx: bctx.ctx,
+                    cancel: bctx.cancel,
+                },
+            )
+        }
+        (PType::I16, CompactAdmitSet::I64(set)) => {
+            let buf = bctx.scratch.i16.get_or_insert_with(Box::default);
+            try_probe_prepared_signed::<i16>(
+                sliced,
+                span_ancestor,
+                set,
+                PreparedProbeCtx {
+                    local_start,
+                    admit_null,
+                    scratch: buf,
+                    admitted_rows: bctx.admitted_rows,
+                    ctx: bctx.ctx,
+                    cancel: bctx.cancel,
+                },
+            )
+        }
+        (PType::I32, CompactAdmitSet::I64(set)) => {
+            let buf = bctx.scratch.i32.get_or_insert_with(Box::default);
+            try_probe_prepared_signed::<i32>(
+                sliced,
+                span_ancestor,
+                set,
+                PreparedProbeCtx {
+                    local_start,
+                    admit_null,
+                    scratch: buf,
+                    admitted_rows: bctx.admitted_rows,
+                    ctx: bctx.ctx,
+                    cancel: bctx.cancel,
+                },
+            )
+        }
+        (PType::I64, CompactAdmitSet::I64(set)) => {
+            let buf = bctx.scratch.i64.get_or_insert_with(Box::default);
+            try_probe_prepared_signed::<i64>(
+                sliced,
+                span_ancestor,
+                set,
+                PreparedProbeCtx {
+                    local_start,
+                    admit_null,
+                    scratch: buf,
+                    admitted_rows: bctx.admitted_rows,
+                    ctx: bctx.ctx,
+                    cancel: bctx.cancel,
+                },
+            )
+        }
+        (PType::U8, CompactAdmitSet::U64(set)) => {
+            let buf = bctx.scratch.u8.get_or_insert_with(Box::default);
+            try_probe_prepared_unsigned::<u8>(
+                sliced,
+                span_ancestor,
+                set,
+                PreparedProbeCtx {
+                    local_start,
+                    admit_null,
+                    scratch: buf,
+                    admitted_rows: bctx.admitted_rows,
+                    ctx: bctx.ctx,
+                    cancel: bctx.cancel,
+                },
+            )
+        }
+        (PType::U16, CompactAdmitSet::U64(set)) => {
+            let buf = bctx.scratch.u16.get_or_insert_with(Box::default);
+            try_probe_prepared_unsigned::<u16>(
+                sliced,
+                span_ancestor,
+                set,
+                PreparedProbeCtx {
+                    local_start,
+                    admit_null,
+                    scratch: buf,
+                    admitted_rows: bctx.admitted_rows,
+                    ctx: bctx.ctx,
+                    cancel: bctx.cancel,
+                },
+            )
+        }
+        (PType::U32, CompactAdmitSet::U64(set)) => {
+            let buf = bctx.scratch.u32.get_or_insert_with(Box::default);
+            try_probe_prepared_unsigned::<u32>(
+                sliced,
+                span_ancestor,
+                set,
+                PreparedProbeCtx {
+                    local_start,
+                    admit_null,
+                    scratch: buf,
+                    admitted_rows: bctx.admitted_rows,
+                    ctx: bctx.ctx,
+                    cancel: bctx.cancel,
+                },
+            )
+        }
+        (PType::U64, CompactAdmitSet::U64(set)) => {
+            let buf = bctx.scratch.u64.get_or_insert_with(Box::default);
+            try_probe_prepared_unsigned::<u64>(
+                sliced,
+                span_ancestor,
+                set,
+                PreparedProbeCtx {
+                    local_start,
+                    admit_null,
+                    scratch: buf,
+                    admitted_rows: bctx.admitted_rows,
+                    ctx: bctx.ctx,
+                    cancel: bctx.cancel,
+                },
+            )
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Probes ONLY the Vortex scalar column against `bctx.admission`, populating
@@ -6578,7 +8261,8 @@ fn probe_vortex_scalar_column(
     peel_chunked_and_slice(field_arr, base_off, base_len, 0, &mut col_spans);
     let admit_null = bctx.admission.admit_null();
 
-    // Fast prepared-tile primitive path when every peeled span is a supported primitive.
+    // Fast prepared-tile / Dict / RunEnd / native-Primitive path when every
+    // peeled span is a supported primitive or temporal extension.
     if matches!(
         bctx.admission,
         CompactAdmitSet::I64(_) | CompactAdmitSet::U64(_)
@@ -6594,7 +8278,10 @@ fn probe_vortex_scalar_column(
             } else {
                 slice_validity(ancestor, local_start, span_len)?
             };
-            let unwrapped = unwrap_prim_extension(unwrap_shared(col_leaf.clone()));
+            let span_prev_reserved = bctx.aux_reservation.reserved();
+            let span_scratch_before = bctx.scratch.allocated_bytes();
+            let unwrapped =
+                unwrap_or_exec_prim_extension(col_leaf.clone(), bctx.ctx, bctx.aux_reservation)?;
             let sliced = if span_off == 0 && span_len == unwrapped.len() {
                 unwrapped
             } else {
@@ -6602,141 +8289,56 @@ fn probe_vortex_scalar_column(
                     .slice(span_off..span_off + span_len)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
             };
-            let ok = if let DType::Primitive(ptype, _) = sliced.dtype() {
-                match (ptype, bctx.admission) {
-                    (PType::I8, CompactAdmitSet::I64(set)) => {
-                        let buf = bctx.scratch.i8.get_or_insert_with(Box::default);
-                        try_probe_prepared_signed::<i8>(
-                            &sliced,
-                            &span_ancestor,
-                            set,
-                            PreparedProbeCtx {
-                                local_start,
-                                admit_null,
-                                scratch: buf,
-                                admitted_rows: bctx.admitted_rows,
-                                ctx: bctx.ctx,
-                                cancel: bctx.cancel,
-                            },
-                        )?
-                    }
-                    (PType::I16, CompactAdmitSet::I64(set)) => {
-                        let buf = bctx.scratch.i16.get_or_insert_with(Box::default);
-                        try_probe_prepared_signed::<i16>(
-                            &sliced,
-                            &span_ancestor,
-                            set,
-                            PreparedProbeCtx {
-                                local_start,
-                                admit_null,
-                                scratch: buf,
-                                admitted_rows: bctx.admitted_rows,
-                                ctx: bctx.ctx,
-                                cancel: bctx.cancel,
-                            },
-                        )?
-                    }
-                    (PType::I32, CompactAdmitSet::I64(set)) => {
-                        let buf = bctx.scratch.i32.get_or_insert_with(Box::default);
-                        try_probe_prepared_signed::<i32>(
-                            &sliced,
-                            &span_ancestor,
-                            set,
-                            PreparedProbeCtx {
-                                local_start,
-                                admit_null,
-                                scratch: buf,
-                                admitted_rows: bctx.admitted_rows,
-                                ctx: bctx.ctx,
-                                cancel: bctx.cancel,
-                            },
-                        )?
-                    }
-                    (PType::I64, CompactAdmitSet::I64(set)) => {
-                        let buf = bctx.scratch.i64.get_or_insert_with(Box::default);
-                        try_probe_prepared_signed::<i64>(
-                            &sliced,
-                            &span_ancestor,
-                            set,
-                            PreparedProbeCtx {
-                                local_start,
-                                admit_null,
-                                scratch: buf,
-                                admitted_rows: bctx.admitted_rows,
-                                ctx: bctx.ctx,
-                                cancel: bctx.cancel,
-                            },
-                        )?
-                    }
-                    (PType::U8, CompactAdmitSet::U64(set)) => {
-                        let buf = bctx.scratch.u8.get_or_insert_with(Box::default);
-                        try_probe_prepared_unsigned::<u8>(
-                            &sliced,
-                            &span_ancestor,
-                            set,
-                            PreparedProbeCtx {
-                                local_start,
-                                admit_null,
-                                scratch: buf,
-                                admitted_rows: bctx.admitted_rows,
-                                ctx: bctx.ctx,
-                                cancel: bctx.cancel,
-                            },
-                        )?
-                    }
-                    (PType::U16, CompactAdmitSet::U64(set)) => {
-                        let buf = bctx.scratch.u16.get_or_insert_with(Box::default);
-                        try_probe_prepared_unsigned::<u16>(
-                            &sliced,
-                            &span_ancestor,
-                            set,
-                            PreparedProbeCtx {
-                                local_start,
-                                admit_null,
-                                scratch: buf,
-                                admitted_rows: bctx.admitted_rows,
-                                ctx: bctx.ctx,
-                                cancel: bctx.cancel,
-                            },
-                        )?
-                    }
-                    (PType::U32, CompactAdmitSet::U64(set)) => {
-                        let buf = bctx.scratch.u32.get_or_insert_with(Box::default);
-                        try_probe_prepared_unsigned::<u32>(
-                            &sliced,
-                            &span_ancestor,
-                            set,
-                            PreparedProbeCtx {
-                                local_start,
-                                admit_null,
-                                scratch: buf,
-                                admitted_rows: bctx.admitted_rows,
-                                ctx: bctx.ctx,
-                                cancel: bctx.cancel,
-                            },
-                        )?
-                    }
-                    (PType::U64, CompactAdmitSet::U64(set)) => {
-                        let buf = bctx.scratch.u64.get_or_insert_with(Box::default);
-                        try_probe_prepared_unsigned::<u64>(
-                            &sliced,
-                            &span_ancestor,
-                            set,
-                            PreparedProbeCtx {
-                                local_start,
-                                admit_null,
-                                scratch: buf,
-                                admitted_rows: bctx.admitted_rows,
-                                ctx: bctx.ctx,
-                                cancel: bctx.cancel,
-                            },
-                        )?
-                    }
-                    _ => false,
+            let ok = if let DType::Primitive(ptype, _) = *sliced.dtype() {
+                if try_probe_prepared_primitive_dispatch(
+                    &sliced,
+                    ptype,
+                    &span_ancestor,
+                    local_start,
+                    admit_null,
+                    bctx,
+                )? || try_probe_dict_primitive(
+                    &sliced,
+                    &span_ancestor,
+                    local_start,
+                    admit_null,
+                    bctx,
+                )? || try_probe_run_end_primitive(
+                    &sliced,
+                    &span_ancestor,
+                    local_start,
+                    admit_null,
+                    bctx,
+                )? {
+                    true
+                } else {
+                    let est_bytes = sliced
+                        .len()
+                        .saturating_mul(ptype.byte_width())
+                        .saturating_add(sliced.len().div_ceil(8));
+                    let _ = reserve_temp_decode(bctx.aux_reservation, est_bytes)?;
+                    let prim = sliced
+                        .clone()
+                        .execute::<PrimitiveArray>(bctx.ctx)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    try_probe_prepared_primitive_dispatch(
+                        &prim.into_array(),
+                        ptype,
+                        &span_ancestor,
+                        local_start,
+                        admit_null,
+                        bctx,
+                    )?
                 }
             } else {
                 false
             };
+            release_temp_decode(
+                bctx.aux_reservation,
+                span_prev_reserved,
+                span_scratch_before,
+                bctx.scratch.allocated_bytes(),
+            );
             if !ok {
                 all_prepared = false;
                 break;
@@ -13287,5 +14889,725 @@ mod tests {
             0,
             "fused pool.reserved() must settle to 0 after drop"
         );
+    }
+
+    /// Verifies that multi-file Vortex scans with split [`FileRange`]s under
+    /// `target_partitions = 16` and mixed primitive + `Dict` + `RunEnd`
+    /// encodings build exactly one scan per file per pass
+    /// (`scans_built == num_files` for single-pass scalar aggregate and
+    /// `scans_built == num_files * 2` for two-pass Top-K), record
+    /// `generic_decode_spans == 0`, match DataFusion SQL baselines exactly, and
+    /// settle `pool.reserved() == 0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fusion does not trigger, if `scans_built` or
+    /// `generic_decode_spans` exceeds expectations, if SQL parity fails, or if
+    /// reserved memory leaks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_scan_per_file_and_zero_generic_decode_spans() {
+        use datafusion::datasource::listing::{FileRange, PartitionedFile};
+        use datafusion::datasource::memory::DataSourceExec;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, FileSource};
+        use object_store::memory::InMemory;
+        use vortex::array::arrays::{ConstantArray, DictArray, RunEnd};
+        use vortex::dtype::FieldNames;
+        use vortex::file::WriteOptionsSessionExt as _;
+
+        /// TableProvider that splits each physical Vortex file into 4 contiguous
+        /// [`FileRange`]s across 16 `FileGroup`s to exercise split-range coalescing
+        /// under `target_partitions = 16`.
+        #[derive(Debug)]
+        struct SplitRangeVortexTable {
+            schema: SchemaRef,
+            store_url: ObjectStoreUrl,
+            vx_session: vortex::session::VortexSession,
+            files: Vec<(String, u64)>,
+        }
+
+        #[async_trait::async_trait]
+        impl TableProvider for SplitRangeVortexTable {
+            fn schema(&self) -> SchemaRef {
+                Arc::clone(&self.schema)
+            }
+
+            fn table_type(&self) -> TableType {
+                TableType::Base
+            }
+
+            async fn scan(
+                &self,
+                _state: &dyn Session,
+                projection: Option<&[usize]>,
+                _filters: &[Expr],
+                _limit: Option<usize>,
+            ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+                let source = Arc::new(VortexSource::new(
+                    Arc::clone(&self.schema).into(),
+                    self.vx_session.clone(),
+                ));
+                let mut groups = Vec::with_capacity(self.files.len() * 4);
+                for (path, size) in &self.files {
+                    let size_i64 = i64::try_from(*size).expect("i64");
+                    let step = (size_i64 / 4).max(1);
+                    for part in 0..4_i64 {
+                        let start = part * step;
+                        let end = if part == 3 {
+                            size_i64
+                        } else {
+                            (part + 1) * step
+                        };
+                        let mut pf = PartitionedFile::new(path.clone(), *size);
+                        pf.range = Some(FileRange { start, end });
+                        groups.push(FileGroup::new(vec![pf]));
+                    }
+                }
+                let mut builder = FileScanConfigBuilder::new(
+                    self.store_url.clone(),
+                    source as Arc<dyn FileSource>,
+                )
+                .with_file_groups(groups);
+                if let Some(proj) = projection {
+                    builder = builder.with_projection_indices(Some(proj.to_vec()))?;
+                }
+                Ok(DataSourceExec::from_data_source(builder.build()))
+            }
+        }
+
+        let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+
+        let vx_session = crate::oracle::vortex_scan::oracle_vortex_session();
+        let mut vx_ctx = vx_session.create_execution_ctx();
+        let store = Arc::new(InMemory::new());
+        let store_url = ObjectStoreUrl::parse("memory://wave-j2-test").expect("url");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Int64, true),
+            Field::new("search_engine_id", DataType::Int16, true),
+            Field::new("client_ip", DataType::Int32, false),
+            Field::new("is_refresh", DataType::Int16, false),
+            Field::new("resolution_width", DataType::Int16, false),
+            Field::new("search_phrase", DataType::Utf8, false),
+            Field::new("referer", DataType::Utf8, false),
+        ]));
+
+        let num_files = 4_usize;
+        let rows_per_file = 4_096_usize;
+        let mut file_entries: Vec<(String, u64)> = Vec::with_capacity(num_files);
+
+        for f_idx in 0..num_files {
+            // `user_id`: Dict-encoded Int64 (nullable) with skewed frequencies.
+            let user_dict_vals = PrimitiveArray::from_option_iter([
+                Some(10_001_i64),
+                Some(10_002),
+                Some(10_003),
+                Some(10_004),
+                Some(10_005),
+                Some(10_006),
+                Some(10_007),
+                None,
+            ])
+            .into_array();
+            let user_codes: Vec<u16> = (0..rows_per_file)
+                .map(|r| {
+                    let bucket = (r + f_idx) % 64;
+                    let code = if bucket < 20 {
+                        0
+                    } else if bucket < 35 {
+                        1
+                    } else if bucket < 46 {
+                        2
+                    } else if bucket < 54 {
+                        3
+                    } else if bucket < 59 {
+                        4
+                    } else if bucket < 62 {
+                        5
+                    } else if bucket < 63 {
+                        6
+                    } else {
+                        7
+                    };
+                    u16::try_from(code).expect("u16")
+                })
+                .collect();
+            let user_id_col = DictArray::try_new(
+                PrimitiveArray::from_iter(user_codes).into_array(),
+                user_dict_vals,
+            )
+            .expect("dict int64")
+            .into_array();
+
+            // `search_engine_id`: Dict-encoded Int16 (nullable).
+            let engine_dict_vals = PrimitiveArray::from_option_iter([
+                Some(1_i16),
+                Some(2),
+                Some(3),
+                Some(7),
+                Some(11),
+                Some(19),
+                Some(23),
+                None,
+            ])
+            .into_array();
+            let engine_codes: Vec<u16> = (0..rows_per_file)
+                .map(|r| {
+                    let bucket = (r + f_idx) % 64;
+                    let code = if bucket < 20 {
+                        0
+                    } else if bucket < 35 {
+                        1
+                    } else if bucket < 46 {
+                        2
+                    } else if bucket < 54 {
+                        3
+                    } else if bucket < 59 {
+                        4
+                    } else if bucket < 62 {
+                        5
+                    } else if bucket < 63 {
+                        6
+                    } else {
+                        7
+                    };
+                    u16::try_from(code).expect("u16")
+                })
+                .collect();
+            let engine_col = DictArray::try_new(
+                PrimitiveArray::from_iter(engine_codes).into_array(),
+                engine_dict_vals,
+            )
+            .expect("dict int16")
+            .into_array();
+
+            // `client_ip`: RunEnd-encoded Int32 (runs of 16 rows) with skewed
+            // frequencies so top-10 COUNT(*) ordering is deterministic.
+            let num_runs = rows_per_file / 16;
+            let ends: Vec<u32> = (1..=num_runs)
+                .map(|r| u32::try_from(r * 16).expect("u32"))
+                .collect();
+            let ip_vals: Vec<i32> = (0..num_runs)
+                .map(|r| match r % 32 {
+                    0..=9 => 1001,
+                    10..=16 => 1002,
+                    17..=21 => 1003,
+                    22..=25 => 1004,
+                    26..=28 => 1005,
+                    29..=30 => 1006,
+                    _ => i32::try_from(2000 + f_idx * 100 + r).expect("i32"),
+                })
+                .collect();
+            let client_ip_col = RunEnd::try_new(
+                PrimitiveArray::from_iter(ends).into_array(),
+                PrimitiveArray::from_iter(ip_vals).into_array(),
+                &mut vx_ctx,
+            )
+            .expect("runend int32")
+            .into_array();
+
+            // `is_refresh`: Constant Int16.
+            let is_refresh_col =
+                ConstantArray::new(i16::try_from(f_idx % 2).expect("i16"), rows_per_file)
+                    .into_array();
+
+            // `resolution_width`: Primitive Int16.
+            let widths: Vec<i16> = (0..rows_per_file)
+                .map(|r| i16::try_from(800 + ((r + f_idx * 13) % 1200)).expect("i16"))
+                .collect();
+            let width_col = PrimitiveArray::from_iter(widths).into_array();
+
+            // `search_phrase`: Dict-encoded Utf8 (skewed frequencies).
+            let phrase_vals =
+                VarBinViewArray::from_iter_str(["", "alpha", "beta", "gamma", "delta", "epsilon"])
+                    .into_array();
+            let phrase_codes: Vec<u8> = (0..rows_per_file)
+                .map(|r| {
+                    let code = match (r + f_idx) % 32 {
+                        0..=11 => 1,
+                        12..=19 => 2,
+                        20..=24 => 3,
+                        25..=28 => 4,
+                        29..=30 => 5,
+                        _ => 0,
+                    };
+                    u8::try_from(code).expect("u8")
+                })
+                .collect();
+            let phrase_col = DictArray::try_new(
+                PrimitiveArray::from_iter(phrase_codes).into_array(),
+                phrase_vals,
+            )
+            .expect("dict utf8")
+            .into_array();
+
+            // `referer`: Dict-encoded Utf8 with skewed frequencies so top-10
+            // counts have no ties.
+            let ref_vals = VarBinViewArray::from_iter_str([
+                "https://ref.example/a",
+                "https://ref.example/b",
+                "https://ref.example/c",
+                "https://ref.example/d",
+            ])
+            .into_array();
+            let ref_codes: Vec<u8> = (0..rows_per_file)
+                .map(|r| {
+                    let code = match (r / 7 + f_idx) % 20 {
+                        0..=9 => 0,
+                        10..=15 => 1,
+                        16..=18 => 2,
+                        _ => 3,
+                    };
+                    u8::try_from(code).expect("u8")
+                })
+                .collect();
+            let ref_col =
+                DictArray::try_new(PrimitiveArray::from_iter(ref_codes).into_array(), ref_vals)
+                    .expect("dict referer")
+                    .into_array();
+
+            let struct_arr = StructArray::try_new(
+                FieldNames::from([
+                    "user_id",
+                    "search_engine_id",
+                    "client_ip",
+                    "is_refresh",
+                    "resolution_width",
+                    "search_phrase",
+                    "referer",
+                ]),
+                vec![
+                    user_id_col,
+                    engine_col,
+                    client_ip_col,
+                    is_refresh_col,
+                    width_col,
+                    phrase_col,
+                    ref_col,
+                ],
+                rows_per_file,
+                Validity::NonNullable,
+            )
+            .expect("struct");
+
+            let mut raw = Vec::new();
+            vx_session
+                .write_options()
+                .write(&mut raw, struct_arr.into_array().to_array_stream())
+                .await
+                .expect("write vortex");
+            let len = u64::try_from(raw.len()).expect("u64");
+            let path = format!("j2/part_{f_idx}.vortex");
+            store
+                .put(&ObjectPath::from(path.as_str()), raw.into())
+                .await
+                .expect("put vortex");
+            file_entries.push((path, len));
+        }
+
+        let runtime_env = Arc::new(
+            datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .build()
+                .expect("runtime"),
+        );
+        runtime_env.register_object_store(
+            store_url.as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let session_cfg = SessionConfig::new().with_target_partitions(16);
+        let ctx = SessionContext::new_with_config_rt(session_cfg.clone(), runtime_env);
+        ctx.register_table(
+            "events",
+            Arc::new(SplitRangeVortexTable {
+                schema: Arc::clone(&schema),
+                store_url: store_url.clone(),
+                vx_session: vx_session.clone(),
+                files: file_entries,
+            }),
+        )
+        .expect("register events");
+
+        // 1. Two-pass Top-K query over Dict Int64 + 2 Dict Utf8 + Constant/Primitive riders.
+        let two_pass_sql = "SELECT user_id, search_phrase, referer, COUNT(*) AS c, \
+                            SUM(is_refresh) AS s_ref, AVG(resolution_width) AS avg_w \
+                            FROM events \
+                            GROUP BY user_id, search_phrase, referer \
+                            ORDER BY c DESC, user_id ASC LIMIT 10";
+        let tp_baseline = ctx
+            .sql(two_pass_sql)
+            .await
+            .expect("tp sql")
+            .create_physical_plan()
+            .await
+            .expect("tp plan");
+        let tp_fused = fuse_vortex_plans(Arc::clone(&tp_baseline));
+        let tp_display = format!("{}", displayable(tp_fused.as_ref()).indent(true));
+        assert!(
+            tp_display.contains("FusedTwoPassTopKExec"),
+            "two-pass query must fuse into FusedTwoPassTopKExec, got:\n{tp_display}"
+        );
+
+        let tp_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+        let tp_rt = Arc::new(
+            datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&tp_pool))
+                .build()
+                .expect("tp rt"),
+        );
+        tp_rt.register_object_store(
+            store_url.as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let tp_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(session_cfg.clone())
+                .with_runtime(tp_rt),
+        );
+        let tp_expected = collect(tp_baseline, Arc::clone(&tp_ctx))
+            .await
+            .expect("tp baseline");
+        let tp_actual = collect(Arc::clone(&tp_fused), tp_ctx)
+            .await
+            .expect("tp fused");
+        assert_eq!(
+            format!(
+                "{}",
+                arrow::util::pretty::pretty_format_batches(&tp_actual).expect("fmt")
+            ),
+            format!(
+                "{}",
+                arrow::util::pretty::pretty_format_batches(&tp_expected).expect("fmt")
+            ),
+            "two-pass fused output must match DataFusion baseline exactly"
+        );
+        let tp_scans_built = plan_metric_sum(tp_fused.as_ref(), SCANS_BUILT_METRIC);
+        let tp_generic_spans = plan_metric_sum(tp_fused.as_ref(), GENERIC_DECODE_SPANS_METRIC);
+        let num_files_u64 = u64::try_from(num_files).expect("u64");
+        assert_eq!(
+            tp_scans_built,
+            num_files_u64 * 2,
+            "two-pass must build exactly 1 scan per file per pass (expected {}, got {tp_scans_built})",
+            num_files_u64 * 2
+        );
+        assert_eq!(
+            tp_generic_spans, 0,
+            "two-pass must decode dict/primitive columns with generic_decode_spans == 0"
+        );
+        drop(tp_expected);
+        drop(tp_actual);
+        drop(tp_fused);
+        assert_eq!(
+            tp_pool.reserved(),
+            0,
+            "two-pass pool.reserved() must settle to 0"
+        );
+
+        // 2. Two-pass Top-K query over RunEnd Int32 + 2 Dict Utf8.
+        let runend_sql = "SELECT client_ip, search_phrase, referer, COUNT(*) AS c \
+                          FROM events \
+                          GROUP BY client_ip, search_phrase, referer \
+                          ORDER BY c DESC, client_ip ASC LIMIT 10";
+        let re_baseline = ctx
+            .sql(runend_sql)
+            .await
+            .expect("re sql")
+            .create_physical_plan()
+            .await
+            .expect("re plan");
+        let re_fused = fuse_vortex_plans(Arc::clone(&re_baseline));
+        let re_display = format!("{}", displayable(re_fused.as_ref()).indent(true));
+        assert!(
+            re_display.contains("FusedTwoPassTopKExec"),
+            "RunEnd two-pass query must fuse into FusedTwoPassTopKExec, got:\n{re_display}"
+        );
+        let re_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+        let re_rt = Arc::new(
+            datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&re_pool))
+                .build()
+                .expect("re rt"),
+        );
+        re_rt.register_object_store(
+            store_url.as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let re_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(session_cfg.clone())
+                .with_runtime(re_rt),
+        );
+        let re_expected = collect(re_baseline, Arc::clone(&re_ctx))
+            .await
+            .expect("re baseline");
+        let re_actual = collect(Arc::clone(&re_fused), re_ctx)
+            .await
+            .expect("re fused");
+        assert_eq!(
+            format!(
+                "{}",
+                arrow::util::pretty::pretty_format_batches(&re_actual).expect("fmt")
+            ),
+            format!(
+                "{}",
+                arrow::util::pretty::pretty_format_batches(&re_expected).expect("fmt")
+            ),
+            "RunEnd two-pass fused output must match DataFusion baseline exactly"
+        );
+        let re_scans_built = plan_metric_sum(re_fused.as_ref(), SCANS_BUILT_METRIC);
+        let re_generic_spans = plan_metric_sum(re_fused.as_ref(), GENERIC_DECODE_SPANS_METRIC);
+        assert_eq!(
+            re_scans_built,
+            num_files_u64 * 2,
+            "RunEnd two-pass must build exactly 1 scan per file per pass (expected {}, got {re_scans_built})",
+            num_files_u64 * 2
+        );
+        assert_eq!(
+            re_generic_spans, 0,
+            "RunEnd two-pass must decode RunEnd/Dict columns with generic_decode_spans == 0"
+        );
+        drop(re_expected);
+        drop(re_actual);
+        drop(re_fused);
+        assert_eq!(
+            re_pool.reserved(),
+            0,
+            "RunEnd two-pass pool.reserved() must settle to 0"
+        );
+
+        // 3. Scalar aggregate query over the same split-range multi-file fixture.
+        let scalar_sql = "SELECT COUNT(*) AS c, SUM(client_ip) AS s_ip, \
+                          MIN(search_engine_id) AS min_eng, MAX(resolution_width) AS max_w \
+                          FROM events";
+        let sc_baseline = ctx
+            .sql(scalar_sql)
+            .await
+            .expect("sc sql")
+            .create_physical_plan()
+            .await
+            .expect("sc plan");
+        let sc_fused = fuse_vortex_plans(Arc::clone(&sc_baseline));
+        let sc_display = format!("{}", displayable(sc_fused.as_ref()).indent(true));
+        assert!(
+            sc_display.contains("FusedScalarAggregateExec"),
+            "scalar query must fuse into FusedScalarAggregateExec, got:\n{sc_display}"
+        );
+
+        let sc_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+        let sc_rt = Arc::new(
+            datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&sc_pool))
+                .build()
+                .expect("sc rt"),
+        );
+        sc_rt.register_object_store(
+            store_url.as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let sc_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(session_cfg)
+                .with_runtime(sc_rt),
+        );
+        let sc_expected = collect(sc_baseline, Arc::clone(&sc_ctx))
+            .await
+            .expect("sc baseline");
+        let sc_actual = collect(Arc::clone(&sc_fused), sc_ctx)
+            .await
+            .expect("sc fused");
+        assert_eq!(
+            format!(
+                "{}",
+                arrow::util::pretty::pretty_format_batches(&sc_actual).expect("fmt")
+            ),
+            format!(
+                "{}",
+                arrow::util::pretty::pretty_format_batches(&sc_expected).expect("fmt")
+            ),
+            "scalar fused output must match DataFusion baseline exactly"
+        );
+        let sc_scans_built = plan_metric_sum(sc_fused.as_ref(), SCANS_BUILT_METRIC);
+        let sc_generic_spans = plan_metric_sum(sc_fused.as_ref(), GENERIC_DECODE_SPANS_METRIC);
+        assert!(
+            sc_scans_built <= num_files_u64,
+            "scalar aggregate must build at most 1 scan per file (expected <= {num_files_u64}, got {sc_scans_built})"
+        );
+        assert_eq!(
+            sc_generic_spans, 0,
+            "scalar aggregate must decode primitive/dict/run-end columns with generic_decode_spans == 0"
+        );
+        drop(sc_expected);
+        drop(sc_actual);
+        drop(sc_fused);
+        assert_eq!(
+            sc_pool.reserved(),
+            0,
+            "scalar pool.reserved() must settle to 0"
+        );
+    }
+
+    /// Verifies that a valid (non-NULL) out-of-bounds dictionary code returns
+    /// [`DataFusionError::Execution`] in both Pass 1 (`try_pass1_dict_primitive`)
+    /// and Pass 2 (`try_probe_dict_primitive`), while an invalid/NULL code
+    /// payload is safely ignored as NULL and all reservations settle to zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an out-of-bounds valid code is silently treated as NULL, if an
+    /// invalid/NULL code triggers a spurious error, or if reserved memory leaks.
+    #[test]
+    fn dict_out_of_bounds_valid_code_returns_execution_error() {
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use vortex::array::arrays::DictArray;
+        use vortex::buffer::Buffer;
+
+        use super::super::admission::{
+            DomainCoverage, ExpressionFallibility, HavingClause, PrimaryOrderKind,
+            ScalarKeyMembership, TwoPassEligibilityInput,
+        };
+        use super::super::spec::AggregateOutputMode;
+
+        let vx_session = crate::oracle::vortex_scan::oracle_vortex_session();
+        let mut vx_ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+
+        // Build a Dict array of 2 values `[10, 20]` with codes `[0, 99]` where
+        // code `99` is valid (AllValid) -> must return Execution error.
+        let dict_vals = PrimitiveArray::from_iter([10_i64, 20_i64]).into_array();
+        let oob_valid_codes =
+            PrimitiveArray::new(Buffer::from(vec![0_u16, 99_u16]), Validity::AllValid).into_array();
+        let oob_dict = DictArray::try_new(oob_valid_codes, dict_vals.clone())
+            .expect("dict with oob code")
+            .into_array();
+
+        // 1. Pass 1 must return DataFusionError::Execution on valid OOB code.
+        let mut state = Pass1WorkerState::try_new(
+            ScalarKeyFamily::I64,
+            1,
+            10,
+            SecondaryScalarOrder::Unspecified,
+            &pool,
+        )
+        .expect("pass1 state");
+        let mut scratch = ScalarTileScratch::default();
+        let mut scratch_res = FusedReservation::new("oob-pass1", &pool);
+        let mut span_ctx = Pass1SpanCtx {
+            state: &mut state,
+            scratch: &mut scratch,
+            scratch_res: &mut scratch_res,
+            ctx: &mut vx_ctx,
+            cancel: None,
+            diag: None,
+        };
+        let err = try_pass1_dict_primitive(&oob_dict, &Validity::AllValid, &mut span_ctx)
+            .expect_err("Pass 1 must reject valid out-of-bounds dictionary code");
+        assert!(
+            matches!(err, DataFusionError::Execution(_)),
+            "expected Execution error in Pass 1, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("out of bounds"),
+            "error message must mention out of bounds: {err}"
+        );
+
+        // 2. Pass 1 must ignore an OOB code when its row is marked NULL.
+        let oob_null_codes = PrimitiveArray::new(
+            Buffer::from(vec![0_u16, 99_u16]),
+            Validity::from_iter([true, false]),
+        )
+        .into_array();
+        let oob_null_dict = DictArray::try_new(oob_null_codes, dict_vals)
+            .expect("dict with null oob code")
+            .into_array();
+        let ok = try_pass1_dict_primitive(&oob_null_dict, &Validity::AllValid, &mut span_ctx)
+            .expect("NULL OOB code must be ignored");
+        assert!(ok, "Pass 1 must consume NULL-masked Dict span");
+
+        drop(state);
+        drop(scratch);
+        drop(scratch_res);
+
+        // 3. Pass 2 probe must return DataFusionError::Execution on valid OOB code
+        //    and ignore NULL-masked OOB code.
+        let admit_res = FusedReservation::new("oob-admit", &pool);
+        let admit_set = CompactAdmitSet::I64(
+            FlatU64AdmitSet::try_from_keys(vec![10_u64], true, 0, admit_res, None)
+                .expect("admit set"),
+        );
+        let dummy_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let dummy_source = Arc::new(VortexSource::new(
+            Arc::clone(&dummy_schema).into(),
+            vx_session,
+        ));
+        let dummy_fsc = FileScanConfigBuilder::new(
+            datafusion::datasource::object_store::ObjectStoreUrl::parse("memory://oob-test")
+                .expect("url"),
+            Arc::clone(&dummy_source) as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        )
+        .build();
+        let admission_spec = TwoPassAdmissionSpec::try_new(TwoPassEligibilityInput {
+            output_mode: AggregateOutputMode::Single,
+            domain_coverage: DomainCoverage::Complete,
+            total_selected_files: 1,
+            total_selected_partitions: 1,
+            scalar_key_membership: ScalarKeyMembership::InFinalGroupKey,
+            primary_order: PrimaryOrderKind::CountStarDesc,
+            secondary_scalar_order: Some(SecondaryScalarOrder::Unspecified),
+            having_clause: HavingClause::Absent,
+            expression_fallibility: ExpressionFallibility::Infallible,
+            limit: 10,
+            offset: 0,
+        })
+        .expect("admission spec");
+        let dummy_spec = FusedTwoPassTopKSpec {
+            file_scan_config: dummy_fsc,
+            vortex_source: dummy_source,
+            raw_schema: Arc::clone(&dummy_schema),
+            group_scan_cols: vec![(0, DataType::Int64)],
+            scalar_group_pos: 0,
+            riders: Vec::new(),
+            admission_spec,
+            output_col_map: vec![TwoPassOutputCol::GroupCol(0), TwoPassOutputCol::CountStar],
+            output_schema: dummy_schema,
+            output_ordering: None,
+            has_filter: false,
+        };
+        let mut shards = Pass2WorkerShards::try_new_with_riders(
+            &dummy_spec.group_scan_cols,
+            Arc::from([]),
+            1,
+            &pool,
+        )
+        .expect("shards");
+        let mut aux_reservation = FusedReservation::new("oob-pass2-aux", &pool);
+        let mut scratch2 = ScalarTileScratch::default();
+        let mut admitted_rows = Vec::new();
+        let mut bctx = Pass2BatchCtx {
+            spec: &dummy_spec,
+            admission: &admit_set,
+            shards: &mut shards,
+            aux_reservation: &mut aux_reservation,
+            scratch: &mut scratch2,
+            admitted_rows: &mut admitted_rows,
+            ctx: &mut vx_ctx,
+            cancel: None,
+            diag: None,
+        };
+        let err2 = try_probe_dict_primitive(&oob_dict, &Validity::AllValid, 0, true, &mut bctx)
+            .expect_err("Pass 2 must reject valid out-of-bounds dictionary code");
+        assert!(
+            matches!(err2, DataFusionError::Execution(_)),
+            "expected Execution error in Pass 2, got {err2:?}"
+        );
+        bctx.admitted_rows.clear();
+        let ok2 = try_probe_dict_primitive(&oob_null_dict, &Validity::AllValid, 0, true, &mut bctx)
+            .expect("Pass 2 must ignore NULL-masked OOB code");
+        assert!(ok2);
+        assert_eq!(bctx.admitted_rows.as_slice(), &[0_u32, 1_u32]);
+
+        drop(shards);
+        drop(admit_set);
+        drop(scratch2);
+        drop(aux_reservation);
+        assert_eq!(pool.reserved(), 0, "pool.reserved() must settle to 0");
     }
 }

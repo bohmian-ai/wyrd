@@ -29,8 +29,8 @@ use crate::oracle::fused::distinct::{
 };
 use crate::oracle::fused::spec::AggregateOutputMode;
 pub(crate) use crate::oracle::memory::{
-    IngestReservationPool, ScatterAccounting, TrackedReservation, flat_tag_table_next_growth_peak,
-    vec_growth_bytes_for,
+    IngestReservationPool, PooledVec, REGION_MIN, RegionDepot, ScatterAccounting,
+    TrackedReservation, flat_tag_table_next_growth_peak, oracle_region_depot, vec_growth_bytes_for,
 };
 
 use self::radix::scatter_partition_into_buckets;
@@ -240,9 +240,9 @@ impl ByteArena {
             .max()
             .unwrap_or(0);
         let mut buffers = vec![Vec::new(); max_id.saturating_add(1)];
-        for arena in arenas {
+        for mut arena in arenas {
             let slot = usize::try_from(arena.base_id).expect("arena base_id fits in usize");
-            if let Some(buf) = arena.buffers.into_iter().next() {
+            if let Some(buf) = std::mem::take(&mut arena.buffers).into_iter().next() {
                 buffers[slot] = buf;
             }
         }
@@ -254,6 +254,11 @@ impl ByteArena {
 
     /// Returns the additional capacity bytes required if `slice_len` bytes are
     /// appended to the active buffer, or `0` when existing capacity suffices.
+    ///
+    /// On initial allocation (`capacity == 0`) at or above [`REGION_MIN`], the
+    /// buffer is leased from [`oracle_region_depot`] at its power-of-two class
+    /// size; subsequent growths reserve in-place so the delta is always exact
+    /// (`next_cap - old_cap`) with zero overlap drift.
     #[inline]
     #[must_use]
     pub(crate) fn growth_bytes_for(&self, slice_len: usize) -> usize {
@@ -263,7 +268,15 @@ impl ByteArena {
             return 0;
         }
         let doubled = buf.capacity().saturating_mul(2).max(64);
-        doubled.max(needed_len).saturating_sub(buf.capacity())
+        let target = doubled.max(needed_len);
+        let next_cap = if buf.capacity() == 0 && target >= REGION_MIN {
+            RegionDepot::region_bytes(target)
+        } else if buf.capacity() == 0 {
+            target.next_power_of_two().max(64)
+        } else {
+            target
+        };
+        next_cap.saturating_sub(buf.capacity())
     }
 
     /// Appends `slice` into the active buffer using a precomputed 64-bit `hash`
@@ -300,6 +313,13 @@ impl ByteArena {
                 "fused distinct byte slice length exceeded u32::MAX".to_owned(),
             )
         })?;
+        if buf.capacity() == 0 && end > 0 {
+            if end >= REGION_MIN {
+                *buf = oracle_region_depot().take(end);
+            } else {
+                buf.reserve_exact(end.next_power_of_two().max(64));
+            }
+        }
         buf.extend_from_slice(slice);
         Ok(ArenaStr {
             offset,
@@ -360,6 +380,15 @@ impl ByteArena {
     #[must_use]
     pub(crate) fn len_bytes(&self) -> usize {
         self.buffers.iter().map(Vec::len).sum()
+    }
+}
+
+impl Drop for ByteArena {
+    fn drop(&mut self) {
+        let depot = oracle_region_depot();
+        for buf in self.buffers.drain(..) {
+            depot.put(buf);
+        }
     }
 }
 
@@ -894,12 +923,44 @@ impl<K: MergeGroupKey> RiderChunk<K> {
         }
     }
 
-    /// Creates an empty [`RiderChunk`] pre-sized for `cap` rows.
+    /// Estimates the exact heap bytes allocated by
+    /// [`Self::with_pooled_capacity`] (including [`RegionDepot`] size-class
+    /// rounding at or above [`REGION_MIN`]).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn estimate_pooled_capacity_bytes(cap: usize, num_riders: usize) -> usize {
+        RegionDepot::pooled_vec_capacity_bytes::<K>(cap).saturating_add(
+            RegionDepot::pooled_vec_capacity_bytes::<RiderState>(cap.saturating_mul(num_riders)),
+        )
+    }
+
+    /// Creates an empty [`RiderChunk`] pre-sized for `cap` rows without
+    /// exceeding `cap * (size_of::<K>() + num_riders * size_of::<RiderState>())`
+    /// bytes, reusing resident buffers from [`oracle_region_depot`] whenever
+    /// the class size fits within that exact byte bound.
     #[must_use]
     pub(crate) fn with_capacity(cap: usize, num_riders: usize) -> Self {
+        let depot = oracle_region_depot();
+        let rider_elems = cap.saturating_mul(num_riders);
         Self {
-            keys: Vec::with_capacity(cap),
-            riders: Vec::with_capacity(cap.saturating_mul(num_riders)),
+            keys: depot.take_vec_bounded(cap, cap.saturating_mul(size_of::<K>())),
+            riders: depot.take_vec_bounded(
+                rider_elems,
+                rider_elems.saturating_mul(size_of::<RiderState>()),
+            ),
+            num_riders,
+        }
+    }
+
+    /// Creates an empty [`RiderChunk`] pre-sized for `cap` rows using
+    /// class-rounded resident buffers from [`oracle_region_depot`] for callers
+    /// that pre-admitted [`Self::estimate_pooled_capacity_bytes`].
+    #[must_use]
+    pub(crate) fn with_pooled_capacity(cap: usize, num_riders: usize) -> Self {
+        let depot = oracle_region_depot();
+        Self {
+            keys: depot.take_vec(cap),
+            riders: depot.take_vec(cap.saturating_mul(num_riders)),
             num_riders,
         }
     }
@@ -939,6 +1000,14 @@ impl<K: MergeGroupKey> RiderChunk<K> {
                     .capacity()
                     .saturating_mul(size_of::<RiderState>()),
             )
+    }
+}
+
+impl<K: MergeGroupKey> Drop for RiderChunk<K> {
+    fn drop(&mut self) {
+        let depot = oracle_region_depot();
+        depot.put_vec(std::mem::take(&mut self.keys));
+        depot.put_vec(std::mem::take(&mut self.riders));
     }
 }
 
@@ -2033,26 +2102,28 @@ fn merge_partition_impl<K: MergeGroupKey>(
         }
 
         let total_groups: usize = completed.iter().map(|(g, _)| g.len()).sum();
-        tracked.try_grow_to(total_groups.saturating_mul(size_of::<MergedGroup<K>>()))?;
-        let mut all_groups = Vec::with_capacity(total_groups);
+        let mut all_groups_pooled = PooledVec::<MergedGroup<K>>::try_take(
+            oracle_region_depot(),
+            total_groups,
+            "FusedDistinct::merge_groups_spine",
+            ctx.memory_pool,
+        )?;
         let mut worker_reservations = Vec::with_capacity(completed.len().saturating_add(1));
         for (groups, mut w_res) in completed {
             let dropped_spine = groups
                 .capacity()
                 .saturating_mul(size_of::<MergedGroup<K>>());
-            all_groups.extend(groups);
+            all_groups_pooled.extend_within_capacity(groups);
             w_res.sync_exact(w_res.reserved_bytes().saturating_sub(dropped_spine))?;
             if w_res.reserved_bytes() > 0 {
                 worker_reservations.push(w_res);
             }
         }
-        tracked.sync_exact(
-            all_groups
-                .capacity()
-                .saturating_mul(size_of::<MergedGroup<K>>()),
-        )?;
-        if tracked.reserved_bytes() > 0 {
-            worker_reservations.push(tracked);
+        let (all_groups, spine_res) = all_groups_pooled.into_parts();
+        if let Some(res) = spine_res
+            && res.reserved_bytes() > 0
+        {
+            worker_reservations.push(res);
         }
         return Ok(MergedPartition {
             groups: all_groups,
@@ -2839,5 +2910,50 @@ mod tests {
                 "threads={threads}: all reservations must settle to 0 after tight-pool OOM"
             );
         }
+    }
+
+    /// Verifies [`ByteArena::growth_bytes_for`] matches exact `next_cap - old_cap`
+    /// deltas across initial [`oracle_region_depot`] lease and subsequent
+    /// in-place growths, and [`RiderChunk::with_capacity`] never exceeds
+    /// `cap * row_bytes` while [`RiderChunk::with_pooled_capacity`] matches
+    /// [`RiderChunk::estimate_pooled_capacity_bytes`].
+    #[test]
+    fn byte_arena_overlap_and_rider_chunk_bounded_capacity() {
+        let mut arena = ByteArena::new();
+        // Initial allocation >= REGION_MIN leases from oracle_region_depot (old_cap == 0).
+        let init_growth = arena.growth_bytes_for(super::REGION_MIN);
+        assert_eq!(init_growth, super::REGION_MIN);
+        let chunk_4k = vec![b'a'; super::REGION_MIN];
+        let _ = arena
+            .push_bytes_with_hash(&chunk_4k, 1)
+            .expect("push 4 KiB");
+        assert_eq!(arena.allocated_bytes(), super::REGION_MIN);
+
+        // Subsequent 1-byte append grows in-place (4 KiB -> 8 KiB); delta is exact
+        // `next_cap - old_cap` (4 KiB), avoiding budget over-accumulation.
+        let next_growth = arena.growth_bytes_for(1);
+        assert_eq!(
+            next_growth,
+            super::REGION_MIN,
+            "subsequent ByteArena growth delta must be exact next_cap - old_cap"
+        );
+        let _ = arena.push_bytes_with_hash(b"b", 2).expect("push 1 B");
+        assert_eq!(arena.allocated_bytes(), 2 * super::REGION_MIN);
+
+        // RiderChunk::with_capacity for non-power-of-two cap must never exceed
+        // exact `cap * row_bytes`, while with_pooled_capacity matches estimate.
+        let cap = 300; // 300 * 16 = 4800 B (between 4 KiB and 8 KiB)
+        let bounded = super::RiderChunk::<Int64GroupKey>::with_capacity(cap, 1);
+        let exact_bound = cap * (size_of::<Int64GroupKey>() + size_of::<super::RiderState>());
+        assert!(
+            bounded.allocated_bytes() <= exact_bound,
+            "RiderChunk::with_capacity ({}) must not exceed exact row bound ({exact_bound})",
+            bounded.allocated_bytes()
+        );
+        let pooled = super::RiderChunk::<Int64GroupKey>::with_pooled_capacity(cap, 1);
+        assert_eq!(
+            pooled.allocated_bytes(),
+            super::RiderChunk::<Int64GroupKey>::estimate_pooled_capacity_bytes(cap, 1)
+        );
     }
 }

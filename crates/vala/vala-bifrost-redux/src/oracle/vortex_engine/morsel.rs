@@ -22,6 +22,7 @@
 //! [`MorselScheduler::next_for_worker`] callers remain fully compatible.
 
 use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -398,6 +399,88 @@ impl MorselScheduler {
         ))
     }
 
+    /// Estimates the conservative peak scheduling-structure heap footprint (in
+    /// bytes) for [`MorselScheduler::try_new_per_file_reserved`] (including
+    /// temporary split-range coalescing workspace when any entry carries a byte
+    /// [`FileRange`]) without allocating any vectors or cloning
+    /// [`PartitionedFile`]s.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn estimated_per_file_bytes(
+        file_scan_config: &FileScanConfig,
+        worker_count: usize,
+    ) -> usize {
+        let workers = worker_count.max(1);
+        let (file_count, owned_file_bytes, max_single_file_bytes, any_split_range) =
+            count_per_file_raw_bytes(file_scan_config);
+        let retained = size_of::<Self>()
+            .saturating_add(file_count.saturating_mul(size_of::<ClaimSegment>()))
+            .saturating_add(workers.saturating_mul(size_of::<ActiveClaimSlot>()))
+            .saturating_add(owned_file_bytes)
+            .saturating_add(workers.saturating_mul(max_single_file_bytes));
+        let workspace = if any_split_range {
+            coalesce_workspace_bytes(file_count)
+        } else {
+            0
+        };
+        retained.saturating_add(workspace)
+    }
+
+    /// Pre-admits scheduling vectors, shared per-file [`Arc<PartitionedFile>`]
+    /// heap storage, temporary split-range coalescing workspace, and caller
+    /// `extra_seed_bytes` against `reservation` BEFORE allocating, then builds
+    /// a per-file coalesced [`MorselScheduler`] and reconciles `reservation`
+    /// down to the retained footprint once coalescing finishes.
+    ///
+    /// Contiguous or overlapping byte [`FileRange`] slices of the same physical
+    /// file coalesce into a single whole-file (or merged-range) scan unit,
+    /// while disconnected byte ranges or explicit [`VortexAccessPlan`] range
+    /// selections are preserved verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
+    /// `reservation`'s memory pool cannot admit the scheduling vectors,
+    /// temporary coalescing workspace, owned file metadata, and seed storage
+    /// before allocation.
+    pub(crate) fn try_new_per_file_reserved(
+        file_scan_config: &FileScanConfig,
+        worker_count: usize,
+        extra_seed_bytes: usize,
+        reservation: &mut FusedReservation,
+    ) -> DataFusionResult<Self> {
+        let workers = worker_count.max(1);
+        let (raw_file_count, raw_owned_bytes, max_single_file_bytes, any_split_range) =
+            count_per_file_raw_bytes(file_scan_config);
+        let base_reserved = reservation.reserved();
+        let scheduler_bytes = size_of::<Self>()
+            .saturating_add(raw_file_count.saturating_mul(size_of::<ClaimSegment>()))
+            .saturating_add(workers.saturating_mul(size_of::<ActiveClaimSlot>()))
+            .saturating_add(raw_owned_bytes)
+            .saturating_add(workers.saturating_mul(max_single_file_bytes));
+        let workspace_bytes = if any_split_range {
+            coalesce_workspace_bytes(raw_file_count)
+        } else {
+            0
+        };
+        let retained_bytes = scheduler_bytes.saturating_add(extra_seed_bytes);
+        let peak_bytes = base_reserved
+            .saturating_add(retained_bytes)
+            .saturating_add(workspace_bytes);
+        reservation.sync_exact(peak_bytes)?;
+        let sched = Self::build_per_file_with_capacity(
+            file_scan_config,
+            workers,
+            raw_file_count,
+            any_split_range,
+        );
+        if workspace_bytes > 0 {
+            let settled_bytes = base_reserved.saturating_add(retained_bytes);
+            let _ = reservation.sync_exact(settled_bytes);
+        }
+        Ok(sched)
+    }
+
     /// Builds a [`MorselScheduler`] for `worker_count` workers from
     /// `file_scan_config` without pre-admitting memory against a
     /// [`FusedReservation`].
@@ -439,6 +522,126 @@ impl MorselScheduler {
             total_units,
             next_unit: AtomicU32::new(0),
             startup_units,
+            slots,
+        }
+    }
+
+    /// Populates [`SegmentKind::WholeFile`] segments for coalesced physical
+    /// files: contiguous or overlapping [`FileRange`] slices of the same file
+    /// across `file_groups` merge into one unit, while disconnected byte ranges
+    /// or explicit [`VortexAccessPlan`] selections preserve their ranges.
+    fn build_per_file_with_capacity(
+        file_scan_config: &FileScanConfig,
+        workers: usize,
+        raw_file_count: usize,
+        any_split_range: bool,
+    ) -> Self {
+        let mut segments = Vec::with_capacity(raw_file_count);
+        let mut total_units = 0_u32;
+
+        if any_split_range {
+            let mut entries: Vec<(usize, &PartitionedFile)> = Vec::with_capacity(raw_file_count);
+            for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
+                for file in fg.files() {
+                    entries.push((group_idx, file));
+                }
+            }
+            let mut ranged_by_path: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (idx, (_, file)) in entries.iter().enumerate() {
+                if file.range.is_some() && file.extensions.get::<VortexAccessPlan>().is_none() {
+                    ranged_by_path
+                        .entry(file.object_meta.location.as_ref())
+                        .or_default()
+                        .push(idx);
+                }
+            }
+            let mut consumed = vec![false; entries.len()];
+            for (idx, &(group_idx, file)) in entries.iter().enumerate() {
+                if consumed[idx] {
+                    continue;
+                }
+                if file.range.is_some()
+                    && file.extensions.get::<VortexAccessPlan>().is_none()
+                    && let Some(indices) = ranged_by_path.get(file.object_meta.location.as_ref())
+                    && indices.len() > 1
+                {
+                    let file_size = file.object_meta.size;
+                    let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
+                    let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(indices.len());
+                    let mut eligible_indices: Vec<usize> = Vec::with_capacity(indices.len());
+                    for &entry_idx in indices {
+                        if consumed[entry_idx] {
+                            continue;
+                        }
+                        let candidate = entries[entry_idx].1;
+                        if candidate.object_meta.size == file_size
+                            && candidate.partition_values == file.partition_values
+                            && let Some(ref r) = candidate.range
+                        {
+                            let s = r.start.max(0);
+                            let e = r.end.min(size_i64);
+                            if e > s {
+                                ranges.push((s, e));
+                            }
+                            eligible_indices.push(entry_idx);
+                        }
+                    }
+                    if eligible_indices.len() > 1 {
+                        for entry_idx in eligible_indices {
+                            consumed[entry_idx] = true;
+                        }
+                        ranges.sort_unstable();
+                        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
+                        for (s, e) in ranges {
+                            if let Some(last) = merged.last_mut()
+                                && s <= last.1
+                            {
+                                last.1 = last.1.max(e);
+                            } else {
+                                merged.push((s, e));
+                            }
+                        }
+                        for (s, e) in merged {
+                            let mut coalesced = file.clone();
+                            coalesced.range = if s == 0 && e == size_i64 {
+                                None
+                            } else {
+                                Some(FileRange { start: s, end: e })
+                            };
+                            push_whole_file_segment(
+                                group_idx,
+                                coalesced,
+                                &mut segments,
+                                &mut total_units,
+                            );
+                        }
+                        continue;
+                    }
+                }
+                consumed[idx] = true;
+                push_whole_file_segment(group_idx, file.clone(), &mut segments, &mut total_units);
+            }
+        } else {
+            for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
+                for file in fg.files() {
+                    push_whole_file_segment(
+                        group_idx,
+                        file.clone(),
+                        &mut segments,
+                        &mut total_units,
+                    );
+                }
+            }
+        }
+
+        let mut slots = Vec::with_capacity(workers);
+        slots.resize_with(workers, ActiveClaimSlot::new);
+
+        Self {
+            segments,
+            total_units,
+            next_unit: AtomicU32::new(0),
+            startup_units: 1,
             slots,
         }
     }
@@ -602,6 +805,79 @@ fn partitioned_file_heap_bytes(file: &PartitionedFile) -> usize {
         .saturating_add(ordering_bytes)
         .saturating_add(ext_map_bytes)
         .saturating_add(SCAN_CACHE_ARC_BYTES)
+}
+
+/// Estimates conservative temporary workspace bytes allocated during
+/// split-range coalescing (`entries`, `ranged_by_path` map + index vectors,
+/// `consumed` flags, and per-file range-merging vectors).
+#[inline]
+const fn coalesce_workspace_bytes(raw_file_count: usize) -> usize {
+    let entries_bytes = raw_file_count.saturating_mul(size_of::<(usize, &PartitionedFile)>());
+    let doubled = raw_file_count.saturating_mul(2);
+    let map_buckets = if doubled < 4 { 4 } else { doubled };
+    let map_bytes = map_buckets
+        .saturating_mul(size_of::<(&str, Vec<usize>)>().saturating_add(1))
+        .saturating_add(raw_file_count.saturating_mul(size_of::<usize>()));
+    let consumed_bytes = raw_file_count.saturating_mul(size_of::<bool>());
+    let merge_vecs_bytes = raw_file_count.saturating_mul(
+        size_of::<(i64, i64)>()
+            .saturating_mul(2)
+            .saturating_add(size_of::<usize>()),
+    );
+    entries_bytes
+        .saturating_add(map_bytes)
+        .saturating_add(consumed_bytes)
+        .saturating_add(merge_vecs_bytes)
+}
+
+/// Counts raw input file entries, owned heap bytes, max single-file heap bytes,
+/// and whether any entry carries a byte [`FileRange`] without allocating.
+fn count_per_file_raw_bytes(file_scan_config: &FileScanConfig) -> (usize, usize, usize, bool) {
+    let mut file_count = 0_usize;
+    let mut owned_file_bytes = 0_usize;
+    let mut max_single_file_bytes = 0_usize;
+    let mut any_split_range = false;
+    for fg in &file_scan_config.file_groups {
+        for file in fg.files() {
+            let file_bytes = partitioned_file_heap_bytes(file);
+            file_count = file_count.saturating_add(1);
+            owned_file_bytes = owned_file_bytes.saturating_add(file_bytes);
+            max_single_file_bytes = max_single_file_bytes.max(file_bytes);
+            if file.range.is_some() && file.extensions.get::<VortexAccessPlan>().is_none() {
+                any_split_range = true;
+            }
+        }
+    }
+    (
+        file_count,
+        owned_file_bytes,
+        max_single_file_bytes,
+        any_split_range,
+    )
+}
+
+/// Appends one indivisible [`SegmentKind::WholeFile`] segment for `file` with a
+/// fresh query-scoped `ScanCache`.
+fn push_whole_file_segment(
+    group_idx: usize,
+    mut file: PartitionedFile,
+    segments: &mut Vec<ClaimSegment>,
+    total_units: &mut u32,
+) {
+    let Some(unit_end) = total_units.checked_add(1) else {
+        return;
+    };
+    let unit_start = *total_units;
+    *total_units = unit_end;
+    let scan_cache = vortex::layout::scan::v2::ScanCache::default();
+    file.extensions.insert(scan_cache);
+    segments.push(ClaimSegment {
+        group_idx,
+        base_file: Arc::new(file),
+        unit_start,
+        unit_end,
+        kind: SegmentKind::WholeFile,
+    });
 }
 
 /// Counts the exact number of [`ClaimSegment`] entries and total retained
@@ -1289,5 +1565,79 @@ mod tests {
         drop(scheduler);
         drop(exact_res);
         assert_eq!(exact_pool.reserved(), 0);
+    }
+
+    /// Verifies that [`MorselScheduler::try_new_per_file_reserved`] coalesces
+    /// split [`FileRange`] slices of each physical file across `file_groups`
+    /// into one whole-file unit per file regardless of file size or worker
+    /// count, pre-admits memory via [`MorselScheduler::estimated_per_file_bytes`],
+    /// and settles cleanly to zero on drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics if split ranges are not coalesced into one unit per file, if
+    /// tight-pool pre-admission fails to reject, or if reserved memory leaks.
+    #[test]
+    fn try_new_per_file_reserved_coalesces_split_file_ranges_and_pre_admits() {
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let source = Arc::new(VortexSource::new(
+            Arc::clone(&schema).into(),
+            oracle_vortex_session(),
+        ));
+        let file_size: u64 = 64 * 1024 * 1024; // 64 MiB each
+        let mut groups = Vec::new();
+        for f_idx in 0..4_usize {
+            let path = format!("part_{f_idx}.vortex");
+            for chunk in 0..4_i64 {
+                let start = chunk * 16 * 1024 * 1024;
+                let end = (chunk + 1) * 16 * 1024 * 1024;
+                let mut pf = PartitionedFile::new(path.clone(), file_size);
+                pf.range = Some(FileRange { start, end });
+                groups.push(FileGroup::new(vec![pf]));
+            }
+        }
+        let cfg = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://morsel-per-file").expect("parse url"),
+            source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        )
+        .with_file_groups(groups)
+        .build();
+
+        let workers = 16_usize;
+        let est = MorselScheduler::estimated_per_file_bytes(&cfg, workers);
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est - 1));
+        let mut tight_res = FusedReservation::new("per-file-tight", &tight_pool);
+        let Err(err) = MorselScheduler::try_new_per_file_reserved(&cfg, workers, 0, &mut tight_res)
+        else {
+            panic!("tight pool must reject per-file scheduler pre-admission");
+        };
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        drop(tight_res);
+        assert_eq!(tight_pool.reserved(), 0);
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est));
+        let mut res = FusedReservation::new("per-file-exact", &pool);
+        let sched = MorselScheduler::try_new_per_file_reserved(&cfg, workers, 0, &mut res)
+            .expect("exact pool must admit per-file scheduler");
+        assert_eq!(
+            sched.total_units(),
+            4,
+            "16 split FileRanges across 4 files must coalesce to exactly 4 whole-file units"
+        );
+        let mut seen = Vec::new();
+        while let Some(m) = sched.next_for_worker(0) {
+            assert!(
+                m.file.range.is_none(),
+                "full-file contiguous ranges must collapse to unsliced range: None"
+            );
+            seen.push(m.file.object_meta.location.to_string());
+        }
+        assert_eq!(seen.len(), 4);
+        drop(sched);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
     }
 }

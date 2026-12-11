@@ -41,6 +41,7 @@ use datafusion::execution::memory_pool::MemoryReservation;
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use vortex::array::arrays::bool::BoolArrayExt as _;
 use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
 use vortex::array::arrays::{PrimitiveArray, VarBinArray};
 use vortex::array::dtype::{DType, Nullability};
@@ -364,22 +365,153 @@ impl FlatDict {
     }
 }
 
+/// Contiguous decoded dictionary paired with a compact validity bitmask for
+/// dictionaries that contain SQL `NULL` entries.
+///
+/// NULL slots occupy zero payload bytes (`offsets[i] == offsets[i + 1]`) and
+/// are guarded by `validity` so NULL codes never dereference string bytes and
+/// always hash as `STR_NULL_HASH`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NullableFlatDict {
+    /// Underlying contiguous offsets and payload bytes (`is_sorted == false`
+    /// whenever any entry is NULL).
+    pub flat: FlatDict,
+    /// Compact 1-bit-per-entry validity bitmask (`bits.len() == flat.len()`).
+    /// `None` indicates all entries are valid.
+    pub validity: Option<vortex::buffer::BitBuffer>,
+}
+
+impl NullableFlatDict {
+    /// Returns the number of dictionary entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.flat.len()
+    }
+
+    /// Returns whether the dictionary contains zero entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.flat.is_empty()
+    }
+
+    /// Returns `true` when this dictionary carries a NULL validity bitmask.
+    #[inline]
+    #[must_use]
+    pub const fn has_nulls(&self) -> bool {
+        self.validity.is_some()
+    }
+
+    /// Returns `true` when `code` is in bounds and non-null.
+    #[inline]
+    #[must_use]
+    pub fn is_valid(&self, code: u32) -> bool {
+        let Ok(idx) = usize::try_from(code) else {
+            return false;
+        };
+        if idx >= self.flat.len() {
+            return false;
+        }
+        self.validity.as_ref().is_none_or(|bits| bits.value(idx))
+    }
+
+    /// Returns the byte slice for `code`, or `None` if `code` is NULL or out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn get_bytes(&self, code: u32) -> Option<&[u8]> {
+        if !self.is_valid(code) {
+            return None;
+        }
+        self.flat.get_bytes(code)
+    }
+
+    /// Returns the exact UTF-8 byte length of `code`, or `None` if `code` is
+    /// NULL or out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn byte_len(&self, code: u32) -> Option<usize> {
+        if !self.is_valid(code) {
+            return None;
+        }
+        self.flat.byte_len(code)
+    }
+
+    /// Returns a zero-copy Vortex [`vortex::mask::Mask`] for this dictionary's entries.
+    #[must_use]
+    pub fn validity_mask(&self) -> vortex::mask::Mask {
+        match &self.validity {
+            None => vortex::mask::Mask::AllTrue(self.flat.len()),
+            Some(bits) => vortex::mask::Mask::from_buffer(bits.clone()),
+        }
+    }
+
+    /// Computes per-entry 64-bit hashes using the canonical fused byte hasher
+    /// (`LocalByteHasher::with_seed(BYTE_HASHER_SEED)`), storing `STR_NULL_HASH`
+    /// for NULL slots without dereferencing payload bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::len`] exceeds `u32::MAX` (unreachable because offsets
+    /// are indexed by `u32`).
+    #[must_use]
+    pub fn compute_entry_hashes(&self) -> Box<[u64]> {
+        let hasher = datafusion::common::hash_utils::LocalByteHasher::with_seed(
+            crate::oracle::fused::keys::strings::BYTE_HASHER_SEED,
+        );
+        let len = self.flat.len();
+        let mut hashes = Vec::with_capacity(len);
+        for idx in 0..len {
+            let code = u32::try_from(idx).expect("NullableFlatDict entry index fits in u32");
+            let hash = match self.get_bytes(code) {
+                Some(bytes) => hasher.hash_bytes(bytes),
+                None => crate::oracle::vortex_engine::german_str::STR_NULL_HASH,
+            };
+            hashes.push(hash);
+        }
+        hashes.into_boxed_slice()
+    }
+
+    /// Estimates retained heap bytes for this nullable flat dictionary,
+    /// including the compact validity bitmask buffer and pre-admitted per-code
+    /// `entry_hashes` table (`len * size_of::<u64>()`).
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        let flat_heap = self
+            .flat
+            .offsets
+            .len()
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(self.flat.bytes.capacity());
+        let validity_heap = self.validity.as_ref().map_or(0, |b| b.inner().len());
+        let entry_hashes_heap = self.flat.len().saturating_mul(size_of::<u64>());
+        std::mem::size_of::<Self>()
+            .saturating_add(flat_heap)
+            .saturating_add(validity_heap)
+            .saturating_add(entry_hashes_heap)
+    }
+}
+
 /// Computes the canonical 32-byte BLAKE3 path hash used for storage provenance.
 #[must_use]
 pub fn path_hash_of(path: &str) -> [u8; 32] {
     *blake3::hash(path.as_bytes()).as_bytes()
 }
 
-/// Retained backing for one contiguous [`FlatDict`] dictionary slice, either
-/// borrower-pinned in [`ImmutableFileCache`] or held uncached with an optional
-/// query-execution [`MemoryReservation`] on cache refusal.
+/// Retained backing for one contiguous [`FlatDict`] or [`NullableFlatDict`]
+/// dictionary slice, either borrower-pinned in [`ImmutableFileCache`] or held
+/// uncached with an optional query-execution [`MemoryReservation`] on cache
+/// refusal.
 #[derive(Clone)]
 pub enum RetainedFlatDict {
-    /// Borrower-pinned entry inside [`ImmutableFileCache`].
+    /// Borrower-pinned all-valid entry inside [`ImmutableFileCache`].
     Cached(Arc<ChargedEntry<FlatDict>>),
-    /// Cache-refused uncached [`FlatDict`] governed by query memory when
-    /// a `MemoryPool` was bound.
+    /// Borrower-pinned nullable entry inside [`ImmutableFileCache`].
+    CachedNullable(Arc<ChargedEntry<NullableFlatDict>>),
+    /// Cache-refused uncached all-valid [`FlatDict`] governed by query memory
+    /// when a `MemoryPool` was bound.
     Uncached(Arc<UncachedFlatDictReservation>),
+    /// Cache-refused uncached nullable [`NullableFlatDict`] governed by query
+    /// memory when a `MemoryPool` was bound.
+    UncachedNullable(Arc<UncachedNullableFlatDictReservation>),
 }
 
 impl RetainedFlatDict {
@@ -389,28 +521,83 @@ impl RetainedFlatDict {
     pub fn flat(&self) -> &FlatDict {
         match self {
             Self::Cached(entry) => entry.value(),
+            Self::CachedNullable(entry) => &entry.value().flat,
             Self::Uncached(uncached) => &uncached.flat,
+            Self::UncachedNullable(uncached) => &uncached.dict.flat,
         }
     }
 
-    /// Returns `true` when this [`FlatDict`] is already charged against either
+    /// Borrows the compact validity bitmask when this dictionary contains NULLs.
+    #[inline]
+    #[must_use]
+    pub fn validity(&self) -> Option<&vortex::buffer::BitBuffer> {
+        match self {
+            Self::Cached(_) | Self::Uncached(_) => None,
+            Self::CachedNullable(entry) => entry.value().validity.as_ref(),
+            Self::UncachedNullable(uncached) => uncached.dict.validity.as_ref(),
+        }
+    }
+
+    /// Returns `true` when this dictionary contains NULL entries.
+    #[inline]
+    #[must_use]
+    pub fn has_nulls(&self) -> bool {
+        self.validity().is_some()
+    }
+
+    /// Returns `true` when `code` is in bounds and non-null.
+    #[inline]
+    #[must_use]
+    pub fn is_valid(&self, code: u32) -> bool {
+        let Ok(idx) = usize::try_from(code) else {
+            return false;
+        };
+        if idx >= self.flat().len() {
+            return false;
+        }
+        self.validity().is_none_or(|bits| bits.value(idx))
+    }
+
+    /// Returns the byte slice for `code`, or `None` if `code` is NULL or out of
+    /// bounds.
+    #[inline]
+    #[must_use]
+    pub fn get_bytes(&self, code: u32) -> Option<&[u8]> {
+        if !self.is_valid(code) {
+            return None;
+        }
+        self.flat().get_bytes(code)
+    }
+
+    /// Returns a zero-copy Vortex [`vortex::mask::Mask`] for this dictionary's
+    /// entries.
+    #[must_use]
+    pub fn validity_mask(&self) -> vortex::mask::Mask {
+        match self.validity() {
+            None => vortex::mask::Mask::AllTrue(self.flat().len()),
+            Some(bits) => vortex::mask::Mask::from_buffer(bits.clone()),
+        }
+    }
+
+    /// Returns `true` when this dictionary is already charged against either
     /// [`ImmutableFileCache`] or a query [`MemoryReservation`].
     #[inline]
     #[must_use]
     pub fn is_charged(&self) -> bool {
         match self {
-            Self::Cached(_) => true,
+            Self::Cached(_) | Self::CachedNullable(_) => true,
             Self::Uncached(uncached) => uncached.reservation.is_some(),
+            Self::UncachedNullable(uncached) => uncached.reservation.is_some(),
         }
     }
 
-    /// Returns the borrower-pinned cache entry when cache-resident.
+    /// Returns the borrower-pinned all-valid cache entry when cache-resident.
     #[inline]
     #[must_use]
     pub fn as_cached(&self) -> Option<&Arc<ChargedEntry<FlatDict>>> {
         match self {
             Self::Cached(entry) => Some(entry),
-            Self::Uncached(_) => None,
+            Self::CachedNullable(_) | Self::Uncached(_) | Self::UncachedNullable(_) => None,
         }
     }
 
@@ -422,7 +609,33 @@ impl RetainedFlatDict {
     pub fn entry_hashes(&self) -> Option<&[u64]> {
         match self {
             Self::Cached(entry) => Some(entry.entry_hashes()),
-            Self::Uncached(_) => None,
+            Self::CachedNullable(entry) => Some(entry.entry_hashes()),
+            Self::Uncached(_) | Self::UncachedNullable(_) => None,
+        }
+    }
+
+    /// Returns the heap bytes currently retained by lazily computed
+    /// `entry_hashes` (`0` when uncached or before first access).
+    #[inline]
+    #[must_use]
+    pub fn entry_hashes_bytes(&self) -> usize {
+        match self {
+            Self::Cached(entry) => entry.entry_hashes_bytes(),
+            Self::CachedNullable(entry) => entry.entry_hashes_bytes(),
+            Self::Uncached(_) | Self::UncachedNullable(_) => 0,
+        }
+    }
+
+    /// Returns retained heap bytes for this dictionary backing (including
+    /// validity bitmask bytes when nullable).
+    #[inline]
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Cached(entry) => entry.retained_bytes(),
+            Self::CachedNullable(entry) => entry.retained_bytes(),
+            Self::Uncached(uncached) => uncached.flat.retained_bytes(),
+            Self::UncachedNullable(uncached) => uncached.dict.retained_bytes(),
         }
     }
 }
@@ -432,6 +645,15 @@ impl RetainedFlatDict {
 pub struct UncachedFlatDictReservation {
     /// Contiguous decoded flat dictionary.
     pub flat: FlatDict,
+    /// Query-pool memory reservation dropped when the last borrower releases.
+    pub reservation: Option<MemoryReservation>,
+}
+
+/// Uncached [`NullableFlatDict`] paired with its optional query-execution
+/// [`MemoryReservation`] on cache admission refusal.
+pub struct UncachedNullableFlatDictReservation {
+    /// Contiguous decoded nullable flat dictionary.
+    pub dict: NullableFlatDict,
     /// Query-pool memory reservation dropped when the last borrower releases.
     pub reservation: Option<MemoryReservation>,
 }
@@ -453,72 +675,130 @@ fn build_varbin_array_from_retained(retained: RetainedFlatDict, dtype: DType) ->
     VARBIN_ARRAY_BUILD_COUNT.fetch_add(1, Ordering::Relaxed);
     let offsets_buf = retained.flat().offsets.clone();
     let offsets_arr = PrimitiveArray::new(offsets_buf, Validity::NonNullable).into_array();
+    let (effective_dtype, validity) = if let Some(bits) = retained.validity() {
+        (dtype.as_nullable(), Validity::from(bits.clone()))
+    } else {
+        let validity = Validity::from(dtype.nullability());
+        (dtype, validity)
+    };
     let bytes_buf =
         ByteBuffer::from_external_owner(FlatDictBytesOwner(retained), Alignment::new(1));
-    let validity = Validity::from(dtype.nullability());
     let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
-    VarBinArray::new(offsets_arr, bytes_buf, dtype, validity, &mut ctx).into_array()
+    VarBinArray::new(offsets_arr, bytes_buf, effective_dtype, validity, &mut ctx).into_array()
 }
 
 /// Returns a zero-copy Vortex `VarBinArray` directly over `retained`'s
-/// contiguous [`FlatDict`] (`Buffer<u32>` offsets via `Arc` clone and
-/// [`FlatDictBytesOwner`] payload) without copying offsets or rebuilding
-/// `VarBinViewArray`.
+/// contiguous [`FlatDict`] or [`NullableFlatDict`] (`Buffer<u32>` offsets via
+/// `Arc` clone and [`FlatDictBytesOwner`] payload) without copying offsets or
+/// rebuilding `VarBinViewArray`.
 ///
-/// For cache-resident [`RetainedFlatDict::Cached`] entries whose [`DType`]
-/// matches [`FlatDict::is_binary`], validated non-nullable and nullable
-/// `VarBinArray` views are built once per entry and reused via cheap `Arc`
-/// clone on warm hits — avoiding `VortexSession::empty()`, `simdutf8`, and
-/// monotonic-offset re-validation on every hit while keeping the underlying
-/// [`MetadataReservation`] alive for as long as any borrower holds the array.
-///
-/// Pairs `dtype`'s nullability with matching [`Validity`] (`Validity::AllValid`
-/// when nullable, `Validity::NonNullable` otherwise) because every [`FlatDict`]
-/// contains all-valid entries.
+/// For cache-resident [`RetainedFlatDict::Cached`] and
+/// [`RetainedFlatDict::CachedNullable`] entries whose [`DType`] matches
+/// [`FlatDict::is_binary`], validated `VarBinArray` views are built once per
+/// entry and reused via cheap `Arc` clone on warm hits — avoiding
+/// `VortexSession::empty()`, `simdutf8`, and monotonic-offset re-validation on
+/// every hit while keeping the underlying [`MetadataReservation`] alive for as
+/// long as any borrower holds the array.
 #[must_use]
 pub fn varbin_array_from_retained_flat_dict(
     retained: RetainedFlatDict,
     dtype: DType,
 ) -> VortexArrayRef {
-    if let RetainedFlatDict::Cached(ref entry) = retained {
-        let flat = entry.value();
-        let dtype_matches = matches!(
-            (&dtype, flat.is_binary),
-            (DType::Binary(_), true) | (DType::Utf8(_), false)
-        );
-        if dtype_matches {
-            let slot = match dtype.nullability() {
-                Nullability::NonNullable => &entry.flat_dict_views.non_nullable,
-                Nullability::Nullable => &entry.flat_dict_views.nullable,
-            };
-            return slot
-                .get_or_init(|| {
-                    let leaf_owner = Arc::new(ChargedEntry {
-                        core: Arc::clone(&entry.core),
-                        flat_dict_views: FlatDictVarBinViews::default(),
-                    });
-                    build_varbin_array_from_retained(RetainedFlatDict::Cached(leaf_owner), dtype)
-                })
-                .clone();
+    match retained {
+        RetainedFlatDict::Cached(ref entry) => {
+            let flat = entry.value();
+            let dtype_matches = matches!(
+                (&dtype, flat.is_binary),
+                (DType::Binary(_), true) | (DType::Utf8(_), false)
+            );
+            if dtype_matches {
+                let slot = match dtype.nullability() {
+                    Nullability::NonNullable => &entry.flat_dict_views.non_nullable,
+                    Nullability::Nullable => &entry.flat_dict_views.nullable,
+                };
+                return slot
+                    .get_or_init(|| {
+                        let leaf_owner = Arc::new(ChargedEntry {
+                            core: Arc::clone(&entry.core),
+                            flat_dict_views: FlatDictVarBinViews::default(),
+                        });
+                        build_varbin_array_from_retained(
+                            RetainedFlatDict::Cached(leaf_owner),
+                            dtype,
+                        )
+                    })
+                    .clone();
+            }
         }
+        RetainedFlatDict::CachedNullable(ref entry) => {
+            let flat = &entry.value().flat;
+            let dtype_matches = matches!(
+                (&dtype, flat.is_binary),
+                (DType::Binary(_), true) | (DType::Utf8(_), false)
+            );
+            if dtype_matches {
+                let effective_dtype = if entry.value().has_nulls() {
+                    dtype.as_nullable()
+                } else {
+                    dtype
+                };
+                let slot = match effective_dtype.nullability() {
+                    Nullability::NonNullable => &entry.flat_dict_views.non_nullable,
+                    Nullability::Nullable => &entry.flat_dict_views.nullable,
+                };
+                return slot
+                    .get_or_init(|| {
+                        let leaf_owner = Arc::new(ChargedEntry {
+                            core: Arc::clone(&entry.core),
+                            flat_dict_views: FlatDictVarBinViews::default(),
+                        });
+                        build_varbin_array_from_retained(
+                            RetainedFlatDict::CachedNullable(leaf_owner),
+                            effective_dtype,
+                        )
+                    })
+                    .clone();
+            }
+        }
+        RetainedFlatDict::Uncached(_) | RetainedFlatDict::UncachedNullable(_) => {}
     }
     build_varbin_array_from_retained(retained, dtype)
 }
 
+/// Returns `true` when `validity` matches `retained`'s validity bitmask
+/// (rejecting externally re-masked arrays).
+fn validity_matches_retained_flat_dict(validity: &Validity, retained: &RetainedFlatDict) -> bool {
+    match retained.validity() {
+        None => matches!(validity, Validity::NonNullable | Validity::AllValid),
+        Some(flat_bits) => match validity {
+            Validity::AllInvalid => flat_bits.true_count() == 0,
+            Validity::Array(arr) => {
+                let Some(bool_arr) = arr.as_opt::<vortex::array::arrays::Bool>() else {
+                    return false;
+                };
+                let arr_bits = bool_arr.to_bit_buffer();
+                arr_bits.inner().as_ptr() == flat_bits.inner().as_ptr()
+                    && arr_bits.offset() == flat_bits.offset()
+                    && arr_bits.len() == flat_bits.len()
+            }
+            Validity::NonNullable | Validity::AllValid => false,
+        },
+    }
+}
+
 /// Extracts the [`RetainedFlatDict`] owner from `array` in O(1) when `array`
-/// is an unsliced, all-valid `VarBin` or `VarBinView` backed by
-/// [`FlatDictBytesOwner`] with `array.len() == flat.len()`.
+/// is an unsliced `VarBin` or `VarBinView` backed by [`FlatDictBytesOwner`]
+/// with `array.len() == flat.len()` and matching validity (supporting both
+/// all-valid and nullable cached dictionaries).
 #[must_use]
-pub fn extract_retained_flat_dict(array: &VortexArrayRef) -> Option<RetainedFlatDict> {
+pub fn extract_retained_flat_dict_any(array: &VortexArrayRef) -> Option<RetainedFlatDict> {
     if let Some(vb) = array.as_opt::<vortex::array::arrays::VarBin>() {
-        if !matches!(
-            vb.validity().ok()?,
-            Validity::NonNullable | Validity::AllValid
-        ) {
-            return None;
-        }
         let host = vb.bytes();
         let owner = host.external_owner::<FlatDictBytesOwner>()?;
+        let validity = vb.validity().ok()?;
+        if !validity_matches_retained_flat_dict(&validity, &owner.0) {
+            return None;
+        }
         let flat = owner.0.flat();
         if vb.len() != flat.len()
             || host.as_ptr() != flat.bytes.as_ptr()
@@ -536,16 +816,14 @@ pub fn extract_retained_flat_dict(array: &VortexArrayRef) -> Option<RetainedFlat
         return Some(owner.0.clone());
     }
     if let Some(vbv) = array.as_opt::<vortex::array::arrays::VarBinView>() {
-        if !matches!(
-            vbv.validity().ok()?,
-            Validity::NonNullable | Validity::AllValid
-        ) {
-            return None;
-        }
+        let validity = vbv.validity().ok()?;
         for handle in vbv.data_buffers().iter() {
             if let Some(host) = handle.as_host_opt()
                 && let Some(owner) = host.external_owner::<FlatDictBytesOwner>()
             {
+                if !validity_matches_retained_flat_dict(&validity, &owner.0) {
+                    continue;
+                }
                 let flat = owner.0.flat();
                 if vbv.len() == flat.len()
                     && host.as_ptr() == flat.bytes.as_ptr()
@@ -559,7 +837,22 @@ pub fn extract_retained_flat_dict(array: &VortexArrayRef) -> Option<RetainedFlat
     None
 }
 
+/// Extracts the [`RetainedFlatDict`] owner from `array` in O(1) when `array`
+/// is an unsliced, all-valid `VarBin` or `VarBinView` backed by
+/// [`FlatDictBytesOwner`] with `array.len() == flat.len()`.
+#[must_use]
+pub fn extract_retained_flat_dict(array: &VortexArrayRef) -> Option<RetainedFlatDict> {
+    let retained = extract_retained_flat_dict_any(array)?;
+    (!retained.has_nulls()).then_some(retained)
+}
+
 impl RetainedBytes for FlatDict {
+    fn retained_bytes(&self) -> usize {
+        Self::retained_bytes(self)
+    }
+}
+
+impl RetainedBytes for NullableFlatDict {
     fn retained_bytes(&self) -> usize {
         Self::retained_bytes(self)
     }
@@ -837,6 +1130,31 @@ impl ChargedEntry<FlatDict> {
     }
 }
 
+impl ChargedEntry<NullableFlatDict> {
+    /// Returns the lazily computed per-entry 64-bit hashes for this cached
+    /// [`NullableFlatDict`], initializing them once per cache entry using
+    /// [`NullableFlatDict::compute_entry_hashes`] (storing `STR_NULL_HASH` for
+    /// NULL entries without dereferencing payload bytes).
+    #[inline]
+    #[must_use]
+    pub fn entry_hashes(&self) -> &[u64] {
+        self.core
+            .entry_hashes
+            .get_or_init(|| self.core.value.compute_entry_hashes())
+    }
+
+    /// Returns the heap bytes currently retained by the initialized
+    /// [`Self::entry_hashes`] table (`0` before first access).
+    #[inline]
+    #[must_use]
+    pub fn entry_hashes_bytes(&self) -> usize {
+        self.core
+            .entry_hashes
+            .get()
+            .map_or(0, |h| h.len().saturating_mul(size_of::<u64>()))
+    }
+}
+
 /// Outcome of a single-flight cache lookup/admission.
 #[derive(Debug)]
 pub enum CacheOutcome<V> {
@@ -1025,8 +1343,10 @@ enum UnifiedCacheValue {
     UnwrappedSegment(Arc<ChargedEntry<UnwrappedSegment>>),
     /// Prepared file/granule stats index entry.
     PreparedIndex(Arc<ChargedEntry<PreparedFileIndex>>),
-    /// Contiguous flat dictionary entry.
+    /// Contiguous all-valid flat dictionary entry.
     FlatDict(Arc<ChargedEntry<FlatDict>>),
+    /// Contiguous nullable flat dictionary entry with validity bitmask.
+    NullableFlatDict(Arc<ChargedEntry<NullableFlatDict>>),
     /// Dictionary filter/transform entry.
     DictFilter(Arc<ChargedEntry<DictEvalEntry>>),
     /// Per-file granule condition entry.
@@ -1106,6 +1426,26 @@ impl CacheEntryValue for FlatDict {
     fn from_unified_value(value: UnifiedCacheValue) -> Option<Arc<ChargedEntry<Self>>> {
         match value {
             UnifiedCacheValue::FlatDict(entry) => Some(entry),
+            _ => None,
+        }
+    }
+}
+
+impl CacheEntryValue for NullableFlatDict {
+    type Key = FlatDictKey;
+    const KIND: CacheKind = CacheKind::FlatDict;
+
+    fn into_unified_key(key: Self::Key) -> UnifiedCacheKey {
+        UnifiedCacheKey::FlatDict(key)
+    }
+
+    fn into_unified_value(entry: Arc<ChargedEntry<Self>>) -> UnifiedCacheValue {
+        UnifiedCacheValue::NullableFlatDict(entry)
+    }
+
+    fn from_unified_value(value: UnifiedCacheValue) -> Option<Arc<ChargedEntry<Self>>> {
+        match value {
+            UnifiedCacheValue::NullableFlatDict(entry) => Some(entry),
             _ => None,
         }
     }
@@ -2437,10 +2777,93 @@ impl ImmutableFileCache {
             .await
     }
 
-    /// Looks up a contiguous [`FlatDict`] if resident.
+    /// Looks up a contiguous all-valid [`FlatDict`] if resident.
     #[must_use]
     pub fn get_flat_dict(&self, key: &FlatDictKey) -> Option<Arc<ChargedEntry<FlatDict>>> {
         self.get_typed::<FlatDict>(*key)
+    }
+
+    /// Looks up either an all-valid [`FlatDict`] or a [`NullableFlatDict`]
+    /// resident under `key`.
+    #[must_use]
+    pub fn get_flat_dict_any(&self, key: &FlatDictKey) -> Option<RetainedFlatDict> {
+        let unified_key = UnifiedCacheKey::FlatDict(*key);
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let resident = state.entries.get(&unified_key)?;
+        let retained = match &resident.value {
+            UnifiedCacheValue::FlatDict(entry) => RetainedFlatDict::Cached(Arc::clone(entry)),
+            UnifiedCacheValue::NullableFlatDict(entry) => {
+                RetainedFlatDict::CachedNullable(Arc::clone(entry))
+            }
+            _ => return None,
+        };
+        if !resident.referenced.load(Ordering::Relaxed) {
+            resident.referenced.store(true, Ordering::Relaxed);
+        }
+        self.stats[CacheKind::FlatDict.index()]
+            .hits
+            .fetch_add(1, Ordering::Relaxed);
+        Some(retained)
+    }
+
+    /// Looks up or admits a contiguous [`NullableFlatDict`], cancelling a
+    /// waiting follower promptly if `cancel` fires while a leader is computing.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `build` or returns
+    /// [`CacheAdmissionError::Cancelled`] when `cancel` fires.
+    pub fn get_or_insert_nullable_flat_dict_cancellable<E>(
+        &self,
+        key: FlatDictKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Result<NullableFlatDict, E>,
+    ) -> Result<CacheOutcome<NullableFlatDict>, CacheAdmissionError<E>> {
+        self.get_or_try_insert_cancellable(key, estimated_bytes, cancel, build)
+    }
+
+    /// Cancellation-aware synchronous lookup/admission for a contiguous
+    /// [`NullableFlatDict`] that returns [`CacheAdmissionOutcome::Refused`]
+    /// **before** invoking `build` when pre-allocation admission is denied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires before
+    /// the entry is ready, or [`CacheAdmissionError::Build`] on builder error.
+    pub fn try_get_or_insert_nullable_flat_dict_cancellable<E>(
+        &self,
+        key: FlatDictKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Result<NullableFlatDict, E>,
+    ) -> Result<CacheAdmissionOutcome<NullableFlatDict>, CacheAdmissionError<E>> {
+        self.try_get_or_insert_cancellable(key, estimated_bytes, cancel, build)
+    }
+
+    /// Cancellation-aware async lookup/admission for a contiguous
+    /// [`NullableFlatDict`] that returns [`CacheAdmissionOutcome::Refused`]
+    /// **before** invoking `build` when pre-allocation admission is denied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires before
+    /// the entry is ready, or [`CacheAdmissionError::Build`] on builder error.
+    pub async fn try_get_or_insert_nullable_flat_dict_async<E, Fut>(
+        &self,
+        key: FlatDictKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Fut,
+    ) -> Result<CacheAdmissionOutcome<NullableFlatDict>, CacheAdmissionError<E>>
+    where
+        Fut: Future<Output = Result<NullableFlatDict, E>>,
+    {
+        self.try_get_or_insert_async(key, estimated_bytes, cancel, build)
+            .await
     }
 
     /// Looks up or admits a contiguous [`FlatDict`].

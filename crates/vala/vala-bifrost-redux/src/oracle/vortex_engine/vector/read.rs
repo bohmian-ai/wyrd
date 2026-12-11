@@ -25,7 +25,9 @@ use super::super::german_str::{
 };
 use super::dictionary::{CachedPrimDict, DictValuesCache};
 use super::{DictCodes, VortexColumn, WorkerScratch};
-use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
+use crate::storage::file_cache::{
+    RetainedFlatDict, extract_retained_flat_dict, extract_retained_flat_dict_any,
+};
 
 #[cfg(test)]
 static SPARSE_STR_DICT_TAKE_CALLS: std::sync::atomic::AtomicUsize =
@@ -586,7 +588,7 @@ pub(crate) fn resolve_str_segment(
             // Borrow bytes/offsets directly and retain the owner in `shared_dicts`
             // without sparse `HashMap`/`take()`/arena copies or per-entry lazy tables,
             // reusing cached `FlatDict::entry_hashes()` when cache-resident.
-            if let Some(retained) = extract_retained_flat_dict(values) {
+            if let Some(retained) = extract_retained_flat_dict_any(values) {
                 return resolve_retained_flat_dict_segment(
                     codes,
                     codes_validity,
@@ -698,36 +700,39 @@ fn resolve_retained_flat_dict_segment(
     if (dict_slot as usize) >= scratch.local_dicts.len() {
         *scratch.local_dicts = scratch.shared_dicts.snapshot();
     }
-    let flat = retained.flat();
     let entry_hashes = retained.entry_hashes();
     let hasher = scratch.hasher;
     let null_h = hash_opt_bytes(hasher, None);
     if codes_validity.all_true() {
         visit_dict_codes(codes, offset, len, scratch.ctx, |_, code| {
             let c32 = u32::try_from(code).expect("dict code fits in u32");
-            let bytes = flat
-                .get_bytes(c32)
-                .expect("dict code within FlatDict bounds");
-            let gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
-            let h = match entry_hashes {
-                Some(hashes) => hashes[code],
-                None => hash_opt_bytes(hasher, Some(bytes)),
-            };
-            out.push((gs, h));
+            match retained.get_bytes(c32) {
+                Some(bytes) => {
+                    let gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
+                    let h = match entry_hashes {
+                        Some(hashes) => hashes[code],
+                        None => hash_opt_bytes(hasher, Some(bytes)),
+                    };
+                    out.push((gs, h));
+                }
+                None => out.push((GermanStr::NULL, null_h)),
+            }
         })?;
     } else {
         visit_dict_codes(codes, offset, len, scratch.ctx, |r, code| {
             if codes_validity.value(offset + r) {
                 let c32 = u32::try_from(code).expect("dict code fits in u32");
-                let bytes = flat
-                    .get_bytes(c32)
-                    .expect("dict code within FlatDict bounds");
-                let gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
-                let h = match entry_hashes {
-                    Some(hashes) => hashes[code],
-                    None => hash_opt_bytes(hasher, Some(bytes)),
-                };
-                out.push((gs, h));
+                match retained.get_bytes(c32) {
+                    Some(bytes) => {
+                        let gs = GermanStr::from_dict_entry(bytes, dict_slot, c32);
+                        let h = match entry_hashes {
+                            Some(hashes) => hashes[code],
+                            None => hash_opt_bytes(hasher, Some(bytes)),
+                        };
+                        out.push((gs, h));
+                    }
+                    None => out.push((GermanStr::NULL, null_h)),
+                }
             } else {
                 out.push((GermanStr::NULL, null_h));
             }

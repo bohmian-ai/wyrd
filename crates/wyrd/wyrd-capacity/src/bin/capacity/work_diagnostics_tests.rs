@@ -69,6 +69,7 @@ fn sample_timings() -> Vec<QueryTiming> {
         run_secs: vec![Some(0.015), Some(0.004), Some(0.003)],
         rows: Some(1),
         error: None,
+        rss: None,
         run_rows: vec![None, None, None],
         sample_col_names: None,
     }]
@@ -1006,6 +1007,7 @@ fn work_diagnostics_round_trips_and_aggregates_substrate_counters_and_stage_timi
             run_secs: vec![Some(0.015), Some(0.003)],
             rows: Some(1),
             error: None,
+            rss: None,
             run_rows: vec![None, None],
             sample_col_names: None,
         },
@@ -1015,6 +1017,7 @@ fn work_diagnostics_round_trips_and_aggregates_substrate_counters_and_stage_timi
             run_secs: vec![Some(0.005)],
             rows: Some(1),
             error: None,
+            rss: None,
             run_rows: vec![None],
             sample_col_names: None,
         },
@@ -1144,6 +1147,7 @@ fn work_diagnostics_detects_explicit_zero_conflict_and_never_substitutes_mismatc
         run_secs: vec![Some(0.020), Some(0.002)],
         rows: Some(1),
         error: None,
+        rss: None,
         run_rows: vec![None, None],
         sample_col_names: None,
     }];
@@ -1152,4 +1156,150 @@ fn work_diagnostics_detects_explicit_zero_conflict_and_never_substitutes_mismatc
         table.contains("| Q02 | 2.0 | - | - | - | - | - | - | - | - | - | - |"),
         "unavailable fastest run must render '-' rather than substituting cold run counters:\n{table}"
     );
+}
+
+/// Verifies that all 43 ClickBench queries x 3 repetitions (129 settled
+/// records) plus an ignored harness probe, a failed repetition with trace ID,
+/// ANSI-formatted log lines, enclosing-span `trace_id` shadowing, and unrelated
+/// `bifrost.oracle.stream` log events correlate cleanly with 0 unmatched or
+/// dropped records and propagate per-query `current_rss_bytes`/`peak_rss_bytes`
+/// into both `work_diagnostics.json` and ClickBench `result.json`.
+#[test]
+fn work_diagnostics_matches_all_settled_query_records() {
+    use super::work_diagnostics::{
+        EvidenceStatus, WorkDiagnosticsCollector, WorkDiagnosticsReport, generate_trace_context,
+        write_work_diagnostics_json,
+    };
+
+    let mut collector = WorkDiagnosticsCollector::new();
+    let mut registered: Vec<(usize, usize, String, u64, u64)> = Vec::with_capacity(43 * 3);
+    let mut timings = Vec::with_capacity(43);
+
+    for query_id in 0..43_usize {
+        for run_idx in 0..3_usize {
+            let trace_id = generate_trace_context().trace_id;
+            let curr_rss = 1_000_000_000_u64 + ((query_id * 3 + run_idx) as u64) * 1_048_576;
+            let peak_rss = curr_rss + 64 * 1_048_576;
+            collector.register_repetition(query_id, run_idx, trace_id.clone());
+            registered.push((query_id, run_idx, trace_id, curr_rss, peak_rss));
+        }
+        timings.push(QueryTiming {
+            query_id,
+            sql: format!("SELECT {query_id}"),
+            run_secs: vec![Some(0.050), Some(0.010), Some(0.008)],
+            rows: Some(1),
+            error: None,
+            rss: None,
+            run_rows: vec![None, None, None],
+            sample_col_names: None,
+        });
+    }
+
+    // Register an ignored post-query harness probe and a failed extra repetition.
+    let probe_trace = generate_trace_context().trace_id;
+    collector.register_ignored_trace_id(probe_trace.clone());
+    let failed_trace = generate_trace_context().trace_id;
+    collector.register_not_applicable_with_trace(
+        42,
+        3,
+        Some(failed_trace.clone()),
+        "query failed: timeout",
+    );
+
+    // Emit settled records out-of-order (interleaving reverse order, ANSI
+    // escapes, enclosing span trace_id, and unrelated stream log lines).
+    let mut log_lines: Vec<String> = Vec::with_capacity(registered.len() + 4);
+    log_lines.push(
+        "2026-12-10T23:00:00.000Z  INFO bifrost.oracle.stream{query_class=\"interactive\"}: vala_bifrost_redux::oracle: query stream opened trace_id=99999999999999999999999999999999"
+            .to_owned(),
+    );
+    log_lines.push(format!(
+        "2026-12-10T23:00:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={probe_trace} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=1 current_rss_bytes=900000000 peak_rss_bytes=950000000"
+    ));
+    log_lines.push(format!(
+        "2026-12-10T23:00:00.002Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={failed_trace} evidence_status=unavailable current_rss_bytes=910000000 peak_rss_bytes=950000000"
+    ));
+
+    for (idx, (query_id, run_idx, trace_id, curr_rss, peak_rss)) in
+        registered.iter().enumerate().rev()
+    {
+        let tiles = (*query_id as u64) * 10 + (*run_idx as u64) + 1;
+        let line = if idx % 3 == 0 {
+            // ANSI-styled tracing line.
+            format!(
+                "\x1b[2m2026-12-10T23:00:01.000Z\x1b[0m \x1b[32m INFO\x1b[0m vala_bifrost_redux::oracle::profile: Oracle query work diagnostics \x1b[3mtrace_id\x1b[0m={trace_id} evidence_status=complete prepared_tiles_consumed={tiles} generic_decode_spans=0 scans_built=2 files_opened=4 segments_scanned=8 bytes_read=4096 hashes_computed=16 dict_slices_materialized=1 scan_schedule_ns=1000 decode_ns=2000 ingest_ns=3000 merge_ns=4000 current_rss_bytes={curr_rss} peak_rss_bytes={peak_rss}"
+            )
+        } else if idx % 3 == 1 {
+            // Line with an outer span trace_id preceding the event trace_id.
+            format!(
+                "2026-12-10T23:00:01.001Z  INFO outer_span{{trace_id=00000000000000000000000000000001}}:bifrost.oracle.stream{{query_class=\"analytical\"}}: vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} evidence_status=complete prepared_tiles_consumed={tiles} generic_decode_spans=0 scans_built=2 files_opened=4 segments_scanned=8 bytes_read=4096 hashes_computed=16 dict_slices_materialized=1 scan_schedule_ns=1000 decode_ns=2000 ingest_ns=3000 merge_ns=4000 current_rss_bytes={curr_rss} peak_rss_bytes={peak_rss}"
+            )
+        } else {
+            // Standard plain INFO line.
+            format!(
+                "2026-12-10T23:00:01.002Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} evidence_status=complete prepared_tiles_consumed={tiles} generic_decode_spans=0 scans_built=2 files_opened=4 segments_scanned=8 bytes_read=4096 hashes_computed=16 dict_slices_materialized=1 scan_schedule_ns=1000 decode_ns=2000 ingest_ns=3000 merge_ns=4000 current_rss_bytes={curr_rss} peak_rss_bytes={peak_rss}"
+            )
+        };
+        log_lines.push(line);
+    }
+
+    collector.ingest_log_lines(log_lines.iter().map(String::as_str));
+    let report = collector.finalize();
+    assert_eq!(
+        report.unmatched_profile_records, 0,
+        "all 43x3 settled records + probe + failed attempt must match with 0 unmatched"
+    );
+    assert_eq!(report.repetitions.len(), 43 * 3 + 1);
+
+    for (query_id, run_idx, trace_id, curr_rss, peak_rss) in &registered {
+        let rep = report
+            .repetition_for_query(*query_id, *run_idx)
+            .expect("repetition present");
+        assert_eq!(rep.status, EvidenceStatus::Complete);
+        assert_eq!(rep.trace_id.as_deref(), Some(trace_id.as_str()));
+        let expected_tiles = (*query_id as u64) * 10 + (*run_idx as u64) + 1;
+        assert_eq!(rep.counts.prepared_tiles_consumed, Some(expected_tiles));
+        assert_eq!(rep.counts.current_rss_bytes, Some(*curr_rss));
+        assert_eq!(rep.counts.peak_rss_bytes, Some(*peak_rss));
+    }
+
+    // Round-trip work_diagnostics.json on disk.
+    let dir = tempfile::tempdir().expect("tempdir for work_diagnostics.json");
+    let json_path =
+        write_work_diagnostics_json(dir.path(), &report).expect("write work_diagnostics.json");
+    let parsed: WorkDiagnosticsReport =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read json"))
+            .expect("parse work_diagnostics.json");
+    assert_eq!(parsed.unmatched_profile_records, 0);
+    assert_eq!(parsed.repetitions.len(), 43 * 3 + 1);
+
+    // Merge RSS into timings and verify ClickBench result.json records per-query
+    // and whole-run server RSS/HWM.
+    super::merge_work_diagnostics_rss(&mut timings, &parsed);
+    let load = sample_load_metrics();
+    let host = sample_host();
+    let cfg = sample_config(None);
+    let profile_note = ProfileNote::default();
+    let result_json = build_result_json(&ReportContext {
+        host: &host,
+        commit: "deadbeef",
+        dirty: false,
+        config: &cfg,
+        load: &load,
+        timings: &timings,
+        profile_note: &profile_note,
+        verified: true,
+        failures: &[],
+    });
+    assert_eq!(result_json.wyrd.query_rss.len(), 43);
+    let last = registered.last().expect("last registered");
+    assert_eq!(result_json.wyrd.server_current_rss_bytes, Some(last.3));
+    assert_eq!(result_json.wyrd.server_peak_rss_bytes, Some(last.4));
+    for query_id in 0..43_usize {
+        let q_rss = result_json.wyrd.query_rss[query_id].expect("per-query RSS recorded");
+        let run2_curr = 1_000_000_000_u64 + ((query_id * 3 + 2) as u64) * 1_048_576;
+        let run2_peak = run2_curr + 64 * 1_048_576;
+        assert_eq!(q_rss.current_rss_bytes, Some(run2_curr));
+        assert_eq!(q_rss.peak_rss_bytes, Some(run2_peak));
+    }
 }

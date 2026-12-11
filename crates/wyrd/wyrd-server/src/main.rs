@@ -108,12 +108,9 @@ unsafe impl GlobalAlloc for CountingMiMalloc {
     }
 }
 
-/// Bytes mimalloc has committed for this process: its aggregate commitment
-/// statistic, which the release allocator keeps without detailed statistics.
-///
-/// The server samples it for process pressure and a worker reports it in its
-/// telemetry; it overlaps the server's ledger and is never added to it.
-fn committed_bytes() -> u64 {
+/// Portable process memory snapshot from `mi_process_info`:
+/// `(current_rss_bytes, peak_rss_bytes, committed_bytes)`.
+fn mi_process_memory_info() -> (u64, u64, u64) {
     let mut fields = [0_usize; 8];
     let [
         elapsed,
@@ -140,7 +137,26 @@ fn committed_bytes() -> u64 {
             faults,
         );
     }
-    u64::try_from(fields[5]).unwrap_or(u64::MAX)
+    (
+        u64::try_from(fields[3]).unwrap_or(u64::MAX),
+        u64::try_from(fields[4]).unwrap_or(u64::MAX),
+        u64::try_from(fields[5]).unwrap_or(u64::MAX),
+    )
+}
+
+/// Bytes mimalloc has committed for this process: its aggregate commitment
+/// statistic, which the release allocator keeps without detailed statistics.
+///
+/// The server samples it for process pressure and a worker reports it in its
+/// telemetry; it overlaps the server's ledger and is never added to it.
+fn committed_bytes() -> u64 {
+    mi_process_memory_info().2
+}
+
+/// Portable OS peak resident set size (high-water mark) sampled via mimalloc's
+/// `mi_process_info` for opt-in Oracle query diagnostics.
+fn process_peak_rss_bytes() -> u64 {
+    mi_process_memory_info().1
 }
 
 const EX_CONFIG: i32 = 78;
@@ -240,7 +256,10 @@ async fn server_main() {
     // `None` arm stays byte-for-byte today's `run()`.
     let cli = Cli::parse();
     let result = match cli.command {
-        None => Box::pin(run(cli.mode, committed_bytes)).await,
+        None => {
+            vala_bifrost_redux::oracle::register_process_rss_sampler(process_peak_rss_bytes);
+            Box::pin(run(cli.mode, committed_bytes)).await
+        }
         Some(Command::Init) => init().await,
         Some(Command::RecoverRoot) => recover_root().await,
         Some(Command::Migrate) => migrate().await,

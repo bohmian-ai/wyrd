@@ -59,10 +59,10 @@ use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 use crate::storage::file_cache::{
     CacheAdmissionError, CacheAdmissionOutcome, ChargedEntry, DictSliceCoordEntry, DictSliceCoords,
-    DictSliceSegmentKey, FlatDict, FlatDictKey, GranuleStats, ImmutableFileCache, ObjectIdentity,
-    PreparedColumnStats, PreparedFileIndex, PreparedIndexKey, RetainedFlatDict, StatScalar,
-    UncachedFlatDictReservation, UnwrappedSegment, UnwrappedSegmentKey, path_hash_of,
-    varbin_array_from_retained_flat_dict,
+    DictSliceSegmentKey, FlatDict, FlatDictKey, GranuleStats, ImmutableFileCache, NullableFlatDict,
+    ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey, RetainedFlatDict,
+    StatScalar, UncachedFlatDictReservation, UncachedNullableFlatDictReservation, UnwrappedSegment,
+    UnwrappedSegmentKey, path_hash_of, varbin_array_from_retained_flat_dict,
 };
 use crate::storage::{
     DecodedOnPairCache, RangeCache, SegmentExternalOwner, SegmentIdentity, StorageOrigin,
@@ -880,16 +880,15 @@ fn extract_segment_identity_from_array(array: &vortex::array::ArrayRef) -> Optio
 }
 
 /// Computes exact expanded UTF-8 payload byte total for a front-coded
-/// `VarBinViewArray` before allocating the target [`FlatDict::bytes`] buffer.
+/// `VarBinViewArray` (all-valid or nullable) before allocating the target
+/// [`FlatDict::bytes`] buffer.
 fn estimate_front_coded_expanded_payload_bytes(
     vbv: &vortex::array::ArrayView<'_, vortex::array::arrays::VarBinView>,
     mask: &vortex::mask::Mask,
 ) -> Option<usize> {
     use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
 
-    if !matches!(mask, vortex::mask::Mask::AllTrue(_)) {
-        return None;
-    }
+    let all_valid = matches!(mask, vortex::mask::Mask::AllTrue(_));
     let views = vbv.views();
     let buffers: Vec<_> = vbv
         .data_buffers()
@@ -899,6 +898,10 @@ fn estimate_front_coded_expanded_payload_bytes(
     let mut prev_len = 0_usize;
     let mut total_bytes = 0_usize;
     for (idx, view) in views.iter().enumerate() {
+        if !all_valid && !mask.value(idx) {
+            prev_len = 0;
+            continue;
+        }
         let encoded: &[u8] = if view.is_inlined() {
             view.as_inlined().value()
         } else {
@@ -918,33 +921,36 @@ fn estimate_front_coded_expanded_payload_bytes(
 }
 
 /// Internal classification for front-coded [`FlatDict`] construction failures
-/// separating recoverable null/overflow fallbacks from actual corrupt streams.
+/// separating recoverable overflow fallbacks from actual corrupt streams.
 enum FrontCodedDecodeErr {
-    /// Dictionary cannot use the flat path (NULLs or `u32` offset overflow);
+    /// Dictionary cannot use the flat path (`u32` offset overflow);
     /// fall back to legacy `VarBinView` decoding.
     FallbackToDefault,
     /// Corrupt or unreadable front-coded Vortex stream error.
     Vortex(vortex::error::VortexError),
 }
 
-/// Decodes front-coded UTF-8/binary dictionary `values` directly into one
-/// contiguous [`FlatDict`] without intermediate `VarBinViewArray::from_iter_str`
+/// Decodes front-coded UTF-8/binary dictionary `values` (all-valid or nullable)
+/// directly into contiguous [`FlatDict`] buffers plus an optional compact
+/// validity bitmask without intermediate `VarBinViewArray::from_iter_str`
 /// copies.
 ///
-/// When `precomputed_payload_bytes` is `Some`, skips re-scanning front-coded
-/// prefixes to estimate payload capacity.
+/// NULL entries occupy zero payload bytes (`offsets[i] == offsets[i + 1]`),
+/// reset the front-coded prefix state (`prev_len = 0`) to match Vortex's
+/// default decoder, never set `empty_code`, and force `is_sorted = false`.
 ///
 /// # Errors
 ///
-/// Returns `FrontCodedDecodeErr::FallbackToDefault` if the dictionary contains
-/// NULLs or overflows `u32` byte offsets, or `FrontCodedDecodeErr::Vortex` on
-/// corrupt front-coded stream data.
-fn build_flat_dict_from_front_coded(
+/// Returns `FrontCodedDecodeErr::FallbackToDefault` if the dictionary overflows
+/// `u32` byte offsets, or `FrontCodedDecodeErr::Vortex` on corrupt front-coded
+/// stream data.
+fn build_flat_dict_parts_from_front_coded(
     values: &vortex::array::ArrayRef,
     exec_ctx: &mut vortex::array::ExecutionCtx,
     precomputed_payload_bytes: Option<usize>,
+    precomputed_validity: Option<&vortex::mask::Mask>,
     immutable_file_cache: &ImmutableFileCache,
-) -> Result<FlatDict, FrontCodedDecodeErr> {
+) -> Result<(FlatDict, Option<vortex::buffer::BitBuffer>), FrontCodedDecodeErr> {
     use vortex::array::arrays::{VarBinView, VarBinViewArray};
     use vortex::array::dtype::DType;
     use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
@@ -958,19 +964,23 @@ fn build_flat_dict_from_front_coded(
             .map_err(FrontCodedDecodeErr::Vortex)?
     };
     let n = vbv.len();
-    let estimated_bytes = if let Some(est) = precomputed_payload_bytes {
-        est
+    let owned_mask;
+    let mask = if let Some(m) = precomputed_validity {
+        m
     } else {
-        let mask = vbv
+        owned_mask = vbv
             .validity()
             .map_err(FrontCodedDecodeErr::Vortex)?
             .execute_mask(n, exec_ctx)
             .map_err(FrontCodedDecodeErr::Vortex)?;
-        if !mask.all_true() {
-            return Err(FrontCodedDecodeErr::FallbackToDefault);
-        }
+        &owned_mask
+    };
+    let all_valid = mask.all_true();
+    let estimated_bytes = if let Some(est) = precomputed_payload_bytes {
+        est
+    } else {
         immutable_file_cache.record_prefix_scan();
-        estimate_front_coded_expanded_payload_bytes(&vbv.as_view(), &mask)
+        estimate_front_coded_expanded_payload_bytes(&vbv.as_view(), mask)
             .unwrap_or(n.saturating_mul(16))
     };
     if u32::try_from(estimated_bytes).is_err() {
@@ -988,10 +998,18 @@ fn build_flat_dict_from_front_coded(
     let mut bytes = Vec::with_capacity(estimated_bytes);
     let mut prev_start = 0_usize;
     let mut prev_end = 0_usize;
-    let mut is_sorted = true;
+    let mut is_sorted = all_valid;
     let mut empty_code = None;
 
     for (idx, view) in views.iter().enumerate() {
+        if !all_valid && !mask.value(idx) {
+            let cur_end = bytes.len();
+            offsets
+                .push(u32::try_from(cur_end).map_err(|_| FrontCodedDecodeErr::FallbackToDefault)?);
+            prev_start = cur_end;
+            prev_end = cur_end;
+            continue;
+        }
         let encoded: &[u8] = if view.is_inlined() {
             view.as_inlined().value()
         } else {
@@ -1020,13 +1038,150 @@ fn build_flat_dict_from_front_coded(
         prev_end = cur_end;
     }
 
-    Ok(FlatDict {
+    let flat = FlatDict {
         offsets: vortex::buffer::Buffer::<u32>::from(offsets),
         bytes,
         is_sorted,
         empty_code,
         is_binary: matches!(vbv.dtype(), DType::Binary(_)),
-    })
+    };
+    let validity = (!all_valid).then(|| mask.to_bit_buffer());
+    Ok((flat, validity))
+}
+
+/// Decodes an all-valid front-coded dictionary into a contiguous [`FlatDict`].
+///
+/// # Errors
+///
+/// Returns `FrontCodedDecodeErr::FallbackToDefault` if the dictionary overflows
+/// `u32` byte offsets or unexpectedly contains NULLs, or
+/// `FrontCodedDecodeErr::Vortex` on corrupt front-coded stream data.
+fn build_flat_dict_from_front_coded(
+    values: &vortex::array::ArrayRef,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+    precomputed_payload_bytes: Option<usize>,
+    precomputed_validity: Option<&vortex::mask::Mask>,
+    immutable_file_cache: &ImmutableFileCache,
+) -> Result<FlatDict, FrontCodedDecodeErr> {
+    let (flat, validity) = build_flat_dict_parts_from_front_coded(
+        values,
+        exec_ctx,
+        precomputed_payload_bytes,
+        precomputed_validity,
+        immutable_file_cache,
+    )?;
+    if validity.is_some() {
+        return Err(FrontCodedDecodeErr::FallbackToDefault);
+    }
+    Ok(flat)
+}
+
+/// Decodes a nullable front-coded dictionary into a contiguous
+/// [`NullableFlatDict`].
+///
+/// # Errors
+///
+/// Returns `FrontCodedDecodeErr::FallbackToDefault` if the dictionary overflows
+/// `u32` byte offsets, or `FrontCodedDecodeErr::Vortex` on corrupt front-coded
+/// stream data.
+fn build_nullable_flat_dict_from_front_coded(
+    values: &vortex::array::ArrayRef,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+    precomputed_payload_bytes: Option<usize>,
+    precomputed_validity: Option<&vortex::mask::Mask>,
+    immutable_file_cache: &ImmutableFileCache,
+) -> Result<NullableFlatDict, FrontCodedDecodeErr> {
+    let (flat, validity) = build_flat_dict_parts_from_front_coded(
+        values,
+        exec_ctx,
+        precomputed_payload_bytes,
+        precomputed_validity,
+        immutable_file_cache,
+    )?;
+    Ok(NullableFlatDict { flat, validity })
+}
+
+/// Wraps an uncached [`NullableFlatDict`] with its pre-admitted (or reconciled)
+/// execution [`MemoryReservation`] into a zero-copy `VarBinArray`.
+///
+/// # Errors
+///
+/// Returns an error if reconciling the execution [`MemoryReservation`] against
+/// `dict.retained_bytes()` exceeds the query pool ceiling.
+fn wrap_uncached_nullable_flat_dict(
+    dict: NullableFlatDict,
+    dtype: vortex::array::dtype::DType,
+    mut reservation: Option<MemoryReservation>,
+    attempt: &VortexAttemptContext,
+) -> VortexResult<vortex::array::ArrayRef> {
+    let actual = dict.retained_bytes();
+    if let Some(ref mut res) = reservation {
+        let reserved = res.size();
+        if actual > reserved {
+            res.try_grow(actual - reserved).map_err(|err| {
+                vortex::error::vortex_err!(
+                    "query memory pool exhausted decoding front-coded dictionary: {err}"
+                )
+            })?;
+        } else if actual < reserved {
+            res.shrink(reserved - actual);
+        }
+    } else if let Some(pool) = attempt.memory_pool() {
+        let res = MemoryConsumer::new("bifrost-vortex-front-coded-dict").register(&pool);
+        res.try_grow(actual).map_err(|err| {
+            vortex::error::vortex_err!(
+                "query memory pool exhausted decoding front-coded dictionary: {err}"
+            )
+        })?;
+        reservation = Some(res);
+    }
+    Ok(varbin_array_from_retained_flat_dict(
+        RetainedFlatDict::UncachedNullable(Arc::new(UncachedNullableFlatDictReservation {
+            dict,
+            reservation,
+        })),
+        dtype,
+    ))
+}
+
+/// Converts a [`NullableFlatDict`] [`CacheAdmissionOutcome`] into a zero-copy
+/// `VarBinArray`, pinning `ImmutableFileCache` for cached entries or admitting
+/// execution memory **before** running `build_refused` when namespace admission
+/// was refused.
+///
+/// # Errors
+///
+/// Returns an error if execution-pool admission rejects `estimated_bytes`
+/// before expansion or if `build_refused` fails.
+fn finish_nullable_front_coded_admission(
+    outcome: CacheAdmissionOutcome<NullableFlatDict>,
+    estimated_bytes: usize,
+    dtype: vortex::array::dtype::DType,
+    attempt: &VortexAttemptContext,
+    build_refused: impl FnOnce() -> Result<NullableFlatDict, FrontCodedDecodeErr>,
+) -> Result<vortex::array::ArrayRef, FrontCodedDecodeErr> {
+    match outcome {
+        CacheAdmissionOutcome::Cached(entry) => Ok(varbin_array_from_retained_flat_dict(
+            RetainedFlatDict::CachedNullable(entry),
+            dtype,
+        )),
+        CacheAdmissionOutcome::Uncached(dict) => {
+            wrap_uncached_nullable_flat_dict(dict, dtype, None, attempt)
+                .map_err(FrontCodedDecodeErr::Vortex)
+        }
+        CacheAdmissionOutcome::Refused => {
+            let reservation = reserve_execution_before_alloc(
+                attempt,
+                "bifrost-vortex-front-coded-dict",
+                estimated_bytes,
+                "decoding front-coded dictionary",
+            )
+            .map_err(FrontCodedDecodeErr::Vortex)?;
+            let dict = build_refused()?;
+            wrap_uncached_nullable_flat_dict(dict, dtype, reservation, attempt)
+                .map_err(FrontCodedDecodeErr::Vortex)
+        }
+    }
 }
 
 /// Wraps an uncached [`FlatDict`] with its pre-admitted (or reconciled)
@@ -1225,7 +1380,7 @@ impl Drop for ColdFrontCodedLeaderGuard<'_> {
 /// Result of attempting to claim cold-decode leadership for a [`FlatDictKey`].
 enum ColdFlightAcquire<'a> {
     /// Entry was already resident or became resident while waiting on a leader.
-    Cached(Arc<ChargedEntry<FlatDict>>),
+    Cached(RetainedFlatDict),
     /// Caller is the sole leader responsible for estimating and building `key`.
     Leader(ColdFrontCodedLeaderGuard<'a>),
 }
@@ -1260,14 +1415,17 @@ impl fmt::Debug for FrontCodedDictCache {
 
 /// Outcome of cold-miss payload estimation for a front-coded dictionary.
 enum FrontCodedEstimate {
-    /// Ready to admit/build `FlatDict` with exact pre-allocation `estimated_bytes`
-    /// and canonicalized `canonical_values` plus exact `precomputed_payload_bytes`
-    /// (already validated all-valid and `<= u32::MAX`).
+    /// Ready to admit/build [`FlatDict`] or [`NullableFlatDict`] with exact
+    /// pre-allocation `estimated_bytes` and canonicalized `canonical_values`.
     Ready {
-        /// Exact `FlatDict` struct + offsets + expanded payload byte charge.
+        /// Exact struct + offsets + validity + expanded payload byte charge.
         estimated_bytes: usize,
         /// Exact expanded UTF-8/binary payload bytes.
         precomputed_payload_bytes: Option<usize>,
+        /// Precomputed validity mask reused during flat-dict expansion.
+        precomputed_validity: Option<vortex::mask::Mask>,
+        /// Whether the dictionary contains at least one NULL entry.
+        has_nulls: bool,
         /// Canonical `VarBinView` array ready for direct expansion without
         /// re-decompressing a compressed values leaf.
         canonical_values: vortex::array::ArrayRef,
@@ -1275,8 +1433,8 @@ enum FrontCodedEstimate {
         /// canonicalized values leaf lives on the stack.
         staging_reservation: Option<MemoryReservation>,
     },
-    /// Dictionary contains NULLs or exceeds `u32::MAX` bytes; fall back
-    /// directly to Vortex's default front-coded decoder.
+    /// Dictionary exceeds `u32::MAX` bytes; fall back directly to Vortex's
+    /// default front-coded decoder.
     FallbackToDefault,
 }
 
@@ -1314,7 +1472,7 @@ impl FrontCodedDictCache {
                     "front-coded dictionary preparation cancelled"
                 ));
             }
-            if let Some(entry) = self.immutable_file_cache.get_flat_dict(&key) {
+            if let Some(entry) = self.immutable_file_cache.get_flat_dict_any(&key) {
                 return Ok(ColdFlightAcquire::Cached(entry));
             }
             let wait_slot = {
@@ -1322,7 +1480,7 @@ impl FrontCodedDictCache {
                     .cold_in_flight
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(entry) = self.immutable_file_cache.get_flat_dict(&key) {
+                if let Some(entry) = self.immutable_file_cache.get_flat_dict_any(&key) {
                     return Ok(ColdFlightAcquire::Cached(entry));
                 }
                 if let Some(slot) = flights.get(&key) {
@@ -1363,7 +1521,7 @@ impl FrontCodedDictCache {
                     "front-coded dictionary preparation cancelled"
                 ));
             }
-            if let Some(entry) = self.immutable_file_cache.get_flat_dict(&key) {
+            if let Some(entry) = self.immutable_file_cache.get_flat_dict_any(&key) {
                 return Ok(ColdFlightAcquire::Cached(entry));
             }
             let wait_slot = {
@@ -1371,7 +1529,7 @@ impl FrontCodedDictCache {
                     .cold_in_flight
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(entry) = self.immutable_file_cache.get_flat_dict(&key) {
+                if let Some(entry) = self.immutable_file_cache.get_flat_dict_any(&key) {
                     return Ok(ColdFlightAcquire::Cached(entry));
                 }
                 if let Some(slot) = flights.get(&key) {
@@ -1479,43 +1637,55 @@ impl FrontCodedDictCache {
             return Ok(FrontCodedEstimate::Ready {
                 estimated_bytes,
                 precomputed_payload_bytes: None,
+                precomputed_validity: None,
+                has_nulls: false,
                 canonical_values,
                 staging_reservation,
             });
         };
 
-        let (payload_bytes, precomputed_payload_bytes) =
-            match vbv.validity().and_then(|v| v.execute_mask(n, exec_ctx)) {
-                Ok(mask) if !mask.all_true() => {
-                    return Ok(FrontCodedEstimate::FallbackToDefault);
-                }
-                Ok(mask) => {
-                    self.immutable_file_cache.record_prefix_scan();
-                    if let Some(exact) = estimate_front_coded_expanded_payload_bytes(&vbv, &mask) {
-                        if u32::try_from(exact).is_err() {
-                            return Ok(FrontCodedEstimate::FallbackToDefault);
-                        }
-                        (exact, Some(exact))
-                    } else {
-                        let fallback_est = usize::try_from(canonical_values.nbytes())
-                            .unwrap_or(0)
-                            .saturating_mul(2);
-                        (fallback_est, None)
+        let (payload_bytes, precomputed_payload_bytes, precomputed_validity, has_nulls) =
+            if let Ok(mask) = vbv.validity().and_then(|v| v.execute_mask(n, exec_ctx)) {
+                let has_nulls = !mask.all_true();
+                self.immutable_file_cache.record_prefix_scan();
+                if let Some(exact) = estimate_front_coded_expanded_payload_bytes(&vbv, &mask) {
+                    if u32::try_from(exact).is_err() {
+                        return Ok(FrontCodedEstimate::FallbackToDefault);
                     }
-                }
-                Err(_) => {
+                    (exact, Some(exact), Some(mask), has_nulls)
+                } else {
                     let fallback_est = usize::try_from(canonical_values.nbytes())
                         .unwrap_or(0)
                         .saturating_mul(2);
-                    (fallback_est, None)
+                    (fallback_est, None, Some(mask), has_nulls)
                 }
+            } else {
+                let fallback_est = usize::try_from(canonical_values.nbytes())
+                    .unwrap_or(0)
+                    .saturating_mul(2);
+                (fallback_est, None, None, false)
             };
-        let estimated_bytes = std::mem::size_of::<FlatDict>()
+        let struct_bytes = if has_nulls {
+            std::mem::size_of::<NullableFlatDict>()
+        } else {
+            std::mem::size_of::<FlatDict>()
+        };
+        let validity_bytes = if has_nulls { n.div_ceil(8) } else { 0 };
+        let entry_hashes_bytes = if has_nulls {
+            n.saturating_mul(std::mem::size_of::<u64>())
+        } else {
+            0
+        };
+        let estimated_bytes = struct_bytes
             .saturating_add(offsets_bytes)
+            .saturating_add(validity_bytes)
+            .saturating_add(entry_hashes_bytes)
             .saturating_add(payload_bytes);
         Ok(FrontCodedEstimate::Ready {
             estimated_bytes,
             precomputed_payload_bytes,
+            precomputed_validity,
+            has_nulls,
             canonical_values,
             staging_reservation,
         })
@@ -1545,32 +1715,97 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
         let key = self.resolve_key(identity);
         let cancel = self.attempt.cancellation_token();
         let _leader_guard = match self.acquire_cold_flight_sync(key, &cancel)? {
-            ColdFlightAcquire::Cached(entry) => {
-                return Ok(varbin_array_from_retained_flat_dict(
-                    RetainedFlatDict::Cached(entry),
-                    dtype,
-                ));
+            ColdFlightAcquire::Cached(retained) => {
+                return Ok(varbin_array_from_retained_flat_dict(retained, dtype));
             }
             ColdFlightAcquire::Leader(guard) => guard,
         };
-        let (estimated, precomputed_payload_bytes, canonical_values, _staging_res) =
-            match self.estimate_cold_miss(&values, exec_ctx)? {
-                FrontCodedEstimate::Ready {
-                    estimated_bytes,
-                    precomputed_payload_bytes,
-                    canonical_values,
-                    staging_reservation,
-                } => (
-                    estimated_bytes,
-                    precomputed_payload_bytes,
-                    canonical_values,
-                    staging_reservation,
-                ),
-                FrontCodedEstimate::FallbackToDefault => {
+        let (
+            estimated,
+            precomputed_payload_bytes,
+            precomputed_validity,
+            has_nulls,
+            canonical_values,
+            _staging_res,
+        ) = match self.estimate_cold_miss(&values, exec_ctx)? {
+            FrontCodedEstimate::Ready {
+                estimated_bytes,
+                precomputed_payload_bytes,
+                precomputed_validity,
+                has_nulls,
+                canonical_values,
+                staging_reservation,
+            } => (
+                estimated_bytes,
+                precomputed_payload_bytes,
+                precomputed_validity,
+                has_nulls,
+                canonical_values,
+                staging_reservation,
+            ),
+            FrontCodedEstimate::FallbackToDefault => {
+                self.immutable_file_cache.record_legacy_dict_fallback();
+                return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
+            }
+        };
+        if has_nulls {
+            let outcome = match self
+                .immutable_file_cache
+                .try_get_or_insert_nullable_flat_dict_cancellable(
+                    key,
+                    estimated,
+                    Some(&cancel),
+                    || {
+                        let nullable = build_nullable_flat_dict_from_front_coded(
+                            &canonical_values,
+                            exec_ctx,
+                            precomputed_payload_bytes,
+                            precomputed_validity.as_ref(),
+                            &self.immutable_file_cache,
+                        )?;
+                        self.immutable_file_cache.record_flat_dict_build();
+                        Ok(nullable)
+                    },
+                ) {
+                Ok(outcome) => outcome,
+                Err(CacheAdmissionError::Cancelled) => {
+                    return Err(vortex::error::vortex_err!(
+                        "front-coded dictionary preparation cancelled"
+                    ));
+                }
+                Err(CacheAdmissionError::Build(FrontCodedDecodeErr::FallbackToDefault)) => {
                     self.immutable_file_cache.record_legacy_dict_fallback();
                     return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
                 }
+                Err(CacheAdmissionError::Build(FrontCodedDecodeErr::Vortex(err))) => {
+                    return Err(err);
+                }
             };
+            return match finish_nullable_front_coded_admission(
+                outcome,
+                estimated,
+                dtype,
+                &self.attempt,
+                || {
+                    let nullable = build_nullable_flat_dict_from_front_coded(
+                        &canonical_values,
+                        exec_ctx,
+                        precomputed_payload_bytes,
+                        precomputed_validity.as_ref(),
+                        &self.immutable_file_cache,
+                    )?;
+                    self.immutable_file_cache.record_flat_dict_build();
+                    Ok(nullable)
+                },
+            ) {
+                Ok(arr) => Ok(arr),
+                Err(FrontCodedDecodeErr::FallbackToDefault) => {
+                    self.immutable_file_cache.record_legacy_dict_fallback();
+                    decode_front_coded_default_charged(values, exec_ctx, &self.attempt)
+                }
+                Err(FrontCodedDecodeErr::Vortex(err)) => Err(err),
+            };
+        }
         let outcome = match self
             .immutable_file_cache
             .try_get_or_insert_flat_dict_cancellable(key, estimated, Some(&cancel), || {
@@ -1578,6 +1813,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                     &canonical_values,
                     exec_ctx,
                     precomputed_payload_bytes,
+                    precomputed_validity.as_ref(),
                     &self.immutable_file_cache,
                 )?;
                 self.immutable_file_cache.record_flat_dict_build();
@@ -1600,6 +1836,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                 &canonical_values,
                 exec_ctx,
                 precomputed_payload_bytes,
+                precomputed_validity.as_ref(),
                 &self.immutable_file_cache,
             )?;
             self.immutable_file_cache.record_flat_dict_build();
@@ -1641,37 +1878,112 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
             let key = self.resolve_key(identity);
             let cancel = self.attempt.cancellation_token();
             let _leader_guard = match self.acquire_cold_flight_async(key, &cancel).await? {
-                ColdFlightAcquire::Cached(entry) => {
-                    return Ok(varbin_array_from_retained_flat_dict(
-                        RetainedFlatDict::Cached(entry),
-                        dtype,
-                    ));
+                ColdFlightAcquire::Cached(retained) => {
+                    return Ok(varbin_array_from_retained_flat_dict(retained, dtype));
                 }
                 ColdFlightAcquire::Leader(guard) => guard,
             };
             let mut exec_ctx = session.create_execution_ctx();
-            let (estimated, precomputed_payload_bytes, canonical_values, _staging_res) =
-                match self.estimate_cold_miss(&values, &mut exec_ctx)? {
-                    FrontCodedEstimate::Ready {
-                        estimated_bytes,
-                        precomputed_payload_bytes,
-                        canonical_values,
-                        staging_reservation,
-                    } => (
-                        estimated_bytes,
-                        precomputed_payload_bytes,
-                        canonical_values,
-                        staging_reservation,
-                    ),
-                    FrontCodedEstimate::FallbackToDefault => {
+            let (
+                estimated,
+                precomputed_payload_bytes,
+                precomputed_validity,
+                has_nulls,
+                canonical_values,
+                _staging_res,
+            ) = match self.estimate_cold_miss(&values, &mut exec_ctx)? {
+                FrontCodedEstimate::Ready {
+                    estimated_bytes,
+                    precomputed_payload_bytes,
+                    precomputed_validity,
+                    has_nulls,
+                    canonical_values,
+                    staging_reservation,
+                } => (
+                    estimated_bytes,
+                    precomputed_payload_bytes,
+                    precomputed_validity,
+                    has_nulls,
+                    canonical_values,
+                    staging_reservation,
+                ),
+                FrontCodedEstimate::FallbackToDefault => {
+                    self.immutable_file_cache.record_legacy_dict_fallback();
+                    return decode_front_coded_default_charged(
+                        values,
+                        &mut exec_ctx,
+                        &self.attempt,
+                    );
+                }
+            };
+            if has_nulls {
+                let outcome = match self
+                    .immutable_file_cache
+                    .try_get_or_insert_nullable_flat_dict_async(
+                        key,
+                        estimated,
+                        Some(&cancel),
+                        || async {
+                            let mut build_ctx = session.create_execution_ctx();
+                            let nullable = build_nullable_flat_dict_from_front_coded(
+                                &canonical_values,
+                                &mut build_ctx,
+                                precomputed_payload_bytes,
+                                precomputed_validity.as_ref(),
+                                &self.immutable_file_cache,
+                            )?;
+                            self.immutable_file_cache.record_flat_dict_build();
+                            Ok(nullable)
+                        },
+                    )
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(CacheAdmissionError::Cancelled) => {
+                        return Err(vortex::error::vortex_err!(
+                            "front-coded dictionary preparation cancelled"
+                        ));
+                    }
+                    Err(CacheAdmissionError::Build(FrontCodedDecodeErr::FallbackToDefault)) => {
                         self.immutable_file_cache.record_legacy_dict_fallback();
+                        let mut fallback_ctx = session.create_execution_ctx();
                         return decode_front_coded_default_charged(
                             values,
-                            &mut exec_ctx,
+                            &mut fallback_ctx,
                             &self.attempt,
                         );
                     }
+                    Err(CacheAdmissionError::Build(FrontCodedDecodeErr::Vortex(err))) => {
+                        return Err(err);
+                    }
                 };
+                let mut refused_ctx = session.create_execution_ctx();
+                return match finish_nullable_front_coded_admission(
+                    outcome,
+                    estimated,
+                    dtype,
+                    &self.attempt,
+                    || {
+                        let nullable = build_nullable_flat_dict_from_front_coded(
+                            &canonical_values,
+                            &mut refused_ctx,
+                            precomputed_payload_bytes,
+                            precomputed_validity.as_ref(),
+                            &self.immutable_file_cache,
+                        )?;
+                        self.immutable_file_cache.record_flat_dict_build();
+                        Ok(nullable)
+                    },
+                ) {
+                    Ok(arr) => Ok(arr),
+                    Err(FrontCodedDecodeErr::FallbackToDefault) => {
+                        self.immutable_file_cache.record_legacy_dict_fallback();
+                        let mut fallback_ctx = session.create_execution_ctx();
+                        decode_front_coded_default_charged(values, &mut fallback_ctx, &self.attempt)
+                    }
+                    Err(FrontCodedDecodeErr::Vortex(err)) => Err(err),
+                };
+            }
             let outcome = match self
                 .immutable_file_cache
                 .try_get_or_insert_flat_dict_async(key, estimated, Some(&cancel), || async {
@@ -1680,6 +1992,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                         &canonical_values,
                         &mut build_ctx,
                         precomputed_payload_bytes,
+                        precomputed_validity.as_ref(),
                         &self.immutable_file_cache,
                     )?;
                     self.immutable_file_cache.record_flat_dict_build();
@@ -1712,6 +2025,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                     &canonical_values,
                     &mut refused_ctx,
                     precomputed_payload_bytes,
+                    precomputed_validity.as_ref(),
                     &self.immutable_file_cache,
                 )?;
                 self.immutable_file_cache.record_flat_dict_build();
@@ -11221,5 +11535,398 @@ pub(crate) mod tests {
             .expect("limit scan");
         let limit_rows: usize = limit_batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(limit_rows, 10, "selective LIMIT scan must emit exact limit");
+    }
+
+    /// Verifies that:
+    /// 1. A front-coded dictionary containing SQL `NULL` entries is admitted to
+    ///    `ImmutableFileCache` as a [`NullableFlatDict`] (0 legacy fallbacks)
+    ///    and reused on warm runs (0 re-decodes, exact NULL and `""`
+    ///    preservation, and shared cached per-code `entry_hashes` with
+    ///    `STR_NULL_HASH` for NULL slots).
+    /// 2. Composite GROUP BY (`FixedPlusStr` and multi-string
+    ///    `CompositeDictKeySchema`) with nullable dictionary string keys reuses
+    ///    cached per-code hashes with exact DataFusion SQL parity and
+    ///    `pool.reserved() == 0`.
+    #[tokio::test]
+    async fn nullable_dict_cache_reuses_decoded_dict_and_hashes() {
+        use crate::oracle::fused::keys::strings::BYTE_HASHER_SEED;
+        use crate::oracle::vortex_engine::german_str::STR_NULL_HASH;
+        use crate::storage::file_cache::{
+            extract_retained_flat_dict, extract_retained_flat_dict_any,
+        };
+        use crate::tables::fields::PARQUET_FIELD_ID;
+        use datafusion::common::hash_utils::LocalByteHasher;
+        use vortex::array::IntoArray as _;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::compressor::BtrBlocksCompressorBuilder;
+        use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
+        use vortex::layout::layouts::dict::FrontCodedDictCache as _;
+        use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+
+        // --- Part 1: Direct FrontCodedDictCache nullable dictionary hit & hash reuse ---
+        let pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+        let file_cache = Arc::new(ImmutableFileCache::new(16 * 1024 * 1024, None));
+        let attempt = VortexAttemptContext::new();
+        attempt.bind(
+            Some(CancellationToken::new()),
+            Some(Arc::clone(&pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+        );
+        let dict_slices = Arc::new(RwLock::new(HashMap::new()));
+        let cache = FrontCodedDictCache::new(Arc::clone(&file_cache), attempt, dict_slices);
+
+        let long_prefix = "https://example.invalid/segment/prefix/".to_owned();
+        let expected_entries: Vec<Option<String>> = (0..40_usize)
+            .map(|i| match i {
+                0 | 5 | 17 | 39 => None,
+                2 => Some(String::new()),
+                _ => Some(format!("{long_prefix}item_{i:03}")),
+            })
+            .collect();
+        let expected_refs: Vec<Option<&str>> =
+            expected_entries.iter().map(|opt| opt.as_deref()).collect();
+        let session = vortex::session::VortexSession::empty();
+        let mut exec_ctx = session.create_execution_ctx();
+        let encoded = encode_front_coded_test_utf8(&expected_refs);
+        let encoded_vbv = encoded
+            .execute::<VarBinViewArray>(&mut exec_ctx)
+            .expect("encoded vbv");
+        let seg_identity = SegmentIdentity {
+            tenant_id: *FIXTURE_TENANT,
+            object: ObjectIdentity::from_bytes([0xAB; 32]),
+            segment_id: 77,
+        };
+        let path_hash = path_hash_of("nullable-front-coded-test.vortex");
+        let tagged_views = SegmentExternalOwner::tag_buffer(
+            encoded_vbv.views_handle().to_host_sync(),
+            seg_identity,
+            path_hash,
+        );
+        let tagged_data: Arc<[BufferHandle]> = encoded_vbv
+            .data_buffers()
+            .iter()
+            .map(|h| {
+                BufferHandle::new_host(SegmentExternalOwner::tag_buffer(
+                    h.to_host_sync(),
+                    seg_identity,
+                    path_hash,
+                ))
+            })
+            .collect();
+        let tagged_encoded = VarBinViewArray::new_handle(
+            BufferHandle::new_host(tagged_views),
+            tagged_data,
+            encoded_vbv.dtype().clone(),
+            encoded_vbv.validity().expect("validity").clone(),
+        )
+        .into_array();
+
+        let decoded_cold = cache
+            .decode_front_coded(tagged_encoded.clone(), &mut exec_ctx)
+            .expect("cold decode nullable front-coded dict");
+        let hot_after_cold = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            hot_after_cold.flat_dict_builds, 1,
+            "cold nullable dict must build exactly 1 cached NullableFlatDict"
+        );
+        assert_eq!(
+            hot_after_cold.legacy_dict_fallbacks, 0,
+            "nullable front-coded dict must not fall back to uncached legacy decode"
+        );
+        assert!(
+            extract_retained_flat_dict(&decoded_cold).is_none(),
+            "all-valid extractor must reject nullable FlatDict"
+        );
+        let retained_cold = extract_retained_flat_dict_any(&decoded_cold)
+            .expect("nullable extractor must recover cached NullableFlatDict");
+        assert!(retained_cold.has_nulls());
+        assert_eq!(
+            retained_cold.flat().empty_code,
+            Some(2),
+            "empty_code must identify valid empty string, never a NULL slot"
+        );
+        assert!(
+            !retained_cold.flat().is_sorted,
+            "nullable FlatDict must mark is_sorted=false"
+        );
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let hashes_cold = retained_cold
+            .entry_hashes()
+            .expect("cached NullableFlatDict must expose cached entry_hashes");
+        assert_eq!(hashes_cold.len(), expected_entries.len());
+        let hashes_bytes = hashes_cold.len().saturating_mul(std::mem::size_of::<u64>());
+        assert!(
+            retained_cold.retained_bytes()
+                >= retained_cold
+                    .flat()
+                    .retained_bytes()
+                    .saturating_add(hashes_bytes),
+            "NullableFlatDict retained_bytes ({}) must pre-admit entry_hashes ({hashes_bytes} B) + flat payload ({} B)",
+            retained_cold.retained_bytes(),
+            retained_cold.flat().retained_bytes(),
+        );
+        for (idx, expected) in expected_entries.iter().enumerate() {
+            let code = u32::try_from(idx).expect("u32");
+            match expected {
+                None => {
+                    assert!(!retained_cold.is_valid(code), "slot {idx} must be NULL");
+                    assert_eq!(
+                        retained_cold.get_bytes(code),
+                        None,
+                        "NULL slot {idx} must not dereference bytes"
+                    );
+                    assert_eq!(
+                        hashes_cold[idx], STR_NULL_HASH,
+                        "NULL slot {idx} must hash as STR_NULL_HASH"
+                    );
+                }
+                Some(s) => {
+                    assert!(retained_cold.is_valid(code), "slot {idx} must be valid");
+                    assert_eq!(retained_cold.get_bytes(code), Some(s.as_bytes()));
+                    assert_eq!(hashes_cold[idx], hasher.hash_bytes(s.as_bytes()));
+                }
+            }
+        }
+
+        // Warm hit: 0 re-decodes, exact same cached entry_hashes slice pointer.
+        let decoded_warm = cache
+            .decode_front_coded(tagged_encoded, &mut exec_ctx)
+            .expect("warm decode nullable front-coded dict");
+        let hot_after_warm = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            hot_after_warm.flat_dict_builds, 1,
+            "warm hit must not re-decode nullable dictionary"
+        );
+        assert_eq!(hot_after_warm.legacy_dict_fallbacks, 0);
+        assert!(
+            hot_after_warm.flat_dict_hits >= 1,
+            "warm hit must increment flat_dict_hits"
+        );
+        let retained_warm = extract_retained_flat_dict_any(&decoded_warm)
+            .expect("warm nullable extractor must recover cached NullableFlatDict");
+        let hashes_warm = retained_warm
+            .entry_hashes()
+            .expect("warm hit must reuse cached entry_hashes");
+        assert_eq!(
+            hashes_cold.as_ptr(),
+            hashes_warm.as_ptr(),
+            "warm hit must reuse the exact cached per-code hash table"
+        );
+
+        drop(retained_warm);
+        drop(retained_cold);
+        drop(decoded_warm);
+        drop(decoded_cold);
+        drop(cache);
+        drop(file_cache);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "pool reservation must settle to 0 after dropping cache and decoded views"
+        );
+
+        // --- Part 2: End-to-end composite GROUP BY (FixedPlusStr + multi-string) SQL parity ---
+        let field_with_id = |name: &str, dt: DataType, is_nullable: bool, id: i32| {
+            Field::new(name, dt, is_nullable).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                id.to_string(),
+            )]))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 601),
+            field_with_id("cat_a", DataType::Utf8, true, 602),
+            field_with_id("cat_b", DataType::Utf8, true, 603),
+            field_with_id("val", DataType::Int64, false, 604),
+        ]));
+        let make_batch = |offset: usize, len: usize| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(
+                        (0..len)
+                            .map(|i| i64::try_from((i + offset) % 7).expect("i64"))
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        (0..len)
+                            .map(|i| match (i + offset) % 10 {
+                                0 => None,
+                                1 => Some(String::new()),
+                                k => Some(format!(
+                                    "https://service.invalid/alpha-long-prefix/cat-{k:02}"
+                                )),
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        (0..len)
+                            .map(|i| match (i + offset) % 6 {
+                                0 => None,
+                                1 => Some(String::new()),
+                                k => Some(format!(
+                                    "https://service.invalid/beta-long-prefix/dept-{k:02}"
+                                )),
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Int64Array::from(
+                        (0..len)
+                            .map(|i| i64::try_from((i + offset) % 100).expect("i64"))
+                            .collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("nullable composite batch")
+        };
+
+        let batches = vec![make_batch(0, 8_192), make_batch(8_192, 8_192)];
+        let storage = storage_schema(&schema);
+        let vx_session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let strategy = WriteStrategyBuilder::from_session(&vx_session)
+            .with_row_block_size(8_192)
+            .with_data_block_target_bytes(None)
+            .with_segment_row_multiple(8_192)
+            .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+            .with_dict_options(DictLayoutOptions {
+                constraints: DictLayoutConstraints {
+                    max_bytes: 64 << 20,
+                    max_len: 8_192,
+                },
+                probe_len: 8_192,
+                strings_only: true,
+                max_ndv_ratio: Some(0.65),
+                max_rows: Some(8_192),
+                sort_values: true,
+            })
+            .with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(&vx_session)
+                    .with_compact()
+                    .exclude_zstd(),
+            )
+            .build();
+        let mut dtype_opt = None;
+        let mut v_batches = Vec::with_capacity(batches.len());
+        for b in &batches {
+            let arr = vx_session
+                .arrow()
+                .from_arrow_record_batch(b.clone(), &storage)
+                .expect("arrow to vortex");
+            if dtype_opt.is_none() {
+                dtype_opt = Some(arr.dtype().clone());
+            }
+            v_batches.push(arr);
+        }
+        let mut sink = Vec::new();
+        let mut writer = vx_session
+            .write_options()
+            .include_nested_statistics()
+            .with_strategy(strategy)
+            .writer(&mut sink, dtype_opt.expect("dtype"));
+        for arr in v_batches {
+            writer.push(arr).await.expect("push batch");
+        }
+        let seal = crate::vortex::VortexSeal::new(
+            &schema,
+            "test-nullable-dict-composite-gb".to_owned(),
+            *FIXTURE_TENANT,
+            None,
+        );
+        let _ = writer
+            .finish_with_metadata(seal.segments().expect("seal segments"))
+            .await
+            .expect("finish");
+        let file_bytes = Bytes::from(sink);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let path_str = "warehouse/nullable-dict-composite-gb.vortex".to_owned();
+        warehouse
+            .storage()
+            .objects()
+            .put(
+                &object_store::path::Path::from(path_str.as_str()),
+                file_bytes.clone().into(),
+            )
+            .await
+            .expect("put vortex file");
+        let wh_file_cache = warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable_file_cache enabled");
+
+        // Reference DataFusion MemTable over the exact same batches.
+        let ref_ctx = datafusion::prelude::SessionContext::new();
+        ref_ctx
+            .register_table(
+                "t",
+                Arc::new(
+                    datafusion::datasource::MemTable::try_new(Arc::clone(&schema), vec![batches])
+                        .expect("memtable"),
+                ),
+            )
+            .expect("register ref table");
+
+        let queries = [
+            "SELECT id, cat_a, COUNT(*) AS cnt, SUM(val) AS s FROM t GROUP BY id, cat_a ORDER BY id, cat_a NULLS FIRST",
+            "SELECT id, cat_a, COUNT(*) AS cnt FROM t GROUP BY id, cat_a ORDER BY id, cat_a NULLS FIRST",
+            "SELECT id, cat_a, cat_b, COUNT(*) AS cnt, SUM(val) AS s FROM t GROUP BY id, cat_a, cat_b ORDER BY id, cat_a NULLS FIRST, cat_b NULLS FIRST",
+        ];
+
+        let mut cold_builds = None;
+        for (q_idx, sql) in queries.iter().enumerate() {
+            let expected = ref_ctx
+                .sql(sql)
+                .await
+                .expect("ref sql")
+                .collect()
+                .await
+                .expect("ref collect");
+            let expected_str = arrow::util::pretty::pretty_format_batches(&expected)
+                .expect("format expected")
+                .to_string();
+
+            for pass in 0..2 {
+                let q_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+                let actual = run_front_coded_test_sql(
+                    Arc::clone(&warehouse),
+                    Arc::clone(&schema),
+                    path_str.clone(),
+                    file_bytes.len(),
+                    (*sql).to_owned(),
+                    Arc::clone(&q_pool),
+                )
+                .await;
+                let actual_str = arrow::util::pretty::pretty_format_batches(&actual)
+                    .expect("format actual")
+                    .to_string();
+                assert_eq!(
+                    actual_str, expected_str,
+                    "query {q_idx} pass {pass} must match DataFusion SQL exactly"
+                );
+                assert_eq!(
+                    q_pool.reserved(),
+                    0,
+                    "query {q_idx} pass {pass} must settle pool.reserved() == 0"
+                );
+                let stats = wh_file_cache.dict_hot_path_stats();
+                assert_eq!(
+                    stats.legacy_dict_fallbacks, 0,
+                    "query {q_idx} pass {pass} must have 0 legacy dictionary fallbacks"
+                );
+                if q_idx == 2 && pass == 0 {
+                    cold_builds = Some(stats.flat_dict_builds);
+                } else if q_idx == 2 && pass == 1 {
+                    assert_eq!(
+                        stats.flat_dict_builds,
+                        cold_builds.expect("cold builds recorded"),
+                        "warm composite GROUP BY must reuse cached dicts with 0 re-decodes"
+                    );
+                }
+            }
+        }
     }
 }

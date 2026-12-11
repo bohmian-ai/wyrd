@@ -16,11 +16,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::MetricValue;
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 use crate::profile::{ProfileFamily, ProfileValue};
 
@@ -110,6 +111,74 @@ pub(crate) const INGEST_NS_METRIC: &str = "ingest_ns";
 /// Pinned substrate-diagnostic timing name for nanoseconds spent merging
 /// partial operator states.
 pub(crate) const MERGE_NS_METRIC: &str = "merge_ns";
+
+/// Pinned process-memory diagnostic name for current resident set size in bytes
+/// sampled at query settlement.
+pub(crate) const CURRENT_RSS_BYTES_METRIC: &str = "current_rss_bytes";
+
+/// Pinned process-memory diagnostic name for process peak resident set size
+/// (high-water mark) in bytes sampled at query settlement.
+pub(crate) const PEAK_RSS_BYTES_METRIC: &str = "peak_rss_bytes";
+
+/// Portable point-in-time snapshot of process resident memory and peak resident
+/// memory high-water mark, in bytes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProcessRssSnapshot {
+    /// Current process resident set size in bytes.
+    pub(crate) current_rss_bytes: u64,
+    /// Monotonic process peak resident set size (high-water mark) in bytes.
+    pub(crate) peak_rss_bytes: u64,
+}
+
+/// Optional host-registered portable OS peak-RSS (high-water mark) sampler
+/// returning `peak_rss_bytes` (for example, backed by `mi_process_info` in
+/// `wyrd-server`).
+static PROCESS_PEAK_RSS_SAMPLER: OnceLock<fn() -> u64> = OnceLock::new();
+
+/// Process-wide monotonic peak resident memory observed across all
+/// [`sample_process_rss`] calls so `peak_rss_bytes` never decreases.
+static OBSERVED_PEAK_RSS_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Registers a host-provided portable `peak_rss_bytes` (OS high-water mark)
+/// sampler used by opt-in [`QueryProfile`] work diagnostics alongside
+/// `sysinfo`'s current resident memory reading.
+///
+/// The first registration wins; subsequent calls are ignored so concurrent
+/// startup paths remain idempotent.
+pub fn register_process_rss_sampler(sampler: fn() -> u64) {
+    let _ = PROCESS_PEAK_RSS_SAMPLER.set(sampler);
+}
+
+/// Samples current and peak process resident memory portably.
+///
+/// Reads genuine current resident memory (`current_rss_bytes`) for the current
+/// PID through `sysinfo`, combines it with the host-registered OS peak RSS
+/// sampler when installed (such as `mi_process_info`'s `peak_rss` on
+/// `wyrd-server`), and updates [`OBSERVED_PEAK_RSS_BYTES`] so the returned
+/// `peak_rss_bytes` is always monotonically non-decreasing and at least
+/// `current_rss_bytes`.
+#[must_use]
+pub(crate) fn sample_process_rss() -> ProcessRssSnapshot {
+    let pid = Pid::from_u32(std::process::id());
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+    let current = system.process(pid).map_or(0, sysinfo::Process::memory);
+    let os_peak = PROCESS_PEAK_RSS_SAMPLER
+        .get()
+        .map_or(current, |sampler| sampler());
+    let candidate_peak = os_peak.max(current);
+    let peak = OBSERVED_PEAK_RSS_BYTES
+        .fetch_max(candidate_peak, Ordering::Relaxed)
+        .max(candidate_peak);
+    ProcessRssSnapshot {
+        current_rss_bytes: current,
+        peak_rss_bytes: peak,
+    }
+}
 
 /// Execution stage whose elapsed nanoseconds are tracked on [`QueryProfile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,11 +471,16 @@ struct WorkDiagnostics {
 
 impl WorkDiagnostics {
     /// Allocates fresh zero-initialized work-diagnostic accumulators carrying
-    /// the caller's explicit request trace identity when present (falling back
-    /// to the active tracing span's trace identity at creation time).
+    /// the caller's explicit request trace identity when present (normalized to
+    /// lowercase ASCII and ignoring empty/whitespace values, falling back to
+    /// the active tracing span's trace identity at creation time).
     fn new(trace_id: Option<&str>) -> Self {
         Self {
-            trace_id: trace_id.map(str::to_owned).or_else(current_trace_id),
+            trace_id: trace_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_ascii_lowercase)
+                .or_else(current_trace_id),
             prepared_tiles_consumed: AtomicU64::new(0),
             generic_decode_spans: AtomicU64::new(0),
             code_domain_rows: AtomicU64::new(0),
@@ -1223,6 +1297,7 @@ impl Drop for QueryProfile {
         let substrate = self.substrate_snapshot();
         if let Some(diag) = self.work_diagnostics.as_deref() {
             let evidence_status = diag.evidence_status();
+            let rss = sample_process_rss();
             let span = tracing::Span::current();
             span.record("evidence_status", evidence_status.as_str());
             let trace_id = diag.trace_id.as_deref().unwrap_or_default();
@@ -1275,6 +1350,8 @@ impl Drop for QueryProfile {
                 span.record(DECODE_NS_METRIC, substrate.decode_ns);
                 span.record(INGEST_NS_METRIC, substrate.ingest_ns);
                 span.record(MERGE_NS_METRIC, substrate.merge_ns);
+                span.record(CURRENT_RSS_BYTES_METRIC, rss.current_rss_bytes);
+                span.record(PEAK_RSS_BYTES_METRIC, rss.peak_rss_bytes);
                 tracing::info!(
                     target: "vala_bifrost_redux::oracle::profile",
                     trace_id = %trace_id,
@@ -1300,6 +1377,8 @@ impl Drop for QueryProfile {
                     decode_ns = substrate.decode_ns,
                     ingest_ns = substrate.ingest_ns,
                     merge_ns = substrate.merge_ns,
+                    current_rss_bytes = rss.current_rss_bytes,
+                    peak_rss_bytes = rss.peak_rss_bytes,
                     "Oracle query work diagnostics"
                 );
             }
@@ -2607,5 +2686,157 @@ mod tests {
         assert_eq!(ev.counts.get(super::DECODE_NS_METRIC), Some(&1000));
         assert_eq!(ev.counts.get(super::INGEST_NS_METRIC), Some(&300));
         assert_eq!(ev.counts.get(super::MERGE_NS_METRIC), Some(&400));
+        assert!(
+            ev.counts
+                .get(super::CURRENT_RSS_BYTES_METRIC)
+                .is_some_and(|&v| v > 0),
+            "work diagnostics must emit positive current_rss_bytes: {:?}",
+            ev.counts
+        );
+        assert!(
+            ev.counts
+                .get(super::PEAK_RSS_BYTES_METRIC)
+                .is_some_and(|&v| v >= ev.counts[super::CURRENT_RSS_BYTES_METRIC]),
+            "work diagnostics must emit peak_rss_bytes >= current_rss_bytes: {:?}",
+            ev.counts
+        );
+    }
+
+    /// Verifies that 129 rapid sequential and concurrent settled
+    /// [`QueryProfile`] records (43 queries x 3 repetitions, including
+    /// out-of-order settlement and uppercase/whitespace trace IDs) all emit
+    /// exact normalized `trace_id`s with zero dropped or unmatched records and
+    /// monotonic portable `current_rss_bytes`/`peak_rss_bytes`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any settled profile is dropped, emits a wrong or unnormalized
+    /// `trace_id`, mismatches its per-query counters, or reports invalid RSS
+    /// metrics.
+    #[test]
+    fn work_diagnostics_matches_all_settled_query_records() {
+        use std::collections::HashMap;
+
+        let (subscriber, captured) = WorkEventCaptureSubscriber::new();
+
+        let total_records: usize = 43 * 3;
+        let expected_traces: Vec<(String, u64)> = (0..total_records)
+            .map(|idx| {
+                let canonical = format!("{:032x}", idx + 1);
+                (canonical, (idx as u64) + 1)
+            })
+            .collect();
+
+        let dispatch = tracing::Dispatch::new(subscriber);
+        tracing::dispatcher::with_default(&dispatch, || {
+            // Sequential wave (first 60 records) with mixed casing/whitespace.
+            for (idx, (canonical, tiles)) in expected_traces.iter().take(60).enumerate() {
+                let raw_trace = if idx % 3 == 0 {
+                    format!("  {}  ", canonical.to_ascii_uppercase())
+                } else {
+                    canonical.clone()
+                };
+                let profile = QueryProfile::with_options_and_trace(true, true, Some(&raw_trace));
+                let plan = SyntheticWorkPlan::new(
+                    SyntheticWorkCounts {
+                        prepared_tiles: usize::try_from(*tiles).unwrap_or(usize::MAX),
+                        ..SyntheticWorkCounts::default()
+                    },
+                    Vec::new(),
+                );
+                profile.record_scan_built(1);
+                profile.fold_root(plan.as_ref());
+                drop(profile);
+            }
+
+            // Concurrent out-of-order wave (remaining 69 records) across 4 threads.
+            let remaining = &expected_traces[60..];
+            std::thread::scope(|scope| {
+                for chunk in remaining.chunks(18) {
+                    let dispatch = dispatch.clone();
+                    scope.spawn(move || {
+                        tracing::dispatcher::with_default(&dispatch, || {
+                            let mut held = Vec::with_capacity(chunk.len());
+                            for (canonical, tiles) in chunk {
+                                let profile = QueryProfile::with_options_and_trace(
+                                    true,
+                                    true,
+                                    Some(canonical),
+                                );
+                                let plan = SyntheticWorkPlan::new(
+                                    SyntheticWorkCounts {
+                                        prepared_tiles: usize::try_from(*tiles)
+                                            .unwrap_or(usize::MAX),
+                                        ..SyntheticWorkCounts::default()
+                                    },
+                                    Vec::new(),
+                                );
+                                profile.record_scan_built(1);
+                                profile.fold_root(plan.as_ref());
+                                held.push(profile);
+                            }
+                            // Drop in reverse order to simulate out-of-order async settlement.
+                            while let Some(profile) = held.pop() {
+                                drop(profile);
+                            }
+                        });
+                    });
+                }
+            });
+        });
+
+        let events = captured.lock().expect("events lock");
+        assert_eq!(
+            events.len(),
+            total_records,
+            "every settled QueryProfile must emit exactly one diagnostic record"
+        );
+
+        let mut observed_by_trace: HashMap<String, &CapturedWorkEvent> =
+            HashMap::with_capacity(events.len());
+        for ev in events.iter() {
+            let trace_id = ev
+                .strings
+                .get("trace_id")
+                .expect("trace_id field present")
+                .clone();
+            assert!(
+                observed_by_trace.insert(trace_id.clone(), ev).is_none(),
+                "duplicate settled record for trace_id {trace_id}"
+            );
+            let current_rss = ev
+                .counts
+                .get(super::CURRENT_RSS_BYTES_METRIC)
+                .copied()
+                .expect("current_rss_bytes present");
+            let peak_rss = ev
+                .counts
+                .get(super::PEAK_RSS_BYTES_METRIC)
+                .copied()
+                .expect("peak_rss_bytes present");
+            assert!(current_rss > 0, "current_rss_bytes must be positive");
+            assert!(
+                peak_rss >= current_rss,
+                "peak_rss_bytes ({peak_rss}) must be >= current_rss_bytes ({current_rss})"
+            );
+        }
+
+        let mut unmatched = 0_usize;
+        for (canonical, expected_tiles) in &expected_traces {
+            let Some(ev) = observed_by_trace.remove(canonical) else {
+                panic!("missing settled QueryProfile record for trace_id {canonical}");
+            };
+            assert_eq!(
+                ev.strings.get("evidence_status").map(String::as_str),
+                Some("complete")
+            );
+            assert_eq!(
+                ev.counts.get(super::PREPARED_TILES_CONSUMED_METRIC),
+                Some(expected_tiles)
+            );
+            assert_eq!(ev.counts.get(super::SCANS_BUILT_METRIC), Some(&1));
+        }
+        unmatched += observed_by_trace.len();
+        assert_eq!(unmatched, 0, "expected 0 unmatched settled profile records");
     }
 }

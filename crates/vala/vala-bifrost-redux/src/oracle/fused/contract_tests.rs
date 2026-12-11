@@ -990,8 +990,9 @@ async fn fused_operator_contract_work_budgets() {
             sql: "SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 8",
             expect_op: find_operator::<VortexTopKScanExec>,
             expected_out_rows: 8,
-            // Phase 1 startup wave scans file 0 (pruning files 1..3) + Phase 2 gathers file 0.
-            files_opened: 2..=2,
+            // Phase 1 startup wave scans file 0 (pruning files 1..3); Phase 2
+            // reuses file 0 with zero redundant file opens (1 coalesced gather scan).
+            files_opened: 1..=1,
             scans_built: 2..=2,
             segments_scanned: 1..=1,
             bytes_read: 1..=total_fixture_bytes,

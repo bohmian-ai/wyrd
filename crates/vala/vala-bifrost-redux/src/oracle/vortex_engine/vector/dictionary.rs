@@ -10,7 +10,7 @@ use super::super::german_str::{
     BorrowedDict, GermanStr, SharedBorrowedDictRegistry, hash_opt_bytes,
 };
 use super::read::{read_prim_f64, read_prim_i64, read_prim_u64};
-use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict};
+use crate::storage::file_cache::{RetainedFlatDict, extract_retained_flat_dict_any};
 
 /// Maximum number of decoded dictionaries retained in a worker's MRU cache.
 const DICT_CACHE_CAPACITY: usize = 16;
@@ -312,7 +312,7 @@ impl DictValuesCache {
         {
             return true;
         }
-        if let Some(retained) = extract_retained_flat_dict(values_arr) {
+        if let Some(retained) = extract_retained_flat_dict_any(values_arr) {
             let ptr = std::ptr::from_ref(retained.flat()) as usize;
             return self
                 .str_entries
@@ -356,7 +356,7 @@ impl DictValuesCache {
             .iter()
             .position(|e| VortexArrayRef::ptr_eq(&e.source_values, values_arr))
             .or_else(|| {
-                let retained = extract_retained_flat_dict(values_arr)?;
+                let retained = extract_retained_flat_dict_any(values_arr)?;
                 let ptr = std::ptr::from_ref(retained.flat()) as usize;
                 self.str_entries
                     .iter()

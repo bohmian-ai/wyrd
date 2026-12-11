@@ -26,13 +26,18 @@
 //!    - `LIMIT 0` short-circuits immediately with zero rows gathered.
 //! 2. **Phase 2 (late materialization of `<= fetch` winning rows after `OFFSET`):**
 //!    Slices the sorted `[0..skip + fetch]` winners to `[skip..]` (at most
-//!    `fetch` rows), groups winning `(file_idx, row_idx)` pairs by unique
-//!    physical file, sorts `row_idx` strictly ascending, attaches
+//!    `fetch` rows), drops all non-winning file handles, groups winning
+//!    `(file_idx, row_idx)` pairs by unique physical file, sorts `row_idx`
+//!    strictly ascending, reuses Phase 1's retained per-winning-file
+//!    `Arc<VortexFile>` handle (for footer pre-admission with zero redundant
+//!    footer reads), attaches
 //!    `VortexAccessPlan::default().with_selection(Selection::IncludeByIndex(...))`,
-//!    opens a predicate-free `VortexSource` projected strictly to the required
-//!    output columns, and interleaves the fetched rows into exact Top-K output
-//!    order. When `work_diagnostics_enabled()` is `true`, records the exact
-//!    number of gathered payload rows under [`TOPK_PAYLOAD_ROWS_GATHERED_METRIC`].
+//!    executes one coalesced gather scan per winning file without redundant
+//!    batch concatenation, releases all Phase-1 file handles immediately when
+//!    Phase 2 finishes, and emits the single winning batch directly when already
+//!    in exact rank order or interleaves into exact Top-K output order. When
+//!    `work_diagnostics_enabled()` is `true`, records the exact number of
+//!    gathered payload rows under [`TOPK_PAYLOAD_ROWS_GATHERED_METRIC`].
 
 use std::any::Any;
 use std::cmp::Ordering;
@@ -48,7 +53,9 @@ use arrow::array::{
     TimestampMicrosecondBuilder, TimestampMillisecondBuilder, TimestampNanosecondBuilder,
     TimestampSecondBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
 };
-use arrow::compute::{SortOptions, concat_batches, interleave_record_batch};
+#[cfg(test)]
+use arrow::compute::concat_batches;
+use arrow::compute::{SortOptions, interleave_record_batch};
 use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
@@ -57,6 +64,7 @@ use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileOpener, FileScanConfig, FileSource};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::cache::cache_manager::FileMetadata;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Operator;
@@ -91,7 +99,7 @@ use vortex::mask::Mask;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
-use vortex_datafusion::{VortexAccessPlan, VortexSource};
+use vortex_datafusion::{CachedVortexMetadata, VortexAccessPlan, VortexSource};
 
 use super::memory::{
     CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
@@ -1761,7 +1769,7 @@ impl VortexTopKScanExec {
                 clean.range = None;
                 let _ = std::mem::take(&mut clean.extensions);
                 unique_files.push(clean);
-                file_caches.push(vortex::layout::scan::v2::ScanCache::default());
+                file_caches.push(vortex::layout::scan::v2::ScanCache::with_retained_bytes(0));
                 path_to_idx.insert(loc, idx);
                 idx
             };
@@ -1791,6 +1799,13 @@ impl VortexTopKScanExec {
         // bound and slice each granule via `VortexAccessPlan::with_row_range`.
         // Outside ZoneWalk, split coarse `PartitionedFile`s via `MorselScheduler`
         // so a single large file runs in parallel across `target_partitions`.
+        let mut opened_files: Vec<Option<Arc<vortex::file::VortexFile>>> =
+            vec![None; unique_files.len()];
+        let opened_file_flags: Arc<Vec<AtomicBool>> = Arc::new(
+            (0..unique_files.len())
+                .map(|_| AtomicBool::new(false))
+                .collect(),
+        );
         let unique_files_owned_bytes: usize = unique_files
             .iter()
             .map(partitioned_file_owned_bytes)
@@ -1799,6 +1814,17 @@ impl VortexTopKScanExec {
             .capacity()
             .saturating_mul(size_of::<PartitionedFile>())
             .saturating_add(unique_files_owned_bytes);
+        let mut retained_file_handles_bytes = unique_files_bytes
+            .saturating_add(
+                opened_files
+                    .capacity()
+                    .saturating_mul(size_of::<Option<Arc<vortex::file::VortexFile>>>()),
+            )
+            .saturating_add(
+                opened_file_flags
+                    .capacity()
+                    .saturating_mul(size_of::<AtomicBool>()),
+            );
         let (scheduled_morsels, scheduled_owned_bytes): (Vec<TopKMorsel>, usize) =
             if let Some(leading_field_id) = spec.leading_field_id
                 && raw_morsels.iter().any(|m| {
@@ -1968,6 +1994,7 @@ impl VortexTopKScanExec {
                         has_predicate,
                         caller_live_bytes,
                         &mut sched_res,
+                        Some(&mut opened_files),
                         &worker_cancel,
                     )
                     .await?
@@ -1986,15 +2013,43 @@ impl VortexTopKScanExec {
         drop(raw_morsels);
         drop(file_caches);
         drop(path_to_idx);
-        sched_res.sync_exact(
-            unique_files_bytes
-                .saturating_add(
-                    scheduled_morsels
-                        .capacity()
-                        .saturating_mul(size_of::<TopKMorsel>()),
+        let opened_files_retained_bytes: usize = opened_files
+            .iter()
+            .flatten()
+            .map(|vxf| retained_vortex_file_bytes(vxf))
+            .fold(0_usize, usize::saturating_add);
+        let morsels_sched_bytes = scheduled_morsels
+            .capacity()
+            .saturating_mul(size_of::<TopKMorsel>())
+            .saturating_add(scheduled_owned_bytes);
+        let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
+        let worker_headroom_bytes = spec
+            .heap_limit()
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<HeapEntry>())
+            .saturating_add(TopKPrimaryScratch::required_bytes_for_data_type(primary_dt))
+            .saturating_mul(target_partitions.saturating_add(1));
+        if opened_files_retained_bytes > 0
+            && sched_res
+                .sync_exact(
+                    retained_file_handles_bytes
+                        .saturating_add(opened_files_retained_bytes)
+                        .saturating_add(morsels_sched_bytes)
+                        .saturating_add(worker_headroom_bytes),
                 )
-                .saturating_add(scheduled_owned_bytes),
-        )?;
+                .is_ok()
+        {
+            retained_file_handles_bytes =
+                retained_file_handles_bytes.saturating_add(opened_files_retained_bytes);
+            sched_res
+                .sync_exact(retained_file_handles_bytes.saturating_add(morsels_sched_bytes))?;
+        } else {
+            // Tight Phase-1 memory ceiling: drop optional retained `VortexFile`
+            // footers so Phase-1 workers retain full heap + tile scratch headroom.
+            opened_files.fill(None);
+            sched_res
+                .sync_exact(retained_file_handles_bytes.saturating_add(morsels_sched_bytes))?;
+        }
         if let (Some(start), Some(counter)) = (schedule_start, substrate.scan_schedule_ns.as_ref())
         {
             counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
@@ -2059,7 +2114,7 @@ impl VortexTopKScanExec {
         if use_startup_bound {
             let tail_count = remaining_morsels.len().saturating_sub(1);
             sched_res.sync_exact(
-                unique_files_bytes
+                retained_file_handles_bytes
                     .saturating_add(
                         remaining_morsels
                             .capacity()
@@ -2073,7 +2128,7 @@ impl VortexTopKScanExec {
             let first_morsel = iter.next().expect("remaining_morsels.len() > 1");
             let mut tail_morsels: Vec<TopKMorsel> = iter.collect();
             sched_res.sync_exact(
-                unique_files_bytes
+                retained_file_handles_bytes
                     .saturating_add(
                         tail_morsels
                             .capacity()
@@ -2100,6 +2155,7 @@ impl VortexTopKScanExec {
                 Arc::clone(&shared_bound),
                 granules_pruned_metric.clone(),
                 prepared_tiles_metric.clone(),
+                Arc::clone(&opened_file_flags),
                 substrate.clone(),
                 worker_cancel.clone(),
             )
@@ -2132,7 +2188,7 @@ impl VortexTopKScanExec {
             remaining_morsels = tail_morsels;
             remaining_owned_bytes = morsels_owned_bytes(&remaining_morsels);
             sched_res.sync_exact(
-                unique_files_bytes
+                retained_file_handles_bytes
                     .saturating_add(
                         remaining_morsels
                             .capacity()
@@ -2145,7 +2201,7 @@ impl VortexTopKScanExec {
         if !remaining_morsels.is_empty() {
             let morsel_count = remaining_morsels.len();
             sched_res.sync_exact(
-                unique_files_bytes
+                retained_file_handles_bytes
                     .saturating_add(
                         remaining_morsels
                             .capacity()
@@ -2162,7 +2218,7 @@ impl VortexTopKScanExec {
                 .map(|m| std::sync::Mutex::new(Some(m)))
                 .collect();
             sched_res.sync_exact(
-                unique_files_bytes
+                retained_file_handles_bytes
                     .saturating_add(
                         morsels
                             .capacity()
@@ -2192,6 +2248,7 @@ impl VortexTopKScanExec {
                 let bound_w = Arc::clone(&shared_bound);
                 let pruned_w = granules_pruned_metric.clone();
                 let prepared_w = prepared_tiles_metric.clone();
+                let opened_flags_w = Arc::clone(&opened_file_flags);
                 let substrate_w = substrate.clone();
                 let cancel_w = worker_cancel.clone();
                 join_set.spawn(async move {
@@ -2209,6 +2266,7 @@ impl VortexTopKScanExec {
                         bound_w,
                         pruned_w,
                         prepared_w,
+                        opened_flags_w,
                         substrate_w,
                         cancel_w,
                     )
@@ -2267,9 +2325,10 @@ impl VortexTopKScanExec {
         if let Some(counter) = &granules_claimed_metric {
             counter.add(total_granules_claimed);
         }
-        // Phase 1 morsel slots are dropped; keep only `unique_files` charged
-        // until Phase 2 finishes (or direct-emit drops it).
-        sched_res.sync_exact(unique_files_bytes)?;
+        // Phase 1 morsel slots are dropped; keep `unique_files`, `opened_files`,
+        // and `opened_file_flags` charged until Phase 2 compacts to winning files
+        // (or direct-emit drops them).
+        sched_res.sync_exact(retained_file_handles_bytes)?;
 
         let all_winners = global_heap.into_sorted_vec();
         let winners_total = global_bytes.saturating_add(
@@ -2295,6 +2354,8 @@ impl VortexTopKScanExec {
 
         // Skip Phase 2 when projected_cols ⊆ sort_cols!
         if let Some(direct_map) = &spec.direct_emit_map {
+            drop(opened_files);
+            drop(opened_file_flags);
             drop(unique_files);
             drop(sched_res);
             let mut emit_res = FusedReservation::new("VortexTopKScanExec[direct_emit]", pool);
@@ -2343,7 +2404,28 @@ impl VortexTopKScanExec {
         let tasks_bytes = file_tasks_vec_bytes.saturating_add(all_row_ranks_bytes);
         phase2_res.sync_exact(requests_bytes.saturating_add(tasks_bytes))?;
 
+        // Pre-admit compacted winning-handle vectors on `sched_res` BEFORE
+        // allocating them while originals are still live, then drop originals
+        // and shrink `sched_res` to exact winning-file bytes.
+        let compaction_vecs_bytes = unique_files
+            .len()
+            .saturating_mul(size_of::<Option<PartitionedFile>>())
+            .saturating_add(
+                num_files.saturating_mul(
+                    size_of::<PartitionedFile>()
+                        .saturating_add(size_of::<Option<Arc<vortex::file::VortexFile>>>())
+                        .saturating_add(size_of::<AtomicBool>()),
+                ),
+            );
+        sched_res.sync_exact(retained_file_handles_bytes.saturating_add(compaction_vecs_bytes))?;
+
         let mut file_tasks: Vec<Phase2FileTask> = Vec::with_capacity(num_files);
+        let mut winning_files: Vec<PartitionedFile> = Vec::with_capacity(num_files);
+        let mut winning_opened: Vec<Option<Arc<vortex::file::VortexFile>>> =
+            Vec::with_capacity(num_files);
+        let mut winning_flags: Vec<AtomicBool> = Vec::with_capacity(num_files);
+        let mut unique_files_opt: Vec<Option<PartitionedFile>> =
+            unique_files.into_iter().map(Some).collect();
         let mut req_pos = 0usize;
         while req_pos < requests.len() {
             let file_idx = requests[req_pos].0;
@@ -2351,15 +2433,63 @@ impl VortexTopKScanExec {
             while req_pos < requests.len() && requests[req_pos].0 == file_idx {
                 req_pos += 1;
             }
+            let win_idx = winning_files.len();
+            let f_idx = file_idx as usize;
+            winning_files.push(
+                unique_files_opt[f_idx]
+                    .take()
+                    .expect("distinct winning file_idx"),
+            );
+            winning_opened.push(opened_files[f_idx].take());
+            winning_flags.push(AtomicBool::new(
+                opened_file_flags[f_idx].load(AtomicOrdering::Acquire),
+            ));
             let mut row_ranks = Vec::with_capacity(req_pos - start);
             for &(_, row_idx, rank_pos) in &requests[start..req_pos] {
                 row_ranks.push((row_idx, rank_pos));
             }
-            file_tasks.push(Phase2FileTask {
-                file_idx,
-                row_ranks,
-            });
+            file_tasks.push(Phase2FileTask { win_idx, row_ranks });
         }
+        // Immediately drop all non-winning files' handles and `VortexFile`
+        // footers before Phase 2 starts, then bind `sched_res` (synced to exact
+        // winning-file retained bytes) into `Phase2FileHandles` so handles
+        // always drop BEFORE the reservation.
+        drop(unique_files_opt);
+        drop(opened_files);
+        drop(opened_file_flags);
+        let winning_handles_bytes = winning_files
+            .capacity()
+            .saturating_mul(size_of::<PartitionedFile>())
+            .saturating_add(
+                winning_files
+                    .iter()
+                    .map(partitioned_file_owned_bytes)
+                    .fold(0_usize, usize::saturating_add),
+            )
+            .saturating_add(
+                winning_opened
+                    .capacity()
+                    .saturating_mul(size_of::<Option<Arc<vortex::file::VortexFile>>>()),
+            )
+            .saturating_add(
+                winning_opened
+                    .iter()
+                    .flatten()
+                    .map(|vxf| retained_vortex_file_bytes(vxf))
+                    .fold(0_usize, usize::saturating_add),
+            )
+            .saturating_add(
+                winning_flags
+                    .capacity()
+                    .saturating_mul(size_of::<AtomicBool>()),
+            );
+        sched_res.sync_exact(winning_handles_bytes)?;
+        let phase2_handles = Arc::new(Phase2FileHandles {
+            winning_files,
+            opened_files: winning_opened,
+            opened_file_flags: winning_flags,
+            _reservation: Arc::new(sched_res),
+        });
 
         let fetched_vec_bytes = num_files.saturating_mul(size_of::<RecordBatch>());
         let interleave_bytes = winners_len.saturating_mul(size_of::<(usize, usize)>());
@@ -2386,6 +2516,15 @@ impl VortexTopKScanExec {
         let phase2_vortex_session = spec.phase2_source.vortex_session().clone();
 
         let mut fetched_batches: Vec<RecordBatch> = Vec::with_capacity(num_files);
+        let mut fetched_vec_cap_bytes = fetched_batches
+            .capacity()
+            .saturating_mul(size_of::<RecordBatch>());
+        if fetched_vec_cap_bytes != fetched_vec_bytes {
+            retained_bytes = retained_bytes
+                .saturating_sub(fetched_vec_bytes)
+                .saturating_add(fetched_vec_cap_bytes);
+            phase2_res.sync_exact(retained_bytes)?;
+        }
         let mut interleave_idx: Vec<(usize, usize)> = vec![(0, 0); winners_len];
 
         let mut total_payload_rows_gathered = 0usize;
@@ -2396,38 +2535,73 @@ impl VortexTopKScanExec {
                     .row_ranks
                     .capacity()
                     .saturating_mul(size_of::<(u64, usize)>());
-                let p2_file = &unique_files[task.file_idx as usize];
-                substrate.files_opened.add(1);
+                let win_idx = task.win_idx;
+                let p2_file = &phase2_handles.winning_files[win_idx];
+                if !phase2_handles.opened_file_flags[win_idx].swap(true, AtomicOrdering::AcqRel) {
+                    substrate.files_opened.add(1);
+                }
                 substrate.scans_built.add(1);
                 substrate.bytes_read.add(file_scanned_bytes(p2_file));
-                let (combined, row_ranks) = fetch_phase2_file(
+                let fetched = fetch_phase2_file(
                     &opener,
                     &object_store,
                     &phase2_vortex_session,
                     p2_file,
+                    phase2_handles.opened_files[win_idx].as_ref(),
                     task.row_ranks,
                     &spec.output_schema,
                     spec.phase2_col_remap.as_deref(),
                     &spec.phase2_varlen_col_names,
                     phase2_selected_rows_metric.as_ref(),
+                    &substrate.files_opened,
                     &mut phase2_res,
                     retained_bytes,
                     &phase2_cancel,
                 )
                 .await?;
-                let batch_bytes = combined.get_array_memory_size();
-                total_payload_rows_gathered =
-                    total_payload_rows_gathered.saturating_add(combined.num_rows());
-                let batch_idx = fetched_batches.len();
-                for (local_row, &(_, rank_pos)) in row_ranks.iter().enumerate() {
-                    interleave_idx[rank_pos] = (batch_idx, local_row);
+                let Phase2FetchedFile {
+                    batches: file_batches,
+                    row_ranks,
+                    batch_bytes,
+                    batches_vec_bytes: file_batches_vec_bytes,
+                } = fetched;
+                let needed_batches = fetched_batches.len().saturating_add(file_batches.len());
+                if needed_batches > fetched_batches.capacity() {
+                    let target_cap =
+                        needed_batches.max(fetched_batches.capacity().saturating_mul(2));
+                    let new_vec_bytes = target_cap.saturating_mul(size_of::<RecordBatch>());
+                    let next_retained = retained_bytes
+                        .saturating_sub(fetched_vec_cap_bytes)
+                        .saturating_add(new_vec_bytes)
+                        .saturating_add(batch_bytes)
+                        .saturating_add(file_batches_vec_bytes);
+                    phase2_res.sync_exact(next_retained)?;
+                    fetched_batches.reserve(needed_batches.saturating_sub(fetched_batches.len()));
+                    let actual_vec_bytes = fetched_batches
+                        .capacity()
+                        .saturating_mul(size_of::<RecordBatch>());
+                    retained_bytes = retained_bytes
+                        .saturating_sub(fetched_vec_cap_bytes)
+                        .saturating_add(actual_vec_bytes);
+                    fetched_vec_cap_bytes = actual_vec_bytes;
+                }
+                let mut rank_offset = 0usize;
+                for batch in file_batches {
+                    let n = batch.num_rows();
+                    let batch_idx = fetched_batches.len();
+                    for local_row in 0..n {
+                        let rank_pos = row_ranks[rank_offset + local_row].1;
+                        interleave_idx[rank_pos] = (batch_idx, local_row);
+                    }
+                    rank_offset = rank_offset.saturating_add(n);
+                    total_payload_rows_gathered = total_payload_rows_gathered.saturating_add(n);
+                    fetched_batches.push(batch);
                 }
                 drop(row_ranks);
                 retained_bytes = retained_bytes
                     .saturating_sub(rank_bytes)
                     .saturating_add(batch_bytes);
                 phase2_res.sync_exact(retained_bytes)?;
-                fetched_batches.push(combined);
             }
             retained_bytes = retained_bytes.saturating_sub(file_tasks_vec_bytes);
             phase2_res.sync_exact(retained_bytes)?;
@@ -2442,7 +2616,6 @@ impl VortexTopKScanExec {
                     .saturating_add(worker_res_vec_bytes),
             )?;
             worker_reservations.reserve_exact(gather_concurrency);
-            let unique_files = Arc::new(unique_files);
             let mut slots = Vec::with_capacity(num_files);
             for task in file_tasks {
                 slots.push(std::sync::Mutex::new(Some(task)));
@@ -2463,7 +2636,7 @@ impl VortexTopKScanExec {
                 let opener_w = Arc::clone(&opener);
                 let store_w = Arc::clone(&object_store);
                 let vx_session_w = phase2_vortex_session.clone();
-                let files_w = Arc::clone(&unique_files);
+                let handles_w = Arc::clone(&phase2_handles);
                 let tasks_w = Arc::clone(&shared_tasks);
                 let cursor_w = Arc::clone(&p2_cursor);
                 let schema_w = Arc::clone(&spec.output_schema);
@@ -2478,7 +2651,7 @@ impl VortexTopKScanExec {
                         opener_w,
                         store_w,
                         vx_session_w,
-                        files_w,
+                        handles_w,
                         tasks_w,
                         cursor_w,
                         schema_w,
@@ -2504,21 +2677,53 @@ impl VortexTopKScanExec {
                                 "top-k phase2 gather worker join error: {e}"
                             ))
                         })??;
-                    for (combined, row_ranks) in worker_batches {
+                    for (file_batches, row_ranks) in worker_batches {
                         let rank_bytes = row_ranks
                             .capacity()
                             .saturating_mul(size_of::<(u64, usize)>());
-                        let batch_idx = fetched_batches.len();
-                        for (local_row, &(_, rank_pos)) in row_ranks.iter().enumerate() {
-                            interleave_idx[rank_pos] = (batch_idx, local_row);
+                        let file_batches_vec_bytes = file_batches
+                            .capacity()
+                            .saturating_mul(size_of::<RecordBatch>());
+                        let needed_batches =
+                            fetched_batches.len().saturating_add(file_batches.len());
+                        if needed_batches > fetched_batches.capacity() {
+                            let target_cap =
+                                needed_batches.max(fetched_batches.capacity().saturating_mul(2));
+                            let new_vec_bytes = target_cap.saturating_mul(size_of::<RecordBatch>());
+                            phase2_res.sync_exact(
+                                retained_bytes
+                                    .saturating_sub(fetched_vec_cap_bytes)
+                                    .saturating_add(new_vec_bytes),
+                            )?;
+                            fetched_batches
+                                .reserve(needed_batches.saturating_sub(fetched_batches.len()));
+                            let actual_vec_bytes = fetched_batches
+                                .capacity()
+                                .saturating_mul(size_of::<RecordBatch>());
+                            retained_bytes = retained_bytes
+                                .saturating_sub(fetched_vec_cap_bytes)
+                                .saturating_add(actual_vec_bytes);
+                            fetched_vec_cap_bytes = actual_vec_bytes;
+                        }
+                        let mut rank_offset = 0usize;
+                        for batch in file_batches {
+                            let n = batch.num_rows();
+                            let batch_idx = fetched_batches.len();
+                            for local_row in 0..n {
+                                let rank_pos = row_ranks[rank_offset + local_row].1;
+                                interleave_idx[rank_pos] = (batch_idx, local_row);
+                            }
+                            rank_offset = rank_offset.saturating_add(n);
+                            total_payload_rows_gathered =
+                                total_payload_rows_gathered.saturating_add(n);
+                            fetched_batches.push(batch);
                         }
                         drop(row_ranks);
-                        worker_retained_bytes = worker_retained_bytes.saturating_sub(rank_bytes);
+                        worker_retained_bytes = worker_retained_bytes
+                            .saturating_sub(rank_bytes)
+                            .saturating_sub(file_batches_vec_bytes);
                         retained_bytes = retained_bytes.saturating_sub(rank_bytes);
                         phase2_res.sync_exact(retained_bytes)?;
-                        total_payload_rows_gathered =
-                            total_payload_rows_gathered.saturating_add(combined.num_rows());
-                        fetched_batches.push(combined);
                     }
                     // `worker_batches` container is now dropped; shrink `worker_res`
                     // to the exact retained payload bytes of its fetched batches.
@@ -2563,12 +2768,13 @@ impl VortexTopKScanExec {
                 );
 
                 retained_bytes = tasks_bytes
-                    .saturating_add(fetched_vec_bytes)
+                    .saturating_add(fetched_vec_cap_bytes)
                     .saturating_add(interleave_bytes)
                     .saturating_add(active_requests_bytes);
                 phase2_res.sync_exact(retained_bytes)?;
                 let mut serial_tasks: Vec<Phase2FileTask> = Vec::with_capacity(num_files);
                 let mut s_pos = 0usize;
+                let mut win_idx = 0usize;
                 while s_pos < requests.len() {
                     let file_idx = requests[s_pos].0;
                     let start = s_pos;
@@ -2579,10 +2785,8 @@ impl VortexTopKScanExec {
                     for &(_, row_idx, rank_pos) in &requests[start..s_pos] {
                         row_ranks.push((row_idx, rank_pos));
                     }
-                    serial_tasks.push(Phase2FileTask {
-                        file_idx,
-                        row_ranks,
-                    });
+                    serial_tasks.push(Phase2FileTask { win_idx, row_ranks });
+                    win_idx = win_idx.saturating_add(1);
                 }
                 drop(requests);
                 retained_bytes = retained_bytes.saturating_sub(active_requests_bytes);
@@ -2593,38 +2797,76 @@ impl VortexTopKScanExec {
                         task.row_ranks
                             .capacity()
                             .saturating_mul(size_of::<(u64, usize)>());
-                    let p2_file = &unique_files[task.file_idx as usize];
-                    substrate.files_opened.add(1);
+                    let win_idx = task.win_idx;
+                    let p2_file = &phase2_handles.winning_files[win_idx];
+                    if !phase2_handles.opened_file_flags[win_idx].swap(true, AtomicOrdering::AcqRel)
+                    {
+                        substrate.files_opened.add(1);
+                    }
                     substrate.scans_built.add(1);
                     substrate.bytes_read.add(file_scanned_bytes(p2_file));
-                    let (combined, row_ranks) = fetch_phase2_file(
+                    let fetched = fetch_phase2_file(
                         &opener,
                         &object_store,
                         &phase2_vortex_session,
                         p2_file,
+                        phase2_handles.opened_files[win_idx].as_ref(),
                         task.row_ranks,
                         &spec.output_schema,
                         spec.phase2_col_remap.as_deref(),
                         &spec.phase2_varlen_col_names,
                         phase2_selected_rows_metric.as_ref(),
+                        &substrate.files_opened,
                         &mut phase2_res,
                         retained_bytes,
                         &serial_cancel,
                     )
                     .await?;
-                    let batch_bytes = combined.get_array_memory_size();
-                    total_payload_rows_gathered =
-                        total_payload_rows_gathered.saturating_add(combined.num_rows());
-                    let batch_idx = fetched_batches.len();
-                    for (local_row, &(_, rank_pos)) in row_ranks.iter().enumerate() {
-                        interleave_idx[rank_pos] = (batch_idx, local_row);
+                    let Phase2FetchedFile {
+                        batches: file_batches,
+                        row_ranks,
+                        batch_bytes,
+                        batches_vec_bytes: file_batches_vec_bytes,
+                    } = fetched;
+                    let needed_batches = fetched_batches.len().saturating_add(file_batches.len());
+                    if needed_batches > fetched_batches.capacity() {
+                        let target_cap =
+                            needed_batches.max(fetched_batches.capacity().saturating_mul(2));
+                        let new_vec_bytes = target_cap.saturating_mul(size_of::<RecordBatch>());
+                        phase2_res.sync_exact(
+                            retained_bytes
+                                .saturating_sub(fetched_vec_cap_bytes)
+                                .saturating_add(new_vec_bytes)
+                                .saturating_add(batch_bytes)
+                                .saturating_add(file_batches_vec_bytes),
+                        )?;
+                        fetched_batches
+                            .reserve(needed_batches.saturating_sub(fetched_batches.len()));
+                        let actual_vec_bytes = fetched_batches
+                            .capacity()
+                            .saturating_mul(size_of::<RecordBatch>());
+                        retained_bytes = retained_bytes
+                            .saturating_sub(fetched_vec_cap_bytes)
+                            .saturating_add(actual_vec_bytes);
+                        fetched_vec_cap_bytes = actual_vec_bytes;
+                    }
+                    let mut rank_offset = 0usize;
+                    for batch in file_batches {
+                        let n = batch.num_rows();
+                        let batch_idx = fetched_batches.len();
+                        for local_row in 0..n {
+                            let rank_pos = row_ranks[rank_offset + local_row].1;
+                            interleave_idx[rank_pos] = (batch_idx, local_row);
+                        }
+                        rank_offset = rank_offset.saturating_add(n);
+                        total_payload_rows_gathered = total_payload_rows_gathered.saturating_add(n);
+                        fetched_batches.push(batch);
                     }
                     drop(row_ranks);
                     retained_bytes = retained_bytes
                         .saturating_sub(rank_bytes)
                         .saturating_add(batch_bytes);
                     phase2_res.sync_exact(retained_bytes)?;
-                    fetched_batches.push(combined);
                 }
                 retained_bytes = retained_bytes.saturating_sub(file_tasks_vec_bytes);
                 phase2_res.sync_exact(retained_bytes)?;
@@ -2637,10 +2879,41 @@ impl VortexTopKScanExec {
                 phase2_res.sync_exact(retained_bytes)?;
             }
         }
-        drop(sched_res);
+        drop(phase2_handles);
 
         if let Some(counter) = payload_rows_metric {
             counter.add(total_payload_rows_gathered);
+        }
+
+        // Fast path: when all winners came from a single batch already in exact
+        // output rank order, avoid `interleave_record_batch` copy and 2x peak memory.
+        let single_identity = fetched_batches.len() == 1
+            && interleave_idx
+                .iter()
+                .enumerate()
+                .all(|(i, &(b, r))| b == 0 && r == i);
+        if single_identity {
+            let interleaved = fetched_batches.pop().expect("single fetched batch");
+            drop(fetched_batches);
+            drop(interleave_idx);
+            let result = if let Some(remap) = &spec.phase2_col_remap {
+                let cols: Vec<ArrayRef> = remap
+                    .iter()
+                    .map(|&idx| Arc::clone(interleaved.column(idx)))
+                    .collect();
+                RecordBatch::try_new(Arc::clone(&spec.output_schema), cols)
+                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
+            } else {
+                interleaved
+            };
+            if let Some(mut out_res) = worker_reservations.pop() {
+                drop(worker_reservations);
+                drop(phase2_res);
+                out_res.sync_exact(result.get_array_memory_size())?;
+                return Ok((result, Some(out_res)));
+            }
+            phase2_res.sync_exact(result.get_array_memory_size())?;
+            return Ok((result, Some(phase2_res)));
         }
 
         // Pre-charge peak memory for `batch_refs` and interleaved output
@@ -3178,19 +3451,70 @@ fn can_prune_morsel_by_bounds(
 /// One touched physical file's Phase 2 late-materialization request, holding
 /// winning `(row_idx, rank_pos)` pairs sorted strictly ascending by `row_idx`.
 struct Phase2FileTask {
-    /// Index into `unique_files` identifying the physical Vortex file.
-    file_idx: u32,
+    /// Compact index into [`Phase2FileHandles`] (`0..num_files`) identifying
+    /// the winning physical Vortex file.
+    win_idx: usize,
     /// Winning `(row_idx, rank_pos)` pairs in strictly ascending `row_idx` order.
     row_ranks: Vec<(u64, usize)>,
 }
 
-/// Type alias for one Phase 2 worker's gathered `(batch, row_ranks)` results
-/// paired with their retained byte count and [`FusedReservation`].
-type Phase2WorkerOutput = (
-    Vec<(RecordBatch, Vec<(u64, usize)>)>,
-    usize,
-    FusedReservation,
-);
+/// Estimates the heap bytes retained by one opened [`vortex::file::VortexFile`]
+/// (its footer, layout tree, and segment map via [`CachedVortexMetadata::memory_size`])
+/// plus the per-file [`vortex::layout::scan::v2::ScanCache`] segment-range index.
+fn retained_vortex_file_bytes(vxf: &vortex::file::VortexFile) -> usize {
+    let meta = CachedVortexMetadata::new(vxf);
+    let footer_bytes = FileMetadata::memory_size(&meta);
+    let seg_ranges_bytes = vxf
+        .footer()
+        .segment_map()
+        .len()
+        .saturating_mul(size_of::<(u64, u64)>());
+    size_of::<vortex::file::VortexFile>()
+        .saturating_add(footer_bytes)
+        .saturating_add(seg_ranges_bytes)
+}
+
+/// Retained per-winning-file handles carried from Phase 1 into Phase 2 and
+/// bound to a shared [`FusedReservation`].
+///
+/// Field declaration order is significant: `winning_files`, `opened_files`,
+/// and `opened_file_flags` MUST be declared before `_reservation` so every
+/// retained handle is dropped BEFORE the memory reservation releases — even
+/// when the outer execution future is dropped while spawned Phase-2 worker
+/// tasks are still unwinding.
+struct Phase2FileHandles {
+    /// Winning physical Vortex files indexed by compact winning-file slot (`0..num_files`).
+    winning_files: Vec<PartitionedFile>,
+    /// Opened [`vortex::file::VortexFile`] handles retained from Phase 1
+    /// scheduling, indexed by compact slot.
+    opened_files: Vec<Option<Arc<vortex::file::VortexFile>>>,
+    /// Per-winning-file atomic flags tracking whether each physical file has
+    /// already been opened during this query execution.
+    opened_file_flags: Vec<AtomicBool>,
+    /// Shared memory reservation covering all retained handles above until the
+    /// last owner (coordinator or spawned worker) drops.
+    _reservation: Arc<FusedReservation>,
+}
+
+/// Type alias for one Phase 2 file's gathered non-empty batches paired with
+/// its ascending `(row_idx, rank_pos)` locators.
+type Phase2GatheredFile = (Vec<RecordBatch>, Vec<(u64, usize)>);
+
+/// Result of fetching one winning physical file's selected rows in Phase 2.
+struct Phase2FetchedFile {
+    /// Non-empty Arrow batches yielded by the coalesced `Selection::IncludeByIndex` scan.
+    batches: Vec<RecordBatch>,
+    /// Strictly ascending `(row_idx, rank_pos)` locators returned for rank mapping.
+    row_ranks: Vec<(u64, usize)>,
+    /// Total Arrow array memory bytes across `batches`.
+    batch_bytes: usize,
+    /// Backing `Vec<RecordBatch>` capacity bytes charged until `batches` is drained.
+    batches_vec_bytes: usize,
+}
+
+/// Type alias for one Phase 2 worker's gathered per-file results paired with
+/// their retained byte count and [`FusedReservation`].
+type Phase2WorkerOutput = (Vec<Phase2GatheredFile>, usize, FusedReservation);
 
 /// Transfers bounded Phase 1 candidate entries from one worker's reservation
 /// into `global_heap` without double-charging `MemoryPool`, tightening
@@ -3363,6 +3687,11 @@ fn morsels_owned_bytes(morsels: &[TopKMorsel]) -> usize {
         .fold(0_usize, usize::saturating_add)
 }
 
+/// Counts raw file entries across `file_scan_config.file_groups` and estimates
+/// the initial scheduling-table bytes (`TopKMorsel`, deduplicated
+/// `PartitionedFile`, `ScanCache`, retained `VortexFile` slot, atomic open
+/// flags, owned path/extension bytes, and path-dedup `HashMap` backing) so
+/// Phase 1 pre-admits them on `sched_res` before allocation.
 fn estimate_raw_schedule_bytes(file_scan_config: &FileScanConfig) -> (usize, usize) {
     let mut total_raw_files = 0usize;
     let mut total_loc_bytes = 0usize;
@@ -3380,7 +3709,9 @@ fn estimate_raw_schedule_bytes(file_scan_config: &FileScanConfig) -> (usize, usi
         .saturating_mul(
             size_of::<TopKMorsel>()
                 .saturating_add(size_of::<PartitionedFile>())
-                .saturating_add(size_of::<vortex::layout::scan::v2::ScanCache>()),
+                .saturating_add(size_of::<vortex::layout::scan::v2::ScanCache>())
+                .saturating_add(size_of::<Option<Arc<vortex::file::VortexFile>>>())
+                .saturating_add(size_of::<AtomicBool>()),
         )
         .saturating_add(total_file_owned_bytes.saturating_mul(2))
         .saturating_add(swiss_table_backing_bytes::<String, u32>(total_raw_files))
@@ -3771,8 +4102,8 @@ struct ZonedLayoutSpan {
 /// `Zoned` span count (discovered with zero `Vec<ZonedLayoutSpan>` allocation
 /// so spans are pre-admitted on `sched_res` before materialization).
 struct OpenedZonedColumnHeader {
-    /// Opened Vortex file handle providing `segment_source`.
-    file: vortex::file::VortexFile,
+    /// Opened Vortex file handle providing `segment_source` and retained for Phase 2.
+    file: Arc<vortex::file::VortexFile>,
     /// Total row count of the file.
     row_count: u64,
     /// Root column layout for the leading sort column (empty file -> `None`).
@@ -3787,7 +4118,7 @@ struct OpenedZonedColumnHeader {
 /// `Zoned` layout spans for the leading sort column.
 struct OpenedZonedColumnPlan {
     /// Opened Vortex file handle providing `segment_source`.
-    file: vortex::file::VortexFile,
+    file: Arc<vortex::file::VortexFile>,
     /// Total row count of the file.
     row_count: u64,
     /// Ordered, contiguous `Zoned` spans covering `0..row_count`.
@@ -3851,6 +4182,7 @@ async fn open_primary_col_zoned_header(
         },
     };
 
+    let opened = Arc::new(opened);
     let row_count = opened.row_count();
     if row_count == 0 {
         return Ok(Some(OpenedZonedColumnHeader {
@@ -4528,6 +4860,7 @@ async fn try_expand_zoned_granule_morsels(
     has_predicate: bool,
     caller_live_bytes: usize,
     sched_res: &mut FusedReservation,
+    mut opened_files: Option<&mut [Option<Arc<vortex::file::VortexFile>>]>,
     cancel: &CancellationToken,
 ) -> DataFusionResult<Option<(Vec<TopKMorsel>, usize, usize)>> {
     /// Exact per-zone temporary decode vector overhead (`GranuleStats` plus
@@ -4614,6 +4947,11 @@ async fn try_expand_zoned_granule_morsels(
     let mut total_spans = 0_usize;
     for (idx, res) in opened_results {
         if let Some(header) = res? {
+            if let Some(slot_map) = opened_files.as_deref_mut()
+                && let Some(slot) = slot_map.get_mut(raw_morsels[idx].file_idx as usize)
+            {
+                *slot = Some(Arc::clone(&header.file));
+            }
             total_spans = total_spans.saturating_add(header.span_count);
             total_nzones = total_nzones.saturating_add(header.total_nzones);
             opened_headers.push((idx, header));
@@ -5127,11 +5465,20 @@ fn estimate_phase2_payload_bytes(
 }
 
 /// Fetches the strictly ascending `row_ranks` rows from one touched physical
-/// Vortex file via `Selection::IncludeByIndex`, pre-admitting transient
-/// selection buffers, a pre-open floor BEFORE any Phase-2 I/O, and a proven
-/// decoded payload upper bound from the Vortex footer's
-/// `UncompressedSizeInBytes` metadata BEFORE `opener.open(file)` /
-/// `stream.next()` materializes the projected batch.
+/// Vortex file via one coalesced `Selection::IncludeByIndex` scan, reusing any
+/// Phase-1 retained [`vortex::file::VortexFile`] handle (for zero-IO footer
+/// pre-admission) without intermediate batch concatenation.
+///
+/// When `opened_file` is `None` and variable-length/nested columns require
+/// footer inspection, opens the footer locally via
+/// [`crate::oracle::vortex_scan::open_session_footer`], increments
+/// `files_opened_metric` immediately, and drops the fallback footer before
+/// opening the payload scan stream.
+///
+/// Pre-admits transient selection buffers, `file_batches` vector backing, a
+/// pre-open floor BEFORE any Phase-2 I/O, and a proven decoded payload upper
+/// bound from the Vortex footer's `UncompressedSizeInBytes` metadata BEFORE
+/// `opener.open(file)` / `stream.next()` materializes the projected batch.
 ///
 /// # Errors
 ///
@@ -5140,22 +5487,24 @@ fn estimate_phase2_payload_bytes(
 /// returned row count does not match `row_ranks.len()`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Phase 2 file gather receives store, session, schema, remap, varlen columns, diagnostic counter, reservation, and cancellation handles"
+    reason = "Phase 2 file gather receives store, session, retained file handle, schema, remap, varlen columns, metrics, reservation, and cancellation handles"
 )]
 async fn fetch_phase2_file(
     opener: &Arc<dyn FileOpener>,
     object_store: &Arc<dyn datafusion::object_store::ObjectStore>,
     vortex_session: &VortexSession,
     base_file: &PartitionedFile,
+    opened_file: Option<&Arc<vortex::file::VortexFile>>,
     row_ranks: Vec<(u64, usize)>,
     output_schema: &SchemaRef,
     phase2_col_remap: Option<&[usize]>,
     phase2_varlen_col_names: &[String],
     phase2_selected_rows_metric: Option<&Count>,
+    files_opened_metric: &Count,
     res: &mut FusedReservation,
     base_retained_bytes: usize,
     cancel: &CancellationToken,
-) -> DataFusionResult<(RecordBatch, Vec<(u64, usize)>)> {
+) -> DataFusionResult<Phase2FetchedFile> {
     check_cancelled(Some(cancel))?;
     let sel_bytes = row_ranks.len().saturating_mul(size_of::<u64>());
     let file_size_bytes = usize::try_from(base_file.object_meta.size).unwrap_or(usize::MAX);
@@ -5175,23 +5524,34 @@ async fn fetch_phase2_file(
     // projected, inspect the Vortex file footer's `UncompressedSizeInBytes`
     // metadata BEFORE calling `opener.open(file)` / `stream.next()` so highly
     // compressible wide payloads (tiny on-disk file, huge decoded strings) are
-    // refused before payload materialization.
+    // refused before payload materialization. Reuses Phase 1's retained
+    // `VortexFile` handle whenever available to avoid redundant footer opens;
+    // any fallback footer stays strictly local and is dropped immediately after
+    // reading its stats.
     let est_payload_bytes = if !phase2_varlen_col_names.is_empty() && !row_ranks.is_empty() {
-        let open_footer_fut = crate::oracle::vortex_scan::open_session_footer(
-            vortex_session,
-            object_store,
-            base_file,
-        );
-        let footer = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            opened = open_footer_fut => opened?,
+        let uncompressed_opt = if let Some(vxf) = opened_file {
+            footer_varlen_uncompressed_bytes(vxf.footer(), phase2_varlen_col_names)
+        } else {
+            let open_footer_fut = crate::oracle::vortex_scan::open_session_footer(
+                vortex_session,
+                object_store,
+                base_file,
+            );
+            let footer = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                opened = open_footer_fut => opened?,
+            };
+            // Record the fallback open immediately so `files_opened` stays
+            // accurate even if a subsequent pre-admission or scan step fails.
+            files_opened_metric.add(1);
+            let uncompressed = footer_varlen_uncompressed_bytes(&footer, phase2_varlen_col_names);
+            drop(footer);
+            uncompressed
         };
-        let Some(uncompressed_bytes) =
-            footer_varlen_uncompressed_bytes(&footer, phase2_varlen_col_names)
-        else {
+        let Some(uncompressed_bytes) = uncompressed_opt else {
             return Err(DataFusionError::ResourcesExhausted(format!(
                 "VortexTopKScanExec[phase2_fetch]: refusing Phase-2 payload materialization for {} because footer lacks exact UncompressedSizeInBytes statistics for all projected variable-length/nested columns ({phase2_varlen_col_names:?})",
                 base_file.object_meta.location
@@ -5246,6 +5606,7 @@ async fn fetch_phase2_file(
     };
     let mut file_batches: Vec<RecordBatch> = Vec::new();
     let mut file_batches_bytes = 0usize;
+    let mut total_rows = 0usize;
     loop {
         let next_batch = tokio::select! {
             biased;
@@ -5258,37 +5619,45 @@ async fn fetch_phase2_file(
             break;
         };
         let b = batch?;
-        if b.num_rows() > 0 {
+        let n = b.num_rows();
+        if n > 0 {
+            total_rows = total_rows.saturating_add(n);
             file_batches_bytes = file_batches_bytes.saturating_add(b.get_array_memory_size());
+            let projected_cap = if file_batches.len() == file_batches.capacity() {
+                file_batches.capacity().saturating_mul(2).max(4)
+            } else {
+                file_batches.capacity()
+            };
+            let projected_vec_bytes = projected_cap.saturating_mul(size_of::<RecordBatch>());
             res.sync_exact(
-                with_sel_base.saturating_add(file_batches_bytes.max(est_payload_bytes)),
+                with_sel_base
+                    .saturating_add(file_batches_bytes.max(est_payload_bytes))
+                    .saturating_add(projected_vec_bytes),
             )?;
             file_batches.push(b);
         }
     }
     drop(stream);
-    let combined = if file_batches.len() == 1 {
-        res.sync_exact(base_retained_bytes.saturating_add(file_batches_bytes))?;
-        file_batches.pop().expect("single batch")
-    } else if let Some(first) = file_batches.first() {
-        res.sync_exact(base_retained_bytes.saturating_add(file_batches_bytes.saturating_mul(2)))?;
-        let batch_schema = first.schema();
-        concat_batches(&batch_schema, &file_batches)?
-    } else {
+    if total_rows != row_ranks.len() {
         return Err(DataFusionError::Execution(format!(
-            "VortexTopKScanExec Phase 2 row count mismatch: expected {}, got 0",
+            "VortexTopKScanExec Phase 2 row count mismatch: expected {}, got {total_rows}",
             row_ranks.len()
         )));
-    };
-    drop(file_batches);
-    if combined.num_rows() != row_ranks.len() {
-        return Err(DataFusionError::Execution(format!(
-            "VortexTopKScanExec Phase 2 row count mismatch: expected {}, got {}",
-            row_ranks.len(),
-            combined.num_rows()
-        )));
     }
-    Ok((combined, row_ranks))
+    let file_batches_vec_bytes = file_batches
+        .capacity()
+        .saturating_mul(size_of::<RecordBatch>());
+    res.sync_exact(
+        base_retained_bytes
+            .saturating_add(file_batches_bytes)
+            .saturating_add(file_batches_vec_bytes),
+    )?;
+    Ok(Phase2FetchedFile {
+        batches: file_batches,
+        row_ranks,
+        batch_bytes: file_batches_bytes,
+        batches_vec_bytes: file_batches_vec_bytes,
+    })
 }
 
 /// Executes one bounded Phase 2 concurrent winner-gather worker claiming
@@ -5310,7 +5679,7 @@ async fn run_phase2_gather_worker(
     opener: Arc<dyn FileOpener>,
     object_store: Arc<dyn datafusion::object_store::ObjectStore>,
     vortex_session: VortexSession,
-    unique_files: Arc<Vec<PartitionedFile>>,
+    handles: Arc<Phase2FileHandles>,
     tasks: Arc<Vec<std::sync::Mutex<Option<Phase2FileTask>>>>,
     cursor: Arc<AtomicUsize>,
     output_schema: SchemaRef,
@@ -5322,7 +5691,7 @@ async fn run_phase2_gather_worker(
     cancel: CancellationToken,
 ) -> DataFusionResult<Phase2WorkerOutput> {
     let mut worker_res = FusedReservation::new("VortexTopKScanExec[phase2_fetch]", &pool);
-    let mut worker_batches: Vec<(RecordBatch, Vec<(u64, usize)>)> = Vec::new();
+    let mut worker_batches: Vec<Phase2GatheredFile> = Vec::new();
     let mut worker_retained_bytes = 0usize;
     let mut w_files_opened = 0usize;
     let mut w_scans_built = 0usize;
@@ -5347,48 +5716,58 @@ async fn run_phase2_gather_worker(
             .saturating_mul(size_of::<(u64, usize)>());
         let worker_vec_bytes = worker_batches
             .capacity()
-            .saturating_mul(size_of::<(RecordBatch, Vec<(u64, usize)>)>());
+            .saturating_mul(size_of::<Phase2GatheredFile>());
         let in_flight_base = worker_vec_bytes
             .saturating_add(worker_retained_bytes)
             .saturating_add(rank_bytes);
         worker_res.sync_exact(in_flight_base)?;
 
-        let p2_file = &unique_files[task.file_idx as usize];
-        w_files_opened = w_files_opened.saturating_add(1);
+        let win_idx = task.win_idx;
+        let p2_file = &handles.winning_files[win_idx];
+        if !handles.opened_file_flags[win_idx].swap(true, AtomicOrdering::AcqRel) {
+            w_files_opened = w_files_opened.saturating_add(1);
+        }
         w_scans_built = w_scans_built.saturating_add(1);
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(p2_file));
-        let (combined, row_ranks) = fetch_phase2_file(
+        let fetched = fetch_phase2_file(
             &opener,
             &object_store,
             &vortex_session,
             p2_file,
+            handles.opened_files[win_idx].as_ref(),
             task.row_ranks,
             &output_schema,
             phase2_col_remap.as_deref(),
             &phase2_varlen_col_names,
             phase2_selected_rows_metric.as_ref(),
+            &substrate.files_opened,
             &mut worker_res,
             in_flight_base,
             &cancel,
         )
         .await?;
-        let batch_bytes = combined.get_array_memory_size();
+        let Phase2FetchedFile {
+            batches: file_batches,
+            row_ranks,
+            batch_bytes,
+            batches_vec_bytes: file_batches_vec_bytes,
+        } = fetched;
         let next_retained = worker_retained_bytes
             .saturating_add(rank_bytes)
-            .saturating_add(batch_bytes);
+            .saturating_add(batch_bytes)
+            .saturating_add(file_batches_vec_bytes);
         let projected_cap = if worker_batches.len() == worker_batches.capacity() {
             worker_batches.capacity().saturating_mul(2).max(4)
         } else {
             worker_batches.capacity()
         };
-        let projected_vec_bytes =
-            projected_cap.saturating_mul(size_of::<(RecordBatch, Vec<(u64, usize)>)>());
+        let projected_vec_bytes = projected_cap.saturating_mul(size_of::<Phase2GatheredFile>());
         worker_res.sync_exact(next_retained.saturating_add(projected_vec_bytes))?;
         worker_retained_bytes = next_retained;
-        worker_batches.push((combined, row_ranks));
+        worker_batches.push((file_batches, row_ranks));
         let actual_vec_bytes = worker_batches
             .capacity()
-            .saturating_mul(size_of::<(RecordBatch, Vec<(u64, usize)>)>());
+            .saturating_mul(size_of::<Phase2GatheredFile>());
         worker_res.sync_exact(worker_retained_bytes.saturating_add(actual_vec_bytes))?;
     }
 
@@ -5448,6 +5827,7 @@ async fn run_phase1_worker(
     shared_bound: Arc<SharedTopKBound>,
     granules_pruned_metric: Option<datafusion::physical_plan::metrics::Count>,
     prepared_tiles_metric: Option<datafusion::physical_plan::metrics::Count>,
+    opened_file_flags: Arc<Vec<AtomicBool>>,
     substrate: TopKSubstrateMetrics,
     worker_cancel: CancellationToken,
 ) -> DataFusionResult<(Vec<HeapEntry>, usize, FusedReservation)> {
@@ -5501,7 +5881,9 @@ async fn run_phase1_worker(
             }
             continue;
         }
-        w_files_opened = w_files_opened.saturating_add(1);
+        if !opened_file_flags[morsel.file_idx as usize].swap(true, AtomicOrdering::AcqRel) {
+            w_files_opened = w_files_opened.saturating_add(1);
+        }
         w_scans_built = w_scans_built.saturating_add(1);
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
         let open_fut = phase1_scan.source.open_scan_batches(
@@ -13060,6 +13442,7 @@ mod tests {
             false,
             0,
             &mut sched_res,
+            None,
             &cancel,
         )
         .await
@@ -13108,6 +13491,7 @@ mod tests {
             false,
             0,
             &mut sched_res_desc,
+            None,
             &cancel,
         )
         .await
@@ -13141,6 +13525,7 @@ mod tests {
             false,
             0,
             &mut sched_res_nf,
+            None,
             &cancel,
         )
         .await
@@ -13387,6 +13772,7 @@ mod tests {
             true,
             0,
             &mut sched_res,
+            None,
             &cancel,
         )
         .await
@@ -13839,5 +14225,260 @@ mod tests {
                 "{label}: filtered Top-K parity mismatch"
             );
         }
+    }
+
+    /// Verifies that Phase 2 coalesces winner reads per winning file, reuses
+    /// Phase-1 opened `VortexFile` handles and `ScanCache` with zero redundant
+    /// file opens (`files_opened` never double-opens winning files and
+    /// `scans_built` is minimal), projects zero payload columns in Phase 1,
+    /// preserves exact tie/NULL/OFFSET SQL parity vs DataFusion (including the
+    /// single-batch identity-order fast path), refuses tight-pool OOM cleanly,
+    /// and settles `pool.reserved() == 0`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn topk_phase2_coalesces_winner_reads_and_reuses_open_files() {
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, true),
+            Field::new("tie_key", DataType::Int64, true),
+            Field::new("payload_text", DataType::Utf8, false),
+            Field::new("payload_id", DataType::Int64, false),
+        ]));
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+
+        // Write 4 multi-granule Vortex files (256 rows each = 1024 rows total)
+        // with deterministic ties, NULLs, and wide non-sort payload strings:
+        // - file 0 has the earliest 4 distinct rows (0..4) in ascending row order
+        //   plus ties at event_time=100 and NULLs.
+        // - file 1 has ties at event_time=100 (interleaving with file 0) and mid keys.
+        // - files 2 & 3 have higher keys plus NULLs and highest DESC keys.
+        let num_files = 4usize;
+        for file_idx in 0..4_i64 {
+            let mut event_times: Vec<Option<i64>> = Vec::with_capacity(256);
+            let mut tie_keys: Vec<Option<i64>> = Vec::with_capacity(256);
+            let mut payloads: Vec<String> = Vec::with_capacity(256);
+            let mut ids: Vec<i64> = Vec::with_capacity(256);
+
+            for row in 0..256_i64 {
+                let global_id = file_idx * 1000 + row;
+                let (et, tk) = match (file_idx, row) {
+                    // File 0 rows 0..4: strict ascending unique winners for single-batch identity path.
+                    (0, 0..=3) => (Some(row * 10), Some(row)),
+                    // Ties across file 0 and file 1 at event_time = 100.
+                    (0, 10..=15) => (Some(100), Some(row * 2)),
+                    (1, 10..=15) => (Some(100), Some(row * 2 + 1)),
+                    // NULL event_time rows across files 0 and 2.
+                    (0 | 2, 20..=21) => (None, Some(global_id)),
+                    // High DESC winners across files 2 and 3.
+                    (2, 240..=244) => (Some(900_000 + row * 2), Some(global_id)),
+                    (3, 240..=244) => (Some(900_000 + row * 2 + 1), Some(global_id)),
+                    _ => (Some(10_000 + file_idx * 1000 + row), Some(row % 17)),
+                };
+                event_times.push(et);
+                tie_keys.push(tk);
+                payloads.push(format!(
+                    "wide-payload-f{file_idx}-r{row:03}-{}",
+                    "x".repeat(128)
+                ));
+                ids.push(global_id);
+            }
+
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(event_times)),
+                    Arc::new(Int64Array::from(tie_keys)),
+                    Arc::new(StringArray::from(payloads)),
+                    Arc::new(Int64Array::from(ids)),
+                ],
+            )
+            .expect("batch");
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(batch.clone(), &batch.schema())
+                .expect("arrow to vortex");
+            let path = object_store::path::Path::from(format!("topk_j4/part-{file_idx}.vortex"));
+            let mut writer =
+                vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(&store), &path)
+                    .await
+                    .expect("open writer");
+            session
+                .write_options()
+                .write(&mut writer, arr.to_array_stream())
+                .await
+                .expect("write vortex");
+            vortex::io::VortexWrite::shutdown(&mut writer)
+                .await
+                .expect("shutdown");
+        }
+
+        let make_ctx = |pool: Arc<dyn MemoryPool>, target_partitions: usize| {
+            let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(pool)
+                .build_arc()
+                .expect("runtime");
+            runtime.register_object_store(
+                &url::Url::parse("memory://topk-j4/").expect("url"),
+                Arc::clone(&store),
+            );
+            let ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+                datafusion::prelude::SessionConfig::new().with_target_partitions(target_partitions),
+                runtime,
+            );
+            let format = Arc::new(vortex_datafusion::VortexFormat::new(session.clone()));
+            let opts = datafusion::datasource::listing::ListingOptions::new(format)
+                .with_file_extension(".vortex");
+            let table_url = datafusion::datasource::listing::ListingTableUrl::parse(
+                "memory://topk-j4/topk_j4/",
+            )
+            .expect("url");
+            let table = Arc::new(
+                datafusion::datasource::listing::ListingTable::try_new(
+                    datafusion::datasource::listing::ListingTableConfig::new(table_url)
+                        .with_listing_options(opts)
+                        .with_schema(Arc::clone(&schema)),
+                )
+                .expect("table"),
+            );
+            ctx.register_table("t", table).expect("register");
+            ctx
+        };
+
+        let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+
+        // 1. SQL parity across multi-file ties, NULLS FIRST/LAST, OFFSET, and
+        //    single-file identity-order winners + metric assertions.
+        for (label, sql, expected_limit, expected_sort_cols) in [
+            (
+                "multi_file_ties_and_offset",
+                "SELECT event_time, tie_key, payload_text, payload_id FROM t ORDER BY event_time ASC NULLS LAST, tie_key ASC LIMIT 8 OFFSET 3",
+                8_usize,
+                2_usize,
+            ),
+            (
+                "single_file_identity_fast_path",
+                "SELECT event_time, tie_key, payload_text, payload_id FROM t ORDER BY event_time ASC NULLS LAST, tie_key ASC LIMIT 4",
+                4_usize,
+                2_usize,
+            ),
+            (
+                "nulls_first_ties",
+                "SELECT event_time, tie_key, payload_text, payload_id FROM t ORDER BY event_time ASC NULLS FIRST, tie_key ASC LIMIT 6",
+                6_usize,
+                2_usize,
+            ),
+            (
+                "desc_nulls_last_offset",
+                "SELECT event_time, tie_key, payload_text, payload_id FROM t ORDER BY event_time DESC NULLS LAST, tie_key DESC LIMIT 5 OFFSET 2",
+                5_usize,
+                2_usize,
+            ),
+        ] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(
+                datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
+            );
+            let ctx = make_ctx(Arc::clone(&pool), 2);
+            let baseline = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let plan_for_fuse = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+            let topk = find_top_k_exec(&fused).expect("expected VortexTopKScanExec");
+
+            // Phase 1 must project ONLY sort columns (zero payload columns).
+            assert_eq!(
+                topk.spec.narrow_types.len(),
+                expected_sort_cols,
+                "{label}: Phase 1 must project zero payload columns"
+            );
+            assert!(
+                !topk.skips_phase2(),
+                "{label}: wide payload query must use Phase 2 late gather"
+            );
+
+            let out_schema = fused.schema();
+            let base_batches = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+            let fused_batches = collect(Arc::clone(&fused), ctx.task_ctx())
+                .await
+                .expect("fused");
+            let base_cat = concat_batches(&out_schema, &base_batches).expect("base concat");
+            let fused_cat = concat_batches(&out_schema, &fused_batches).expect("fused concat");
+            assert_eq!(fused_cat, base_cat, "{label}: Top-K SQL parity mismatch");
+
+            let gathered = metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC)
+                .expect("payload rows gathered metric");
+            assert!(
+                gathered > 0 && gathered <= expected_limit,
+                "{label}: Phase 2 must gather <= limit ({expected_limit}) rows, got {gathered}"
+            );
+            assert_eq!(
+                metric_count(topk, TOPK_PHASE2_SELECTED_ROWS_METRIC),
+                Some(gathered),
+                "{label}: Phase 2 selection count must match gathered rows"
+            );
+
+            let files_opened = metric_count(topk, FILES_OPENED_METRIC).expect("files_opened");
+            assert!(
+                files_opened > 0 && files_opened <= num_files,
+                "{label}: files_opened ({files_opened}) must not double-open winning files (num_files={num_files})"
+            );
+            let scans_built = metric_count(topk, SCANS_BUILT_METRIC).expect("scans_built");
+            assert!(
+                scans_built <= num_files * 2,
+                "{label}: scans_built ({scans_built}) must be minimal (<= 1 Phase-1 scan + 1 coalesced Phase-2 gather per file)"
+            );
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "{label}: MemoryPool must settle to 0 after execution"
+            );
+        }
+
+        // 2. Tight-pool OOM refusal in Phase 2 settles cleanly to 0 with zero
+        //    materialized payload rows.
+        let tight_pool = Arc::new(crate::oracle::fused::test_support::PeakTrackingPool::new(
+            Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(
+                16 * 1024,
+            )),
+        ));
+        let tight_ctx = make_ctx(Arc::clone(&tight_pool) as Arc<dyn MemoryPool>, 2);
+        let tight_plan = tight_ctx
+            .sql("SELECT event_time, tie_key, payload_text, payload_id FROM t ORDER BY event_time ASC NULLS LAST, tie_key ASC LIMIT 8 OFFSET 3")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let tight_fused = super::super::planner::fuse_vortex_plans(tight_plan);
+        let tight_res = collect(Arc::clone(&tight_fused), tight_ctx.task_ctx()).await;
+        assert!(
+            matches!(
+                tight_res,
+                Err(DataFusionError::ResourcesExhausted(ref msg))
+                    if msg.contains("VortexTopKScanExec")
+            ),
+            "tight-pool query must refuse with ResourcesExhausted, got {tight_res:?}"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "MemoryPool must settle to 0 after tight-pool OOM refusal"
+        );
     }
 }

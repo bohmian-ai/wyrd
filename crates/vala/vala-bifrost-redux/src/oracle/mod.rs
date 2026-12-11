@@ -96,6 +96,7 @@ pub mod planner;
 #[cfg(test)]
 mod prepared_scalar_tests;
 mod profile;
+pub use profile::register_process_rss_sampler;
 #[cfg(any(test, feature = "test-support"))]
 pub use profile::{
     ScopedWorkDiagnosticsGuard, ScopedWorkDiagnosticsOffGuard, enable_work_diagnostics_for_test,

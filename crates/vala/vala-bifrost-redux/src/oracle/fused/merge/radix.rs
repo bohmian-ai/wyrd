@@ -213,18 +213,17 @@ pub(crate) fn scatter_partition_into_buckets<K: MergeGroupKey>(
     } else {
         0
     };
-    let est_bucket_bytes = spec
-        .num_buckets
-        .saturating_mul(per_bucket_cap)
-        .saturating_mul(
-            size_of::<K>()
-                .saturating_add(num_riders.saturating_mul(size_of::<super::RiderState>())),
-        );
+    let est_bucket_bytes =
+        spec.num_buckets
+            .saturating_mul(RiderChunk::<K>::estimate_pooled_capacity_bytes(
+                per_bucket_cap,
+                num_riders,
+            ));
     accounting.sync_with(est_bucket_bytes)?;
 
     let mut buckets: Vec<RadixBucket<K>> = (0..spec.num_buckets)
         .map(|_| RadixBucket {
-            riders: RiderChunk::with_capacity(per_bucket_cap, num_riders),
+            riders: RiderChunk::with_pooled_capacity(per_bucket_cap, num_riders),
             distinct: Vec::new(),
         })
         .collect();

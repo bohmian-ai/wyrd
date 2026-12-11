@@ -38,18 +38,27 @@ use vortex::array::VortexSessionExecute as _;
 use vortex::array::aggregate_fn::fns::sum_i128::SumI128;
 use vortex::array::aggregate_fn::{AggregateFnVTableExt as _, EmptyOptions};
 use vortex::array::arrays::bool::BoolArrayExt as _;
+use vortex::array::arrays::chunked::ChunkedArrayExt as _;
+use vortex::array::arrays::dict::DictArraySlotsExt as _;
+use vortex::array::arrays::extension::ExtensionArrayExt as _;
+use vortex::array::arrays::filter::FilterArraySlotsExt as _;
+use vortex::array::arrays::masked::MaskedArraySlotsExt as _;
+use vortex::array::arrays::runend::RunEndArraySlotsExt as _;
+use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
 use vortex::array::arrays::{
-    BoolArray, DecimalArray, PrimitiveArray, StructArray, VarBinViewArray,
+    BoolArray, Chunked, ChunkedArray, Constant, DecimalArray, Dict, Extension, ExtensionArray,
+    Filter, Masked, Primitive, PrimitiveArray, RunEnd, Slice, StructArray, VarBinViewArray,
 };
 use vortex::array::dtype::{DType, FieldPath, PType};
 use vortex::array::scalar::{DecimalValue, Scalar};
-use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
+use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
+use vortex::encodings::fastlanes::{BitPacked, FoR, RLE};
 use vortex::expr::stats::{Precision as VortexPrecision, Stat};
 use vortex::layout::{LayoutReaderContext, LayoutRef};
 use vortex::mask::Mask;
 use vortex::session::VortexSession;
-use vortex_datafusion::{VortexAccessPlan, VortexSource};
+use vortex_datafusion::{VortexAccessPlan, VortexScanBatch, VortexSource};
 
 use crate::oracle::profile::{
     BYTES_READ_METRIC, FILES_OPENED_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
@@ -57,6 +66,7 @@ use crate::oracle::profile::{
 use crate::oracle::vortex_engine::morsel::{
     Morsel, MorselScheduler, RunningClaim, file_scanned_bytes,
 };
+use crate::oracle::vortex_engine::vector::unwrap_shared;
 
 use super::aggregate::output::emit_scalar_batch;
 use super::aggregate::{ScalarAggAccumulator, ScalarAggState};
@@ -488,6 +498,298 @@ fn emit_empty_scalar_batch(
     Ok((batch, output_reservation))
 }
 
+/// Returns `true` when `array` is already handled natively by `scan.rs`'s
+/// borrowed `Primitive` or `PreparedPrimitive` paths without needing
+/// normalization.
+fn is_native_scalar_prim_encoding(array: &VortexArrayRef) -> bool {
+    let mut cur = unwrap_shared(array.clone());
+    loop {
+        if let Some(ext) = cur.as_opt::<Extension>()
+            && ext.storage_array().dtype().is_primitive()
+        {
+            cur = unwrap_shared(ext.storage_array().clone());
+            continue;
+        }
+        if let Some(slice) = cur.as_opt::<Slice>() {
+            cur = unwrap_shared(slice.child().clone());
+            continue;
+        }
+        break;
+    }
+    cur.as_opt::<Primitive>().is_some()
+        || cur.as_opt::<Constant>().is_some()
+        || cur.as_opt::<BitPacked>().is_some()
+        || cur.as_opt::<FoR>().is_some()
+        || cur.as_opt::<RLE>().is_some()
+}
+
+/// Returns the integer [`PType`] if `dtype` is an integer primitive or
+/// primitive-backed temporal extension type supported by `scan.rs`'s typed
+/// primitive paths.
+fn scalar_integer_storage_ptype(dtype: &DType) -> Option<PType> {
+    let inner = match dtype {
+        DType::Extension(ext) => ext.storage_dtype(),
+        other => other,
+    };
+    match inner {
+        DType::Primitive(
+            ptype @ (PType::I8
+            | PType::I16
+            | PType::I32
+            | PType::I64
+            | PType::U8
+            | PType::U16
+            | PType::U32
+            | PType::U64),
+            _,
+        ) => Some(*ptype),
+        _ => None,
+    }
+}
+
+/// Estimates conservative temporary decode peak bytes for executing `field`
+/// into a canonical [`PrimitiveArray`] of `out_ptype`, peeling outer `Shared`,
+/// `Slice`, `Extension`, `Masked`, and `Filter` wrappers before inspecting
+/// actual `Dict` and `RunEnd` child widths.
+fn estimate_field_decode_peak_bytes(field: &VortexArrayRef, out_ptype: PType) -> usize {
+    let out_bytes = field
+        .len()
+        .saturating_mul(out_ptype.byte_width())
+        .saturating_add(field.len().div_ceil(8));
+    let mut cur = unwrap_shared(field.clone());
+    loop {
+        if let Some(slice_arr) = cur.as_opt::<Slice>() {
+            cur = unwrap_shared(slice_arr.child().clone());
+            continue;
+        }
+        if let Some(ext) = cur.as_opt::<Extension>() {
+            cur = unwrap_shared(ext.storage_array().clone());
+            continue;
+        }
+        if let Some(masked) = cur.as_opt::<Masked>() {
+            cur = unwrap_shared(masked.child().clone());
+            continue;
+        }
+        if let Some(filtered) = cur.as_opt::<Filter>() {
+            cur = unwrap_shared(filtered.child().clone());
+            continue;
+        }
+        break;
+    }
+    if let Some(dict_arr) = cur.as_opt::<Dict>() {
+        let code_width = match dict_arr.codes().dtype() {
+            DType::Primitive(p, _) => p.byte_width(),
+            _ => size_of::<u64>(),
+        };
+        let codes_bytes = dict_arr
+            .codes()
+            .len()
+            .saturating_mul(code_width)
+            .saturating_add(dict_arr.codes().len().div_ceil(8));
+        let values_bytes = dict_arr
+            .values()
+            .len()
+            .saturating_mul(out_ptype.byte_width())
+            .saturating_add(dict_arr.values().len().div_ceil(8));
+        return codes_bytes
+            .saturating_add(values_bytes)
+            .saturating_add(out_bytes);
+    }
+    if let Some(ree) = cur.as_opt::<RunEnd>() {
+        let ends_width = match ree.ends().dtype() {
+            DType::Primitive(p, _) => p.byte_width(),
+            _ => size_of::<u64>(),
+        };
+        let ends_bytes = ree.ends().len().saturating_mul(ends_width);
+        let values_bytes = ree
+            .values()
+            .len()
+            .saturating_mul(out_ptype.byte_width())
+            .saturating_add(ree.values().len().div_ceil(8));
+        return ends_bytes
+            .saturating_add(values_bytes)
+            .saturating_add(out_bytes);
+    }
+    out_bytes.saturating_mul(2)
+}
+
+/// Normalizes any non-FastLanes integer/temporal column (such as `Dict`,
+/// `RunEnd`, `DateTimeParts`, `Filter`, `Masked`, `ALP`, `Pco`, `Delta`,
+/// `ZigZag`, `Sequence`, or `Sparse`) inside a `StructArray` (including outer
+/// `Slice` or `Chunked` wrappers) into a canonical Vortex [`PrimitiveArray`]
+/// so `consume_scan_batch` consumes it through its zero-Arrow
+/// borrowed-primitive path (`generic_decode_spans == 0`) without crossing into
+/// Arrow conversion.
+///
+/// Pre-admits all `Vec` headers, cumulative sibling-chunk retained bytes, and
+/// child-width decode peak bytes against the dedicated `norm_res` reservation
+/// BEFORE allocating or executing, and updates `cumulative_retained` with all
+/// live normalized bytes retained in the returned chunk.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `norm_res` cannot admit
+/// the normalized buffers or decode peak, or [`DataFusionError::External`] if
+/// Vortex array execution fails.
+fn normalize_scalar_vortex_chunk(
+    chunk: VortexArrayRef,
+    spec: &FusedScalarSpec,
+    ctx: &mut ExecutionCtx,
+    norm_res: &mut FusedReservation,
+    cumulative_retained: &mut usize,
+) -> DataFusionResult<(VortexArrayRef, bool)> {
+    if chunk.is_empty() {
+        return Ok((chunk, false));
+    }
+    let unwrapped = unwrap_shared(chunk.clone());
+
+    if let Some(chunked) = unwrapped.as_opt::<Chunked>() {
+        let nchunks = chunked.nchunks();
+        let vec_bytes = nchunks.saturating_mul(size_of::<VortexArrayRef>());
+        let prev_retained = *cumulative_retained;
+        *cumulative_retained = cumulative_retained.saturating_add(vec_bytes);
+        norm_res.sync(*cumulative_retained)?;
+        let mut any_changed = false;
+        let mut new_chunks: Vec<VortexArrayRef> = Vec::with_capacity(nchunks);
+        for child in chunked.iter_chunks() {
+            let (norm_child, child_changed) = normalize_scalar_vortex_chunk(
+                child.clone(),
+                spec,
+                ctx,
+                norm_res,
+                cumulative_retained,
+            )?;
+            any_changed |= child_changed;
+            new_chunks.push(norm_child);
+        }
+        if !any_changed {
+            drop(new_chunks);
+            *cumulative_retained = prev_retained;
+            let _ = norm_res.sync_exact(*cumulative_retained);
+            return Ok((chunk, false));
+        }
+        let rebuilt = ChunkedArray::try_new(new_chunks, chunked.dtype().clone())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        return Ok((rebuilt.into_array(), true));
+    }
+
+    if let Some(slice_arr) = unwrapped.as_opt::<Slice>() {
+        let range = slice_arr.slice_range().clone();
+        let (norm_child, changed) = normalize_scalar_vortex_chunk(
+            slice_arr.child().clone(),
+            spec,
+            ctx,
+            norm_res,
+            cumulative_retained,
+        )?;
+        if !changed {
+            return Ok((chunk, false));
+        }
+        let re_sliced = norm_child
+            .slice(range)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        return Ok((re_sliced, true));
+    }
+
+    let Some(struct_arr) = unwrapped.as_opt::<vortex::array::arrays::Struct>() else {
+        return Ok((chunk, false));
+    };
+    let mut needs_norm = false;
+    let mut chunk_retained = 0_usize;
+    let mut peak_decode_extra = 0_usize;
+    for &col_idx in &spec.needed_scan_cols {
+        let field = struct_arr.unmasked_field(col_idx);
+        if let Some(ptype) = scalar_integer_storage_ptype(field.dtype())
+            && !is_native_scalar_prim_encoding(field)
+        {
+            needs_norm = true;
+            let col_retained = field
+                .len()
+                .saturating_mul(ptype.byte_width())
+                .saturating_add(field.len().div_ceil(8));
+            let col_peak = estimate_field_decode_peak_bytes(field, ptype);
+            chunk_retained = chunk_retained.saturating_add(col_retained);
+            peak_decode_extra = peak_decode_extra.max(col_peak.saturating_sub(col_retained));
+        }
+    }
+    if !needs_norm {
+        return Ok((chunk, false));
+    }
+    let num_fields = struct_arr.struct_fields().nfields();
+    let struct_vec_bytes = num_fields.saturating_mul(size_of::<VortexArrayRef>());
+    chunk_retained = chunk_retained.saturating_add(struct_vec_bytes);
+    let next_retained = cumulative_retained.saturating_add(chunk_retained);
+    let peak_bytes = next_retained.saturating_add(peak_decode_extra);
+    norm_res.sync(peak_bytes)?;
+
+    let mut new_fields: Vec<VortexArrayRef> = Vec::with_capacity(num_fields);
+    for col_idx in 0..num_fields {
+        let field = struct_arr.unmasked_field(col_idx);
+        if spec.needed_scan_cols.contains(&col_idx)
+            && scalar_integer_storage_ptype(field.dtype()).is_some()
+            && !is_native_scalar_prim_encoding(field)
+        {
+            let prim_source = if matches!(field.dtype(), DType::Extension(_)) {
+                let ext = field
+                    .clone()
+                    .execute::<ExtensionArray>(ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                ext.storage_array().clone()
+            } else {
+                field.clone()
+            };
+            let prim = prim_source
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            new_fields.push(prim.into_array());
+        } else {
+            new_fields.push(field.clone());
+        }
+    }
+    let validity = struct_arr
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let rebuilt = StructArray::try_new(
+        struct_arr.names().clone(),
+        new_fields,
+        struct_arr.len(),
+        validity,
+    )
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    *cumulative_retained = next_retained;
+    let _ = norm_res.sync_exact(*cumulative_retained);
+    Ok((rebuilt.into_array(), true))
+}
+
+/// Normalizes a [`VortexScanBatch`] via [`normalize_scalar_vortex_chunk`]
+/// against a dedicated per-batch [`FusedReservation`] (strictly additive with
+/// `scan_ctx.reservation` in `pool`), returning `(batch, norm_res)` so
+/// [`scan_morsel`] drops `norm_res` only after `batch` is consumed and dropped.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] or
+/// [`DataFusionError::External`] if normalization fails.
+fn normalize_scalar_vortex_batch(
+    batch: VortexScanBatch,
+    spec: &FusedScalarSpec,
+    ctx: &mut ExecutionCtx,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> DataFusionResult<(VortexScanBatch, FusedReservation)> {
+    let mut norm_res = FusedReservation::new("FusedScalarAggregateExec[norm]", pool);
+    if spec.needed_scan_cols.is_empty() {
+        return Ok((batch, norm_res));
+    }
+    let VortexScanBatch::Vortex(chunk) = batch else {
+        return Ok((batch, norm_res));
+    };
+    let mut cumulative_retained = 0_usize;
+    let (norm_chunk, _) =
+        normalize_scalar_vortex_chunk(chunk, spec, ctx, &mut norm_res, &mut cumulative_retained)?;
+    Ok((VortexScanBatch::Vortex(norm_chunk), norm_res))
+}
+
 /// Scans one [`Morsel`] into the caller's worker-local accumulator and scratch,
 /// checking cancellation across open and batch-stream polls while retaining
 /// worker high-water memory headroom across batches.
@@ -500,6 +802,7 @@ async fn scan_morsel(
     morsel: Morsel,
     spec: &FusedScalarSpec,
     object_store: &Arc<dyn ObjectStore>,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     scan_ctx: &mut ScalarScanBatchCtx<'_>,
 ) -> DataFusionResult<usize> {
     if scan_ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -539,9 +842,12 @@ async fn scan_morsel(
         let Some(item) = next_item else {
             break;
         };
-        let batch = item?;
+        let (batch, norm_res) = normalize_scalar_vortex_batch(item?, spec, scan_ctx.ctx, pool)?;
         segments_scanned = segments_scanned.saturating_add(1);
         consume_scan_batch(batch, spec, scan_ctx)?;
+        drop(norm_res);
+        // `batch` and `norm_res` have been dropped; update high-water for live
+        // scratch + accumulator bytes.
         let live_bytes = scan_ctx
             .scratch
             .reserved_bytes()
@@ -625,6 +931,7 @@ async fn run_scalar_worker(
             Morsel { group_idx, file },
             &shared.spec,
             &shared.object_store,
+            &shared.pool,
             &mut scan_ctx,
         )
         .await?;
@@ -645,8 +952,14 @@ async fn run_scalar_worker(
             w_files_opened = w_files_opened.saturating_add(1);
             w_scans_built = w_scans_built.saturating_add(1);
             w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
-            let segs =
-                scan_morsel(morsel, &shared.spec, &shared.object_store, &mut scan_ctx).await?;
+            let segs = scan_morsel(
+                morsel,
+                &shared.spec,
+                &shared.object_store,
+                &shared.pool,
+                &mut scan_ctx,
+            )
+            .await?;
             w_segments_scanned = w_segments_scanned.saturating_add(segs);
         }
         drop(claim);
@@ -2884,12 +3197,32 @@ async fn execute_scalar_scan(
         FusedReservation::new("FusedScalarAggregateExec[scheduler]", &pool);
     let (scheduler, mut seed_claims) = if has_morsel_files {
         let seed_bytes = worker_budget.saturating_mul(size_of::<(usize, RunningClaim)>());
-        let sched = Arc::new(MorselScheduler::try_new_reserved(
-            scan_config.as_ref(),
-            worker_budget,
-            seed_bytes,
-            &mut scheduler_reservation,
-        )?);
+        let has_row_range_access_plan = scan_config.file_groups.iter().any(|fg| {
+            fg.files().iter().any(|f| {
+                f.extensions
+                    .get::<VortexAccessPlan>()
+                    .and_then(VortexAccessPlan::row_ranges)
+                    .is_some()
+            })
+        });
+        // Coalesce contiguous/overlapping byte `FileRange`s into one scan unit
+        // per physical file; preserve explicit `VortexAccessPlan` row ranges
+        // (and disconnected byte ranges) verbatim.
+        let sched = Arc::new(if has_row_range_access_plan {
+            MorselScheduler::try_new_reserved(
+                scan_config.as_ref(),
+                worker_budget,
+                seed_bytes,
+                &mut scheduler_reservation,
+            )?
+        } else {
+            MorselScheduler::try_new_per_file_reserved(
+                scan_config.as_ref(),
+                worker_budget,
+                seed_bytes,
+                &mut scheduler_reservation,
+            )?
+        });
         // Collect all bounded seed claims (`W = worker_budget.min(claims)`) BEFORE
         // spawning any worker so fast workers cannot drain seeds and reduce
         // effective parallelism below `W`.

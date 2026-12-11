@@ -11,11 +11,14 @@
 //! contention in steady-state hot loops. Dropping any reservation immediately
 //! settles all governed bytes back to zero.
 
-use std::collections::VecDeque;
+use std::any::{Any, TypeId};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
@@ -32,6 +35,693 @@ use tokio_util::sync::CancellationToken;
 /// avoid global pool lock contention while positive growth is always admitted
 /// immediately.
 pub(crate) const MEMORY_SYNC_GRANULARITY: usize = 1024 * 1024;
+
+/// Minimum log2 shift for resident buffers pooled in [`RegionDepot`] (`4 KiB`).
+pub(crate) const REGION_MIN_SHIFT: u32 = 12;
+
+/// Minimum buffer capacity (`4 KiB`) eligible for pooling in [`RegionDepot`].
+pub(crate) const REGION_MIN: usize = 1 << REGION_MIN_SHIFT;
+
+/// Number of power-of-two size classes managed by [`RegionDepot`]
+/// (`4 KiB` through `1 GiB`, inclusive).
+pub(crate) const REGION_CLASSES: usize = 19;
+
+/// Maximum power-of-two size class (`1 GiB`) pooled by [`RegionDepot`].
+pub(crate) const REGION_MAX: usize = REGION_MIN << (REGION_CLASSES - 1);
+
+/// Default process-wide byte cap (`256 MiB`) for resident buffers parked in
+/// [`oracle_region_depot`].
+pub(crate) const DEFAULT_REGION_DEPOT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Returns the process-wide [`RegionDepot`] shared across Oracle queries so
+/// consecutive executions reuse already-faulted resident scratch and radix
+/// buffers instead of returning pages to the OS between queries.
+#[must_use]
+pub(crate) fn oracle_region_depot() -> &'static RegionDepot {
+    static DEPOT: OnceLock<RegionDepot> = OnceLock::new();
+    DEPOT.get_or_init(RegionDepot::new)
+}
+
+/// Type-erased parked `Vec<T>` allocation (`len == 0`) stored alongside its
+/// exact backing byte capacity for global LRU accounting.
+struct TypedParkedBuf {
+    /// Backing capacity in bytes (`vec.capacity() * size_of::<T>()`).
+    bytes: usize,
+    /// Cleared `Vec<T>` boxed as `Any + Send` so it is always dropped or
+    /// reclaimed with its exact original allocator layout.
+    buf: Box<dyn Any + Send>,
+}
+
+/// Mutex-protected internal queues and monotonic LRU clock for [`RegionDepot`].
+struct RegionDepotState {
+    /// Monotonic logical timestamp incremented on each park operation for
+    /// global oldest-first LRU eviction across all classes.
+    clock: u64,
+    /// Size-classed byte-buffer buckets (`REGION_MIN << class`).
+    buckets: [VecDeque<(u64, Vec<u8>)>; REGION_CLASSES],
+    /// Size-classed typed `Vec<T>` buckets keyed by `(TypeId::of::<T>(), class)`.
+    typed_buckets: HashMap<(TypeId, usize), VecDeque<(u64, TypedParkedBuf)>>,
+}
+
+impl RegionDepotState {
+    /// Creates an empty depot state with zero parked buffers.
+    fn new() -> Self {
+        Self {
+            clock: 0,
+            buckets: std::array::from_fn(|_| VecDeque::new()),
+            typed_buckets: HashMap::new(),
+        }
+    }
+}
+
+/// Process-wide size-classed pool of already-faulted resident buffers bounded
+/// by a hard byte cap with global oldest-first LRU eviction.
+///
+/// Buffers below [`REGION_MIN`] (`4 KiB`) or individually exceeding
+/// [`Self::max_bytes`] are never parked. [`Self::take`] pops the most recently
+/// parked (cache-warm) buffer from the exact matching power-of-two size class
+/// and clears its length without deallocating capacity; [`Self::put`] parks
+/// returned buffers at the back of their floor-power-of-two class and evicts
+/// the oldest parked buffers across all classes whenever parking would exceed
+/// [`Self::max_bytes`].
+///
+/// Query-level memory governance stays strictly in [`TrackedReservation`]:
+/// callers use [`PooledBytes`] / [`PooledVec`] or explicit reservation syncs so
+/// every leased buffer's full capacity is charged against the query's
+/// [`MemoryPool`] while in use and settled to zero before returning the buffer
+/// to the depot.
+pub(crate) struct RegionDepot {
+    /// Maximum total parked capacity in bytes across all size classes.
+    max_bytes: usize,
+    /// Atomic total capacity in bytes currently parked in [`Self::state`].
+    parked_bytes: AtomicUsize,
+    /// Count of [`Self::take`] / [`Self::take_vec`] hits served from parked buffers.
+    takes: AtomicU64,
+    /// Count of [`Self::take`] / [`Self::take_vec`] misses that allocated fresh memory.
+    allocs: AtomicU64,
+    /// Count of parked buffers evicted by global LRU to stay within [`Self::max_bytes`].
+    evictions: AtomicU64,
+    /// Protected size-class deques and monotonic LRU clock.
+    state: Mutex<RegionDepotState>,
+}
+
+impl Debug for RegionDepot {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegionDepot")
+            .field("max_bytes", &self.max_bytes)
+            .field("parked_bytes", &self.parked_bytes())
+            .field("takes", &self.takes())
+            .field("allocs", &self.allocs())
+            .field("evictions", &self.evictions())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for RegionDepot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RegionDepot {
+    /// Creates a new [`RegionDepot`] bounded by [`DEFAULT_REGION_DEPOT_BYTES`].
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::with_max_bytes(DEFAULT_REGION_DEPOT_BYTES)
+    }
+
+    /// Creates a new [`RegionDepot`] bounded by `max_bytes`.
+    #[must_use]
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            parked_bytes: AtomicUsize::new(0),
+            takes: AtomicU64::new(0),
+            allocs: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            state: Mutex::new(RegionDepotState::new()),
+        }
+    }
+
+    /// Returns the configured hard cap on parked bytes.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Returns total capacity in bytes currently parked in this depot.
+    #[inline]
+    #[must_use]
+    pub(crate) fn parked_bytes(&self) -> usize {
+        self.parked_bytes.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Returns the number of resident buffer hits served by [`Self::take`] and
+    /// [`Self::take_vec`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn takes(&self) -> u64 {
+        self.takes.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Returns the number of fresh allocations performed on depot misses.
+    #[inline]
+    #[must_use]
+    pub(crate) fn allocs(&self) -> u64 {
+        self.allocs.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Returns the number of parked buffers evicted by global LRU.
+    #[inline]
+    #[must_use]
+    pub(crate) fn evictions(&self) -> u64 {
+        self.evictions.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Rounds `min_bytes` up to the allocation size used by [`Self::take`]:
+    /// `0` for zero, power-of-two in `[REGION_MIN, REGION_MAX]`, or page-rounded
+    /// multiple of [`REGION_MIN`] above [`REGION_MAX`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn region_bytes(min_bytes: usize) -> usize {
+        if min_bytes == 0 {
+            return 0;
+        }
+        let needed = if min_bytes < REGION_MIN {
+            REGION_MIN
+        } else {
+            min_bytes
+        };
+        if let Some(pow2) = needed.checked_next_power_of_two()
+            && pow2 <= REGION_MAX
+        {
+            return pow2;
+        }
+        needed.div_ceil(REGION_MIN).saturating_mul(REGION_MIN)
+    }
+
+    /// Returns the exact byte capacity that [`Self::take_vec`] will allocate
+    /// for `min_elems` elements of `T` (unrounded below [`REGION_MIN`],
+    /// class-rounded at or above [`REGION_MIN`]).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn pooled_vec_capacity_bytes<T>(min_elems: usize) -> usize {
+        let elem_size = size_of::<T>();
+        if min_elems == 0 || elem_size == 0 {
+            return 0;
+        }
+        let min_bytes = min_elems.saturating_mul(elem_size);
+        if min_bytes < REGION_MIN {
+            return min_bytes;
+        }
+        let target_bytes = Self::region_bytes(min_bytes);
+        target_bytes.div_ceil(elem_size).saturating_mul(elem_size)
+    }
+
+    /// Computes the size-class index for [`Self::take`] such that every buffer
+    /// parked in that class has `capacity >= min_bytes`, or `None` for `0` or
+    /// sizes exceeding [`REGION_MAX`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn take_class_of(min_bytes: usize) -> Option<usize> {
+        if min_bytes == 0 {
+            return None;
+        }
+        let needed = if min_bytes < REGION_MIN {
+            REGION_MIN
+        } else {
+            min_bytes
+        };
+        let Some(pow2) = needed.checked_next_power_of_two() else {
+            return None;
+        };
+        if pow2 > REGION_MAX {
+            return None;
+        }
+        Some((pow2.trailing_zeros() - REGION_MIN_SHIFT) as usize)
+    }
+
+    /// Returns the exact byte capacity for typed class `class` storing `T`:
+    /// `(REGION_MIN << class)` rounded up to a whole multiple of `size_of::<T>()`.
+    #[inline]
+    #[must_use]
+    const fn typed_class_bytes<T>(class: usize) -> usize {
+        let elem_size = size_of::<T>();
+        if elem_size == 0 {
+            return 0;
+        }
+        let class_bytes = REGION_MIN << class;
+        class_bytes.div_ceil(elem_size).saturating_mul(elem_size)
+    }
+
+    /// Computes the size-class index for [`Self::put`] when `cap` matches an
+    /// exact power-of-two size class in `[REGION_MIN, REGION_MAX]`.
+    ///
+    /// Restricting parked byte buffers to exact class sizes guarantees that
+    /// every buffer popped from class `c` has `capacity == (REGION_MIN << c)`,
+    /// so pre-admitting [`Self::region_bytes`] always covers 100% of the
+    /// checked-out buffer with zero gap.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn park_class_of(cap: usize) -> Option<usize> {
+        if cap < REGION_MIN || cap > REGION_MAX || !cap.is_power_of_two() {
+            return None;
+        }
+        let class = (cap.trailing_zeros() - REGION_MIN_SHIFT) as usize;
+        if class < REGION_CLASSES {
+            Some(class)
+        } else {
+            None
+        }
+    }
+
+    /// Computes the size-class index for [`Self::put_vec`] when `cap_bytes`
+    /// matches [`Self::typed_class_bytes::<T>(class)`] for some valid class.
+    #[inline]
+    #[must_use]
+    const fn park_typed_class_of<T>(cap_bytes: usize) -> Option<usize> {
+        if cap_bytes < REGION_MIN {
+            return None;
+        }
+        let class = (cap_bytes.ilog2() - REGION_MIN_SHIFT) as usize;
+        if class < REGION_CLASSES && cap_bytes == Self::typed_class_bytes::<T>(class) {
+            Some(class)
+        } else {
+            None
+        }
+    }
+
+    /// Pops a resident `Vec<u8>` with `capacity >= min_bytes` (and `len == 0`)
+    /// from the matching size class, or allocates a fresh buffer of capacity
+    /// [`Self::region_bytes(min_bytes)`] on miss.
+    #[must_use]
+    pub(crate) fn take(&self, min_bytes: usize) -> Vec<u8> {
+        if min_bytes == 0 {
+            return Vec::new();
+        }
+        if let Some(class) = Self::take_class_of(min_bytes)
+            && let Ok(mut state) = self.state.lock()
+            && let Some((_, mut buf)) = state.buckets[class].pop_back()
+        {
+            buf.clear();
+            self.parked_bytes
+                .fetch_sub(buf.capacity(), AtomicOrdering::Relaxed);
+            self.takes.fetch_add(1, AtomicOrdering::Relaxed);
+            return buf;
+        }
+        let cap = Self::region_bytes(min_bytes);
+        self.allocs.fetch_add(1, AtomicOrdering::Relaxed);
+        Vec::with_capacity(cap)
+    }
+
+    /// Returns `buf` to its [`Self::park_class_of`] bucket when
+    /// `REGION_MIN <= buf.capacity() <= self.max_bytes`, evicting oldest parked
+    /// buffers across all classes until `parked_bytes <= max_bytes`.
+    ///
+    /// Evicted buffers are dropped after releasing the internal depot lock.
+    pub(crate) fn put(&self, mut buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if cap < REGION_MIN || cap > self.max_bytes {
+            return;
+        }
+        let Some(class) = Self::park_class_of(cap) else {
+            return;
+        };
+        buf.clear();
+        let mut evicted_bytes = Vec::new();
+        let mut evicted_typed = Vec::new();
+        if let Ok(mut state) = self.state.lock() {
+            self.evict_to_fit_locked(&mut state, cap, &mut evicted_bytes, &mut evicted_typed);
+            state.clock = state.clock.wrapping_add(1);
+            let stamp = state.clock;
+            state.buckets[class].push_back((stamp, buf));
+            self.parked_bytes.fetch_add(cap, AtomicOrdering::Relaxed);
+        }
+        drop(evicted_bytes);
+        drop(evicted_typed);
+    }
+
+    /// Pops a resident `Vec<T>` with `capacity >= min_elems` (and `len == 0`)
+    /// when `min_elems * size_of::<T>() >= REGION_MIN`, or allocates a fresh
+    /// `Vec<T>` on miss (unrounded below [`REGION_MIN`]).
+    #[must_use]
+    pub(crate) fn take_vec<T: Send + 'static>(&self, min_elems: usize) -> Vec<T> {
+        let elem_size = size_of::<T>();
+        if min_elems == 0 || elem_size == 0 {
+            return Vec::new();
+        }
+        let min_bytes = min_elems.saturating_mul(elem_size);
+        if min_bytes < REGION_MIN {
+            return Vec::with_capacity(min_elems);
+        }
+        if TypeId::of::<T>() == TypeId::of::<u8>() {
+            let buf = self.take(min_bytes);
+            let any: Box<dyn Any> = Box::new(buf);
+            return *any.downcast::<Vec<T>>().expect("TypeId matched u8");
+        }
+        if let Some(class) = Self::take_class_of(min_bytes) {
+            let key = (TypeId::of::<T>(), class);
+            let popped = self.state.lock().ok().and_then(|mut state| {
+                let entry = state.typed_buckets.get_mut(&key)?.pop_back()?;
+                if state
+                    .typed_buckets
+                    .get(&key)
+                    .is_some_and(VecDeque::is_empty)
+                {
+                    state.typed_buckets.remove(&key);
+                }
+                self.parked_bytes
+                    .fetch_sub(entry.1.bytes, AtomicOrdering::Relaxed);
+                self.takes.fetch_add(1, AtomicOrdering::Relaxed);
+                Some(entry.1.buf)
+            });
+            if let Some(boxed) = popped
+                && let Ok(mut vec) = boxed.downcast::<Vec<T>>()
+            {
+                vec.clear();
+                return *vec;
+            }
+        }
+        let target_bytes = Self::region_bytes(min_bytes);
+        let target_elems = target_bytes.div_ceil(elem_size).max(min_elems);
+        self.allocs.fetch_add(1, AtomicOrdering::Relaxed);
+        Vec::with_capacity(target_elems)
+    }
+
+    /// Pops a resident `Vec<T>` with `capacity >= min_elems` and
+    /// `capacity * size_of::<T>() <= max_bytes`, or allocates an exact
+    /// `Vec::with_capacity(min_elems)` on miss so callers that pre-admitted
+    /// `max_bytes` never over-allocate.
+    #[must_use]
+    pub(crate) fn take_vec_bounded<T: Send + 'static>(
+        &self,
+        min_elems: usize,
+        max_bytes: usize,
+    ) -> Vec<T> {
+        let elem_size = size_of::<T>();
+        if min_elems == 0 || elem_size == 0 {
+            return Vec::new();
+        }
+        let min_bytes = min_elems.saturating_mul(elem_size);
+        if min_bytes < REGION_MIN || Self::pooled_vec_capacity_bytes::<T>(min_elems) > max_bytes {
+            return Vec::with_capacity(min_elems);
+        }
+        self.take_vec(min_elems)
+    }
+
+    /// Clears `vec` (dropping all elements immediately) and parks its backing
+    /// allocation when `cap_bytes` matches an exact typed size class in
+    /// `[REGION_MIN, self.max_bytes]`, evicting oldest parked buffers across
+    /// all classes to stay within budget.
+    pub(crate) fn put_vec<T: Send + 'static>(&self, mut vec: Vec<T>) {
+        let elem_size = size_of::<T>();
+        if elem_size == 0 {
+            return;
+        }
+        if TypeId::of::<T>() == TypeId::of::<u8>() {
+            let any: Box<dyn Any> = Box::new(vec);
+            let buf = *any.downcast::<Vec<u8>>().expect("TypeId matched u8");
+            self.put(buf);
+            return;
+        }
+        let cap_bytes = vec.capacity().saturating_mul(elem_size);
+        if cap_bytes < REGION_MIN || cap_bytes > self.max_bytes {
+            return;
+        }
+        let Some(class) = Self::park_typed_class_of::<T>(cap_bytes) else {
+            return;
+        };
+        vec.clear();
+        let key = (TypeId::of::<T>(), class);
+        let entry = TypedParkedBuf {
+            bytes: cap_bytes,
+            buf: Box::new(vec),
+        };
+        let mut evicted_bytes = Vec::new();
+        let mut evicted_typed = Vec::new();
+        if let Ok(mut state) = self.state.lock() {
+            self.evict_to_fit_locked(
+                &mut state,
+                cap_bytes,
+                &mut evicted_bytes,
+                &mut evicted_typed,
+            );
+            state.clock = state.clock.wrapping_add(1);
+            let stamp = state.clock;
+            state
+                .typed_buckets
+                .entry(key)
+                .or_default()
+                .push_back((stamp, entry));
+            self.parked_bytes
+                .fetch_add(cap_bytes, AtomicOrdering::Relaxed);
+        }
+        drop(evicted_bytes);
+        drop(evicted_typed);
+    }
+
+    /// Evicts oldest parked entries across all byte and typed size classes
+    /// until `parked_bytes + incoming_bytes <= self.max_bytes`, collecting
+    /// evicted buffers so callers drop them outside the lock.
+    fn evict_to_fit_locked(
+        &self,
+        state: &mut RegionDepotState,
+        incoming_bytes: usize,
+        evicted_bytes: &mut Vec<Vec<u8>>,
+        evicted_typed: &mut Vec<Box<dyn Any + Send>>,
+    ) {
+        /// Identifies the globally oldest parked entry across all queues.
+        enum OldestEntry {
+            /// Oldest entry lives in a byte-buffer class queue.
+            Bytes(usize, u64),
+            /// Oldest entry lives in a typed `Vec<T>` class queue.
+            Typed((TypeId, usize), u64),
+        }
+
+        let mut cur_parked = self.parked_bytes.load(AtomicOrdering::Relaxed);
+        while cur_parked.saturating_add(incoming_bytes) > self.max_bytes {
+            let mut oldest: Option<OldestEntry> = None;
+            for (class, queue) in state.buckets.iter().enumerate() {
+                if let Some(&(stamp, _)) = queue.front() {
+                    let is_older = match oldest {
+                        None => true,
+                        Some(OldestEntry::Bytes(_, prev) | OldestEntry::Typed(_, prev)) => {
+                            stamp < prev
+                        }
+                    };
+                    if is_older {
+                        oldest = Some(OldestEntry::Bytes(class, stamp));
+                    }
+                }
+            }
+            for (&key, queue) in &state.typed_buckets {
+                if let Some(&(stamp, _)) = queue.front() {
+                    let is_older = match oldest {
+                        None => true,
+                        Some(OldestEntry::Bytes(_, prev) | OldestEntry::Typed(_, prev)) => {
+                            stamp < prev
+                        }
+                    };
+                    if is_older {
+                        oldest = Some(OldestEntry::Typed(key, stamp));
+                    }
+                }
+            }
+            match oldest {
+                Some(OldestEntry::Bytes(class, _)) => {
+                    if let Some((_, buf)) = state.buckets[class].pop_front() {
+                        let freed = buf.capacity();
+                        cur_parked = cur_parked.saturating_sub(freed);
+                        self.parked_bytes.fetch_sub(freed, AtomicOrdering::Relaxed);
+                        self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
+                        evicted_bytes.push(buf);
+                    }
+                }
+                Some(OldestEntry::Typed(key, _)) => {
+                    if let Some(queue) = state.typed_buckets.get_mut(&key)
+                        && let Some((_, entry)) = queue.pop_front()
+                    {
+                        let freed = entry.bytes;
+                        cur_parked = cur_parked.saturating_sub(freed);
+                        self.parked_bytes.fetch_sub(freed, AtomicOrdering::Relaxed);
+                        self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
+                        evicted_typed.push(entry.buf);
+                        if queue.is_empty() {
+                            state.typed_buckets.remove(&key);
+                        }
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// RAII byte buffer leased from a [`RegionDepot`] and governed by a query-owned
+/// [`TrackedReservation`].
+///
+/// Alias for [`PooledVec<'a, u8>`] backed directly by [`RegionDepot`]'s
+/// size-classed `Vec<u8>` buckets.
+#[cfg(test)]
+pub(crate) type PooledBytes<'a> = PooledVec<'a, u8>;
+
+/// RAII typed `Vec<T>` leased from a [`RegionDepot`] and governed by a
+/// query-owned [`TrackedReservation`].
+///
+/// The full allocated byte capacity (`capacity * size_of::<T>()`) is charged
+/// against the query's [`MemoryPool`] while in use. Dropping releases the
+/// [`TrackedReservation`] **before** returning the cleared backing allocation
+/// to [`RegionDepot`], guaranteeing `pool.reserved() == 0` on normal
+/// completion, OOM, and cancellation.
+pub(crate) struct PooledVec<'a, T: Send + 'static> {
+    /// Backing typed vector returned to [`Self::depot`] on drop.
+    vec: Vec<T>,
+    /// Query-owned reservation dropped before returning [`Self::vec`].
+    reservation: Option<TrackedReservation>,
+    /// Target depot receiving [`Self::vec`] on drop.
+    depot: &'a RegionDepot,
+}
+
+impl<'a, T: Send + 'static> PooledVec<'a, T> {
+    /// Leases a `Vec<T>` with capacity for at least `min_elems` elements from
+    /// `depot`, admitting its full byte capacity against `pool` under `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
+    /// `pool` cannot admit the vector's byte capacity (releasing the
+    /// reservation before returning any popped buffer to `depot`).
+    pub(crate) fn try_take(
+        depot: &'a RegionDepot,
+        min_elems: usize,
+        name: impl Into<String>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<Self> {
+        let est_bytes = RegionDepot::pooled_vec_capacity_bytes::<T>(min_elems);
+        let mut reservation = TrackedReservation::new(name, pool);
+        reservation.sync_exact(est_bytes)?;
+        let vec = depot.take_vec::<T>(min_elems);
+        let actual_bytes = vec.capacity().saturating_mul(size_of::<T>());
+        if actual_bytes != reservation.reserved()
+            && let Err(err) = reservation.sync_exact(actual_bytes)
+        {
+            drop(reservation);
+            depot.put_vec(vec);
+            return Err(err);
+        }
+        Ok(Self {
+            vec,
+            reservation: Some(reservation),
+            depot,
+        })
+    }
+
+    /// Appends all items from `iter` into this vector when the caller has
+    /// already pre-sized capacity for them.
+    #[inline]
+    pub(crate) fn extend_within_capacity(&mut self, iter: impl IntoIterator<Item = T>) {
+        self.vec.extend(iter);
+    }
+
+    /// Transfers ownership of the backing `Vec<T>` and its live
+    /// [`TrackedReservation`] out of this guard without returning the buffer to
+    /// [`RegionDepot`] or releasing the reservation.
+    #[must_use]
+    pub(crate) fn into_parts(mut self) -> (Vec<T>, Option<TrackedReservation>) {
+        let vec = std::mem::take(&mut self.vec);
+        let res = self.reservation.take();
+        (vec, res)
+    }
+
+    /// Returns the number of bytes currently reserved for this vector.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.reservation
+            .as_ref()
+            .map_or(0, TrackedReservation::reserved)
+    }
+
+    /// Returns the allocated element capacity of this vector.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn capacity(&self) -> usize {
+        self.vec.capacity()
+    }
+}
+
+#[cfg(test)]
+impl PooledBytes<'_> {
+    /// Appends `slice` to this byte buffer, pre-admitting any capacity growth
+    /// against the query's [`TrackedReservation`] before mutating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
+    /// growing the backing buffer exceeds the query memory pool.
+    pub(crate) fn try_extend_from_slice(&mut self, slice: &[u8]) -> DataFusionResult<()> {
+        let needed = self.vec.len().saturating_add(slice.len());
+        if needed > self.vec.capacity() {
+            let old_cap = self.vec.capacity();
+            let next_target = RegionDepot::region_bytes(old_cap.saturating_mul(2).max(needed));
+            let overlap_peak = old_cap.saturating_add(next_target);
+            if let Some(res) = self.reservation.as_mut() {
+                res.try_grow_to(overlap_peak)?;
+            }
+            let mut next_buf = self.depot.take(next_target);
+            let actual_overlap = old_cap.saturating_add(next_buf.capacity());
+            if actual_overlap > overlap_peak
+                && let Some(res) = self.reservation.as_mut()
+                && let Err(err) = res.try_grow_to(actual_overlap)
+            {
+                self.depot.put(next_buf);
+                let _ = res.sync_exact(old_cap);
+                return Err(err);
+            }
+            next_buf.extend_from_slice(&self.vec);
+            let old = std::mem::replace(&mut self.vec, next_buf);
+            self.depot.put(old);
+            if let Some(res) = self.reservation.as_mut() {
+                res.sync_exact(self.vec.capacity())?;
+            }
+        }
+        self.vec.extend_from_slice(slice);
+        Ok(())
+    }
+}
+
+impl<T: Send + 'static> Deref for PooledVec<'_, T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.vec
+    }
+}
+
+impl<T: Send + 'static> DerefMut for PooledVec<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.vec
+    }
+}
+
+impl<T: Send + 'static> Drop for PooledVec<'_, T> {
+    fn drop(&mut self) {
+        // Drop all `T` elements (and any inner heap allocations they own)
+        // while the query's `TrackedReservation` is still live.
+        self.vec.clear();
+        // Release the query's `TrackedReservation` BEFORE parking the empty
+        // backing allocation so `pool.reserved()` settles to 0 immediately.
+        let _ = self.reservation.take();
+        let vec = std::mem::take(&mut self.vec);
+        self.depot.put_vec(vec);
+    }
+}
 
 /// Computes the exact heap byte allocation of DataFusion's
 /// `FlatTagTable<u32>::with_capacity(expected_groups)`:
@@ -635,9 +1325,189 @@ mod tests {
     use futures_util::StreamExt as _;
 
     use super::{
-        MEMORY_SYNC_GRANULARITY, RetainedBatchStream, RetainedBatches, TrackedReservation,
-        estimate_flat_tag_table_bytes,
+        MEMORY_SYNC_GRANULARITY, PooledBytes, PooledVec, REGION_MIN, RegionDepot,
+        RetainedBatchStream, RetainedBatches, TrackedReservation, estimate_flat_tag_table_bytes,
     };
+
+    /// Verifies [`RegionDepot`] reuses the exact resident backing allocation
+    /// across `take`/`put` cycles, enforces oldest-first global LRU eviction
+    /// across size classes within its byte cap, drops oversized returns without
+    /// evicting resident buffers, and settles [`TrackedReservation`] to zero on
+    /// drop and OOM through [`PooledBytes`] and [`PooledVec`].
+    #[test]
+    fn region_depot_reuses_resident_buffers_and_respects_budget_eviction() {
+        let depot = RegionDepot::with_max_bytes(24 * 1024);
+
+        // 1. First take allocates (miss), put parks, second take reuses exact pointer.
+        let mut first = depot.take(8 * 1024);
+        assert_eq!(first.capacity(), 8 * 1024);
+        assert_eq!(depot.allocs(), 1);
+        assert_eq!(depot.takes(), 0);
+        first.extend_from_slice(&[0xAB; 64]);
+        let first_ptr = first.as_ptr();
+        depot.put(first);
+        assert_eq!(depot.parked_bytes(), 8 * 1024);
+
+        let second = depot.take(8 * 1024);
+        assert_eq!(second.len(), 0, "reused buffer must have length cleared");
+        assert_eq!(
+            second.as_ptr(),
+            first_ptr,
+            "second identical take after put must reuse the exact resident pointer"
+        );
+        assert_eq!(depot.takes(), 1);
+        assert_eq!(depot.allocs(), 1);
+        assert_eq!(depot.parked_bytes(), 0);
+        depot.put(second);
+
+        // 2. Global oldest-first LRU eviction across size classes under 24 KiB cap.
+        // Currently parked: [8 KiB @ t=2].
+        // Park 4 KiB (@ t=3) -> total 12 KiB.
+        let b4 = depot.take(REGION_MIN);
+        let b4_ptr = b4.as_ptr();
+        depot.put(b4);
+        assert_eq!(depot.parked_bytes(), 12 * 1024);
+
+        // Park 16 KiB (@ t=4) -> 12 + 16 = 28 KiB > 24 KiB cap:
+        // must evict the oldest buffer (8 KiB @ t=2), leaving 4 KiB + 16 KiB = 20 KiB.
+        let b16 = depot.take(16 * 1024);
+        let b16_ptr = b16.as_ptr();
+        depot.put(b16);
+        assert!(
+            depot.parked_bytes() <= depot.max_bytes(),
+            "parked_bytes must never exceed depot cap"
+        );
+        assert_eq!(depot.parked_bytes(), 20 * 1024);
+        assert_eq!(depot.evictions(), 1);
+
+        // Verify the newer 4 KiB and 16 KiB buffers survived while the oldest 8 KiB was evicted.
+        let reused_4 = depot.take(REGION_MIN);
+        assert_eq!(reused_4.as_ptr(), b4_ptr, "newer 4 KiB buffer must survive");
+        let reused_16 = depot.take(16 * 1024);
+        assert_eq!(
+            reused_16.as_ptr(),
+            b16_ptr,
+            "newly parked 16 KiB buffer must survive"
+        );
+        assert_eq!(depot.parked_bytes(), 0);
+
+        // Returning a buffer larger than max_bytes drops it without evicting parked entries.
+        depot.put(reused_4);
+        let oversized = depot.take(32 * 1024);
+        assert_eq!(oversized.capacity(), 32 * 1024);
+        let evictions_before = depot.evictions();
+        depot.put(oversized);
+        assert_eq!(depot.parked_bytes(), REGION_MIN);
+        assert_eq!(depot.evictions(), evictions_before);
+        depot.put(reused_16);
+
+        // 3. RAII PooledBytes & PooledVec charge TrackedReservation while live and
+        // settle pool.reserved() to 0 on drop and OOM.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024));
+        {
+            let mut guarded = PooledBytes::try_take(&depot, 8 * 1024, "test_pooled_bytes", &pool)
+                .expect("8 KiB lease fits in 16 KiB pool");
+            assert_eq!(guarded.reserved_bytes(), 8 * 1024);
+            assert_eq!(pool.reserved(), 8 * 1024);
+            guarded
+                .try_extend_from_slice(&[1, 2, 3, 4])
+                .expect("write within capacity succeeds");
+            assert_eq!(&*guarded, &[1, 2, 3, 4]);
+        }
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "dropping PooledBytes must release TrackedReservation to 0"
+        );
+
+        // OOM on PooledBytes::try_take must fail with ResourcesExhausted and leave pool at 0.
+        let err = PooledBytes::try_take(&depot, 32 * 1024, "test_oom_bytes", &pool)
+            .err()
+            .expect("32 KiB lease must fail against 16 KiB pool");
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(pool.reserved(), 0, "OOM must leave pool.reserved() == 0");
+
+        // Typed PooledVec<u64> charges exact capacity and reuses resident buffer on next lease.
+        let vec_ptr = {
+            let v = PooledVec::<u64>::try_take(&depot, 512, "test_pooled_vec", &pool)
+                .expect("4 KiB u64 vec fits in 16 KiB pool");
+            assert_eq!(v.capacity(), 512);
+            assert_eq!(v.reserved_bytes(), 4 * 1024);
+            assert_eq!(pool.reserved(), 4 * 1024);
+            v.as_ptr()
+        };
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "dropping PooledVec must release TrackedReservation to 0"
+        );
+        {
+            let v2 = PooledVec::<u64>::try_take(&depot, 512, "test_pooled_vec_reuse", &pool)
+                .expect("second 4 KiB u64 vec fits");
+            assert_eq!(
+                v2.as_ptr(),
+                vec_ptr,
+                "second PooledVec lease must reuse parked resident allocation"
+            );
+            assert_eq!(pool.reserved(), 4 * 1024);
+        }
+        assert_eq!(pool.reserved(), 0);
+
+        // 4. Non-power-of-two buffers are never parked in a smaller class, so
+        // an exact-class lease is never handed an oversized buffer.
+        let exact_depot = RegionDepot::with_max_bytes(64 * 1024);
+        let non_pow2 = Vec::<u8>::with_capacity(6 * 1024);
+        exact_depot.put(non_pow2);
+        assert_eq!(
+            exact_depot.parked_bytes(),
+            0,
+            "non-power-of-two byte buffer must not park in a smaller class"
+        );
+        let tight_4k_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(REGION_MIN));
+        {
+            let leased =
+                PooledBytes::try_take(&exact_depot, REGION_MIN, "exact_4k", &tight_4k_pool)
+                    .expect("exact 4 KiB lease must fit in 4 KiB pool");
+            assert_eq!(leased.capacity(), REGION_MIN);
+            assert_eq!(tight_4k_pool.reserved(), REGION_MIN);
+        }
+        assert_eq!(tight_4k_pool.reserved(), 0);
+
+        // 5. Replacement growth pre-admits simultaneous old + new overlap peak
+        // (4 KiB + 8 KiB = 12 KiB) and reconciles back down to 8 KiB after parking old.
+        let no_overlap_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024));
+        {
+            let mut pb =
+                PooledBytes::try_take(&exact_depot, REGION_MIN, "overlap_oom", &no_overlap_pool)
+                    .expect("initial 4 KiB fits in 8 KiB pool");
+            pb.try_extend_from_slice(&[0x11; REGION_MIN])
+                .expect("fill 4 KiB");
+            let err = pb
+                .try_extend_from_slice(&[0x22])
+                .expect_err("4 KiB + 8 KiB overlap (12 KiB) must fail in 8 KiB pool");
+            assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+            assert_eq!(no_overlap_pool.reserved(), REGION_MIN);
+        }
+        assert_eq!(no_overlap_pool.reserved(), 0);
+
+        let overlap_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(12 * 1024));
+        {
+            let mut pb =
+                PooledBytes::try_take(&exact_depot, REGION_MIN, "overlap_ok", &overlap_pool)
+                    .expect("initial 4 KiB fits in 12 KiB pool");
+            pb.try_extend_from_slice(&[0x11; REGION_MIN])
+                .expect("fill 4 KiB");
+            pb.try_extend_from_slice(&[0x22])
+                .expect("4 KiB + 8 KiB overlap fits in 12 KiB pool");
+            assert_eq!(pb.capacity(), 8 * 1024);
+            assert_eq!(
+                overlap_pool.reserved(),
+                8 * 1024,
+                "reservation must reconcile down to new_cap after old buffer is parked"
+            );
+        }
+        assert_eq!(overlap_pool.reserved(), 0);
+    }
 
     /// Verifies [`estimate_flat_tag_table_bytes`] matches
     /// `FlatTagTable::<u32>::with_capacity(n).allocation_size()` across boundary

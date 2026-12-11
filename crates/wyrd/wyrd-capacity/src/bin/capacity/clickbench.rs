@@ -234,6 +234,17 @@ struct SavedClickBenchState {
     api_key: String,
 }
 
+/// Portable server process resident-memory snapshot (in bytes) recorded for a
+/// single ClickBench query or whole benchmark run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryRssMetrics {
+    /// Server process current resident set size in bytes at query completion.
+    pub current_rss_bytes: Option<u64>,
+    /// Server process peak resident set size (high-water mark) in bytes
+    /// observed through query completion.
+    pub peak_rss_bytes: Option<u64>,
+}
+
 /// Execution timings and status for one ClickBench query.
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryTiming {
@@ -247,6 +258,10 @@ pub struct QueryTiming {
     pub rows: Option<usize>,
     /// First error encountered for this query, if any.
     pub error: Option<String>,
+    /// Server process resident memory and peak high-water mark observed for
+    /// this query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss: Option<QueryRssMetrics>,
     /// Canonicalized result cells (`rows x cols`) for every measured run, kept
     /// only when `--verify` is set so warm-run value corruption cannot escape.
     #[serde(skip)]
@@ -331,6 +346,14 @@ pub struct WyrdMetadata {
     pub profile_mode: Option<String>,
     /// Notes and artifact paths from CPU/heap profiling.
     pub profile_notes: Vec<String>,
+    /// Server process current resident set size in bytes at end of query phase.
+    pub server_current_rss_bytes: Option<u64>,
+    /// Server process peak resident set size (high-water mark) in bytes across
+    /// the query phase.
+    pub server_peak_rss_bytes: Option<u64>,
+    /// Per-query server resident memory snapshots aligned with the 43-entry
+    /// `result` matrix.
+    pub query_rss: Vec<Option<QueryRssMetrics>>,
     /// Per-query error messages, if any queries failed.
     pub failures: Vec<String>,
 }
@@ -585,6 +608,10 @@ impl ClickBenchRunner {
             self.config.profile,
             self.config.diagnostics.is_enabled(),
         );
+        // Keep load-phase server free of query work-diagnostics logging so
+        // pre-restart load probes never pollute `server.log` for the query
+        // phase's `work_diagnostics.json`.
+        let load_server_env = clickbench_server_env(self.config.tuned, None, false);
 
         let (parquet_files, server, load) = if let Some(state_dir) = &self.config.reuse_state {
             let mut state = read_saved_state(state_dir)?;
@@ -642,13 +669,13 @@ impl ClickBenchRunner {
                 fs::create_dir_all(&storage_dir).map_err(|error| {
                     format!("create state storage {}: {error}", storage_dir.display())
                 })?;
-                LocalServer::start_with_storage(&binary, storage_dir, &["bench"], &server_env)
+                LocalServer::start_with_storage(&binary, storage_dir, &["bench"], &load_server_env)
                     .await
                     .map_err(|error| {
                         format!("start wyrd-server with persistent storage: {error}")
                     })?
             } else {
-                LocalServer::start(&binary, &["bench"], &server_env)
+                LocalServer::start(&binary, &["bench"], &load_server_env)
                     .await
                     .map_err(|error| format!("start wyrd-server: {error}"))?
             };
@@ -713,11 +740,17 @@ impl ClickBenchRunner {
         let bifrost = Bifrost::query_only(&client);
 
         let profiles_dir = out_dir.join("profiles");
-        let (timings, profile_note, work_collector) = self
+        let (mut timings, profile_note, mut work_collector) = self
             .execute_queries(&server, &bifrost, &profiles_dir)
             .await?;
 
-        let verified_rows = count_hits_rows(&bifrost).await?;
+        let verified_rows = if let Some(collector) = work_collector.as_mut() {
+            let probe_ctx = generate_trace_context();
+            collector.register_ignored_trace_id(probe_ctx.trace_id.clone());
+            with_caller_trace(Some(probe_ctx), count_hits_rows(&bifrost)).await?
+        } else {
+            count_hits_rows(&bifrost).await?
+        };
         if verified_rows != load.rows_loaded {
             let _ = server
                 .stop(&out_dir.join("server-count-mismatch.log"))
@@ -744,6 +777,7 @@ impl ClickBenchRunner {
                 );
             }
             let report = collector.finalize();
+            merge_work_diagnostics_rss(&mut timings, &report);
             let path = write_work_diagnostics_json(&profiles_dir, &report)?;
             (Some(report), Some(path))
         } else {
@@ -1166,6 +1200,7 @@ impl ClickBenchRunner {
         let mut heap_profiler = HeapProfiler::start(heap_url, heap_enabled, profiles_dir).await;
 
         let mut timings = Vec::with_capacity(selected.len());
+        let mut running_peak_rss_bytes: Option<u64> = None;
         let mut work_collector = self
             .config
             .work_diagnostics_enabled()
@@ -1179,6 +1214,7 @@ impl ClickBenchRunner {
             let mut expected_rows: Option<usize> = None;
             let mut first_error: Option<String> = None;
             let mut sample_col_names: Option<Vec<String>> = None;
+            let query_mem_sampler = server.memory_peak();
 
             for run_idx in 0..self.config.runs {
                 let request = BifrostQueryRequest {
@@ -1238,9 +1274,10 @@ impl ClickBenchRunner {
                     }
                     Err(error) => {
                         if let Some(collector) = work_collector.as_mut() {
-                            collector.register_not_applicable(
+                            collector.register_not_applicable_with_trace(
                                 query_id,
                                 run_idx,
+                                trace_ctx.map(|ctx| ctx.trace_id),
                                 format!("query failed: {error}"),
                             );
                         }
@@ -1272,12 +1309,30 @@ impl ClickBenchRunner {
                     .map_or_else(String::new, |e| format!(" ERROR: {e}"))
             );
 
+            let sampled_peak = query_mem_sampler
+                .and_then(|sampler| sampler.finish().ok())
+                .map(|readings| readings.peak);
+            let sampled_current = server.resident_memory();
+            for candidate in [sampled_peak, sampled_current].into_iter().flatten() {
+                running_peak_rss_bytes =
+                    Some(running_peak_rss_bytes.map_or(candidate, |prev| prev.max(candidate)));
+            }
+            let query_rss = if sampled_current.is_some() || running_peak_rss_bytes.is_some() {
+                Some(QueryRssMetrics {
+                    current_rss_bytes: sampled_current,
+                    peak_rss_bytes: running_peak_rss_bytes,
+                })
+            } else {
+                None
+            };
+
             timings.push(QueryTiming {
                 query_id,
                 sql,
                 run_secs,
                 rows: expected_rows,
                 error: first_error,
+                rss: query_rss,
                 run_rows,
                 sample_col_names,
             });
@@ -3380,12 +3435,63 @@ fn to_gib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
+/// Merges server-reported portable `current_rss_bytes` and `peak_rss_bytes`
+/// from settled [`WorkDiagnosticsReport`] records into each matching
+/// [`QueryTiming`], keeping the monotonic maximum for `peak_rss_bytes`.
+fn merge_work_diagnostics_rss(timings: &mut [QueryTiming], report: &WorkDiagnosticsReport) {
+    let mut running_peak: Option<u64> = None;
+    for timing in timings {
+        let mut diag_current: Option<u64> = None;
+        let mut diag_peak: Option<u64> = None;
+        for rep in report
+            .repetitions
+            .iter()
+            .filter(|r| r.query_id == timing.query_id)
+        {
+            if let Some(curr) = rep.counts.current_rss_bytes {
+                diag_current = Some(curr);
+            }
+            if let Some(peak) = rep.counts.peak_rss_bytes {
+                diag_peak = Some(diag_peak.map_or(peak, |prev| prev.max(peak)));
+            }
+        }
+        if diag_current.is_some() || diag_peak.is_some() || running_peak.is_some() {
+            let entry = timing.rss.get_or_insert_with(QueryRssMetrics::default);
+            if diag_current.is_some() {
+                entry.current_rss_bytes = diag_current;
+            }
+            for candidate in [entry.peak_rss_bytes, entry.current_rss_bytes, diag_peak]
+                .into_iter()
+                .flatten()
+            {
+                running_peak = Some(running_peak.map_or(candidate, |prev| prev.max(candidate)));
+            }
+            entry.peak_rss_bytes = running_peak;
+        }
+    }
+}
+
 /// Builds the ClickBench-compatible JSON result document.
 fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
     let mut matrix: Vec<Vec<Option<f64>>> = vec![vec![None; ctx.config.runs]; TOTAL_QUERIES];
+    let mut query_rss: Vec<Option<QueryRssMetrics>> = vec![None; TOTAL_QUERIES];
+    let mut server_current_rss_bytes: Option<u64> = None;
+    let mut server_peak_rss_bytes: Option<u64> = None;
     for timing in ctx.timings {
         if timing.query_id < TOTAL_QUERIES {
             matrix[timing.query_id].clone_from(&timing.run_secs);
+            query_rss[timing.query_id] = timing.rss;
+        }
+        if let Some(rss) = timing.rss {
+            if let Some(curr) = rss.current_rss_bytes {
+                server_current_rss_bytes = Some(curr);
+                server_peak_rss_bytes =
+                    Some(server_peak_rss_bytes.map_or(curr, |prev| prev.max(curr)));
+            }
+            if let Some(peak) = rss.peak_rss_bytes {
+                server_peak_rss_bytes =
+                    Some(server_peak_rss_bytes.map_or(peak, |prev| prev.max(peak)));
+            }
         }
     }
 
@@ -3440,6 +3546,9 @@ fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
             tuned: ctx.config.tuned,
             profile_mode: ctx.config.profile.map(|m| format!("{m:?}").to_lowercase()),
             profile_notes: ctx.profile_note.notes.clone(),
+            server_current_rss_bytes,
+            server_peak_rss_bytes,
+            query_rss,
             failures: ctx.failures.to_vec(),
         },
     }

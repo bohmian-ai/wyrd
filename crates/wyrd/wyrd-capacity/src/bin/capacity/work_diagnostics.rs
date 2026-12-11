@@ -104,8 +104,17 @@ pub const INGEST_NS_KEY: &str = "ingest_ns";
 /// Pinned per-stage timing name for merge nanoseconds.
 pub const MERGE_NS_KEY: &str = "merge_ns";
 
-/// All 21 pinned work-diagnostic, substrate counter, and per-stage timing keys.
-const ALL_WORK_COUNTER_KEYS: [&str; 21] = [
+/// Pinned process-memory diagnostic name for current server RSS in bytes at
+/// query settlement.
+pub const CURRENT_RSS_BYTES_KEY: &str = "current_rss_bytes";
+
+/// Pinned process-memory diagnostic name for server peak RSS (high-water mark)
+/// in bytes at query settlement.
+pub const PEAK_RSS_BYTES_KEY: &str = "peak_rss_bytes";
+
+/// All 23 pinned work-diagnostic, substrate counter, per-stage timing, and
+/// process-memory keys.
+const ALL_WORK_COUNTER_KEYS: [&str; 23] = [
     PREPARED_TILES_CONSUMED_KEY,
     GENERIC_DECODE_SPANS_KEY,
     CODE_DOMAIN_ROWS_KEY,
@@ -127,6 +136,8 @@ const ALL_WORK_COUNTER_KEYS: [&str; 21] = [
     DECODE_NS_KEY,
     INGEST_NS_KEY,
     MERGE_NS_KEY,
+    CURRENT_RSS_BYTES_KEY,
+    PEAK_RSS_BYTES_KEY,
 ];
 
 /// Bitmask flag for explicit observation of [`SCANS_BUILT_KEY`].
@@ -248,6 +259,13 @@ pub struct WorkCounts {
     /// Nanoseconds spent merging partial operator states.
     #[serde(default)]
     pub merge_ns: u64,
+    /// Server process current resident set size in bytes at query settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_rss_bytes: Option<u64>,
+    /// Server process peak resident set size (high-water mark) in bytes at
+    /// query settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_bytes: Option<u64>,
     /// Additional phase-specific work counters folded from the settled profile.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, u64>,
@@ -375,8 +393,15 @@ enum RegisteredRepetition {
     },
     /// Repetition for which diagnostics are explicitly not applicable.
     NotApplicable {
+        /// Zero-based ClickBench query index (`0..=42`).
         query_id: usize,
+        /// Zero-based repetition index (`0` = cold, `1..` = hot).
         run_idx: usize,
+        /// Optional outbound `trace_id` sent on a failed query attempt so any
+        /// settled server profile for that attempt is accounted for rather than
+        /// reported as unmatched.
+        trace_id: Option<String>,
+        /// Human-readable reason why diagnostics are not applicable.
         reason: String,
     },
 }
@@ -471,8 +496,13 @@ impl SettledState {
 /// `QueryProfile` / `bifrost.oracle.stream` log records strictly by `trace_id`.
 #[derive(Debug, Default)]
 pub struct WorkDiagnosticsCollector {
+    /// Registered ClickBench repetition expectations in registration order.
     repetitions: Vec<RegisteredRepetition>,
+    /// Settled server profile states indexed by lowercase W3C `trace_id`.
     settled_by_trace_id: BTreeMap<String, SettledState>,
+    /// Lowercase W3C `trace_id`s of non-benchmark harness probes (such as
+    /// post-query row verification) excluded from `unmatched_profile_records`.
+    ignored_trace_ids: HashSet<String>,
 }
 
 impl WorkDiagnosticsCollector {
@@ -487,22 +517,50 @@ impl WorkDiagnosticsCollector {
         self.repetitions.push(RegisteredRepetition::Tagged {
             query_id,
             run_idx,
-            trace_id: trace_id.to_ascii_lowercase(),
+            trace_id: trace_id.trim().to_ascii_lowercase(),
         });
     }
 
     /// Registers a repetition for which work diagnostics are not applicable.
+    #[cfg(test)]
     pub fn register_not_applicable(
         &mut self,
         query_id: usize,
         run_idx: usize,
         reason: impl Into<String>,
     ) {
+        self.register_not_applicable_with_trace(query_id, run_idx, None, reason);
+    }
+
+    /// Registers a repetition for which work diagnostics are not applicable,
+    /// retaining any outbound `trace_id` sent to the server so a settled
+    /// profile from a failed attempt is accounted for rather than reported as
+    /// unmatched.
+    pub fn register_not_applicable_with_trace(
+        &mut self,
+        query_id: usize,
+        run_idx: usize,
+        trace_id: Option<String>,
+        reason: impl Into<String>,
+    ) {
         self.repetitions.push(RegisteredRepetition::NotApplicable {
             query_id,
             run_idx,
+            trace_id: trace_id
+                .map(|id| id.trim().to_ascii_lowercase())
+                .filter(|id| !id.is_empty()),
             reason: reason.into(),
         });
+    }
+
+    /// Registers a non-benchmark probe `trace_id` (such as post-query row
+    /// verification) so its settled server profile is explicitly accounted for
+    /// and never counted in [`WorkDiagnosticsReport::unmatched_profile_records`].
+    pub fn register_ignored_trace_id(&mut self, trace_id: String) {
+        let normalized = trace_id.trim().to_ascii_lowercase();
+        if !normalized.is_empty() {
+            self.ignored_trace_ids.insert(normalized);
+        }
     }
 
     /// Ingests one parsed [`SettledProfileRecord`], keyed strictly by
@@ -565,8 +623,12 @@ impl WorkDiagnosticsCollector {
                 RegisteredRepetition::NotApplicable {
                     query_id,
                     run_idx,
+                    trace_id,
                     reason,
                 } => {
+                    if let Some(id) = trace_id.as_deref() {
+                        matched_trace_ids.insert(id);
+                    }
                     repetitions.push(RepetitionWorkEvidence {
                         query_id: *query_id,
                         run_idx: *run_idx,
@@ -656,7 +718,10 @@ impl WorkDiagnosticsCollector {
         let unmatched_profile_records = self
             .settled_by_trace_id
             .keys()
-            .filter(|trace_id| !matched_trace_ids.contains(trace_id.as_str()))
+            .filter(|trace_id| {
+                !matched_trace_ids.contains(trace_id.as_str())
+                    && !self.ignored_trace_ids.contains(trace_id.as_str())
+            })
             .count();
 
         WorkDiagnosticsReport {
@@ -981,6 +1046,16 @@ fn merge_work_counts(
         BIT_MERGE_NS,
         conflict,
     );
+    if target.current_rss_bytes.is_none() {
+        target.current_rss_bytes = incoming.current_rss_bytes;
+    }
+    if let Some(incoming_peak) = incoming.peak_rss_bytes {
+        target.peak_rss_bytes = Some(
+            target
+                .peak_rss_bytes
+                .map_or(incoming_peak, |prev| prev.max(incoming_peak)),
+        );
+    }
     for (key, value) in incoming.extra {
         match target.extra.get(&key) {
             None => {
@@ -1217,16 +1292,61 @@ fn lookup_json_bool(
     })
 }
 
+/// Strips ANSI CSI escape sequences (such as `\x1b[32m` / `\x1b[0m`) from a
+/// log line so key/value extraction and `trace_id` correlation remain exact
+/// even when tracing output was formatted with terminal color enabled.
+fn strip_ansi_codes(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.as_bytes().contains(&0x1b) {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Parses a plain `tracing_subscriber::fmt` key-value log line into a
 /// [`SettledProfileRecord`].
 fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
+    let cleaned = strip_ansi_codes(line);
+    let line = cleaned.as_ref();
     if !is_oracle_profile_marker(line) {
         return None;
     }
 
     let kvs = extract_key_values(line);
+    let has_explicit_event_marker = line.contains("Oracle query work diagnostics")
+        || line.contains("Oracle query profile")
+        || line.contains("oracle_query_profile");
+    let has_diagnostic_kv = kvs.iter().any(|(k, _)| {
+        *k == "evidence_status"
+            || *k == "profile"
+            || ALL_WORK_COUNTER_KEYS
+                .iter()
+                .any(|key| *k == *key || k.rsplit_once('.').is_some_and(|(_, s)| s == *key))
+    });
+    if !has_explicit_event_marker && !has_diagnostic_kv {
+        return None;
+    }
+
     let trace_id = kvs
         .iter()
+        .rev()
         .find_map(|(k, v)| (*k == "trace_id" && !v.is_empty()).then_some(*v))?
         .to_ascii_lowercase();
 
@@ -1259,7 +1379,9 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
             | SCAN_SCHEDULE_NS_KEY
             | DECODE_NS_KEY
             | INGEST_NS_KEY
-            | MERGE_NS_KEY => {
+            | MERGE_NS_KEY
+            | CURRENT_RSS_BYTES_KEY
+            | PEAK_RSS_BYTES_KEY => {
                 if let Some(parsed) = parse_u64_or_ns(value) {
                     set_named_counter(key, parsed, &mut counts, &mut substrate_present);
                 }
@@ -1357,6 +1479,8 @@ fn set_named_counter(key: &str, value: u64, counts: &mut WorkCounts, substrate_p
             counts.merge_ns = value;
             *substrate_present |= BIT_MERGE_NS;
         }
+        CURRENT_RSS_BYTES_KEY => counts.current_rss_bytes = Some(value),
+        PEAK_RSS_BYTES_KEY => counts.peak_rss_bytes = Some(value),
         _ => {}
     }
 }
@@ -1495,6 +1619,16 @@ fn apply_named_counter(
         MERGE_NS_KEY => {
             counts.merge_ns = counts.merge_ns.saturating_add(parsed);
             *substrate_present |= BIT_MERGE_NS;
+        }
+        CURRENT_RSS_BYTES_KEY => {
+            counts.current_rss_bytes = Some(parsed);
+        }
+        PEAK_RSS_BYTES_KEY => {
+            counts.peak_rss_bytes = Some(
+                counts
+                    .peak_rss_bytes
+                    .map_or(parsed, |prev| prev.max(parsed)),
+            );
         }
         _ => {}
     }

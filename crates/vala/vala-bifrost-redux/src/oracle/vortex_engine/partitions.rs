@@ -359,6 +359,10 @@ pub(crate) struct MergeScatterMetricsSnapshot {
     pub(crate) merge_string_bytes_hashed: u64,
     /// Total logical source-hash scratch bytes staged during Pass 1 of flat-slab scatter.
     pub(crate) source_hash_scratch_bytes: u64,
+    /// Total calls to [`super::german_str::StrStore::eq`].
+    pub(crate) str_store_eq_calls: u64,
+    /// Total bytes copied into [`super::german_str::StrArena`].
+    pub(crate) string_arena_bytes_copied: u64,
     /// Total input records visited during Pass 1 (histogram) of flat-slab scatter.
     pub(crate) scatter_histogram_record_visits: u64,
     /// Total input records visited during Pass 2 (copy/SWWC) of flat-slab scatter.
@@ -374,6 +378,12 @@ struct MergeScatterCounters {
     /// String bytes rehashed during merge scatter or merge-table probing/rehashing.
     #[cfg(test)]
     merge_string_bytes_hashed: AtomicU64,
+    /// Calls to [`super::german_str::StrStore::eq`].
+    #[cfg(test)]
+    str_store_eq_calls: AtomicU64,
+    /// Bytes copied into [`super::german_str::StrArena`].
+    #[cfg(test)]
+    string_arena_bytes_copied: AtomicU64,
     /// Logical source-hash scratch bytes staged during Pass 1 of flat-slab scatter.
     source_hash_scratch_bytes: AtomicU64,
     /// Input records visited during Pass 1 (histogram) of flat-slab scatter.
@@ -392,6 +402,10 @@ impl MergeScatterCounters {
         Self {
             #[cfg(test)]
             merge_string_bytes_hashed: AtomicU64::new(0),
+            #[cfg(test)]
+            str_store_eq_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            string_arena_bytes_copied: AtomicU64::new(0),
             source_hash_scratch_bytes: AtomicU64::new(0),
             scatter_histogram_record_visits: AtomicU64::new(0),
             scatter_copy_record_visits: AtomicU64::new(0),
@@ -409,6 +423,12 @@ static MERGE_SCATTER_COUNTERS: MergeScatterCounters = MergeScatterCounters::new(
 pub(crate) fn reset_merge_scatter_metrics() {
     MERGE_SCATTER_COUNTERS
         .merge_string_bytes_hashed
+        .store(0, Ordering::Relaxed);
+    MERGE_SCATTER_COUNTERS
+        .str_store_eq_calls
+        .store(0, Ordering::Relaxed);
+    MERGE_SCATTER_COUNTERS
+        .string_arena_bytes_copied
         .store(0, Ordering::Relaxed);
     MERGE_SCATTER_COUNTERS
         .source_hash_scratch_bytes
@@ -438,6 +458,12 @@ pub(crate) fn merge_scatter_metrics_snapshot() -> MergeScatterMetricsSnapshot {
         source_hash_scratch_bytes: MERGE_SCATTER_COUNTERS
             .source_hash_scratch_bytes
             .load(Ordering::Relaxed),
+        str_store_eq_calls: MERGE_SCATTER_COUNTERS
+            .str_store_eq_calls
+            .load(Ordering::Relaxed),
+        string_arena_bytes_copied: MERGE_SCATTER_COUNTERS
+            .string_arena_bytes_copied
+            .load(Ordering::Relaxed),
         scatter_histogram_record_visits: MERGE_SCATTER_COUNTERS
             .scatter_histogram_record_visits
             .load(Ordering::Relaxed),
@@ -460,6 +486,26 @@ pub(crate) fn record_merge_string_bytes_hashed(bytes: usize) {
     if bytes > 0 {
         MERGE_SCATTER_COUNTERS
             .merge_string_bytes_hashed
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+/// Records one call to [`super::german_str::StrStore::eq`].
+#[cfg(test)]
+#[inline]
+pub(crate) fn record_str_store_eq_call() {
+    MERGE_SCATTER_COUNTERS
+        .str_store_eq_calls
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records bytes copied into [`super::german_str::StrArena`].
+#[cfg(test)]
+#[inline]
+pub(crate) fn record_string_arena_bytes_copied(bytes: usize) {
+    if bytes > 0 {
+        MERGE_SCATTER_COUNTERS
+            .string_arena_bytes_copied
             .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 }

@@ -463,9 +463,15 @@ fn resolve_dict_values_slice(
     values: &VortexArrayRef,
     ctx: &mut ExecutionCtx,
     cancel: Option<&CancellationToken>,
+    allow_fingerprint_only: bool,
 ) -> DataFusionResult<Option<DictValuesSlice>> {
     if let Some(retained) = extract_retained_flat_dict(values) {
         Ok(Some(DictValuesSlice::Flat(retained)))
+    } else if allow_fingerprint_only
+        && let Some(fp_entry) =
+            crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(values, ctx)?
+    {
+        Ok(Some(DictValuesSlice::FrontCodedFingerprints(fp_entry)))
     } else if let Some(vbv) = values.as_opt::<VarBinView>() {
         let vbv_owned = vbv.into_owned();
         let validity = vbv_owned
@@ -694,8 +700,14 @@ fn consume_dict_scan_batch_inner(
                             }
                             true
                         } else {
-                            let dict_slice =
-                                resolve_dict_values_slice(&values, scan_ctx.ctx, scan_ctx.cancel)?;
+                            let allow_fingerprint_only =
+                                matches!(scan_ctx.target, DictBatchTarget::Compact(_));
+                            let dict_slice = resolve_dict_values_slice(
+                                &values,
+                                scan_ctx.ctx,
+                                scan_ctx.cancel,
+                                allow_fingerprint_only,
+                            )?;
                             if let Some(dict_slice) = dict_slice {
                                 let same_identity =
                                     scan_ctx.dict_state.bound.as_ref().is_some_and(|b| {
@@ -800,6 +812,14 @@ fn consume_dict_scan_batch_inner(
                                     diag.code_domain_rows.add(rows);
                                 }
                                 continue;
+                            }
+                            if scan_ctx.dict_state.bound.as_ref().is_some_and(|b| {
+                                matches!(b.dict_slice, DictValuesSlice::FrontCodedFingerprints(_))
+                            }) {
+                                return Err(DataFusionError::Internal(
+                                    "front-coded fingerprint dictionary requires u8/u16/u32 prepared code counting"
+                                        .to_owned(),
+                                ));
                             }
                         }
                     }
@@ -1121,7 +1141,7 @@ mod tests {
             VarBinViewArray::from_iter_str((0..64).map(|i| format!("k{i:02}"))).into_array();
         let next_vals =
             VarBinViewArray::from_iter_str((0..100).map(|i| format!("m{i:02}"))).into_array();
-        let next_owned_bytes = super::resolve_dict_values_slice(&next_vals, &mut ctx, None)
+        let next_owned_bytes = super::resolve_dict_values_slice(&next_vals, &mut ctx, None, false)
             .expect("resolve next")
             .expect("some dict slice")
             .owned_heap_bytes();
@@ -1296,10 +1316,11 @@ mod tests {
         //     elements = `+16` bytes) on the EXACT SAME bound dictionary
         //     (`fast_same_dict == true`, so 0 dictionary header growth and 0
         //     `cnt` growth).
-        let small_owned_bytes = super::resolve_dict_values_slice(&small_vals, &mut ctx, None)
-            .expect("resolve small")
-            .expect("some small slice")
-            .owned_heap_bytes();
+        let small_owned_bytes =
+            super::resolve_dict_values_slice(&small_vals, &mut ctx, None, false)
+                .expect("resolve small")
+                .expect("some small slice")
+                .owned_heap_bytes();
         let base_touched_4_budget = scratch_bytes
             .saturating_add(small_owned_bytes)
             .saturating_add(64 * size_of::<u32>())
@@ -1648,7 +1669,7 @@ mod tests {
         .into_array();
 
         // First resolve builds and admits FlatDict into ImmutableFileCache (1 build).
-        let first = super::resolve_dict_values_slice(&compressed, &mut ctx, None)
+        let first = super::resolve_dict_values_slice(&compressed, &mut ctx, None, false)
             .expect("first resolve")
             .expect("string dictionary resolves");
         assert!(
@@ -1659,7 +1680,7 @@ mod tests {
 
         // Second resolve on the same compressed values hits ImmutableFileCache
         // with zero additional FlatDict builds and identical slice identity.
-        let second = super::resolve_dict_values_slice(&compressed, &mut ctx, None)
+        let second = super::resolve_dict_values_slice(&compressed, &mut ctx, None, false)
             .expect("second resolve")
             .expect("string dictionary resolves on warm hit");
         let hot_stats = file_cache.dict_hot_path_stats();

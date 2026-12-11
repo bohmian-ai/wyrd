@@ -15,7 +15,6 @@
 //! - Merges cross-file groups by 64-bit hash plus exact byte equality via
 //!   [`GroupKeyTable`], never treating slice-local codes as global identities.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 #[cfg(test)]
@@ -211,9 +210,9 @@ impl DictGroupAggKind {
 }
 
 /// Pinned dictionary value storage for one Vortex `Dict` slice, supporting
-/// both zero-copy [`RetainedFlatDict`] (all-valid) and nullable
-/// [`VarBinViewArray`] dictionaries (when the dictionary itself carries a
-/// `NULL` entry).
+/// zero-copy [`RetainedFlatDict`] (all-valid), nullable [`VarBinViewArray`]
+/// dictionaries, and 16-byte-per-code front-coded fingerprint tables
+/// ([`crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry`]).
 #[derive(Clone)]
 pub(crate) enum DictValuesSlice {
     /// Zero-copy all-valid [`RetainedFlatDict`] (supports O(1) sorted code
@@ -227,6 +226,11 @@ pub(crate) enum DictValuesSlice {
         /// Per-code validity mask (`false` entries denote SQL `NULL`).
         validity: Mask,
     },
+    /// Governed 16-byte-per-code front-coded fingerprint table retaining the
+    /// raw encoded source handle and its [`MemoryReservation`] for deferred
+    /// single-block exact-byte resolution without expanding full string
+    /// payloads or allocating dummy `VarBinView` views.
+    FrontCodedFingerprints(Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>),
 }
 
 impl DictValuesSlice {
@@ -237,17 +241,19 @@ impl DictValuesSlice {
         match self {
             Self::Flat(retained) => retained.flat().len(),
             Self::VarBinView { values, .. } => values.len(),
+            Self::FrontCodedFingerprints(entry) => entry.table.len(),
         }
     }
 
     /// Returns the heap bytes owned by a decoded non-`FlatDict`
     /// [`Self::VarBinView`] dictionary (`0` for shared file-cache
-    /// [`Self::Flat`] dictionaries).
+    /// [`Self::Flat`] dictionaries and [`Self::FrontCodedFingerprints`]
+    /// entries, which retain their own governed `MemoryReservation`).
     #[inline]
     #[must_use]
     pub(crate) fn owned_heap_bytes(&self) -> usize {
         match self {
-            Self::Flat(_) => 0,
+            Self::Flat(_) | Self::FrontCodedFingerprints(_) => 0,
             Self::VarBinView { values, validity } => {
                 let data_bytes: usize = values
                     .data_buffers()
@@ -273,7 +279,7 @@ impl DictValuesSlice {
     pub(crate) fn is_sorted(&self) -> bool {
         match self {
             Self::Flat(retained) => retained.flat().is_sorted,
-            Self::VarBinView { .. } => false,
+            Self::VarBinView { .. } | Self::FrontCodedFingerprints(_) => false,
         }
     }
 
@@ -289,7 +295,7 @@ impl DictValuesSlice {
     pub(crate) fn entry_hashes(&self) -> Option<&[u64]> {
         match self {
             Self::Flat(retained) if !retained.has_nulls() => retained.entry_hashes(),
-            Self::Flat(_) | Self::VarBinView { .. } => None,
+            Self::Flat(_) | Self::VarBinView { .. } | Self::FrontCodedFingerprints(_) => None,
         }
     }
 
@@ -305,6 +311,9 @@ impl DictValuesSlice {
                 (0, std::ptr::from_ref(f) as usize, f.len())
             }
             Self::VarBinView { values, .. } => (1, values.views().as_ptr() as usize, values.len()),
+            Self::FrontCodedFingerprints(entry) => {
+                (2, Arc::as_ptr(entry) as usize, entry.table.len())
+            }
         }
     }
 
@@ -312,8 +321,8 @@ impl DictValuesSlice {
     /// entry, `Ok(false)` when it refers to a SQL `NULL` entry, or `Err` if
     /// `code` is out of bounds.
     ///
-    /// Checks only the validity bitmap for nullable `VarBinView` dictionaries
-    /// without reading or copying string bytes.
+    /// Checks only the validity bitmap for nullable `VarBinView` and
+    /// fingerprint dictionaries without reading or copying string bytes.
     ///
     /// # Errors
     ///
@@ -340,11 +349,21 @@ impl DictValuesSlice {
                 }
                 Ok(validity.value(idx))
             }
+            Self::FrontCodedFingerprints(entry) => {
+                let len = entry.table.len();
+                if idx >= len {
+                    return Err(DataFusionError::Internal(format!(
+                        "dictionary code {code} out of bounds for dict_len={len}"
+                    )));
+                }
+                Ok(entry.table.is_valid(code))
+            }
         }
     }
 
-    /// Prefetches the metadata offset/view entry for `code` into L1 cache to
-    /// hide dictionary lookup latency during software-pipelined loops.
+    /// Prefetches the metadata offset/view/fingerprint entry for `code` into
+    /// L1 cache to hide dictionary lookup latency during software-pipelined
+    /// loops.
     #[inline]
     pub(crate) fn prefetch_code(&self, code: u32) {
         let idx = code as usize;
@@ -361,19 +380,26 @@ impl DictValuesSlice {
                     prefetch_slice_element(views, idx);
                 }
             }
+            Self::FrontCodedFingerprints(entry) => {
+                let fps = entry.table.fingerprints();
+                if idx < fps.len() {
+                    prefetch_slice_element(fps, idx);
+                }
+            }
         }
     }
 
     /// Returns `Ok(Some(bytes))` for a valid entry at `code`, `Ok(None)` when
     /// `code` refers to a `NULL` dictionary entry, or `Err` if `code` is out
-    /// of bounds.
+    /// of bounds or requires scratch-based front-coded resolution.
     ///
     /// Borrows zero-copy bytes for both [`Self::Flat`] and [`Self::VarBinView`]
     /// without allocating or copying string payloads.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Internal`] if `code` is out of bounds.
+    /// Returns [`DataFusionError::Internal`] if `code` is out of bounds or
+    /// called on [`Self::FrontCodedFingerprints`].
     #[inline]
     pub(crate) fn get_opt_bytes(&self, code: u32) -> DataFusionResult<Option<&[u8]>> {
         match self {
@@ -405,6 +431,9 @@ impl DictValuesSlice {
                     crate::oracle::vortex_engine::german_str::varbinview_bytes_at(values, idx),
                 ))
             }
+            Self::FrontCodedFingerprints(_) => Err(DataFusionError::Internal(
+                "front-coded fingerprint dictionary requires scratch-based byte resolution".into(),
+            )),
         }
     }
 
@@ -414,7 +443,8 @@ impl DictValuesSlice {
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Internal`] if `code` is out of bounds.
+    /// Returns [`DataFusionError::Internal`] if `code` is out of bounds or
+    /// called on [`Self::FrontCodedFingerprints`].
     #[inline]
     pub(crate) fn byte_len(&self, code: u32) -> DataFusionResult<Option<u64>> {
         match self {
@@ -444,6 +474,10 @@ impl DictValuesSlice {
                 }
                 Ok(Some(u64::from(values.views()[idx].len())))
             }
+            Self::FrontCodedFingerprints(_) => Err(DataFusionError::Internal(
+                "front-coded fingerprint dictionary does not support byte_len without decoding"
+                    .into(),
+            )),
         }
     }
 
@@ -1696,7 +1730,7 @@ impl DerivedDictKeyCache {
 
         let check_tail_newline = match dict_slice {
             DictValuesSlice::Flat(retained) => retained.flat().bytes.contains(&b'\n'),
-            DictValuesSlice::VarBinView { .. } => true,
+            DictValuesSlice::VarBinView { .. } | DictValuesSlice::FrontCodedFingerprints(_) => true,
         };
         let is_sorted = dict_slice.is_sorted();
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
@@ -3864,6 +3898,7 @@ impl DictGroupAccumulator {
                     .iter()
                     .map(vortex::array::buffer::BufferHandle::len)
                     .sum(),
+                DictValuesSlice::FrontCodedFingerprints(_) => return Ok(false),
             };
             let max_safe = (i32::MAX as usize) / 8;
             if total_data_bytes > max_safe {
@@ -6472,20 +6507,28 @@ pub(crate) struct CompactWorkerRegistry {
 }
 
 impl CompactWorkerRegistry {
-    /// Resolves `(dict_slot, code)` to its exact byte slice with zero heap
-    /// allocation, borrowing directly from the pinned dictionary slice or
-    /// `fallback_acc`'s string arena (using caller-supplied `inline_buf` for
-    /// inline `<= 12`-byte fallback keys).
+    /// Resolves `(dict_slot, code)` to its exact byte slice, borrowing directly
+    /// from a pinned `Flat` / `VarBinView` dictionary or `fallback_acc` string
+    /// arena (using `inline_buf` for `<= 12`-byte inline keys), or decoding
+    /// ONLY the enclosing `<= 32`-entry restart block into reusable governed
+    /// `block_buf` for [`DictValuesSlice::FrontCodedFingerprints`].
+    ///
+    /// Calls `admit_scratch(needed_len)` BEFORE growing `block_buf`.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Internal`] if a dictionary code or fallback
-    /// group index is out of bounds or unexpectedly `NULL`.
-    pub(crate) fn resolve_bytes<'a>(
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `admit_scratch`
+    /// rejects scratch growth, [`DataFusionError::Internal`] if a dictionary
+    /// code or fallback group index is out of bounds or unexpectedly `NULL`,
+    /// or [`DataFusionError::External`] if front-coded block decoding fails.
+    pub(crate) fn resolve_bytes_into<'a>(
         &'a self,
         dict_slot: u32,
         code: u32,
         inline_buf: &'a mut [u8; INLINE_STR_MAX],
+        block_buf: &'a mut Vec<u8>,
+        exec_ctx: Option<&mut vortex::array::ExecutionCtx>,
+        admit_scratch: &mut impl FnMut(usize) -> DataFusionResult<()>,
     ) -> DataFusionResult<&'a [u8]> {
         if dict_slot == COMPACT_FALLBACK_DICT_SLOT {
             let acc = self.fallback_acc.as_ref().ok_or_else(|| {
@@ -6517,11 +6560,48 @@ impl CompactWorkerRegistry {
                     self.registry.dicts().len()
                 ))
             })?;
-        dict.get_opt_bytes(code)?.ok_or_else(|| {
-            DataFusionError::Internal(format!(
-                "compact dict record ({dict_slot}, {code}) resolved to NULL"
-            ))
-        })
+        match dict {
+            DictValuesSlice::FrontCodedFingerprints(entry) => {
+                use vortex::array::VortexSessionExecute as _;
+                let mut fallback_ctx = if exec_ctx.is_none() {
+                    Some(crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx())
+                } else {
+                    None
+                };
+                let ctx = match exec_ctx {
+                    Some(c) => c,
+                    None => fallback_ctx.as_mut().expect("fallback ctx"),
+                };
+                let mut admit_err: Option<DataFusionError> = None;
+                let resolved =
+                    entry.resolve_entry_bytes_into(code, block_buf, ctx, &mut |needed_len| {
+                        if let Err(err) = admit_scratch(needed_len) {
+                            admit_err = Some(err);
+                            return Err(vortex::error::vortex_err!(
+                                "query memory pool exhausted growing front-coded block scratch"
+                            ));
+                        }
+                        Ok(())
+                    });
+                if let Some(err) = admit_err {
+                    return Err(err);
+                }
+                let ok = resolved.map_err(|e| DataFusionError::External(Box::new(e)))?;
+                if !ok {
+                    return Err(DataFusionError::Internal(format!(
+                        "compact front-coded fingerprint record ({dict_slot}, {code}) resolved to NULL or OOB"
+                    )));
+                }
+                Ok(block_buf.as_slice())
+            }
+            DictValuesSlice::Flat(_) | DictValuesSlice::VarBinView { .. } => {
+                dict.get_opt_bytes(code)?.ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "compact dict record ({dict_slot}, {code}) resolved to NULL"
+                    ))
+                })
+            }
+        }
     }
 
     /// Constructs a [`CompactWorkerRegistry`] directly from a [`DictRegistry`]
@@ -6799,7 +6879,116 @@ impl CompactFingerprintCollector {
             let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
             let dense = counter.is_dense();
 
-            if dense {
+            if let DictValuesSlice::FrontCodedFingerprints(ref fp_entry) = dict_slice {
+                let fps = fp_entry.table.fingerprints();
+                let validity = fp_entry.table.validity.as_ref();
+                if dense {
+                    let counts = counter.counts();
+                    let valid_len = counts.len().min(fps.len());
+                    if u32::try_from(valid_len.saturating_sub(1)).is_err() {
+                        return Err(DataFusionError::Internal(format!(
+                            "dictionary length {valid_len} exceeds u32 code range"
+                        )));
+                    }
+                    let mut base = 0_usize;
+                    while base < valid_len {
+                        if cancel.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        let end = base.saturating_add(poll_chunk).min(valid_len);
+                        let cnt_chunk = &counts[base..end];
+                        let fp_chunk = &fps[base..end];
+                        let mut code = u32::try_from(base).unwrap_or(0);
+                        let mut chunk_added = 0_usize;
+                        for i in 0..cnt_chunk.len() {
+                            let cnt = cnt_chunk[i];
+                            if cnt != 0 {
+                                let count = u64::from(cnt);
+                                if validity.is_some_and(|bits| !bits.value(base + i)) {
+                                    total_null_count = total_null_count.saturating_add(count);
+                                } else {
+                                    let hash = fp_chunk[i][0];
+                                    let part_idx = usize::try_from(hash >> part_shift).unwrap_or(0)
+                                        & part_mask;
+                                    self.push_into_part_reserved(
+                                        part_idx,
+                                        CompactHashRecord {
+                                            hash,
+                                            count,
+                                            dict_slot,
+                                            code,
+                                        },
+                                        &mut pre_admit,
+                                    )?;
+                                    chunk_added = chunk_added.saturating_add(1);
+                                }
+                            }
+                            code = code.wrapping_add(1);
+                        }
+                        self.total_records = self.total_records.saturating_add(chunk_added);
+                        base = end;
+                    }
+                    if counts.len() > fps.len() {
+                        for (offset, &cnt) in counts[fps.len()..].iter().enumerate() {
+                            if cnt != 0 {
+                                let code = fps.len().saturating_add(offset);
+                                return Err(DataFusionError::Internal(format!(
+                                    "dictionary code {code} out of bounds for dict_len={}",
+                                    fps.len()
+                                )));
+                            }
+                        }
+                    }
+                } else {
+                    let fps_len = fps.len();
+                    for code_chunk in counter.touched().chunks(poll_chunk) {
+                        if cancel.is_some_and(CancellationToken::is_cancelled) {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        let chunk_len = code_chunk.len();
+                        let mut chunk_added = 0_usize;
+                        for i in 0..chunk_len {
+                            let pf_i = i + SPARSE_HASH_PREFETCH_DIST;
+                            if pf_i < chunk_len {
+                                let next_code = code_chunk[pf_i] as usize;
+                                if next_code < fps_len {
+                                    prefetch_slice_element(fps, next_code);
+                                }
+                            }
+                            let code = code_chunk[i];
+                            let count = counter.count_of(code);
+                            if count == 0 {
+                                continue;
+                            }
+                            let code_idx = code as usize;
+                            let fp = *fps.get(code_idx).ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "dictionary code {code} out of bounds for dict_len={fps_len}"
+                                ))
+                            })?;
+                            if validity.is_some_and(|bits| !bits.value(code_idx)) {
+                                total_null_count = total_null_count.saturating_add(count);
+                                continue;
+                            }
+                            let hash = fp[0];
+                            let part_idx =
+                                usize::try_from(hash >> part_shift).unwrap_or(0) & part_mask;
+                            self.push_into_part_reserved(
+                                part_idx,
+                                CompactHashRecord {
+                                    hash,
+                                    count,
+                                    dict_slot,
+                                    code,
+                                },
+                                &mut pre_admit,
+                            )?;
+                            chunk_added = chunk_added.saturating_add(1);
+                        }
+                        self.total_records = self.total_records.saturating_add(chunk_added);
+                    }
+                }
+            } else if dense {
                 let counts = counter.counts();
                 if let Some(hashes) = cached_hashes {
                     let valid_len = counts.len().min(hashes.len());
@@ -7274,6 +7463,9 @@ struct CompactResolveScratch {
     /// Incremental sum of `v.capacity() * size_of::<(u32, u32, u32, u64)>()`
     /// across all inner vectors in [`Self::multi_contribs`].
     multi_contrib_cap_bytes: usize,
+    /// Reusable governed byte buffer for deferred single-block front-coded
+    /// dictionary resolution via `resolve_entry_bytes_into`.
+    block_buf: Vec<u8>,
     /// Pool identity to which [`Self::reservation`] is currently bound.
     pool: Option<Arc<dyn MemoryPool>>,
     /// Continuous memory reservation covering all heap buffers in this struct.
@@ -7296,6 +7488,7 @@ impl CompactResolveScratch {
         self.multi_map = HashMap::new();
         self.multi_contribs = Vec::new();
         self.multi_contrib_cap_bytes = 0;
+        self.block_buf = Vec::new();
         self.reservation = None;
         self.pool = None;
     }
@@ -7345,6 +7538,7 @@ impl CompactResolveScratch {
     fn allocated_bytes(&self) -> usize {
         self.base_allocated_bytes()
             .saturating_add(self.multi_allocated_bytes())
+            .saturating_add(self.block_buf.capacity())
     }
 
     /// Prepares this scratch state for a new resolution call on `pool`,
@@ -7372,6 +7566,7 @@ impl CompactResolveScratch {
             for v in &mut self.multi_contribs {
                 v.clear();
             }
+            self.block_buf.clear();
         }
         let cur = self.allocated_bytes();
         if let Some(res) = self.reservation.as_mut() {
@@ -7695,6 +7890,11 @@ pub(crate) struct CompactHashBucketTable {
     /// recent [`Self::resolve_exact_top_k`] call.
     #[cfg(test)]
     resolve_rounds: usize,
+    /// Diagnostic count of mid-merge byte-equality comparisons executed by the
+    /// most recent [`Self::resolve_exact_top_k_with_ctx`] call (`0` under the
+    /// unified 128-bit `Fp128` merge path).
+    #[cfg(test)]
+    mid_merge_byte_eq_comparisons: usize,
 }
 
 impl CompactHashBucketTable {
@@ -7727,6 +7927,8 @@ impl CompactHashBucketTable {
             resolve_slot_scans: 0,
             #[cfg(test)]
             resolve_rounds: 0,
+            #[cfg(test)]
+            mid_merge_byte_eq_comparisons: 0,
         }
     }
 
@@ -8078,6 +8280,16 @@ impl CompactHashBucketTable {
         self.table_allocation_bytes
     }
 
+    /// Returns the number of mid-merge byte-equality comparisons performed by
+    /// the most recent [`Self::resolve_exact_top_k_with_ctx`] call (`0` under
+    /// the unified 128-bit `Fp128` merge path).
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn mid_merge_byte_eq_comparisons(&self) -> usize {
+        self.mid_merge_byte_eq_comparisons
+    }
+
     /// Returns the number of live occupied buckets in the current generation.
     #[cfg(test)]
     #[inline]
@@ -8419,10 +8631,24 @@ impl CompactHashBucketTable {
         let multi_map = &mut *multi.multi_map;
         let multi_contribs = &mut *multi.multi_contribs;
         let multi_contrib_cap_bytes = &mut *multi.multi_contrib_cap_bytes;
+        let block_buf = &mut *multi.block_buf;
+        let mut exec_ctx = multi.exec_ctx.as_deref_mut();
         let base_scratch_bytes = multi.base_scratch_bytes;
         let scratch_res = &mut *multi.scratch_res;
         let limit = confirmed_state.limit;
         let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
+
+        let phase_a_other_bytes = base_scratch_bytes
+            .saturating_add(estimate_compact_hash_table_bytes(
+                multi_map.capacity(),
+                size_of::<(u64, usize)>(),
+            ))
+            .saturating_add(
+                multi_contribs
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>()),
+            )
+            .saturating_add(*multi_contrib_cap_bytes);
 
         // Phase A: resolve leading single-source (`contrib_count == 1`)
         // candidates directly from inline bucket provenance with ZERO
@@ -8445,12 +8671,21 @@ impl CompactHashBucketTable {
                 break;
             }
             let mut inline_buf = [0_u8; INLINE_STR_MAX];
-            let bytes = workers[usize::from(bucket.first_worker_idx)].resolve_bytes(
+            let old_block_cap = block_buf.capacity();
+            let bytes = workers[usize::from(bucket.first_worker_idx)].resolve_bytes_into(
                 bucket.first_dict_slot,
                 bucket.first_code,
                 &mut inline_buf,
+                block_buf,
+                exec_ctx.as_deref_mut(),
+                &mut |peak_block_bytes| {
+                    scratch_res.sync_exact(phase_a_other_bytes.saturating_add(peak_block_bytes))
+                },
             )?;
             confirmed_state.push_winner(bytes, bucket.total_count)?;
+            if block_buf.capacity() != old_block_cap {
+                scratch_res.sync_exact(phase_a_other_bytes.saturating_add(block_buf.capacity()))?;
+            }
             next_idx += 1;
         }
 
@@ -8492,6 +8727,7 @@ impl CompactHashBucketTable {
                 let add_peak =
                     estimate_compact_hash_table_bytes(target_cap, size_of::<(u64, usize)>());
                 let cur_total = base_scratch_bytes
+                    .saturating_add(block_buf.capacity())
                     .saturating_add(estimate_compact_hash_table_bytes(
                         multi_map.capacity(),
                         size_of::<(u64, usize)>(),
@@ -8510,6 +8746,7 @@ impl CompactHashBucketTable {
                     let add_peak =
                         multi_count.saturating_mul(size_of::<Vec<(u32, u32, u32, u64)>>());
                     let cur_total = base_scratch_bytes
+                        .saturating_add(block_buf.capacity())
                         .saturating_add(estimate_compact_hash_table_bytes(
                             multi_map.capacity(),
                             size_of::<(u64, usize)>(),
@@ -8533,6 +8770,7 @@ impl CompactHashBucketTable {
             }
 
             let multi_fixed_bytes = base_scratch_bytes
+                .saturating_add(block_buf.capacity())
                 .saturating_add(estimate_compact_hash_table_bytes(
                     multi_map.capacity(),
                     size_of::<(u64, usize)>(),
@@ -8696,12 +8934,23 @@ impl CompactHashBucketTable {
             let bucket = &slots[slot_idx];
             if bucket.contrib_count == 1 {
                 let mut inline_buf = [0_u8; INLINE_STR_MAX];
-                let bytes = workers[usize::from(bucket.first_worker_idx)].resolve_bytes(
+                let old_block_cap = block_buf.capacity();
+                let bytes = workers[usize::from(bucket.first_worker_idx)].resolve_bytes_into(
                     bucket.first_dict_slot,
                     bucket.first_code,
                     &mut inline_buf,
+                    block_buf,
+                    exec_ctx.as_deref_mut(),
+                    &mut |peak_block_bytes| {
+                        scratch_res
+                            .sync_exact(current_scratch_bytes.saturating_add(peak_block_bytes))
+                    },
                 )?;
                 confirmed_state.push_winner(bytes, bucket.total_count)?;
+                if block_buf.capacity() != old_block_cap {
+                    scratch_res
+                        .sync_exact(current_scratch_bytes.saturating_add(block_buf.capacity()))?;
+                }
                 continue;
             }
             let target_idx = if multi_count == 1 {
@@ -8713,67 +8962,188 @@ impl CompactHashBucketTable {
             if contribs.len() == 1 {
                 let (w_idx, dict_slot, code, cnt) = contribs[0];
                 let mut inline_buf = [0_u8; INLINE_STR_MAX];
-                let bytes =
-                    workers[w_idx as usize].resolve_bytes(dict_slot, code, &mut inline_buf)?;
+                let old_block_cap = block_buf.capacity();
+                let bytes = workers[w_idx as usize].resolve_bytes_into(
+                    dict_slot,
+                    code,
+                    &mut inline_buf,
+                    block_buf,
+                    exec_ctx.as_deref_mut(),
+                    &mut |peak_block_bytes| {
+                        scratch_res
+                            .sync_exact(current_scratch_bytes.saturating_add(peak_block_bytes))
+                    },
+                )?;
                 confirmed_state.push_winner(bytes, cnt)?;
+                if block_buf.capacity() != old_block_cap {
+                    scratch_res
+                        .sync_exact(current_scratch_bytes.saturating_add(block_buf.capacity()))?;
+                }
             } else {
-                // Pre-admit the per-bucket exact-equality collision map BEFORE
-                // allocating.
-                let collision_map_bytes = estimate_compact_hash_table_bytes(
-                    contribs.len(),
-                    size_of::<(Cow<'_, [u8]>, u64)>(),
-                );
-                let mut exact_map_charged = collision_map_bytes;
-                scratch_res.sync_exact(current_scratch_bytes.saturating_add(exact_map_charged))?;
-                let mut exact_groups: HashMap<Cow<'_, [u8]>, u64> =
-                    HashMap::with_capacity(contribs.len());
-                for &(w_idx, dict_slot, code, cnt) in contribs {
+                // Unified 128-bit `Fp128` (`exact: true`) merge across ALL
+                // representations (`FrontCodedFingerprints`, `Flat`,
+                // `VarBinView`, and Arrow fallback): ZERO mid-merge
+                // byte-equality comparisons and ZERO owned collision-key
+                // allocations. Exact bytes are decoded via
+                // `resolve_entry_bytes_into` ONLY for winning / Kth-tie rows
+                // that can enter `confirmed_state`.
+                let fp128_of = |w_idx: u32,
+                                dict_slot: u32,
+                                code: u32|
+                 -> DataFusionResult<([u64; 2], bool)> {
                     if dict_slot == COMPACT_FALLBACK_DICT_SLOT {
                         let mut inline_buf = [0_u8; INLINE_STR_MAX];
-                        let bytes = workers[w_idx as usize].resolve_bytes(
+                        let mut unused_block = Vec::new();
+                        let bytes = workers[w_idx as usize].resolve_bytes_into(
                             dict_slot,
                             code,
                             &mut inline_buf,
+                            &mut unused_block,
+                            None,
+                            &mut |_| Ok(()),
                         )?;
-                        if let Some(existing) = exact_groups.get_mut(bytes) {
-                            *existing = existing.saturating_add(cnt);
-                        } else {
-                            exact_map_charged = exact_map_charged.saturating_add(bytes.len());
-                            scratch_res.sync_exact(
-                                current_scratch_bytes.saturating_add(exact_map_charged),
-                            )?;
-                            let mut owned = Vec::new();
-                            owned.try_reserve_exact(bytes.len()).map_err(|e| {
-                                DataFusionError::ResourcesExhausted(format!(
-                                    "compact collision key allocation failed: {e}"
-                                ))
-                            })?;
-                            owned.extend_from_slice(bytes);
-                            exact_groups.insert(Cow::Owned(owned), cnt);
-                        }
-                    } else {
-                        let dict = workers[w_idx as usize]
-                            .registry
-                            .dicts()
-                            .get(dict_slot as usize)
-                            .ok_or_else(|| {
-                                DataFusionError::Internal(format!(
-                                    "compact dict_slot {dict_slot} out of bounds for len={}",
-                                    workers[w_idx as usize].registry.dicts().len()
-                                ))
-                            })?;
-                        let bytes = dict.get_opt_bytes(code)?.ok_or_else(|| {
+                        return Ok((crate::oracle::vortex_scan::fp128_bytes(bytes), false));
+                    }
+                    let dict = workers[w_idx as usize]
+                        .registry
+                        .dicts()
+                        .get(dict_slot as usize)
+                        .ok_or_else(|| {
                             DataFusionError::Internal(format!(
-                                "compact dict record ({dict_slot}, {code}) resolved to NULL"
+                                "compact dict_slot {dict_slot} out of bounds for len={}",
+                                workers[w_idx as usize].registry.dicts().len()
                             ))
                         })?;
-                        *exact_groups.entry(Cow::Borrowed(bytes)).or_insert(0) += cnt;
+                    match dict {
+                        DictValuesSlice::FrontCodedFingerprints(entry) => {
+                            let fp = entry.table.fp128(code).ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "compact front-coded fingerprint ({dict_slot}, {code}) is NULL or OOB"
+                                ))
+                            })?;
+                            Ok((fp, true))
+                        }
+                        DictValuesSlice::Flat(_) | DictValuesSlice::VarBinView { .. } => {
+                            let bytes = dict.get_opt_bytes(code)?.ok_or_else(|| {
+                                DataFusionError::Internal(format!(
+                                    "compact dict record ({dict_slot}, {code}) resolved to NULL"
+                                ))
+                            })?;
+                            Ok((crate::oracle::vortex_scan::fp128_bytes(bytes), false))
+                        }
                     }
+                };
+
+                let (first_w, first_slot, first_code, first_cnt) = contribs[0];
+                let (first_fp, mut rep_is_fp) = fp128_of(first_w, first_slot, first_code)?;
+                let mut rep = (first_w, first_slot, first_code);
+                let mut all_same_fp128 = true;
+                let mut summed_cnt = first_cnt;
+                for &(w_idx, dict_slot, code, cnt) in &contribs[1..] {
+                    let (fp, is_fp) = fp128_of(w_idx, dict_slot, code)?;
+                    if fp != first_fp {
+                        all_same_fp128 = false;
+                        break;
+                    }
+                    if rep_is_fp && !is_fp {
+                        rep = (w_idx, dict_slot, code);
+                        rep_is_fp = false;
+                    }
+                    summed_cnt = summed_cnt.saturating_add(cnt);
                 }
-                for (bytes, exact_cnt) in exact_groups {
-                    confirmed_state.push_winner(bytes.as_ref(), exact_cnt)?;
+
+                if all_same_fp128 {
+                    let can_enter = confirmed_state.heap.len() < limit
+                        || confirmed_state
+                            .heap
+                            .peek()
+                            .is_none_or(|w| summed_cnt >= w.winner.count);
+                    if can_enter {
+                        let mut inline_buf = [0_u8; INLINE_STR_MAX];
+                        let old_block_cap = block_buf.capacity();
+                        let bytes = workers[rep.0 as usize].resolve_bytes_into(
+                            rep.1,
+                            rep.2,
+                            &mut inline_buf,
+                            block_buf,
+                            exec_ctx.as_deref_mut(),
+                            &mut |peak_block_bytes| {
+                                scratch_res.sync_exact(
+                                    current_scratch_bytes.saturating_add(peak_block_bytes),
+                                )
+                            },
+                        )?;
+                        confirmed_state.push_winner(bytes, summed_cnt)?;
+                        if block_buf.capacity() != old_block_cap {
+                            scratch_res.sync_exact(
+                                current_scratch_bytes.saturating_add(block_buf.capacity()),
+                            )?;
+                        }
+                    }
+                } else {
+                    let fp_map_bytes = estimate_compact_hash_table_bytes(
+                        contribs.len(),
+                        size_of::<([u64; 2], (u32, u32, u32, u64, bool))>(),
+                    );
+                    scratch_res.sync_exact(
+                        current_scratch_bytes
+                            .saturating_add(block_buf.capacity())
+                            .saturating_add(fp_map_bytes),
+                    )?;
+                    let mut fp_groups: HashMap<[u64; 2], (u32, u32, u32, u64, bool)> =
+                        HashMap::with_capacity(contribs.len());
+                    for &(w_idx, dict_slot, code, cnt) in contribs {
+                        let (fp, is_fp) = fp128_of(w_idx, dict_slot, code)?;
+                        fp_groups
+                            .entry(fp)
+                            .and_modify(|e| {
+                                e.3 = e.3.saturating_add(cnt);
+                                if e.4 && !is_fp {
+                                    e.0 = w_idx;
+                                    e.1 = dict_slot;
+                                    e.2 = code;
+                                    e.4 = false;
+                                }
+                            })
+                            .or_insert((w_idx, dict_slot, code, cnt, is_fp));
+                    }
+                    for (_, (rep_w, rep_slot, rep_code, exact_cnt, _)) in fp_groups {
+                        let can_enter = confirmed_state.heap.len() < limit
+                            || confirmed_state
+                                .heap
+                                .peek()
+                                .is_none_or(|w| exact_cnt >= w.winner.count);
+                        if !can_enter {
+                            continue;
+                        }
+                        let mut inline_buf = [0_u8; INLINE_STR_MAX];
+                        let old_block_cap = block_buf.capacity();
+                        let bytes = workers[rep_w as usize].resolve_bytes_into(
+                            rep_slot,
+                            rep_code,
+                            &mut inline_buf,
+                            block_buf,
+                            exec_ctx.as_deref_mut(),
+                            &mut |peak_block_bytes| {
+                                scratch_res.sync_exact(
+                                    current_scratch_bytes
+                                        .saturating_add(fp_map_bytes)
+                                        .saturating_add(peak_block_bytes),
+                                )
+                            },
+                        )?;
+                        confirmed_state.push_winner(bytes, exact_cnt)?;
+                        if block_buf.capacity() != old_block_cap {
+                            scratch_res.sync_exact(
+                                current_scratch_bytes
+                                    .saturating_add(fp_map_bytes)
+                                    .saturating_add(block_buf.capacity()),
+                            )?;
+                        }
+                    }
+                    scratch_res
+                        .sync_exact(current_scratch_bytes.saturating_add(block_buf.capacity()))?;
                 }
-                scratch_res.sync_exact(current_scratch_bytes)?;
             }
         }
 
@@ -8806,6 +9176,7 @@ impl CompactHashBucketTable {
     /// [`DataFusionError::ResourcesExhausted`] if candidate scratch or winner
     /// storage exceeds `pool`, or [`DataFusionError::Internal`] if dictionary
     /// lookup fails.
+    #[cfg(test)]
     pub(crate) fn resolve_exact_top_k(
         &mut self,
         part_chunks: &[(u32, CompactPartitionBlocks)],
@@ -8814,7 +9185,32 @@ impl CompactHashBucketTable {
         cancel: Option<&CancellationToken>,
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> DataFusionResult<(Vec<CompactConfirmedWinner>, FusedReservation)> {
-        let res = self.resolve_exact_top_k_inner(part_chunks, workers, spec, cancel, pool);
+        self.resolve_exact_top_k_with_ctx(part_chunks, workers, spec, cancel, pool, None)
+    }
+
+    /// Like [`Self::resolve_exact_top_k`], passing a caller-owned Vortex
+    /// [`vortex::array::ExecutionCtx`] for deferred single-block resolution of
+    /// [`DictValuesSlice::FrontCodedFingerprints`] entries without creating an
+    /// execution context per candidate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation,
+    /// [`DataFusionError::ResourcesExhausted`] if candidate scratch or winner
+    /// storage exceeds `pool`, or [`DataFusionError::Internal`] /
+    /// [`DataFusionError::External`] if dictionary lookup or block decoding
+    /// fails.
+    pub(crate) fn resolve_exact_top_k_with_ctx(
+        &mut self,
+        part_chunks: &[(u32, CompactPartitionBlocks)],
+        workers: &[CompactWorkerRegistry],
+        spec: DictTopKSpec,
+        cancel: Option<&CancellationToken>,
+        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        exec_ctx: Option<&mut vortex::array::ExecutionCtx>,
+    ) -> DataFusionResult<(Vec<CompactConfirmedWinner>, FusedReservation)> {
+        let res =
+            self.resolve_exact_top_k_inner(part_chunks, workers, spec, cancel, pool, exec_ctx);
         if res.is_err() {
             self.resolve_scratch.release();
         }
@@ -8835,11 +9231,13 @@ impl CompactHashBucketTable {
         spec: DictTopKSpec,
         cancel: Option<&CancellationToken>,
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        mut exec_ctx: Option<&mut vortex::array::ExecutionCtx>,
     ) -> DataFusionResult<(Vec<CompactConfirmedWinner>, FusedReservation)> {
         #[cfg(test)]
         {
             self.resolve_slot_scans = 0;
             self.resolve_rounds = 0;
+            self.mid_merge_byte_eq_comparisons = 0;
         }
         let mut winners_res = FusedReservation::new("FusedDictGroupExec[compact_winners]", pool);
         let limit = spec.limit;
@@ -8884,20 +9282,20 @@ impl CompactHashBucketTable {
                 leaf_table.resolve_current_generation_into_confirmed(
                     part_chunks,
                     workers,
-                    limit,
                     cancel,
                     pool,
                     &mut confirmed_state,
+                    exec_ctx.as_deref_mut(),
                 )
             })?;
         } else {
             self.resolve_current_generation_into_confirmed(
                 part_chunks,
                 workers,
-                limit,
                 cancel,
                 pool,
                 &mut confirmed_state,
+                exec_ctx,
             )?;
         }
 
@@ -8932,11 +9330,12 @@ impl CompactHashBucketTable {
         &mut self,
         part_chunks: &[(u32, CompactPartitionBlocks)],
         workers: &[CompactWorkerRegistry],
-        limit: usize,
         cancel: Option<&CancellationToken>,
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
         confirmed_state: &mut ConfirmedHeapState<'_>,
+        mut exec_ctx: Option<&mut vortex::array::ExecutionCtx>,
     ) -> DataFusionResult<()> {
+        let limit = confirmed_state.limit;
         self.resolve_scratch.prepare_for_pool(pool)?;
 
         // Round 1: single scan of `self.slots` with register `heap_floor`
@@ -9025,6 +9424,8 @@ impl CompactHashBucketTable {
                     multi_map: &mut scratch.multi_map,
                     multi_contribs: &mut scratch.multi_contribs,
                     multi_contrib_cap_bytes: &mut scratch.multi_contrib_cap_bytes,
+                    block_buf: &mut scratch.block_buf,
+                    exec_ctx: exec_ctx.as_deref_mut(),
                     base_scratch_bytes: base_bytes,
                     scratch_res,
                 };
@@ -9130,6 +9531,8 @@ impl CompactHashBucketTable {
                             multi_map: &mut scratch.multi_map,
                             multi_contribs: &mut scratch.multi_contribs,
                             multi_contrib_cap_bytes: &mut scratch.multi_contrib_cap_bytes,
+                            block_buf: &mut scratch.block_buf,
+                            exec_ctx: exec_ctx.as_deref_mut(),
                             base_scratch_bytes: base_bytes,
                             scratch_res,
                         };
@@ -9176,6 +9579,11 @@ struct CompactMultiSourceScratch<'a> {
     multi_contribs: &'a mut Vec<Vec<(u32, u32, u32, u64)>>,
     /// Incremental byte capacity sum across inner vectors of [`Self::multi_contribs`].
     multi_contrib_cap_bytes: &'a mut usize,
+    /// Reusable governed byte buffer for deferred single-block front-coded
+    /// dictionary resolution.
+    block_buf: &'a mut Vec<u8>,
+    /// Optional Vortex execution context for deferred single-block decoding.
+    exec_ctx: Option<&'a mut vortex::array::ExecutionCtx>,
     /// Fixed byte total of non-Phase-B scratch containers held during the slice.
     base_scratch_bytes: usize,
     /// Continuous memory reservation covering all scratch containers.

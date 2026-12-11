@@ -8,6 +8,8 @@
 //! memory, and identical dictionary or arena references match in O(1).
 
 use std::cmp::Ordering;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -30,8 +32,12 @@ use crate::storage::{CachedDecodedVarBinView, DecodedOnPairCache};
 /// identical keys always route to the same partition and sub-bucket.
 pub(crate) const BYTE_HASHER_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
-/// Fixed 64-bit hash sentinel for SQL `NULL` string keys.
+/// Fixed 64-bit hash sentinel for SQL `NULL` string keys (also used as the low
+/// 64 bits of the keyed `Fp128` SQL `NULL` sentinel).
 pub(crate) const STR_NULL_HASH: u64 = 0x243f_6a88_85a3_08d3;
+
+/// Fixed high 64 bits of the keyed `Fp128` SQL `NULL` sentinel.
+pub(crate) const STR_NULL_FP_HI: u64 = 0x1319_8a2e_0370_7344;
 
 /// Maximum byte length stored inline inside [`GermanStr`].
 pub(crate) const INLINE_STR_MAX: usize = 12;
@@ -54,6 +60,27 @@ const COMPRESSED_LEN_TAG: u32 = 1u32 << 31;
 /// - Bits 14..16: fixed-width header class (`0` = 0 B, `1` = 8 B, `2` = 16 B).
 /// - Bits 0..14: total arena record byte length (`<= 536`).
 const COMPOSITE_LEN_TAG: u32 = 1u32 << 30;
+
+/// Combined top two bits (`0xC000_0000`) in [`GermanStr::len`] indicating a
+/// keyed 128-bit `Fp128` dictionary-backed reference (`exact: true`):
+/// - Bits 31..30: `11` (`FP128_LEN_TAG`), strictly disjoint from normal strings
+///   (`00`), composite key records (`01`), compressed `OnPair` refs (`10`), and
+///   [`NULL_LEN`] (`0xFFFF_FFFF`).
+/// - Bits 0..30: 30-bit `dict_slot` (`<= MAX_FP128_DICT_SLOT`), or
+///   `FP128_NULL_LEN` (`0xFFFF_FFFE`) for SQL `NULL`.
+/// - `prefix4`: 32-bit dictionary `code` in little-endian order.
+/// - `payload`: full 64-bit `fp_hi` of the keyed 128-bit fingerprint.
+const FP128_LEN_TAG: u32 = COMPRESSED_LEN_TAG | COMPOSITE_LEN_TAG;
+
+/// Mask for the 30-bit dictionary slot stored inside an `Fp128` [`GermanStr::len`].
+const FP128_SLOT_MASK: u32 = !FP128_LEN_TAG;
+
+/// Maximum dictionary slot encodable in an `Fp128` [`GermanStr`] (`0x3FFF_FFFD`),
+/// reserving `0x3FFF_FFFE` for [`FP128_NULL_LEN`] and `0x3FFF_FFFF` for [`NULL_LEN`].
+const MAX_FP128_DICT_SLOT: u32 = FP128_SLOT_MASK - 2;
+
+/// Sentinel `len` representing SQL `NULL` in keyed `Fp128` mode (`0xFFFF_FFFE`).
+const FP128_NULL_LEN: u32 = FP128_LEN_TAG | (FP128_SLOT_MASK - 1);
 
 /// Bit mask for the arena record byte length inside a composite [`GermanStr::len`].
 const COMPOSITE_RECORD_LEN_MASK: u32 = 0x3FFF;
@@ -226,6 +253,13 @@ impl GermanStr {
         payload: 0,
     };
 
+    /// Canonical SQL `NULL` sentinel in keyed 128-bit `Fp128` mode.
+    pub(crate) const FP128_NULL: Self = Self {
+        len: FP128_NULL_LEN,
+        prefix4: [0; 4],
+        payload: STR_NULL_FP_HI,
+    };
+
     /// Canonical non-null empty string `""` (inline, zero heap allocation).
     pub(crate) const EMPTY: Self = Self {
         len: 0,
@@ -233,10 +267,64 @@ impl GermanStr {
         payload: 0,
     };
 
+    /// Constructs a keyed 128-bit `Fp128` dictionary-backed [`GermanStr`]
+    /// carrying `(dict_slot, code)` provenance for lazy output resolution and
+    /// full 64-bit `fp_hi` for zero-dereference exact equality.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dict_slot > MAX_FP128_DICT_SLOT`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_fp128_dict_entry(dict_slot: u32, code: u32, fp_hi: u64) -> Self {
+        assert!(
+            dict_slot <= MAX_FP128_DICT_SLOT,
+            "shared dictionary slot exceeds 30-bit Fp128 GermanStr capacity"
+        );
+        Self {
+            len: FP128_LEN_TAG | dict_slot,
+            prefix4: code.to_le_bytes(),
+            payload: fp_hi,
+        }
+    }
+
+    /// Returns `true` when this value carries a keyed 128-bit `Fp128`
+    /// dictionary reference or [`Self::FP128_NULL`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_fp128(self) -> bool {
+        (self.len & FP128_LEN_TAG) == FP128_LEN_TAG && self.len != NULL_LEN
+    }
+
+    /// Returns `true` when this value is [`Self::FP128_NULL`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_fp128_null(self) -> bool {
+        self.len == FP128_NULL_LEN
+    }
+
+    /// Returns the high 64 bits (`fp_hi`) of a keyed `Fp128` [`GermanStr`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn fp128_hi(self) -> u64 {
+        debug_assert!(self.is_fp128());
+        self.payload
+    }
+
+    /// Extracts `(dict_slot, code)` provenance from a non-null `Fp128` [`GermanStr`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn fp128_coords(self) -> (usize, usize) {
+        debug_assert!(self.is_fp128() && !self.is_fp128_null());
+        let slot = (self.len & FP128_SLOT_MASK) as usize;
+        let code = u32::from_le_bytes(self.prefix4) as usize;
+        (slot, code)
+    }
+
     /// Returns `true` when this value represents SQL `NULL`.
     #[inline]
     pub(crate) const fn is_null(self) -> bool {
-        self.len == NULL_LEN
+        self.len == NULL_LEN || self.len == FP128_NULL_LEN
     }
 
     /// Returns `true` when this value is non-null and has length 0 (`""`).
@@ -249,20 +337,21 @@ impl GermanStr {
     /// inline compressed `OnPair` tokens of length `<= 12`) or is `NULL`.
     #[inline]
     pub(crate) const fn is_inline_or_null(self) -> bool {
-        self.len == NULL_LEN || ((self.len & !COMPRESSED_LEN_TAG) as usize) <= INLINE_STR_MAX
+        self.is_null()
+            || (!self.is_fp128() && ((self.len & !COMPRESSED_LEN_TAG) as usize) <= INLINE_STR_MAX)
     }
 
     /// Returns `true` when this value is a zero-copy borrowed dictionary reference.
     #[inline]
     pub(crate) const fn is_dict_ref(self) -> bool {
-        !self.is_inline_or_null() && (self.payload & DICT_PAYLOAD_TAG) != 0
+        !self.is_fp128() && !self.is_inline_or_null() && (self.payload & DICT_PAYLOAD_TAG) != 0
     }
 
     /// Returns `true` when this value references compressed `OnPair` tokens
     /// (either inline `<= 12` bytes or out-of-line in a [`BorrowedDict::Compressed`]).
     #[inline]
     pub(crate) const fn is_compressed_ref(self) -> bool {
-        self.len != NULL_LEN && (self.len & COMPRESSED_LEN_TAG) != 0
+        !self.is_null() && !self.is_fp128() && (self.len & COMPRESSED_LEN_TAG) != 0
     }
 
     /// Returns `true` when this value stores compressed `OnPair` tokens inline
@@ -437,8 +526,8 @@ impl GermanStr {
         );
         let len_u32 = u32::try_from(len).expect("compressed token length fits in u32");
         assert!(
-            (len_u32 & COMPRESSED_LEN_TAG) == 0 && (len_u32 | COMPRESSED_LEN_TAG) != NULL_LEN,
-            "compressed token length exceeds 31-bit GermanStr capacity"
+            len_u32 <= MAX_STR_LEN,
+            "compressed token length exceeds 30-bit GermanStr capacity"
         );
         let prefix4 = [
             token_bytes[0],
@@ -510,7 +599,7 @@ impl GermanStr {
     /// Panics if `worker_idx > MAX_ARENA_ID`.
     #[inline]
     pub(crate) const fn with_arena_id(self, worker_idx: u16) -> Self {
-        if self.is_inline_or_null() || (self.payload & DICT_PAYLOAD_TAG) != 0 {
+        if self.is_fp128() || self.is_inline_or_null() || (self.payload & DICT_PAYLOAD_TAG) != 0 {
             self
         } else {
             assert!(
@@ -642,6 +731,8 @@ impl StrArena {
     /// Appends `bytes` to the arena and returns its starting byte offset.
     #[inline]
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> u64 {
+        #[cfg(test)]
+        super::partitions::record_string_arena_bytes_copied(bytes.len());
         let offset = self.buf.len() as u64;
         self.buf.extend_from_slice(bytes);
         offset
@@ -1062,6 +1153,8 @@ impl CompressedOnPairDict {
             arena.buf.truncate(start);
             gs
         } else {
+            #[cfg(test)]
+            super::partitions::record_string_arena_bytes_copied(len);
             GermanStr::from_arena_offset(len, &arena.buf[start..], 0, start as u64)
         }
     }
@@ -1330,6 +1423,32 @@ impl Drop for FlightGateGuard<'_> {
     }
 }
 
+/// Drop guard removing a completed/panicked per-slot `Fp128` single-flight
+/// leader gate and notifying waiting followers.
+struct Fp128FlightGateGuard<'a> {
+    /// Owning registry mutex guarding `in_flight_fp128`.
+    registry: &'a Mutex<BorrowedDictRegistryState>,
+    /// Dictionary slot index identifying this single-flight entry.
+    slot: u32,
+    /// Shared completion gate signalled when this guard drops.
+    gate: Arc<crate::storage::SingleFlightGate>,
+}
+
+impl Drop for Fp128FlightGateGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .in_flight_fp128
+                .retain(|(s, g)| !(*s == self.slot && Arc::ptr_eq(g, &self.gate)));
+        }
+        self.gate.complete();
+    }
+}
+
 /// Mutable Phase 1 registry collecting unique borrowed string dictionaries
 /// behind a single [`MemoryReservation`].
 ///
@@ -1346,6 +1465,10 @@ pub(crate) struct SharedBorrowedDictRegistry {
     /// Optional query-attempt cancellation token checked on single-flight waits
     /// and forwarded to [`DecodedOnPairCache`].
     cancellation: Option<CancellationToken>,
+    /// Number of times a per-dictionary `Fp128` table was actually built on this
+    /// registry (verifies single-flight deduplication under concurrent workers).
+    #[cfg(test)]
+    fp128_build_count: AtomicUsize,
     /// Mutex-protected dictionary table, single-flight gates, and reservation.
     inner: Mutex<BorrowedDictRegistryState>,
 }
@@ -1358,6 +1481,20 @@ struct ChargedSlotHashes {
     /// Per-entry 64-bit semantic hashes computed with [`BYTE_HASHER_SEED`].
     hashes: Arc<[u64]>,
     /// Retained memory reservation covering `hashes.len() * size_of::<u64>()`.
+    _reservation: MemoryReservation,
+}
+
+/// Charged per-entry keyed 128-bit `Fp128` fingerprint buffer (`[lo, hi]` per
+/// code) for a decoded dictionary slot.
+///
+/// Computed once per dictionary (never per row) and retains its own
+/// [`MemoryReservation`] on the query [`MemoryPool`] until the owning
+/// [`SharedBorrowedDictRegistry`] / [`SharedBorrowedDicts`] drops.
+struct ChargedSlotFp128 {
+    /// Per-entry keyed 128-bit fingerprints (`[lo, hi]`) computed once per code
+    /// directly into a single exact-capacity `Vec` (zero conversion copy peak).
+    fps: Arc<Vec<[u64; 2]>>,
+    /// Retained memory reservation covering `fps.len() * size_of::<[u64; 2]>() + size_of::<Vec<[u64; 2]>>()`.
     _reservation: MemoryReservation,
 }
 
@@ -1394,12 +1531,19 @@ struct BorrowedDictRegistryState {
     /// Lazily populated charged per-entry hash buffers aligned with [`Self::dicts`]
     /// for uncached dictionaries whose `RetainedFlatDict::entry_hashes()` is `None`.
     slot_hashes: Vec<Option<ChargedSlotHashes>>,
+    /// Lazily populated charged per-entry keyed 128-bit `Fp128` buffers aligned
+    /// with [`Self::dicts`], computed once per dictionary for exact `Fp128`
+    /// composite grouping.
+    slot_fp128: Vec<Option<ChargedSlotFp128>>,
     /// Per-key single-flight gates for compressed `OnPair` unpacking so
     /// concurrent workers never redundantly unpack the same dictionary.
     in_flight_compressed: Vec<(VortexArrayRef, Arc<crate::storage::SingleFlightGate>)>,
     /// Per-key single-flight gates for full UTF-8 dictionary decoding so
     /// concurrent workers never redundantly decompress the same `OnPair` dict.
     in_flight_decoded: Vec<(VortexArrayRef, Arc<crate::storage::SingleFlightGate>)>,
+    /// Per-slot single-flight gates for `Fp128` fingerprint table construction
+    /// so concurrent workers hitting the same dictionary slot build strictly once.
+    in_flight_fp128: Vec<(u32, Arc<crate::storage::SingleFlightGate>)>,
     /// Tracks whether compressed `OnPair` dictionaries remain uniform or mixed.
     mode: CompressedDictMode,
     /// `true` if at least one compressed `OnPair` dictionary was registered.
@@ -1433,12 +1577,16 @@ impl SharedBorrowedDictRegistry {
             pool: Arc::clone(pool),
             onpair_cache,
             cancellation: None,
+            #[cfg(test)]
+            fp128_build_count: AtomicUsize::new(0),
             inner: Mutex::new(BorrowedDictRegistryState {
                 dicts: Vec::new(),
                 constants: Vec::new(),
                 slot_hashes: Vec::new(),
+                slot_fp128: Vec::new(),
                 in_flight_compressed: Vec::new(),
                 in_flight_decoded: Vec::new(),
+                in_flight_fp128: Vec::new(),
                 mode: if allow_compressed_onpair {
                     CompressedDictMode::Unset
                 } else {
@@ -1652,6 +1800,7 @@ impl SharedBorrowedDictRegistry {
             BorrowedDict::Compressed(Arc::clone(comp)),
         ));
         guard.slot_hashes.push(None);
+        guard.slot_fp128.push(None);
         guard
             .in_flight_compressed
             .retain(|(src, _)| !VortexArrayRef::ptr_eq(src, source_values));
@@ -2001,6 +2150,7 @@ impl SharedBorrowedDictRegistry {
             BorrowedDict::Decoded(Arc::clone(values)),
         ));
         guard.slot_hashes.push(None);
+        guard.slot_fp128.push(None);
         guard
             .in_flight_decoded
             .retain(|(src, _)| !VortexArrayRef::ptr_eq(src, source_values));
@@ -2063,6 +2213,7 @@ impl SharedBorrowedDictRegistry {
         let handle = DictHandle::new(slot_u32, 0);
         guard.dicts.push((None, BorrowedDict::Decoded(cached)));
         guard.slot_hashes.push(None);
+        guard.slot_fp128.push(None);
         guard
             .constants
             .push((bytes.to_vec().into_boxed_slice(), handle, hash));
@@ -2116,6 +2267,7 @@ impl SharedBorrowedDictRegistry {
         }
         guard.dicts.push((None, BorrowedDict::Decoded(values)));
         guard.slot_hashes.push(None);
+        guard.slot_fp128.push(None);
         Ok(u32::try_from(slot).expect("slot bounded by MAX_DICT_SLOT"))
     }
 
@@ -2204,6 +2356,145 @@ impl SharedBorrowedDictRegistry {
         Ok(DictEntryHashes::Owned(hashes))
     }
 
+    /// Returns the number of per-dictionary `Fp128` table builds executed on
+    /// this registry.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn fp128_build_count(&self) -> usize {
+        self.fp128_build_count.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Returns per-entry keyed 128-bit fingerprints (`[lo, hi]` per code) for
+    /// decoded dictionary `slot`, computing them strictly once per dictionary
+    /// via per-slot single-flight coordination and [`crate::oracle::vortex_scan::fp128_bytes`],
+    /// allocating a single exact-capacity `Vec` (`Arc<Vec<[u64; 2]>>`, zero 2×
+    /// conversion copy peak), and charging the exact footprint against
+    /// [`Self::memory_pool`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving or allocating
+    /// the fingerprint buffer exceeds the query memory pool, or
+    /// [`DataFusionError::Execution`] if cancelled, lock-poisoned, or `slot` is
+    /// out of bounds.
+    pub(crate) fn entry_fp128_for_decoded(
+        &self,
+        slot: u32,
+        values: &CachedDecodedVarBinView,
+    ) -> DataFusionResult<Arc<Vec<[u64; 2]>>> {
+        let slot_idx = slot as usize;
+        loop {
+            /// Per-slot single-flight coordination outcome for `Fp128` table construction.
+            enum FlightRole {
+                /// Registry already holds a cached `Fp128` table for `slot`.
+                Hit(Arc<Vec<[u64; 2]>>),
+                /// Another worker is currently building `slot`; wait on its gate.
+                Wait(Arc<crate::storage::SingleFlightGate>),
+                /// This caller owns building and caching `slot` and must signal the gate.
+                Lead(Arc<crate::storage::SingleFlightGate>),
+            }
+            let role = {
+                let mut guard = self.inner.lock().map_err(|_| {
+                    DataFusionError::Execution(
+                        "SharedBorrowedDictRegistry lock poisoned".to_owned(),
+                    )
+                })?;
+                if let Some(Some(existing)) = guard.slot_fp128.get(slot_idx) {
+                    FlightRole::Hit(Arc::clone(&existing.fps))
+                } else if slot_idx >= guard.dicts.len() {
+                    return Err(DataFusionError::Execution(format!(
+                        "shared dictionary slot {slot} out of bounds"
+                    )));
+                } else if let Some((_, existing_gate)) =
+                    guard.in_flight_fp128.iter().find(|(s, _)| *s == slot)
+                {
+                    FlightRole::Wait(Arc::clone(existing_gate))
+                } else {
+                    if self
+                        .cancellation
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(DataFusionError::Execution(
+                            "dictionary fp128 computation cancelled".to_owned(),
+                        ));
+                    }
+                    let g = Arc::new(crate::storage::SingleFlightGate::new());
+                    guard.in_flight_fp128.push((slot, Arc::clone(&g)));
+                    FlightRole::Lead(g)
+                }
+            };
+            match role {
+                FlightRole::Hit(fps) => return Ok(fps),
+                FlightRole::Wait(gate) => {
+                    gate.wait(self.cancellation.as_ref()).map_err(|_| {
+                        DataFusionError::Execution(
+                            "dictionary fp128 computation cancelled".to_owned(),
+                        )
+                    })?;
+                }
+                FlightRole::Lead(gate) => {
+                    let _guard = Fp128FlightGateGuard {
+                        registry: &self.inner,
+                        slot,
+                        gate,
+                    };
+                    let len = values.len();
+                    let fp_bytes = len
+                        .checked_mul(size_of::<[u64; 2]>())
+                        .and_then(|b| b.checked_add(size_of::<Vec<[u64; 2]>>()))
+                        .ok_or_else(|| {
+                            DataFusionError::Execution(
+                                "dictionary fp128 buffer size overflow".to_owned(),
+                            )
+                        })?;
+                    let fp_res = MemoryConsumer::new("VortexAggregateExec[dict_entry_fp128]")
+                        .register(&self.pool);
+                    fp_res.try_grow(fp_bytes)?;
+                    let mut buf: Vec<[u64; 2]> = Vec::new();
+                    buf.try_reserve_exact(len).map_err(|_| {
+                        DataFusionError::ResourcesExhausted(
+                            "failed to allocate dictionary fp128 buffer".to_owned(),
+                        )
+                    })?;
+                    #[cfg(test)]
+                    self.fp128_build_count.fetch_add(1, AtomicOrdering::Relaxed);
+                    for idx in 0..len {
+                        if idx.trailing_zeros() >= 12
+                            && self
+                                .cancellation
+                                .as_ref()
+                                .is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return Err(DataFusionError::Execution(
+                                "dictionary fp128 computation cancelled".to_owned(),
+                            ));
+                        }
+                        buf.push(crate::oracle::vortex_scan::fp128_bytes(
+                            values.bytes_at(idx),
+                        ));
+                    }
+                    let fps = Arc::new(buf);
+                    let mut guard = self.inner.lock().map_err(|_| {
+                        DataFusionError::Execution(
+                            "SharedBorrowedDictRegistry lock poisoned".to_owned(),
+                        )
+                    })?;
+                    if slot_idx >= guard.slot_fp128.len() {
+                        return Err(DataFusionError::Execution(format!(
+                            "shared dictionary slot {slot} out of bounds"
+                        )));
+                    }
+                    guard.slot_fp128[slot_idx] = Some(ChargedSlotFp128 {
+                        fps: Arc::clone(&fps),
+                        _reservation: fp_res,
+                    });
+                    return Ok(fps);
+                }
+            }
+        }
+    }
+
     /// Returns a cloned snapshot of all currently registered dictionaries.
     ///
     /// Called only on worker dictionary-cache misses (a handful of times per
@@ -2235,6 +2526,7 @@ impl SharedBorrowedDictRegistry {
             #[cfg(test)]
             any_compressed: state.any_compressed,
             _slot_hashes: state.slot_hashes,
+            _slot_fp128: state.slot_fp128,
             _reservation: state.reservation,
         }))
     }
@@ -2254,6 +2546,9 @@ pub(crate) struct SharedBorrowedDicts {
     /// Retained charged hash buffers for uncached dictionaries, released when
     /// the last consumer drops [`SharedBorrowedDicts`].
     _slot_hashes: Vec<Option<ChargedSlotHashes>>,
+    /// Retained charged keyed 128-bit `Fp128` buffers, released when the last
+    /// consumer drops [`SharedBorrowedDicts`].
+    _slot_fp128: Vec<Option<ChargedSlotFp128>>,
     /// Retained memory reservation released when `SharedBorrowedDicts` drops.
     _reservation: MemoryReservation,
 }
@@ -2406,12 +2701,15 @@ impl<'a> StrStore<'a> {
         }
     }
 
-    /// Resolves an out-of-line [`GermanStr`] (`len > 12`, compressed token ref,
-    /// or composite key record) to its backing byte slice.
+    /// Resolves an out-of-line [`GermanStr`] (`len > 12`, keyed `Fp128` dict
+    /// ref, compressed token ref, or composite key record) to its backing byte slice.
     #[inline]
     pub(crate) fn resolve_out_of_line(&self, s: GermanStr) -> &'a [u8] {
         debug_assert!(!s.is_inline_or_null());
-        if s.is_dict_ref() {
+        if s.is_fp128() {
+            let (slot, code) = s.fp128_coords();
+            self.dicts[slot].bytes_at(code)
+        } else if s.is_dict_ref() {
             let (slot, idx) = s.dict_coords();
             self.dicts[slot].bytes_at(idx)
         } else {
@@ -2544,6 +2842,11 @@ impl<'a> StrStore<'a> {
     /// (treating `NULL == NULL` for grouping equality).
     #[inline]
     pub(crate) fn eq(&self, a: GermanStr, b: GermanStr) -> bool {
+        #[cfg(test)]
+        super::partitions::record_str_store_eq_call();
+        if a.is_fp128() || b.is_fp128() {
+            return self.with_bytes(a, |ab| self.with_bytes(b, |bb| ab == bb));
+        }
         if a.len != b.len || a.prefix4 != b.prefix4 {
             return false;
         }
@@ -2566,6 +2869,14 @@ impl<'a> StrStore<'a> {
     #[inline]
     pub(crate) fn cmp_non_null(&self, a: GermanStr, b: GermanStr) -> Ordering {
         debug_assert!(!a.is_null() && !b.is_null());
+        if a.is_fp128() || b.is_fp128() {
+            if a.is_fp128() && b.is_fp128() && a.len == b.len && a.prefix4 == b.prefix4 {
+                return Ordering::Equal;
+            }
+            return self.with_bytes(a, |ab| {
+                self.with_bytes(b, |bb| ab.unwrap_or_default().cmp(bb.unwrap_or_default()))
+            });
+        }
         let min_prefix = (a.len.min(b.len) as usize).min(4);
         let p_ord = a.prefix4[..min_prefix].cmp(&b.prefix4[..min_prefix]);
         if p_ord != Ordering::Equal {
@@ -2621,6 +2932,19 @@ impl<'a> StrStore<'a> {
 pub(crate) fn hash_opt_bytes(hasher: &LocalByteHasher, bytes: Option<&[u8]>) -> u64 {
     match bytes {
         Some(b) => hasher.hash_bytes(b),
+        None => STR_NULL_HASH,
+    }
+}
+
+/// Computes the low 64 bits of the canonical keyed 128-bit `Fp128` fingerprint
+/// for `bytes`, returning [`STR_NULL_HASH`] for `None` so non-dictionary and
+/// re-decoded `FixedPlusStr` strings route identically to dictionary-encoded
+/// `Fp128` keys.
+#[inline]
+#[must_use]
+pub(crate) fn fp128_opt_lo(bytes: Option<&[u8]>) -> u64 {
+    match bytes {
+        Some(b) => crate::oracle::vortex_scan::fp128_bytes(b)[0],
         None => STR_NULL_HASH,
     }
 }

@@ -15,10 +15,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// Results one search page returns when the request names no limit.
-pub const DEFAULT_SEARCH_LIMIT: u32 = 5;
+pub const DEFAULT_SEARCH_LIMIT: u32 = 20;
 
 /// Most results one search page returns.
 pub const MAX_SEARCH_LIMIT: u32 = 20;
+
+/// Most tool IDs one `wyrd.describe_tool` batch request may name.
+pub const MAX_DESCRIBE_TOOLS: usize = 10;
 
 /// Most Unicode scalar values of a search query.
 pub const MAX_QUERY_CHARS: usize = 256;
@@ -70,7 +73,7 @@ pub struct SearchOperationsRequest {
     /// Keep only reads or only writes.
     #[serde(default)]
     pub effect: Option<Effect>,
-    /// Results per page; default 5, at most 20.
+    /// Results per page; default 20, at most 20.
     #[serde(default)]
     pub limit: Option<u32>,
     /// A previous page's `next_cursor`, with the same query and filters.
@@ -165,7 +168,7 @@ pub struct SearchToolsRequest {
     /// Keep only tools from this exact source: `wyrd` or an `Mcp` Card name.
     #[serde(default)]
     pub source: Option<String>,
-    /// Results per page; default 5, at most 20.
+    /// Results per page; default 20, at most 20.
     #[serde(default)]
     pub limit: Option<u32>,
     /// A previous page's `next_cursor`, with the same query and source.
@@ -198,12 +201,26 @@ pub struct SearchToolsResponse {
     pub next_cursor: Option<String>,
 }
 
-/// Input of `wyrd.describe_tool`.
+/// Input of `wyrd.describe_tool`: pass `tools` to describe up to 10 selected
+/// tools in one call, or `tool` for a single tool (never both).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DescribeToolRequest {
-    /// The tool ID, as search returns it.
-    pub tool: String,
+    /// One selected tool ID, as search returns it; mutually exclusive with `tools`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// Up to 10 selected tool IDs to describe in one call; mutually exclusive with `tool`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+}
+
+/// Multiple selected tool contracts returned by a batched `wyrd.describe_tool`
+/// request.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDefinitionsResponse {
+    /// Exact contracts in request order (deduplicated).
+    pub tools: Vec<ToolDefinition>,
 }
 
 /// One selected tool's exact contract.

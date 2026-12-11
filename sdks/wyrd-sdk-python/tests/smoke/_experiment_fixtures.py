@@ -1107,8 +1107,14 @@ def _extract_response_calls(response_payload: Any) -> tuple[str, ...]:
         name = str(item.get("name") or "")
         raw_args = item.get("arguments")
         args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args else {}
-        if name == "wyrd_describe_tool" and isinstance(args, Mapping) and args.get("tool"):
-            labels.append(f"wyrd_describe_tool({args['tool']})")
+        if name == "wyrd_describe_tool" and isinstance(args, Mapping):
+            if isinstance(args.get("tools"), list):
+                joined = ", ".join(str(t) for t in args["tools"])
+                labels.append(f"wyrd_describe_tool([{joined}])")
+            elif args.get("tool"):
+                labels.append(f"wyrd_describe_tool({args['tool']})")
+            else:
+                labels.append(name)
         elif name == "wyrd_tool" and isinstance(args, Mapping) and args.get("tool"):
             labels.append(f"wyrd_tool({args['tool']})")
         elif name:

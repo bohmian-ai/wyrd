@@ -25,7 +25,7 @@
 //! the engine-owned [`ToolCallsOwner`] of one step's attempts.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -41,8 +41,8 @@ use tokio::time::Instant;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::agent::{BuiltinTool, ExternalTool, McpSelection, ToolId};
 use wyrd_spec::discovery::{
-    Authorization, DescribeToolRequest, Effect, InvokeToolRequest, SearchToolsRequest,
-    SearchToolsResponse, ToolDefinition, ToolSummary,
+    Authorization, DescribeToolRequest, Effect, InvokeToolRequest, MAX_DESCRIBE_TOOLS,
+    SearchToolsRequest, SearchToolsResponse, ToolDefinition, ToolDefinitionsResponse, ToolSummary,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::reference::CardRef;
@@ -1425,20 +1425,21 @@ impl Control {
     const fn description(self) -> &'static str {
         match self {
             Self::Search => {
-                "Browse or search the tools selected for this Agent; call {\"limit\": 20} once \
-                 to list up to 20 selected tools at once instead of repeated keyword searches, \
-                 or filter by query/source and pass next_cursor for more. Batch independent \
-                 wyrd_describe_tool or wyrd_tool calls in one response; if a code-execution tool \
+                "Browse or search the tools selected for this Agent. Call {} once (no query) to \
+                 browse up to 20 selected tools at once instead of making separate keyword \
+                 searches; only pass query/source when the catalog has more than one page. Then \
+                 describe all needed tools in one wyrd_describe_tool({\"tools\": [...]}) call \
+                 and batch independent wyrd_tool calls in one response. If a code-execution tool \
                  (such as code.run) is listed, prefer chaining multi-step JSON tool calls in one \
                  script and invoke media/image tools directly. Every request counts toward the \
                  tool-call allowance."
             }
             Self::Describe => {
-                "Return one selected tool's exact description, argument JSON Schema, result \
-                 schema, source, and effect. Emit multiple wyrd_describe_tool calls in the same \
-                 response when you need several schemas; a tool whose ID and arguments are \
-                 already known needs no re-description. Describing grants nothing: the tool \
-                 authorizes its target when invoked."
+                "Return exact descriptions and argument JSON Schemas for selected tools. Pass \
+                 {\"tools\": [\"id1\", \"id2\", ...]} (up to 10 IDs) to describe every tool you \
+                 need in ONE call, or {\"tool\": \"id\"} for a single tool. A tool whose ID and \
+                 arguments are already known needs no re-description. Describing grants nothing: \
+                 the tool authorizes its target when invoked."
             }
             Self::Invoke => {
                 "Invoke one selected tool with {\"tool\": <ID from wyrd_search_tools>, \
@@ -1573,12 +1574,11 @@ impl ControlTool {
             Control::Describe => {
                 let request: DescribeToolRequest =
                     serde_json::from_value(args).map_err(|_| malformed())?;
-                let (entry, &at) = selected(catalog, &request.tool)?;
-                let inner = &dispatch.declared[at].inner;
-                let output_schema = inner.output_schema();
-                found(
-                    dispatch.limits.max_result_bytes,
-                    &ToolDefinition {
+                let build_definition = |tool_id: &str| -> Result<ToolDefinition, ToolError> {
+                    let (entry, &at) = selected(catalog, tool_id)?;
+                    let inner = &dispatch.declared[at].inner;
+                    let output_schema = inner.output_schema();
+                    Ok(ToolDefinition {
                         tool: entry.id.clone(),
                         description: inner.description().to_owned(),
                         input_schema: compact_schema_for_llm(entry.input_schema.clone()),
@@ -1587,8 +1587,31 @@ impl ControlTool {
                         source: entry.group.clone(),
                         effect: entry.effect,
                         authorization: Authorization::EvaluatedOnCall,
-                    },
-                )
+                    })
+                };
+                match (request.tool, request.tools) {
+                    (Some(tool_id), None) => {
+                        let definition = build_definition(&tool_id)?;
+                        found(dispatch.limits.max_result_bytes, &definition)
+                    }
+                    (None, Some(tool_ids))
+                        if !tool_ids.is_empty() && tool_ids.len() <= MAX_DESCRIBE_TOOLS =>
+                    {
+                        let mut seen = HashSet::with_capacity(tool_ids.len());
+                        let mut definitions = Vec::with_capacity(tool_ids.len());
+                        for tool_id in tool_ids {
+                            if !seen.insert(tool_id.clone()) {
+                                continue;
+                            }
+                            definitions.push(build_definition(&tool_id)?);
+                        }
+                        found(
+                            dispatch.limits.max_result_bytes,
+                            &ToolDefinitionsResponse { tools: definitions },
+                        )
+                    }
+                    _ => Err(malformed()),
+                }
             }
             Control::Invoke => {
                 let request: InvokeToolRequest =
@@ -2332,5 +2355,44 @@ mod tests {
                 .is_none()
         );
         assert_eq!(with_title_prop["required"], json!(["title"]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn batch_describe_returns_deduplicated_definitions_and_rejects_invalid_envelopes() {
+        use serde_json::json;
+        use wyrd_spec::card::agent::BuiltinTool;
+
+        let calls = ToolCallsOwner::default();
+        let controls = controls_over(
+            &[BuiltinTool::FsRead],
+            vec![Arc::new(StrictRead) as Arc<dyn skald_tool::AgentTool>],
+            &calls,
+        );
+        let describe = &controls[1];
+
+        let batch = describe
+            .invoke_call(
+                "call_batch",
+                json!({"tools": ["fs.read", "sentinels.sentinel_0", "fs.read"]}),
+            )
+            .await
+            .expect("batch describe succeeds");
+        let tools = batch["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["tool"], json!("fs.read"));
+        assert_eq!(tools[1]["tool"], json!("sentinels.sentinel_0"));
+
+        // Empty list, both tool+tools, and > MAX_DESCRIBE_TOOLS are rejected.
+        for bad in [
+            json!({"tools": []}),
+            json!({"tool": "fs.read", "tools": ["sentinels.sentinel_0"]}),
+            json!({}),
+            json!({"tools": vec!["fs.read"; super::MAX_DESCRIBE_TOOLS + 1]}),
+        ] {
+            assert!(
+                describe.invoke_call("call_bad", bad.clone()).await.is_err(),
+                "expected invalid describe envelope to fail: {bad}"
+            );
+        }
     }
 }

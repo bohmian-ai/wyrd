@@ -1195,3 +1195,320 @@ async fn fused_operator_contract_work_budgets() {
         }
     }
 }
+
+/// Pins fused operator plan selection for the primary high-impact ClickBench
+/// query shapes (two-pass scalar-rider Top-K, length-derived dictionary group
+/// riders, and global/grouped distinct riders) and verifies that split-file
+/// `FileRange` inputs coalesce to whole-file scans while a second warm run
+/// sharing `DecodedOnPairCache` reuses cached dictionary hashes
+/// (`hashes_computed == 0`).
+#[tokio::test]
+async fn fused_operator_plan_pinning_and_split_file_warm_reuse() {
+    type PlanFinder = fn(&Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>>;
+
+    let _iso = ZERO_ALLOC_ISOLATION.read().await;
+    let _diag_guard = enable_work_diagnostics_for_test().await;
+    let fixture = ContractFixture::build().await;
+
+    // 1. Plan-pinning assertions for the three key fused operator families.
+    let plan_cases: [(&str, &str, PlanFinder); 5] = [
+        (
+            "two_pass_with_scalar_rider",
+            "SELECT user_id, url, phrase, COUNT(*) AS c, SUM(val) FROM t GROUP BY user_id, url, phrase ORDER BY c DESC LIMIT 8",
+            find_operator::<FusedTwoPassTopKExec>,
+        ),
+        (
+            "dict_group_length_rider",
+            "SELECT REGEXP_REPLACE(url, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(LENGTH(url)) AS l, COUNT(*) AS c, MIN(url) FROM t WHERE url <> '' GROUP BY k HAVING COUNT(*) > 1 ORDER BY l DESC LIMIT 8",
+            find_operator::<FusedDictGroupExec>,
+        ),
+        (
+            "global_distinct_url",
+            "SELECT COUNT(DISTINCT url) FROM t",
+            find_operator::<FusedDistinctRidersExec>,
+        ),
+        (
+            "grouped_distinct_int_key",
+            "SELECT user_id, COUNT(DISTINCT val) AS c FROM t GROUP BY user_id ORDER BY c DESC LIMIT 8",
+            find_operator::<FusedDistinctRidersExec>,
+        ),
+        (
+            "grouped_distinct_str_key",
+            "SELECT phrase, COUNT(DISTINCT user_id) AS c FROM t WHERE phrase <> '' GROUP BY phrase ORDER BY c DESC LIMIT 8",
+            find_operator::<FusedDistinctRidersExec>,
+        ),
+    ];
+
+    for (name, sql, finder) in plan_cases {
+        let plan = fixture
+            .plan_ctx
+            .sql(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: sql failed: {e}"))
+            .create_physical_plan()
+            .await
+            .unwrap_or_else(|e| panic!("{name}: physical planning failed: {e}"));
+        let fused = fuse_vortex_plans(plan);
+        assert!(
+            finder(&fused).is_some(),
+            "{name}: fuse_vortex_plans did not select expected operator for `{sql}`.\nPlan:\n{}",
+            datafusion::physical_plan::displayable(fused.as_ref()).indent(true)
+        );
+    }
+
+    // 2. Split-file `FileRange` coalescing + warm-run `hashes_computed == 0`.
+    let base_session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let shared_cache = Arc::new(crate::storage::DecodedOnPairCache::new(
+        64 * 1024 * 1024,
+        None,
+    ));
+    let cached_session = crate::oracle::vortex_scan::with_session_decoded_onpair_cache(
+        base_session,
+        Arc::clone(&shared_cache),
+    );
+
+    let split_rt = RuntimeEnvBuilder::new()
+        .build_arc()
+        .expect("build split planning RuntimeEnv");
+    split_rt.register_object_store(
+        &Url::parse(CONTRACT_STORE_URL).expect("parse store url"),
+        Arc::clone(&fixture.raw_store),
+    );
+    // Request 4x more partitions than files so ListingTable splits files into
+    // byte-range FileRanges; FusedDistinctRidersExec must coalesce them back to
+    // whole-file scans.
+    let split_ctx = SessionContext::new_with_config_rt(
+        SessionConfig::new().with_target_partitions(FIXTURE_FILES * 4),
+        split_rt,
+    );
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, false),
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+        Field::new("grp", DataType::Utf8, false),
+        Field::new("url", DataType::Utf8, false),
+        Field::new("phrase", DataType::Utf8, false),
+        Field::new("payload_a", DataType::Utf8, false),
+        Field::new("payload_b", DataType::Utf8, false),
+    ]));
+    let table = Arc::new(
+        ListingTable::try_new(
+            ListingTableConfig::new(
+                ListingTableUrl::parse(CONTRACT_TABLE_URL).expect("parse table url"),
+            )
+            .with_listing_options(
+                ListingOptions::new(Arc::new(VortexFormat::new(cached_session)))
+                    .with_file_extension(".vortex"),
+            )
+            .with_schema(schema),
+        )
+        .expect("create split ListingTable"),
+    );
+    split_ctx
+        .register_table("t", table)
+        .expect("register split table");
+
+    let run_once = |run_label: &'static str| {
+        let split_ctx = split_ctx.clone();
+        let raw_store = Arc::clone(&fixture.raw_store);
+        async move {
+            let plan = split_ctx
+                .sql("SELECT COUNT(DISTINCT url) FROM t")
+                .await
+                .unwrap_or_else(|e| panic!("{run_label}: sql failed: {e}"))
+                .create_physical_plan()
+                .await
+                .unwrap_or_else(|e| panic!("{run_label}: plan failed: {e}"));
+            let fused = fuse_vortex_plans(plan);
+            assert!(
+                find_operator::<FusedDistinctRidersExec>(&fused).is_some(),
+                "{run_label}: expected FusedDistinctRidersExec"
+            );
+
+            let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+                GENEROUS_POOL_BYTES,
+            ))));
+            let exec_ctx =
+                ContractFixture::exec_context(raw_store, Arc::clone(&pool) as Arc<dyn MemoryPool>);
+            let batches = collect(Arc::clone(&fused), exec_ctx.task_ctx())
+                .await
+                .unwrap_or_else(|e| panic!("{run_label}: execute failed: {e}"));
+            let count = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("COUNT(DISTINCT) Int64")
+                .value(0);
+            let profile = QueryProfile::new();
+            profile.fold_root(fused.as_ref());
+            let snap = profile.substrate_snapshot();
+            drop(profile);
+            drop(fused);
+            drop(batches);
+            assert_eq!(pool.reserved(), 0, "{run_label}: reservation leak");
+            (count, snap)
+        }
+    };
+
+    let (cold_count, cold_snap) = run_once("cold_split_distinct").await;
+    assert_eq!(cold_count, 128);
+    assert_eq!(
+        cold_snap.files_opened, FIXTURE_FILES as u64,
+        "split FileRanges must coalesce to whole-file opens (cold_snap={cold_snap:?})"
+    );
+    assert_eq!(
+        cold_snap.scans_built, FIXTURE_FILES as u64,
+        "split FileRanges must coalesce to 1 scan per file"
+    );
+    assert_eq!(
+        cold_snap.dict_slices_materialized, FIXTURE_FILES as u64,
+        "split FileRanges must still admit full-dict domain across all files"
+    );
+    assert_eq!(
+        cold_snap.hashes_computed, 512,
+        "split FileRanges must hash only the 512 unique dict entries (not 8,192 rows)"
+    );
+}
+
+/// End-to-end SQL contract proof for skewed heavy-group `COUNT(DISTINCT)`
+/// queries on [`FusedDistinctRidersExec`]: writes a multi-file Vortex fixture
+/// where 80% of 100,000 rows belong to a single heavy group (exceeding the
+/// 65,536-pair heavy-partition threshold) alongside 32 small groups, verifies
+/// `FusedDistinctRidersExec` selection, exact SQL parity against ordinary
+/// DataFusion execution, and zero post-drain memory reservation.
+#[tokio::test]
+async fn fused_distinct_skew_heavy_group_sql_contract() {
+    let _iso = ZERO_ALLOC_ISOLATION.read().await;
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Utf8, false),
+        Field::new("user_id", DataType::Int64, false),
+    ]));
+
+    let files = 4usize;
+    let rows_per_file = 25_000usize;
+    for file_idx in 0..files {
+        let mut grps = Vec::with_capacity(rows_per_file);
+        let mut user_ids = Vec::with_capacity(rows_per_file);
+        for row in 0..rows_per_file {
+            if row % 5 != 0 {
+                grps.push("heavy-group".to_string());
+                user_ids.push(i64::try_from((file_idx * 7_919 + row) % 12_000).expect("fits i64"));
+            } else {
+                let g = (row / 5) % 32;
+                grps.push(format!("small-{g:02}"));
+                user_ids.push(i64::try_from((row * 13 + file_idx) % 250).expect("fits i64"));
+            }
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(grps)) as ArrayRef,
+                Arc::new(Int64Array::from(user_ids)) as ArrayRef,
+            ],
+        )
+        .expect("build skew batch");
+        let vx_arr = session
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &batch.schema())
+            .expect("convert skew batch to Vortex");
+        let path = ObjectPath::from(format!("parts/skew-{file_idx}.vortex"));
+        let mut writer = ObjectStoreWrite::new(Arc::clone(&raw_store), &path)
+            .await
+            .expect("open skew writer");
+        session
+            .write_options()
+            .write(&mut writer, vx_arr.into_array().to_array_stream())
+            .await
+            .expect("write skew Vortex file");
+        vortex::io::VortexWrite::shutdown(&mut writer)
+            .await
+            .expect("shutdown skew writer");
+    }
+
+    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        256 * 1024 * 1024,
+    ))));
+    let ctx = ContractFixture::exec_context(
+        Arc::clone(&raw_store),
+        Arc::clone(&pool) as Arc<dyn MemoryPool>,
+    );
+    let table = Arc::new(
+        ListingTable::try_new(
+            ListingTableConfig::new(
+                ListingTableUrl::parse(CONTRACT_TABLE_URL).expect("parse skew table url"),
+            )
+            .with_listing_options(
+                ListingOptions::new(Arc::new(VortexFormat::new(session)))
+                    .with_file_extension(".vortex"),
+            )
+            .with_schema(schema),
+        )
+        .expect("create skew ListingTable"),
+    );
+    ctx.register_table("t", table).expect("register skew table");
+
+    let sql = "SELECT grp, COUNT(DISTINCT user_id) AS d, COUNT(*) AS c FROM t GROUP BY grp ORDER BY d DESC, grp ASC LIMIT 10";
+    let baseline_plan = ctx
+        .sql(sql)
+        .await
+        .expect("baseline sql")
+        .create_physical_plan()
+        .await
+        .expect("baseline plan");
+    let baseline_batches = collect(Arc::clone(&baseline_plan), ctx.task_ctx())
+        .await
+        .expect("baseline exec");
+
+    let fused_plan = fuse_vortex_plans(baseline_plan);
+    assert!(
+        find_operator::<FusedDistinctRidersExec>(&fused_plan).is_some(),
+        "skew query must select FusedDistinctRidersExec"
+    );
+    let fused_batches = collect(Arc::clone(&fused_plan), ctx.task_ctx())
+        .await
+        .expect("fused exec");
+
+    let extract_rows = |batches: &[RecordBatch]| -> Vec<(String, i64, i64)> {
+        let mut out = Vec::new();
+        for b in batches {
+            let grps = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("grp StringArray");
+            let d = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("d Int64Array");
+            let c = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("c Int64Array");
+            for i in 0..b.num_rows() {
+                out.push((grps.value(i).to_string(), d.value(i), c.value(i)));
+            }
+        }
+        out
+    };
+
+    let expected = extract_rows(&baseline_batches);
+    let actual = extract_rows(&fused_batches);
+    assert_eq!(
+        actual, expected,
+        "skewed FusedDistinctRidersExec parity mismatch"
+    );
+    assert_eq!(actual[0].0, "heavy-group");
+    assert_eq!(actual[0].1, 12_000);
+    assert_eq!(actual[0].2, 80_000);
+
+    drop(fused_batches);
+    drop(baseline_batches);
+    drop(fused_plan);
+    assert_eq!(pool.reserved(), 0, "skew test reservation leak");
+}

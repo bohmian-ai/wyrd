@@ -22,11 +22,12 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BinaryViewArray, BinaryViewBuilder, BooleanArray,
-    Date32Array, Date64Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, Int64Builder, LargeBinaryArray, LargeBinaryBuilder, LargeStringArray,
-    LargeStringBuilder, StringArray, StringBuilder, StringViewArray, StringViewBuilder,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, new_null_array,
+    Date32Array, Date64Array, Float32Array, Float64Array, Float64Builder, Int8Array, Int16Array,
+    Int32Array, Int32Builder, Int64Array, Int64Builder, LargeBinaryArray, LargeBinaryBuilder,
+    LargeStringArray, LargeStringBuilder, StringArray, StringBuilder, StringViewArray,
+    StringViewBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt32Builder, UInt64Array, UInt64Builder, new_null_array,
 };
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -36,6 +37,7 @@ use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 use datafusion::scalar::ScalarValue;
+use num_traits::ToPrimitive as _;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::mask::Mask;
@@ -49,6 +51,15 @@ use crate::oracle::fused::keys::{GroupKey, GroupKeyTable};
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::fused::spec::AggregateOutputMode;
 use crate::storage::file_cache::RetainedFlatDict;
+
+/// Length metric computed over the grouped string/binary column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LengthMetric {
+    /// Unicode scalar value count (`LENGTH` / `CHAR_LENGTH` / `CHARACTER_LENGTH`).
+    CharLength,
+    /// Raw byte length (`OCTET_LENGTH` / `BYTE_LENGTH`).
+    ByteLength,
+}
 
 /// Supported aggregate operations in [`crate::oracle::fused::FusedDictGroupExec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +77,36 @@ pub(crate) enum DictGroupAggKind {
     MaxSameCol {
         /// Exact Arrow output type (`Utf8`, `Utf8View`, `LargeUtf8`, `Binary`, etc.).
         data_type: DataType,
+    },
+    /// `AVG(length(source_col))` or `AVG(octet_length(source_col))` folded once
+    /// per live dictionary code as `(sum_len += len * freq, cnt += freq)`.
+    AvgLengthSameCol {
+        /// Whether to measure Unicode character count or raw byte length.
+        metric: LengthMetric,
+    },
+    /// `SUM(length(source_col))` or `SUM(octet_length(source_col))` folded once
+    /// per live dictionary code as `sum_len += len * freq`.
+    SumLengthSameCol {
+        /// Whether to measure Unicode character count or raw byte length.
+        metric: LengthMetric,
+        /// Exact Arrow output type (`Int64`, `UInt64`, or `Float64`).
+        output_type: DataType,
+    },
+    /// `MIN(length(source_col))` or `MIN(octet_length(source_col))` folded once
+    /// per live dictionary code.
+    MinLengthSameCol {
+        /// Whether to measure Unicode character count or raw byte length.
+        metric: LengthMetric,
+        /// Exact Arrow output type (`Int32`, `Int64`, `UInt32`, `UInt64`, or `Float64`).
+        output_type: DataType,
+    },
+    /// `MAX(length(source_col))` or `MAX(octet_length(source_col))` folded once
+    /// per live dictionary code.
+    MaxLengthSameCol {
+        /// Whether to measure Unicode character count or raw byte length.
+        metric: LengthMetric,
+        /// Exact Arrow output type (`Int32`, `Int64`, `UInt32`, `UInt64`, or `Float64`).
+        output_type: DataType,
     },
 }
 
@@ -102,13 +143,37 @@ pub(crate) struct DictTopKSpec {
 }
 
 impl DictGroupAggKind {
-    /// Returns the exact Arrow [`DataType`] emitted by this aggregate in
-    /// [`AggregateOutputMode::Partial`] (and final) mode.
+    /// Returns the number of Arrow output columns emitted by this aggregate in
+    /// `mode` (`AvgLengthSameCol` emits `[count: UInt64, sum: Float64]` in
+    /// [`AggregateOutputMode::Partial`]; all others emit 1 column).
+    #[inline]
     #[must_use]
-    pub(crate) fn output_type(&self) -> DataType {
-        match self {
-            Self::CountStar | Self::CountSameCol => DataType::Int64,
-            Self::MinSameCol { data_type } | Self::MaxSameCol { data_type } => data_type.clone(),
+    pub(crate) const fn output_col_count(&self, mode: AggregateOutputMode) -> usize {
+        match (self, mode) {
+            (Self::AvgLengthSameCol { .. }, AggregateOutputMode::Partial) => 2,
+            _ => 1,
+        }
+    }
+
+    /// Returns the exact Arrow [`DataType`]s emitted by this aggregate in
+    /// `mode`.
+    #[must_use]
+    pub(crate) fn output_types(&self, mode: AggregateOutputMode) -> Vec<DataType> {
+        match (self, mode) {
+            (Self::CountStar | Self::CountSameCol, _) => vec![DataType::Int64],
+            (Self::MinSameCol { data_type } | Self::MaxSameCol { data_type }, _) => {
+                vec![data_type.clone()]
+            }
+            (Self::AvgLengthSameCol { .. }, AggregateOutputMode::Partial) => {
+                vec![DataType::UInt64, DataType::Float64]
+            }
+            (Self::AvgLengthSameCol { .. }, _) => vec![DataType::Float64],
+            (
+                Self::SumLengthSameCol { output_type, .. }
+                | Self::MinLengthSameCol { output_type, .. }
+                | Self::MaxLengthSameCol { output_type, .. },
+                _,
+            ) => vec![output_type.clone()],
         }
     }
 }
@@ -302,6 +367,57 @@ impl DictValuesSlice {
                 ))
             }
         }
+    }
+
+    /// Returns the raw byte length (`octet_length`) of dictionary entry `code`
+    /// in `O(1)` without reading string payload bytes (`Ok(None)` when `code`
+    /// refers to a `NULL` dictionary entry).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if `code` is out of bounds.
+    #[inline]
+    pub(crate) fn byte_len(&self, code: u32) -> DataFusionResult<Option<u64>> {
+        match self {
+            Self::Flat(retained) => {
+                let flat = retained.flat();
+                let len = flat.byte_len(code).ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "dictionary code {code} out of bounds for dict_len={}",
+                        flat.len()
+                    ))
+                })?;
+                Ok(Some(u64::try_from(len).unwrap_or(u64::MAX)))
+            }
+            Self::VarBinView { values, validity } => {
+                let idx = code as usize;
+                if idx >= values.len() {
+                    return Err(DataFusionError::Internal(format!(
+                        "dictionary code {code} out of bounds for dict_len={}",
+                        values.len()
+                    )));
+                }
+                if !validity.value(idx) {
+                    return Ok(None);
+                }
+                Ok(Some(u64::from(values.views()[idx].len())))
+            }
+        }
+    }
+
+    /// Returns the Unicode scalar value count (`char_length`) of dictionary
+    /// entry `code`, using an `O(1)` ASCII fast path (`bytes.len()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if `code` is out of bounds.
+    #[inline]
+    pub(crate) fn char_len(&self, code: u32) -> DataFusionResult<Option<u64>> {
+        let Some(bytes) = self.get_opt_bytes(code)? else {
+            return Ok(None);
+        };
+        let char_count = crate::oracle::vortex_engine::dict_eval::utf8_char_len(bytes);
+        Ok(Some(u64::try_from(char_count).unwrap_or(u64::MAX)))
     }
 }
 
@@ -1053,6 +1169,22 @@ fn arrow_slice_payload_bytes(col: &dyn Array) -> usize {
     }
 }
 
+/// Dense per-group accumulator for `AVG(length(col))` and `SUM(length(col))`.
+///
+/// Stores `sum` in `u128` so folding `len * freq` across billions of rows never
+/// overflows or accumulates floating-point rounding drift.
+#[derive(Clone, Copy, Debug, Default)]
+struct LengthSumCount {
+    /// Sum of non-null lengths folded across all rows in this group.
+    sum: u128,
+    /// Count of non-null rows folded into [`Self::sum`].
+    count: u64,
+}
+
+/// Sentinel value stored in [`DictGroupAccumulator::len_minmax_lanes`] when no
+/// non-null length has been observed for a group yet.
+const LEN_MINMAX_EMPTY: u64 = u64::MAX;
+
 /// Columnar storage lane index for one aggregate slot in
 /// [`DictGroupAccumulator`].
 #[derive(Clone, Copy, Debug)]
@@ -1062,14 +1194,42 @@ enum AggLaneSlot {
     /// Dense contiguous [`DeferredStringExtremum`] lane at
     /// `extremum_lanes[lane_idx]`.
     Extremum(usize),
+    /// Dense contiguous [`LengthSumCount`] lane at `len_sum_lanes[lane_idx]`.
+    LenSum(usize),
+    /// Dense contiguous `u64` (`LEN_MINMAX_EMPTY` = empty) lane at
+    /// `len_minmax_lanes[lane_idx]`.
+    LenMinMax(usize),
+}
+
+/// Derived lane counts and feature flags produced by
+/// [`DictGroupAccumulator::build_lane_layout`].
+struct AggLaneLayout {
+    /// Mapping from aggregate index `0..aggs.len()` to its dense lane slot.
+    agg_slots: Vec<AggLaneSlot>,
+    /// Number of dense `u64` count lanes.
+    num_count: usize,
+    /// Number of dense deferred string extremum lanes.
+    num_ext: usize,
+    /// Number of dense `(sum: u128, count: u64)` length lanes.
+    num_len_sum: usize,
+    /// Number of dense `u64` length `MIN`/`MAX` lanes.
+    num_len_minmax: usize,
+    /// Whether any aggregate is `CountSameCol`.
+    has_count_same_col: bool,
+    /// Whether any length aggregate requires raw byte lengths.
+    has_byte_len_agg: bool,
+    /// Whether any length aggregate requires Unicode character counts.
+    has_char_len_agg: bool,
 }
 
 /// Cross-file dictionary-domain grouped aggregate accumulator.
 ///
 /// Stores `COUNT(*)` / `COUNT(col)` states in dense contiguous `Vec<u64>`
-/// column lanes (8 bytes/group, zero per-group heap allocations) and allocates
-/// [`DeferredStringExtremum`] lanes only when `MIN`/`MAX` aggregates are
-/// present.
+/// column lanes (8 bytes/group, zero per-group heap allocations), allocates
+/// [`DeferredStringExtremum`] lanes only when `MIN`/`MAX` string aggregates are
+/// present, and allocates [`LengthSumCount`] / `u64` length lanes only when
+/// length-derived aggregates (`AVG`/`SUM`/`MIN`/`MAX` of `char_length` /
+/// `octet_length`) are present.
 pub(crate) struct DictGroupAccumulator {
     /// Cross-file group key identity table (`64-bit hash + exact byte equality`).
     keys: GroupKeyTable,
@@ -1078,6 +1238,12 @@ pub(crate) struct DictGroupAccumulator {
     /// Dense contiguous extremum lanes (`extremum_lanes[lane][group_id]`),
     /// empty for COUNT-only plans.
     extremum_lanes: Vec<Vec<DeferredStringExtremum>>,
+    /// Dense contiguous `(sum: u128, count: u64)` length lanes for
+    /// `AVG`/`SUM` of `char_length`/`octet_length`.
+    len_sum_lanes: Vec<Vec<LengthSumCount>>,
+    /// Dense contiguous `u64` length lanes (`LEN_MINMAX_EMPTY` = empty) for
+    /// `MIN`/`MAX` of `char_length`/`octet_length`.
+    len_minmax_lanes: Vec<Vec<u64>>,
     /// Mapping from aggregate index `0..aggs.len()` to its dense storage lane.
     agg_slots: Vec<AggLaneSlot>,
     /// Pinned [`RetainedFlatDict`] registry backing deferred `MIN`/`MAX` locators.
@@ -1086,6 +1252,10 @@ pub(crate) struct DictGroupAccumulator {
     aggs: Vec<DictGroupAggKind>,
     /// Precomputed flag indicating whether any aggregate is `CountSameCol`.
     has_count_same_col: bool,
+    /// Precomputed flag indicating whether any length aggregate needs byte length.
+    has_byte_len_agg: bool,
+    /// Precomputed flag indicating whether any length aggregate needs char length.
+    has_char_len_agg: bool,
     /// Incremental heap byte total for [`DeferredStringExtremum::Owned`]
     /// fallback buffers, keeping [`Self::allocated_bytes`] `O(1)`.
     owned_extremum_bytes: usize,
@@ -1104,31 +1274,61 @@ pub(crate) struct DictGroupAccumulator {
 }
 
 impl DictGroupAccumulator {
-    /// Builds the `(agg_slots, count_lane_count, extremum_lane_count, has_count_same_col)`
-    /// layout metadata for `aggs`.
-    fn build_lane_layout(aggs: &[DictGroupAggKind]) -> (Vec<AggLaneSlot>, usize, usize, bool) {
+    /// Builds the dense lane layout metadata for `aggs`.
+    fn build_lane_layout(aggs: &[DictGroupAggKind]) -> AggLaneLayout {
         let mut agg_slots = Vec::with_capacity(aggs.len());
-        let mut count_lanes = 0_usize;
-        let mut extremum_lanes = 0_usize;
+        let mut num_count = 0_usize;
+        let mut num_ext = 0_usize;
+        let mut num_len_sum = 0_usize;
+        let mut num_len_minmax = 0_usize;
         let mut has_count_same_col = false;
+        let mut has_byte_len_agg = false;
+        let mut has_char_len_agg = false;
         for kind in aggs {
             match kind {
                 DictGroupAggKind::CountStar => {
-                    agg_slots.push(AggLaneSlot::Count(count_lanes));
-                    count_lanes += 1;
+                    agg_slots.push(AggLaneSlot::Count(num_count));
+                    num_count += 1;
                 }
                 DictGroupAggKind::CountSameCol => {
-                    agg_slots.push(AggLaneSlot::Count(count_lanes));
-                    count_lanes += 1;
+                    agg_slots.push(AggLaneSlot::Count(num_count));
+                    num_count += 1;
                     has_count_same_col = true;
                 }
                 DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. } => {
-                    agg_slots.push(AggLaneSlot::Extremum(extremum_lanes));
-                    extremum_lanes += 1;
+                    agg_slots.push(AggLaneSlot::Extremum(num_ext));
+                    num_ext += 1;
+                }
+                DictGroupAggKind::AvgLengthSameCol { metric }
+                | DictGroupAggKind::SumLengthSameCol { metric, .. } => {
+                    agg_slots.push(AggLaneSlot::LenSum(num_len_sum));
+                    num_len_sum += 1;
+                    match metric {
+                        LengthMetric::ByteLength => has_byte_len_agg = true,
+                        LengthMetric::CharLength => has_char_len_agg = true,
+                    }
+                }
+                DictGroupAggKind::MinLengthSameCol { metric, .. }
+                | DictGroupAggKind::MaxLengthSameCol { metric, .. } => {
+                    agg_slots.push(AggLaneSlot::LenMinMax(num_len_minmax));
+                    num_len_minmax += 1;
+                    match metric {
+                        LengthMetric::ByteLength => has_byte_len_agg = true,
+                        LengthMetric::CharLength => has_char_len_agg = true,
+                    }
                 }
             }
         }
-        (agg_slots, count_lanes, extremum_lanes, has_count_same_col)
+        AggLaneLayout {
+            agg_slots,
+            num_count,
+            num_ext,
+            num_len_sum,
+            num_len_minmax,
+            has_count_same_col,
+            has_byte_len_agg,
+            has_char_len_agg,
+        }
     }
 
     /// Conservative worst-case heap byte growth when inserting up to
@@ -1175,6 +1375,32 @@ impl DictGroupAccumulator {
                 );
             }
         }
+        for lane in &self.len_sum_lanes {
+            if new_len > lane.capacity() {
+                let next_cap = new_len
+                    .next_power_of_two()
+                    .max(lane.capacity().saturating_mul(2))
+                    .max(4);
+                lane_growth = lane_growth.saturating_add(
+                    next_cap
+                        .saturating_sub(lane.capacity())
+                        .saturating_mul(size_of::<LengthSumCount>()),
+                );
+            }
+        }
+        for lane in &self.len_minmax_lanes {
+            if new_len > lane.capacity() {
+                let next_cap = new_len
+                    .next_power_of_two()
+                    .max(lane.capacity().saturating_mul(2))
+                    .max(4);
+                lane_growth = lane_growth.saturating_add(
+                    next_cap
+                        .saturating_sub(lane.capacity())
+                        .saturating_mul(size_of::<u64>()),
+                );
+            }
+        }
         let keys_meta_growth = self.keys.worst_case_meta_growth_bytes(max_new);
         let arena_growth = self
             .keys
@@ -1188,15 +1414,19 @@ impl DictGroupAccumulator {
     /// Creates an empty accumulator for `aggs`.
     #[must_use]
     pub(crate) fn new(aggs: &[DictGroupAggKind]) -> Self {
-        let (agg_slots, num_count, num_ext, has_count_same_col) = Self::build_lane_layout(aggs);
+        let layout = Self::build_lane_layout(aggs);
         Self {
             keys: GroupKeyTable::new(),
-            count_lanes: (0..num_count).map(|_| Vec::new()).collect(),
-            extremum_lanes: (0..num_ext).map(|_| Vec::new()).collect(),
-            agg_slots,
+            count_lanes: (0..layout.num_count).map(|_| Vec::new()).collect(),
+            extremum_lanes: (0..layout.num_ext).map(|_| Vec::new()).collect(),
+            len_sum_lanes: (0..layout.num_len_sum).map(|_| Vec::new()).collect(),
+            len_minmax_lanes: (0..layout.num_len_minmax).map(|_| Vec::new()).collect(),
+            agg_slots: layout.agg_slots,
             registry: DictRegistry::default(),
             aggs: aggs.to_vec(),
-            has_count_same_col,
+            has_count_same_col: layout.has_count_same_col,
+            has_byte_len_agg: layout.has_byte_len_agg,
+            has_char_len_agg: layout.has_char_len_agg,
             owned_extremum_bytes: 0,
             #[cfg(test)]
             derived_key_interns: 0,
@@ -1223,19 +1453,27 @@ impl DictGroupAccumulator {
         expected_groups: usize,
         arena_bytes: usize,
     ) -> Self {
-        let (agg_slots, num_count, num_ext, has_count_same_col) = Self::build_lane_layout(aggs);
+        let layout = Self::build_lane_layout(aggs);
         Self {
             keys: GroupKeyTable::with_capacity_and_arena(expected_groups, arena_bytes),
-            count_lanes: (0..num_count)
+            count_lanes: (0..layout.num_count)
                 .map(|_| Vec::with_capacity(expected_groups))
                 .collect(),
-            extremum_lanes: (0..num_ext)
+            extremum_lanes: (0..layout.num_ext)
                 .map(|_| Vec::with_capacity(expected_groups))
                 .collect(),
-            agg_slots,
+            len_sum_lanes: (0..layout.num_len_sum)
+                .map(|_| Vec::with_capacity(expected_groups))
+                .collect(),
+            len_minmax_lanes: (0..layout.num_len_minmax)
+                .map(|_| Vec::with_capacity(expected_groups))
+                .collect(),
+            agg_slots: layout.agg_slots,
             registry: DictRegistry::default(),
             aggs: aggs.to_vec(),
-            has_count_same_col,
+            has_count_same_col: layout.has_count_same_col,
+            has_byte_len_agg: layout.has_byte_len_agg,
+            has_char_len_agg: layout.has_char_len_agg,
             owned_extremum_bytes: 0,
             #[cfg(test)]
             derived_key_interns: 0,
@@ -1255,6 +1493,12 @@ impl DictGroupAccumulator {
             lane.clear();
         }
         for lane in &mut self.extremum_lanes {
+            lane.clear();
+        }
+        for lane in &mut self.len_sum_lanes {
+            lane.clear();
+        }
+        for lane in &mut self.len_minmax_lanes {
             lane.clear();
         }
         self.registry.clear_retain_capacity();
@@ -1280,6 +1524,16 @@ impl DictGroupAccumulator {
             }
         }
         for lane in &mut self.extremum_lanes {
+            if expected_groups > lane.capacity() {
+                lane.reserve_exact(expected_groups);
+            }
+        }
+        for lane in &mut self.len_sum_lanes {
+            if expected_groups > lane.capacity() {
+                lane.reserve_exact(expected_groups);
+            }
+        }
+        for lane in &mut self.len_minmax_lanes {
             if expected_groups > lane.capacity() {
                 lane.reserve_exact(expected_groups);
             }
@@ -1347,6 +1601,14 @@ impl DictGroupAccumulator {
         !self.extremum_lanes.is_empty()
     }
 
+    /// Returns `true` if any configured aggregate tracks a length-derived
+    /// aggregate (`AVG`/`SUM`/`MIN`/`MAX` of `char_length`/`octet_length`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_length_agg(&self) -> bool {
+        self.has_byte_len_agg || self.has_char_len_agg
+    }
+
     /// Validates that `spec.count_agg_idx` names a `COUNT(*)` or `COUNT(col)`
     /// aggregate in `self.aggs`.
     #[inline]
@@ -1382,12 +1644,18 @@ impl DictGroupAccumulator {
         }
         let mut num_count = 0_usize;
         let mut num_ext = 0_usize;
+        let mut num_len_sum = 0_usize;
+        let mut num_len_minmax = 0_usize;
         for kind in aggs {
             match kind {
                 DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol => num_count += 1,
                 DictGroupAggKind::MinSameCol { .. } | DictGroupAggKind::MaxSameCol { .. } => {
                     num_ext += 1;
                 }
+                DictGroupAggKind::AvgLengthSameCol { .. }
+                | DictGroupAggKind::SumLengthSameCol { .. } => num_len_sum += 1,
+                DictGroupAggKind::MinLengthSameCol { .. }
+                | DictGroupAggKind::MaxLengthSameCol { .. } => num_len_minmax += 1,
             }
         }
         let has_extremum = num_ext > 0;
@@ -1440,6 +1708,14 @@ impl DictGroupAccumulator {
             .saturating_add(
                 n.saturating_mul(num_ext)
                     .saturating_mul(size_of::<DeferredStringExtremum>()),
+            )
+            .saturating_add(
+                n.saturating_mul(num_len_sum)
+                    .saturating_mul(size_of::<LengthSumCount>()),
+            )
+            .saturating_add(
+                n.saturating_mul(num_len_minmax)
+                    .saturating_mul(size_of::<u64>()),
             )
             .saturating_add(owned_ext_bytes);
         let total_dicts: usize = sources.iter().map(|s| s.registry.dicts().len()).sum();
@@ -1598,6 +1874,20 @@ impl DictGroupAccumulator {
             })
             .sum::<usize>()
             .saturating_add(owned_ext_bytes);
+        let len_sum_bytes: usize = self
+            .len_sum_lanes
+            .iter()
+            .map(|lane| {
+                lane.capacity()
+                    .max(n)
+                    .saturating_mul(size_of::<LengthSumCount>())
+            })
+            .sum();
+        let len_minmax_bytes: usize = self
+            .len_minmax_lanes
+            .iter()
+            .map(|lane| lane.capacity().max(n).saturating_mul(size_of::<u64>()))
+            .sum();
 
         let needed_registry = DictRegistry::estimate_bytes(participating_dicts)
             .saturating_add(participating_varbinview_bytes);
@@ -1612,6 +1902,8 @@ impl DictGroupAccumulator {
             .saturating_add(hashes_bytes)
             .saturating_add(count_bytes)
             .saturating_add(ext_bytes)
+            .saturating_add(len_sum_bytes)
+            .saturating_add(len_minmax_bytes)
             .saturating_add(arena_bytes)
             .saturating_add(registry_bytes);
         Ok((total, exact_payload_bytes))
@@ -1625,6 +1917,12 @@ impl DictGroupAccumulator {
         }
         for lane in &mut self.extremum_lanes {
             lane.push(DeferredStringExtremum::Empty);
+        }
+        for lane in &mut self.len_sum_lanes {
+            lane.push(LengthSumCount::default());
+        }
+        for lane in &mut self.len_minmax_lanes {
+            lane.push(LEN_MINMAX_EMPTY);
         }
     }
 
@@ -1885,10 +2183,11 @@ impl DictGroupAccumulator {
                             };
                         let eval_ref = evaluated.as_ref();
 
+                        let needs_len = self.has_length_agg();
                         // Walk evaluated keys with adjacent equal-derived-key run
                         // collapse so consecutive dictionary codes mapping to the
                         // same derived key perform ONE hash-table intern and ONE
-                        // count fold.
+                        // count/length fold.
                         let mut run_start = 0_usize;
                         while run_start < chunk_len {
                             if (run_start & RADIX_CANCEL_POLL_MASK) == 0
@@ -1899,9 +2198,34 @@ impl DictGroupAccumulator {
                                 ));
                             }
                             let first_code = chunk_codes[run_start];
-                            let mut run_count = counter.count_of(first_code);
+                            let first_freq = counter.count_of(first_code);
+                            let mut run_count = first_freq;
                             let mut run_min_code = first_code;
                             let mut run_max_code = first_code;
+                            let mut run_byte_sum = 0_u128;
+                            let mut run_byte_min = LEN_MINMAX_EMPTY;
+                            let mut run_byte_max = 0_u64;
+                            let mut run_char_sum = 0_u128;
+                            let mut run_char_min = LEN_MINMAX_EMPTY;
+                            let mut run_char_max = 0_u64;
+                            if needs_len {
+                                if self.has_byte_len_agg
+                                    && let Some(blen) = dict_slice.byte_len(first_code)?
+                                {
+                                    run_byte_sum = run_byte_sum
+                                        .saturating_add(u128::from(blen) * u128::from(first_freq));
+                                    run_byte_min = blen;
+                                    run_byte_max = blen;
+                                }
+                                if self.has_char_len_agg
+                                    && let Some(clen) = dict_slice.char_len(first_code)?
+                                {
+                                    run_char_sum = run_char_sum
+                                        .saturating_add(u128::from(clen) * u128::from(first_freq));
+                                    run_char_min = clen;
+                                    run_char_max = clen;
+                                }
+                            }
                             let mut next_idx = run_start + 1;
                             while next_idx < chunk_len
                                 && arrow_values_equal(eval_ref, run_start, next_idx)
@@ -1917,10 +2241,29 @@ impl DictGroupAccumulator {
                                     prefetch_slice_element(chunk_codes, next_idx + PREFETCH_AHEAD);
                                 }
                                 let c = chunk_codes[next_idx];
-                                run_count = run_count.saturating_add(counter.count_of(c));
+                                let freq = counter.count_of(c);
+                                run_count = run_count.saturating_add(freq);
                                 if needs_registry && is_sorted {
                                     run_min_code = run_min_code.min(c);
                                     run_max_code = run_max_code.max(c);
+                                }
+                                if needs_len {
+                                    if self.has_byte_len_agg
+                                        && let Some(blen) = dict_slice.byte_len(c)?
+                                    {
+                                        run_byte_sum = run_byte_sum
+                                            .saturating_add(u128::from(blen) * u128::from(freq));
+                                        run_byte_min = run_byte_min.min(blen);
+                                        run_byte_max = run_byte_max.max(blen);
+                                    }
+                                    if self.has_char_len_agg
+                                        && let Some(clen) = dict_slice.char_len(c)?
+                                    {
+                                        run_char_sum = run_char_sum
+                                            .saturating_add(u128::from(clen) * u128::from(freq));
+                                        run_char_min = run_char_min.min(clen);
+                                        run_char_max = run_char_max.max(clen);
+                                    }
                                 }
                                 next_idx += 1;
                             }
@@ -1942,6 +2285,14 @@ impl DictGroupAccumulator {
                             }
                             for lane in &mut self.count_lanes {
                                 lane[group_id] = lane[group_id].saturating_add(run_count);
+                            }
+                            if needs_len {
+                                self.fold_length_run(
+                                    group_id,
+                                    run_count,
+                                    (run_byte_sum, run_byte_min, run_byte_max),
+                                    (run_char_sum, run_char_min, run_char_max),
+                                );
                             }
                             if needs_registry {
                                 if is_sorted {
@@ -2195,6 +2546,107 @@ impl DictGroupAccumulator {
         Ok(())
     }
 
+    /// Folds pre-aggregated run length statistics `(sum, min, max)` and
+    /// `run_count` into all length-derived aggregate lanes of `group_id`.
+    #[inline]
+    fn fold_length_run(
+        &mut self,
+        group_id: usize,
+        run_count: u64,
+        byte_stats: (u128, u64, u64),
+        char_stats: (u128, u64, u64),
+    ) {
+        for (agg_idx, kind) in self.aggs.iter().enumerate() {
+            match (self.agg_slots[agg_idx], kind) {
+                (
+                    AggLaneSlot::LenSum(lane_idx),
+                    DictGroupAggKind::AvgLengthSameCol { metric }
+                    | DictGroupAggKind::SumLengthSameCol { metric, .. },
+                ) => {
+                    let sum_add = match metric {
+                        LengthMetric::ByteLength => byte_stats.0,
+                        LengthMetric::CharLength => char_stats.0,
+                    };
+                    let st = &mut self.len_sum_lanes[lane_idx][group_id];
+                    st.sum = st.sum.saturating_add(sum_add);
+                    st.count = st.count.saturating_add(run_count);
+                }
+                (
+                    AggLaneSlot::LenMinMax(lane_idx),
+                    DictGroupAggKind::MinLengthSameCol { metric, .. },
+                ) => {
+                    let cand = match metric {
+                        LengthMetric::ByteLength => byte_stats.1,
+                        LengthMetric::CharLength => char_stats.1,
+                    };
+                    if cand != LEN_MINMAX_EMPTY {
+                        let cur = &mut self.len_minmax_lanes[lane_idx][group_id];
+                        if *cur == LEN_MINMAX_EMPTY || cand < *cur {
+                            *cur = cand;
+                        }
+                    }
+                }
+                (
+                    AggLaneSlot::LenMinMax(lane_idx),
+                    DictGroupAggKind::MaxLengthSameCol { metric, .. },
+                ) => {
+                    let (min_check, cand) = match metric {
+                        LengthMetric::ByteLength => (byte_stats.1, byte_stats.2),
+                        LengthMetric::CharLength => (char_stats.1, char_stats.2),
+                    };
+                    if min_check != LEN_MINMAX_EMPTY {
+                        let cur = &mut self.len_minmax_lanes[lane_idx][group_id];
+                        if *cur == LEN_MINMAX_EMPTY || cand > *cur {
+                            *cur = cand;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Updates length-derived aggregate lanes of `group_id` with `count`
+    /// non-null rows carrying dictionary code `(dict_slot, code)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if `dict_slot` is `None` or if
+    /// `code` is out of bounds for the registered dictionary slice.
+    fn update_lengths_from_dict_code(
+        &mut self,
+        group_id: usize,
+        count: u64,
+        dict_slot: Option<u32>,
+        code: u32,
+    ) -> DataFusionResult<()> {
+        if !self.has_length_agg() {
+            return Ok(());
+        }
+        let slot = dict_slot.ok_or_else(|| {
+            DataFusionError::Internal("missing dict_slot for length aggregate".to_owned())
+        })?;
+        let dict = self.registry.get(slot);
+        let byte_stats = if self.has_byte_len_agg {
+            match dict.byte_len(code)? {
+                Some(blen) => (u128::from(blen) * u128::from(count), blen, blen),
+                None => (0, LEN_MINMAX_EMPTY, 0),
+            }
+        } else {
+            (0, LEN_MINMAX_EMPTY, 0)
+        };
+        let char_stats = if self.has_char_len_agg {
+            match dict.char_len(code)? {
+                Some(clen) => (u128::from(clen) * u128::from(count), clen, clen),
+                None => (0, LEN_MINMAX_EMPTY, 0),
+            }
+        } else {
+            (0, LEN_MINMAX_EMPTY, 0)
+        };
+        self.fold_length_run(group_id, count, byte_stats, char_stats);
+        Ok(())
+    }
+
     /// Updates `group_id` with `count` non-null rows carrying dictionary code
     /// `(dict_slot, code)`.
     fn update_group_from_dict_code(
@@ -2211,6 +2663,7 @@ impl DictGroupAccumulator {
         for lane in &mut self.count_lanes {
             lane[group_id] = lane[group_id].saturating_add(count);
         }
+        self.update_lengths_from_dict_code(group_id, count, dict_slot, code)?;
         self.update_extremums_from_dict_code(group_id, dict_slot, code)
     }
 
@@ -2306,7 +2759,7 @@ impl DictGroupAccumulator {
         source_slice: &dyn Array,
     ) -> DataFusionResult<()> {
         let len = key_array.len();
-        let needs_src_bytes = self.has_extremum();
+        let needs_src_bytes = self.has_extremum() || self.has_length_agg();
         let needs_src_valid = self.has_count_same_col;
 
         if !needs_src_bytes && !needs_src_valid {
@@ -2334,6 +2787,18 @@ impl DictGroupAccumulator {
             }
             if needs_src_bytes {
                 let src_bytes = read_arrow_opt_bytes(source_slice, row)?;
+                let (opt_blen, opt_clen) = if let Some(b) = src_bytes {
+                    let blen = self
+                        .has_byte_len_agg
+                        .then(|| u64::try_from(b.len()).unwrap_or(u64::MAX));
+                    let clen = self.has_char_len_agg.then(|| {
+                        let c = crate::oracle::vortex_engine::dict_eval::utf8_char_len(b);
+                        u64::try_from(c).unwrap_or(u64::MAX)
+                    });
+                    (blen, clen)
+                } else {
+                    (None, None)
+                };
                 for (agg_idx, kind) in self.aggs.iter().enumerate() {
                     match (self.agg_slots[agg_idx], kind) {
                         (AggLaneSlot::Count(lane_idx), DictGroupAggKind::CountStar) => {
@@ -2361,6 +2826,42 @@ impl DictGroupAccumulator {
                                     .owned_extremum_bytes
                                     .saturating_sub(before)
                                     .saturating_add(after);
+                            }
+                        }
+                        (
+                            AggLaneSlot::LenSum(lane_idx),
+                            DictGroupAggKind::AvgLengthSameCol { metric }
+                            | DictGroupAggKind::SumLengthSameCol { metric, .. },
+                        ) => {
+                            let opt_len = match metric {
+                                LengthMetric::ByteLength => opt_blen,
+                                LengthMetric::CharLength => opt_clen,
+                            };
+                            if let Some(l) = opt_len {
+                                let st = &mut self.len_sum_lanes[lane_idx][group_id];
+                                st.sum = st.sum.saturating_add(u128::from(l));
+                                st.count = st.count.saturating_add(1);
+                            }
+                        }
+                        (
+                            AggLaneSlot::LenMinMax(lane_idx),
+                            DictGroupAggKind::MinLengthSameCol { metric, .. }
+                            | DictGroupAggKind::MaxLengthSameCol { metric, .. },
+                        ) => {
+                            let opt_len = match metric {
+                                LengthMetric::ByteLength => opt_blen,
+                                LengthMetric::CharLength => opt_clen,
+                            };
+                            if let Some(l) = opt_len {
+                                let is_min =
+                                    matches!(kind, DictGroupAggKind::MinLengthSameCol { .. });
+                                let cur = &mut self.len_minmax_lanes[lane_idx][group_id];
+                                if *cur == LEN_MINMAX_EMPTY
+                                    || (is_min && l < *cur)
+                                    || (!is_min && l > *cur)
+                                {
+                                    *cur = l;
+                                }
                             }
                         }
                         _ => {}
@@ -2535,6 +3036,9 @@ impl DictGroupAccumulator {
             for (dst_lane, src_lane) in self.count_lanes.iter_mut().zip(other.count_lanes.iter()) {
                 dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[src_gid]);
             }
+            if self.has_length_agg() {
+                self.merge_group_lengths_from(group_id, &other, src_gid);
+            }
             if needs_extremum {
                 self.merge_group_extremums_from(group_id, &other, src_gid, |src_slot, dst_reg| {
                     *slot_remap[src_slot as usize].get_or_insert_with(|| {
@@ -2644,6 +3148,9 @@ impl DictGroupAccumulator {
             for (dst_lane, src_lane) in self.count_lanes.iter_mut().zip(src.count_lanes.iter()) {
                 dst_lane[group_id] = dst_lane[group_id].saturating_add(src_lane[grp_idx]);
             }
+            if self.has_length_agg() {
+                self.merge_group_lengths_from(group_id, src, grp_idx);
+            }
             if needs_extremum {
                 self.merge_group_extremums_from(group_id, src, grp_idx, |src_slot, dst_reg| {
                     remap_scratch.get_or_insert(src_idx, src_slot, || {
@@ -2653,6 +3160,37 @@ impl DictGroupAccumulator {
             }
         }
         Ok(())
+    }
+
+    /// Folds length-derived aggregate lanes of `src` at `src_gid` into `self`
+    /// at `group_id`.
+    #[inline]
+    fn merge_group_lengths_from(&mut self, group_id: usize, src: &Self, src_gid: usize) {
+        for (dst_lane, src_lane) in self.len_sum_lanes.iter_mut().zip(src.len_sum_lanes.iter()) {
+            let dst = &mut dst_lane[group_id];
+            let s = src_lane[src_gid];
+            dst.sum = dst.sum.saturating_add(s.sum);
+            dst.count = dst.count.saturating_add(s.count);
+        }
+        if !self.len_minmax_lanes.is_empty() {
+            for (agg_idx, kind) in self.aggs.iter().enumerate() {
+                let AggLaneSlot::LenMinMax(lane_idx) = self.agg_slots[agg_idx] else {
+                    continue;
+                };
+                let src_val = src.len_minmax_lanes[lane_idx][src_gid];
+                if src_val == LEN_MINMAX_EMPTY {
+                    continue;
+                }
+                let is_min = matches!(kind, DictGroupAggKind::MinLengthSameCol { .. });
+                let dst_val = &mut self.len_minmax_lanes[lane_idx][group_id];
+                if *dst_val == LEN_MINMAX_EMPTY
+                    || (is_min && src_val < *dst_val)
+                    || (!is_min && src_val > *dst_val)
+                {
+                    *dst_val = src_val;
+                }
+            }
+        }
     }
 
     /// Folds extremum lanes of `src` at `src_gid` into `self` at `group_id`,
@@ -2782,6 +3320,14 @@ impl DictGroupAccumulator {
                 w.saturating_mul(self.extremum_lanes.len())
                     .saturating_mul(size_of::<DeferredStringExtremum>()),
             )
+            .saturating_add(
+                w.saturating_mul(self.len_sum_lanes.len())
+                    .saturating_mul(size_of::<LengthSumCount>()),
+            )
+            .saturating_add(
+                w.saturating_mul(self.len_minmax_lanes.len())
+                    .saturating_mul(size_of::<u64>()),
+            )
             .saturating_add(owned_ext_bytes);
         let registry_bytes = if has_dicts {
             let total_dicts = self.registry.dicts().len();
@@ -2827,6 +3373,20 @@ impl DictGroupAccumulator {
                 compact.push_new_group();
             }
             for (dst_lane, src_lane) in compact.count_lanes.iter_mut().zip(self.count_lanes.iter())
+            {
+                dst_lane[dst_gid] = src_lane[src_gid];
+            }
+            for (dst_lane, src_lane) in compact
+                .len_sum_lanes
+                .iter_mut()
+                .zip(self.len_sum_lanes.iter())
+            {
+                dst_lane[dst_gid] = src_lane[src_gid];
+            }
+            for (dst_lane, src_lane) in compact
+                .len_minmax_lanes
+                .iter_mut()
+                .zip(self.len_minmax_lanes.iter())
             {
                 dst_lane[dst_gid] = src_lane[src_gid];
             }
@@ -2968,7 +3528,12 @@ impl DictGroupAccumulator {
     /// Estimates Arrow heap bytes required to materialize `rows` from `parts`
     /// into one output [`RecordBatch`] so callers can pre-admit output memory
     /// before allocating Arrow builders.
-    fn estimate_emit_rows_bytes<I>(parts: &[Self], rows: I, key_output_type: &DataType) -> usize
+    fn estimate_emit_rows_bytes<I>(
+        parts: &[Self],
+        rows: I,
+        key_output_type: &DataType,
+        output_mode: AggregateOutputMode,
+    ) -> usize
     where
         I: ExactSizeIterator<Item = (usize, usize)> + Clone,
     {
@@ -3037,6 +3602,25 @@ impl DictGroupAccumulator {
                         .saturating_add(num_rows.div_ceil(8))
                         .saturating_add(256);
                 }
+                (AggLaneSlot::LenSum(_), DictGroupAggKind::AvgLengthSameCol { .. }) => {
+                    let cols = if output_mode.is_partial() { 2 } else { 1 };
+                    let per_col = num_rows
+                        .saturating_mul(8)
+                        .saturating_add(num_rows.div_ceil(8))
+                        .saturating_add(64);
+                    agg_bytes = agg_bytes.saturating_add(per_col.saturating_mul(cols));
+                }
+                (AggLaneSlot::LenSum(_), DictGroupAggKind::SumLengthSameCol { .. })
+                | (
+                    AggLaneSlot::LenMinMax(_),
+                    DictGroupAggKind::MinLengthSameCol { .. }
+                    | DictGroupAggKind::MaxLengthSameCol { .. },
+                ) => {
+                    agg_bytes = agg_bytes
+                        .saturating_add(num_rows.saturating_mul(8))
+                        .saturating_add(num_rows.div_ceil(8))
+                        .saturating_add(64);
+                }
                 _ => {}
             }
         }
@@ -3061,6 +3645,7 @@ impl DictGroupAccumulator {
         rows: I,
         output_schema: &SchemaRef,
         key_output_type: &DataType,
+        output_mode: AggregateOutputMode,
         work_diag: Option<&DictWorkDiagnosticCounts>,
         output_res: Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<RecordBatch>
@@ -3073,11 +3658,12 @@ impl DictGroupAccumulator {
         }
         let mut output_res = output_res;
         if let Some((ref mut res, base_bytes)) = output_res {
-            let est_bytes = Self::estimate_emit_rows_bytes(parts, rows.clone(), key_output_type);
+            let est_bytes =
+                Self::estimate_emit_rows_bytes(parts, rows.clone(), key_output_type, output_mode);
             res.sync_exact(base_bytes.saturating_add(est_bytes))?;
         }
         let aggs = &parts[0].aggs;
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(1 + aggs.len());
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(output_schema.fields().len());
         columns.push(GroupKeyTable::emit_arrow_column_from_pairs(
             key_output_type,
             rows.clone().map(|(p_idx, g_idx)| {
@@ -3114,6 +3700,59 @@ impl DictGroupAccumulator {
                     )?;
                     deferred_mat_count = deferred_mat_count.saturating_add(mat_count);
                     columns.push(col);
+                }
+                (AggLaneSlot::LenSum(lane_idx), DictGroupAggKind::AvgLengthSameCol { .. }) => {
+                    if output_mode.is_partial() {
+                        let mut count_builder = UInt64Builder::with_capacity(num_rows);
+                        let mut sum_builder = Float64Builder::with_capacity(num_rows);
+                        for (p_idx, g_idx) in rows.clone() {
+                            let st = parts[p_idx].len_sum_lanes[lane_idx][g_idx];
+                            if st.count == 0 {
+                                count_builder.append_null();
+                                sum_builder.append_null();
+                            } else {
+                                count_builder.append_value(st.count);
+                                sum_builder.append_option(st.sum.to_f64());
+                            }
+                        }
+                        columns.push(Arc::new(count_builder.finish()));
+                        columns.push(Arc::new(sum_builder.finish()));
+                    } else {
+                        let mut avg_builder = Float64Builder::with_capacity(num_rows);
+                        for (p_idx, g_idx) in rows.clone() {
+                            let st = parts[p_idx].len_sum_lanes[lane_idx][g_idx];
+                            let val = (st.count > 0)
+                                .then(|| {
+                                    let s = st.sum.to_f64()?;
+                                    let c = st.count.to_f64()?;
+                                    Some(s / c)
+                                })
+                                .flatten();
+                            avg_builder.append_option(val);
+                        }
+                        columns.push(Arc::new(avg_builder.finish()));
+                    }
+                }
+                (
+                    AggLaneSlot::LenSum(lane_idx),
+                    DictGroupAggKind::SumLengthSameCol { output_type, .. },
+                ) => {
+                    columns.push(emit_sum_length_column(
+                        rows.clone()
+                            .map(|(p_idx, g_idx)| parts[p_idx].len_sum_lanes[lane_idx][g_idx]),
+                        output_type,
+                    )?);
+                }
+                (
+                    AggLaneSlot::LenMinMax(lane_idx),
+                    DictGroupAggKind::MinLengthSameCol { output_type, .. }
+                    | DictGroupAggKind::MaxLengthSameCol { output_type, .. },
+                ) => {
+                    columns.push(emit_minmax_length_column(
+                        rows.clone()
+                            .map(|(p_idx, g_idx)| parts[p_idx].len_minmax_lanes[lane_idx][g_idx]),
+                        output_type,
+                    )?);
                 }
                 _ => {
                     return Err(DataFusionError::Internal(
@@ -3203,6 +3842,7 @@ impl DictGroupAccumulator {
                     winners.iter().copied(),
                     opts.output_schema,
                     opts.key_output_type,
+                    opts.output_mode,
                     opts.work_diag,
                     output_res,
                 );
@@ -3214,6 +3854,7 @@ impl DictGroupAccumulator {
             (0..num_groups).map(|g| (0, g)),
             opts.output_schema,
             opts.key_output_type,
+            opts.output_mode,
             opts.work_diag,
             output_res,
         )
@@ -3257,6 +3898,7 @@ impl DictGroupAccumulator {
             winners.iter().copied(),
             output_schema,
             key_output_type,
+            AggregateOutputMode::Final,
             work_diag,
             output_res,
         )
@@ -3279,12 +3921,154 @@ impl DictGroupAccumulator {
                     .saturating_mul(size_of::<DeferredStringExtremum>())
             })
             .sum();
+        let len_sum_bytes: usize = self
+            .len_sum_lanes
+            .iter()
+            .map(|lane| lane.capacity().saturating_mul(size_of::<LengthSumCount>()))
+            .sum();
+        let len_minmax_bytes: usize = self
+            .len_minmax_lanes
+            .iter()
+            .map(|lane| lane.capacity().saturating_mul(size_of::<u64>()))
+            .sum();
         self.keys
             .allocated_bytes()
             .saturating_add(count_bytes)
             .saturating_add(ext_bytes)
+            .saturating_add(len_sum_bytes)
+            .saturating_add(len_minmax_bytes)
             .saturating_add(self.owned_extremum_bytes)
             .saturating_add(self.registry.allocated_bytes())
+    }
+}
+
+/// Emits one `SUM(length(col))` Arrow column in `output_type` (`Int64`,
+/// `UInt64`, or `Float64`), emitting `NULL` for groups with `count == 0`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on integer overflow or
+/// [`DataFusionError::Internal`] for an unsupported output type.
+fn emit_sum_length_column(
+    states: impl ExactSizeIterator<Item = LengthSumCount>,
+    output_type: &DataType,
+) -> DataFusionResult<ArrayRef> {
+    let n = states.len();
+    match output_type {
+        DataType::Int64 => {
+            let mut builder = Int64Builder::with_capacity(n);
+            for st in states {
+                if st.count == 0 {
+                    builder.append_null();
+                } else {
+                    let v = i64::try_from(st.sum).map_err(|_| {
+                        DataFusionError::Execution("SUM(length) overflowed Int64".to_owned())
+                    })?;
+                    builder.append_value(v);
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::UInt64 => {
+            let mut builder = UInt64Builder::with_capacity(n);
+            for st in states {
+                if st.count == 0 {
+                    builder.append_null();
+                } else {
+                    let v = u64::try_from(st.sum).map_err(|_| {
+                        DataFusionError::Execution("SUM(length) overflowed UInt64".to_owned())
+                    })?;
+                    builder.append_value(v);
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::Float64 => {
+            let mut builder = Float64Builder::with_capacity(n);
+            for st in states {
+                builder.append_option((st.count > 0).then(|| st.sum.to_f64()).flatten());
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        other => Err(DataFusionError::Internal(format!(
+            "unsupported SumLengthSameCol output type: {other:?}"
+        ))),
+    }
+}
+
+/// Emits one `MIN(length(col))` or `MAX(length(col))` Arrow column in
+/// `output_type` (`Int32`, `Int64`, `UInt32`, `UInt64`, or `Float64`),
+/// emitting `NULL` for groups with `LEN_MINMAX_EMPTY`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on integer overflow or
+/// [`DataFusionError::Internal`] for an unsupported output type.
+fn emit_minmax_length_column(
+    values: impl ExactSizeIterator<Item = u64>,
+    output_type: &DataType,
+) -> DataFusionResult<ArrayRef> {
+    let n = values.len();
+    match output_type {
+        DataType::Int32 => {
+            let mut builder = Int32Builder::with_capacity(n);
+            for v in values {
+                if v == LEN_MINMAX_EMPTY {
+                    builder.append_null();
+                } else {
+                    let iv = i32::try_from(v).map_err(|_| {
+                        DataFusionError::Execution("MIN/MAX(length) overflowed Int32".to_owned())
+                    })?;
+                    builder.append_value(iv);
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::Int64 => {
+            let mut builder = Int64Builder::with_capacity(n);
+            for v in values {
+                if v == LEN_MINMAX_EMPTY {
+                    builder.append_null();
+                } else {
+                    let iv = i64::try_from(v).map_err(|_| {
+                        DataFusionError::Execution("MIN/MAX(length) overflowed Int64".to_owned())
+                    })?;
+                    builder.append_value(iv);
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::UInt32 => {
+            let mut builder = UInt32Builder::with_capacity(n);
+            for v in values {
+                if v == LEN_MINMAX_EMPTY {
+                    builder.append_null();
+                } else {
+                    let uv = u32::try_from(v).map_err(|_| {
+                        DataFusionError::Execution("MIN/MAX(length) overflowed UInt32".to_owned())
+                    })?;
+                    builder.append_value(uv);
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::UInt64 => {
+            let mut builder = UInt64Builder::with_capacity(n);
+            for v in values {
+                builder.append_option((v != LEN_MINMAX_EMPTY).then_some(v));
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::Float64 => {
+            let mut builder = Float64Builder::with_capacity(n);
+            for v in values {
+                builder.append_option((v != LEN_MINMAX_EMPTY).then(|| v.to_f64()).flatten());
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        other => Err(DataFusionError::Internal(format!(
+            "unsupported MinLength/MaxLength output type: {other:?}"
+        ))),
     }
 }
 
@@ -9104,5 +9888,263 @@ mod tests {
         drop(tight_res);
         assert_eq!(tiny_pool.reserved(), 0);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies `AvgLengthSameCol`, `SumLengthSameCol`, `MinLengthSameCol`, and
+    /// `MaxLengthSameCol` across:
+    /// - dictionary code-domain folding (multi-byte UTF-8, empty string, NULL),
+    /// - `AggregateOutputMode::Partial` 2-column `[UInt64, Float64]` emission
+    ///   (including `(NULL, NULL)` for all-NULL groups),
+    /// - cross-accumulator `merge_from` and `merge_selected_from`, and
+    /// - non-dictionary `StringViewArray` fallback parity.
+    #[test]
+    fn dict_length_riders_partial_merge_and_fallback_parity() {
+        use std::collections::HashMap;
+
+        use super::LengthMetric;
+        use arrow::array::{
+            ArrayRef, Float64Array, Int32Array, Int64Array, StringViewArray, UInt64Array,
+        };
+        use arrow::datatypes::FieldRef;
+        use arrow::record_batch::RecordBatch;
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let source_field: FieldRef = Arc::new(Field::new("s", DataType::Utf8, true));
+
+        let aggs = vec![
+            DictGroupAggKind::AvgLengthSameCol {
+                metric: LengthMetric::CharLength,
+            },
+            DictGroupAggKind::AvgLengthSameCol {
+                metric: LengthMetric::ByteLength,
+            },
+            DictGroupAggKind::SumLengthSameCol {
+                metric: LengthMetric::CharLength,
+                output_type: DataType::Int64,
+            },
+            DictGroupAggKind::MinLengthSameCol {
+                metric: LengthMetric::CharLength,
+                output_type: DataType::Int32,
+            },
+            DictGroupAggKind::MaxLengthSameCol {
+                metric: LengthMetric::ByteLength,
+                output_type: DataType::Int64,
+            },
+            DictGroupAggKind::CountStar,
+        ];
+
+        // Dict 1: "café" (4 chars, 5 bytes), "🚀" (1 char, 4 bytes), "" (0/0), NULL.
+        let dict_vals =
+            VarBinViewArray::from_iter_nullable_str([Some("café"), Some("🚀"), Some(""), None]);
+        let dict_mask = dict_vals
+            .validity()
+            .and_then(|v| v.execute_mask(dict_vals.len(), &mut ctx))
+            .expect("mask");
+        let dict_slice = DictValuesSlice::VarBinView {
+            values: dict_vals,
+            validity: dict_mask,
+        };
+
+        let mut counter1 = SliceCodeCounter::default();
+        counter1.prepare_for_dict(4);
+        // 3x "café", 1x "🚀", 1x "", 1x NULL (via dict entry), plus 2x NULL (via code validity).
+        let valid_codes = [0u32, 0, 0, 1, 2, 3];
+        counter1
+            .consume_tile(PrimitiveTile {
+                values: &valid_codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("consume valid tile");
+        let null_codes = [0u32, 0];
+        counter1
+            .consume_tile(PrimitiveTile {
+                values: &null_codes,
+                validity: TileValidity::AllNull,
+            })
+            .expect("consume null tile");
+
+        let mut acc1 = DictGroupAccumulator::new(&aggs);
+        acc1.consume_live_codes(
+            dict_slice.clone(),
+            &counter1,
+            &source_field,
+            None,
+            None,
+            None,
+        )
+        .expect("consume acc1");
+
+        // Verify Partial mode emits 2 columns [UInt64, Float64] per AvgLengthSameCol.
+        let partial_schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+            Field::new("avg_c_cnt", DataType::UInt64, true),
+            Field::new("avg_c_sum", DataType::Float64, true),
+            Field::new("avg_b_cnt", DataType::UInt64, true),
+            Field::new("avg_b_sum", DataType::Float64, true),
+            Field::new("sum_c", DataType::Int64, true),
+            Field::new("min_c", DataType::Int32, true),
+            Field::new("max_b", DataType::Int64, true),
+            Field::new("cnt", DataType::Int64, false),
+        ]));
+        let partial_batch = acc1
+            .emit_batch(
+                &partial_schema,
+                &DataType::Utf8,
+                AggregateOutputMode::Partial,
+                None,
+                None,
+            )
+            .expect("emit partial");
+        assert_eq!(partial_batch.num_columns(), 9);
+        assert_eq!(partial_batch.num_rows(), 4);
+
+        let keys = partial_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("keys");
+        let avg_c_cnt = partial_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .expect("avg_c_cnt");
+        let avg_c_sum = partial_batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("avg_c_sum");
+        let avg_b_cnt = partial_batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .expect("avg_b_cnt");
+        let avg_b_sum = partial_batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("avg_b_sum");
+        let sum_c = partial_batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("sum_c");
+        let min_c = partial_batch
+            .column(6)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("min_c");
+        let max_b = partial_batch
+            .column(7)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("max_b");
+        let cnt = partial_batch
+            .column(8)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt");
+
+        for r in 0..partial_batch.num_rows() {
+            if keys.is_null(r) {
+                assert!(avg_c_cnt.is_null(r));
+                assert!(avg_c_sum.is_null(r));
+                assert!(avg_b_cnt.is_null(r));
+                assert!(avg_b_sum.is_null(r));
+                assert!(sum_c.is_null(r));
+                assert!(min_c.is_null(r));
+                assert!(max_b.is_null(r));
+                assert_eq!(cnt.value(r), 3);
+            } else if keys.value(r) == "café" {
+                assert_eq!(avg_c_cnt.value(r), 3);
+                assert!((avg_c_sum.value(r) - 12.0).abs() < 1e-12);
+                assert_eq!(avg_b_cnt.value(r), 3);
+                assert!((avg_b_sum.value(r) - 15.0).abs() < 1e-12);
+                assert_eq!(sum_c.value(r), 12);
+                assert_eq!(min_c.value(r), 4);
+                assert_eq!(max_b.value(r), 5);
+                assert_eq!(cnt.value(r), 3);
+            }
+        }
+
+        // Fallback non-dictionary StringViewArray must match dictionary merge parity.
+        let mut fallback_acc = DictGroupAccumulator::new(&aggs);
+        let fallback_arr: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("café"),
+            Some("café"),
+            Some("café"),
+            Some("🚀"),
+            Some(""),
+            None,
+            None,
+            None,
+        ]));
+        fallback_acc
+            .consume_fallback_arrow(&fallback_arr, None, &source_field, None, None)
+            .expect("consume fallback");
+
+        let final_schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+            Field::new("avg_c", DataType::Float64, true),
+            Field::new("avg_b", DataType::Float64, true),
+            Field::new("sum_c", DataType::Int64, true),
+            Field::new("min_c", DataType::Int32, true),
+            Field::new("max_b", DataType::Int64, true),
+            Field::new("cnt", DataType::Int64, false),
+        ]));
+
+        // Also exercise merge_from with a second identical accumulator.
+        let mut acc2 = DictGroupAccumulator::new(&aggs);
+        acc2.consume_live_codes(dict_slice, &counter1, &source_field, None, None, None)
+            .expect("consume acc2");
+        acc1.merge_from(acc2).expect("merge_from");
+        fallback_acc
+            .consume_fallback_arrow(&fallback_arr, None, &source_field, None, None)
+            .expect("consume fallback 2");
+
+        let dict_final = acc1
+            .emit_batch(
+                &final_schema,
+                &DataType::Utf8,
+                AggregateOutputMode::Single,
+                None,
+                None,
+            )
+            .expect("emit dict final");
+        let fb_final = fallback_acc
+            .emit_batch(
+                &final_schema,
+                &DataType::Utf8,
+                AggregateOutputMode::Single,
+                None,
+                None,
+            )
+            .expect("emit fallback final");
+
+        let to_map = |b: &RecordBatch| {
+            let k = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+            let ac = b.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+            let ab = b.column(2).as_any().downcast_ref::<Float64Array>().unwrap();
+            let sc = b.column(3).as_any().downcast_ref::<Int64Array>().unwrap();
+            let mc = b.column(4).as_any().downcast_ref::<Int32Array>().unwrap();
+            let xb = b.column(5).as_any().downcast_ref::<Int64Array>().unwrap();
+            let c = b.column(6).as_any().downcast_ref::<Int64Array>().unwrap();
+            let mut m = HashMap::new();
+            for r in 0..b.num_rows() {
+                m.insert(
+                    (!k.is_null(r)).then(|| k.value(r).to_owned()),
+                    (
+                        (!ac.is_null(r)).then(|| ac.value(r).to_bits()),
+                        (!ab.is_null(r)).then(|| ab.value(r).to_bits()),
+                        (!sc.is_null(r)).then(|| sc.value(r)),
+                        (!mc.is_null(r)).then(|| mc.value(r)),
+                        (!xb.is_null(r)).then(|| xb.value(r)),
+                        c.value(r),
+                    ),
+                );
+            }
+            m
+        };
+        assert_eq!(to_map(&dict_final), to_map(&fb_final));
     }
 }

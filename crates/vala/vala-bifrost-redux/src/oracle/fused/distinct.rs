@@ -50,6 +50,7 @@ use super::memory::{
     CancelOnDropGuard, FusedReservation, abort_and_drain_join_set, estimate_flat_tag_table_bytes,
 };
 pub(crate) use super::merge::DistinctTopKSpec;
+use super::merge::table::MergeTable;
 use super::merge::{
     ArenaStr, BYTE_HASHER_SEED, BoundedTopKHeap, ByteArena, FusedGroupKey, IngestReservationPool,
     Int64GroupKey, MergeGroupKey, MergedGroup, NULL_KEY_HASH, NUM_PARTITIONS,
@@ -82,6 +83,10 @@ const DISTINCT_SUB_BUCKETS: usize = 64;
 /// Minimum pair count in a single partition before deduplicating its 64
 /// sub-buckets in parallel across worker threads.
 pub(crate) const DISTINCT_PARALLEL_THRESHOLD: usize = 512_000;
+
+/// Minimum pair count in a single grouped partition before skew-aware parallel
+/// `pair_hash` sub-bucket work-stealing activates for that partition.
+const HEAVY_PART_THRESHOLD: usize = 65_536;
 
 /// Number of slots in one worker's L2-resident direct-mapped [`LocalDedupFront`]
 /// (power of two). Collisions overwrite the slot in `O(1)`; after
@@ -1370,6 +1375,315 @@ impl<K: MergeGroupKey> DistinctPartitionChunks<K> {
             Self::Bytes(chunks) => dedup_partition_values(chunks, ctx, on_unique_value),
         }
     }
+
+    /// Splits `self`'s independent ingest chunks round-robin into up to
+    /// `max_shards` balanced shards so multiple scatter workers can scatter a
+    /// single heavy partition's chunks into `pair_hash` sub-buckets in
+    /// parallel without contention.
+    fn split_into_shards(self, max_shards: usize) -> Vec<Self> {
+        /// Distributes `chunks` round-robin into up to `max_shards` non-empty
+        /// shard vectors.
+        fn split_vecs<T>(chunks: Vec<Vec<T>>, max_shards: usize) -> Vec<Vec<Vec<T>>> {
+            let num_shards = max_shards.max(1).min(chunks.len().max(1));
+            let mut shards: Vec<Vec<Vec<T>>> = (0..num_shards).map(|_| Vec::new()).collect();
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                shards[i % num_shards].push(chunk);
+            }
+            shards.into_iter().filter(|s| !s.is_empty()).collect()
+        }
+        match self {
+            Self::I32(c) => split_vecs(c, max_shards)
+                .into_iter()
+                .map(Self::I32)
+                .collect(),
+            Self::I64(c) => split_vecs(c, max_shards)
+                .into_iter()
+                .map(Self::I64)
+                .collect(),
+            Self::U64(c) => split_vecs(c, max_shards)
+                .into_iter()
+                .map(Self::U64)
+                .collect(),
+            Self::Bytes(c) => split_vecs(c, max_shards)
+                .into_iter()
+                .map(Self::Bytes)
+                .collect(),
+        }
+    }
+
+    /// Scatters all `(group_key, val)` pairs in `self` into `DISTINCT_SUB_BUCKETS`
+    /// `pair_hash`-partitioned sub-buckets for skew-aware parallel
+    /// work-stealing across grouped merge workers.
+    ///
+    /// Every `(group_key, val)` pair hashes deterministically to exactly one
+    /// sub-bucket index `0..DISTINCT_SUB_BUCKETS` by `pair_hash`, so merging
+    /// shards with the same sub-bucket index into one [`DistinctSubBucket`]
+    /// preserves exact disjointness with zero post-scatter element copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+    /// [`DataFusionError::Execution`] on cancellation.
+    fn scatter_into_64_sub_buckets(
+        self,
+        tracked: &mut TrackedReservation,
+        ingest_res: Option<&IngestReservationPool>,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<(ScatteredShard64<K>, usize)> {
+        let total_pairs = self.total_pairs();
+        match self {
+            Self::I32(chunks) => {
+                let (buckets, bytes) = scatter_into_dedup_sub_buckets(
+                    chunks,
+                    total_pairs,
+                    tracked,
+                    ingest_res,
+                    cancel,
+                )?;
+                Ok((ScatteredShard64::I32(buckets), bytes))
+            }
+            Self::I64(chunks) => {
+                let (buckets, bytes) = scatter_into_dedup_sub_buckets(
+                    chunks,
+                    total_pairs,
+                    tracked,
+                    ingest_res,
+                    cancel,
+                )?;
+                Ok((ScatteredShard64::I64(buckets), bytes))
+            }
+            Self::U64(chunks) => {
+                let (buckets, bytes) = scatter_into_dedup_sub_buckets(
+                    chunks,
+                    total_pairs,
+                    tracked,
+                    ingest_res,
+                    cancel,
+                )?;
+                Ok((ScatteredShard64::U64(buckets), bytes))
+            }
+            Self::Bytes(chunks) => {
+                let (buckets, bytes) = scatter_into_dedup_sub_buckets(
+                    chunks,
+                    total_pairs,
+                    tracked,
+                    ingest_res,
+                    cancel,
+                )?;
+                Ok((ScatteredShard64::Bytes(buckets), bytes))
+            }
+        }
+    }
+}
+
+/// Shared reservation covering all remaining unscanned sub-bucket shards
+/// produced by one parallel scatter worker.
+type SbReservation = Arc<Mutex<(TrackedReservation, usize)>>;
+
+/// Output of one parallel scatter worker: `DISTINCT_SUB_BUCKETS` typed
+/// `pair_hash` sub-bucket buffers before zero-copy grouping by sub-bucket index.
+enum ScatteredShard64<K: MergeGroupKey> {
+    /// 32-bit signed integer sub-buckets.
+    I32(DistinctPairBuckets<K, i32>),
+    /// 64-bit signed integer sub-buckets.
+    I64(DistinctPairBuckets<K, i64>),
+    /// 64-bit unsigned integer sub-buckets.
+    U64(DistinctPairBuckets<K, u64>),
+    /// Arena-backed byte-slice sub-buckets.
+    Bytes(DistinctPairBuckets<K, ArenaStr>),
+}
+
+/// One scattered shard buffer paired with its scatter worker's shared
+/// reservation.
+///
+/// Field declaration order guarantees `pairs` is dropped before `sb_res` on
+/// normal drop or early error unwind.
+struct ScatteredSubBucketShard<K: MergeGroupKey, V: DistinctValue> {
+    /// Disjoint pairs routed to this sub-bucket by `pair_hash`.
+    pairs: Vec<DistinctPair<K, V>>,
+    /// Shared reservation covering all remaining unscanned shards from this
+    /// scatter worker (declared after `pairs` so it drops second).
+    sb_res: SbReservation,
+}
+
+/// One non-empty `pair_hash`-partitioned sub-bucket assembled from `1..=W`
+/// parallel scatter workers' shards with zero post-scatter element copying.
+enum DistinctSubBucket<K: MergeGroupKey> {
+    /// 32-bit signed integer distinct pair shards.
+    I32(Vec<ScatteredSubBucketShard<K, i32>>),
+    /// 64-bit signed integer distinct pair shards.
+    I64(Vec<ScatteredSubBucketShard<K, i64>>),
+    /// 64-bit unsigned integer distinct pair shards.
+    U64(Vec<ScatteredSubBucketShard<K, u64>>),
+    /// Arena-backed byte-slice distinct pair shards.
+    Bytes(Vec<ScatteredSubBucketShard<K, ArenaStr>>),
+}
+
+impl<K: MergeGroupKey> DistinctSubBucket<K> {
+    /// Returns the total number of pairs across all shards in this sub-bucket.
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::I32(shards) => shards.iter().map(|s| s.pairs.len()).sum(),
+            Self::I64(shards) => shards.iter().map(|s| s.pairs.len()).sum(),
+            Self::U64(shards) => shards.iter().map(|s| s.pairs.len()).sum(),
+            Self::Bytes(shards) => shards.iter().map(|s| s.pairs.len()).sum(),
+        }
+    }
+
+    /// Deduplicates all shards of this sub-bucket into compact per-group unique
+    /// counts (`Single`/`Final`) or per-group unique scalars (`Partial`),
+    /// releasing each shard's scatter reservation immediately upon completion
+    /// and strictly pre-admitting all scratch and accumulator allocations
+    /// against `memory_pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+    /// [`DataFusionError::Execution`] on cancellation.
+    fn dedup_into_payload(
+        self,
+        mode: AggregateOutputMode,
+        arena: &ByteArena,
+        hasher: &LocalByteHasher,
+        memory_pool: &Arc<dyn MemoryPool>,
+        cancel: &CancellationToken,
+    ) -> DataFusionResult<(HeavySubBucketPayload<K>, TrackedReservation)> {
+        match self {
+            Self::I32(shards) => {
+                dedup_typed_sub_bucket(shards, mode, arena, hasher, memory_pool, cancel)
+            }
+            Self::I64(shards) => {
+                dedup_typed_sub_bucket(shards, mode, arena, hasher, memory_pool, cancel)
+            }
+            Self::U64(shards) => {
+                dedup_typed_sub_bucket(shards, mode, arena, hasher, memory_pool, cancel)
+            }
+            Self::Bytes(shards) => {
+                dedup_typed_sub_bucket(shards, mode, arena, hasher, memory_pool, cancel)
+            }
+        }
+    }
+}
+
+/// Compact deduplicated output of one heavy-partition `pair_hash` sub-bucket.
+enum HeavySubBucketPayload<K: MergeGroupKey> {
+    /// Per-group unique counts for `Single`/`Final` mode.
+    Counts(LocalGroupCounts<K>),
+    /// Deduplicated `(group_key, scalar)` pairs for `Partial` mode.
+    Values(Vec<(K, DistinctScalar)>),
+}
+
+/// Releases `freed_bytes` from a scatter worker's shared sub-bucket
+/// reservation once a shard buffer has been dropped.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if the reservation mutex is poisoned
+/// or [`DataFusionError::ResourcesExhausted`] if syncing fails.
+#[inline]
+fn release_scatter_shard_bytes(sb_res: &SbReservation, freed_bytes: usize) -> DataFusionResult<()> {
+    if freed_bytes == 0 {
+        return Ok(());
+    }
+    let mut guard = sb_res.lock().map_err(|_| {
+        DataFusionError::Execution("heavy distinct sub-bucket reservation lock poisoned".to_owned())
+    })?;
+    guard.1 = guard.1.saturating_sub(freed_bytes);
+    let rem = guard.1;
+    if rem == 0 {
+        guard.0.sync_exact(0)?;
+    } else {
+        guard.0.sync(rem)?;
+    }
+    Ok(())
+}
+
+/// Deduplicates all shards of one typed `pair_hash` sub-bucket into a
+/// [`HeavySubBucketPayload`] with exact [`TrackedReservation`] accounting,
+/// retaining a single [`DistinctDedupScratch`] across all shards of the same
+/// sub-bucket index and releasing each shard's scatter reservation as it
+/// completes.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+/// [`DataFusionError::Execution`] on cancellation.
+fn dedup_typed_sub_bucket<K: MergeGroupKey, V: DistinctValue>(
+    shards: Vec<ScatteredSubBucketShard<K, V>>,
+    mode: AggregateOutputMode,
+    arena: &ByteArena,
+    hasher: &LocalByteHasher,
+    memory_pool: &Arc<dyn MemoryPool>,
+    cancel: &CancellationToken,
+) -> DataFusionResult<(HeavySubBucketPayload<K>, TrackedReservation)> {
+    // Declare reservation BEFORE scratch/output buffers so buffers always drop
+    // before `w_tracked` on early `?` return.
+    let mut w_tracked = TrackedReservation::new("FusedDistinct::heavy_sb_dedup", memory_pool);
+    let mut dedup = DistinctDedupScratch::<K, V>::new();
+    if mode.is_partial() {
+        let mut vals: Vec<(K, DistinctScalar)> = Vec::new();
+        let mut val_bytes = 0usize;
+        for shard in shards {
+            let bucket_cap_bytes = shard
+                .pairs
+                .capacity()
+                .saturating_mul(size_of::<DistinctPair<K, V>>());
+            dedup.dedup_bucket_append_with(
+                &shard.pairs,
+                arena,
+                &mut w_tracked,
+                0,
+                val_bytes,
+                Some(cancel),
+                |k, v, tr, base_plus_dedup| {
+                    let payload = v.scalar_extra_heap_bytes(arena);
+                    push_admitted_vec_with(
+                        &mut vals,
+                        payload,
+                        &mut val_bytes,
+                        base_plus_dedup,
+                        tr,
+                        || (k, v.to_scalar(arena)),
+                    )?;
+                    Ok(val_bytes)
+                },
+            )?;
+            let ScatteredSubBucketShard { pairs, sb_res } = shard;
+            drop(pairs);
+            release_scatter_shard_bytes(&sb_res, bucket_cap_bytes)?;
+        }
+        drop(dedup);
+        w_tracked.sync_exact(val_bytes)?;
+        Ok((HeavySubBucketPayload::Values(vals), w_tracked))
+    } else {
+        let mut local_counts = LocalGroupCounts::<K>::new();
+        for shard in shards {
+            let bucket_cap_bytes = shard
+                .pairs
+                .capacity()
+                .saturating_mul(size_of::<DistinctPair<K, V>>());
+            let initial_extra = local_counts.allocated_bytes();
+            dedup.dedup_bucket_append_with(
+                &shard.pairs,
+                arena,
+                &mut w_tracked,
+                0,
+                initial_extra,
+                Some(cancel),
+                |k, _v, tr, base_plus_dedup| {
+                    local_counts.try_add_one(k, arena, hasher, tr, base_plus_dedup)?;
+                    Ok(local_counts.allocated_bytes())
+                },
+            )?;
+            let ScatteredSubBucketShard { pairs, sb_res } = shard;
+            drop(pairs);
+            release_scatter_shard_bytes(&sb_res, bucket_cap_bytes)?;
+        }
+        drop(dedup);
+        w_tracked.sync_exact(local_counts.allocated_bytes())?;
+        Ok((HeavySubBucketPayload::Counts(local_counts), w_tracked))
+    }
 }
 
 /// Compact accumulator for batching per-group unique counts before updating
@@ -1667,11 +1981,44 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
         base_bytes: usize,
         initial_extra: usize,
         cancel: Option<&CancellationToken>,
+        on_new_pair: impl FnMut(K, V, &mut TrackedReservation, usize) -> DataFusionResult<usize>,
+    ) -> DataFusionResult<()> {
+        self.reset();
+        self.dedup_bucket_append_with(
+            bucket,
+            arena,
+            tracked,
+            base_bytes,
+            initial_extra,
+            cancel,
+            on_new_pair,
+        )
+    }
+
+    /// Appends one sub-bucket shard slice `bucket` into the active dedup table
+    /// without clearing previously seen pairs, enabling zero-copy multi-shard
+    /// sub-bucket deduplication after parallel scatter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+    /// [`DataFusionError::Execution`] on cancellation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal sub-bucket dedup helper passing slice, arena, reservation, base bytes, cancellation token, and callback"
+    )]
+    fn dedup_bucket_append_with(
+        &mut self,
+        bucket: &[DistinctPair<K, V>],
+        arena: &ByteArena,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+        initial_extra: usize,
+        cancel: Option<&CancellationToken>,
         mut on_new_pair: impl FnMut(K, V, &mut TrackedReservation, usize) -> DataFusionResult<usize>,
     ) -> DataFusionResult<()> {
         const PREFETCH_DIST: usize = 8;
 
-        self.reset();
         let mut live_extra = initial_extra;
         let mut prev_alloc = base_bytes
             .saturating_add(live_extra)
@@ -6982,11 +7329,260 @@ where
     Ok(outputs)
 }
 
+/// Test-only diagnostics recording skew-aware heavy-partition sub-bucket
+/// work-stealing activation during [`merge_workers_parallel`].
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct SkewMergeDiagnostics {
+    /// Number of grouped partitions classified as heavy and scattered into
+    /// `pair_hash` sub-buckets.
+    pub(crate) heavy_partitions: AtomicUsize,
+    /// Total number of chunk shards scattered in parallel for heavy partitions.
+    pub(crate) scatter_shards_processed: AtomicUsize,
+    /// Number of distinct blocking workers that participated in scattering
+    /// heavy-partition chunks.
+    pub(crate) workers_that_scattered: AtomicUsize,
+    /// Total number of `pair_hash` sub-buckets deduplicated via the shared
+    /// work-stealing queue.
+    pub(crate) heavy_sub_buckets_processed: AtomicUsize,
+    /// Number of distinct merge workers that processed at least one heavy
+    /// sub-bucket.
+    pub(crate) workers_that_processed_heavy: AtomicUsize,
+}
+
+/// One scattered `pair_hash` sub-bucket belonging to a heavy grouped partition
+/// scheduled onto the shared merge work-stealing queue.
+struct HeavySubBucketWork<K: MergeGroupKey> {
+    /// Index into `heavy_states`.
+    heavy_idx: usize,
+    /// Distinct aggregate column index (`0..num_distincts`).
+    distinct_idx: usize,
+    /// Disjoint `pair_hash` sub-bucket shards (each paired with its scatter
+    /// worker's shared reservation).
+    bucket: DistinctSubBucket<K>,
+}
+
+/// Compact deduplicated output of one heavy-partition sub-bucket paired with
+/// its live memory reservation.
+struct HeavySubBucketResult<K: MergeGroupKey> {
+    /// Distinct aggregate column index (`0..num_distincts`).
+    distinct_idx: usize,
+    /// Compact per-group unique counts or partial distinct scalars.
+    payload: HeavySubBucketPayload<K>,
+    /// Live reservation covering `payload`.
+    reservation: TrackedReservation,
+}
+
+/// Shared coordination state for one heavy grouped partition whose distinct
+/// pairs have been scattered into `pair_hash` sub-buckets across merge workers.
+struct HeavyPartitionState<K: MergeGroupKey> {
+    /// Ordinary rider chunks for this partition (merged once by the final
+    /// sub-bucket's completing worker).
+    riders: Mutex<Option<Vec<RiderChunk<K>>>>,
+    /// Remaining unfinished sub-buckets across all distinct columns of this
+    /// heavy partition.
+    remaining_sub_buckets: AtomicUsize,
+    /// Completed compact sub-bucket results awaiting final fold.
+    sub_results: Mutex<Vec<HeavySubBucketResult<K>>>,
+}
+
+/// Unified work item claimed dynamically by grouped merge workers.
+enum GroupedMergeWorkItem<K: MergeGroupKey> {
+    /// One `pair_hash` sub-bucket from a heavy grouped partition.
+    HeavySubBucket(HeavySubBucketWork<K>),
+    /// One ordinary (non-heavy) grouped radix partition.
+    NormalPartition(GroupedPartitionWork<K>),
+}
+
+/// Returns `true` when a grouped partition with `part_pairs` distinct pairs
+/// exhibits sufficient skew to scatter into `pair_hash` sub-buckets for
+/// parallel work-stealing across all `cpu_budget` merge workers.
+#[inline]
+fn is_heavy_grouped_partition(
+    part_pairs: usize,
+    total_pairs: usize,
+    cpu_budget: usize,
+    heavy_threshold: usize,
+) -> bool {
+    if cpu_budget <= 1 || part_pairs < heavy_threshold {
+        return false;
+    }
+    part_pairs > (total_pairs / cpu_budget).saturating_mul(2)
+}
+
+/// Folds a heavy grouped partition's ordinary rider chunks (merged once) and
+/// disjoint `pair_hash` sub-bucket dedup results into [`MergedGroup<K>`] rows,
+/// optionally pushing straight into a bounded [`BoundedTopKHeap`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+/// [`DataFusionError::Execution`] on cancellation.
+fn fold_heavy_partition<K: MergeGroupKey>(
+    rider_chunks: Vec<RiderChunk<K>>,
+    sub_results: Vec<HeavySubBucketResult<K>>,
+    ctx: &PartitionMergeContext<'_>,
+) -> DataFusionResult<(Vec<MergedGroup<K>>, Vec<TrackedReservation>)> {
+    if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
+    let collect_values = ctx.mode.is_partial();
+    let effective_top_k = if collect_values { None } else { ctx.top_k };
+    let mut tracked =
+        TrackedReservation::new("FusedDistinct::fold_heavy_partition", ctx.memory_pool);
+
+    if effective_top_k.is_some_and(|tk| tk.limit == 0) {
+        let freed: usize = rider_chunks.iter().map(RiderChunk::allocated_bytes).sum();
+        drop(rider_chunks);
+        if let Some(ingest) = ctx.ingest_res {
+            ingest.release(freed);
+        }
+        drop(sub_results);
+        return Ok((Vec::new(), vec![tracked]));
+    }
+
+    let total_rider_rows: usize = rider_chunks.iter().map(RiderChunk::len).sum();
+    let init_cap = total_rider_rows.clamp(16, 16_384);
+    let est_bytes = MergeTable::<K>::estimate_capacity_bytes(
+        init_cap,
+        ctx.rider_kinds.len(),
+        ctx.num_distincts,
+        collect_values,
+    );
+    tracked.sync_exact(est_bytes)?;
+
+    let mut table =
+        MergeTable::with_capacity(init_cap, ctx.rider_kinds, ctx.num_distincts, collect_values);
+    let mut prev_alloc = table.allocated_bytes();
+    tracked.sync_exact(prev_alloc)?;
+
+    for chunk in rider_chunks {
+        if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        let freed = chunk.allocated_bytes();
+        table.merge_rider_chunk(&chunk, ctx, &mut tracked, 0, &mut prev_alloc)?;
+        drop(chunk);
+        if let Some(ingest) = ctx.ingest_res {
+            ingest.release(freed);
+        }
+    }
+
+    for sub in sub_results {
+        if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        let HeavySubBucketResult {
+            distinct_idx,
+            payload,
+            mut reservation,
+        } = sub;
+        match payload {
+            HeavySubBucketPayload::Counts(local_counts) => {
+                local_counts.emit_into(ctx.cancel, |group_key, delta| {
+                    let h = group_key.hash_key(ctx.arena, ctx.hasher);
+                    let (slot, _) = table.try_probe_or_insert(
+                        group_key,
+                        h,
+                        ctx.rider_kinds,
+                        ctx.arena,
+                        ctx.hasher,
+                        &mut tracked,
+                        0,
+                    )?;
+                    table.add_distinct_count(slot, distinct_idx, delta);
+                    Ok(())
+                })?;
+                reservation.sync_exact(0)?;
+            }
+            HeavySubBucketPayload::Values(vals) => {
+                for (i, (group_key, scalar)) in vals.into_iter().enumerate() {
+                    if i.is_multiple_of(4_096)
+                        && ctx.cancel.is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    let h = group_key.hash_key(ctx.arena, ctx.hasher);
+                    let (slot, _) = table.try_probe_or_insert(
+                        group_key,
+                        h,
+                        ctx.rider_kinds,
+                        ctx.arena,
+                        ctx.hasher,
+                        &mut tracked,
+                        0,
+                    )?;
+                    let payload_bytes = scalar.extra_heap_bytes();
+                    // Admit into destination reservation BEFORE releasing source charge so
+                    // variable-length scalar bytes stay continuously accounted through the move
+                    // and are never under-reserved on OOM.
+                    table.try_add_distinct_value(slot, distinct_idx, scalar, &mut tracked, 0)?;
+                    if payload_bytes > 0 {
+                        reservation.shrink_up_to(payload_bytes);
+                    }
+                }
+                reservation.sync_exact(0)?;
+            }
+        }
+    }
+
+    let out = table.try_drain_groups(&mut tracked, 0, ctx.cancel)?;
+    drop(table);
+    let final_groups = if let Some(tk) = effective_top_k {
+        let out_bytes = merged_groups_bytes(&out);
+        tracked.try_grow_to(
+            out_bytes.saturating_add(BoundedTopKHeap::<K>::initial_container_bytes(tk)),
+        )?;
+        let mut heap = BoundedTopKHeap::new(tk, ctx.arena);
+        heap.try_offer_all(out, &mut tracked, out_bytes, ctx.cancel)?;
+        heap.try_into_sorted_groups(ctx.cancel)?
+    } else {
+        out
+    };
+    tracked.sync_exact(merged_groups_bytes(&final_groups))?;
+    Ok((final_groups, vec![tracked]))
+}
+
+/// Pre-admits one shard `Vec` push (or initial allocation) against
+/// `assembly_res` before mutating the vector.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if growing the shard vector
+/// exceeds the query memory pool.
+fn admit_and_push_shard<K: MergeGroupKey, V: DistinctValue>(
+    shards: &mut Vec<ScatteredSubBucketShard<K, V>>,
+    shard: ScatteredSubBucketShard<K, V>,
+    base_bytes: usize,
+    shard_vec_bytes: &mut usize,
+    assembly_res: &mut TrackedReservation,
+) -> DataFusionResult<()> {
+    let growth = vec_growth_bytes_for(shards, 1);
+    if growth > 0 {
+        assembly_res
+            .try_grow_to(base_bytes.saturating_add(shard_vec_bytes.saturating_add(growth)))?;
+    }
+    let cap_before = shards.capacity();
+    shards.push(shard);
+    let cap_delta = shards.capacity().saturating_sub(cap_before);
+    *shard_vec_bytes = shard_vec_bytes
+        .saturating_add(cap_delta.saturating_mul(size_of::<ScatteredSubBucketShard<K, V>>()));
+    Ok(())
+}
+
 /// Executes parallel 32-partition grouped radix merge for concrete group key
-/// `K`, optionally feeding each completed partition straight into a bounded
-/// per-worker [`BoundedTopKHeap`] (`limit + offset`), immediately dropping the
-/// full partition's groups and reservation, and merging the bounded per-worker
-/// heaps into the winning `<= limit` rows.
+/// `K` with LPT scheduling and skew-aware parallel `pair_hash` sub-bucket
+/// work-stealing for heavy partitions.
+///
+/// Heavy partitions (`part_pairs >= heavy_threshold` and
+/// `part_pairs > 2 * (total_pairs / cpu_budget)`) scatter their distinct pair
+/// chunks into disjoint `pair_hash` sub-buckets pushed onto the same shared
+/// work-stealing queue as normal partitions so all `cpu_budget` merge workers
+/// deduplicate heavy groups in parallel. Optionally feeds each completed
+/// partition straight into a bounded per-worker [`BoundedTopKHeap`]
+/// (`limit + offset`), immediately dropping the full partition's groups and
+/// reservation, and merges the bounded per-worker heaps into the winning
+/// `<= limit` rows.
 ///
 /// # Errors
 ///
@@ -7007,8 +7603,13 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
     ingest_pool: Arc<IngestReservationPool>,
     cpu_budget: usize,
     cancel: Option<&CancellationToken>,
+    #[cfg(test)] heavy_threshold: usize,
+    #[cfg(test)] skew_diag: Option<Arc<SkewMergeDiagnostics>>,
 ) -> DataFusionResult<(Vec<MergedGroup<K>>, Vec<TrackedReservation>)> {
-    let non_empty_parts: Vec<GroupedPartitionWork<K>> = part_riders
+    #[cfg(not(test))]
+    let heavy_threshold = HEAVY_PART_THRESHOLD;
+
+    let mut sized_parts: Vec<(usize, usize, GroupedPartitionWork<K>)> = part_riders
         .into_iter()
         .zip(part_distincts)
         .filter_map(|(rcs, dcs)| {
@@ -7020,26 +7621,359 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
             if rcs.is_empty() && distinct_vec.is_empty() {
                 None
             } else {
-                Some((rcs, distinct_vec))
+                let part_pairs: usize = distinct_vec.iter().map(|(_, c)| c.total_pairs()).sum();
+                let rider_rows: usize = rcs.iter().map(RiderChunk::len).sum();
+                Some((part_pairs, rider_rows, (rcs, distinct_vec)))
             }
         })
         .collect();
 
+    // LPT scheduling: heaviest partitions first so long-tail work starts at t=0.
+    sized_parts.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let total_pairs: usize = sized_parts.iter().map(|(p, _, _)| *p).sum();
+    let mut heavy_riders: Vec<Vec<RiderChunk<K>>> = Vec::new();
+    let mut scatter_groups: Vec<(usize, usize)> = Vec::new();
+    let mut scatter_items: Vec<(usize, DistinctPartitionChunks<K>)> = Vec::new();
+    let mut normal_parts: Vec<GroupedPartitionWork<K>> = Vec::new();
+
+    for (part_pairs, _, (rcs, dcs)) in sized_parts {
+        if is_heavy_grouped_partition(part_pairs, total_pairs, cpu_budget, heavy_threshold) {
+            let heavy_idx = heavy_riders.len();
+            heavy_riders.push(rcs);
+            for (d_idx, chunks) in dcs {
+                if chunks.total_pairs() > 0 {
+                    let group_id = scatter_groups.len();
+                    scatter_groups.push((heavy_idx, d_idx));
+                    for shard in chunks.split_into_shards(cpu_budget) {
+                        scatter_items.push((group_id, shard));
+                    }
+                }
+            }
+        } else {
+            normal_parts.push((rcs, dcs));
+        }
+    }
+
+    // Declared before `work_items` so shard Vec containers always drop before
+    // `assembly_res` releases their reservation on normal exit or early error.
+    let mut assembly_res =
+        TrackedReservation::new("FusedDistinct::heavy_scatter_assembly", &memory_pool);
+    let mut work_items: Vec<GroupedMergeWorkItem<K>> = Vec::new();
+    let mut heavy_states_vec: Vec<HeavyPartitionState<K>> = Vec::with_capacity(heavy_riders.len());
+
+    if !scatter_items.is_empty() {
+        #[cfg(test)]
+        if let Some(ref diag) = skew_diag {
+            diag.heavy_partitions
+                .fetch_add(heavy_riders.len(), Ordering::Relaxed);
+        }
+
+        let scatter_workers = cpu_budget.min(scatter_items.len());
+        let pool_sc = Arc::clone(&memory_pool);
+        let ingest_sc = Arc::clone(&ingest_pool);
+        #[cfg(test)]
+        let scatter_diag_c = skew_diag.clone();
+        let scattered_batches: Vec<Vec<(usize, ScatteredShard64<K>, SbReservation)>> =
+            run_bounded_merge_workers(
+                scatter_items,
+                scatter_workers,
+                cancel,
+                "heavy distinct scatter",
+                move |slots, next_idx, cancel_c| {
+                    let mut local_shards = Vec::new();
+                    #[cfg(test)]
+                    let mut worker_scattered = false;
+                    loop {
+                        if cancel_c.is_cancelled() {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= slots.len() {
+                            break;
+                        }
+                        let item_opt = {
+                            let mut guard = slots[idx].lock().map_err(|_| {
+                                DataFusionError::Execution(
+                                    "heavy distinct scatter slot lock poisoned".to_owned(),
+                                )
+                            })?;
+                            guard.take()
+                        };
+                        let Some((group_id, shard)) = item_opt else {
+                            continue;
+                        };
+                        #[cfg(test)]
+                        if let Some(ref diag) = scatter_diag_c {
+                            diag.scatter_shards_processed
+                                .fetch_add(1, Ordering::Relaxed);
+                            if !worker_scattered {
+                                worker_scattered = true;
+                                diag.workers_that_scattered.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        let mut sb_tracked =
+                            TrackedReservation::new("FusedDistinct::heavy_scatter", &pool_sc);
+                        let (buckets_64, sb_bytes) = shard.scatter_into_64_sub_buckets(
+                            &mut sb_tracked,
+                            Some(&ingest_sc),
+                            Some(&cancel_c),
+                        )?;
+                        let sb_res: SbReservation = Arc::new(Mutex::new((sb_tracked, sb_bytes)));
+                        local_shards.push((group_id, buckets_64, sb_res));
+                    }
+                    Ok(local_shards)
+                },
+            )
+            .await?;
+
+        // Zero-copy assembly of scattered shards into 64 multi-shard sub-buckets
+        // per `(heavy_idx, distinct_idx)` group, pre-admitting the assembly
+        // slot matrix and per-sub-bucket shard `Vec` capacities against
+        // `assembly_res` and retaining the shard-`Vec` charge through dedup.
+        let assembled_matrix_bytes = scatter_groups
+            .len()
+            .saturating_mul(size_of::<Vec<Option<DistinctSubBucket<K>>>>())
+            .saturating_add(
+                scatter_groups
+                    .len()
+                    .saturating_mul(DISTINCT_SUB_BUCKETS)
+                    .saturating_mul(size_of::<Option<DistinctSubBucket<K>>>()),
+            );
+        assembly_res.try_grow_to(assembled_matrix_bytes)?;
+        let mut assembled: Vec<Vec<Option<DistinctSubBucket<K>>>> = (0..scatter_groups.len())
+            .map(|_| (0..DISTINCT_SUB_BUCKETS).map(|_| None).collect())
+            .collect();
+        let mut shard_vec_bytes = 0usize;
+
+        for (group_id, shard_64, sb_res) in scattered_batches.into_iter().flatten() {
+            let group_slots = &mut assembled[group_id];
+            match shard_64 {
+                ScatteredShard64::I32(buckets) => {
+                    for (sb_idx, pairs) in buckets.into_iter().enumerate() {
+                        if pairs.is_empty() {
+                            continue;
+                        }
+                        let shard = ScatteredSubBucketShard {
+                            pairs,
+                            sb_res: Arc::clone(&sb_res),
+                        };
+                        match &mut group_slots[sb_idx] {
+                            Some(DistinctSubBucket::I32(shards)) => {
+                                admit_and_push_shard(
+                                    shards,
+                                    shard,
+                                    assembled_matrix_bytes,
+                                    &mut shard_vec_bytes,
+                                    &mut assembly_res,
+                                )?;
+                            }
+                            slot @ None => {
+                                let mut shards = Vec::new();
+                                admit_and_push_shard(
+                                    &mut shards,
+                                    shard,
+                                    assembled_matrix_bytes,
+                                    &mut shard_vec_bytes,
+                                    &mut assembly_res,
+                                )?;
+                                *slot = Some(DistinctSubBucket::I32(shards));
+                            }
+                            Some(_) => {
+                                return Err(DataFusionError::Internal(
+                                    "mismatched DistinctSubBucket variant during heavy scatter assembly"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                ScatteredShard64::I64(buckets) => {
+                    for (sb_idx, pairs) in buckets.into_iter().enumerate() {
+                        if pairs.is_empty() {
+                            continue;
+                        }
+                        let shard = ScatteredSubBucketShard {
+                            pairs,
+                            sb_res: Arc::clone(&sb_res),
+                        };
+                        match &mut group_slots[sb_idx] {
+                            Some(DistinctSubBucket::I64(shards)) => {
+                                admit_and_push_shard(
+                                    shards,
+                                    shard,
+                                    assembled_matrix_bytes,
+                                    &mut shard_vec_bytes,
+                                    &mut assembly_res,
+                                )?;
+                            }
+                            slot @ None => {
+                                let mut shards = Vec::new();
+                                admit_and_push_shard(
+                                    &mut shards,
+                                    shard,
+                                    assembled_matrix_bytes,
+                                    &mut shard_vec_bytes,
+                                    &mut assembly_res,
+                                )?;
+                                *slot = Some(DistinctSubBucket::I64(shards));
+                            }
+                            Some(_) => {
+                                return Err(DataFusionError::Internal(
+                                    "mismatched DistinctSubBucket variant during heavy scatter assembly"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                ScatteredShard64::U64(buckets) => {
+                    for (sb_idx, pairs) in buckets.into_iter().enumerate() {
+                        if pairs.is_empty() {
+                            continue;
+                        }
+                        let shard = ScatteredSubBucketShard {
+                            pairs,
+                            sb_res: Arc::clone(&sb_res),
+                        };
+                        match &mut group_slots[sb_idx] {
+                            Some(DistinctSubBucket::U64(shards)) => {
+                                admit_and_push_shard(
+                                    shards,
+                                    shard,
+                                    assembled_matrix_bytes,
+                                    &mut shard_vec_bytes,
+                                    &mut assembly_res,
+                                )?;
+                            }
+                            slot @ None => {
+                                let mut shards = Vec::new();
+                                admit_and_push_shard(
+                                    &mut shards,
+                                    shard,
+                                    assembled_matrix_bytes,
+                                    &mut shard_vec_bytes,
+                                    &mut assembly_res,
+                                )?;
+                                *slot = Some(DistinctSubBucket::U64(shards));
+                            }
+                            Some(_) => {
+                                return Err(DataFusionError::Internal(
+                                    "mismatched DistinctSubBucket variant during heavy scatter assembly"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                ScatteredShard64::Bytes(buckets) => {
+                    for (sb_idx, pairs) in buckets.into_iter().enumerate() {
+                        if pairs.is_empty() {
+                            continue;
+                        }
+                        let shard = ScatteredSubBucketShard {
+                            pairs,
+                            sb_res: Arc::clone(&sb_res),
+                        };
+                        match &mut group_slots[sb_idx] {
+                            Some(DistinctSubBucket::Bytes(shards)) => {
+                                admit_and_push_shard(
+                                    shards,
+                                    shard,
+                                    assembled_matrix_bytes,
+                                    &mut shard_vec_bytes,
+                                    &mut assembly_res,
+                                )?;
+                            }
+                            slot @ None => {
+                                let mut shards = Vec::new();
+                                admit_and_push_shard(
+                                    &mut shards,
+                                    shard,
+                                    assembled_matrix_bytes,
+                                    &mut shard_vec_bytes,
+                                    &mut assembly_res,
+                                )?;
+                                *slot = Some(DistinctSubBucket::Bytes(shards));
+                            }
+                            Some(_) => {
+                                return Err(DataFusionError::Internal(
+                                    "mismatched DistinctSubBucket variant during heavy scatter assembly"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut heavy_sub_buckets: Vec<HeavySubBucketWork<K>> = Vec::new();
+        for ((heavy_idx, distinct_idx), group_slots) in scatter_groups.into_iter().zip(assembled) {
+            for bucket in group_slots.into_iter().flatten() {
+                heavy_sub_buckets.push(HeavySubBucketWork {
+                    heavy_idx,
+                    distinct_idx,
+                    bucket,
+                });
+            }
+        }
+        // `assembled` matrix has been drained and dropped; retain only the
+        // live per-sub-bucket shard `Vec` capacity reservation through dedup.
+        assembly_res.sync_exact(shard_vec_bytes)?;
+        // LPT within heavy sub-buckets so even hash-colliding sub-buckets start first.
+        heavy_sub_buckets.sort_unstable_by_key(|a| std::cmp::Reverse(a.bucket.len()));
+
+        let mut per_heavy_counts = vec![0usize; heavy_riders.len()];
+        for item in &heavy_sub_buckets {
+            per_heavy_counts[item.heavy_idx] += 1;
+        }
+        for (rcs, sb_count) in heavy_riders.into_iter().zip(per_heavy_counts) {
+            heavy_states_vec.push(HeavyPartitionState {
+                riders: Mutex::new(Some(rcs)),
+                remaining_sub_buckets: AtomicUsize::new(sb_count),
+                sub_results: Mutex::new(Vec::with_capacity(sb_count)),
+            });
+        }
+        work_items.reserve(heavy_sub_buckets.len().saturating_add(normal_parts.len()));
+        for sb in heavy_sub_buckets {
+            work_items.push(GroupedMergeWorkItem::HeavySubBucket(sb));
+        }
+    }
+
+    for np in normal_parts {
+        work_items.push(GroupedMergeWorkItem::NormalPartition(np));
+    }
+
+    let heavy_states = Arc::new(heavy_states_vec);
+    // Share ownership of `assembly_res` with the worker closure so that even if
+    // the outer future is dropped while `spawn_blocking` workers are winding
+    // down, the shard-`Vec` reservation stays live until the last worker drops
+    // its `slots` and shard vectors.
+    let assembly_res = Arc::new(assembly_res);
+
     // Enforce one query-wide CPU worker budget:
     // num_merge_workers * inner_dedup_threads <= cpu_budget.
-    let num_merge_workers = cpu_budget.min(non_empty_parts.len().max(1));
+    let num_merge_workers = cpu_budget.min(work_items.len().max(1));
     let inner_dedup_threads = (cpu_budget / num_merge_workers).max(1);
 
     let arena_c = Arc::clone(&arena);
     let pool_c = Arc::clone(&memory_pool);
     let ingest_c = Arc::clone(&ingest_pool);
     let rider_kinds_c = Arc::clone(&rider_kinds);
+    let heavy_states_c = Arc::clone(&heavy_states);
+    let assembly_res_c = Arc::clone(&assembly_res);
+    #[cfg(test)]
+    let skew_diag_c = skew_diag.clone();
     let worker_outputs: Vec<GroupedMergeWorkerOut<K>> = run_bounded_merge_workers(
-        non_empty_parts,
+        work_items,
         num_merge_workers,
         cancel,
         "grouped distinct merge",
         move |slots, next_idx, cancel_c| {
+            // Keep `assembly_res_c` captured by the closure (dropped after
+            // `slots` and all local shard vectors are dropped).
+            let _ = &assembly_res_c;
             let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
             let ctx = PartitionMergeContext {
                 rider_kinds: &rider_kinds_c,
@@ -7063,6 +7997,8 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
             let mut local_res = Vec::new();
             let mut local_spine_res =
                 TrackedReservation::new("FusedDistinct::worker_groups_spine", &pool_c);
+            #[cfg(test)]
+            let mut worker_touched_heavy = false;
             loop {
                 if cancel_c.is_cancelled() {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -7071,7 +8007,7 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
                 if idx >= slots.len() {
                     break;
                 }
-                let part_opt = {
+                let item_opt = {
                     let mut guard = slots[idx].lock().map_err(|_| {
                         DataFusionError::Execution(
                             "grouped distinct merge slot lock poisoned".to_owned(),
@@ -7079,24 +8015,79 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
                     })?;
                     guard.take()
                 };
-                let Some((rc, dc)) = part_opt else {
+                let Some(item) = item_opt else {
                     continue;
                 };
-                let merged = merge_partition(rc, dc, &ctx)?;
-                let (p_groups, reservations) = merged.into_parts();
-                if let (Some(heap), Some(res)) = (&mut topk_heap, &mut topk_res) {
-                    heap.try_offer_all(p_groups, res, 0, Some(&cancel_c))?;
-                    // Sync bounded Top-K reservation BEFORE dropping full partition reservation.
-                    res.sync_exact(heap.allocated_bytes())?;
-                    drop(reservations);
-                } else {
-                    extend_admitted_merged_groups(
-                        &mut local_groups,
-                        &mut local_res,
-                        &mut local_spine_res,
-                        p_groups,
-                        reservations,
-                    )?;
+                let completed: Option<(Vec<MergedGroup<K>>, Vec<TrackedReservation>)> = match item {
+                    GroupedMergeWorkItem::NormalPartition((rc, dc)) => {
+                        let merged = merge_partition(rc, dc, &ctx)?;
+                        Some(merged.into_parts())
+                    }
+                    GroupedMergeWorkItem::HeavySubBucket(work) => {
+                        #[cfg(test)]
+                        if let Some(ref diag) = skew_diag_c {
+                            diag.heavy_sub_buckets_processed
+                                .fetch_add(1, Ordering::Relaxed);
+                            if !worker_touched_heavy {
+                                worker_touched_heavy = true;
+                                diag.workers_that_processed_heavy
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        let (payload, w_tracked) = work
+                            .bucket
+                            .dedup_into_payload(mode, &arena_c, &hasher, &pool_c, &cancel_c)?;
+                        let state = &heavy_states_c[work.heavy_idx];
+                        {
+                            let mut guard = state.sub_results.lock().map_err(|_| {
+                                DataFusionError::Execution(
+                                    "heavy partition sub-results lock poisoned".to_owned(),
+                                )
+                            })?;
+                            guard.push(HeavySubBucketResult {
+                                distinct_idx: work.distinct_idx,
+                                payload,
+                                reservation: w_tracked,
+                            });
+                        }
+                        if state.remaining_sub_buckets.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            let riders = {
+                                let mut guard = state.riders.lock().map_err(|_| {
+                                    DataFusionError::Execution(
+                                        "heavy partition riders lock poisoned".to_owned(),
+                                    )
+                                })?;
+                                guard.take().unwrap_or_default()
+                            };
+                            let sub_results = {
+                                let mut guard = state.sub_results.lock().map_err(|_| {
+                                    DataFusionError::Execution(
+                                        "heavy partition sub-results lock poisoned".to_owned(),
+                                    )
+                                })?;
+                                std::mem::take(&mut *guard)
+                            };
+                            Some(fold_heavy_partition(riders, sub_results, &ctx)?)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some((p_groups, reservations)) = completed {
+                    if let (Some(heap), Some(res)) = (&mut topk_heap, &mut topk_res) {
+                        heap.try_offer_all(p_groups, res, 0, Some(&cancel_c))?;
+                        // Sync bounded Top-K reservation BEFORE dropping full partition reservation.
+                        res.sync_exact(heap.allocated_bytes())?;
+                        drop(reservations);
+                    } else {
+                        extend_admitted_merged_groups(
+                            &mut local_groups,
+                            &mut local_res,
+                            &mut local_spine_res,
+                            p_groups,
+                            reservations,
+                        )?;
+                    }
                 }
             }
             if let (Some(heap), Some(mut res)) = (topk_heap, topk_res) {
@@ -7111,6 +8102,8 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
         },
     )
     .await?;
+    // All heavy sub-bucket shard vectors have been consumed and dropped.
+    drop(assembly_res);
 
     if let Some(tk) = effective_top_k {
         let mut final_res = TrackedReservation::new("FusedDistinct::final_top_k", &memory_pool);
@@ -7179,12 +8172,91 @@ async fn run_parallel_grouped_merge<K: MergeGroupKey>(
 /// validation error, or Arrow batch construction error.
 pub(crate) async fn merge_workers_parallel(
     spec: FusedDistinctSpec,
+    workers: Vec<FusedDistinctAggregator>,
+    mode: AggregateOutputMode,
+    memory_pool: Arc<dyn MemoryPool>,
+    target_partitions: usize,
+    cancel: Option<&CancellationToken>,
+    top_k: Option<DistinctTopKSpec>,
+) -> DataFusionResult<(RecordBatch, FusedReservation)> {
+    merge_workers_parallel_impl(
+        spec,
+        workers,
+        mode,
+        memory_pool,
+        target_partitions,
+        cancel,
+        top_k,
+        #[cfg(test)]
+        HEAVY_PART_THRESHOLD,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+/// Test-only entry point for [`merge_workers_parallel`] allowing deterministic
+/// inspection of skew-aware heavy-partition work-stealing activation and
+/// configurable heavy-partition threshold.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, OOM, task join failure, UTF-8
+/// validation error, or Arrow batch construction error.
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test-only wrapper forwarding merge_workers_parallel arguments plus skew threshold and diagnostics"
+)]
+pub(crate) async fn merge_workers_parallel_with_skew_diag(
+    spec: FusedDistinctSpec,
+    workers: Vec<FusedDistinctAggregator>,
+    mode: AggregateOutputMode,
+    memory_pool: Arc<dyn MemoryPool>,
+    target_partitions: usize,
+    cancel: Option<&CancellationToken>,
+    top_k: Option<DistinctTopKSpec>,
+    heavy_threshold: usize,
+    skew_diag: Option<Arc<SkewMergeDiagnostics>>,
+) -> DataFusionResult<(RecordBatch, FusedReservation)> {
+    merge_workers_parallel_impl(
+        spec,
+        workers,
+        mode,
+        memory_pool,
+        target_partitions,
+        cancel,
+        top_k,
+        heavy_threshold,
+        skew_diag,
+    )
+    .await
+}
+
+/// Shared implementation of [`merge_workers_parallel`] supporting test-only
+/// skew threshold and diagnostics injection.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, OOM, task join failure, UTF-8
+/// validation error, or Arrow batch construction error.
+#[cfg_attr(
+    test,
+    expect(
+        clippy::too_many_arguments,
+        reason = "internal parallel merge implementation passing spec, workers, mode, pool, parallelism, cancel, Top-K, and test-only skew hooks"
+    )
+)]
+async fn merge_workers_parallel_impl(
+    spec: FusedDistinctSpec,
     mut workers: Vec<FusedDistinctAggregator>,
     mode: AggregateOutputMode,
     memory_pool: Arc<dyn MemoryPool>,
     target_partitions: usize,
     cancel: Option<&CancellationToken>,
     top_k: Option<DistinctTopKSpec>,
+    #[cfg(test)] heavy_threshold: usize,
+    #[cfg(test)] skew_diag: Option<Arc<SkewMergeDiagnostics>>,
 ) -> DataFusionResult<(RecordBatch, FusedReservation)> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -7464,6 +8536,10 @@ pub(crate) async fn merge_workers_parallel(
             Arc::clone(&ingest_pool),
             cpu_budget,
             cancel,
+            #[cfg(test)]
+            heavy_threshold,
+            #[cfg(test)]
+            skew_diag,
         )
         .await?;
         convert_int64_merged_groups_admitted(int_groups, reservations, &memory_pool)?
@@ -7513,6 +8589,10 @@ pub(crate) async fn merge_workers_parallel(
             Arc::clone(&ingest_pool),
             cpu_budget,
             cancel,
+            #[cfg(test)]
+            heavy_threshold,
+            #[cfg(test)]
+            skew_diag,
         )
         .await?
     };
@@ -14676,5 +15756,803 @@ mod tests {
         );
         drop(coll_out);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies skew-aware parallel `pair_hash` sub-bucket work-stealing for
+    /// heavy grouped `COUNT(DISTINCT)` + ordinary riders:
+    /// - Zipf heavy-hitter fixture (1 heavy group with ~70% of rows + 64 small
+    ///   groups + `NULL` group + all-`NULL`-distinct group, `cpu_budget = 4`).
+    /// - Asserts heavy-partition parallel sub-bucket dedup actually activates
+    ///   across multiple workers (`heavy_partitions >= 1`,
+    ///   `heavy_sub_buckets_processed >= 2`, `workers_that_processed_heavy >= 2`).
+    /// - Asserts exact row-by-row parity (distinct counts + `COUNT(*)`, `SUM`,
+    ///   `MIN`, `MAX`, `AVG` riders) against both single-threaded
+    ///   `FusedDistinctAggregator` and ordinary DataFusion SQL execution.
+    /// - Verifies Top-K pushdown (`LIMIT 5 OFFSET 1`), `Partial` -> `Final`
+    ///   mode, and tight-pool OOM refusal all preserve exactness and
+    ///   `pool.reserved() == 0`.
+    #[tokio::test]
+    async fn skew_heavy_partition_parallel_sub_bucket_dedup_parity_topk_partial_oom() {
+        use std::collections::HashMap;
+        use std::sync::atomic::Ordering;
+
+        use datafusion::arrow::array::{Array, Float64Array, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::datasource::MemTable;
+        use datafusion::prelude::SessionContext;
+
+        use super::super::merge::{DistinctTopKOrderBy, DistinctTopKSpec, RiderKind};
+        use super::super::spec::AggregateOutputMode;
+        use super::{
+            DistinctColSpec, DistinctValKind, FusedDistinctAggregator, FusedDistinctSpec,
+            HEAVY_PART_THRESHOLD, RiderColSpec, SkewMergeDiagnostics, is_heavy_grouped_partition,
+            merge_workers_parallel_with_skew_diag,
+        };
+
+        type RowTuple = (i64, i64, Option<i64>, Option<i64>, Option<i64>, Option<u64>);
+
+        // Sanity-check production threshold predicate on a 100K-pair skewed query.
+        assert!(is_heavy_grouped_partition(
+            70_000,
+            100_000,
+            4,
+            HEAVY_PART_THRESHOLD
+        ));
+        assert!(!is_heavy_grouped_partition(
+            10_000,
+            100_000,
+            4,
+            HEAVY_PART_THRESHOLD
+        ));
+        assert!(!is_heavy_grouped_partition(
+            70_000,
+            100_000,
+            1,
+            HEAVY_PART_THRESHOLD
+        ));
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Int64, true),
+            Field::new("d", DataType::Int64, true),
+            Field::new("m", DataType::Int64, true),
+        ]));
+
+        // Build 4 worker batches:
+        // - Heavy group `229`: 14,000 rows (~70%), 4,000 unique `d` values + NULL `d`s.
+        // - 64 small groups `1..=64`: 5,760 rows (90 rows each, spanning partitions).
+        // - NULL group: 160 rows (mixed non-null and NULL `d`s).
+        // - Group `999`: 80 rows with 100% NULL `d`s (rider-only group, distinct count == 0).
+        let mut all_g: Vec<Option<i64>> = Vec::with_capacity(20_000);
+        let mut all_d: Vec<Option<i64>> = Vec::with_capacity(20_000);
+        let mut all_m: Vec<Option<i64>> = Vec::with_capacity(20_000);
+
+        for i in 0..14_000_i64 {
+            all_g.push(Some(229));
+            if i % 25 == 0 {
+                all_d.push(None);
+            } else {
+                all_d.push(Some((i * 131 + 17) % 4_000));
+            }
+            all_m.push(if i % 19 == 0 {
+                None
+            } else {
+                Some((i % 100) - 30)
+            });
+        }
+        for g in 1..=64_i64 {
+            for j in 0..90_i64 {
+                all_g.push(Some(g));
+                if j % 15 == 0 {
+                    all_d.push(None);
+                } else {
+                    all_d.push(Some((g * 1_000) + ((j * 7) % 37)));
+                }
+                all_m.push(Some(g * 10 + j));
+            }
+        }
+        for j in 0..160_i64 {
+            all_g.push(None);
+            all_d.push(if j % 5 == 0 { None } else { Some(j % 41) });
+            all_m.push(if j % 7 == 0 { None } else { Some(j - 50) });
+        }
+        for j in 0..80_i64 {
+            all_g.push(Some(999));
+            all_d.push(None);
+            all_m.push(Some(j + 1));
+        }
+
+        // Split interleaved across 4 worker batches so every worker sees heavy + small groups.
+        let mut worker_batches: Vec<RecordBatch> = Vec::with_capacity(4);
+        for w in 0..4usize {
+            let mut g_col = Vec::new();
+            let mut d_col = Vec::new();
+            let mut m_col = Vec::new();
+            for idx in (w..all_g.len()).step_by(4) {
+                g_col.push(all_g[idx]);
+                d_col.push(all_d[idx]);
+                m_col.push(all_m[idx]);
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(g_col)),
+                    Arc::new(Int64Array::from(d_col)),
+                    Arc::new(Int64Array::from(m_col)),
+                ],
+            )
+            .expect("worker batch");
+            worker_batches.push(batch);
+        }
+
+        let make_spec = |output_mode: AggregateOutputMode| FusedDistinctSpec {
+            group_col: Some((0, DataType::Int64)),
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                data_type: DataType::Int64,
+                val_kind: DistinctValKind::I64,
+            }],
+            riders: vec![
+                RiderColSpec {
+                    col_idx: None,
+                    kind: RiderKind::CountStar,
+                },
+                RiderColSpec {
+                    col_idx: Some(2),
+                    kind: RiderKind::Sum {
+                        input_type: DataType::Int64,
+                        output_type: DataType::Int64,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(2),
+                    kind: RiderKind::Min {
+                        data_type: DataType::Int64,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(2),
+                    kind: RiderKind::Max {
+                        data_type: DataType::Int64,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(2),
+                    kind: RiderKind::Avg {
+                        input_type: DataType::Int64,
+                    },
+                },
+            ],
+            output_mode,
+        };
+
+        let extract_map = |batches: &[RecordBatch]| -> HashMap<Option<i64>, RowTuple> {
+            let mut map = HashMap::new();
+            for b in batches {
+                let g = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("grp");
+                let cd = b
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("cd");
+                let cs = b
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("cs");
+                let sum = b
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("sum");
+                let min = b
+                    .column(4)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("min");
+                let max = b
+                    .column(5)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("max");
+                let avg = b
+                    .column(6)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("avg");
+                for r in 0..b.num_rows() {
+                    let key = if g.is_null(r) { None } else { Some(g.value(r)) };
+                    let avg_bits = if avg.is_null(r) {
+                        None
+                    } else {
+                        Some((avg.value(r) * 1_000_000.0).round().to_bits())
+                    };
+                    let prev = map.insert(
+                        key,
+                        (
+                            cd.value(r),
+                            cs.value(r),
+                            if sum.is_null(r) {
+                                None
+                            } else {
+                                Some(sum.value(r))
+                            },
+                            if min.is_null(r) {
+                                None
+                            } else {
+                                Some(min.value(r))
+                            },
+                            if max.is_null(r) {
+                                None
+                            } else {
+                                Some(max.value(r))
+                            },
+                            avg_bits,
+                        ),
+                    );
+                    assert!(prev.is_none(), "duplicate group key {key:?}");
+                }
+            }
+            map
+        };
+
+        // 1. Reference oracle: ordinary DataFusion SQL execution.
+        let df_ctx = SessionContext::new();
+        let mem_table =
+            MemTable::try_new(Arc::clone(&schema), vec![worker_batches.clone()]).expect("mem");
+        df_ctx
+            .register_table("t", Arc::new(mem_table))
+            .expect("reg");
+        let df_batches = df_ctx
+            .sql("SELECT grp, COUNT(DISTINCT d), COUNT(*), SUM(m), MIN(m), MAX(m), AVG(m) FROM t GROUP BY grp")
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("collect df");
+        let expected_df = extract_map(&df_batches);
+        assert_eq!(expected_df.len(), 67); // 229 + 1..=64 + NULL + 999
+        assert_eq!(expected_df.get(&Some(999)).expect("999").0, 0);
+
+        // 2. Single-threaded FusedDistinctAggregator baseline.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+        let mut single_agg = FusedDistinctAggregator::new(
+            make_spec(AggregateOutputMode::Single),
+            Arc::clone(&pool),
+            None,
+        );
+        for b in &worker_batches {
+            single_agg.ingest_batch(b).expect("single ingest");
+        }
+        let single_out = single_agg.finish_final().expect("single finish");
+        let expected_single = extract_map(&[single_out]);
+        assert_eq!(expected_single, expected_df);
+        assert_eq!(pool.reserved(), 0);
+
+        // 3. Skew-aware parallel grouped merge (cpu_budget = 4, heavy_threshold = 4_096).
+        let build_workers = |mode: AggregateOutputMode, p: &Arc<dyn MemoryPool>| {
+            let spec = make_spec(mode);
+            let mut ws = Vec::with_capacity(4);
+            for (w, b) in worker_batches.iter().enumerate() {
+                let mut agg = FusedDistinctAggregator::new_for_worker(
+                    spec.clone(),
+                    Arc::clone(p),
+                    None,
+                    u32::try_from(w).expect("w fits u32"),
+                );
+                agg.ingest_batch(b).expect("worker ingest");
+                ws.push(agg);
+            }
+            ws
+        };
+
+        let diag = Arc::new(SkewMergeDiagnostics::default());
+        let (par_out, par_res) = merge_workers_parallel_with_skew_diag(
+            make_spec(AggregateOutputMode::Single),
+            build_workers(AggregateOutputMode::Single, &pool),
+            AggregateOutputMode::Single,
+            Arc::clone(&pool),
+            4,
+            None,
+            None,
+            4_096,
+            Some(Arc::clone(&diag)),
+        )
+        .await
+        .expect("skew parallel merge");
+        assert!(
+            diag.heavy_partitions.load(Ordering::Relaxed) >= 1,
+            "expected >= 1 heavy partition, got {}",
+            diag.heavy_partitions.load(Ordering::Relaxed)
+        );
+        assert!(
+            diag.scatter_shards_processed.load(Ordering::Relaxed) >= 2,
+            "expected >= 2 parallel scatter shards for heavy partition, got {}",
+            diag.scatter_shards_processed.load(Ordering::Relaxed)
+        );
+        assert!(
+            diag.heavy_sub_buckets_processed.load(Ordering::Relaxed) >= 2,
+            "expected >= 2 heavy sub-buckets processed, got {}",
+            diag.heavy_sub_buckets_processed.load(Ordering::Relaxed)
+        );
+        assert!(
+            diag.workers_that_processed_heavy.load(Ordering::Relaxed) >= 2,
+            "expected >= 2 merge workers to steal heavy sub-buckets, got {}",
+            diag.workers_that_processed_heavy.load(Ordering::Relaxed)
+        );
+        let got_par = extract_map(&[par_out]);
+        assert_eq!(got_par, expected_df);
+        drop(par_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // 4. Top-K pushdown (ORDER BY COUNT(DISTINCT d) DESC, grp ASC NULLS LAST LIMIT 5 OFFSET 1).
+        let top_k = DistinctTopKSpec {
+            limit: 5,
+            offset: 1,
+            order_by: DistinctTopKOrderBy::DistinctCount(0),
+            descending: true,
+            nulls_first: false,
+            key_tie_break: Some((false, false)),
+        };
+        let topk_diag = Arc::new(SkewMergeDiagnostics::default());
+        let (topk_out, topk_res) = merge_workers_parallel_with_skew_diag(
+            make_spec(AggregateOutputMode::Single),
+            build_workers(AggregateOutputMode::Single, &pool),
+            AggregateOutputMode::Single,
+            Arc::clone(&pool),
+            4,
+            None,
+            Some(top_k),
+            4_096,
+            Some(Arc::clone(&topk_diag)),
+        )
+        .await
+        .expect("skew top-k merge");
+        assert!(topk_diag.heavy_partitions.load(Ordering::Relaxed) >= 1);
+        let df_topk_batches = df_ctx
+            .sql(
+                "SELECT grp, COUNT(DISTINCT d) AS cd, COUNT(*), SUM(m), MIN(m), MAX(m), AVG(m) \
+                 FROM t GROUP BY grp ORDER BY cd DESC NULLS LAST, grp ASC NULLS LAST LIMIT 5 OFFSET 1",
+            )
+            .await
+            .expect("df topk sql")
+            .collect()
+            .await
+            .expect("df topk collect");
+        assert_eq!(topk_out.num_rows(), 5);
+        assert_eq!(extract_map(&[topk_out]), extract_map(&df_topk_batches));
+        drop(topk_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // 5. Partial mode with skew-aware parallel sub-bucket dedup: verify
+        //    exact deduplicated value sets and rider parity against
+        //    single-threaded Partial output.
+        let (partial_ref_out, partial_ref_res) = merge_workers_parallel_with_skew_diag(
+            make_spec(AggregateOutputMode::Partial),
+            build_workers(AggregateOutputMode::Partial, &pool),
+            AggregateOutputMode::Partial,
+            Arc::clone(&pool),
+            1,
+            None,
+            None,
+            4_096,
+            None,
+        )
+        .await
+        .expect("ref partial merge");
+        let partial_diag = Arc::new(SkewMergeDiagnostics::default());
+        let (partial_out, partial_res) = merge_workers_parallel_with_skew_diag(
+            make_spec(AggregateOutputMode::Partial),
+            build_workers(AggregateOutputMode::Partial, &pool),
+            AggregateOutputMode::Partial,
+            Arc::clone(&pool),
+            4,
+            None,
+            None,
+            4_096,
+            Some(Arc::clone(&partial_diag)),
+        )
+        .await
+        .expect("skew partial merge");
+        assert!(partial_diag.heavy_partitions.load(Ordering::Relaxed) >= 1);
+
+        let extract_partial_sets = |b: &RecordBatch| -> HashMap<Option<i64>, (Vec<i64>, i64)> {
+            let g = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("grp");
+            let list = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::ListArray>()
+                .expect("distinct list");
+            let cs = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("cs");
+            let mut out = HashMap::new();
+            for r in 0..b.num_rows() {
+                let key = if g.is_null(r) { None } else { Some(g.value(r)) };
+                let mut vals = Vec::new();
+                if !list.is_null(r) {
+                    let arr = list.value(r);
+                    let i64s = arr.as_any().downcast_ref::<Int64Array>().expect("list i64");
+                    for idx in 0..i64s.len() {
+                        assert!(
+                            !i64s.is_null(idx),
+                            "partial distinct list must exclude NULLs"
+                        );
+                        vals.push(i64s.value(idx));
+                    }
+                }
+                vals.sort_unstable();
+                let before_dedup = vals.len();
+                vals.dedup();
+                assert_eq!(
+                    vals.len(),
+                    before_dedup,
+                    "partial distinct list for group {key:?} must contain no duplicates"
+                );
+                assert!(out.insert(key, (vals, cs.value(r))).is_none());
+            }
+            out
+        };
+        assert_eq!(
+            extract_partial_sets(&partial_out),
+            extract_partial_sets(&partial_ref_out)
+        );
+        drop(partial_out);
+        drop(partial_res);
+        drop(partial_ref_out);
+        drop(partial_ref_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // 6. Tight-pool OOM refusal during skew scatter / sub-bucket dedup / fold:
+        //    ingest succeeds on `pool`, then merge runs against a tight
+        //    `GreedyMemoryPool` that rejects scatter/dedup/fold allocations
+        //    cleanly with `ResourcesExhausted` and zero leaked bytes in either pool.
+        let mut saw_oom = false;
+        for cap_bytes in [8 * 1024usize, 64 * 1024, 256 * 1024, 512 * 1024] {
+            let tight_merge_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap_bytes));
+            let ws = build_workers(AggregateOutputMode::Single, &pool);
+            match merge_workers_parallel_with_skew_diag(
+                make_spec(AggregateOutputMode::Single),
+                ws,
+                AggregateOutputMode::Single,
+                Arc::clone(&tight_merge_pool),
+                4,
+                None,
+                None,
+                4_096,
+                None,
+            )
+            .await
+            {
+                Err(DataFusionError::ResourcesExhausted(_)) => {
+                    saw_oom = true;
+                    assert_eq!(
+                        tight_merge_pool.reserved(),
+                        0,
+                        "tight_merge_pool.reserved() must be 0 after skew merge OOM at cap={cap_bytes}"
+                    );
+                    assert_eq!(
+                        pool.reserved(),
+                        0,
+                        "ingest pool.reserved() must be 0 after skew merge OOM at cap={cap_bytes}"
+                    );
+                }
+                Ok((b, r)) => {
+                    drop(b);
+                    drop(r);
+                    assert_eq!(tight_merge_pool.reserved(), 0);
+                    assert_eq!(pool.reserved(), 0);
+                }
+                Err(other) => panic!("unexpected non-OOM error at cap={cap_bytes}: {other}"),
+            }
+        }
+        assert!(
+            saw_oom,
+            "expected at least one tight pool cap to trigger ResourcesExhausted during skew merge"
+        );
+
+        // 7. Partial mode with variable-length Utf8 distinct values (non-zero
+        //    `extra_heap_bytes`) to verify continuous reservation handoff in
+        //    `fold_heavy_partition` on both happy path and tight-pool OOM.
+        let utf8_schema = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let mut utf8_batches = Vec::with_capacity(4);
+        for w in 0..4usize {
+            let mut gs = Vec::new();
+            let mut ss = Vec::new();
+            for i in 0..1_500usize {
+                gs.push(Some(229i64));
+                ss.push(Some(format!(
+                    "heavy-payload-value-with-heap-bytes-{:04}",
+                    (i + w * 37) % 600
+                )));
+            }
+            for g in 1..=32i64 {
+                for j in 0..20usize {
+                    gs.push(Some(g));
+                    ss.push(Some(format!("small-grp-{g}-val-{}", j % 10)));
+                }
+            }
+            utf8_batches.push(
+                RecordBatch::try_new(
+                    Arc::clone(&utf8_schema),
+                    vec![
+                        Arc::new(Int64Array::from(gs)),
+                        Arc::new(datafusion::arrow::array::StringArray::from(ss)),
+                    ],
+                )
+                .expect("utf8 batch"),
+            );
+        }
+        let utf8_spec = FusedDistinctSpec {
+            group_col: Some((0, DataType::Int64)),
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                data_type: DataType::Utf8,
+                val_kind: DistinctValKind::Bytes,
+            }],
+            riders: vec![RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            }],
+            output_mode: AggregateOutputMode::Partial,
+        };
+        let build_utf8_workers = |p: &Arc<dyn MemoryPool>| {
+            utf8_batches
+                .iter()
+                .enumerate()
+                .map(|(w, b)| {
+                    let mut agg = FusedDistinctAggregator::new_for_worker(
+                        utf8_spec.clone(),
+                        Arc::clone(p),
+                        None,
+                        u32::try_from(w).expect("w fits"),
+                    );
+                    agg.ingest_batch(b).expect("utf8 ingest");
+                    agg
+                })
+                .collect::<Vec<_>>()
+        };
+        let utf8_diag = Arc::new(SkewMergeDiagnostics::default());
+        let (utf8_out, utf8_res) = merge_workers_parallel_with_skew_diag(
+            utf8_spec.clone(),
+            build_utf8_workers(&pool),
+            AggregateOutputMode::Partial,
+            Arc::clone(&pool),
+            4,
+            None,
+            None,
+            2_048,
+            Some(Arc::clone(&utf8_diag)),
+        )
+        .await
+        .expect("utf8 partial skew merge");
+        assert!(utf8_diag.heavy_partitions.load(Ordering::Relaxed) >= 1);
+        assert!(utf8_diag.scatter_shards_processed.load(Ordering::Relaxed) >= 2);
+        assert_eq!(utf8_out.num_rows(), 33);
+        drop(utf8_out);
+        drop(utf8_res);
+        assert_eq!(pool.reserved(), 0);
+
+        let mut saw_utf8_oom = false;
+        for cap_bytes in [32 * 1024usize, 128 * 1024, 256 * 1024] {
+            let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap_bytes));
+            match merge_workers_parallel_with_skew_diag(
+                utf8_spec.clone(),
+                build_utf8_workers(&pool),
+                AggregateOutputMode::Partial,
+                Arc::clone(&tight_pool),
+                4,
+                None,
+                None,
+                2_048,
+                None,
+            )
+            .await
+            {
+                Err(DataFusionError::ResourcesExhausted(_)) => {
+                    saw_utf8_oom = true;
+                    assert_eq!(tight_pool.reserved(), 0);
+                    assert_eq!(pool.reserved(), 0);
+                }
+                Ok((b, r)) => {
+                    drop(b);
+                    drop(r);
+                    assert_eq!(tight_pool.reserved(), 0);
+                    assert_eq!(pool.reserved(), 0);
+                }
+                Err(other) => panic!("unexpected error in utf8 partial OOM sweep: {other}"),
+            }
+        }
+        assert!(saw_utf8_oom, "expected OOM on tight utf8 partial pool");
+    }
+
+    /// Proves that forced 64-bit `pair_hash` collisions inside a heavy grouped
+    /// partition never falsely merge distinct `(group_key, val)` pairs and never
+    /// double-count ordinary riders across both `Single` and `Partial` modes,
+    /// with `pool.reserved() == 0`.
+    #[tokio::test]
+    async fn skew_heavy_partition_forced_hash_collision_exactness() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::Ordering;
+
+        use super::super::merge::{
+            ByteArena, IngestReservationPool, Int64GroupKey, NUM_PARTITIONS, RiderChunk, RiderKind,
+            RiderState,
+        };
+        use super::super::spec::AggregateOutputMode;
+        use super::{
+            DistinctPair, DistinctPartitionChunks, SkewMergeDiagnostics, run_parallel_grouped_merge,
+        };
+
+        const COLLIDING_HASH: u64 = 0xDEAD_BEEF_CAFE_BABE;
+
+        for mode in [AggregateOutputMode::Single, AggregateOutputMode::Partial] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+            let arena = Arc::new(ByteArena::new());
+            let ingest_pool = Arc::new(IngestReservationPool::new(Vec::new()));
+            let rider_kinds = Arc::new(vec![
+                RiderKind::CountStar,
+                RiderKind::Sum {
+                    input_type: DataType::Int64,
+                    output_type: DataType::Int64,
+                },
+            ]);
+
+            let mut part_riders: [Vec<RiderChunk<Int64GroupKey>>; NUM_PARTITIONS] =
+                std::array::from_fn(|_| Vec::new());
+            let mut part_distincts: [Vec<Option<DistinctPartitionChunks<Int64GroupKey>>>;
+                NUM_PARTITIONS] = std::array::from_fn(|_| vec![None]);
+
+            // Partition 0 (heavy): group 229 has 2,000 unique values repeated 3x = 6,000 pairs,
+            // ALL sharing COLLIDING_HASH, plus rider rows split across 2 worker chunks.
+            let mut heavy_pairs = Vec::with_capacity(6_000);
+            for _dup in 0..3 {
+                for v in 0..2_000_i64 {
+                    heavy_pairs.push(DistinctPair::new(
+                        Int64GroupKey(Some(229)),
+                        v,
+                        COLLIDING_HASH,
+                    ));
+                }
+            }
+            part_distincts[0][0] = Some(DistinctPartitionChunks::I64(vec![heavy_pairs]));
+            part_riders[0].push(RiderChunk {
+                keys: vec![Int64GroupKey(Some(229))],
+                riders: vec![
+                    RiderState::Count(3_000),
+                    RiderState::SumI64 {
+                        sum: 10_000,
+                        has_value: true,
+                    },
+                ],
+                num_riders: 2,
+            });
+            part_riders[0].push(RiderChunk {
+                keys: vec![Int64GroupKey(Some(229))],
+                riders: vec![
+                    RiderState::Count(3_000),
+                    RiderState::SumI64 {
+                        sum: 20_000,
+                        has_value: true,
+                    },
+                ],
+                num_riders: 2,
+            });
+
+            // Partitions 1..=16 (small): 4 small groups per partition (64 small groups total).
+            for p in 1..=16usize {
+                let mut pairs = Vec::new();
+                let mut keys = Vec::new();
+                let mut riders = Vec::new();
+                for offset in 0..4_i64 {
+                    let g = i64::try_from(p).expect("fits") * 10 + offset;
+                    keys.push(Int64GroupKey(Some(g)));
+                    riders.push(RiderState::Count(20));
+                    riders.push(RiderState::SumI64 {
+                        sum: g * 100,
+                        has_value: true,
+                    });
+                    for v in 0..10_i64 {
+                        pairs.push(DistinctPair::new(Int64GroupKey(Some(g)), v, COLLIDING_HASH));
+                        pairs.push(DistinctPair::new(Int64GroupKey(Some(g)), v, COLLIDING_HASH));
+                    }
+                }
+                part_distincts[p][0] = Some(DistinctPartitionChunks::I64(vec![pairs]));
+                part_riders[p].push(RiderChunk {
+                    keys,
+                    riders,
+                    num_riders: 2,
+                });
+            }
+
+            let diag = Arc::new(SkewMergeDiagnostics::default());
+            let (groups, reservations) = run_parallel_grouped_merge(
+                part_riders,
+                part_distincts,
+                rider_kinds,
+                1,
+                mode,
+                None,
+                Arc::clone(&arena),
+                Arc::clone(&pool),
+                Arc::clone(&ingest_pool),
+                4,
+                None,
+                2_048,
+                Some(Arc::clone(&diag)),
+            )
+            .await
+            .expect("forced collision skew merge");
+
+            assert_eq!(diag.heavy_partitions.load(Ordering::Relaxed), 1);
+            assert_eq!(groups.len(), 65);
+
+            let mut by_key: HashMap<i64, _> = HashMap::new();
+            for g in groups {
+                let k = g.key.0.expect("non-null");
+                assert!(by_key.insert(k, g).is_none());
+            }
+
+            let heavy = by_key.get(&229).expect("heavy group 229");
+            assert!(matches!(heavy.riders[0], RiderState::Count(6_000)));
+            assert!(matches!(
+                heavy.riders[1],
+                RiderState::SumI64 {
+                    sum: 30_000,
+                    has_value: true
+                }
+            ));
+            if mode.is_partial() {
+                let set: HashSet<i64> = heavy.distinct_values[0]
+                    .iter()
+                    .map(|sc| match sc {
+                        super::DistinctScalar::I64(v) => *v,
+                        other => panic!("expected I64 scalar, got {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(set.len(), 2_000);
+                assert_eq!(heavy.distinct_values[0].len(), 2_000);
+            } else {
+                assert_eq!(heavy.distinct_counts[0], 2_000);
+            }
+
+            for p in 1..=16_i64 {
+                for offset in 0..4_i64 {
+                    let gk = p * 10 + offset;
+                    let row = by_key.get(&gk).expect("small group");
+                    assert!(matches!(row.riders[0], RiderState::Count(20)));
+                    assert!(matches!(
+                        row.riders[1],
+                        RiderState::SumI64 {
+                            sum,
+                            has_value: true
+                        } if sum == gk * 100
+                    ));
+                    if mode.is_partial() {
+                        assert_eq!(row.distinct_values[0].len(), 10);
+                    } else {
+                        assert_eq!(row.distinct_counts[0], 10);
+                    }
+                }
+            }
+
+            drop(by_key);
+            drop(reservations);
+            drop(ingest_pool);
+            assert_eq!(pool.reserved(), 0);
+        }
     }
 }

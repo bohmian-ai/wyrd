@@ -3095,7 +3095,7 @@ fn try_compact_str_values(
 /// Returns the exact Unicode character count of a UTF-8 byte slice, using an
 /// `O(1)` byte-length fast path when the slice is pure ASCII.
 #[inline]
-fn utf8_char_len(bytes: &[u8]) -> usize {
+pub(crate) fn utf8_char_len(bytes: &[u8]) -> usize {
     if bytes.is_ascii() {
         bytes.len()
     } else {

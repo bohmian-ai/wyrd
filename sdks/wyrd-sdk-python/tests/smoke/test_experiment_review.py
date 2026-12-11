@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import statistics
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -146,7 +147,12 @@ def test_experiment_review_live_mode_pins_gpt_6_luna_and_rejects_model_override(
 
 @pytest.mark.smoke
 def test_experiment_review_live_openai_gpt_6_luna() -> None:
-    """Scenario 3: opt-in live interpretation lane against OpenAI gpt-6-luna."""
+    """Scenario 3: opt-in live interpretation lane against OpenAI gpt-6-luna.
+
+    Set ``WYRD_SMOKE_EXPERIMENT_TRIALS=3`` to run multiple independent benchmark
+    trials and print pass rate plus median/min-max turns, input tokens, and elapsed
+    time (never retries failed trials).
+    """
     if os.environ.get(EXPERIMENT_LIVE_MODE) != "1":
         pytest.skip(f"experiment review live smoke requires {EXPERIMENT_LIVE_MODE}=1")  # ty: ignore[too-many-positional-arguments]
 
@@ -154,18 +160,59 @@ def test_experiment_review_live_openai_gpt_6_luna() -> None:
     assert config.live is True
     assert config.model == EXPERIMENT_LIVE_MODEL
 
-    outcome = run_experiment_review_journey(config)
-    assert outcome.recorder is None
-    assert outcome.usage.requests >= 1
-    assert outcome.usage.input_tokens > 0
-    assert outcome.usage.output_tokens > 0
-    assert outcome.usage.elapsed_seconds > 0.0
-    print(
-        f"experiment_review_live model={config.model} requests={outcome.usage.requests} "
-        f"input_tokens={outcome.usage.input_tokens} output_tokens={outcome.usage.output_tokens} "
-        f"reasoning_tokens={outcome.usage.reasoning_tokens} "
-        f"elapsed_seconds={outcome.usage.elapsed_seconds:.2f}"
-    )
+    trials = int(os.environ.get("WYRD_SMOKE_EXPERIMENT_TRIALS", "1"))
+    assert trials >= 1, "WYRD_SMOKE_EXPERIMENT_TRIALS must be >= 1"
+
+    passed = 0
+    turns_list: list[int] = []
+    tokens_list: list[int] = []
+    elapsed_list: list[float] = []
+    failures: list[str] = []
+
+    for trial in range(1, trials + 1):
+        try:
+            outcome = run_experiment_review_journey(config)
+            assert outcome.recorder is None
+            assert outcome.usage.requests >= 1
+            assert outcome.usage.input_tokens > 0
+            assert outcome.usage.output_tokens > 0
+            assert outcome.usage.elapsed_seconds > 0.0
+            passed += 1
+            turns_list.append(outcome.usage.requests)
+            tokens_list.append(outcome.usage.input_tokens)
+            elapsed_list.append(outcome.usage.elapsed_seconds)
+            print(
+                f"experiment_review_live trial={trial}/{trials} outcome=pass "
+                f"model={config.model} requests={outcome.usage.requests} "
+                f"input_tokens={outcome.usage.input_tokens} "
+                f"output_tokens={outcome.usage.output_tokens} "
+                f"reasoning_tokens={outcome.usage.reasoning_tokens} "
+                f"elapsed_seconds={outcome.usage.elapsed_seconds:.2f}"
+            )
+        except AssertionError as exc:
+            failures.append(f"trial {trial}/{trials}: {exc}")
+            print(f"experiment_review_live trial={trial}/{trials} outcome=fail error={exc}")
+
+    if trials > 1:
+        summary = {
+            "event": "experiment_review_trials_summary",
+            "model": config.model,
+            "prompt_sha256": REVIEW_PROMPT_SHA256,
+            "trials": trials,
+            "passed": passed,
+            "pass_rate": round(passed / trials, 3),
+            "turns_median": statistics.median(turns_list) if turns_list else None,
+            "turns_range": [min(turns_list), max(turns_list)] if turns_list else None,
+            "input_tokens_median": statistics.median(tokens_list) if tokens_list else None,
+            "input_tokens_range": [min(tokens_list), max(tokens_list)] if tokens_list else None,
+            "elapsed_median": round(statistics.median(elapsed_list), 2) if elapsed_list else None,
+            "elapsed_range": (
+                [round(min(elapsed_list), 2), round(max(elapsed_list), 2)] if elapsed_list else None
+            ),
+        }
+        print(json.dumps(summary, sort_keys=True))
+
+    assert not failures, "\n".join(failures)
 
 
 def test_mise_smoke_tasks_isolate_paid_lanes_from_default_and_broad_suites() -> None:

@@ -759,6 +759,107 @@ fn summary(description: &str) -> &str {
     line.find(". ").map_or(line, |end| &line[..=end])
 }
 
+/// Losslessly compact a JSON Schema for LLM tool descriptions while preserving
+/// every validation keyword (`type`, `properties`, `required`, `enum`, `const`,
+/// `format`, `pattern`, numeric/length bounds, `additionalProperties`, `$ref`,
+/// `$defs`).
+///
+/// Specifically:
+/// - strips non-validating metadata (`$schema`, `title`, `x-wyrd-serialized`)
+/// - collapses `oneOf`/`anyOf` lists of pure string `const` variants into a
+///   single `{"type": "string", "enum": [...]}`
+/// - shortens multi-paragraph `description` prose to its first sentence
+fn compact_schema_for_llm(value: Value) -> Value {
+    let Value::Object(mut map) = value else {
+        return value;
+    };
+    map.remove("$schema");
+    map.remove("title");
+    map.remove("x-wyrd-serialized");
+
+    if let Some(Value::String(desc)) = map.get("description") {
+        let short = summary(desc).to_owned();
+        if short.is_empty() {
+            map.remove("description");
+        } else {
+            map.insert("description".to_owned(), Value::String(short));
+        }
+    }
+
+    for branch_key in ["oneOf", "anyOf"] {
+        if let Some(Value::Array(branches)) = map.get(branch_key)
+            && !branches.is_empty()
+            && let Some(values) = pure_string_const_enum(branches)
+        {
+            map.remove(branch_key);
+            map.insert("type".to_owned(), Value::String("string".to_owned()));
+            map.insert("enum".to_owned(), Value::Array(values));
+        }
+    }
+
+    // Recurse into schema-valued maps (`properties`, `$defs`, `definitions`, `patternProperties`)
+    // without touching their property/def keys (e.g. a field literally named `title`).
+    for map_key in ["properties", "$defs", "definitions", "patternProperties"] {
+        if let Some(Value::Object(entries)) = map.remove(map_key) {
+            let compacted = entries
+                .into_iter()
+                .map(|(k, v)| (k, compact_schema_for_llm(v)))
+                .collect();
+            map.insert(map_key.to_owned(), Value::Object(compacted));
+        }
+    }
+
+    // Recurse into schema-valued arrays (`oneOf`, `anyOf`, `allOf`, `prefixItems`).
+    for arr_key in ["oneOf", "anyOf", "allOf", "prefixItems"] {
+        if let Some(Value::Array(items)) = map.remove(arr_key) {
+            let compacted = items.into_iter().map(compact_schema_for_llm).collect();
+            map.insert(arr_key.to_owned(), Value::Array(compacted));
+        }
+    }
+
+    // Recurse into single subschema fields (`items`, `additionalProperties`, `not`, `if`, `then`, `else`).
+    for sub_key in ["items", "additionalProperties", "not", "if", "then", "else"] {
+        if let Some(sub) = map.remove(sub_key) {
+            let compacted = if sub.is_object() {
+                compact_schema_for_llm(sub)
+            } else {
+                sub
+            };
+            map.insert(sub_key.to_owned(), compacted);
+        }
+    }
+
+    Value::Object(map)
+}
+
+/// If every branch in `branches` is a pure string `const` schema object, return
+/// the ordered list of string values so the union collapses to `"enum"`.
+fn pure_string_const_enum(branches: &[Value]) -> Option<Vec<Value>> {
+    let mut values = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let obj = branch.as_object()?;
+        let Value::String(literal) = obj.get("const")? else {
+            return None;
+        };
+        let allowed_keys = obj.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "const" | "type" | "description" | "title" | "$schema"
+            )
+        });
+        if !allowed_keys {
+            return None;
+        }
+        if let Some(ty) = obj.get("type")
+            && ty.as_str() != Some("string")
+        {
+            return None;
+        }
+        values.push(Value::String(literal.clone()));
+    }
+    Some(values)
+}
+
 /// A Wyrd error as a structured tool failure keeping its stable problem.
 #[must_use]
 pub fn tool_error(error: &WyrdError) -> ToolError {
@@ -1480,8 +1581,9 @@ impl ControlTool {
                     &ToolDefinition {
                         tool: entry.id.clone(),
                         description: inner.description().to_owned(),
-                        input_schema: entry.input_schema.clone(),
-                        output_schema: (!output_schema.is_null()).then_some(output_schema),
+                        input_schema: compact_schema_for_llm(entry.input_schema.clone()),
+                        output_schema: (!output_schema.is_null())
+                            .then(|| compact_schema_for_llm(output_schema)),
                         source: entry.group.clone(),
                         effect: entry.effect,
                         authorization: Authorization::EvaluatedOnCall,
@@ -2182,5 +2284,53 @@ mod tests {
         );
         assert_eq!(calls.spent(), 4);
         assert!(calls.settled().is_empty(), "discovery records no call");
+    }
+
+    #[test]
+    fn compact_schema_for_llm_shrinks_run_query_losslessly() {
+        use serde_json::json;
+
+        let raw = super::schema_for::<wyrd_spec::experiment::RunQuery>().to_value();
+        let raw_bytes = serde_json::to_string(&raw).expect("raw json").len();
+        let compacted = super::compact_schema_for_llm(raw);
+        let compacted_bytes = serde_json::to_string(&compacted)
+            .expect("compacted json")
+            .len();
+
+        assert!(
+            compacted_bytes * 10 < raw_bytes * 8,
+            "expected >=20% schema byte reduction: raw={raw_bytes}B compacted={compacted_bytes}B"
+        );
+        assert!(compacted.get("$schema").is_none());
+        assert!(compacted.get("title").is_none());
+        // CardKind collapses from oneOf of consts into a compact string enum.
+        let card_kind = &compacted["$defs"]["CardKind"];
+        assert_eq!(card_kind["type"], json!("string"));
+        assert!(card_kind["enum"].is_array());
+        assert!(card_kind.get("oneOf").is_none());
+        // Property literally named `title` must be preserved.
+        let with_title_prop = super::compact_schema_for_llm(json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "OuterTitle",
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "First sentence. Second sentence dropped.",
+                    "x-wyrd-serialized": {"type": "string"}
+                }
+            },
+            "required": ["title"]
+        }));
+        assert_eq!(
+            with_title_prop["properties"]["title"]["description"],
+            json!("First sentence.")
+        );
+        assert!(
+            with_title_prop["properties"]["title"]
+                .get("x-wyrd-serialized")
+                .is_none()
+        );
+        assert_eq!(with_title_prop["required"], json!(["title"]));
     }
 }

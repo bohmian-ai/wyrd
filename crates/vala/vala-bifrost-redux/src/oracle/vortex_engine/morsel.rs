@@ -411,10 +411,15 @@ impl MorselScheduler {
         worker_count: usize,
     ) -> usize {
         let workers = worker_count.max(1);
-        let (file_count, owned_file_bytes, max_single_file_bytes, any_split_range) =
-            count_per_file_raw_bytes(file_scan_config);
+        let (
+            file_count,
+            max_segment_count,
+            owned_file_bytes,
+            max_single_file_bytes,
+            any_split_range,
+        ) = count_per_file_raw_bytes(file_scan_config);
         let retained = size_of::<Self>()
-            .saturating_add(file_count.saturating_mul(size_of::<ClaimSegment>()))
+            .saturating_add(max_segment_count.saturating_mul(size_of::<ClaimSegment>()))
             .saturating_add(workers.saturating_mul(size_of::<ActiveClaimSlot>()))
             .saturating_add(owned_file_bytes)
             .saturating_add(workers.saturating_mul(max_single_file_bytes));
@@ -433,9 +438,15 @@ impl MorselScheduler {
     /// down to the retained footprint once coalescing finishes.
     ///
     /// Contiguous or overlapping byte [`FileRange`] slices of the same physical
-    /// file coalesce into a single whole-file (or merged-range) scan unit,
-    /// while disconnected byte ranges or explicit [`VortexAccessPlan`] range
-    /// selections are preserved verbatim.
+    /// file coalesce into a single physical file entry, while disconnected byte
+    /// ranges or explicit [`VortexAccessPlan`] range selections are preserved
+    /// verbatim. When `worker_count >= 2` and the coalesced file count is not
+    /// an exact multiple of `worker_count` (including `0 < num_files < worker_count`),
+    /// the first `(num_files / worker_count) * worker_count` files remain
+    /// indivisible [`SegmentKind::WholeFile`] units and the remaining tail
+    /// files are split into `ceil(worker_count / tail_files)` intra-file
+    /// byte-range or row-range sub-morsels so all workers stay saturated during
+    /// the final scan wave.
     ///
     /// # Errors
     ///
@@ -450,11 +461,16 @@ impl MorselScheduler {
         reservation: &mut FusedReservation,
     ) -> DataFusionResult<Self> {
         let workers = worker_count.max(1);
-        let (raw_file_count, raw_owned_bytes, max_single_file_bytes, any_split_range) =
-            count_per_file_raw_bytes(file_scan_config);
+        let (
+            raw_file_count,
+            max_segment_count,
+            raw_owned_bytes,
+            max_single_file_bytes,
+            any_split_range,
+        ) = count_per_file_raw_bytes(file_scan_config);
         let base_reserved = reservation.reserved();
         let scheduler_bytes = size_of::<Self>()
-            .saturating_add(raw_file_count.saturating_mul(size_of::<ClaimSegment>()))
+            .saturating_add(max_segment_count.saturating_mul(size_of::<ClaimSegment>()))
             .saturating_add(workers.saturating_mul(size_of::<ActiveClaimSlot>()))
             .saturating_add(raw_owned_bytes)
             .saturating_add(workers.saturating_mul(max_single_file_bytes));
@@ -472,6 +488,7 @@ impl MorselScheduler {
             file_scan_config,
             workers,
             raw_file_count,
+            max_segment_count,
             any_split_range,
         );
         if workspace_bytes > 0 {
@@ -527,16 +544,17 @@ impl MorselScheduler {
     }
 
     /// Populates [`SegmentKind::WholeFile`] segments for coalesced physical
-    /// files: contiguous or overlapping [`FileRange`] slices of the same file
-    /// across `file_groups` merge into one unit, while disconnected byte ranges
-    /// or explicit [`VortexAccessPlan`] selections preserve their ranges.
+    /// files and splits any remainder tail files (`whole_files..num_files`)
+    /// into intra-file sub-morsels when `workers >= 2` and
+    /// `num_files % workers != 0`.
     fn build_per_file_with_capacity(
         file_scan_config: &FileScanConfig,
         workers: usize,
         raw_file_count: usize,
+        max_segment_count: usize,
         any_split_range: bool,
     ) -> Self {
-        let mut segments = Vec::with_capacity(raw_file_count);
+        let mut segments = Vec::with_capacity(max_segment_count);
         let mut total_units = 0_u32;
 
         if any_split_range {
@@ -632,6 +650,14 @@ impl MorselScheduler {
                     );
                 }
             }
+        }
+
+        let num_files = segments.len();
+        if workers >= 2 && num_files > 0 && !num_files.is_multiple_of(workers) {
+            let whole_files = (num_files / workers) * workers;
+            let tail_files = num_files - whole_files;
+            let target_slices = workers.div_ceil(tail_files);
+            split_tail_segments(&mut segments, whole_files, target_slices, &mut total_units);
         }
 
         let mut slots = Vec::with_capacity(workers);
@@ -830,17 +856,27 @@ const fn coalesce_workspace_bytes(raw_file_count: usize) -> usize {
         .saturating_add(merge_vecs_bytes)
 }
 
-/// Counts raw input file entries, owned heap bytes, max single-file heap bytes,
-/// and whether any entry carries a byte [`FileRange`] without allocating.
-fn count_per_file_raw_bytes(file_scan_config: &FileScanConfig) -> (usize, usize, usize, bool) {
+/// Counts raw input file entries, maximum post-tail-split segment count, owned
+/// heap bytes, max single-file heap bytes, and whether any entry carries a byte
+/// [`FileRange`] without allocating.
+fn count_per_file_raw_bytes(
+    file_scan_config: &FileScanConfig,
+) -> (usize, usize, usize, usize, bool) {
     let mut file_count = 0_usize;
+    let mut max_segment_count = 0_usize;
     let mut owned_file_bytes = 0_usize;
     let mut max_single_file_bytes = 0_usize;
     let mut any_split_range = false;
     for fg in &file_scan_config.file_groups {
         for file in fg.files() {
             let file_bytes = partitioned_file_heap_bytes(file);
+            let file_max_segments = file
+                .extensions
+                .get::<VortexAccessPlan>()
+                .and_then(VortexAccessPlan::row_ranges)
+                .map_or(1, |ranges| ranges.len().max(1));
             file_count = file_count.saturating_add(1);
+            max_segment_count = max_segment_count.saturating_add(file_max_segments);
             owned_file_bytes = owned_file_bytes.saturating_add(file_bytes);
             max_single_file_bytes = max_single_file_bytes.max(file_bytes);
             if file.range.is_some() && file.extensions.get::<VortexAccessPlan>().is_none() {
@@ -850,10 +886,142 @@ fn count_per_file_raw_bytes(file_scan_config: &FileScanConfig) -> (usize, usize,
     }
     (
         file_count,
+        max_segment_count,
         owned_file_bytes,
         max_single_file_bytes,
         any_split_range,
     )
+}
+
+/// Splits the remainder tail files in `segments[whole_files..]` into
+/// `target_slices` intra-file byte-range or [`VortexAccessPlan`] row-range
+/// sub-morsels so all workers remain saturated during the final scan wave while
+/// keeping `segments[..whole_files]` as indivisible [`SegmentKind::WholeFile`]
+/// units.
+fn split_tail_segments(
+    segments: &mut Vec<ClaimSegment>,
+    whole_files: usize,
+    target_slices: usize,
+    total_units: &mut u32,
+) {
+    if target_slices <= 1 || whole_files >= segments.len() {
+        return;
+    }
+    let mut cursor = segments[whole_files].unit_start;
+    let mut idx = whole_files;
+    while idx < segments.len() {
+        let group_idx = segments[idx].group_idx;
+        let base_file = Arc::clone(&segments[idx].base_file);
+
+        if let Some(plan) = base_file.extensions.get::<VortexAccessPlan>() {
+            if let Some(row_ranges) = plan.row_ranges() {
+                let non_empty_count = row_ranges.iter().filter(|r| r.end > r.start).count();
+                if non_empty_count > 0 {
+                    let slices_per_range = target_slices.div_ceil(non_empty_count).max(1);
+                    let mut inserted = 0_usize;
+                    for range in row_ranges {
+                        let total_rows = range.end.saturating_sub(range.start);
+                        if total_rows == 0 {
+                            continue;
+                        }
+                        let avail = u32::MAX.saturating_sub(cursor);
+                        if avail == 0 {
+                            break;
+                        }
+                        let max_row_slices = if total_rows < MIN_ROW_MORSEL_SIZE * 2 {
+                            1
+                        } else {
+                            (total_rows / MIN_ROW_MORSEL_SIZE).max(1)
+                        };
+                        let desired = u64::try_from(slices_per_range).unwrap_or(u64::MAX).max(1);
+                        let clamped = desired.min(max_row_slices);
+                        let step = total_rows.div_ceil(clamped).max(1);
+                        let raw_units = total_rows.div_ceil(step).max(1);
+                        let unit_count = u32::try_from(raw_units).unwrap_or(avail).clamp(1, avail);
+                        let unit_start = cursor;
+                        let unit_end = cursor.saturating_add(unit_count);
+                        cursor = unit_end;
+                        let seg = ClaimSegment {
+                            group_idx,
+                            base_file: Arc::clone(&base_file),
+                            unit_start,
+                            unit_end,
+                            kind: SegmentKind::RowRange {
+                                start: range.start,
+                                end: range.end,
+                                step,
+                            },
+                        };
+                        if inserted == 0 {
+                            segments[idx] = seg;
+                        } else {
+                            segments.insert(idx + inserted, seg);
+                        }
+                        inserted += 1;
+                    }
+                    if inserted > 0 {
+                        idx += inserted;
+                        continue;
+                    }
+                }
+            }
+            if plan.selection().is_some() {
+                let Some(unit_end) = cursor.checked_add(1) else {
+                    segments.truncate(idx);
+                    break;
+                };
+                segments[idx].unit_start = cursor;
+                segments[idx].unit_end = unit_end;
+                segments[idx].kind = SegmentKind::WholeFile;
+                cursor = unit_end;
+                idx += 1;
+                continue;
+            }
+        }
+
+        let file_size = i64::try_from(base_file.object_meta.size).unwrap_or(0);
+        let (start, end) = match &base_file.range {
+            Some(r) => (r.start.max(0), r.end.min(file_size)),
+            None => (0, file_size),
+        };
+        let span = end.saturating_sub(start);
+        let avail = u32::MAX.saturating_sub(cursor);
+        if avail == 0 {
+            segments.truncate(idx);
+            break;
+        }
+        if span < MIN_BYTE_MORSEL_SIZE * 2 {
+            let unit_start = cursor;
+            let unit_end = cursor.saturating_add(1);
+            cursor = unit_end;
+            segments[idx].unit_start = unit_start;
+            segments[idx].unit_end = unit_end;
+            segments[idx].kind = SegmentKind::WholeFile;
+            idx += 1;
+            continue;
+        }
+
+        let span_u64 = span.cast_unsigned();
+        let max_byte_slices = (span_u64 / MIN_BYTE_MORSEL_SIZE.cast_unsigned()).max(1);
+        let desired = u64::try_from(target_slices).unwrap_or(u64::MAX).max(1);
+        let clamped = desired.min(max_byte_slices);
+        let step_u64 = span_u64.div_ceil(clamped).max(1);
+        let raw_units = span_u64.div_ceil(step_u64).max(1);
+        let step = i64::try_from(step_u64).unwrap_or(i64::MAX);
+        let unit_count = u32::try_from(raw_units).unwrap_or(avail).clamp(1, avail);
+        let unit_start = cursor;
+        let unit_end = cursor.saturating_add(unit_count);
+        cursor = unit_end;
+        segments[idx].unit_start = unit_start;
+        segments[idx].unit_end = unit_end;
+        segments[idx].kind = if unit_count > 1 {
+            SegmentKind::ByteRange { start, end, step }
+        } else {
+            SegmentKind::WholeFile
+        };
+        idx += 1;
+    }
+    *total_units = cursor;
 }
 
 /// Appends one indivisible [`SegmentKind::WholeFile`] segment for `file` with a
@@ -1606,7 +1774,7 @@ mod tests {
         .with_file_groups(groups)
         .build();
 
-        let workers = 16_usize;
+        let workers = 4_usize;
         let est = MorselScheduler::estimated_per_file_bytes(&cfg, workers);
         let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est - 1));
         let mut tight_res = FusedReservation::new("per-file-tight", &tight_pool);
@@ -1625,7 +1793,7 @@ mod tests {
         assert_eq!(
             sched.total_units(),
             4,
-            "16 split FileRanges across 4 files must coalesce to exactly 4 whole-file units"
+            "16 split FileRanges across 4 files with 4 workers must coalesce to exactly 4 whole-file units"
         );
         let mut seen = Vec::new();
         while let Some(m) = sched.next_for_worker(0) {

@@ -4,7 +4,7 @@
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::Result as DataFusionResult;
 
-use crate::oracle::memory::vec_growth_bytes_for;
+use crate::oracle::memory::{oracle_region_depot, vec_growth_bytes_for};
 
 use super::super::agg_state::{AccSlot, TypedScatterCol};
 use super::super::german_str::StrStore;
@@ -12,7 +12,7 @@ use super::super::key_layout::GroupKey;
 use super::super::memory::{ScatterAccounting, TrackedReservation};
 use super::super::partitions::{
     FlushedPart, PartitionScatter, RadixSplitSpec, SWWC_BURST_NARROW, SWWC_BURST_WIDE,
-    SWWC_MAX_BUCKETS,
+    SWWC_MAX_BUCKETS, pooled_empty_vec_growth_bytes, reserve_empty_vec_pooled,
 };
 use super::MergeContext;
 use super::table::MergeScratch;
@@ -751,29 +751,32 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
     if flushed_cap > 0 {
         for (b, fl) in dst.flushed.iter().enumerate() {
             init_growth = init_growth
-                .saturating_add(vec_growth_bytes_for(&fl.keys, flushed_cap))
-                .saturating_add(vec_growth_bytes_for(
+                .saturating_add(pooled_empty_vec_growth_bytes(&fl.keys, flushed_cap))
+                .saturating_add(pooled_empty_vec_growth_bytes(
                     &fl.accs,
                     flushed_cap.saturating_mul(num_aggs),
                 ));
             if !K::CHEAP_REHASH {
-                init_growth = init_growth
-                    .saturating_add(vec_growth_bytes_for(&dst.flushed_hashes[b], flushed_cap));
+                init_growth = init_growth.saturating_add(pooled_empty_vec_growth_bytes(
+                    &dst.flushed_hashes[b],
+                    flushed_cap,
+                ));
             }
         }
     }
     if scattered_cap > 0 {
         for (b, sp) in dst.scattered.iter().enumerate() {
-            init_growth = init_growth.saturating_add(vec_growth_bytes_for(&sp.keys, scattered_cap));
+            init_growth =
+                init_growth.saturating_add(pooled_empty_vec_growth_bytes(&sp.keys, scattered_cap));
             if !K::CHEAP_REHASH {
-                init_growth = init_growth.saturating_add(vec_growth_bytes_for(
+                init_growth = init_growth.saturating_add(pooled_empty_vec_growth_bytes(
                     &dst.scattered_hashes[b],
                     scattered_cap,
                 ));
             }
             if scattered_has_rle {
-                init_growth =
-                    init_growth.saturating_add(vec_growth_bytes_for(&sp.run_lens, scattered_cap));
+                init_growth = init_growth
+                    .saturating_add(pooled_empty_vec_growth_bytes(&sp.run_lens, scattered_cap));
             }
             for col in &sp.cols {
                 init_growth = init_growth.saturating_add(estimate_col_growth_bytes(
@@ -800,21 +803,21 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
 
     if flushed_cap > 0 {
         for (b, fl) in dst.flushed.iter_mut().enumerate() {
-            fl.keys.reserve(flushed_cap);
-            fl.accs.reserve(flushed_cap * num_aggs);
+            reserve_empty_vec_pooled(&mut fl.keys, flushed_cap);
+            reserve_empty_vec_pooled(&mut fl.accs, flushed_cap * num_aggs);
             if !K::CHEAP_REHASH {
-                dst.flushed_hashes[b].reserve(flushed_cap);
+                reserve_empty_vec_pooled(&mut dst.flushed_hashes[b], flushed_cap);
             }
         }
     }
     if scattered_cap > 0 {
         for (b, sp) in dst.scattered.iter_mut().enumerate() {
-            sp.keys.reserve(scattered_cap);
+            reserve_empty_vec_pooled(&mut sp.keys, scattered_cap);
             if !K::CHEAP_REHASH {
-                dst.scattered_hashes[b].reserve(scattered_cap);
+                reserve_empty_vec_pooled(&mut dst.scattered_hashes[b], scattered_cap);
             }
             if scattered_has_rle {
-                sp.run_lens.reserve(scattered_cap);
+                reserve_empty_vec_pooled(&mut sp.run_lens, scattered_cap);
             }
             for col in &mut sp.cols {
                 col.reserve(scattered_cap);
@@ -885,7 +888,7 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
         );
         accounting.sync_with(sb_bytes.saturating_add(dst.indices.capacity()))?;
         drop(chunk);
-        drop(src_fh);
+        oracle_region_depot().put_vec(src_fh);
         accounting.release_drained(freed);
         accounting.sync_with(sb_bytes.saturating_add(dst.indices.capacity()))?;
     }
@@ -1006,7 +1009,7 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
             } else {
                 let prev_lens: Vec<usize> = dst.scattered.iter().map(|b| b.keys.len()).collect();
                 dst.indices.clear();
-                let idx_growth = vec_growth_bytes_for(dst.indices, sp.keys.len());
+                let idx_growth = pooled_empty_vec_growth_bytes(dst.indices, sp.keys.len());
                 if idx_growth > 0 {
                     sb_bytes = calc_sb_bytes(
                         dst.flushed,
@@ -1020,7 +1023,7 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                             .saturating_add(idx_growth),
                     )?;
                 }
-                dst.indices.reserve(sp.keys.len());
+                reserve_empty_vec_pooled(dst.indices, sp.keys.len());
                 accounting.sync_with(sb_bytes.saturating_add(dst.indices.capacity()))?;
                 if num_buckets <= SWWC_MAX_BUCKETS {
                     scatter_keys_swwc(
@@ -1121,7 +1124,7 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
         );
         accounting.sync_with(sb_bytes.saturating_add(dst.indices.capacity()))?;
         drop(sp);
-        drop(src_sh);
+        oracle_region_depot().put_vec(src_sh);
         accounting.release_drained(freed);
         accounting.sync_with(sb_bytes.saturating_add(dst.indices.capacity()))?;
     }
@@ -1330,7 +1333,7 @@ fn scatter_flushed_into_buckets<K: GroupKey>(
             .saturating_add(estimate_hash_vecs_bytes(&sb_flushed_hashes));
         accounting.sync_with(flushed_bytes)?;
         drop(chunk);
-        drop(src_fh);
+        oracle_region_depot().put_vec(src_fh);
         accounting.release_drained(freed);
         accounting.sync_with(flushed_bytes)?;
     }

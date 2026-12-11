@@ -395,16 +395,19 @@ fn update_single_agg_direct(
                 compacted: None,
                 offset,
                 ..
-            } if codes_validity.all_true() && row_indices.is_none() => {
+            } if row_indices.is_none() => {
                 let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
-                if !cached.validity.all_true() {
-                    return Ok(false);
-                }
                 update_sum_dict(
                     accs,
                     (num_aggs, agg_idx),
                     output_type,
-                    (codes, *offset, &cached.values),
+                    (
+                        codes,
+                        codes_validity,
+                        *offset,
+                        &cached.values,
+                        &cached.validity,
+                    ),
                     slot_indices,
                     scratch.ctx,
                 )
@@ -430,15 +433,18 @@ fn update_single_agg_direct(
                 compacted: None,
                 offset,
                 ..
-            } if codes_validity.all_true() => {
+            } => {
                 let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
-                if !cached.validity.all_true() {
-                    return Ok(false);
-                }
                 update_avg_dict(
                     accs,
                     (num_aggs, agg_idx),
-                    (codes, *offset, &cached.values),
+                    (
+                        codes,
+                        codes_validity,
+                        *offset,
+                        &cached.values,
+                        &cached.validity,
+                    ),
                     slot_indices,
                     row_indices,
                     scratch.ctx,
@@ -716,7 +722,9 @@ fn update_sum_prim(
     }
 }
 
-/// Direct `SUM` accumulation over a non-null dictionary-encoded primitive column.
+/// Direct `SUM` accumulation over a dictionary-encoded primitive column
+/// (including nullable codes or nullable dictionary values), preserving
+/// per-code folding without expanding a row-level primitive lane.
 ///
 /// # Errors
 ///
@@ -726,73 +734,87 @@ fn update_sum_dict(
     accs: &mut [AccSlot],
     agg_pos: (usize, usize),
     output_type: &DataType,
-    dict: (&super::super::vector::DictCodes, usize, &PrimitiveArray),
+    dict: (
+        &super::super::vector::DictCodes,
+        &vortex::mask::Mask,
+        usize,
+        &PrimitiveArray,
+        &vortex::mask::Mask,
+    ),
     slot_indices: &[u32],
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> DataFusionResult<bool> {
     let (num_aggs, agg_idx) = agg_pos;
-    let (codes, offset, dict_vals) = dict;
+    let (codes, codes_validity, offset, dict_vals, vals_validity) = dict;
     let count = slot_indices.len();
+    let codes_all_valid = codes_validity.all_true();
+    let vals_all_valid = vals_validity.all_true();
+    macro_rules! fold_sum_dict {
+        ($dv:expr, $apply:expr) => {{
+            if codes_all_valid && vals_all_valid {
+                visit_dict_codes(codes, offset, count, ctx, |r, code| {
+                    ($apply)(
+                        &mut accs[(slot_indices[r] as usize) * num_aggs + agg_idx],
+                        $dv[code],
+                    );
+                })?;
+            } else {
+                visit_dict_codes(codes, offset, count, ctx, |r, code| {
+                    if (codes_all_valid || codes_validity.value(offset + r))
+                        && (vals_all_valid || vals_validity.value(code))
+                    {
+                        ($apply)(
+                            &mut accs[(slot_indices[r] as usize) * num_aggs + agg_idx],
+                            $dv[code],
+                        );
+                    }
+                })?;
+            }
+            Ok(true)
+        }};
+    }
     match output_type {
         DataType::Float32 | DataType::Float64 => match dict_vals.ptype() {
             PType::F64 => {
-                let dv = dict_vals.as_slice::<f64>();
-                visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                    accs[(slot_indices[r] as usize) * num_aggs + agg_idx].update_sum_f64(dv[code]);
-                })?;
-                Ok(true)
+                fold_sum_dict!(dict_vals.as_slice::<f64>(), |slot: &mut AccSlot, v| {
+                    slot.update_sum_f64(v);
+                })
             }
             PType::F32 => {
-                let dv = dict_vals.as_slice::<f32>();
-                visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                    accs[(slot_indices[r] as usize) * num_aggs + agg_idx]
-                        .update_sum_f64(f64::from(dv[code]));
-                })?;
-                Ok(true)
+                fold_sum_dict!(dict_vals.as_slice::<f32>(), |slot: &mut AccSlot, v| {
+                    slot.update_sum_f64(f64::from(v));
+                })
             }
             _ => Ok(false),
         },
         DataType::UInt64 => match dict_vals.ptype() {
             PType::U32 => {
-                let dv = dict_vals.as_slice::<u32>();
-                visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                    accs[(slot_indices[r] as usize) * num_aggs + agg_idx]
-                        .update_sum_u64(u64::from(dv[code]));
-                })?;
-                Ok(true)
+                fold_sum_dict!(dict_vals.as_slice::<u32>(), |slot: &mut AccSlot, v| {
+                    slot.update_sum_u64(u64::from(v));
+                })
             }
             PType::U64 => {
-                let dv = dict_vals.as_slice::<u64>();
-                visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                    accs[(slot_indices[r] as usize) * num_aggs + agg_idx].update_sum_u64(dv[code]);
-                })?;
-                Ok(true)
+                fold_sum_dict!(dict_vals.as_slice::<u64>(), |slot: &mut AccSlot, v| {
+                    slot.update_sum_u64(v);
+                })
             }
             _ => Ok(false),
         },
         _ => match dict_vals.ptype() {
             PType::I16 => {
-                let dv = dict_vals.as_slice::<i16>();
-                visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                    accs[(slot_indices[r] as usize) * num_aggs + agg_idx]
-                        .update_sum_i64(i64::from(dv[code]));
-                })?;
-                Ok(true)
+                fold_sum_dict!(dict_vals.as_slice::<i16>(), |slot: &mut AccSlot, v| {
+                    slot.update_sum_i64(i64::from(v));
+                })
             }
             PType::I32 => {
-                let dv = dict_vals.as_slice::<i32>();
-                visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                    accs[(slot_indices[r] as usize) * num_aggs + agg_idx]
-                        .update_sum_i64(i64::from(dv[code]));
-                })?;
-                Ok(true)
+                fold_sum_dict!(dict_vals.as_slice::<i32>(), |slot: &mut AccSlot, v| {
+                    slot.update_sum_i64(i64::from(v));
+                })
             }
             PType::I64 => {
-                let dv = dict_vals.as_slice::<i64>();
-                visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                    accs[(slot_indices[r] as usize) * num_aggs + agg_idx].update_sum_i64(dv[code]);
-                })?;
-                Ok(true)
+                fold_sum_dict!(dict_vals.as_slice::<i64>(), |slot: &mut AccSlot, v| {
+                    slot.update_sum_i64(v);
+                })
             }
             _ => Ok(false),
         },
@@ -969,9 +991,10 @@ fn update_avg_prim(
     }
 }
 
-/// Direct `AVG` accumulation over a non-null dictionary-encoded primitive column
-/// (such as dictionary-evaluated `octet_length(URL)`), preserving per-code
-/// folding without expanding a row-level `f64` lane.
+/// Direct `AVG` accumulation over a dictionary-encoded primitive column
+/// (such as dictionary-evaluated `character_length(URL)` / `octet_length(URL)`),
+/// preserving per-code folding (including nullable codes or nullable dictionary
+/// values) without expanding a row-level `f64` lane.
 ///
 /// # Errors
 ///
@@ -980,50 +1003,58 @@ fn update_avg_prim(
 fn update_avg_dict(
     accs: &mut [AccSlot],
     agg_pos: (usize, usize),
-    dict: (&super::super::vector::DictCodes, usize, &PrimitiveArray),
+    dict: (
+        &super::super::vector::DictCodes,
+        &vortex::mask::Mask,
+        usize,
+        &PrimitiveArray,
+        &vortex::mask::Mask,
+    ),
     slot_indices: &[u32],
     row_indices: Option<&[u32]>,
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> DataFusionResult<bool> {
     let (num_aggs, agg_idx) = agg_pos;
-    let (codes, offset, dict_vals) = dict;
+    let (codes, codes_validity, offset, dict_vals, vals_validity) = dict;
+    let codes_all_valid = codes_validity.all_true();
+    let vals_all_valid = vals_validity.all_true();
     if let Some(rows) = row_indices {
         let super::super::vector::DictCodes::Primitive(code_prim) = codes else {
             return Ok(false);
         };
         macro_rules! fold_selected {
             ($dv:expr, $to_f64:expr) => {{
+                macro_rules! run_codes {
+                    ($cs:expr, $as_usize:expr) => {{
+                        if codes_all_valid && vals_all_valid {
+                            for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
+                                let code = ($as_usize)($cs[offset + r as usize]);
+                                if let Some(f) = ($to_f64)($dv[code]) {
+                                    accs[(s as usize) * num_aggs + agg_idx].update_avg_f64(f);
+                                }
+                            }
+                        } else {
+                            for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
+                                let row_idx = offset + r as usize;
+                                if !codes_all_valid && !codes_validity.value(row_idx) {
+                                    continue;
+                                }
+                                let code = ($as_usize)($cs[row_idx]);
+                                if !vals_all_valid && !vals_validity.value(code) {
+                                    continue;
+                                }
+                                if let Some(f) = ($to_f64)($dv[code]) {
+                                    accs[(s as usize) * num_aggs + agg_idx].update_avg_f64(f);
+                                }
+                            }
+                        }
+                        Ok(true)
+                    }};
+                }
                 match code_prim.ptype() {
-                    PType::U8 => {
-                        let cs = code_prim.as_slice::<u8>();
-                        for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
-                            let code = usize::from(cs[offset + r as usize]);
-                            if let Some(f) = ($to_f64)($dv[code]) {
-                                accs[(s as usize) * num_aggs + agg_idx].update_avg_f64(f);
-                            }
-                        }
-                        Ok(true)
-                    }
-                    PType::U16 => {
-                        let cs = code_prim.as_slice::<u16>();
-                        for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
-                            let code = usize::from(cs[offset + r as usize]);
-                            if let Some(f) = ($to_f64)($dv[code]) {
-                                accs[(s as usize) * num_aggs + agg_idx].update_avg_f64(f);
-                            }
-                        }
-                        Ok(true)
-                    }
-                    PType::U32 => {
-                        let cs = code_prim.as_slice::<u32>();
-                        for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
-                            let code = cs[offset + r as usize] as usize;
-                            if let Some(f) = ($to_f64)($dv[code]) {
-                                accs[(s as usize) * num_aggs + agg_idx].update_avg_f64(f);
-                            }
-                        }
-                        Ok(true)
-                    }
+                    PType::U8 => run_codes!(code_prim.as_slice::<u8>(), usize::from),
+                    PType::U16 => run_codes!(code_prim.as_slice::<u16>(), usize::from),
+                    PType::U32 => run_codes!(code_prim.as_slice::<u32>(), |c: u32| c as usize),
                     _ => Ok(false),
                 }
             }};
@@ -1041,63 +1072,36 @@ fn update_avg_dict(
         };
     }
     let count = slot_indices.len();
+    macro_rules! fold_dense {
+        ($dv:expr, $to_f64:expr) => {{
+            if codes_all_valid && vals_all_valid {
+                visit_dict_codes(codes, offset, count, ctx, |r, code| {
+                    if let Some(f) = ($to_f64)($dv[code]) {
+                        accs[(slot_indices[r] as usize) * num_aggs + agg_idx].update_avg_f64(f);
+                    }
+                })?;
+            } else {
+                visit_dict_codes(codes, offset, count, ctx, |r, code| {
+                    if (codes_all_valid || codes_validity.value(offset + r))
+                        && (vals_all_valid || vals_validity.value(code))
+                        && let Some(f) = ($to_f64)($dv[code])
+                    {
+                        accs[(slot_indices[r] as usize) * num_aggs + agg_idx].update_avg_f64(f);
+                    }
+                })?;
+            }
+            Ok(true)
+        }};
+    }
     match dict_vals.ptype() {
-        PType::I16 => {
-            let dv = dict_vals.as_slice::<i16>();
-            visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                accs[(slot_indices[r] as usize) * num_aggs + agg_idx]
-                    .update_avg_f64(f64::from(dv[code]));
-            })?;
-            Ok(true)
-        }
-        PType::I32 => {
-            let dv = dict_vals.as_slice::<i32>();
-            visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                accs[(slot_indices[r] as usize) * num_aggs + agg_idx]
-                    .update_avg_f64(f64::from(dv[code]));
-            })?;
-            Ok(true)
-        }
-        PType::I64 => {
-            let dv = dict_vals.as_slice::<i64>();
-            visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                if let Some(f) = dv[code].to_f64() {
-                    accs[(slot_indices[r] as usize) * num_aggs + agg_idx].update_avg_f64(f);
-                }
-            })?;
-            Ok(true)
-        }
-        PType::U16 => {
-            let dv = dict_vals.as_slice::<u16>();
-            visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                accs[(slot_indices[r] as usize) * num_aggs + agg_idx]
-                    .update_avg_f64(f64::from(dv[code]));
-            })?;
-            Ok(true)
-        }
-        PType::U32 => {
-            let dv = dict_vals.as_slice::<u32>();
-            visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                accs[(slot_indices[r] as usize) * num_aggs + agg_idx]
-                    .update_avg_f64(f64::from(dv[code]));
-            })?;
-            Ok(true)
-        }
-        PType::F32 => {
-            let dv = dict_vals.as_slice::<f32>();
-            visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                accs[(slot_indices[r] as usize) * num_aggs + agg_idx]
-                    .update_avg_f64(f64::from(dv[code]));
-            })?;
-            Ok(true)
-        }
-        PType::F64 => {
-            let dv = dict_vals.as_slice::<f64>();
-            visit_dict_codes(codes, offset, count, ctx, |r, code| {
-                accs[(slot_indices[r] as usize) * num_aggs + agg_idx].update_avg_f64(dv[code]);
-            })?;
-            Ok(true)
-        }
+        PType::I16 => fold_dense!(dict_vals.as_slice::<i16>(), |v| Some(f64::from(v))),
+        PType::I32 => fold_dense!(dict_vals.as_slice::<i32>(), |v| Some(f64::from(v))),
+        PType::I64 => fold_dense!(dict_vals.as_slice::<i64>(), |v: i64| v.to_f64()),
+        PType::U16 => fold_dense!(dict_vals.as_slice::<u16>(), |v| Some(f64::from(v))),
+        PType::U32 => fold_dense!(dict_vals.as_slice::<u32>(), |v| Some(f64::from(v))),
+        PType::U64 => fold_dense!(dict_vals.as_slice::<u64>(), |v: u64| v.to_f64()),
+        PType::F32 => fold_dense!(dict_vals.as_slice::<f32>(), |v| Some(f64::from(v))),
+        PType::F64 => fold_dense!(dict_vals.as_slice::<f64>(), Some),
         _ => Ok(false),
     }
 }

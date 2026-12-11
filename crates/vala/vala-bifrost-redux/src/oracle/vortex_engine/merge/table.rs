@@ -8,7 +8,8 @@ use datafusion::error::Result as DataFusionResult;
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
 
 use crate::oracle::memory::{
-    estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak, vec_growth_bytes_for,
+    estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak, oracle_region_depot,
+    vec_growth_bytes_for,
 };
 
 use super::super::agg_state::{
@@ -115,6 +116,21 @@ impl<K: GroupKey> MergeScratch<K> {
             )
             .saturating_add(estimate_sb_bytes(&self.sb_flushed, &self.sb_scattered))
             .saturating_add(hash_bytes)
+    }
+}
+
+impl<K: GroupKey> Drop for MergeScratch<K> {
+    /// Returns reusable radix index and hash staging vectors to
+    /// [`oracle_region_depot`] for cross-query reuse.
+    fn drop(&mut self) {
+        let depot = oracle_region_depot();
+        depot.put(std::mem::take(&mut self.sb_indices));
+        for fh in std::mem::take(&mut self.sb_flushed_hashes) {
+            depot.put_vec(fh);
+        }
+        for sh in std::mem::take(&mut self.sb_scattered_hashes) {
+            depot.put_vec(sh);
+        }
     }
 }
 

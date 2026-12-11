@@ -3066,6 +3066,21 @@ impl TypedScatterCol {
         }
     }
 
+    /// Estimates the value-buffer bytes reserved by `self.new_empty_like()`
+    /// followed by `reserve(cap)`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn estimated_reserve_bytes(&self, cap: usize) -> usize {
+        let elem_bytes = match self {
+            Self::Bool(_) => size_of::<u8>(),
+            Self::I16(_) => size_of::<i16>(),
+            Self::I32(_) => size_of::<i32>(),
+            Self::I64(_) | Self::U64(_) | Self::F64(_) => size_of::<u64>(),
+            Self::Str(_) => size_of::<GermanStr>(),
+        };
+        cap.saturating_mul(elem_bytes)
+    }
+
     /// Copies row `row` from `src` (constructed from the same [`ScatterSpec`]
     /// column variant) into `self`.
     ///

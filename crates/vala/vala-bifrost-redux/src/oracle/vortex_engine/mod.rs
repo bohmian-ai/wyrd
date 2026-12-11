@@ -284,11 +284,12 @@ impl VortexAggregateExec {
             MetricBuilder::new(&metrics).counter(HASHES_COMPUTED_METRIC, 0);
         let dict_slices_metric =
             MetricBuilder::new(&metrics).counter(DICT_SLICES_MATERIALIZED_METRIC, 0);
+        let full_string_fallback_rows_metric =
+            MetricBuilder::new(&metrics).counter(FULL_STRING_FALLBACK_ROWS_METRIC, 0);
         let ingest_ns_metric =
             diag_timings.then(|| MetricBuilder::new(&metrics).counter(INGEST_NS_METRIC, 0));
         if diag_timings {
             let _ = MetricBuilder::new(&metrics).counter(GENERIC_DECODE_SPANS_METRIC, 0);
-            let _ = MetricBuilder::new(&metrics).counter(FULL_STRING_FALLBACK_ROWS_METRIC, 0);
         }
 
         let pool = context.memory_pool();
@@ -333,7 +334,8 @@ impl VortexAggregateExec {
         }
         let shared_dicts = Arc::new(shared_dicts_reg);
         let mut shared_eval_reg =
-            SharedDictEvalRegistry::with_onpair_cache(pool, decoded_onpair_cache);
+            SharedDictEvalRegistry::with_onpair_cache(pool, decoded_onpair_cache)
+                .with_full_string_fallback_rows(full_string_fallback_rows_metric);
         if let Some(cancel) = attempt_cancel.clone() {
             shared_eval_reg = shared_eval_reg.with_cancellation(cancel);
         }
@@ -429,8 +431,13 @@ impl VortexAggregateExec {
             let dict_slices_w = dict_slices_metric.clone();
 
             handles.push(SpawnedTask::spawn(async move {
-                let mut state =
-                    WorkerState::new(&spec_w.layout, &spec_w.aggs, &spec_w.scatter_spec, locked_c);
+                let mut state = WorkerState::new_with_pool(
+                    &spec_w.layout,
+                    &spec_w.aggs,
+                    &spec_w.scatter_spec,
+                    locked_c,
+                    Some(&pool_c),
+                );
                 let mut dict_cache = DictValuesCache::default();
                 let mut eval_cache = DictEvalCache::default();
                 let mut local_dicts = sdicts.snapshot();
@@ -491,7 +498,9 @@ impl VortexAggregateExec {
                         .saturating_add(dict_cache.allocated_bytes())
                         .saturating_add(eval_cache.allocated_bytes())
                         .saturating_add(bufs.allocated_bytes());
-                    tracked.sync(bytes).map_err(IngestError::from_df)?;
+                    state
+                        .reconcile_scatter_preadmit(&mut tracked, bytes, false)
+                        .map_err(IngestError::from_df)?;
                 }
 
                 // 2. Pull contiguous morsels from own deque, stealing on drain.
@@ -556,7 +565,9 @@ impl VortexAggregateExec {
                             .saturating_add(dict_cache.allocated_bytes())
                             .saturating_add(eval_cache.allocated_bytes())
                             .saturating_add(bufs.allocated_bytes());
-                        tracked.sync(bytes).map_err(IngestError::from_df)?;
+                        state
+                            .reconcile_scatter_preadmit(&mut tracked, bytes, false)
+                            .map_err(IngestError::from_df)?;
                     }
                 }
 
@@ -588,8 +599,8 @@ impl VortexAggregateExec {
                 let final_bytes = state
                     .allocated_bytes()
                     .saturating_add(arena.allocated_bytes());
-                tracked
-                    .sync_exact(final_bytes)
+                state
+                    .reconcile_scatter_preadmit(&mut tracked, final_bytes, true)
                     .map_err(IngestError::from_df)?;
                 Ok::<(WorkerState, StrArena, u64, TrackedReservation, bool), IngestError>((
                     state,
@@ -667,6 +678,11 @@ impl VortexAggregateExec {
             };
 
         let arenas: Vec<Vec<u8>> = worker_arenas.into_iter().map(StrArena::into_vec).collect();
+        let mut worker_states = worker_states;
+        let mut worker_reservations = worker_reservations;
+        for st in &mut worker_states {
+            st.take_scatter_reservations(&mut worker_reservations);
+        }
         let ingest_res = IngestReservationPool::new(worker_reservations);
         let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
         let data = if let Some(locked) = locked_keys {

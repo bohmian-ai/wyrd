@@ -45,6 +45,7 @@ use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+use datafusion::physical_plan::metrics::Count;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::{PrimitiveArray, VarBinView, VarBinViewArray};
 use vortex::array::builders::{ArrayBuilder as _, VarBinViewBuilder};
@@ -228,6 +229,79 @@ impl ComputedColSpec {
     }
 }
 
+/// Peels outer guaranteed-lossless widening numeric casts around a string
+/// length expression (e.g. `Int32 -> Int64 | UInt64 | Float64` inserted by
+/// DataFusion for `SUM`/`AVG`), never peeling narrowing integer casts.
+fn peel_lossless_length_output_casts(
+    expr: &Arc<dyn PhysicalExpr>,
+    input_schema: &SchemaRef,
+) -> Arc<dyn PhysicalExpr> {
+    let mut cur = Arc::clone(expr);
+    while let Some(cast) = (cur.as_ref() as &dyn Any).downcast_ref::<CastExpr>() {
+        let inner = cast.expr();
+        let Ok(inner_dt) = inner.data_type(input_schema) else {
+            break;
+        };
+        let lossless = matches!(
+            (&inner_dt, cast.cast_type()),
+            (
+                DataType::Int32,
+                DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            ) | (
+                DataType::Int64,
+                DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            ) | (
+                DataType::UInt32,
+                DataType::UInt32 | DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            ) | (DataType::UInt64, DataType::UInt64 | DataType::Float64)
+        );
+        if !lossless {
+            break;
+        }
+        cur = Arc::clone(inner);
+    }
+    cur
+}
+
+/// Peels optional guaranteed-lossless string/binary representation casts on a
+/// single-column input (never peeling narrowing casts such as
+/// `LargeUtf8 -> Utf8`, `Utf8View -> Utf8`, `LargeBinary -> Binary`, or
+/// `BinaryView -> Binary`, which can overflow 32-bit offsets).
+fn peel_lossless_str_or_bin_casts(
+    expr: &Arc<dyn PhysicalExpr>,
+    input_schema: &SchemaRef,
+) -> Arc<dyn PhysicalExpr> {
+    let mut cur = Arc::clone(expr);
+    while let Some(cast) = (cur.as_ref() as &dyn Any).downcast_ref::<CastExpr>() {
+        let inner = cast.expr();
+        let Ok(inner_dt) = inner.data_type(input_schema) else {
+            break;
+        };
+        let lossless = matches!(
+            (&inner_dt, cast.cast_type()),
+            (
+                DataType::Utf8,
+                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
+            ) | (DataType::Utf8View, DataType::Utf8View | DataType::LargeUtf8)
+                | (DataType::LargeUtf8, DataType::LargeUtf8)
+                | (
+                    DataType::Binary,
+                    DataType::Binary | DataType::BinaryView | DataType::LargeBinary,
+                )
+                | (
+                    DataType::BinaryView,
+                    DataType::BinaryView | DataType::LargeBinary,
+                )
+                | (DataType::LargeBinary, DataType::LargeBinary)
+        );
+        if !lossless {
+            break;
+        }
+        cur = Arc::clone(inner);
+    }
+    cur
+}
+
 /// Detects native kernels for a single-column `expr`:
 /// - `octet_length(col0)` / `byte_length(col0)` / `bit_length(col0)`
 /// - `length(col0)` / `char_length(col0)` / `character_length(col0)` on UTF-8
@@ -241,30 +315,44 @@ pub(crate) fn detect_native_kernel(
     let input_dt = input_schema.field(0).data_type();
     if is_str_or_bin_type(input_dt)
         && let Some(bin) = (expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>()
-        && let Some(k) = detect_emptiness_kernel(bin)
+        && let Some(k) = detect_emptiness_kernel(bin, input_schema, input_dt)
     {
         return Some(k);
     }
-    let sfn = (expr.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>()?;
-    if sfn.args().len() == 1 {
-        let col = (sfn.args()[0].as_ref() as &dyn Any).downcast_ref::<Column>()?;
-        if col.index() != 0 {
-            return None;
-        }
-        return match sfn.name() {
-            "octet_length" | "byte_length" => Some(NativeKernel::ByteLength),
-            "bit_length" => Some(NativeKernel::BitLength),
-            "character_length" | "char_length" | "length"
-                if matches!(
+    let peeled_len = peel_lossless_length_output_casts(expr, input_schema);
+    let had_outer_cast = !Arc::ptr_eq(&peeled_len, expr);
+    if let Some(sfn) = (peeled_len.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>()
+        && sfn.args().len() == 1
+    {
+        let arg = peel_lossless_str_or_bin_casts(&sfn.args()[0], input_schema);
+        if let Some(col) = (arg.as_ref() as &dyn Any).downcast_ref::<Column>()
+            && col.index() == 0
+        {
+            // Verify concrete built-in DataFusion scalar UDF identity (never
+            // matching by function name alone) so custom UDFs are declined.
+            let udf_any = sfn.fun().inner().as_ref() as &dyn Any;
+            if udf_any.is::<datafusion::functions::string::octet_length::OctetLengthFunc>()
+                && is_str_or_bin_type(input_dt)
+            {
+                return Some(NativeKernel::ByteLength);
+            }
+            if udf_any.is::<datafusion::functions::string::bit_length::BitLengthFunc>()
+                && is_str_or_bin_type(input_dt)
+                && (!had_outer_cast || sfn.data_type(input_schema).ok() != Some(DataType::Int32))
+            {
+                return Some(NativeKernel::BitLength);
+            }
+            if udf_any.is::<datafusion::functions::unicode::character_length::CharacterLengthFunc>()
+                && matches!(
                     input_dt,
                     DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                ) =>
+                )
             {
-                Some(NativeKernel::CharLength)
+                return Some(NativeKernel::CharLength);
             }
-            _ => None,
-        };
+        }
     }
+    let sfn = (expr.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>()?;
     if sfn.args().len() == 2 && matches!(sfn.name(), "date_part" | "extract") {
         let lit = (sfn.args()[0].as_ref() as &dyn Any).downcast_ref::<Literal>()?;
         let part_str = match lit.value() {
@@ -323,9 +411,14 @@ pub(crate) fn detect_native_kernel(
 /// (preserving SQL `NULL` -> `NULL` propagation):
 /// - `col0 <> ''`, `'' <> col0`, `octet_length(col0) > 0`, `octet_length(col0) <> 0`
 /// - `col0 = ''`, `'' = col0`, `octet_length(col0) = 0`
-fn detect_emptiness_kernel(bin: &BinaryExpr) -> Option<NativeKernel> {
+fn detect_emptiness_kernel(
+    bin: &BinaryExpr,
+    input_schema: &SchemaRef,
+    input_dt: &DataType,
+) -> Option<NativeKernel> {
     let is_col0 = |e: &Arc<dyn PhysicalExpr>| {
-        (e.as_ref() as &dyn Any)
+        let peeled = peel_lossless_str_or_bin_casts(e, input_schema);
+        (peeled.as_ref() as &dyn Any)
             .downcast_ref::<Column>()
             .is_some_and(|c| c.index() == 0)
     };
@@ -343,12 +436,22 @@ fn detect_emptiness_kernel(bin: &BinaryExpr) -> Option<NativeKernel> {
             })
     };
     let is_byte_len_col0 = |e: &Arc<dyn PhysicalExpr>| {
-        let Some(sfn) = (e.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>() else {
+        let peeled = peel_lossless_length_output_casts(e, input_schema);
+        let Some(sfn) = (peeled.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>() else {
             return false;
         };
-        matches!(sfn.name(), "octet_length" | "byte_length")
-            && sfn.args().len() == 1
-            && is_col0(&sfn.args()[0])
+        if sfn.args().len() != 1 || !is_col0(&sfn.args()[0]) {
+            return false;
+        }
+        let udf_any = sfn.fun().inner().as_ref() as &dyn Any;
+        (udf_any.is::<datafusion::functions::string::octet_length::OctetLengthFunc>()
+            && is_str_or_bin_type(input_dt))
+            || (udf_any
+                .is::<datafusion::functions::unicode::character_length::CharacterLengthFunc>()
+                && matches!(
+                    input_dt,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ))
     };
     let is_zero_int_lit = |e: &Arc<dyn PhysicalExpr>| {
         (e.as_ref() as &dyn Any)
@@ -576,6 +679,10 @@ struct DictEvalRegistryState {
     /// Shared native per-entry byte lengths keyed by `source_values` pointer
     /// identity, reused across `ByteLength`, `BitLength`, `IsNonEmpty`, and `IsEmpty`.
     byte_lengths: Vec<(VortexArrayRef, Arc<CachedDictByteLengths>)>,
+    /// Shared native per-entry UTF-8 character lengths keyed by `source_values`
+    /// pointer identity, reused across `CharLength` expressions over the same
+    /// dictionary without per-row string materialization.
+    char_lengths: Vec<(VortexArrayRef, Arc<CachedDictByteLengths>)>,
     /// Unique retained `source_values` handles whose `nbytes()` have been charged
     /// to [`Self::reservation`] so staged-reader dictionaries are never retained
     /// uncharged across Phase 1.
@@ -689,6 +796,9 @@ pub(crate) struct SharedDictEvalRegistry {
     onpair_cache: Option<Arc<DecodedOnPairCache>>,
     /// Optional query-attempt cancellation token checked on single-flight waits.
     cancellation: Option<CancellationToken>,
+    /// Optional counter incremented whenever string/binary evaluation falls back
+    /// to Arrow string materialization or row-wise segment evaluation.
+    full_string_fallback_rows: Option<Count>,
     /// Mutex-protected entry table, in-flight gates, retained sources, and reservation.
     inner: Mutex<DictEvalRegistryState>,
     /// Test-only condition variable signaled whenever a peer parks on a gate.
@@ -717,12 +827,14 @@ impl SharedDictEvalRegistry {
             pool: Arc::clone(pool),
             onpair_cache,
             cancellation: None,
+            full_string_fallback_rows: None,
             inner: Mutex::new(DictEvalRegistryState {
                 entries: Vec::new(),
                 in_flight: Vec::new(),
                 onpair_views: Vec::new(),
                 in_flight_onpair: Vec::new(),
                 byte_lengths: Vec::new(),
+                char_lengths: Vec::new(),
                 retained_sources: Vec::new(),
                 reservation,
                 #[cfg(test)]
@@ -740,6 +852,23 @@ impl SharedDictEvalRegistry {
     pub(crate) fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.cancellation = Some(cancellation);
         self
+    }
+
+    /// Attaches a per-operator `full_string_fallback_rows` counter incremented
+    /// whenever string/binary evaluation falls back to Arrow materialization.
+    #[must_use]
+    pub(crate) fn with_full_string_fallback_rows(mut self, counter: Count) -> Self {
+        self.full_string_fallback_rows = Some(counter);
+        self
+    }
+
+    /// Records `rows` string/binary fallback rows when a diagnostic counter is
+    /// attached.
+    #[inline]
+    pub(crate) fn record_full_string_fallback_rows(&self, rows: usize) {
+        if let Some(counter) = &self.full_string_fallback_rows {
+            counter.add(rows);
+        }
     }
 
     /// Blocks until at least `target` threads are parked waiting on an in-flight
@@ -1146,6 +1275,64 @@ impl SharedDictEvalRegistry {
         }
         guard
             .byte_lengths
+            .push((source_values.clone(), Arc::clone(&arc)));
+        Ok(Some(arc))
+    }
+
+    /// Returns cached native per-entry UTF-8 character lengths (`u32`) for
+    /// `source_values`, computing them once per dictionary via `FlatDict`
+    /// (with ASCII fast path), compressed `OnPair` token lengths, or
+    /// `VarBinView` without per-row string materialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving the length
+    /// buffer exceeds `self.pool`, or [`DataFusionError::Execution`] if the
+    /// registry mutex is poisoned or Vortex execution fails.
+    pub(crate) fn get_or_compute_char_lengths(
+        &self,
+        source_values: &VortexArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<Option<Arc<CachedDictByteLengths>>> {
+        {
+            let guard = self.inner.lock().map_err(|_| {
+                DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+            })?;
+            if let Some((_, existing)) = guard
+                .char_lengths
+                .iter()
+                .find(|(src, _)| VortexArrayRef::ptr_eq(src, source_values))
+            {
+                return Ok(Some(Arc::clone(existing)));
+            }
+        }
+        let Some(computed) =
+            compute_native_dict_char_lengths(source_values, self, &self.pool, ctx)?
+        else {
+            return Ok(None);
+        };
+        let arc = Arc::new(computed);
+        let mut guard = self.inner.lock().map_err(|_| {
+            DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+        })?;
+        if let Some((_, existing)) = guard
+            .char_lengths
+            .iter()
+            .find(|(src, _)| VortexArrayRef::ptr_eq(src, source_values))
+        {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        let source_newly_retained = !guard
+            .retained_sources
+            .iter()
+            .any(|src| VortexArrayRef::ptr_eq(src, source_values));
+        if source_newly_retained {
+            let source_bytes = usize::try_from(source_values.nbytes()).unwrap_or(0);
+            guard.reservation.try_grow(source_bytes)?;
+            guard.retained_sources.push(source_values.clone());
+        }
+        guard
+            .char_lengths
             .push((source_values.clone(), Arc::clone(&arc)));
         Ok(Some(arc))
     }
@@ -1624,6 +1811,16 @@ fn eval_computed_col(
         eval_ctx.cache.segment_reservations.push(reservation);
         return Ok(col);
     }
+    if spec
+        .input_schema
+        .fields()
+        .iter()
+        .any(|f| is_str_or_bin_type(f.data_type()))
+    {
+        eval_ctx
+            .shared_eval
+            .record_full_string_fallback_rows(seg.len);
+    }
     eval_segment_rowwise(seg, spec, eval_ctx.ctx)
 }
 
@@ -1880,19 +2077,32 @@ fn try_eval_on_dict_values(
             }));
         }
     }
-    if let Some(NativeKernel::CharLength) = spec.native_kernel
-        && let Some(res) = try_eval_native_char_length(
+    if let Some(NativeKernel::CharLength) = spec.native_kernel {
+        if let Some(cached_lens) = env.shared_eval.get_or_compute_char_lengths(values, ctx)?
+            && let Some(res) = build_scaled_length_from_cached(
+                &cached_lens,
+                NativeKernel::CharLength,
+                spec.output_field.data_type(),
+                eval_reservation,
+            )?
+        {
+            return Ok(Some(CachedEvalResult::Values {
+                values: res,
+                compacted: None,
+            }));
+        }
+        if let Some(res) = try_eval_native_char_length(
             values,
             spec.output_field.data_type(),
             env.shared_eval,
             eval_reservation,
             ctx,
-        )?
-    {
-        return Ok(Some(CachedEvalResult::Values {
-            values: res,
-            compacted: None,
-        }));
+        )? {
+            return Ok(Some(CachedEvalResult::Values {
+                values: res,
+                compacted: None,
+            }));
+        }
     }
 
     // 2. Native URL host extraction with fused compaction:
@@ -1942,6 +2152,10 @@ fn try_eval_on_dict_values(
     // 3. Generic DataFusion PhysicalExpr evaluation over 1-column Arrow batch of `values`,
     // reusing the cached decoded Arrow input array across multiple expressions on the same dict.
     let expected_field = spec.input_schema.field(0);
+    if is_str_or_bin_type(expected_field.data_type()) {
+        env.shared_eval
+            .record_full_string_fallback_rows(values.len());
+    }
     let arrow_vals = cache.get_or_decode_arrow_input(
         values,
         expected_field,
@@ -3106,13 +3320,13 @@ pub(crate) fn utf8_char_len(bytes: &[u8]) -> usize {
     }
 }
 
-/// Returns the element width in bytes for integer output types supported by
-/// [`build_length_output_primitive`].
+/// Returns the element width in bytes for numeric output types supported by
+/// [`build_length_output_primitive`] and [`build_length_prim_from_iter`].
 #[inline]
 fn length_output_elem_bytes(output_dt: &DataType) -> Option<usize> {
     match output_dt {
         DataType::Int32 | DataType::UInt32 => Some(size_of::<u32>()),
-        DataType::Int64 | DataType::UInt64 => Some(size_of::<u64>()),
+        DataType::Int64 | DataType::UInt64 | DataType::Float64 => Some(size_of::<u64>()),
         _ => None,
     }
 }
@@ -3316,6 +3530,17 @@ fn build_length_prim_from_iter(
             let mut v = Vec::with_capacity(len);
             for x in iter {
                 v.push(x?);
+            }
+            Some(PrimitiveArray::new(
+                vortex::buffer::Buffer::from(v),
+                vx_validity,
+            ))
+        }
+        DataType::Float64 => {
+            let mut v = Vec::with_capacity(len);
+            for x in iter {
+                let n = u32::try_from(x?).ok()?;
+                v.push(f64::from(n));
             }
             Some(PrimitiveArray::new(
                 vortex::buffer::Buffer::from(v),
@@ -3746,6 +3971,25 @@ fn try_eval_native_byte_length(
     Ok(out)
 }
 
+/// Converts `lengths` into an `Arc<[u32]>` while pre-admitting the transient
+/// copy buffer (`lengths.len() * size_of::<u32>()`) against `reservation` and
+/// releasing it once the source vector drops.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if reserving the transient
+/// copy peak exceeds the memory pool.
+fn into_arc_u32_slice(
+    lengths: Vec<u32>,
+    reservation: &mut MemoryReservation,
+) -> DataFusionResult<Arc<[u32]>> {
+    let copy_bytes = lengths.len().saturating_mul(size_of::<u32>());
+    reservation.try_grow(copy_bytes)?;
+    let arc: Arc<[u32]> = Arc::from(lengths.into_boxed_slice());
+    reservation.shrink(copy_bytes.min(reservation.size()));
+    Ok(arc)
+}
+
 /// Computes per-dictionary-entry native byte lengths (`u32`) and optional
 /// validity mask for `values` without decompressing `OnPair` string payloads,
 /// charging the retained buffer against `pool`.
@@ -3760,13 +4004,26 @@ fn compute_native_dict_byte_lengths(
     pool: &Arc<dyn MemoryPool>,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Option<CachedDictByteLengths>> {
-    let reservation =
+    let mut reservation =
         MemoryConsumer::new("VortexAggregateExec[shared_byte_lengths]").register(pool);
-    if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
+    if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict_any(values) {
         let flat = retained.flat();
         let n = flat.len();
         let len_bytes = n.saturating_mul(size_of::<u32>());
-        reservation.try_grow(len_bytes)?;
+        let mask_bytes = n.div_ceil(8);
+        reservation.try_grow(len_bytes.saturating_add(mask_bytes))?;
+        let validity = values
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let mask = validity
+            .execute_mask(n, ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let opt_mask = if mask.all_true() {
+            reservation.shrink(mask_bytes.min(reservation.size()));
+            None
+        } else {
+            Some(mask)
+        };
         let mut lengths = Vec::with_capacity(n);
         for w in flat.offsets.windows(2) {
             let Some(byte_len) = w[1].checked_sub(w[0]) else {
@@ -3774,9 +4031,10 @@ fn compute_native_dict_byte_lengths(
             };
             lengths.push(byte_len);
         }
+        let arc_lengths = into_arc_u32_slice(lengths, &mut reservation)?;
         return Ok(Some(CachedDictByteLengths {
-            lengths: Arc::from(lengths.into_boxed_slice()),
-            validity: None,
+            lengths: arc_lengths,
+            validity: opt_mask,
             _reservation: reservation,
         }));
     }
@@ -3801,8 +4059,9 @@ fn compute_native_dict_byte_lengths(
         for view in vbv.views() {
             lengths.push(view.len());
         }
+        let arc_lengths = into_arc_u32_slice(lengths, &mut reservation)?;
         return Ok(Some(CachedDictByteLengths {
-            lengths: Arc::from(lengths.into_boxed_slice()),
+            lengths: arc_lengths,
             validity: opt_mask,
             _reservation: reservation,
         }));
@@ -3876,15 +4135,186 @@ fn compute_native_dict_byte_lengths(
     if release > 0 {
         reservation.shrink(release);
     }
+    let arc_lengths = into_arc_u32_slice(lengths, &mut reservation)?;
     Ok(Some(CachedDictByteLengths {
-        lengths: Arc::from(lengths.into_boxed_slice()),
+        lengths: arc_lengths,
         validity: opt_mask,
         _reservation: reservation,
     }))
 }
 
-/// Materializes a typed `ByteLength`/`BitLength` primitive array from shared
-/// [`CachedDictByteLengths`], charging the output array against `reservation`.
+/// Computes shared native per-entry UTF-8 character lengths (`u32`) for
+/// dictionary `values` (`FlatDict` with ASCII fast path, compressed `OnPair`
+/// token lengths, or `VarBinView`) with zero per-row string materialization,
+/// charging all retained memory against `pool`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if reserving memory exceeds
+/// `pool`, or [`DataFusionError::External`] if Vortex validity or unpacking
+/// fails.
+fn compute_native_dict_char_lengths(
+    values: &VortexArrayRef,
+    shared_eval: &SharedDictEvalRegistry,
+    pool: &Arc<dyn MemoryPool>,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<CachedDictByteLengths>> {
+    let mut reservation =
+        MemoryConsumer::new("VortexAggregateExec[shared_char_lengths]").register(pool);
+    if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict_any(values) {
+        let flat = retained.flat();
+        let n = flat.len();
+        let len_bytes = n.saturating_mul(size_of::<u32>());
+        let mask_bytes = n.div_ceil(8);
+        reservation.try_grow(len_bytes.saturating_add(mask_bytes))?;
+        let validity = values
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let mask = validity
+            .execute_mask(n, ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let all_valid = mask.all_true();
+        let mut lengths = Vec::with_capacity(n);
+        if flat.bytes.is_ascii() {
+            for (row, w) in flat.offsets.windows(2).enumerate() {
+                if !all_valid && !mask.value(row) {
+                    lengths.push(0);
+                    continue;
+                }
+                let Some(byte_len) = w[1].checked_sub(w[0]) else {
+                    return Ok(None);
+                };
+                lengths.push(byte_len);
+            }
+        } else {
+            for (row, w) in flat.offsets.windows(2).enumerate() {
+                if !all_valid && !mask.value(row) {
+                    lengths.push(0);
+                    continue;
+                }
+                let (Ok(start), Ok(end)) = (usize::try_from(w[0]), usize::try_from(w[1])) else {
+                    return Ok(None);
+                };
+                let Some(bytes) = flat.bytes.get(start..end) else {
+                    return Ok(None);
+                };
+                let Ok(clen) = u32::try_from(utf8_char_len(bytes)) else {
+                    return Ok(None);
+                };
+                lengths.push(clen);
+            }
+        }
+        let opt_mask = if all_valid {
+            reservation.shrink(mask_bytes.min(reservation.size()));
+            None
+        } else {
+            Some(mask)
+        };
+        let arc_lengths = into_arc_u32_slice(lengths, &mut reservation)?;
+        return Ok(Some(CachedDictByteLengths {
+            lengths: arc_lengths,
+            validity: opt_mask,
+            _reservation: reservation,
+        }));
+    }
+    if let Some(view) = shared_eval.get_or_build_onpair_view(values, ctx)? {
+        let num_tokens = view.num_tokens();
+        let n = view.len();
+        let tok_bytes = num_tokens.saturating_mul(size_of::<u32>());
+        let len_bytes = n.saturating_mul(size_of::<u32>());
+        let all_valid = view.all_valid();
+        let mask_bytes = if all_valid { 0 } else { n.div_ceil(8) };
+        reservation.try_grow(
+            tok_bytes
+                .saturating_add(len_bytes)
+                .saturating_add(mask_bytes),
+        )?;
+        let mut token_char_lens = Vec::with_capacity(num_tokens);
+        for tid in 0..num_tokens {
+            let code = u16::try_from(tid).expect("OnPair token ID fits in u16");
+            let tok = view.dict_token(code);
+            let clen = if tok.is_ascii() {
+                tok.len()
+            } else {
+                tok.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
+            };
+            let Ok(clen_u32) = u32::try_from(clen) else {
+                return Ok(None);
+            };
+            token_char_lens.push(clen_u32);
+        }
+        let mut lengths = Vec::with_capacity(n);
+        for row in 0..n {
+            if !all_valid && !view.is_valid(row) {
+                lengths.push(0);
+                continue;
+            }
+            let mut total = 0u32;
+            for &code in view.row_codes(row) {
+                total = total.saturating_add(token_char_lens[usize::from(code)]);
+            }
+            lengths.push(total);
+        }
+        drop(token_char_lens);
+        reservation.shrink(tok_bytes.min(reservation.size()));
+        let opt_mask = (!all_valid).then(|| view.validity().clone());
+        let arc_lengths = into_arc_u32_slice(lengths, &mut reservation)?;
+        return Ok(Some(CachedDictByteLengths {
+            lengths: arc_lengths,
+            validity: opt_mask,
+            _reservation: reservation,
+        }));
+    }
+    if matches!(values.dtype(), DType::Utf8(_)) {
+        let n = values.len();
+        let len_bytes = n.saturating_mul(size_of::<u32>());
+        let mask_bytes = n.div_ceil(8);
+        reservation.try_grow(len_bytes.saturating_add(mask_bytes))?;
+        let vbv = if let Some(existing) = values.as_opt::<VarBinView>() {
+            existing.into_owned()
+        } else {
+            values
+                .clone()
+                .execute::<VarBinViewArray>(ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        };
+        let validity = vbv
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let mask = validity
+            .execute_mask(n, ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let all_valid = mask.all_true();
+        let mut lengths = Vec::with_capacity(n);
+        for row in 0..n {
+            if !all_valid && !mask.value(row) {
+                lengths.push(0);
+                continue;
+            }
+            let Ok(clen) = u32::try_from(utf8_char_len(varbinview_bytes_at(&vbv, row))) else {
+                return Ok(None);
+            };
+            lengths.push(clen);
+        }
+        let opt_mask = if all_valid {
+            reservation.shrink(mask_bytes.min(reservation.size()));
+            None
+        } else {
+            Some(mask)
+        };
+        let arc_lengths = into_arc_u32_slice(lengths, &mut reservation)?;
+        return Ok(Some(CachedDictByteLengths {
+            lengths: arc_lengths,
+            validity: opt_mask,
+            _reservation: reservation,
+        }));
+    }
+    Ok(None)
+}
+
+/// Materializes a typed `ByteLength`/`BitLength`/`CharLength` primitive array
+/// from shared [`CachedDictByteLengths`], charging the output array against
+/// `reservation`.
 ///
 /// # Errors
 ///
@@ -3897,7 +4327,7 @@ fn build_scaled_length_from_cached(
     reservation: &mut MemoryReservation,
 ) -> DataFusionResult<Option<VortexArrayRef>> {
     let mul: u64 = match kernel {
-        NativeKernel::ByteLength => 1,
+        NativeKernel::ByteLength | NativeKernel::CharLength => 1,
         NativeKernel::BitLength => 8,
         _ => return Ok(None),
     };
@@ -3946,6 +4376,81 @@ fn try_eval_native_emptiness_dict(
 ) -> DataFusionResult<Option<(VortexColumn, MemoryReservation)>> {
     let (codes, codes_validity, values, offset, len) = dict;
     let want_non_empty = matches!(kernel, NativeKernel::IsNonEmpty);
+    let codes_all_valid = codes_validity.all_true();
+    // Fast path for all-valid RetainedFlatDict using its precomputed `empty_code`:
+    // - No empty entry -> constant boolean (or direct validity bitmap when codes have nulls).
+    // - Sorted (unique) dictionary with `Some(empty_code)` -> single `code != empty_code`
+    //   register compare per row with zero `CachedDictByteLengths` allocation or decoding.
+    if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
+        let flat = retained.flat();
+        if flat.empty_code.is_none() {
+            let reservation = MemoryConsumer::new("VortexAggregateExec[native_emptiness_col]")
+                .register(&shared_eval.pool);
+            if codes_all_valid {
+                return Ok(Some((
+                    VortexColumn::Constant {
+                        scalar: vortex::scalar::Scalar::bool(
+                            want_non_empty,
+                            Nullability::NonNullable,
+                        ),
+                        len,
+                    },
+                    reservation,
+                )));
+            }
+            let out_bytes = len.div_ceil(8).saturating_mul(2);
+            reservation.try_grow(out_bytes)?;
+            let mut builder = BooleanBuilder::with_capacity(len);
+            for r in 0..len {
+                if codes_validity.value(offset + r) {
+                    builder.append_value(want_non_empty);
+                } else {
+                    builder.append_null();
+                }
+            }
+            let arr: ArrayRef = Arc::new(builder.finish());
+            return Ok(Some((
+                VortexColumn::ArrowFallback {
+                    array: arr,
+                    offset: 0,
+                    len,
+                },
+                reservation,
+            )));
+        }
+        if flat.is_sorted
+            && let Some(empty_code) = flat.empty_code
+        {
+            let empty_idx = empty_code as usize;
+            let reservation = MemoryConsumer::new("VortexAggregateExec[native_emptiness_col]")
+                .register(&shared_eval.pool);
+            let out_bytes = len.div_ceil(8).saturating_mul(2);
+            reservation.try_grow(out_bytes)?;
+            let mut builder = BooleanBuilder::with_capacity(len);
+            if codes_all_valid {
+                super::vector::visit_dict_codes(codes, offset, len, ctx, |_, code| {
+                    builder.append_value((code != empty_idx) == want_non_empty);
+                })?;
+            } else {
+                super::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
+                    if codes_validity.value(offset + r) {
+                        builder.append_value((code != empty_idx) == want_non_empty);
+                    } else {
+                        builder.append_null();
+                    }
+                })?;
+            }
+            let arr: ArrayRef = Arc::new(builder.finish());
+            return Ok(Some((
+                VortexColumn::ArrowFallback {
+                    array: arr,
+                    offset: 0,
+                    len,
+                },
+                reservation,
+            )));
+        }
+    }
     let Some(cached_lens) = shared_eval.get_or_compute_byte_lengths(values, ctx)? else {
         return Ok(None);
     };
@@ -3957,7 +4462,6 @@ fn try_eval_native_emptiness_dict(
 
     let lengths = cached_lens.lengths.as_ref();
     let dict_val_mask = cached_lens.validity.as_ref();
-    let codes_all_valid = codes_validity.all_true();
     let mut builder = BooleanBuilder::with_capacity(len);
     if codes_all_valid && dict_val_mask.is_none() {
         super::vector::visit_dict_codes(codes, offset, len, ctx, |_, code| {
@@ -4202,6 +4706,16 @@ fn build_length_output_primitive(
         }
         DataType::UInt64 => {
             PrimitiveArray::new(vortex::buffer::Buffer::from(vals_u64), vx_validity).into_array()
+        }
+        DataType::Float64 => {
+            let mut v = Vec::with_capacity(vals_u64.len());
+            for x in vals_u64 {
+                let Ok(n) = u32::try_from(x) else {
+                    return None;
+                };
+                v.push(f64::from(n));
+            }
+            PrimitiveArray::new(vortex::buffer::Buffer::from(v), vx_validity).into_array()
         }
         _ => return None,
     };

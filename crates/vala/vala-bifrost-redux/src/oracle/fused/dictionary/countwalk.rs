@@ -54,6 +54,7 @@ use crate::oracle::fused::keys::strings::{
 use crate::oracle::fused::keys::{GroupKey, GroupKeyTable};
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::fused::spec::AggregateOutputMode;
+use crate::oracle::memory::{RegionDepot, oracle_region_depot};
 use crate::oracle::vortex_engine::dict_eval::{
     NativeKernel, PrefixDelimPattern, detect_native_kernel, extract_prefix_delim_bytes,
 };
@@ -253,14 +254,18 @@ impl DictValuesSlice {
     }
 
     /// Returns the lazily cached per-entry 64-bit hashes when this slice is
-    /// backed by a cache-resident [`FlatDict`], avoiding per-query re-hashing
-    /// of dictionary payloads.
+    /// backed by a non-null cache-resident [`FlatDict`], avoiding per-query
+    /// re-hashing of dictionary payloads.
+    ///
+    /// Returns `None` when the dictionary contains `NULL` entries so callers
+    /// take the validity-checked path and route `NULL` dictionary codes to the
+    /// `NULL` group.
     #[inline]
     #[must_use]
     pub(crate) fn entry_hashes(&self) -> Option<&[u64]> {
         match self {
-            Self::Flat(retained) => retained.entry_hashes(),
-            Self::VarBinView { .. } => None,
+            Self::Flat(retained) if !retained.has_nulls() => retained.entry_hashes(),
+            Self::Flat(_) | Self::VarBinView { .. } => None,
         }
     }
 
@@ -300,7 +305,7 @@ impl DictValuesSlice {
                         "dictionary code {code} out of bounds for dict_len={len}"
                     )));
                 }
-                Ok(true)
+                Ok(retained.is_valid(code))
             }
             Self::VarBinView { values, validity } => {
                 if idx >= values.len() {
@@ -356,6 +361,9 @@ impl DictValuesSlice {
                         flat.len()
                     ))
                 })?;
+                if !retained.is_valid(code) {
+                    return Ok(None);
+                }
                 Ok(Some(bytes))
             }
             Self::VarBinView { values, validity } => {
@@ -394,6 +402,9 @@ impl DictValuesSlice {
                         flat.len()
                     ))
                 })?;
+                if !retained.is_valid(code) {
+                    return Ok(None);
+                }
                 Ok(Some(u64::try_from(len).unwrap_or(u64::MAX)))
             }
             Self::VarBinView { values, validity } => {
@@ -5657,6 +5668,130 @@ const _: () = {
     assert!(size_of::<CompactHashRecord>() == 24);
 };
 
+/// Minimum element count requested from [`oracle_region_depot`] for one
+/// fixed-size 64 KiB partition block of 24-byte [`CompactHashRecord`]s
+/// (`2,730 * 24 = 65,520 <= 65,536`, mapping to the 64 KiB typed depot class
+/// whose exact allocated capacity is `2,731` elements = `65,544` bytes).
+const COMPACT_PARTITION_BLOCK_MIN_ELEMS: usize = 65_536 / size_of::<CompactHashRecord>();
+
+/// Exact byte footprint of one 64 KiB [`CompactHashRecord`] block leased from
+/// [`oracle_region_depot`].
+const COMPACT_PARTITION_BLOCK_BYTES: usize =
+    RegionDepot::pooled_vec_capacity_bytes::<CompactHashRecord>(COMPACT_PARTITION_BLOCK_MIN_ELEMS);
+
+const _: () = {
+    assert!(COMPACT_PARTITION_BLOCK_MIN_ELEMS == 2_730);
+    assert!(COMPACT_PARTITION_BLOCK_BYTES == 2_731 * size_of::<CompactHashRecord>());
+};
+
+/// Chain of fixed-size 64 KiB [`oracle_region_depot`]-backed
+/// [`CompactHashRecord`] blocks for one compact radix partition.
+///
+/// Appending never reallocates or copies previously written records: when the
+/// tail block fills, a new fixed-size block is leased from
+/// [`oracle_region_depot`]. Dropping returns every block back to
+/// [`oracle_region_depot`] via [`RegionDepot::put_vec`] for resident page reuse
+/// across partitions and queries.
+#[derive(Default)]
+pub(crate) struct CompactPartitionBlocks {
+    /// Fixed-size depot-leased blocks in append order. Every block except
+    /// possibly the last is full (`len == capacity`).
+    blocks: Vec<Vec<CompactHashRecord>>,
+    /// Total number of records stored across all blocks.
+    len: usize,
+    /// Running exact heap byte footprint (block spine capacity plus sum of all
+    /// block capacities) maintained incrementally in `O(1)`.
+    allocated_bytes: usize,
+}
+
+impl CompactPartitionBlocks {
+    /// Creates an empty block chain with zero initial heap allocation.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            blocks: Vec::new(),
+            len: 0,
+            allocated_bytes: 0,
+        }
+    }
+
+    /// Returns the total number of [`CompactHashRecord`]s stored across all
+    /// blocks.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when this partition contains zero records.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Borrows the slice of fixed-size record blocks in append order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn blocks(&self) -> &[Vec<CompactHashRecord>] {
+        &self.blocks
+    }
+
+    /// Returns exact heap bytes currently owned by this partition's block spine
+    /// and all leased blocks in `O(1)`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+}
+
+impl Drop for CompactPartitionBlocks {
+    /// Returns every leased 64 KiB block back to [`oracle_region_depot`] via
+    /// [`RegionDepot::put_vec`] for resident page reuse across partitions and
+    /// queries.
+    ///
+    /// Callers must settle or release the owning [`FusedReservation`] before
+    /// dropping this value so parked blocks are never counted against an active
+    /// query memory reservation while sitting in the depot.
+    fn drop(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let depot = oracle_region_depot();
+        for block in self.blocks.drain(..) {
+            depot.put_vec(block);
+        }
+        self.len = 0;
+        self.allocated_bytes = 0;
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<CompactHashRecord>> for CompactPartitionBlocks {
+    /// Wraps a test `Vec<CompactHashRecord>` as a single-block
+    /// [`CompactPartitionBlocks`] with exact byte-footprint accounting.
+    fn from(records: Vec<CompactHashRecord>) -> Self {
+        if records.is_empty() {
+            return Self::new();
+        }
+        let len = records.len();
+        let rec_bytes = records
+            .capacity()
+            .saturating_mul(size_of::<CompactHashRecord>());
+        let blocks = vec![records];
+        let spine_bytes = blocks
+            .capacity()
+            .saturating_mul(size_of::<Vec<CompactHashRecord>>());
+        Self {
+            blocks,
+            len,
+            allocated_bytes: spine_bytes.saturating_add(rec_bytes),
+        }
+    }
+}
+
 /// Maps a 64-bit string `hash` to its owner radix partition index in
 /// `0..num_parts` (`num_parts` must be a non-zero power of two) using the top
 /// bits of `hash`, keeping low bits unconstrained for per-partition open
@@ -5758,9 +5893,12 @@ impl CompactWorkerRegistry {
 pub(crate) struct CompactFingerprintCollector {
     /// Pinned dictionary slices referenced by emitted [`CompactHashRecord`]s.
     registry: DictRegistry,
-    /// `num_parts` radix-partitioned record buffers (length is a non-zero power
-    /// of two).
-    partitions: Vec<Vec<CompactHashRecord>>,
+    /// `num_parts` radix-partitioned block chains (length is a non-zero power
+    /// of two), each backed by fixed-size 64 KiB [`oracle_region_depot`] blocks.
+    partitions: Vec<CompactPartitionBlocks>,
+    /// Running sum of [`CompactPartitionBlocks::allocated_bytes`] across all
+    /// partitions, maintained incrementally in `O(1)`.
+    partition_allocated_bytes: usize,
     /// Total `NULL` rows observed by this worker across dictionary and fallback
     /// spans.
     null_count: u64,
@@ -5789,7 +5927,8 @@ impl CompactFingerprintCollector {
         let parts = num_parts.max(1).next_power_of_two();
         Self {
             registry: DictRegistry::default(),
-            partitions: vec![Vec::new(); parts],
+            partitions: (0..parts).map(|_| CompactPartitionBlocks::new()).collect(),
+            partition_allocated_bytes: 0,
             null_count: 0,
             has_null_group: false,
             total_records: 0,
@@ -5822,22 +5961,17 @@ impl CompactFingerprintCollector {
     }
 
     /// Returns exact heap bytes currently allocated by this collector's
-    /// partition buffers, pinned dictionary registry, and optional fallback
-    /// accumulator.
+    /// partition block chains, pinned dictionary registry, and optional
+    /// fallback accumulator in `O(1)`.
     #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         let part_headers = self
             .partitions
             .capacity()
-            .saturating_mul(size_of::<Vec<CompactHashRecord>>());
-        let part_elems: usize = self
-            .partitions
-            .iter()
-            .map(|p| p.capacity().saturating_mul(size_of::<CompactHashRecord>()))
-            .sum();
+            .saturating_mul(size_of::<CompactPartitionBlocks>());
         part_headers
-            .saturating_add(part_elems)
+            .saturating_add(self.partition_allocated_bytes)
             .saturating_add(self.registry.allocated_bytes())
             .saturating_add(
                 self.fallback_acc
@@ -5846,102 +5980,94 @@ impl CompactFingerprintCollector {
             )
     }
 
-    /// Pre-sizes empty radix partition buffers once on the first large
-    /// dictionary flush, pre-admitting total capacity growth on `pre_admit`
-    /// BEFORE allocating.
-    ///
-    /// Already-allocated partitions (`capacity() > 0`) are left untouched so
-    /// repeated multi-slice flushes never trigger speculative headroom doubling
-    /// or `reserve_exact` slab churn; subsequent growth happens lazily in
-    /// [`Self::grow_partition_reserved`] only when a partition actually fills.
-    fn pre_size_partitions_for_flush(
-        &mut self,
-        live_count: usize,
-        pre_admit: &mut Option<(&mut FusedReservation, usize)>,
-    ) {
-        let num_parts = self.partitions.len();
-        if num_parts == 0 {
-            return;
-        }
-        let expected_per_part = live_count.div_ceil(num_parts);
-        // Keep empty partitions zero-allocated for tiny dictionary slices.
-        if expected_per_part < 16 {
-            return;
-        }
-        let empty_parts = self.partitions.iter().filter(|p| p.capacity() == 0).count();
-        if empty_parts == 0 {
-            return;
-        }
-        // Round up once to a power-of-two capacity with 12.5% skew headroom so
-        // the initial flush avoids mid-flush reallocations while keeping every
-        // partition on shared power-of-two allocator size classes.
-        let Some(initial_cap) = expected_per_part
-            .saturating_add(expected_per_part / 8)
-            .max(64)
-            .checked_next_power_of_two()
-        else {
-            return;
-        };
-        let total_grow_elems = empty_parts.saturating_mul(initial_cap);
-        let grow_bytes = total_grow_elems.saturating_mul(size_of::<CompactHashRecord>());
-        if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
-            let target = external_bytes
-                .saturating_add(self.allocated_bytes())
-                .saturating_add(grow_bytes);
-            if reservation.sync(target).is_err() {
-                // Fall back to lazy per-partition growth under `pre_admit` so a
-                // tight memory pool never fails spuriously on pre-size headroom.
-                return;
-            }
-        }
-        for part in &mut self.partitions {
-            if part.capacity() == 0 {
-                part.reserve(initial_cap);
-            }
-        }
-    }
-
-    /// Cold path for [`Self::push_record_reserved`] that pre-admits and doubles
-    /// capacity for radix partition `part_idx`.
+    /// Cold path for [`Self::push_record_reserved`] that pre-admits a new
+    /// fixed-size 64 KiB [`oracle_region_depot`] block (plus the transient
+    /// overlap peak of old + new outer block spine during reallocation) on
+    /// `pre_admit` BEFORE acquiring the block, updates incremental byte
+    /// accounting in `O(1)`, and reconciles down to the post-reallocation
+    /// footprint when the spine reallocated.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
-    /// rejects partition buffer growth.
+    /// or fallible spine allocation rejects the new block.
     #[cold]
     #[inline(never)]
-    fn grow_partition_reserved(
+    fn push_record_new_block_reserved(
         &mut self,
         part_idx: usize,
+        record: CompactHashRecord,
         pre_admit: &mut Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<()> {
-        let old_cap = self.partitions[part_idx].capacity();
-        let new_cap = if old_cap == 0 {
-            256
+        let old_spine_cap = self.partitions[part_idx].blocks.capacity();
+        let need_spine_grow = self.partitions[part_idx].blocks.len() == old_spine_cap;
+        let new_spine_cap = if old_spine_cap == 0 {
+            4
         } else {
-            old_cap.saturating_mul(2)
+            old_spine_cap.saturating_mul(2)
         };
-        let grow_bytes = new_cap
-            .saturating_sub(old_cap)
-            .saturating_mul(size_of::<CompactHashRecord>());
+        // During spine reallocation both old and new spine buffers coexist in
+        // memory; `old_spine_cap` is already counted in `self.allocated_bytes()`,
+        // so adding `new_spine_cap` bytes admits the exact `(old + new)` peak.
+        let spine_peak_add_bytes = if need_spine_grow {
+            new_spine_cap.saturating_mul(size_of::<Vec<CompactHashRecord>>())
+        } else {
+            0
+        };
+        let peak_add_bytes = spine_peak_add_bytes.saturating_add(COMPACT_PARTITION_BLOCK_BYTES);
         if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
-            let target = external_bytes
+            let peak_target = external_bytes
                 .saturating_add(self.allocated_bytes())
-                .saturating_add(grow_bytes);
-            reservation.sync(target)?;
+                .saturating_add(peak_add_bytes);
+            reservation.sync(peak_target)?;
         }
-        let len = self.partitions[part_idx].len();
-        self.partitions[part_idx].reserve(new_cap - len);
+        let part = &mut self.partitions[part_idx];
+        if need_spine_grow {
+            part.blocks
+                .try_reserve_exact(new_spine_cap - old_spine_cap)
+                .map_err(|e| {
+                    DataFusionError::ResourcesExhausted(format!(
+                        "compact partition block spine allocation failed: {e}"
+                    ))
+                })?;
+        }
+        let actual_spine_grow_bytes = part
+            .blocks
+            .capacity()
+            .saturating_sub(old_spine_cap)
+            .saturating_mul(size_of::<Vec<CompactHashRecord>>());
+        let mut block =
+            oracle_region_depot().take_vec::<CompactHashRecord>(COMPACT_PARTITION_BLOCK_MIN_ELEMS);
+        let actual_block_bytes = block
+            .capacity()
+            .saturating_mul(size_of::<CompactHashRecord>());
+        block.push(record);
+        part.blocks.push(block);
+        part.len = part.len.saturating_add(1);
+        let net_added_bytes = actual_spine_grow_bytes.saturating_add(actual_block_bytes);
+        part.allocated_bytes = part.allocated_bytes.saturating_add(net_added_bytes);
+        self.partition_allocated_bytes = self
+            .partition_allocated_bytes
+            .saturating_add(net_added_bytes);
+        self.total_records = self.total_records.saturating_add(1);
+        if need_spine_grow
+            && old_spine_cap > 0
+            && let Some((reservation, external_bytes)) = pre_admit.as_mut()
+        {
+            reservation.sync_exact(external_bytes.saturating_add(self.allocated_bytes()))?;
+        }
         Ok(())
     }
 
-    /// Pushes `record` into radix partition `part_idx`, pre-admitting vector
-    /// capacity growth against `pre_admit` BEFORE reallocating.
+    /// Pushes `record` into radix partition `part_idx` without reallocating or
+    /// copying existing records, leasing a new fixed-size 64 KiB block from
+    /// [`oracle_region_depot`] under `pre_admit` only when the tail block is
+    /// full.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
-    /// rejects partition buffer growth.
+    /// rejects a new partition block.
     #[inline]
     fn push_record_reserved(
         &mut self,
@@ -5950,14 +6076,15 @@ impl CompactFingerprintCollector {
         pre_admit: &mut Option<(&mut FusedReservation, usize)>,
     ) -> DataFusionResult<()> {
         let part = &mut self.partitions[part_idx];
-        if part.len() < part.capacity() {
-            part.push(record);
-        } else {
-            self.grow_partition_reserved(part_idx, pre_admit)?;
-            self.partitions[part_idx].push(record);
+        if let Some(tail) = part.blocks.last_mut()
+            && tail.len() < tail.capacity()
+        {
+            tail.push(record);
+            part.len = part.len.saturating_add(1);
+            self.total_records = self.total_records.saturating_add(1);
+            return Ok(());
         }
-        self.total_records = self.total_records.saturating_add(1);
-        Ok(())
+        self.push_record_new_block_reserved(part_idx, record, pre_admit)
     }
 
     /// Emits one [`CompactHashRecord`] per positive-count dictionary code in
@@ -5981,7 +6108,6 @@ impl CompactFingerprintCollector {
         let live_count = counter.live_code_count();
         if live_count > 0 {
             let dict_slot = self.registry.register(dict_slice.clone());
-            self.pre_size_partitions_for_flush(live_count, &mut pre_admit);
             let cached_hashes = dict_slice.entry_hashes();
             let num_parts = self.partitions.len();
             let part_shift = if num_parts <= 1 {
@@ -6216,16 +6342,16 @@ impl CompactFingerprintCollector {
             self.aggs.get(count_lane_idx),
             Some(DictGroupAggKind::CountStar)
         );
-        let mut cur_allocated = self.allocated_bytes();
+        let Some(acc) = self.fallback_acc.take() else {
+            return Ok(());
+        };
+        let fallback_bytes = acc.allocated_bytes();
         let num_parts = self.partitions.len();
-        let acc = self
-            .fallback_acc
-            .as_ref()
-            .expect("non-empty fallback_acc checked above");
         let fallback_count_lane = match acc.agg_slots.get(count_lane_idx) {
             Some(AggLaneSlot::Count(idx)) => *idx,
             _ => 0,
         };
+        let mut emit_res: DataFusionResult<()> = Ok(());
         for grp_idx in 0..acc.keys.len() {
             let key = acc.keys.keys()[grp_idx];
             let count = acc.count_lanes[fallback_count_lane][grp_idx];
@@ -6242,30 +6368,23 @@ impl CompactFingerprintCollector {
             let hash = acc.keys.hashes()[grp_idx];
             let part_idx = compact_partition_index(hash, num_parts);
             let code = u32::try_from(grp_idx).expect("fallback group index fits in u32");
-            let part = &mut self.partitions[part_idx];
-            if part.len() == part.capacity() {
-                let old_cap = part.capacity();
-                let new_cap = if old_cap == 0 {
-                    256
-                } else {
-                    old_cap.saturating_mul(2)
-                };
-                let grow_bytes = new_cap
-                    .saturating_sub(old_cap)
-                    .saturating_mul(size_of::<CompactHashRecord>());
-                reservation.sync(cur_allocated.saturating_add(grow_bytes))?;
-                part.reserve(new_cap - old_cap);
-                cur_allocated = cur_allocated.saturating_add(grow_bytes);
+            let mut pre_admit = Some((&mut *reservation, fallback_bytes));
+            if let Err(err) = self.push_record_reserved(
+                part_idx,
+                CompactHashRecord {
+                    hash,
+                    count,
+                    dict_slot: COMPACT_FALLBACK_DICT_SLOT,
+                    code,
+                },
+                &mut pre_admit,
+            ) {
+                emit_res = Err(err);
+                break;
             }
-            part.push(CompactHashRecord {
-                hash,
-                count,
-                dict_slot: COMPACT_FALLBACK_DICT_SLOT,
-                code,
-            });
-            self.total_records = self.total_records.saturating_add(1);
         }
-        Ok(())
+        self.fallback_acc = Some(acc);
+        emit_res
     }
 
     /// Consumes this collector into
@@ -6275,7 +6394,7 @@ impl CompactFingerprintCollector {
         self,
     ) -> (
         CompactWorkerRegistry,
-        Vec<Vec<CompactHashRecord>>,
+        Vec<CompactPartitionBlocks>,
         u64,
         bool,
     ) {
@@ -6442,64 +6561,6 @@ impl CompactHashBucketTable {
         }
     }
 
-    /// Pre-sizes [`Self::slots`] for an incoming partition of `total_records`
-    /// records while the table is empty (`self.occupied == 0`), avoiding
-    /// repeated 2x rehashing from 1,024 slots on high-cardinality partitions.
-    ///
-    /// Pre-admits the target allocation on `reservation` BEFORE allocating. If
-    /// `reservation` rejects the full `total_records` estimate on a tight
-    /// memory pool, halves the target down to `self.slots.len().max(1_024)` so
-    /// low-cardinality partitions still succeed via incremental growth.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if reconciling the final
-    /// exact slot capacity against `reservation` fails.
-    fn pre_size_for_records(
-        &mut self,
-        target_cap: usize,
-        reservation: &mut FusedReservation,
-        external_bytes: usize,
-    ) -> DataFusionResult<()> {
-        debug_assert_eq!(self.occupied, 0);
-        debug_assert!(target_cap.is_power_of_two());
-        if target_cap <= self.slots.len() {
-            return Ok(());
-        }
-        let min_cap = self.slots.len().max(1_024);
-        let mut cap = target_cap;
-        loop {
-            let new_bytes = cap.saturating_mul(size_of::<CompactHashBucket>());
-            if reservation
-                .sync_exact(external_bytes.saturating_add(new_bytes))
-                .is_ok()
-            {
-                // Table is empty (`occupied == 0`): drop any smaller retained
-                // buffer and reset `growth_limit = 0` first so peak live heap
-                // never exceeds `new_bytes` and a fallible-alloc failure never
-                // leaves `slots.is_empty()` with a stale non-zero `growth_limit`.
-                self.slots = Vec::new();
-                self.growth_limit = 0;
-                let mut new_slots: Vec<CompactHashBucket> = Vec::new();
-                if new_slots.try_reserve_exact(cap).is_ok() {
-                    new_slots.resize(cap, CompactHashBucket::default());
-                    self.slots = new_slots;
-                    self.growth_limit = cap.saturating_mul(7) / 10;
-                    reservation
-                        .sync_exact(external_bytes.saturating_add(self.allocated_bytes()))?;
-                    return Ok(());
-                }
-                let _ = reservation.sync_exact(external_bytes);
-            }
-            if cap <= min_cap {
-                let _ =
-                    reservation.sync_exact(external_bytes.saturating_add(self.allocated_bytes()));
-                return Ok(());
-            }
-            cap /= 2;
-        }
-    }
-
     /// Grows the open-addressed slot array to `new_cap` (power of two),
     /// pre-admitting both old and new tables on `reservation` before
     /// allocating and shrinking back once the old table is dropped.
@@ -6634,16 +6695,51 @@ impl CompactHashBucketTable {
         if rec.count == 0 {
             return Ok(());
         }
-        if self.occupied >= self.growth_limit {
-            self.grow_for_insert(reservation, external_bytes)?;
+        // Probe first when slots are already allocated so updating an existing
+        // hash at the load-factor threshold never triggers an unnecessary resize.
+        if !self.slots.is_empty() {
+            let slots = self.slots.as_mut_slice();
+            let mask = slots.len() - 1;
+            let mut idx = usize::try_from(rec.hash).unwrap_or(0) & mask;
+            loop {
+                let slot = &mut slots[idx];
+                if slot.total_count == 0 {
+                    if self.occupied < self.growth_limit {
+                        slot.hash = rec.hash;
+                        slot.total_count = rec.count;
+                        slot.first_worker_idx = worker_idx;
+                        slot.first_dict_slot = rec.dict_slot;
+                        slot.first_code = rec.code;
+                        slot.contrib_count = 1;
+                        self.occupied = self.occupied.saturating_add(1);
+                        return Ok(());
+                    }
+                    break;
+                }
+                if slot.hash == rec.hash {
+                    slot.total_count = slot.total_count.saturating_add(rec.count);
+                    if slot.contrib_count == 1
+                        && (slot.first_worker_idx != worker_idx
+                            || slot.first_dict_slot != rec.dict_slot
+                            || slot.first_code != rec.code)
+                    {
+                        slot.contrib_count = 2;
+                    }
+                    return Ok(());
+                }
+                idx = (idx + 1) & mask;
+            }
         }
+        self.grow_for_insert(reservation, external_bytes)?;
         self.insert_no_grow(rec, worker_idx);
         Ok(())
     }
 
     /// Aggregates all [`CompactHashRecord`]s in `part_chunks` into this table,
-    /// pre-sizing the open-addressed slot array from the partition's total
-    /// record count to avoid repeated rehashing on high-cardinality partitions.
+    /// keeping the open-addressed slot array sized strictly to actual occupied
+    /// distinct hashes (rather than total incoming records across repeated
+    /// files) so L2/L3 cache locality, `clear_retain_capacity`, and
+    /// `resolve_exact_top_k` stay compact on high-duplication inputs.
     ///
     /// # Errors
     ///
@@ -6651,41 +6747,22 @@ impl CompactHashBucketTable {
     /// [`DataFusionError::ResourcesExhausted`] if memory admission fails.
     pub(crate) fn ingest_partition(
         &mut self,
-        part_chunks: &[(u32, Vec<CompactHashRecord>)],
+        part_chunks: &[(u32, CompactPartitionBlocks)],
         reservation: &mut FusedReservation,
         external_bytes: usize,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
-        let total_records: usize = part_chunks.iter().map(|(_, records)| records.len()).sum();
-        if total_records == 0 {
-            self.clear_retain_capacity();
-            return Ok(());
-        }
-        let min_slots = total_records.saturating_mul(10).div_ceil(7);
-        let target_cap = min_slots
-            .checked_next_power_of_two()
-            .unwrap_or(1_usize << (usize::BITS - 1))
-            .max(1_024);
-        if target_cap > self.slots.len() {
-            let had_occupied = self.occupied > 0;
-            self.occupied = 0;
-            self.pre_size_for_records(target_cap, reservation, external_bytes)?;
-            // If tight-pool fallback left the smaller retained `self.slots`
-            // intact and it had occupied buckets, zero them before inserting.
-            if had_occupied && self.slots.len() < target_cap && !self.slots.is_empty() {
-                self.slots.fill(CompactHashBucket::default());
-            }
-        } else {
-            self.clear_retain_capacity();
-        }
+        self.clear_retain_capacity();
         let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
-        for &(worker_idx, ref records) in part_chunks {
-            for chunk in records.chunks(poll_chunk) {
-                if cancel.is_some_and(CancellationToken::is_cancelled) {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                for &rec in chunk {
-                    self.insert_or_add(rec, worker_idx, reservation, external_bytes)?;
+        for &(worker_idx, ref part_blocks) in part_chunks {
+            for block in part_blocks.blocks() {
+                for chunk in block.chunks(poll_chunk) {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                    }
+                    for &rec in chunk {
+                        self.insert_or_add(rec, worker_idx, reservation, external_bytes)?;
+                    }
                 }
             }
         }
@@ -6715,7 +6792,7 @@ impl CompactHashBucketTable {
     /// lookup fails.
     pub(crate) fn resolve_exact_top_k(
         &self,
-        part_chunks: &[(u32, Vec<CompactHashRecord>)],
+        part_chunks: &[(u32, CompactPartitionBlocks)],
         workers: &[CompactWorkerRegistry],
         spec: DictTopKSpec,
         cancel: Option<&CancellationToken>,
@@ -6925,61 +7002,20 @@ impl CompactHashBucketTable {
                     let mut scanned = 0_usize;
                     if multi_count == 1 {
                         let slot_vec = &mut multi_contribs[0];
-                        for &(worker_idx, ref records) in part_chunks {
-                            for &rec in records {
-                                if (scanned & RADIX_CANCEL_POLL_MASK) == 0
-                                    && cancel.is_some_and(CancellationToken::is_cancelled)
-                                {
-                                    return Err(DataFusionError::Execution(
-                                        "query cancelled".to_owned(),
-                                    ));
-                                }
-                                scanned = scanned.saturating_add(1);
-                                if rec.hash != single_multi_hash {
-                                    continue;
-                                }
-                                if slot_vec.len() == slot_vec.capacity() {
-                                    let old_cap = slot_vec.capacity();
-                                    let new_cap = if old_cap == 0 {
-                                        4
-                                    } else {
-                                        old_cap.saturating_mul(2)
-                                    };
-                                    let grow_bytes = new_cap
-                                        .saturating_sub(old_cap)
-                                        .saturating_mul(size_of::<(u32, u32, u32, u64)>());
-                                    scratch_res.sync_exact(
-                                        multi_base_bytes
-                                            .saturating_add(contrib_cap_bytes)
-                                            .saturating_add(grow_bytes),
-                                    )?;
-                                    slot_vec.reserve_exact(new_cap - old_cap);
-                                    contrib_cap_bytes =
-                                        contrib_cap_bytes.saturating_add(grow_bytes);
-                                }
-                                slot_vec.push((worker_idx, rec.dict_slot, rec.code, rec.count));
-                            }
-                        }
-                    } else {
-                        for &(worker_idx, ref records) in part_chunks {
-                            for &rec in records {
-                                if (scanned & RADIX_CANCEL_POLL_MASK) == 0
-                                    && cancel.is_some_and(CancellationToken::is_cancelled)
-                                {
-                                    return Err(DataFusionError::Execution(
-                                        "query cancelled".to_owned(),
-                                    ));
-                                }
-                                scanned = scanned.saturating_add(1);
-                                let bit1 = usize::try_from(rec.hash & 255).unwrap_or(0);
-                                let bit2 = usize::try_from((rec.hash >> 16) & 255).unwrap_or(0);
-                                if (bloom[bit1 >> 6] & (1_u64 << (bit1 & 63))) == 0
-                                    || (bloom[bit2 >> 6] & (1_u64 << (bit2 & 63))) == 0
-                                {
-                                    continue;
-                                }
-                                if let Some(&target_idx) = multi_map.get(&rec.hash) {
-                                    let slot_vec = &mut multi_contribs[target_idx];
+                        for &(worker_idx, ref part_blocks) in part_chunks {
+                            for block in part_blocks.blocks() {
+                                for &rec in block {
+                                    if (scanned & RADIX_CANCEL_POLL_MASK) == 0
+                                        && cancel.is_some_and(CancellationToken::is_cancelled)
+                                    {
+                                        return Err(DataFusionError::Execution(
+                                            "query cancelled".to_owned(),
+                                        ));
+                                    }
+                                    scanned = scanned.saturating_add(1);
+                                    if rec.hash != single_multi_hash {
+                                        continue;
+                                    }
                                     if slot_vec.len() == slot_vec.capacity() {
                                         let old_cap = slot_vec.capacity();
                                         let new_cap = if old_cap == 0 {
@@ -7000,6 +7036,56 @@ impl CompactHashBucketTable {
                                             contrib_cap_bytes.saturating_add(grow_bytes);
                                     }
                                     slot_vec.push((worker_idx, rec.dict_slot, rec.code, rec.count));
+                                }
+                            }
+                        }
+                    } else {
+                        for &(worker_idx, ref part_blocks) in part_chunks {
+                            for block in part_blocks.blocks() {
+                                for &rec in block {
+                                    if (scanned & RADIX_CANCEL_POLL_MASK) == 0
+                                        && cancel.is_some_and(CancellationToken::is_cancelled)
+                                    {
+                                        return Err(DataFusionError::Execution(
+                                            "query cancelled".to_owned(),
+                                        ));
+                                    }
+                                    scanned = scanned.saturating_add(1);
+                                    let bit1 = usize::try_from(rec.hash & 255).unwrap_or(0);
+                                    let bit2 = usize::try_from((rec.hash >> 16) & 255).unwrap_or(0);
+                                    if (bloom[bit1 >> 6] & (1_u64 << (bit1 & 63))) == 0
+                                        || (bloom[bit2 >> 6] & (1_u64 << (bit2 & 63))) == 0
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(&target_idx) = multi_map.get(&rec.hash) {
+                                        let slot_vec = &mut multi_contribs[target_idx];
+                                        if slot_vec.len() == slot_vec.capacity() {
+                                            let old_cap = slot_vec.capacity();
+                                            let new_cap = if old_cap == 0 {
+                                                4
+                                            } else {
+                                                old_cap.saturating_mul(2)
+                                            };
+                                            let grow_bytes = new_cap
+                                                .saturating_sub(old_cap)
+                                                .saturating_mul(size_of::<(u32, u32, u32, u64)>());
+                                            scratch_res.sync_exact(
+                                                multi_base_bytes
+                                                    .saturating_add(contrib_cap_bytes)
+                                                    .saturating_add(grow_bytes),
+                                            )?;
+                                            slot_vec.reserve_exact(new_cap - old_cap);
+                                            contrib_cap_bytes =
+                                                contrib_cap_bytes.saturating_add(grow_bytes);
+                                        }
+                                        slot_vec.push((
+                                            worker_idx,
+                                            rec.dict_slot,
+                                            rec.code,
+                                            rec.count,
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -7482,7 +7568,10 @@ mod tests {
     use vortex::array::arrays::VarBinViewArray;
     use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
 
-    use super::{DictGroupAccumulator, DictGroupAggKind, DictTopKSpec, DictValuesSlice};
+    use super::{
+        COMPACT_PARTITION_BLOCK_BYTES, CompactHashRecord, CompactPartitionBlocks,
+        DictGroupAccumulator, DictGroupAggKind, DictTopKSpec, DictValuesSlice,
+    };
     use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
     use crate::oracle::fused::spec::AggregateOutputMode;
 
@@ -9453,13 +9542,13 @@ mod tests {
         let mut table_res = FusedReservation::new("merge", &pool);
         let mut all_winners = Vec::new();
         let mut all_winner_res = Vec::new();
-        for p in 0..num_parts {
+        for (p0, p1) in parts0.into_iter().zip(parts1) {
             let mut chunks = Vec::new();
-            if !parts0[p].is_empty() {
-                chunks.push((0_u32, parts0[p].clone()));
+            if !p0.is_empty() {
+                chunks.push((0_u32, p0));
             }
-            if !parts1[p].is_empty() {
-                chunks.push((1_u32, parts1[p].clone()));
+            if !p1.is_empty() {
+                chunks.push((1_u32, p1));
             }
             if chunks.is_empty() {
                 continue;
@@ -9577,7 +9666,7 @@ mod tests {
         let collided_hash: u64 = 0xDEAD_BEEF_0000_0001;
         let chunks_case1 = vec![(
             0_u32,
-            vec![
+            CompactPartitionBlocks::from(vec![
                 CompactHashRecord {
                     hash: collided_hash,
                     count: 20,
@@ -9614,7 +9703,7 @@ mod tests {
                     dict_slot: slot,
                     code: 3, // collide_aaa (55)
                 },
-            ],
+            ]),
         )];
 
         let mut table = CompactHashBucketTable::new();
@@ -9705,7 +9794,7 @@ mod tests {
             dict_slot: slot,
             code: deep_winner_code,
         });
-        let chunks_case2 = vec![(0_u32, records_case2)];
+        let chunks_case2 = vec![(0_u32, CompactPartitionBlocks::from(records_case2))];
         table
             .ingest_partition(&chunks_case2, &mut table_res, 0, None)
             .expect("ingest case2");
@@ -9877,12 +9966,12 @@ mod tests {
         let mut table_res = FusedReservation::new("table", &ingest_pool);
         let chunks = vec![(
             0_u32,
-            vec![CompactHashRecord {
+            CompactPartitionBlocks::from(vec![CompactHashRecord {
                 hash: 0x1234_5678,
                 count: 5,
                 dict_slot: slot,
                 code: 0,
-            }],
+            }]),
         )];
         table
             .ingest_partition(&chunks, &mut table_res, 0, None)
@@ -9974,7 +10063,7 @@ mod tests {
         // `part_chunks` to `resolve_exact_top_k` proves ZERO record rescan!
         let single_chunks = vec![(
             0_u32,
-            vec![
+            CompactPartitionBlocks::from(vec![
                 CompactHashRecord {
                     hash: 0x1001,
                     count: 60,
@@ -9999,7 +10088,7 @@ mod tests {
                     dict_slot: slot0,
                     code: 2, // single_tie_z (50)
                 },
-            ],
+            ]),
         )];
 
         let mut table = CompactHashBucketTable::new();
@@ -10065,7 +10154,7 @@ mod tests {
         let one_multi_chunks = vec![
             (
                 0_u32,
-                vec![
+                CompactPartitionBlocks::from(vec![
                     CompactHashRecord {
                         hash: 0x2001,
                         count: 100,
@@ -10084,16 +10173,16 @@ mod tests {
                         dict_slot: slot0,
                         code: 1, // single_tie_a (50, single-source)
                     },
-                ],
+                ]),
             ),
             (
                 1_u32,
-                vec![CompactHashRecord {
+                CompactPartitionBlocks::from(vec![CompactHashRecord {
                     hash: 0x2002,
                     count: 45,
                     dict_slot: slot1,
                     code: 0, // shared_url (+45 = 90, multi-slice)
-                }],
+                }]),
             ),
         ];
         table
@@ -10132,7 +10221,7 @@ mod tests {
         let mixed_chunks = vec![
             (
                 0_u32,
-                vec![
+                CompactPartitionBlocks::from(vec![
                     CompactHashRecord {
                         hash: 0x3001,
                         count: 100,
@@ -10163,16 +10252,16 @@ mod tests {
                         dict_slot: slot0,
                         code: 1, // single_tie_a (50)
                     },
-                ],
+                ]),
             ),
             (
                 1_u32,
-                vec![CompactHashRecord {
+                CompactPartitionBlocks::from(vec![CompactHashRecord {
                     hash: 0x3002,
                     count: 45,
                     dict_slot: slot1,
                     code: 0, // shared_url (+45 = 90)
-                }],
+                }]),
             ),
         ];
         table
@@ -10290,16 +10379,20 @@ mod tests {
         let (_reg, parts, null_cnt, has_null) = collector.into_parts();
         assert_eq!(null_cnt, 0);
         assert!(!has_null);
-        let total: usize = parts.iter().map(Vec::len).sum();
+        let total: usize = parts.iter().map(CompactPartitionBlocks::len).sum();
         assert_eq!(total, dict_len);
-        // Every partition should have been pre-sized above the default 256 cap.
-        let expected_min_cap = (dict_len / num_parts) + (dict_len / num_parts) / 8;
+        // Every non-empty partition is backed by fixed-size 64 KiB depot blocks.
         for part in &parts {
-            assert!(
-                part.capacity() >= expected_min_cap,
-                "expected pre-sized capacity >= {expected_min_cap}, got {}",
-                part.capacity()
-            );
+            assert!(!part.blocks().is_empty());
+            for block in part.blocks() {
+                assert_eq!(
+                    block
+                        .capacity()
+                        .saturating_mul(size_of::<CompactHashRecord>()),
+                    COMPACT_PARTITION_BLOCK_BYTES,
+                    "expected fixed 64 KiB depot block capacity"
+                );
+            }
         }
 
         drop(parts);
@@ -10308,9 +10401,9 @@ mod tests {
     }
 
     /// Verifies that multi-slice flushes into [`CompactFingerprintCollector`]
-    /// keep every partition on power-of-two capacities, never speculatively
-    /// double partitions before they fill, pre-admit exact growth on
-    /// `FusedReservation`, and settle `pool.reserved()` back to `0` on drop.
+    /// store records in fixed-size 64 KiB depot-backed blocks with zero
+    /// geometric doubling, pre-admit exact growth on `FusedReservation`, and
+    /// settle `pool.reserved()` back to `0` on drop.
     #[test]
     fn compact_collector_multi_slice_flush_avoids_speculative_doubling_and_preserves_memory_accounting()
      {
@@ -10378,20 +10471,19 @@ mod tests {
         let (_reg, parts, null_cnt, has_null) = collector.into_parts();
         assert_eq!(null_cnt, 0);
         assert!(!has_null);
-        let total: usize = parts.iter().map(Vec::len).sum();
+        let total: usize = parts.iter().map(CompactPartitionBlocks::len).sum();
         assert_eq!(total, dict_len * num_slices);
         for part in &parts {
-            assert!(
-                part.capacity().is_power_of_two(),
-                "expected power-of-two capacity, got {}",
-                part.capacity()
-            );
-            assert!(
-                part.capacity() <= part.len().next_power_of_two().max(512),
-                "partition speculatively over-allocated: len={}, cap={}",
-                part.len(),
-                part.capacity()
-            );
+            assert!(!part.blocks().is_empty());
+            for block in part.blocks() {
+                assert_eq!(
+                    block
+                        .capacity()
+                        .saturating_mul(size_of::<CompactHashRecord>()),
+                    COMPACT_PARTITION_BLOCK_BYTES,
+                    "every block must stay at the fixed 64 KiB depot class with zero geometric doubling"
+                );
+            }
         }
 
         drop(parts);
@@ -10399,19 +10491,20 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
     }
 
-    /// Verifies insertion-maintained Top-K candidate tracking in
-    /// Verifies partition pre-sizing in [`CompactHashBucketTable::ingest_partition`]:
-    /// - high-cardinality partitions (2,500 distinct keys) pre-size directly to
-    ///   4,096 slots with ZERO intermediate `grow_to` rehashes,
-    /// - reusing the table across partitions (`big -> small -> bigger`) retains
-    ///   capacity without stale buckets and keeps `FusedReservation` exact,
-    /// - tight `MemoryPool` gracefully falls back to a smaller slot array when
-    ///   the full `total_records` estimate exceeds pool headroom, and settles
-    ///   to `pool.reserved() == 0` on both success and OOM.
+    /// Verifies demand-driven growth in [`CompactHashBucketTable::ingest_partition`]:
+    /// - high-cardinality partitions (2,500 distinct keys) grow strictly by
+    ///   occupied distinct hashes to 4,096 slots,
+    /// - reusing the table across partitions (`big -> small`) retains capacity
+    ///   with zero additional grows and clears stale buckets cleanly,
+    /// - tight `MemoryPool` (48 KiB) succeeds on a low-cardinality 2,500-record
+    ///   partition (4 distinct hashes) at 1,024 slots (32 KiB) without
+    ///   over-allocating for duplicate records, and settles to
+    ///   `pool.reserved() == 0` on both success and OOM.
     #[test]
     fn compact_hash_bucket_table_presizing_avoids_rehashes_and_handles_tight_pool() {
         use super::{
-            CompactHashBucketTable, CompactHashRecord, CompactWorkerRegistry, DictRegistry,
+            CompactHashBucketTable, CompactHashRecord, CompactPartitionBlocks,
+            CompactWorkerRegistry, DictRegistry,
         };
         use crate::oracle::fused::memory::FusedReservation;
         use datafusion::error::DataFusionError;
@@ -10445,17 +10538,17 @@ mod tests {
                 code: i,
             });
         }
-        let big_chunks = vec![(0_u32, records)];
+        let big_chunks = vec![(0_u32, CompactPartitionBlocks::from(records))];
 
         let mut table = CompactHashBucketTable::new();
         let mut res = FusedReservation::new("presize_big", &pool);
         table
             .ingest_partition(&big_chunks, &mut res, 0, None)
             .expect("ingest big");
-        assert_eq!(table.grow_count, 0, "pre-sizing must avoid all rehashes");
         assert_eq!(table.slots.len(), 4_096);
         assert_eq!(table.occupied, n_keys);
         assert_eq!(res.reserved(), table.allocated_bytes());
+        let grows_after_big = table.grow_count;
 
         let (winners, winners_res) = table
             .resolve_exact_top_k(
@@ -10479,7 +10572,7 @@ mod tests {
         // Reuse on a tiny 2-key partition retains capacity and clears stale buckets.
         let small_chunks = vec![(
             0_u32,
-            vec![
+            CompactPartitionBlocks::from(vec![
                 CompactHashRecord {
                     hash: 0x1111,
                     count: 7,
@@ -10492,12 +10585,12 @@ mod tests {
                     dict_slot: slot,
                     code: 1,
                 },
-            ],
+            ]),
         )];
         table
             .ingest_partition(&small_chunks, &mut res, 0, None)
             .expect("ingest small");
-        assert_eq!(table.grow_count, 0);
+        assert_eq!(table.grow_count, grows_after_big);
         assert_eq!(table.occupied, 2);
         let (small_w, small_w_res) = table
             .resolve_exact_top_k(
@@ -10528,20 +10621,22 @@ mod tests {
         let tight_ok_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(48 * 1024));
         let low_card_chunks = vec![(
             0_u32,
-            (0..2_500_u32)
-                .map(|i| CompactHashRecord {
-                    hash: 0xCC00 + u64::from(i % 4),
-                    count: 1,
-                    dict_slot: slot,
-                    code: i % 4,
-                })
-                .collect::<Vec<_>>(),
+            CompactPartitionBlocks::from(
+                (0..2_500_u32)
+                    .map(|i| CompactHashRecord {
+                        hash: 0xCC00 + u64::from(i % 4),
+                        count: 1,
+                        dict_slot: slot,
+                        code: i % 4,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
         )];
         let mut tight_ok_table = CompactHashBucketTable::new();
         let mut tight_ok_res = FusedReservation::new("tight_ok", &tight_ok_pool);
         tight_ok_table
             .ingest_partition(&low_card_chunks, &mut tight_ok_res, 0, None)
-            .expect("low-cardinality partition must succeed under 48 KiB pool via halving");
+            .expect("low-cardinality partition must succeed under 48 KiB pool");
         assert_eq!(tight_ok_table.occupied, 4);
         assert_eq!(tight_ok_table.slots.len(), 1_024);
         drop(tight_ok_table);
@@ -10563,6 +10658,248 @@ mod tests {
         drop(tiny_res);
         assert_eq!(tiny_pool.reserved(), 0);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies that:
+    /// 1. High-duplication input across multiple partitions (many repeated
+    ///    records across slices pointing at few distinct hashes) does NOT
+    ///    over-allocate [`CompactHashBucketTable`] slots based on total record
+    ///    count (stays at 1,024 slots instead of scaling with total records).
+    /// 2. [`CompactFingerprintCollector`] chains fixed-size 64 KiB
+    ///    [`oracle_region_depot`]-backed blocks with zero geometric reallocation
+    ///    (first block's heap buffer address stays stable as additional blocks
+    ///    are chained), parks blocks back to the depot on drop, and reuses those
+    ///    parked blocks on a second run (`pool.reserved() == 0` on both success
+    ///    and tight-pool OOM).
+    #[test]
+    fn compact_collector_block_backed_depot_reuse_and_no_oversized_presize() {
+        use super::{
+            COMPACT_PARTITION_BLOCK_BYTES, CompactFingerprintCollector, CompactHashBucketTable,
+            CompactHashRecord, CompactPartitionBlocks,
+        };
+        use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+        use crate::oracle::fused::memory::FusedReservation;
+        use crate::oracle::memory::oracle_region_depot;
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let aggs = vec![DictGroupAggKind::CountStar];
+
+        // Part 1: High-duplication input across 4 partitions (18 repeated
+        // slices x 32 distinct strings = 576 records per slice? Make 20,000
+        // records pointing at 32 distinct hashes across 4 partitions = ~5,000
+        // records / ~8 distinct hashes per partition). Without pre_size_for_records,
+        // CompactHashBucketTable must stay at 1,024 slots instead of 8,192+.
+        let distinct_keys = 32_usize;
+        let slices_count = 1_000_usize; // 1,000 * 32 = 32,000 total records
+        let strings: Vec<String> = (0..distinct_keys)
+            .map(|i| format!("https://example.test/dup/{i:03}"))
+            .collect();
+        let refs: Vec<Option<&str>> = strings.iter().map(|s| Some(s.as_str())).collect();
+        let vbv = VarBinViewArray::from_iter_nullable_str(refs);
+        let validity = vbv
+            .validity()
+            .and_then(|v| v.execute_mask(vbv.len(), &mut ctx))
+            .expect("mask");
+        let base_slice = DictValuesSlice::VarBinView {
+            values: vbv,
+            validity,
+        };
+        let mut dup_counter = SliceCodeCounter::default();
+        dup_counter.prepare_for_dict(distinct_keys);
+        let dup_codes: Vec<u32> = (0..u32::try_from(distinct_keys).expect("fits u32")).collect();
+        dup_counter
+            .consume_tile(PrimitiveTile {
+                values: &dup_codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("consume dup codes");
+
+        let mut dup_collector = CompactFingerprintCollector::new(&aggs, 4);
+        let mut dup_res = FusedReservation::new("dup_collector", &pool);
+        for _ in 0..slices_count {
+            dup_collector
+                .consume_live_codes_with_reservation(
+                    base_slice.clone(),
+                    &dup_counter,
+                    None,
+                    Some((&mut dup_res, 0)),
+                )
+                .expect("flush dup slice");
+        }
+        let (dup_reg, dup_parts, _, _) = dup_collector.into_parts();
+        let total_dup_records: usize = dup_parts.iter().map(CompactPartitionBlocks::len).sum();
+        assert_eq!(total_dup_records, distinct_keys * slices_count);
+
+        let mut table = CompactHashBucketTable::new();
+        let mut table_res = FusedReservation::new("dup_table", &pool);
+        let dup_workers = vec![dup_reg];
+        let mut total_occupied = 0_usize;
+        for part in dup_parts {
+            if part.is_empty() {
+                continue;
+            }
+            let part_len = part.len();
+            assert!(
+                part_len > 2_000,
+                "expected high-duplication partition with > 2,000 records, got {part_len}"
+            );
+            let chunks = vec![(0_u32, part)];
+            table
+                .ingest_partition(&chunks, &mut table_res, 0, None)
+                .expect("ingest high-duplication partition");
+            assert_eq!(
+                table.slots.len(),
+                1_024,
+                "table must NOT over-allocate slots from total record count ({part_len})"
+            );
+            total_occupied += table.occupied;
+            let (winners, w_res) = table
+                .resolve_exact_top_k(
+                    &chunks,
+                    &dup_workers,
+                    DictTopKSpec {
+                        limit: 4,
+                        count_agg_idx: 0,
+                        key_tie_break: Some((false, false)),
+                    },
+                    None,
+                    &pool,
+                )
+                .expect("resolve dup partition");
+            assert!(!winners.is_empty());
+            for w in &winners {
+                assert_eq!(w.count, u64::try_from(slices_count).expect("fits u64"));
+            }
+            drop(winners);
+            drop(w_res);
+            drop(chunks);
+        }
+        assert_eq!(total_occupied, distinct_keys);
+        drop(table);
+        drop(table_res);
+        drop(dup_workers);
+        drop(dup_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // Part 2: Verify block chaining with ZERO geometric reallocation and
+        // depot block reuse across two consecutive runs.
+        // 1 partition with 6,000 records => ceil(6,000 / 2,731) = 3 blocks of 64 KiB.
+        let dict_len = 6_000_usize;
+        let big_strings: Vec<String> = (0..dict_len)
+            .map(|i| format!("https://example.test/chain/{i:05}"))
+            .collect();
+        let big_refs: Vec<Option<&str>> = big_strings.iter().map(|s| Some(s.as_str())).collect();
+        let big_vbv = VarBinViewArray::from_iter_nullable_str(big_refs);
+        let big_val = big_vbv
+            .validity()
+            .and_then(|v| v.execute_mask(big_vbv.len(), &mut ctx))
+            .expect("mask");
+        let big_slice = DictValuesSlice::VarBinView {
+            values: big_vbv,
+            validity: big_val,
+        };
+        let mut big_counter = SliceCodeCounter::default();
+        big_counter.prepare_for_dict(dict_len);
+        let big_codes: Vec<u32> = (0..u32::try_from(dict_len).expect("fits u32")).collect();
+        big_counter
+            .consume_tile(PrimitiveTile {
+                values: &big_codes,
+                validity: TileValidity::AllValid,
+            })
+            .expect("consume big codes");
+
+        // Run 1: chain 3 fixed-size 64 KiB blocks, verify zero reallocation on
+        // block 0 when additional blocks are appended, then drop to park blocks.
+        let mut run1 = CompactFingerprintCollector::new(&aggs, 1);
+        let mut run1_res = FusedReservation::new("depot_run1", &pool);
+        run1.consume_live_codes_with_reservation(
+            big_slice.clone(),
+            &big_counter,
+            None,
+            Some((&mut run1_res, 0)),
+        )
+        .expect("run 1 flush");
+        assert_eq!(run1.partitions[0].blocks().len(), 3);
+        let first_block_ptr = run1.partitions[0].blocks()[0].as_ptr();
+        // Flush a second slice into the same collector and confirm block 0 was
+        // NEVER reallocated or moved.
+        run1.consume_live_codes_with_reservation(
+            big_slice.clone(),
+            &big_counter,
+            None,
+            Some((&mut run1_res, 0)),
+        )
+        .expect("run 1 second flush");
+        assert_eq!(
+            run1.partitions[0].blocks()[0].as_ptr(),
+            first_block_ptr,
+            "first block must never reallocate when chaining additional blocks"
+        );
+        let run1_blocks = run1.partitions[0].blocks().len();
+        assert!(run1_blocks >= 5);
+        for block in run1.partitions[0].blocks() {
+            assert_eq!(
+                block
+                    .capacity()
+                    .saturating_mul(size_of::<CompactHashRecord>()),
+                COMPACT_PARTITION_BLOCK_BYTES
+            );
+        }
+        let (_reg1, parts1, _, _) = run1.into_parts();
+        drop(parts1); // parks all blocks back into oracle_region_depot()
+        drop(run1_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // Run 2: acquiring 3 blocks must hit oracle_region_depot() parked blocks.
+        let depot = oracle_region_depot();
+        let takes_before = depot.takes();
+        let mut run2 = CompactFingerprintCollector::new(&aggs, 1);
+        let mut run2_res = FusedReservation::new("depot_run2", &pool);
+        run2.consume_live_codes_with_reservation(
+            big_slice.clone(),
+            &big_counter,
+            None,
+            Some((&mut run2_res, 0)),
+        )
+        .expect("run 2 flush");
+        let takes_after = depot.takes();
+        assert!(
+            takes_after.saturating_sub(takes_before) >= 3,
+            "expected >= 3 depot reuse hits on second run, got {} (before={takes_before}, after={takes_after})",
+            takes_after.saturating_sub(takes_before)
+        );
+        let (_reg2, parts2, _, _) = run2.into_parts();
+        drop(parts2);
+        drop(run2_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // Part 3: Tight-pool OOM rejects BEFORE leasing a second 64 KiB block
+        // and settles `tight_pool.reserved() == 0`.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(
+            COMPACT_PARTITION_BLOCK_BYTES + 16 * 1024,
+        ));
+        let mut oom_collector = CompactFingerprintCollector::new(&aggs, 1);
+        let mut oom_res = FusedReservation::new("depot_oom", &tight_pool);
+        let err = oom_collector
+            .consume_live_codes_with_reservation(
+                big_slice,
+                &big_counter,
+                None,
+                Some((&mut oom_res, 0)),
+            )
+            .expect_err("tight pool allowing only 1 block must reject 3-block flush");
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got: {err}"
+        );
+        drop(oom_collector);
+        drop(oom_res);
+        assert_eq!(tight_pool.reserved(), 0);
     }
 
     /// Verifies native zero-copy `REGEXP_REPLACE(referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')`

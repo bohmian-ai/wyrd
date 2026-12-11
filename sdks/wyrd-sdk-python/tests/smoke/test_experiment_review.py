@@ -14,7 +14,9 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -26,7 +28,11 @@ from ._experiment_fixtures import (
     EXPERIMENT_LIVE_MODEL,
     LATEST_TRIAL,
     REQUIRED_REVIEW_TOOLS,
+    REVIEW_PROMPT_SHA256,
     WORK_PLOT_DESTINATION,
+    _ReviewGatewayCallRow,
+    build_benchmark_scorecard,
+    format_benchmark_scorecard,
     parse_png_dimensions,
     resolve_experiment_review_config,
     run_experiment_review_journey,
@@ -192,3 +198,86 @@ def test_mise_smoke_tasks_isolate_paid_lanes_from_default_and_broad_suites() -> 
         for paid in paid_tasks:
             assert paid not in deps, f"{aggregate} must not depend on {paid}"
             assert paid not in run_cmd, f"{aggregate} must not invoke {paid}"
+
+
+def test_benchmark_scorecard_tracks_per_turn_bloat_and_latency_split() -> None:
+    """Benchmark scorecard records prompt hash, per-turn token deltas, call categories, and latency split."""
+    t0 = datetime(2026, 12, 11, 12, 0, 0, tzinfo=UTC)
+    rows = [
+        _ReviewGatewayCallRow(
+            started_at=t0,
+            terminal_at=t0 + timedelta(seconds=1.2),
+            usage=[
+                {"dimension": "input_tokens", "quantity": 1000},
+                {"dimension": "output_tokens", "quantity": 40},
+            ],
+            request_payload={"input": [{"role": "user", "content": "review"}]},
+            response_payload={
+                "output": [
+                    {
+                        "type": "function_call",
+                        "name": "wyrd_search_tools",
+                        "arguments": "{}",
+                    }
+                ]
+            },
+        ),
+        _ReviewGatewayCallRow(
+            started_at=t0 + timedelta(seconds=1.5),
+            terminal_at=t0 + timedelta(seconds=3.0),
+            usage=[
+                {"dimension": "input_tokens", "quantity": 2600},
+                {"dimension": "output_tokens", "quantity": 90},
+            ],
+            request_payload={"input": []},
+            response_payload={
+                "output": [
+                    {
+                        "type": "function_call",
+                        "name": "wyrd_tool",
+                        "arguments": json.dumps({"tool": "code.run", "arguments": {"source": "1"}}),
+                    }
+                ]
+            },
+        ),
+        _ReviewGatewayCallRow(
+            started_at=t0 + timedelta(seconds=4.0),
+            terminal_at=t0 + timedelta(seconds=5.5),
+            usage=[
+                {"dimension": "input_tokens", "quantity": 4100},
+                {"dimension": "output_tokens", "quantity": 60},
+            ],
+            request_payload={
+                "input": [
+                    {
+                        "type": "function_call_output",
+                        "output": [
+                            {"type": "input_image", "image_url": "data:image/png;base64,AA"}
+                        ],
+                    }
+                ]
+            },
+            response_payload={"output": [{"type": "message", "content": []}]},
+        ),
+    ]
+    usage, scorecard = build_benchmark_scorecard(
+        rows,
+        model=EXPERIMENT_LIVE_MODEL,
+        elapsed_seconds=6.0,
+        outcome="pass",
+    )
+    assert usage.requests == 3
+    assert usage.input_tokens == 7700
+    assert scorecard.prompt_sha256 == REVIEW_PROMPT_SHA256
+    assert scorecard.initial_input_tokens == 1000
+    assert scorecard.peak_input_tokens == 4100
+    assert scorecard.discovery_input_delta == 1600
+    assert scorecard.image_turn_input_delta == 1500
+    assert scorecard.llm_seconds == 4.2
+    assert scorecard.tool_and_overhead_seconds == 1.8
+    assert scorecard.call_counts == {"search": 1, "describe": 0, "code_run": 1, "direct_tool": 0}
+    rendered = format_benchmark_scorecard(scorecard)
+    parsed = json.loads(rendered.splitlines()[-1])
+    assert parsed["event"] == "experiment_review_scorecard"
+    assert parsed["prompt_sha256"] == REVIEW_PROMPT_SHA256
+    assert [t["delta_input_tokens"] for t in parsed["per_turn"]] == [0, 1600, 1500]

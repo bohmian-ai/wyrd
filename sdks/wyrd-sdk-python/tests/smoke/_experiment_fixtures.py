@@ -26,9 +26,10 @@ import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict
 from wyrd import WyrdError
@@ -36,7 +37,7 @@ from wyrd.bifrost import Bifrost
 from wyrd.cards import CardRef
 from wyrd.client import WyrdClient
 from wyrd.experiment import get_run, list_artifacts, search_runs, start_run
-from wyrd.gateway_admin import Gateway, ProviderDeployment
+from wyrd.gateway_admin import Gateway, GatewayCapturePolicyWrite, ProviderDeployment
 from wyrd.prompt import Prompt, ResponseFormat
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer, cli
@@ -943,57 +944,50 @@ def _deploy_openai_for_review(admin: WyrdClient, config: ExperimentReviewConfig)
     Gateway(admin).put_deployment(deployment)
 
 
+# Pinned minimal outcome-only prompt (held constant across plumbing optimizations).
+# States ONLY what must be verified and returned — no hand-holding of tool batching
+# or code-mode mechanics, so turns/tokens measure Wyrd's own tool/execution plumbing.
+REVIEW_INSTRUCTIONS = (
+    "You are an experiment review verifier. Inspect the latest finished Run of the named "
+    "Experiment, locate its plot PNG and CSV table outputs, download at least one original "
+    "file into /work and open that /work path, and inspect both the plot image and CSV table. "
+    "Return a passing Verdict whose data holds: selected_run_id, plot_max_category (largest bar "
+    "label from the plot), plot_max_value (its integer value from the plot), table_selected_count "
+    f"(integer count for segment '{TABLE_TARGET_SEGMENT}' from the table), table_total (integer "
+    "sum of all count values in the table), plot_artifact_uid, plot_artifact_version, "
+    "table_artifact_uid, table_artifact_version. Cite the exact opened evidence references for "
+    "both the plot and the table."
+)
+REVIEW_USER_TEMPLATE = (
+    "Review the latest finished Run for Experiment: ${experiment_name}\n"
+    f"Inspect {PLOT_LOGICAL_PATH} (report which category bar is largest and its integer value) "
+    f"and {TABLE_LOGICAL_PATH} (report the count for segment '{TABLE_TARGET_SEGMENT}' "
+    "and the total count across all segments)."
+)
+REVIEW_REASONING_EFFORT = "low"
+REVIEW_PROMPT_SHA256 = hashlib.sha256(
+    f"{REVIEW_INSTRUCTIONS}\n---\n{REVIEW_USER_TEMPLATE}".encode()
+).hexdigest()[:16]
+"""Short SHA-256 of the pinned review prompt so benchmark runs verify prompt constancy."""
+
+
 def _build_review_service(model_name: str) -> Service:
     """Author the single-Agent Experiment review Service and Verifier."""
-    instructions = (
-        "You are an experiment review verifier. "
-        "Use the hosted tool discovery controls (wyrd_search_tools, wyrd_describe_tool, wyrd_tool) "
-        "to inspect the latest finished Run of the named Experiment. "
-        "Steps: "
-        "1) Call wyrd_search_tools once, then batch wyrd_describe_tool calls in parallel for "
-        "code.run, experiments.search_runs, experiments.list_artifacts, cards.list, "
-        "artifacts.list_files, artifacts.download, and artifacts.open. "
-        "2) Use ONE code.run Python script with `await call_tool(name, arguments)` to chain all "
-        "JSON tool calls in a single turn: call experiments.search_runs(experiment=..., "
-        "statuses=['finished']) to pick the latest finished Run, call experiments.list_artifacts "
-        "and cards.list(kind='Artifact') to match each output's storage_path to its exact Artifact "
-        "CardRef (kind, name, version, uid), call artifacts.list_files on both Artifacts, call "
-        "artifacts.download to download the plot PNG into /work/plot.png, call artifacts.open on "
-        "the CSV table with selection={'table': {'limit': 50}} to compute the count for segment "
-        f"'{TABLE_TARGET_SEGMENT}' and the total count across all segments, and print a compact "
-        "JSON summary containing selected_run_id, plot_artifact_uid, plot_artifact_version, "
-        "table_artifact_uid, table_artifact_version, downloaded plot workspace path, table values, "
-        "and the CSV reference returned by artifacts.open. "
-        "3) Call artifacts.open DIRECTLY via wyrd_tool (not inside code.run) on the returned "
-        "/work/plot.png workspace path with selection={'image': {}} so the plot image pixels are "
-        "delivered to your vision input. "
-        "4) Return a passing Verdict whose data holds: selected_run_id, plot_max_category (largest "
-        "bar label from the plot), plot_max_value (its integer value from the plot), "
-        f"table_selected_count (integer count for segment '{TABLE_TARGET_SEGMENT}' from the table), "
-        "table_total (integer sum of all count values in the table), plot_artifact_uid, "
-        "plot_artifact_version, table_artifact_uid, table_artifact_version. "
-        "Cite the exact references returned by artifacts.open for both the plot and table."
-    )
     reviewer = Agent(
         "experiment-reviewer",
         prompt=Prompt.openai_responses(
             model_name,
-            instructions=instructions,
-            messages=(
-                "Review the latest finished Run for Experiment: ${experiment_name}\n"
-                f"Inspect {PLOT_LOGICAL_PATH} (report which category bar is largest and its integer value) "
-                f"and {TABLE_LOGICAL_PATH} (report the count for segment '{TABLE_TARGET_SEGMENT}' "
-                "and the total count across all segments)."
-            ),
+            instructions=REVIEW_INSTRUCTIONS,
+            messages=REVIEW_USER_TEMPLATE,
             response_format=ResponseFormat.verdict(ExperimentReviewReport),
             model_settings={
                 "max_output_tokens": 1024,
-                "reasoning": {"effort": "low"},
+                "reasoning": {"effort": REVIEW_REASONING_EFFORT},
             },
         ),
         tool_names=list(REQUIRED_REVIEW_TOOLS),
         execution_route=ExecutionRoute.wyrd_gateway(deployment="openai"),
-        run_config=AgentRunConfig(max_iterations=12, timeout_ms=120_000),
+        run_config=AgentRunConfig(max_iterations=20, timeout_ms=120_000),
     )
     verifier = Verifier(
         "experiment-review",
@@ -1010,6 +1004,56 @@ def _build_review_service(model_name: str) -> Service:
     return Service("experiment-review-service").verified_by([verifier])
 
 
+class _ReviewGatewayCallRow(BaseModel):
+    """Typed ``bifrost.gateway.calls`` row decoding Variant request/response payloads."""
+
+    model_config = ConfigDict(extra="allow")
+
+    started_at: datetime | None = None
+    terminal_at: datetime | None = None
+    usage: list[dict[str, Any]] | None = None
+    request_payload: Any = None
+    response_payload: Any = None
+
+
+@dataclass(frozen=True)
+class TurnTelemetry:
+    """Per-turn token growth, latency, and tool activity for context-bloat benchmarking."""
+
+    turn: int
+    input_tokens: int
+    delta_input_tokens: int
+    output_tokens: int
+    reasoning_tokens: int
+    llm_seconds: float
+    calls: tuple[str, ...]
+    has_image_input: bool
+
+
+@dataclass(frozen=True)
+class ExperimentReviewScorecard:
+    """Constant-prompt benchmark scorecard for Experiment review plumbing optimization."""
+
+    model: str
+    reasoning_effort: str
+    prompt_sha256: str
+    outcome: Literal["pass", "fail"]
+    turns: int
+    input_tokens: int
+    output_tokens: int
+    reasoning_tokens: int
+    initial_input_tokens: int
+    peak_input_tokens: int
+    discovery_input_delta: int
+    execution_input_delta: int
+    image_turn_input_delta: int
+    elapsed_seconds: float
+    llm_seconds: float
+    tool_and_overhead_seconds: float
+    call_counts: dict[str, int]
+    per_turn: tuple[TurnTelemetry, ...]
+
+
 @dataclass(frozen=True)
 class ExperimentReviewUsage:
     """Aggregate gateway usage and elapsed time measured for one review execution."""
@@ -1023,7 +1067,7 @@ class ExperimentReviewUsage:
 
 @dataclass(frozen=True)
 class ExperimentReviewOutcome:
-    """Artifacts, execution result, usage, and optional mock recorder from a completed journey."""
+    """Artifacts, execution result, usage, scorecard, and optional mock recorder."""
 
     older_run_id: str
     latest_run_id: str
@@ -1033,42 +1077,254 @@ class ExperimentReviewOutcome:
     report: ExperimentReviewReport
     usage: ExperimentReviewUsage
     recorder: ExperimentMockRecorder | None
+    scorecard: ExperimentReviewScorecard | None = None
 
 
-def _measure_gateway_usage(
-    admin: WyrdClient,
-    subject_run_id: str,
-    elapsed_seconds: float,
-) -> ExperimentReviewUsage:
-    """Query ``bifrost.gateway.calls`` for aggregate requests and token usage."""
-    rows = (
-        Bifrost(client=admin)
-        .sql(
-            "SELECT usage FROM bifrost.gateway.calls WHERE run_id = $1 ORDER BY started_at",
-            [subject_run_id],
+@contextmanager
+def _review_payload_capture(admin: WyrdClient) -> Generator[None]:
+    """Enable gateway request+response payload capture for one run and restore on exit."""
+    gateway = Gateway(admin)
+    previous = gateway.capture_policy()
+    restore: GatewayCapturePolicyWrite = {
+        "mode": previous["mode"],
+        "payload_fields": list(previous.get("payload_fields", [])),
+    }
+    gateway.put_capture_policy({"mode": "payload", "payload_fields": ["request", "response"]})
+    try:
+        yield
+    finally:
+        gateway.put_capture_policy(restore)
+
+
+def _extract_response_calls(response_payload: Any) -> tuple[str, ...]:
+    """Extract compact tool call labels from a Responses API ``response_payload``."""
+    if not isinstance(response_payload, Mapping):
+        return ()
+    labels: list[str] = []
+    for item in response_payload.get("output") or []:
+        if not isinstance(item, Mapping) or item.get("type") != "function_call":
+            continue
+        name = str(item.get("name") or "")
+        raw_args = item.get("arguments")
+        args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args else {}
+        if name == "wyrd_describe_tool" and isinstance(args, Mapping) and args.get("tool"):
+            labels.append(f"wyrd_describe_tool({args['tool']})")
+        elif name == "wyrd_tool" and isinstance(args, Mapping) and args.get("tool"):
+            labels.append(f"wyrd_tool({args['tool']})")
+        elif name:
+            labels.append(name)
+    return tuple(labels) if labels else ("final_verdict",)
+
+
+def _request_has_image_input(request_payload: Any) -> bool:
+    """Return True when a Responses ``request_payload`` carries an ``input_image`` block."""
+    if not isinstance(request_payload, Mapping):
+        return False
+    for item in request_payload.get("input") or []:
+        if not isinstance(item, Mapping):
+            continue
+        content = (
+            item.get("content")
+            if item.get("type") != "function_call_output"
+            else item.get("output")
         )
-        .to_arrow()
-        .to_pylist()
-    )
-    input_tokens = 0
-    output_tokens = 0
-    reasoning_tokens = 0
-    for row in rows:
-        for entry in row.get("usage") or []:
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, Mapping) and part.get("type") == "input_image":
+                    return True
+    return False
+
+
+def build_benchmark_scorecard(
+    rows: Sequence[_ReviewGatewayCallRow],
+    *,
+    model: str,
+    elapsed_seconds: float,
+    outcome: Literal["pass", "fail"],
+    prompt_sha256: str = REVIEW_PROMPT_SHA256,
+    reasoning_effort: str = REVIEW_REASONING_EFFORT,
+) -> tuple[ExperimentReviewUsage, ExperimentReviewScorecard]:
+    """Compute aggregate usage and per-turn context-bloat/latency scorecard from gateway calls."""
+    per_turn: list[TurnTelemetry] = []
+    total_in = 0
+    total_out = 0
+    total_reasoning = 0
+    total_llm_seconds = 0.0
+    prev_in: int | None = None
+    discovery_delta = 0
+    execution_delta = 0
+    image_delta = 0
+    call_counts = {"search": 0, "describe": 0, "code_run": 0, "direct_tool": 0}
+    prev_calls: tuple[str, ...] = ()
+    had_image_before = False
+
+    for idx, row in enumerate(rows, start=1):
+        turn_in = 0
+        turn_out = 0
+        turn_reasoning = 0
+        for entry in row.usage or []:
             dim = entry.get("dimension")
             qty = int(float(entry.get("quantity", 0)))
             if dim == "input_tokens":
-                input_tokens += qty
+                turn_in += qty
             elif dim == "output_tokens":
-                output_tokens += qty
+                turn_out += qty
             elif dim == "reasoning_tokens":
-                reasoning_tokens += qty
-    return ExperimentReviewUsage(
+                turn_reasoning += qty
+        total_in += turn_in
+        total_out += turn_out
+        total_reasoning += turn_reasoning
+
+        delta_in = 0 if prev_in is None else turn_in - prev_in
+        has_image = _request_has_image_input(row.request_payload)
+        if prev_in is not None:
+            if has_image and not had_image_before:
+                image_delta += max(delta_in, 0)
+            elif prev_calls and all(
+                c.startswith("wyrd_search_tools") or c.startswith("wyrd_describe_tool")
+                for c in prev_calls
+            ):
+                discovery_delta += max(delta_in, 0)
+            else:
+                execution_delta += max(delta_in, 0)
+        had_image_before = had_image_before or has_image
+        prev_in = turn_in
+
+        llm_sec = 0.0
+        if row.started_at is not None and row.terminal_at is not None:
+            llm_sec = max((row.terminal_at - row.started_at).total_seconds(), 0.0)
+        total_llm_seconds += llm_sec
+
+        calls = _extract_response_calls(row.response_payload)
+        for call in calls:
+            if call.startswith("wyrd_search_tools"):
+                call_counts["search"] += 1
+            elif call.startswith("wyrd_describe_tool"):
+                call_counts["describe"] += 1
+            elif call == "wyrd_tool(code.run)":
+                call_counts["code_run"] += 1
+            elif call.startswith("wyrd_tool("):
+                call_counts["direct_tool"] += 1
+        prev_calls = calls
+
+        per_turn.append(
+            TurnTelemetry(
+                turn=idx,
+                input_tokens=turn_in,
+                delta_input_tokens=delta_in,
+                output_tokens=turn_out,
+                reasoning_tokens=turn_reasoning,
+                llm_seconds=round(llm_sec, 3),
+                calls=calls,
+                has_image_input=has_image,
+            )
+        )
+
+    usage = ExperimentReviewUsage(
         requests=len(rows),
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        reasoning_tokens=reasoning_tokens,
+        input_tokens=total_in,
+        output_tokens=total_out,
+        reasoning_tokens=total_reasoning,
         elapsed_seconds=elapsed_seconds,
+    )
+    scorecard = ExperimentReviewScorecard(
+        model=model,
+        reasoning_effort=reasoning_effort,
+        prompt_sha256=prompt_sha256,
+        outcome=outcome,
+        turns=len(per_turn),
+        input_tokens=total_in,
+        output_tokens=total_out,
+        reasoning_tokens=total_reasoning,
+        initial_input_tokens=per_turn[0].input_tokens if per_turn else 0,
+        peak_input_tokens=max((t.input_tokens for t in per_turn), default=0),
+        discovery_input_delta=discovery_delta,
+        execution_input_delta=execution_delta,
+        image_turn_input_delta=image_delta,
+        elapsed_seconds=round(elapsed_seconds, 3),
+        llm_seconds=round(total_llm_seconds, 3),
+        tool_and_overhead_seconds=round(max(elapsed_seconds - total_llm_seconds, 0.0), 3),
+        call_counts=call_counts,
+        per_turn=tuple(per_turn),
+    )
+    return usage, scorecard
+
+
+def format_benchmark_scorecard(scorecard: ExperimentReviewScorecard) -> str:
+    """Format a compact per-turn context-bloat table and JSON scorecard line."""
+    lines = [
+        f"experiment_review_benchmark outcome={scorecard.outcome} model={scorecard.model} "
+        f"effort={scorecard.reasoning_effort} prompt_sha={scorecard.prompt_sha256} "
+        f"turns={scorecard.turns} in={scorecard.input_tokens} out={scorecard.output_tokens} "
+        f"reasoning={scorecard.reasoning_tokens} elapsed={scorecard.elapsed_seconds:.2f}s "
+        f"(llm={scorecard.llm_seconds:.2f}s, tools={scorecard.tool_and_overhead_seconds:.2f}s) "
+        f"bloat=(init={scorecard.initial_input_tokens}, peak={scorecard.peak_input_tokens}, "
+        f"disc_delta={scorecard.discovery_input_delta}, exec_delta={scorecard.execution_input_delta}, "
+        f"img_delta={scorecard.image_turn_input_delta}) calls={scorecard.call_counts}"
+    ]
+    for turn in scorecard.per_turn:
+        img_tag = " [img]" if turn.has_image_input else ""
+        lines.append(
+            f"  turn={turn.turn:02d} in={turn.input_tokens} ({turn.delta_input_tokens:+d}) "
+            f"out={turn.output_tokens} llm={turn.llm_seconds:.2f}s{img_tag} -> {', '.join(turn.calls)}"
+        )
+    payload = {
+        "event": "experiment_review_scorecard",
+        "outcome": scorecard.outcome,
+        "model": scorecard.model,
+        "reasoning_effort": scorecard.reasoning_effort,
+        "prompt_sha256": scorecard.prompt_sha256,
+        "turns": scorecard.turns,
+        "input_tokens": scorecard.input_tokens,
+        "output_tokens": scorecard.output_tokens,
+        "reasoning_tokens": scorecard.reasoning_tokens,
+        "initial_input_tokens": scorecard.initial_input_tokens,
+        "peak_input_tokens": scorecard.peak_input_tokens,
+        "discovery_input_delta": scorecard.discovery_input_delta,
+        "execution_input_delta": scorecard.execution_input_delta,
+        "image_turn_input_delta": scorecard.image_turn_input_delta,
+        "elapsed_seconds": scorecard.elapsed_seconds,
+        "llm_seconds": scorecard.llm_seconds,
+        "tool_and_overhead_seconds": scorecard.tool_and_overhead_seconds,
+        "call_counts": scorecard.call_counts,
+        "per_turn": [
+            {
+                "turn": t.turn,
+                "input_tokens": t.input_tokens,
+                "delta_input_tokens": t.delta_input_tokens,
+                "output_tokens": t.output_tokens,
+                "reasoning_tokens": t.reasoning_tokens,
+                "llm_seconds": t.llm_seconds,
+                "calls": list(t.calls),
+                "has_image_input": t.has_image_input,
+            }
+            for t in scorecard.per_turn
+        ],
+    }
+    lines.append(json.dumps(payload, sort_keys=True))
+    return "\n".join(lines)
+
+
+def _measure_gateway_usage_and_scorecard(
+    admin: WyrdClient,
+    subject_run_id: str,
+    *,
+    model: str,
+    elapsed_seconds: float,
+    outcome: Literal["pass", "fail"],
+) -> tuple[ExperimentReviewUsage, ExperimentReviewScorecard]:
+    """Query ``bifrost.gateway.calls`` for per-turn context bloat, latency, and aggregate usage."""
+    rows: list[_ReviewGatewayCallRow] = Bifrost(client=admin).sql(
+        "SELECT started_at, terminal_at, usage, request_payload, response_payload "
+        "FROM bifrost.gateway.calls WHERE run_id = $1 ORDER BY started_at",
+        [subject_run_id],
+        model=_ReviewGatewayCallRow,
+    )
+    return build_benchmark_scorecard(
+        rows,
+        model=model,
+        elapsed_seconds=elapsed_seconds,
+        outcome=outcome,
     )
 
 
@@ -1228,18 +1484,31 @@ def run_experiment_review_journey(config: ExperimentReviewConfig) -> ExperimentR
 
         # Submit through the public queued execution interface on an observed subject Run.
         started_monotonic = time.monotonic()
-        observed = state.run()
-        assert observed.run_id != latest_run_id
-        assert observed.run_id != older_run_id
-        execution = observed.observe.submit("experiment-review", experiment_name=experiment_name)
-        assert isinstance(execution, Execution)
-        result = execution.wait_typed(WAIT_SECONDS, ExperimentReviewReport)
+        with _review_payload_capture(admin):
+            observed = state.run()
+            assert observed.run_id != latest_run_id
+            assert observed.run_id != older_run_id
+            execution = observed.observe.submit(
+                "experiment-review", experiment_name=experiment_name
+            )
+            assert isinstance(execution, Execution)
+            result = execution.wait_typed(WAIT_SECONDS, ExperimentReviewReport)
         elapsed_seconds = time.monotonic() - started_monotonic
 
         status = execution.status()
         details = execution.details_typed(ExperimentReviewReport)
         server.flush_bifrost(to="published")
-        usage = _measure_gateway_usage(admin, observed.run_id, elapsed_seconds)
+        passed_flag: Literal["pass", "fail"] = (
+            "pass" if status["status"] == "completed" and result.verdict == "passed" else "fail"
+        )
+        usage, scorecard = _measure_gateway_usage_and_scorecard(
+            admin,
+            observed.run_id,
+            model=config.model,
+            elapsed_seconds=elapsed_seconds,
+            outcome=passed_flag,
+        )
+        print(format_benchmark_scorecard(scorecard))
 
         [req_result] = result.requirements
         [req_details] = details["outcome"]["requirements"]
@@ -1425,6 +1694,7 @@ def run_experiment_review_journey(config: ExperimentReviewConfig) -> ExperimentR
             report=report,
             usage=usage,
             recorder=recorder,
+            scorecard=scorecard,
         )
     assert outcome is not None
     return outcome

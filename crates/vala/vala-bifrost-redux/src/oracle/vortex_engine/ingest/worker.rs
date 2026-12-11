@@ -1,7 +1,8 @@
 //! Worker-local L2 pre-aggregation table and 32-way L1/TLB-resident scatter
 //! lifecycle for generic [`GroupKey`] types.
 
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 
 use super::super::agg_state::{
@@ -276,11 +277,33 @@ pub(crate) struct WorkerKeyState<K: GroupKey> {
     null_acc: Option<Vec<AccSlot>>,
     /// Number of aggregate expressions per group (`aggs.len()`).
     num_aggs: usize,
+    /// Optional per-worker pre-admission reservation charged BEFORE checking
+    /// out new scatter blocks from [`crate::oracle::memory::oracle_region_depot`]
+    /// and released once the batch-level [`TrackedReservation`] reconciles.
+    scatter_res: Option<MemoryReservation>,
+    /// Deferred `ResourcesExhausted` error recorded when [`Self::roll_scatter_block`]
+    /// fails pre-admission inside an infallible inner row loop.
+    oom_err: Option<DataFusionError>,
 }
 
 impl<K: GroupKey> WorkerKeyState<K> {
     /// Creates a new [`WorkerKeyState`] for `aggs` and `scatter_spec`.
+    #[cfg(test)]
     pub(crate) fn new(aggs: &[AggKind], scatter_spec: &ScatterSpec) -> Self {
+        Self::new_with_pool(aggs, scatter_spec, None)
+    }
+
+    /// Creates a new [`WorkerKeyState`] for `aggs` and `scatter_spec`,
+    /// optionally binding `pool` so [`Self::roll_scatter_block`] pre-admits
+    /// each scatter block before checking out buffers from
+    /// [`crate::oracle::memory::oracle_region_depot`].
+    pub(crate) fn new_with_pool(
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        pool: Option<&std::sync::Arc<dyn MemoryPool>>,
+    ) -> Self {
+        let scatter_res =
+            pool.map(|p| MemoryConsumer::new("VortexAggregateExec[scatter_preadmit]").register(p));
         Self {
             l2_table: FlatTagTable::new(),
             l2_keys: Vec::new(),
@@ -293,7 +316,55 @@ impl<K: GroupKey> WorkerKeyState<K> {
             scatter_parts: std::array::from_fn(|_| PartitionScatter::new(scatter_spec)),
             null_acc: None,
             num_aggs: aggs.len(),
+            scatter_res,
+            oom_err: None,
         }
+    }
+
+    /// Returns the number of scatter pre-admission bytes currently held in
+    /// [`Self::scatter_res`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn scatter_preadmit_bytes(&self) -> usize {
+        self.scatter_res.as_ref().map_or(0, MemoryReservation::size)
+    }
+
+    /// Shrinks up to `bytes` from [`Self::scatter_res`], returning the actual
+    /// number of bytes released.
+    #[inline]
+    pub(crate) fn shrink_scatter_preadmit(&mut self, bytes: usize) -> usize {
+        let Some(res) = &mut self.scatter_res else {
+            return 0;
+        };
+        let to_shrink = bytes.min(res.size());
+        if to_shrink > 0 {
+            res.shrink(to_shrink);
+        }
+        to_shrink
+    }
+
+    /// Extracts [`Self::scatter_res`] as a [`TrackedReservation`] when it holds
+    /// non-zero bytes so [`super::super::memory::IngestReservationPool`] retains
+    /// ownership through Phase 2 merge with zero transfer peak or gap.
+    #[inline]
+    pub(crate) fn take_scatter_reservation(&mut self) -> Option<TrackedReservation> {
+        let res = self.scatter_res.take()?;
+        (res.size() > 0).then(|| TrackedReservation::from_reservation(res))
+    }
+
+    /// Takes and propagates any deferred `ResourcesExhausted` error recorded
+    /// during [`Self::roll_scatter_block`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the recorded [`DataFusionError::ResourcesExhausted`] if a
+    /// scatter block roll failed memory pre-admission.
+    #[inline]
+    pub(crate) fn take_oom_err(&mut self) -> DataFusionResult<()> {
+        if let Some(err) = self.oom_err.take() {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Returns `true` when this worker has transitioned out of L2 pre-aggregation
@@ -342,10 +413,11 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 return;
             }
         }
-        if part.keys.len() == part.keys.capacity()
-            || (!part.keys.is_empty() && part.run_lens.is_empty())
+        if (part.keys.len() == part.keys.capacity()
+            || (!part.keys.is_empty() && part.run_lens.is_empty()))
+            && !self.roll_scatter_block(p, 1, true)
         {
-            self.roll_scatter_block(p, 1, true);
+            return;
         }
         let part = &mut self.scatter_parts[p];
         part.keys.push(key);
@@ -358,10 +430,11 @@ impl<K: GroupKey> WorkerKeyState<K> {
     #[inline]
     pub(crate) fn push_scatter_keys_burst(&mut self, p: usize, keys: &[K]) {
         let cur = &self.scatter_parts[p];
-        if !cur.run_lens.is_empty()
-            || cur.keys.len().saturating_add(keys.len()) > cur.keys.capacity()
+        if (!cur.run_lens.is_empty()
+            || cur.keys.len().saturating_add(keys.len()) > cur.keys.capacity())
+            && !self.roll_scatter_block(p, keys.len(), false)
         {
-            self.roll_scatter_block(p, keys.len(), false);
+            return;
         }
         self.scatter_parts[p].keys.extend_from_slice(keys);
     }
@@ -371,10 +444,11 @@ impl<K: GroupKey> WorkerKeyState<K> {
     #[inline]
     pub(crate) fn push_scatter_rle_burst(&mut self, p: usize, keys: &[K], run_lens: &[u16]) {
         let cur = &self.scatter_parts[p];
-        if (!cur.keys.is_empty() && cur.run_lens.is_empty())
-            || cur.keys.len().saturating_add(keys.len()) > cur.keys.capacity()
+        if ((!cur.keys.is_empty() && cur.run_lens.is_empty())
+            || cur.keys.len().saturating_add(keys.len()) > cur.keys.capacity())
+            && !self.roll_scatter_block(p, keys.len(), true)
         {
-            self.roll_scatter_block(p, keys.len(), true);
+            return;
         }
         let part = &mut self.scatter_parts[p];
         part.keys.extend_from_slice(keys);
@@ -414,12 +488,15 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// the previous block into `completed_scatter_parts[p]` when full or switching
     /// between RLE and non-RLE scatter.
     ///
-    /// Uses progressive block sizing (`SCATTER_BLOCK_CAP * {1, 2, 4, 8}` up to
-    /// `65_536` rows) so small/moderate queries keep low per-partition overhead
-    /// while 100M-row scatter queries cut block-roll allocations and mimalloc
-    /// page-extension churn by 4x–8x.
+    /// Pre-admits the new block's exact byte capacity against [`Self::scatter_res`]
+    /// (when configured) before checking out buffers from
+    /// [`crate::oracle::memory::oracle_region_depot`]. Returns `false` if memory
+    /// admission fails, recording the error in [`Self::oom_err`].
     #[inline]
-    fn roll_scatter_block(&mut self, p: usize, needed: usize, with_rle: bool) {
+    fn roll_scatter_block(&mut self, p: usize, needed: usize, with_rle: bool) -> bool {
+        if self.oom_err.is_some() {
+            return false;
+        }
         let cur = &mut self.scatter_parts[p];
         let mode_mismatch = !cur.keys.is_empty() && (cur.run_lens.is_empty() == with_rle);
         if mode_mismatch || cur.keys.len().saturating_add(needed) > cur.keys.capacity() {
@@ -430,12 +507,20 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 _ => SCATTER_BLOCK_CAP * 8,
             };
             let cap = block_cap.max(needed);
+            if let Some(res) = self.scatter_res.as_mut() {
+                let need = PartitionScatter::<K>::estimate_capacity_bytes(cur, cap, with_rle);
+                if let Err(err) = res.try_grow(need) {
+                    self.oom_err = Some(err);
+                    return false;
+                }
+            }
             let fresh = PartitionScatter::with_capacity_like(cur, cap, with_rle);
             let prev = std::mem::replace(cur, fresh);
             if !prev.keys.is_empty() {
                 self.completed_scatter_parts[p].push(prev);
             }
         }
+        true
     }
 
     /// Estimates heap bytes currently held by this worker state.
@@ -584,8 +669,8 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 part_counts[usize::from(p)] += 1;
             }
             for (p, &cnt) in part_counts.iter().enumerate() {
-                if cnt > 0 {
-                    self.roll_scatter_block(p, cnt, false);
+                if cnt > 0 && !self.roll_scatter_block(p, cnt, false) {
+                    return;
                 }
             }
             for (&(key, _), &p) in tail_khs.iter().zip(work.part_indices.iter()) {
@@ -733,8 +818,10 @@ impl<K: GroupKey> WorkerKeyState<K> {
             .expect("partition index fits in usize");
         while count > 0 {
             let chunk = u16::try_from(count.min(u64::from(u16::MAX))).expect("clamped to u16");
-            if self.scatter_parts[p].keys.len() == self.scatter_parts[p].keys.capacity() {
-                self.roll_scatter_block(p, 1, true);
+            if self.scatter_parts[p].keys.len() == self.scatter_parts[p].keys.capacity()
+                && !self.roll_scatter_block(p, 1, true)
+            {
+                return;
             }
             let part = &mut self.scatter_parts[p];
             part.keys.push(key);
@@ -914,11 +1001,11 @@ impl<K: GroupKey> WorkerKeyState<K> {
         for (dst_p, chunks) in moved_flushed.into_iter().enumerate() {
             self.flushed_parts[dst_p].extend(chunks);
         }
-        tracked.sync(
-            self.allocated_bytes()
-                .saturating_add(ctx.arena.allocated_bytes())
-                .saturating_add(extra_base_bytes),
-        )?;
+        let target = self
+            .allocated_bytes()
+            .saturating_add(ctx.arena.allocated_bytes())
+            .saturating_add(extra_base_bytes);
+        self.sync_redecode_bytes(tracked, target, false)?;
 
         // 2. Completed + active scatter blocks (syncing incrementally per block).
         let mut moved_scattered_bytes = 0usize;
@@ -931,12 +1018,12 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     &mut moved_scattered,
                     &mut moved_scattered_bytes,
                 )?;
-                tracked.sync(
-                    self.allocated_bytes()
-                        .saturating_add(moved_scattered_bytes)
-                        .saturating_add(ctx.arena.allocated_bytes())
-                        .saturating_add(extra_base_bytes),
-                )?;
+                let target = self
+                    .allocated_bytes()
+                    .saturating_add(moved_scattered_bytes)
+                    .saturating_add(ctx.arena.allocated_bytes())
+                    .saturating_add(extra_base_bytes);
+                self.sync_redecode_bytes(tracked, target, false)?;
             }
         }
         for p in 0..NUM_PARTITIONS {
@@ -946,27 +1033,56 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 &mut moved_scattered,
                 &mut moved_scattered_bytes,
             )?;
-            tracked.sync(
-                self.allocated_bytes()
-                    .saturating_add(moved_scattered_bytes)
-                    .saturating_add(ctx.arena.allocated_bytes())
-                    .saturating_add(extra_base_bytes),
-            )?;
+            let target = self
+                .allocated_bytes()
+                .saturating_add(moved_scattered_bytes)
+                .saturating_add(ctx.arena.allocated_bytes())
+                .saturating_add(extra_base_bytes);
+            self.sync_redecode_bytes(tracked, target, false)?;
         }
         for (dst_p, blocks) in moved_scattered.into_iter().enumerate() {
             self.completed_scatter_parts[dst_p].extend(blocks);
         }
-        tracked.sync(
-            self.allocated_bytes()
-                .saturating_add(ctx.arena.allocated_bytes())
-                .saturating_add(extra_base_bytes),
-        )?;
+        let target = self
+            .allocated_bytes()
+            .saturating_add(ctx.arena.allocated_bytes())
+            .saturating_add(extra_base_bytes);
+        self.sync_redecode_bytes(tracked, target, false)?;
 
-        tracked.sync_exact(
-            self.allocated_bytes()
-                .saturating_add(ctx.arena.allocated_bytes())
-                .saturating_add(extra_base_bytes),
-        )
+        let final_target = self
+            .allocated_bytes()
+            .saturating_add(ctx.arena.allocated_bytes())
+            .saturating_add(extra_base_bytes);
+        self.sync_redecode_bytes(tracked, final_target, true)
+    }
+
+    /// Reconciles `tracked` alongside [`Self::scatter_res`] during
+    /// mixed-dictionary redecoding so `tracked.reserved() + scatter_res.size() == target_bytes`
+    /// with zero double-charging.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if syncing `tracked`
+    /// exceeds the query memory pool.
+    fn sync_redecode_bytes(
+        &mut self,
+        tracked: &mut TrackedReservation,
+        target_bytes: usize,
+        exact: bool,
+    ) -> DataFusionResult<()> {
+        let pre = self.scatter_preadmit_bytes();
+        let remaining_pre = if pre > target_bytes {
+            let shrunk = self.shrink_scatter_preadmit(pre - target_bytes);
+            pre.saturating_sub(shrunk)
+        } else {
+            pre
+        };
+        let tracked_target = target_bytes.saturating_sub(remaining_pre);
+        if exact {
+            tracked.sync_exact(tracked_target)
+        } else {
+            tracked.sync(tracked_target)
+        }
     }
 
     /// Flushes any remaining L2 entries, tags all arena-backed
@@ -1046,8 +1162,8 @@ impl<K: FixedIntKey> WorkerKeyState<K> {
             part_counts[usize::from(p)] += 1;
         }
         for (p, &cnt) in part_counts.iter().enumerate() {
-            if cnt > 0 {
-                self.roll_scatter_block(p, cnt, false);
+            if cnt > 0 && !self.roll_scatter_block(p, cnt, false) {
+                return;
             }
         }
         for (&w, &p) in raw_keys.iter().zip(work.part_indices.iter()) {

@@ -925,6 +925,18 @@ impl TrackedReservation {
         Ok(())
     }
 
+    /// Wraps an existing [`MemoryReservation`] in a [`TrackedReservation`]
+    /// without altering its pool accounting.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_reservation(reservation: MemoryReservation) -> Self {
+        let reserved = reservation.size();
+        Self {
+            reservation,
+            reserved,
+        }
+    }
+
     /// Shrinks up to `bytes` from this reservation, returning the actual number
     /// of bytes shrunk.
     pub(crate) fn shrink_up_to(&mut self, bytes: usize) -> usize {

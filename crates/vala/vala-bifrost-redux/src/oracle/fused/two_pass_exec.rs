@@ -108,6 +108,7 @@ use super::memory::{
 use super::merge::{RiderKind, RiderState};
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
 use super::work_diagnostics_enabled;
+use crate::oracle::memory::{RegionDepot, oracle_region_depot};
 use crate::oracle::profile::{
     BYTES_READ_METRIC, FILES_OPENED_METRIC, FULL_STRING_FALLBACK_ROWS_METRIC,
     GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
@@ -1560,19 +1561,108 @@ impl<T: Copy + Ord> Pass1TopKFloor<T> {
     }
 }
 
+/// Fixed number of 8-byte raw keys per [`oracle_region_depot`]-backed Pass-1
+/// scatter block (`512 * 8 = 4 KiB`, matching `REGION_MIN`).
+const PASS1_SCATTER_BLOCK_ELEMS: usize = 512;
+
+/// One radix partition's fixed-size block chain inside [`Pass1PrimScatter`].
+///
+/// Keys append directly into [`Self::cur`] with zero reallocation until it
+/// fills to [`PASS1_SCATTER_BLOCK_ELEMS`] (`4 KiB`), at which point the filled
+/// block moves into [`Self::full`] and a fresh `4 KiB` resident block is leased
+/// from [`oracle_region_depot`]. Dropping returns any remaining blocks back to
+/// [`oracle_region_depot`] via [`RegionDepot::put_vec`].
+#[derive(Default)]
+struct Pass1PrimShard {
+    /// Active tail block currently accepting `push` calls (capacity `0` or `512`).
+    cur: Vec<u64>,
+    /// Completed `4 KiB` blocks previously filled for this partition.
+    full: Vec<Vec<u64>>,
+}
+
+impl Pass1PrimShard {
+    /// Returns the number of non-empty blocks currently held by this shard.
+    #[inline]
+    fn non_empty_block_count(&self) -> usize {
+        self.full
+            .len()
+            .saturating_add(usize::from(!self.cur.is_empty()))
+    }
+
+    /// Returns total scattered key count across [`Self::full`] and [`Self::cur`].
+    #[cfg(test)]
+    #[inline]
+    fn total_len(&self) -> usize {
+        self.full
+            .iter()
+            .map(Vec::len)
+            .fold(self.cur.len(), usize::saturating_add)
+    }
+
+    /// Moves all non-empty blocks from this shard into `bucket` and returns any
+    /// empty allocated tail block back to [`oracle_region_depot`].
+    fn drain_into_bucket(&mut self, bucket: &mut Pass1PrimBucket) {
+        let full = std::mem::take(&mut self.full);
+        for block in full {
+            if block.is_empty() {
+                if block.capacity() > 0 {
+                    oracle_region_depot().put_vec(block);
+                }
+            } else {
+                bucket.push_chunk(block);
+            }
+        }
+        let cur = std::mem::take(&mut self.cur);
+        if !cur.is_empty() {
+            bucket.push_chunk(cur);
+        } else if cur.capacity() > 0 {
+            oracle_region_depot().put_vec(cur);
+        }
+    }
+}
+
+impl Drop for Pass1PrimShard {
+    /// Returns the active tail block and all retired `4 KiB` blocks back to
+    /// [`oracle_region_depot`] via [`RegionDepot::put_vec`] on drop.
+    ///
+    /// Callers must ensure the owning [`FusedReservation`] outlives this shard
+    /// (for example by declaring `shards` before `reservation` in
+    /// [`Pass1PrimScatter`]) so leased pages are parked before memory-pool
+    /// accounting settles.
+    fn drop(&mut self) {
+        let depot = oracle_region_depot();
+        let cur = std::mem::take(&mut self.cur);
+        if cur.capacity() > 0 {
+            depot.put_vec(cur);
+        }
+        for block in self.full.drain(..) {
+            if block.capacity() > 0 {
+                depot.put_vec(block);
+            }
+        }
+    }
+}
+
 /// Bare 8-byte key scatter buffer for one Pass-1 worker over fixed-width
 /// primitive scalar keys (`i64` / `u64`).
 ///
 /// Workers collapse consecutive identical scalar runs in a register and emit
 /// the raw 8-byte `u64` key ONCE for `run_len == 1` or TWICE for
-/// `run_len >= 2` directly into L2-sized radix partitions (zero hash vector,
-/// zero duplicate bitmap, zero worker hash table), while maintaining a bounded
-/// [`Pass1TopKFloor<T>`] for tie-break-safe singleton admission.
+/// `run_len >= 2` directly into L2-sized radix partitions backed by fixed-size
+/// `4 KiB` [`oracle_region_depot`] blocks (zero geometric doubling/copying,
+/// zero hash vector, zero duplicate bitmap, zero worker hash table), while
+/// maintaining a bounded [`Pass1TopKFloor<T>`] for tie-break-safe singleton
+/// admission.
 struct Pass1PrimScatter<T: Copy + Ord> {
-    /// Per-partition bare 8-byte key vectors (`shards.len() == num_partitions`).
-    shards: Vec<Vec<u64>>,
-    /// Sum of `shard.capacity()` across all entries in [`Self::shards`].
-    total_cap: usize,
+    /// Per-partition fixed-size block chains (`shards.len() == num_partitions`).
+    /// Declared before [`Self::reservation`] so on early drop all leased blocks
+    /// are returned to [`oracle_region_depot`] while the reservation is still live.
+    shards: Vec<Pass1PrimShard>,
+    /// Sum of `block.capacity()` (in `u64` elements) across all live blocks in
+    /// [`Self::shards`].
+    total_block_cap: usize,
+    /// Sum of `shard.full.capacity()` (in `Vec<u64>` slots) across [`Self::shards`].
+    total_full_spine_cap: usize,
     /// Power-of-two partition mask (`shards.len() - 1`).
     part_mask: usize,
     /// Per-worker bounded top-`K` distinct scalar key floor.
@@ -1599,12 +1689,14 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
     ) -> DataFusionResult<Self> {
         let p = num_partitions.max(1);
         let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_scatter", pool);
-        let header_bytes = p.saturating_mul(size_of::<Vec<u64>>());
+        let header_bytes = p.saturating_mul(size_of::<Pass1PrimShard>());
         reservation.sync_exact(header_bytes)?;
-        let shards = vec![Vec::new(); p];
+        let mut shards = Vec::with_capacity(p);
+        shards.resize_with(p, Pass1PrimShard::default);
         Ok(Self {
             shards,
-            total_cap: 0,
+            total_block_cap: 0,
+            total_full_spine_cap: 0,
             part_mask: p - 1,
             floor: Pass1TopKFloor::new(retention_bound, order),
             has_null: false,
@@ -1612,22 +1704,32 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
         })
     }
 
-    /// Returns exact shard header + shard payload bytes (excluding [`Self::floor`]).
+    /// Returns exact shard header + block-list spine + block payload bytes
+    /// (excluding [`Self::floor`]).
     #[inline]
     fn shards_bytes(&self) -> usize {
         self.shards
             .capacity()
-            .saturating_mul(size_of::<Vec<u64>>())
-            .saturating_add(self.total_cap.saturating_mul(size_of::<u64>()))
+            .saturating_mul(size_of::<Pass1PrimShard>())
+            .saturating_add(
+                self.total_full_spine_cap
+                    .saturating_mul(size_of::<Vec<u64>>()),
+            )
+            .saturating_add(self.total_block_cap.saturating_mul(size_of::<u64>()))
     }
 
-    /// Returns fixed non-shard-payload bytes owned by this scatter state
-    /// (outer `Vec<Vec<u64>>` header plus bounded top-`K` floor).
+    /// Returns fixed non-block-payload bytes owned by this scatter state
+    /// (outer shard headers, per-shard `full` block-list spines, and bounded
+    /// top-`K` floor).
     #[inline]
     fn base_bytes(&self) -> usize {
         self.shards
             .capacity()
-            .saturating_mul(size_of::<Vec<u64>>())
+            .saturating_mul(size_of::<Pass1PrimShard>())
+            .saturating_add(
+                self.total_full_spine_cap
+                    .saturating_mul(size_of::<Vec<u64>>()),
+            )
             .saturating_add(self.floor.allocated_bytes())
     }
 
@@ -1635,7 +1737,7 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
     #[inline]
     fn allocated_bytes(&self) -> usize {
         self.base_bytes()
-            .saturating_add(self.total_cap.saturating_mul(size_of::<u64>()))
+            .saturating_add(self.total_block_cap.saturating_mul(size_of::<u64>()))
     }
 
     /// Records one collapsed scalar run `(val, raw, is_dup)`, updating the
@@ -1645,8 +1747,8 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if growing a shard or
-    /// the floor exceeds the memory pool.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if leasing a new block
+    /// or growing the floor exceeds the memory pool.
     #[inline]
     fn record_run(&mut self, val: T, raw: u64, is_dup: bool) -> DataFusionResult<()> {
         if self.floor.should_consider(val) {
@@ -1674,51 +1776,89 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
     }
 
     /// Appends one raw 8-byte key to radix shard `part`, taking the cold
-    /// pre-admitted growth path only when `shard.len() == shard.capacity()`.
+    /// pre-admitted block-lease path only when the current `4 KiB` block is
+    /// unallocated or full (`512` keys).
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if growing `shards[part]`
-    /// exceeds the memory pool.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if leasing a new block
+    /// for `shards[part]` exceeds the memory pool.
     #[inline]
     fn push_raw(&mut self, part: usize, raw: u64) -> DataFusionResult<()> {
-        let shard = &mut self.shards[part];
-        if shard.len() < shard.capacity() {
-            shard.push(raw);
+        let cur = &mut self.shards[part].cur;
+        if cur.len() < cur.capacity() {
+            cur.push(raw);
             return Ok(());
         }
-        self.grow_and_push(part, raw)
+        self.alloc_block_and_push(part, raw)
     }
 
-    /// Pre-admits coexisting old + new capacity for `shards[part]`, grows the
-    /// shard, pushes `raw`, and reconciles exact live bytes.
+    /// Pre-admits one `4 KiB` [`oracle_region_depot`] block (plus any outer
+    /// `full` block-list spine growth), retires the filled `cur` block without
+    /// copying its elements, leases a fresh `4 KiB` block, pushes `raw`, and
+    /// reconciles exact live bytes.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
-    /// refuses projected shard growth.
+    /// refuses the projected block or block-list spine growth.
     #[cold]
-    fn grow_and_push(&mut self, part: usize, raw: u64) -> DataFusionResult<()> {
-        let old_cap = self.shards[part].capacity();
-        let new_cap = if old_cap == 0 {
-            16
+    fn alloc_block_and_push(&mut self, part: usize, raw: u64) -> DataFusionResult<()> {
+        let block_bytes = RegionDepot::pooled_vec_capacity_bytes::<u64>(PASS1_SCATTER_BLOCK_ELEMS);
+        let cur_non_empty = !self.shards[part].cur.is_empty();
+        let old_full_cap = self.shards[part].full.capacity();
+        let need_full_grow = cur_non_empty && self.shards[part].full.len() == old_full_cap;
+        let new_full_cap = if need_full_grow {
+            if old_full_cap == 0 {
+                4
+            } else {
+                old_full_cap.saturating_mul(2)
+            }
         } else {
-            old_cap.saturating_mul(2)
+            old_full_cap
         };
-        let peak_bytes = self.base_bytes().saturating_add(
-            self.total_cap
-                .saturating_add(new_cap)
-                .saturating_mul(size_of::<u64>()),
-        );
+        let full_growth_peak = if need_full_grow {
+            new_full_cap.saturating_mul(size_of::<Vec<u64>>())
+        } else {
+            0
+        };
+        let peak_bytes = self
+            .allocated_bytes()
+            .saturating_add(block_bytes)
+            .saturating_add(full_growth_peak);
         self.reservation.sync(peak_bytes)?;
+
         let shard = &mut self.shards[part];
-        shard.reserve_exact(new_cap.saturating_sub(shard.len()));
-        let actual_new_cap = shard.capacity();
-        self.total_cap = self
-            .total_cap
-            .saturating_sub(old_cap)
-            .saturating_add(actual_new_cap);
-        shard.push(raw);
+        if need_full_grow {
+            shard
+                .full
+                .reserve_exact(new_full_cap.saturating_sub(shard.full.len()));
+            let actual_full_cap = shard.full.capacity();
+            self.total_full_spine_cap = self
+                .total_full_spine_cap
+                .saturating_sub(old_full_cap)
+                .saturating_add(actual_full_cap);
+        }
+
+        let mut next_block = oracle_region_depot().take_vec::<u64>(PASS1_SCATTER_BLOCK_ELEMS);
+        let next_cap = next_block.capacity();
+        next_block.push(raw);
+
+        let prev = std::mem::replace(&mut shard.cur, next_block);
+        if prev.is_empty() {
+            let prev_cap = prev.capacity();
+            if prev_cap > 0 {
+                oracle_region_depot().put_vec(prev);
+            }
+            self.total_block_cap = self
+                .total_block_cap
+                .saturating_sub(prev_cap)
+                .saturating_add(next_cap);
+        } else {
+            shard.full.push(prev);
+            self.total_block_cap = self.total_block_cap.saturating_add(next_cap);
+        }
+
         self.reservation.sync_exact(self.allocated_bytes())?;
         Ok(())
     }
@@ -1732,12 +1872,33 @@ impl<T: Copy + Ord> Pass1PrimScatter<T> {
 
 /// One L2-sized radix partition's scattered raw 8-byte key chunks collected
 /// across all Pass-1 scan workers (plus any injected global floor keys).
+///
+/// Dropping returns any remaining depot-sized `4 KiB` blocks back to
+/// [`oracle_region_depot`] via [`RegionDepot::put_vec`].
 #[derive(Default)]
 struct Pass1PrimBucket {
     /// Non-empty raw 8-byte key vectors routed to this partition.
     chunks: Vec<Vec<u64>>,
     /// Total scattered key count across [`Self::chunks`].
     total_len: usize,
+}
+
+impl Drop for Pass1PrimBucket {
+    /// Returns any remaining depot-sized `4 KiB` blocks in [`Self::chunks`]
+    /// back to [`oracle_region_depot`] via [`RegionDepot::put_vec`] on drop
+    /// (smaller non-depot floor chunks are dropped normally by `put_vec`).
+    ///
+    /// Callers must ensure the governing scan and floor [`FusedReservation`]s
+    /// outlive this bucket on both normal completion and early error/cancel
+    /// paths so parked pages are never released after their reservation drops.
+    fn drop(&mut self) {
+        let depot = oracle_region_depot();
+        for chunk in self.chunks.drain(..) {
+            if chunk.capacity() > 0 {
+                depot.put_vec(chunk);
+            }
+        }
+    }
 }
 
 impl Pass1PrimBucket {
@@ -1951,13 +2112,13 @@ fn merge_pass1_u64_buckets(
     let mut eliminated_rows = 0u64;
     let mut seen_keys = 0usize;
 
-    for bucket in buckets {
+    for mut bucket in buckets {
         check_cancelled(Some(cancel))?;
         if bucket.total_len == 0 {
             continue;
         }
         dup_set.reset_for_partition(bucket.total_len);
-        for chunk in bucket.chunks {
+        while let Some(chunk) = bucket.chunks.pop() {
             for &key in &chunk {
                 if (seen_keys & CANCEL_POLL_MASK) == 0 {
                     check_cancelled(Some(cancel))?;
@@ -1985,7 +2146,7 @@ fn merge_pass1_u64_buckets(
                     admitted.push(key);
                 }
             }
-            drop(chunk);
+            oracle_region_depot().put_vec(chunk);
         }
         eliminated_rows = eliminated_rows.saturating_add(dup_set.eliminated_singletons());
     }
@@ -2848,8 +3009,9 @@ async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
     for s in &scatters {
         total_worker_floor_keys = total_worker_floor_keys.saturating_add(s.floor.len());
         for (part, shard) in s.shards.iter().enumerate() {
-            if !shard.is_empty() {
-                part_chunk_counts[part] = part_chunk_counts[part].saturating_add(1);
+            let cnt = shard.non_empty_block_count();
+            if cnt > 0 {
+                part_chunk_counts[part] = part_chunk_counts[part].saturating_add(cnt);
             }
         }
     }
@@ -2862,6 +3024,11 @@ async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
         .saturating_add(global_floor_cap.saturating_mul(size_of::<T>()));
     meta_res.sync_exact(counts_bytes.saturating_add(buckets_meta_bytes))?;
 
+    // Declare `scan_reservations` and `floor_res` BEFORE `buckets` so on any
+    // early return (OOM or cancellation), `buckets` drops first (returning all
+    // leased 4 KiB blocks to `oracle_region_depot`) while reservations are live.
+    let mut scan_reservations: Vec<FusedReservation> = Vec::with_capacity(scatters.len());
+    let mut floor_res = FusedReservation::new("FusedTwoPassTopK::pass1_floor", pool);
     let mut buckets: Vec<Pass1PrimBucket> = part_chunk_counts
         .into_iter()
         .map(|cnt| Pass1PrimBucket {
@@ -2870,7 +3037,6 @@ async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
         })
         .collect();
     meta_res.sync_exact(buckets_meta_bytes)?;
-    let mut scan_reservations: Vec<FusedReservation> = Vec::with_capacity(scatters.len());
     let mut admit_null = false;
     let mut global_floor = Pass1TopKFloor::with_capacity(retention_bound, global_floor_cap, order);
 
@@ -2882,13 +3048,11 @@ async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
             }
             global_floor.insert_preallocated(val);
         }
-        for (part, shard) in scatter.shards.into_iter().enumerate() {
-            if !shard.is_empty() {
-                buckets[part].push_chunk(shard);
-            }
+        for (part, mut shard) in scatter.shards.into_iter().enumerate() {
+            shard.drain_into_bucket(&mut buckets[part]);
         }
         // Keep each scan worker's reservation alive continuously until merge
-        // workers finish consuming and dropping its shard chunks.
+        // workers finish consuming and returning its shard blocks.
         scan_reservations.push(scatter.reservation);
     }
 
@@ -2896,20 +3060,16 @@ async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
     // singleton candidates are guaranteed to appear in the duplicate output
     // set even when fewer than `retention_bound` true duplicates exist.
     let floor_count = global_floor.len();
-    let mut floor_res = FusedReservation::new("FusedTwoPassTopK::pass1_floor", pool);
+    let mut floor_live_bytes = 0usize;
     if floor_count > 0 {
         // Pre-admit sorted `(part, raw)` staging vec + 2x raw `u64` floor
-        // chunks + extra chunk header slots before allocating.
+        // chunks before allocating; any bucket spine growth is pre-admitted
+        // with its exact old + new overlap peak immediately before growing.
         let staging_bytes = floor_count.saturating_mul(size_of::<(usize, u64)>());
         let payload_bytes = floor_count
             .saturating_mul(2)
             .saturating_mul(size_of::<u64>());
-        let header_bytes = floor_count.saturating_mul(size_of::<Vec<u64>>());
-        floor_res.sync_exact(
-            staging_bytes
-                .saturating_add(payload_bytes)
-                .saturating_add(header_bytes),
-        )?;
+        floor_res.sync_exact(staging_bytes.saturating_add(payload_bytes))?;
 
         let mut floor_pairs: Vec<(usize, u64)> = Vec::with_capacity(floor_count);
         for (idx, val) in global_floor.into_iter().enumerate() {
@@ -2922,13 +3082,30 @@ async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
         }
         floor_pairs.sort_unstable_by_key(|&(part, _)| part);
 
-        let mut floor_live_bytes = 0usize;
+        let mut floor_extra_spine_bytes = 0usize;
         let mut i = 0usize;
         while i < floor_pairs.len() {
             let part = floor_pairs[i].0;
             let mut j = i + 1;
             while j < floor_pairs.len() && floor_pairs[j].0 == part {
                 j += 1;
+            }
+            let bucket = &mut buckets[part];
+            if bucket.chunks.len() == bucket.chunks.capacity() {
+                let old_cap = bucket.chunks.capacity();
+                let new_cap = old_cap.saturating_add(1);
+                let spine_overlap_bytes = old_cap
+                    .saturating_add(new_cap)
+                    .saturating_mul(size_of::<Vec<u64>>());
+                let peak_floor_bytes = staging_bytes
+                    .saturating_add(payload_bytes)
+                    .saturating_add(floor_extra_spine_bytes)
+                    .saturating_add(spine_overlap_bytes);
+                floor_res.sync(peak_floor_bytes)?;
+                bucket.chunks.reserve_exact(1);
+                let actual_added = bucket.chunks.capacity().saturating_sub(old_cap);
+                floor_extra_spine_bytes = floor_extra_spine_bytes
+                    .saturating_add(actual_added.saturating_mul(size_of::<Vec<u64>>()));
             }
             let mut chunk = Vec::with_capacity((j - i).saturating_mul(2));
             for &(_, raw) in &floor_pairs[i..j] {
@@ -2937,11 +3114,11 @@ async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
             }
             floor_live_bytes =
                 floor_live_bytes.saturating_add(chunk.capacity().saturating_mul(size_of::<u64>()));
-            buckets[part].push_chunk(chunk);
+            bucket.push_chunk(chunk);
             i = j;
         }
         drop(floor_pairs);
-        floor_res.sync_exact(floor_live_bytes)?;
+        floor_res.sync_exact(floor_live_bytes.saturating_add(floor_extra_spine_bytes))?;
     } else {
         drop(global_floor);
     }
@@ -3002,6 +3179,9 @@ async fn finalize_pass1_prim_scatter<T: Copy + Ord>(
                 .saturating_mul(size_of::<FusedReservation>()),
         );
     meta_res.sync_exact(settled_meta_bytes)?;
+    if floor_count > 0 {
+        floor_res.sync_exact(floor_live_bytes)?;
+    }
 
     // Retain scan, floor, and merge-metadata reservations via `Arc` captured in
     // each merge-worker closure so that even if the outer future is dropped
@@ -11254,11 +11434,11 @@ mod tests {
         );
         assert_eq!(p1_pool.reserved(), 0);
 
-        // 2. Tight Pass-2 pool (24 KiB): Pass 1 (19,456 B `PrimitiveTileScratch<i64>`
-        //    + 1-key table, then scratch drops before Pass 2) completes
-        //    (`admitted_keys > 0`), Pass 2 OOMs after live allocations and
-        //    settles to 0.
-        let p2_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(24 * 1024));
+        // 2. Tight Pass-2 pool (32 KiB): Pass 1 (19,456 B `PrimitiveTileScratch<i64>`
+        //    + 4 KiB scatter block + 1-key table, then scratch drops before Pass 2)
+        //    completes (`admitted_keys > 0`), Pass 2 OOMs after live allocations
+        //    and settles to 0.
+        let p2_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024));
         let p2_grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
         bind_plan_attempt_context(
             fused_p2.as_ref(),
@@ -12725,11 +12905,9 @@ mod tests {
             let Pass1WorkerState::I64(scatter) = ws else {
                 panic!("expected Pass1WorkerState::I64");
             };
-            for (p, shard) in scatter.shards.into_iter().enumerate() {
-                total_scattered_entries += shard.len();
-                if !shard.is_empty() {
-                    buckets[p].push_chunk(shard);
-                }
+            for (p, mut shard) in scatter.shards.into_iter().enumerate() {
+                total_scattered_entries += shard.total_len();
+                shard.drain_into_bucket(&mut buckets[p]);
             }
             scan_reservations.push(scatter.reservation);
         }
@@ -15609,5 +15787,645 @@ mod tests {
         drop(scratch2);
         drop(aux_reservation);
         assert_eq!(pool.reserved(), 0, "pool.reserved() must settle to 0");
+    }
+
+    /// Verifies Wave K2 invariants end-to-end:
+    /// 1. [`MorselScheduler::try_new_per_file_reserved`] with 18 files and 16
+    ///    workers keeps the first 16 files whole and splits the last 2 tail
+    ///    files into 8 contiguous byte-range slices each (and with 4 files / 16
+    ///    workers splits all 4 files into 4 slices each), with exact
+    ///    `FusedReservation` pre-admission and zero leaks.
+    /// 2. [`Pass1PrimScatter`] chains fixed-size `4 KiB` (`512` `u64`) blocks
+    ///    from [`oracle_region_depot`] with zero geometric reallocation,
+    ///    returns blocks to the depot during merge and drop, matches DataFusion
+    ///    SQL parity end-to-end across tail-split files, and settles
+    ///    `pool.reserved() == 0` on both success and OOM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction, scheduler pre-admission, tail-split
+    /// unit or row-identity coverage, fixed-size block pointer stability,
+    /// depot reuse, OOM rejection, SQL parity, or zero-reservation settlement
+    /// assertions fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tail_split_saturates_workers_and_pass1_blocks_avoid_geometric_realloc() {
+        use crate::oracle::fused::admission::{
+            DomainCoverage, ExpressionFallibility, HavingClause, PrimaryOrderKind,
+            ScalarKeyMembership, TwoPassEligibilityInput,
+        };
+        use crate::oracle::fused::spec::AggregateOutputMode;
+        use crate::oracle::vortex_scan::oracle_vortex_session;
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+
+        // --- Part A: MorselScheduler::try_new_per_file_reserved tail splitting ---
+        let sched_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let source = Arc::new(VortexSource::new(
+            Arc::clone(&sched_schema).into(),
+            oracle_vortex_session(),
+        ));
+        let file_size: u64 = 64 * 1024 * 1024; // 64 MiB
+
+        // 18 files / 16 workers -> first 16 whole, last 2 split into 8 slices each (32 units).
+        let groups_18: Vec<FileGroup> = (0..18_usize)
+            .map(|i| {
+                FileGroup::new(vec![PartitionedFile::new(
+                    format!("part_{i:02}.vortex"),
+                    file_size,
+                )])
+            })
+            .collect();
+        let cfg_18 = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://tail-split-18").expect("url"),
+            Arc::clone(&source) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(groups_18)
+        .build();
+
+        let workers = 16_usize;
+        let est_18 = MorselScheduler::estimated_per_file_bytes(&cfg_18, workers);
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est_18 - 1));
+        let mut tight_res = FusedReservation::new("tail-split-18-tight", &tight_pool);
+        let Err(err) =
+            MorselScheduler::try_new_per_file_reserved(&cfg_18, workers, 0, &mut tight_res)
+        else {
+            panic!("tight pool must reject 18-file scheduler pre-admission");
+        };
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        drop(tight_res);
+        assert_eq!(tight_pool.reserved(), 0);
+
+        let pool_18: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est_18));
+        let mut res_18 = FusedReservation::new("tail-split-18", &pool_18);
+        let sched_18 = MorselScheduler::try_new_per_file_reserved(&cfg_18, workers, 0, &mut res_18)
+            .expect("exact pool must admit 18-file scheduler");
+        assert_eq!(
+            sched_18.total_units(),
+            32,
+            "18 files / 16 workers must emit 16 whole files + 2 * 8 tail slices = 32 units"
+        );
+        let mut morsels_18 = Vec::with_capacity(32);
+        while let Some(m) = sched_18.next_for_worker(0) {
+            morsels_18.push(m);
+        }
+        assert_eq!(morsels_18.len(), 32);
+        for (i, m) in morsels_18.iter().take(16).enumerate() {
+            assert_eq!(
+                m.file.object_meta.location.as_ref(),
+                format!("part_{i:02}.vortex")
+            );
+            assert!(
+                m.file.range.is_none(),
+                "first 16 files must stay indivisible whole-file scans"
+            );
+        }
+        for (tail_offset, file_idx) in [(16_usize, 16_usize), (24_usize, 17_usize)] {
+            let expected_path = format!("part_{file_idx:02}.vortex");
+            let mut prev_end = 0_i64;
+            for m in &morsels_18[tail_offset..tail_offset + 8] {
+                assert_eq!(m.file.object_meta.location.as_ref(), expected_path);
+                let r = m
+                    .file
+                    .range
+                    .as_ref()
+                    .expect("tail file morsels must carry byte FileRange");
+                assert_eq!(r.start, prev_end, "tail slices must be contiguous");
+                assert!(r.end > r.start, "tail slices must be non-empty");
+                prev_end = r.end;
+            }
+            assert_eq!(
+                prev_end,
+                i64::try_from(file_size).expect("fits"),
+                "tail slices must cover the full file"
+            );
+        }
+        drop(morsels_18);
+        drop(sched_18);
+        drop(res_18);
+        assert_eq!(pool_18.reserved(), 0);
+
+        // 4 files / 16 workers -> all 4 files split into 4 slices each (16 units).
+        let groups_4: Vec<FileGroup> = (0..4_usize)
+            .map(|i| {
+                FileGroup::new(vec![PartitionedFile::new(
+                    format!("small_{i}.vortex"),
+                    file_size,
+                )])
+            })
+            .collect();
+        let cfg_4 = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://tail-split-4").expect("url"),
+            Arc::clone(&source) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(groups_4)
+        .build();
+        let est_4 = MorselScheduler::estimated_per_file_bytes(&cfg_4, workers);
+        let pool_4: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est_4));
+        let mut res_4 = FusedReservation::new("tail-split-4", &pool_4);
+        let sched_4 = MorselScheduler::try_new_per_file_reserved(&cfg_4, workers, 0, &mut res_4)
+            .expect("exact pool must admit 4-file scheduler");
+        assert_eq!(
+            sched_4.total_units(),
+            16,
+            "4 files / 16 workers must split all 4 files into 4 slices each = 16 units"
+        );
+        let mut morsels_4 = Vec::with_capacity(16);
+        while let Some(m) = sched_4.next_for_worker(0) {
+            morsels_4.push(m);
+        }
+        for file_idx in 0..4_usize {
+            let expected_path = format!("small_{file_idx}.vortex");
+            let mut prev_end = 0_i64;
+            for m in &morsels_4[file_idx * 4..(file_idx + 1) * 4] {
+                assert_eq!(m.file.object_meta.location.as_ref(), expected_path);
+                let r = m
+                    .file
+                    .range
+                    .as_ref()
+                    .expect("all 4 files must be split when num_files < workers");
+                assert_eq!(r.start, prev_end);
+                assert!(r.end > r.start);
+                prev_end = r.end;
+            }
+            assert_eq!(prev_end, i64::try_from(file_size).expect("fits"));
+        }
+        drop(morsels_4);
+        drop(sched_4);
+        drop(res_4);
+        assert_eq!(pool_4.reserved(), 0);
+
+        // Divisible 16 files / 16 workers -> all 16 stay indivisible whole files.
+        let groups_16: Vec<FileGroup> = (0..16_usize)
+            .map(|i| {
+                FileGroup::new(vec![PartitionedFile::new(
+                    format!("even_{i:02}.vortex"),
+                    file_size,
+                )])
+            })
+            .collect();
+        let cfg_16 = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://tail-split-16").expect("url"),
+            Arc::clone(&source) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(groups_16)
+        .build();
+        let est_16 = MorselScheduler::estimated_per_file_bytes(&cfg_16, workers);
+        let pool_16: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est_16));
+        let mut res_16 = FusedReservation::new("tail-split-16", &pool_16);
+        let sched_16 = MorselScheduler::try_new_per_file_reserved(&cfg_16, workers, 0, &mut res_16)
+            .expect("admit 16-file scheduler");
+        assert_eq!(
+            sched_16.total_units(),
+            16,
+            "divisible 16 files / 16 workers must remain 16 whole-file units"
+        );
+        while let Some(m) = sched_16.next_for_worker(0) {
+            assert!(m.file.range.is_none());
+        }
+        drop(sched_16);
+        drop(res_16);
+        assert_eq!(pool_16.reserved(), 0);
+
+        // Small tail files (< 8 MiB) on 18 files / 16 workers stay WholeFile.
+        let small_size: u64 = 1024 * 1024; // 1 MiB < MIN_BYTE_MORSEL_SIZE * 2
+        let groups_small: Vec<FileGroup> = (0..18_usize)
+            .map(|i| {
+                FileGroup::new(vec![PartitionedFile::new(
+                    format!("tiny_{i:02}.vortex"),
+                    small_size,
+                )])
+            })
+            .collect();
+        let cfg_small = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://tail-split-small").expect("url"),
+            source as Arc<dyn FileSource>,
+        )
+        .with_file_groups(groups_small)
+        .build();
+        let est_small = MorselScheduler::estimated_per_file_bytes(&cfg_small, workers);
+        let pool_small: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(est_small));
+        let mut res_small = FusedReservation::new("tail-split-small", &pool_small);
+        let sched_small =
+            MorselScheduler::try_new_per_file_reserved(&cfg_small, workers, 0, &mut res_small)
+                .expect("admit small-tail scheduler");
+        assert_eq!(
+            sched_small.total_units(),
+            18,
+            "small tail files (< 8 MiB) must stay indivisible WholeFile units"
+        );
+        while let Some(m) = sched_small.next_for_worker(0) {
+            assert!(m.file.range.is_none());
+        }
+        drop(sched_small);
+        drop(res_small);
+        assert_eq!(pool_small.reserved(), 0);
+
+        // --- Part B: Pass1PrimScatter fixed-size 4 KiB RegionDepot blocks ---
+        let scatter_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let mut scatter = Pass1PrimScatter::<i64>::try_new(
+            4,
+            8,
+            SecondaryScalarOrder::Asc { nulls_first: false },
+            &scatter_pool,
+        )
+        .expect("scatter init");
+        for k in 0..6_000_i64 {
+            let is_dup = k < 10;
+            scatter
+                .record_run(k, k.cast_unsigned(), is_dup)
+                .expect("record run");
+        }
+        scatter.record_null();
+
+        let first_chained_part = scatter
+            .shards
+            .iter()
+            .position(|s| !s.full.is_empty())
+            .expect("6,000 keys across 4 partitions must chain multiple 4 KiB blocks");
+        let first_block_ptr = scatter.shards[first_chained_part].full[0].as_ptr();
+        for shard in &scatter.shards {
+            for block in &shard.full {
+                assert_eq!(
+                    block.capacity(),
+                    PASS1_SCATTER_BLOCK_ELEMS,
+                    "every retired block must be fixed 4 KiB (512 u64s)"
+                );
+                assert_eq!(
+                    block.len(),
+                    PASS1_SCATTER_BLOCK_ELEMS,
+                    "retired blocks must be completely filled before chaining"
+                );
+            }
+            if !shard.cur.is_empty() {
+                assert_eq!(
+                    shard.cur.capacity(),
+                    PASS1_SCATTER_BLOCK_ELEMS,
+                    "active tail block must be fixed 4 KiB (512 u64s)"
+                );
+            }
+        }
+        // Push 2,000 more keys; already-chained block pointer must never move (zero realloc/copy).
+        for k in 6_000..8_000_i64 {
+            scatter
+                .record_run(k, k.cast_unsigned(), false)
+                .expect("record extra run");
+        }
+        assert_eq!(
+            scatter.shards[first_chained_part].full[0].as_ptr(),
+            first_block_ptr,
+            "retired 4 KiB block must never be reallocated or copied on further pushes"
+        );
+
+        let admission_spec = TwoPassAdmissionSpec::try_new(TwoPassEligibilityInput {
+            output_mode: AggregateOutputMode::Single,
+            domain_coverage: DomainCoverage::Complete,
+            total_selected_files: 1,
+            total_selected_partitions: 1,
+            scalar_key_membership: ScalarKeyMembership::InFinalGroupKey,
+            primary_order: PrimaryOrderKind::CountStarDesc,
+            secondary_scalar_order: Some(SecondaryScalarOrder::Asc { nulls_first: false }),
+            having_clause: HavingClause::Absent,
+            expression_fallibility: ExpressionFallibility::Infallible,
+            limit: 8,
+            offset: 0,
+        })
+        .expect("spec");
+        let admit_set = finalize_pass1_prim_scatter(
+            vec![scatter],
+            4,
+            admission_spec,
+            4,
+            &scatter_pool,
+            None,
+            i64::cast_unsigned,
+        )
+        .await
+        .expect("finalize pass1 scatter");
+        for k in 0..10_i64 {
+            assert!(
+                admit_set.is_admitted(k.cast_unsigned()),
+                "repeated key {k} must be admitted"
+            );
+        }
+        assert_eq!(
+            admit_set.admitted_key_count(),
+            11,
+            "10 repeated keys + 1 NULL must be admitted (top-8 floor overlaps 0..8)"
+        );
+        drop(admit_set);
+        assert_eq!(
+            scatter_pool.reserved(),
+            0,
+            "scatter pool must settle to 0 after finalize + drop"
+        );
+        assert!(
+            oracle_region_depot().parked_bytes() >= PASS1_SCATTER_BLOCK_ELEMS * size_of::<u64>(),
+            "merge workers must return consumed 4 KiB blocks to oracle_region_depot"
+        );
+
+        // OOM path: tight pool refuses block lease before allocation and settles to 0 on drop.
+        let oom_limit = 4 * size_of::<Pass1PrimShard>()
+            + 2 * PASS1_SCATTER_BLOCK_ELEMS * size_of::<u64>()
+            + 128;
+        let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(oom_limit));
+        let mut oom_scatter = Pass1PrimScatter::<i64>::try_new(
+            4,
+            4,
+            SecondaryScalarOrder::Asc { nulls_first: false },
+            &oom_pool,
+        )
+        .expect("oom scatter init");
+        let mut hit_oom = false;
+        for k in 0..5_000_i64 {
+            if let Err(err) = oom_scatter.record_run(k, k.cast_unsigned(), false) {
+                assert!(
+                    matches!(err, DataFusionError::ResourcesExhausted(_)),
+                    "expected ResourcesExhausted on tight pool, got {err:?}"
+                );
+                hit_oom = true;
+                break;
+            }
+        }
+        assert!(hit_oom, "tight pool must trigger ResourcesExhausted");
+        drop(oom_scatter);
+        assert_eq!(
+            oom_pool.reserved(),
+            0,
+            "OOM scatter pool must settle to 0 after drop"
+        );
+
+        // End-to-end SQL parity across 6 files / 4 workers (exercising tail-split + 4 KiB blocks).
+        let fixture = ParityFixture::new();
+        let tenant = DataTenantId::new_v7();
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("watch_id", DataType::Int64, true),
+            Field::new("url", DataType::Utf8, false),
+            Field::new("phrase", DataType::Utf8, false),
+        ]));
+        let mut files = Vec::with_capacity(6);
+        for f_idx in 0..6_usize {
+            let rows = 1_500_usize;
+            let base_ts =
+                1_700_000_000_000_000_i64 + i64::try_from(f_idx).expect("fits") * 1_000_000_000;
+            let mut wids: Vec<Option<i64>> = Vec::with_capacity(rows);
+            let mut urls: Vec<String> = Vec::with_capacity(rows);
+            let mut phrases: Vec<String> = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let global = f_idx * rows + r;
+                if r == 0 {
+                    wids.push(None);
+                    urls.push("https://example.test/null".to_owned());
+                    phrases.push("null_phrase".to_owned());
+                } else if r <= 5 {
+                    wids.push(Some(900_000 + i64::try_from(r).expect("fits")));
+                    urls.push(format!("https://example.test/dup/{r}"));
+                    phrases.push(format!("dup_phrase_{r}"));
+                } else {
+                    wids.push(Some(i64::try_from(global).expect("fits")));
+                    urls.push(format!("https://example.test/u/{}", global % 128));
+                    phrases.push(format!("phrase_{}", global % 64));
+                }
+            }
+            let rb = RecordBatch::try_new(
+                Arc::clone(&table_schema),
+                vec![
+                    Arc::new(
+                        TimestampMicrosecondArray::from(
+                            (0..rows)
+                                .map(|i| base_ts + i64::try_from(i).expect("fits"))
+                                .collect::<Vec<_>>(),
+                        )
+                        .with_timezone("UTC"),
+                    ),
+                    Arc::new(Int64Array::from(wids)),
+                    Arc::new(StringArray::from(urls)),
+                    Arc::new(StringArray::from(phrases)),
+                ],
+            )
+            .expect("batch");
+            let rel_path = format!("tenant/k2_tail_blocks_f{f_idx}.vortex");
+            let mut writer = BifrostVortexWriter::try_new_with_options(
+                Vec::new(),
+                rb.schema_ref(),
+                &rel_path,
+                VortexWriterOptions {
+                    time_column: Some("ts"),
+                    two_layer_compact: false,
+                    ..VortexWriterOptions::default()
+                },
+            )
+            .expect("writer");
+            writer.write(&rb).expect("write");
+            let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish");
+            let bytes = Bytes::from(raw_bytes);
+            let len = bytes.len();
+            fixture
+                .warehouse
+                .storage()
+                .objects()
+                .put(&ObjectPath::from(rel_path.as_str()), bytes.into())
+                .await
+                .expect("put");
+            files.push((rel_path, len));
+        }
+
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+        ctx.register_table(
+            "events",
+            Arc::new(MultiFileTable {
+                schema: Arc::clone(&table_schema),
+                warehouse: Arc::clone(&fixture.warehouse),
+                tenant,
+                files,
+                max_partitions: Some(4),
+            }),
+        )
+        .expect("register");
+        let sql = "SELECT watch_id, url, phrase, COUNT(*) AS c \
+                   FROM events GROUP BY watch_id, url, phrase \
+                   ORDER BY c DESC, watch_id ASC LIMIT 12";
+        let baseline = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = fuse_vortex_plans(Arc::clone(&baseline));
+        let display = format!("{}", displayable(fused.as_ref()).indent(true));
+        assert!(
+            display.contains("FusedTwoPassTopKExec"),
+            "query must fuse into FusedTwoPassTopKExec, got:\n{display}"
+        );
+
+        let e2e_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let runtime = Arc::new(
+            datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&e2e_pool))
+                .build()
+                .expect("runtime"),
+        );
+        let task_ctx = Arc::new(TaskContext::new(
+            None,
+            "k2_tail_blocks_e2e".to_owned(),
+            ctx.copied_config(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            runtime,
+        ));
+        let expected = collect(baseline, Arc::clone(&task_ctx))
+            .await
+            .expect("baseline");
+        let actual = collect(fused, task_ctx).await.expect("fused");
+        let expected_str = format!(
+            "{}",
+            arrow::util::pretty::pretty_format_batches(&expected).expect("fmt expected")
+        );
+        let actual_str = format!(
+            "{}",
+            arrow::util::pretty::pretty_format_batches(&actual).expect("fmt actual")
+        );
+        assert_eq!(actual_str, expected_str);
+        drop(expected);
+        drop(actual);
+        assert_eq!(e2e_pool.reserved(), 0);
+
+        // Real Vortex split-scan row-identity coverage via VortexAccessPlan row-range tail split
+        // (600,000 rows >= MIN_ROW_MORSEL_SIZE * 2, 1 file < 4 workers -> 2 real sub-morsels).
+        let split_rows = 600_000_usize;
+        let split_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("row_id", DataType::Int64, false),
+        ]));
+        let split_rb = RecordBatch::try_new(
+            Arc::clone(&split_schema),
+            vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from(
+                        (0..split_rows)
+                            .map(|i| 1_700_000_000_000_000_i64 + i64::try_from(i).expect("fits"))
+                            .collect::<Vec<_>>(),
+                    )
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(Int64Array::from(
+                    (0..split_rows)
+                        .map(|i| i64::try_from(i).expect("fits"))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("split batch");
+        let split_rel = "tenant/k2_real_row_range_tail_split.vortex";
+        let mut split_writer = BifrostVortexWriter::try_new_with_options(
+            Vec::new(),
+            split_rb.schema_ref(),
+            split_rel,
+            VortexWriterOptions {
+                time_column: Some("ts"),
+                two_layer_compact: false,
+                ..VortexWriterOptions::default()
+            },
+        )
+        .expect("split writer");
+        split_writer.write(&split_rb).expect("write split batch");
+        let (_, _, split_raw) = split_writer.finish(tenant, None).expect("finish split");
+        let split_bytes = Bytes::from(split_raw);
+        let split_len = u64::try_from(split_bytes.len()).expect("fits");
+        let obj_store = fixture.warehouse.storage().objects();
+        obj_store
+            .put(&ObjectPath::from(split_rel), split_bytes.into())
+            .await
+            .expect("put split vortex");
+
+        let mut split_pf = PartitionedFile::new(split_rel, split_len);
+        split_pf.extensions.insert(
+            vortex_datafusion::VortexAccessPlan::default()
+                .with_row_range(0..u64::try_from(split_rows).expect("fits")),
+        );
+        let split_source = Arc::new(VortexSource::new(
+            Arc::clone(&split_schema).into(),
+            oracle_vortex_session(),
+        ));
+        let split_cfg = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://k2-real-split").expect("url"),
+            Arc::clone(&split_source) as Arc<dyn FileSource>,
+        )
+        .with_file_groups(vec![FileGroup::new(vec![split_pf])])
+        .build();
+        let split_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let mut split_res = FusedReservation::new("k2-real-split", &split_pool);
+        let split_sched =
+            MorselScheduler::try_new_per_file_reserved(&split_cfg, 4, 0, &mut split_res)
+                .expect("admit real row-range split scheduler");
+        assert!(
+            split_sched.total_units() >= 2,
+            "600,000-row file with 4 workers must tail-split into >= 2 row-range sub-morsels (got {})",
+            split_sched.total_units()
+        );
+        let mut scanned_ids: Vec<i64> = Vec::with_capacity(split_rows);
+        let mut sub_morsel_count = 0_usize;
+        while let Some(morsel) = split_sched.next_for_worker(0) {
+            sub_morsel_count += 1;
+            let mut stream = split_source
+                .open_scan_batches(
+                    Arc::clone(obj_store),
+                    &split_cfg,
+                    morsel.group_idx,
+                    morsel.file,
+                )
+                .expect("open split morsel")
+                .await
+                .expect("await split stream");
+            let mut vx_ctx = oracle_vortex_session().create_execution_ctx();
+            while let Some(batch) = stream.next().await {
+                let rb = match batch.expect("split batch") {
+                    VortexScanBatch::Arrow(rb) => rb,
+                    VortexScanBatch::Vortex(arr) => {
+                        let arrow_arr = arr.execute_arrow(None, &mut vx_ctx).expect("to arrow");
+                        let struct_arr = arrow_arr
+                            .as_any()
+                            .downcast_ref::<arrow::array::StructArray>()
+                            .expect("struct batch");
+                        RecordBatch::from(struct_arr)
+                    }
+                };
+                let col = rb
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("row_id Int64Array");
+                scanned_ids.extend_from_slice(col.values());
+            }
+        }
+        assert!(sub_morsel_count >= 2);
+        assert_eq!(
+            scanned_ids.len(),
+            split_rows,
+            "tail-split scan must yield exact row count with zero missed or duplicate rows"
+        );
+        scanned_ids.sort_unstable();
+        for (expected, &actual) in scanned_ids.iter().enumerate() {
+            assert_eq!(
+                actual,
+                i64::try_from(expected).expect("fits"),
+                "row identity mismatch at index {expected}"
+            );
+        }
+        drop(split_sched);
+        drop(split_res);
+        assert_eq!(split_pool.reserved(), 0);
     }
 }

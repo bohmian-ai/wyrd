@@ -9405,3 +9405,328 @@ async fn shared_length_and_emptiness_eval_q27_parity_and_cache_reuse() {
     )
     .await;
 }
+
+/// Verifies numeric-key `VortexAggregateExec` folds `AVG(LENGTH(url))` and
+/// `SUM(OCTET_LENGTH(url))` with `WHERE url <> ''` directly over multi-file
+/// dictionary-encoded UTF-8 columns containing ASCII, multi-byte UTF-8, empty
+/// strings, and `NULL`s, asserting `VortexAggregateExec` selection, exact
+/// DataFusion SQL parity, `full_string_fallback_rows == 0`, and
+/// `pool.reserved() == 0`.
+#[tokio::test]
+async fn numeric_group_by_dict_length_agg_skips_string_materialization() {
+    use datafusion::physical_plan::metrics::MetricValue;
+
+    /// Recursively locates the first [`VortexAggregateExec`] node in `plan`.
+    fn find_vortex_agg(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+        if plan.name() == "VortexAggregateExec" {
+            return Some(Arc::clone(plan));
+        }
+        for child in plan.children() {
+            if let Some(found) = find_vortex_agg(child) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int32, false),
+        Field::new("url", DataType::Utf8, true),
+    ]));
+
+    // Repeated dictionary-friendly URLs spanning ASCII, 2/3/4-byte UTF-8,
+    // empty strings, and NULLs across 3 Vortex files.
+    let url_pool: [Option<&str>; 8] = [
+        Some("https://example.org/ascii/path"),
+        Some("https://example.org/café/über"),
+        Some("https://example.org/日本語/パス"),
+        Some("https://example.org/rocket/🚀/launch"),
+        Some(""),
+        None,
+        Some("https://short.io/a"),
+        Some("https://example.org/longer/ascii/segment/index.html"),
+    ];
+
+    let mut batches = Vec::with_capacity(3);
+    for file_idx in 0..3_i32 {
+        let mut user_ids = Vec::with_capacity(256);
+        let mut urls = Vec::with_capacity(256);
+        for row in 0..256_i32 {
+            // Mix dense user_ids (1..=8) and wide user_ids to exercise numeric-key paths.
+            let uid = match row % 6 {
+                0 => 100 + file_idx,
+                1 => 200,
+                2 => 300,
+                3 => 400 + (row % 3),
+                4 => 500,
+                _ => 1_000_000 + (row % 4),
+            };
+            let url_idx = usize::try_from(row + file_idx * 3).expect("non-negative index");
+            let url = url_pool[url_idx % url_pool.len()];
+            user_ids.push(uid);
+            urls.push(url);
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(user_ids)),
+                Arc::new(StringArray::from(urls)),
+            ],
+        )
+        .expect("q27-shaped batch");
+        batches.push(batch);
+    }
+
+    let ctx = setup_vortex_table(&batches, 2, Some(64 * 1024 * 1024)).await;
+    let queries = [
+        "SELECT user_id, AVG(LENGTH(url)) AS avg_len, COUNT(*) AS c \
+         FROM t \
+         WHERE url <> '' \
+         GROUP BY user_id \
+         HAVING COUNT(*) >= 2 \
+         ORDER BY avg_len DESC, user_id ASC \
+         LIMIT 10",
+        "SELECT user_id, SUM(OCTET_LENGTH(url)) AS sum_bytes, AVG(CHARACTER_LENGTH(url)) AS avg_chars, COUNT(*) AS c \
+         FROM t \
+         WHERE url <> '' \
+         GROUP BY user_id \
+         HAVING COUNT(*) >= 2 \
+         ORDER BY sum_bytes DESC, user_id ASC \
+         LIMIT 10",
+        "SELECT user_id, AVG(LENGTH(CAST(url AS VARCHAR))) AS avg_len, COUNT(*) AS c \
+         FROM t \
+         WHERE url <> '' \
+         GROUP BY user_id \
+         ORDER BY avg_len DESC, user_id ASC \
+         LIMIT 10",
+    ];
+
+    for sql in queries {
+        let base_plan = ctx
+            .sql(sql)
+            .await
+            .expect("parse base sql")
+            .create_physical_plan()
+            .await
+            .expect("create base plan");
+        let fused_plan = fuse_vortex_plans(
+            ctx.sql(sql)
+                .await
+                .expect("parse fused sql")
+                .create_physical_plan()
+                .await
+                .expect("create fused plan"),
+        );
+        let explain = displayable(fused_plan.as_ref()).indent(true).to_string();
+        let vortex_agg = find_vortex_agg(&fused_plan)
+            .unwrap_or_else(|| panic!("expected VortexAggregateExec for `{sql}`:\n{explain}"));
+        assert!(
+            explain.contains("layout=FixedU32"),
+            "expected FixedU32 layout for `{sql}`:\n{explain}"
+        );
+
+        let baseline = collect(base_plan, ctx.task_ctx())
+            .await
+            .expect("baseline exec");
+        let fused = collect(Arc::clone(&fused_plan), ctx.task_ctx())
+            .await
+            .expect("fused exec");
+        assert_eq!(
+            batches_to_sorted_lines(&baseline),
+            batches_to_sorted_lines(&fused),
+            "SQL parity mismatch for `{sql}`\nplan:\n{explain}"
+        );
+
+        let metrics = vortex_agg
+            .metrics()
+            .expect("VortexAggregateExec must emit metrics");
+        let fallback_rows: usize = metrics
+            .iter()
+            .filter_map(|m| match m.value() {
+                MetricValue::Count { name, count }
+                    if name == crate::oracle::profile::FULL_STRING_FALLBACK_ROWS_METRIC =>
+                {
+                    Some(count.value())
+                }
+                _ => None,
+            })
+            .sum();
+        assert_eq!(
+            fallback_rows, 0,
+            "full_string_fallback_rows must be 0 for `{sql}`"
+        );
+        drop(vortex_agg);
+        drop(fused_plan);
+        drop(fused);
+        drop(baseline);
+        assert_eq!(
+            ctx.runtime_env().memory_pool.reserved(),
+            0,
+            "memory pool must drain to 0 after `{sql}`"
+        );
+    }
+}
+
+/// Verifies `detect_native_kernel` validates concrete built-in DataFusion
+/// `CharacterLengthFunc` / `OctetLengthFunc` identity (rejecting same-named
+/// custom UDFs) and peels only guaranteed-lossless casts.
+#[test]
+fn detect_native_kernel_checks_builtin_udf_identity_and_lossless_casts() {
+    use datafusion::common::ScalarValue;
+    use datafusion::error::Result as DataFusionResult;
+    use datafusion::logical_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
+    use datafusion::physical_expr::expressions::{CastExpr, Column};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+
+    use super::dict_eval::{NativeKernel, detect_native_kernel, single_col_schema};
+
+    /// Minimal custom scalar UDF stub used to verify that `detect_native_kernel`
+    /// declines same-named user UDFs rather than matching by string name.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct FakeLengthUdf {
+        /// Registered SQL function name.
+        name: String,
+        /// Function signature accepting one arbitrary argument.
+        sig: Signature,
+    }
+
+    impl ScalarUDFImpl for FakeLengthUdf {
+        /// Returns the custom SQL name.
+        fn name(&self) -> &str {
+            &self.name
+        }
+        /// Returns the single-argument signature.
+        fn signature(&self) -> &Signature {
+            &self.sig
+        }
+        /// Returns `Int32` for any input type.
+        fn return_type(&self, _: &[DataType]) -> DataFusionResult<DataType> {
+            Ok(DataType::Int32)
+        }
+        /// Returns a constant `0_i32` scalar.
+        fn invoke_with_args(&self, _: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
+            Ok(ColumnarValue::Scalar(ScalarValue::Int32(Some(0))))
+        }
+    }
+
+    let utf8_schema = single_col_schema(&Field::new("url", DataType::Utf8, true));
+    let large_schema = single_col_schema(&Field::new("url", DataType::LargeUtf8, true));
+    let col0: Arc<dyn PhysicalExpr> = Arc::new(Column::new("url", 0));
+
+    // 1. Custom UDFs named `character_length` or `octet_length` MUST be declined.
+    for fake_name in ["character_length", "octet_length"] {
+        let fake_udf = Arc::new(ScalarUDF::from(FakeLengthUdf {
+            name: fake_name.to_owned(),
+            sig: Signature::any(1, Volatility::Immutable),
+        }));
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            fake_name,
+            fake_udf,
+            vec![Arc::clone(&col0)],
+            Arc::new(Field::new("out", DataType::Int32, true)),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+        assert_eq!(
+            detect_native_kernel(&expr, &utf8_schema),
+            None,
+            "custom UDF `{fake_name}` must not match native length kernel"
+        );
+    }
+
+    // 2. Built-in CharacterLengthFunc with lossless Utf8 -> LargeUtf8 and Int32 -> Float64 is accepted.
+    let char_udf = datafusion::functions::unicode::character_length();
+    let lossless_str: Arc<dyn PhysicalExpr> =
+        Arc::new(CastExpr::new(Arc::clone(&col0), DataType::LargeUtf8, None));
+    let char_call: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "character_length",
+        Arc::clone(&char_udf),
+        vec![lossless_str],
+        Arc::new(Field::new("out", DataType::Int64, true)),
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    ));
+    let widened: Arc<dyn PhysicalExpr> =
+        Arc::new(CastExpr::new(char_call, DataType::Float64, None));
+    assert_eq!(
+        detect_native_kernel(&widened, &utf8_schema),
+        Some(NativeKernel::CharLength)
+    );
+
+    // 3. Narrowing LargeUtf8 -> Utf8 MUST be declined.
+    let narrowing_str: Arc<dyn PhysicalExpr> =
+        Arc::new(CastExpr::new(Arc::clone(&col0), DataType::Utf8, None));
+    let narrow_call: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "character_length",
+        char_udf,
+        vec![narrowing_str],
+        Arc::new(Field::new("out", DataType::Int32, true)),
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    ));
+    assert_eq!(detect_native_kernel(&narrow_call, &large_schema), None);
+
+    // 4. Built-in OctetLengthFunc with lossless widening is accepted; narrowing Int64 -> Int32 declined.
+    let octet_udf = datafusion::functions::string::octet_length();
+    let octet_call: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "octet_length",
+        octet_udf,
+        vec![Arc::clone(&col0)],
+        Arc::new(Field::new("out", DataType::Int64, true)),
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    ));
+    let narrowed_num: Arc<dyn PhysicalExpr> =
+        Arc::new(CastExpr::new(octet_call, DataType::Int32, None));
+    assert_eq!(detect_native_kernel(&narrowed_num, &large_schema), None);
+
+    // 5. Outer cast peeling on `Int32` `bit_length(Utf8)` MUST be declined so
+    //    `i32` wrapping semantics (`len * 8`) are never bypassed.
+    let bit_udf = datafusion::functions::string::bit_length();
+    let bit_call_i32: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "bit_length",
+        Arc::clone(&bit_udf),
+        vec![Arc::clone(&col0)],
+        Arc::new(Field::new("out", DataType::Int32, true)),
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    ));
+    let widened_bit_i32: Arc<dyn PhysicalExpr> =
+        Arc::new(CastExpr::new(bit_call_i32, DataType::Int64, None));
+    assert_eq!(detect_native_kernel(&widened_bit_i32, &utf8_schema), None);
+
+    let bit_call_i64: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "bit_length",
+        bit_udf,
+        vec![Arc::clone(&col0)],
+        Arc::new(Field::new("out", DataType::Int64, true)),
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    ));
+    let widened_bit_i64: Arc<dyn PhysicalExpr> =
+        Arc::new(CastExpr::new(bit_call_i64, DataType::Float64, None));
+    assert_eq!(
+        detect_native_kernel(&widened_bit_i64, &large_schema),
+        Some(NativeKernel::BitLength)
+    );
+}
+
+/// Verifies `PartitionScatter<(u128, HashedGermanStr)>` recycles large
+/// (`>= 4 KiB`) key buffers through `oracle_region_depot()` on drop/checkout.
+#[test]
+fn composite_scatter_buffers_recycle_through_region_depot() {
+    use super::german_str::HashedGermanStr;
+    use super::partitions::{PartitionScatter, SCATTER_BLOCK_CAP};
+
+    let depot = crate::oracle::memory::oracle_region_depot();
+    let spec = ScatterSpec::build(&[]);
+    let template = PartitionScatter::<(u128, HashedGermanStr)>::new(&spec);
+
+    let first = PartitionScatter::with_capacity_like(&template, SCATTER_BLOCK_CAP, false);
+    assert!(first.keys.capacity() >= SCATTER_BLOCK_CAP);
+    drop(first);
+
+    let takes_before = depot.takes();
+    let second = PartitionScatter::with_capacity_like(&template, SCATTER_BLOCK_CAP, false);
+    assert!(
+        depot.takes() > takes_before,
+        "expected second composite PartitionScatter checkout to hit oracle_region_depot"
+    );
+    drop(second);
+}

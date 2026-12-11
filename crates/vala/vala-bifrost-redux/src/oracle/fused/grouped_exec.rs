@@ -43,7 +43,7 @@ use vortex_datafusion::VortexSource;
 
 use super::dictionary::countwalk::{
     CompactConfirmedWinner, CompactEmitOpts, CompactFingerprintCollector, CompactHashBucketTable,
-    CompactHashRecord, CompactWorkerRegistry, DerivedDictKeyCache, DictGroupAccumulator,
+    CompactPartitionBlocks, CompactWorkerRegistry, DerivedDictKeyCache, DictGroupAccumulator,
     DictGroupAggKind, DictTopKSpec, EmitBatchOpts, MergeSlotRemapScratch,
     compact_winners_allocated_bytes, merge_and_emit_compact_top_k,
 };
@@ -1535,7 +1535,7 @@ fn choose_compact_partition_count(
             let header_budget = limit / 16;
             let per_part_headers = worker_count
                 .max(1)
-                .saturating_mul(size_of::<Vec<CompactHashRecord>>());
+                .saturating_mul(size_of::<CompactPartitionBlocks>());
             let max_by_mem = header_budget
                 .checked_div(per_part_headers)
                 .map_or(desired, |v| v.max(1));
@@ -1573,7 +1573,7 @@ struct CompactMorselWorkerShared {
 
 /// Runs one work-stealing morsel worker for the compact fingerprint-count Top-K
 /// path, counting live dictionary codes per slice and scattering 24-byte
-/// [`CompactHashRecord`]s directly into `shared.num_parts` radix partitions
+/// [`super::dictionary::countwalk::CompactHashRecord`]s directly into `shared.num_parts` radix partitions
 /// without worker-local string interning.
 ///
 /// # Errors
@@ -1585,7 +1585,7 @@ async fn run_compact_morsel_worker(
     worker_idx: usize,
     seed_morsel: Morsel,
     shared: Arc<CompactMorselWorkerShared>,
-) -> DataFusionResult<(CompactFingerprintCollector, FusedReservation)> {
+) -> DataFusionResult<(FusedReservation, CompactFingerprintCollector)> {
     let mut collector = CompactFingerprintCollector::new(&shared.spec.aggs, shared.num_parts);
     let mut reservation = FusedReservation::new(
         format!("FusedDictGroupExec[compact_w:{worker_idx}]"),
@@ -1699,7 +1699,10 @@ async fn run_compact_morsel_worker(
     drop(scratch);
     collector.finalize_fallback_into_partitions(&mut reservation)?;
     reservation.sync_exact(collector.allocated_bytes())?;
-    Ok((collector, reservation))
+    // Return `(reservation, collector)` so Rust's forward tuple drop order
+    // releases `reservation` BEFORE `collector` drops and parks blocks in
+    // `oracle_region_depot()` if a completed JoinSet result is discarded.
+    Ok((reservation, collector))
 }
 
 /// Borrowed execution context for [`execute_compact_fingerprint_top_k`].
@@ -1729,10 +1732,78 @@ struct CompactTopKExecCtx<'a> {
 }
 
 /// Per-worker chunk list for one owner compact radix partition.
-type CompactPartChunkList = Vec<(u32, Vec<CompactHashRecord>)>;
+type CompactPartChunkList = Vec<(u32, CompactPartitionBlocks)>;
 
 /// Owned compact radix partition slot claimed exclusively by one merge worker.
 type CompactPartSlot = std::sync::Mutex<Option<CompactPartChunkList>>;
+
+/// RAII guard over a claimed compact radix partition's worker chunks that
+/// releases each chunk's bytes from its scan-worker [`FusedReservation`] BEFORE
+/// dropping [`CompactPartitionBlocks`] (which parks blocks back in
+/// [`crate::oracle::memory::oracle_region_depot`]) on every exit path (normal
+/// completion, error, cancellation, or unwind).
+struct CompactPartChunksGuard<'a> {
+    /// Claimed per-worker block chains for one owner radix partition.
+    chunks: CompactPartChunkList,
+    /// Shared per-worker reservations covering live [`CompactPartitionBlocks`].
+    worker_reservations: &'a [std::sync::Mutex<FusedReservation>],
+}
+
+impl Drop for CompactPartChunksGuard<'_> {
+    /// Shrinks each worker's [`FusedReservation`] (even across mutex poisoning)
+    /// by its partition block chain's exact byte footprint before dropping
+    /// [`CompactPartitionBlocks`] so parked depot blocks are never
+    /// double-counted against active query reservations.
+    fn drop(&mut self) {
+        for (w_idx, part_blocks) in self.chunks.drain(..) {
+            let freed_bytes = part_blocks.allocated_bytes();
+            let mut res = self.worker_reservations[w_idx as usize]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            res.shrink_up_to(freed_bytes);
+            drop(res);
+            drop(part_blocks);
+        }
+    }
+}
+
+/// RAII cleanup guard for unclaimed [`CompactPartSlot`]s in `shared_parts` so
+/// early return, cancellation, or unwind shrinks each scan-worker
+/// [`FusedReservation`] BEFORE dropping [`CompactPartitionBlocks`] (which parks
+/// blocks back into [`crate::oracle::memory::oracle_region_depot`]).
+struct CompactSharedPartsCleanupGuard {
+    /// Shared owner radix partition slots that may still hold unclaimed chunks
+    /// on early cancellation or merge error.
+    shared_parts: Arc<Vec<CompactPartSlot>>,
+    /// Shared per-worker reservations covering live [`CompactPartitionBlocks`].
+    worker_reservations: Arc<Vec<std::sync::Mutex<FusedReservation>>>,
+}
+
+impl Drop for CompactSharedPartsCleanupGuard {
+    /// Drains any unclaimed partition slots, shrinking each chunk's worker
+    /// [`FusedReservation`] (even across mutex poisoning) before dropping
+    /// [`CompactPartitionBlocks`] so blocks are never parked in
+    /// [`crate::oracle::memory::oracle_region_depot`] while still charged.
+    fn drop(&mut self) {
+        for slot in self.shared_parts.iter() {
+            let mut slot_guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(chunks) = slot_guard.take() {
+                drop(slot_guard);
+                for (w_idx, part_blocks) in chunks {
+                    let freed_bytes = part_blocks.allocated_bytes();
+                    let mut res = self.worker_reservations[w_idx as usize]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    res.shrink_up_to(freed_bytes);
+                    drop(res);
+                    drop(part_blocks);
+                }
+            }
+        }
+    }
+}
 
 /// Executes the compact fingerprint-count Top-K fast path across parallel scan
 /// workers and parallel owner radix partition resolvers.
@@ -1799,7 +1870,7 @@ async fn execute_compact_fingerprint_top_k(
         #[cfg(test)]
         worker_barrier: test_hooks.and_then(|h| h.worker_barrier.clone()),
     });
-    let mut scan_join: JoinSet<DataFusionResult<(CompactFingerprintCollector, FusedReservation)>> =
+    let mut scan_join: JoinSet<DataFusionResult<(FusedReservation, CompactFingerprintCollector)>> =
         JoinSet::new();
     for (worker_idx, seed_morsel) in seeds {
         scan_join.spawn(run_compact_morsel_worker(
@@ -1810,9 +1881,11 @@ async fn execute_compact_fingerprint_top_k(
     }
 
     let mut worker_registries: Vec<CompactWorkerRegistry> = Vec::with_capacity(worker_count);
+    // Declared before `worker_reservations` so on early scan error/cancellation/unwind,
+    // Rust's reverse-declaration drop order releases `worker_reservations` BEFORE
+    // `part_chunks` drops and parks `CompactPartitionBlocks` in `oracle_region_depot()`.
+    let mut part_chunks: Vec<CompactPartChunkList> = (0..num_parts).map(|_| Vec::new()).collect();
     let mut worker_reservations: Vec<FusedReservation> = Vec::with_capacity(worker_count);
-    let mut part_chunks: Vec<Vec<(u32, Vec<CompactHashRecord>)>> =
-        (0..num_parts).map(|_| Vec::new()).collect();
     let mut total_null_count = 0_u64;
     let mut has_null_group = false;
 
@@ -1824,7 +1897,7 @@ async fn execute_compact_fingerprint_top_k(
         }
         res = scan_join.join_next() => res,
     } {
-        let (collector, res) = match joined {
+        let (res, collector) = match joined {
             Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
                 compact_cancel.cancel();
@@ -1885,7 +1958,17 @@ async fn execute_compact_fingerprint_top_k(
     }
 
     let registries_arc = Arc::new(worker_registries);
+    let worker_reservations_arc: Arc<Vec<std::sync::Mutex<FusedReservation>>> = Arc::new(
+        worker_reservations
+            .into_iter()
+            .map(std::sync::Mutex::new)
+            .collect(),
+    );
     let shared_parts = Arc::new(non_empty_parts);
+    let shared_parts_cleanup = CompactSharedPartsCleanupGuard {
+        shared_parts: Arc::clone(&shared_parts),
+        worker_reservations: Arc::clone(&worker_reservations_arc),
+    };
     let cursor = Arc::new(AtomicUsize::new(0));
     let merge_workers = target_partitions.max(1).min(shared_parts.len());
 
@@ -1895,6 +1978,7 @@ async fn execute_compact_fingerprint_top_k(
         JoinSet::new();
 
     for merge_idx in 0..merge_workers {
+        let worker_res_w = Arc::clone(&worker_reservations_arc);
         let parts_w = Arc::clone(&shared_parts);
         let registries_w = Arc::clone(&registries_arc);
         let cursor_w = Arc::clone(&cursor);
@@ -1931,15 +2015,19 @@ async fn execute_compact_fingerprint_top_k(
                 if chunks.is_empty() {
                     continue;
                 }
-                table.ingest_partition(&chunks, &mut table_res, 0, Some(&cancel_w))?;
+                let chunks_guard = CompactPartChunksGuard {
+                    chunks,
+                    worker_reservations: &worker_res_w,
+                };
+                table.ingest_partition(&chunks_guard.chunks, &mut table_res, 0, Some(&cancel_w))?;
                 let (mut part_winners, part_winners_res) = table.resolve_exact_top_k(
-                    &chunks,
+                    &chunks_guard.chunks,
                     &registries_w,
                     top_k,
                     Some(&cancel_w),
                     &pool_w,
                 )?;
-                drop(chunks);
+                drop(chunks_guard);
                 if part_winners.is_empty() {
                     drop(part_winners);
                     drop(part_winners_res);
@@ -2035,9 +2123,10 @@ async fn execute_compact_fingerprint_top_k(
         }
     }
 
+    drop(shared_parts_cleanup);
     drop(shared_parts);
     drop(registries_arc);
-    drop(worker_reservations);
+    drop(worker_reservations_arc);
 
     let mut output_res = FusedReservation::new("FusedDictGroupExec[output]", pool);
     let batch = merge_and_emit_compact_top_k(

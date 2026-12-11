@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::Result as DataFusionResult;
+use datafusion::execution::memory_pool::MemoryPool;
 
 use super::agg_state::{
     AccSlot, AggKind, ResolvedScatterCol, ResolvedSegment, RowSelection, ScatterSpec,
@@ -239,6 +240,51 @@ impl EmptyStrKeyState {
             Self::U64(None) | Self::U128(None) => 0,
         }
     }
+
+    /// Returns transient scatter pre-admission bytes on the empty-string side.
+    fn scatter_preadmit_bytes(&self) -> usize {
+        match self {
+            Self::U64(Some(s)) => s.scatter_preadmit_bytes(),
+            Self::U128(Some(s)) => s.scatter_preadmit_bytes(),
+            Self::U64(None) | Self::U128(None) => 0,
+        }
+    }
+
+    /// Shrinks up to `bytes` from scatter pre-admission on the empty-string side.
+    fn shrink_scatter_preadmit(&mut self, bytes: usize) -> usize {
+        match self {
+            Self::U64(Some(s)) => s.shrink_scatter_preadmit(bytes),
+            Self::U128(Some(s)) => s.shrink_scatter_preadmit(bytes),
+            Self::U64(None) | Self::U128(None) => 0,
+        }
+    }
+
+    /// Extracts any non-empty scatter pre-admission reservation from the
+    /// empty-string side into `out`.
+    fn take_scatter_reservations(&mut self, out: &mut Vec<TrackedReservation>) {
+        let res = match self {
+            Self::U64(Some(s)) => s.take_scatter_reservation(),
+            Self::U128(Some(s)) => s.take_scatter_reservation(),
+            Self::U64(None) | Self::U128(None) => None,
+        };
+        if let Some(r) = res {
+            out.push(r);
+        }
+    }
+
+    /// Propagates any deferred scatter OOM error from the empty-string side.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
+    /// scatter block pre-admission failed.
+    fn take_oom_err(&mut self) -> DataFusionResult<()> {
+        match self {
+            Self::U64(Some(s)) => s.take_oom_err(),
+            Self::U128(Some(s)) => s.take_oom_err(),
+            Self::U64(None) | Self::U128(None) => Ok(()),
+        }
+    }
 }
 
 /// Worker-local state for `FixedPlusStr`, pairing its schema with the main
@@ -250,6 +296,8 @@ pub(crate) struct FixedPlusStrWorkerState {
     pub(crate) main: WorkerKeyState<(u128, HashedGermanStr)>,
     /// Lazily allocated pure-fixed state for non-null `""` strings.
     pub(crate) empty_str: EmptyStrKeyState,
+    /// Optional query memory pool passed to lazy [`Self::empty_str`] constructors.
+    pool: Option<Arc<dyn MemoryPool>>,
 }
 
 impl FixedPlusStrWorkerState {
@@ -296,7 +344,7 @@ impl FixedPlusStrWorkerState {
                 }
                 let res = ingest_fixed_plus_str_split(
                     &mut self.main,
-                    es_opt,
+                    (es_opt, self.pool.as_ref()),
                     (&main_khs, &main_rows),
                     (&empty_khs, &empty_rows),
                     (seg, aggs, scatter_spec),
@@ -327,7 +375,7 @@ impl FixedPlusStrWorkerState {
                 }
                 let res = ingest_fixed_plus_str_split(
                     &mut self.main,
-                    es_opt,
+                    (es_opt, self.pool.as_ref()),
                     (&main_khs, &main_rows),
                     (&empty_khs, &empty_rows),
                     (seg, aggs, scatter_spec),
@@ -495,7 +543,17 @@ impl WorkerState {
             }
             Self::RowBytes { state, .. } => state.redecode_compressed(&mut ctx, tracked, 0),
             Self::FixedPlusStr(fps) => {
-                let empty_bytes = fps.empty_str.allocated_bytes();
+                let empty_alloc = fps.empty_str.allocated_bytes();
+                let empty_pre = fps.empty_str.scatter_preadmit_bytes();
+                let empty_remaining_pre = if empty_pre > empty_alloc {
+                    let shrunk = fps
+                        .empty_str
+                        .shrink_scatter_preadmit(empty_pre - empty_alloc);
+                    empty_pre.saturating_sub(shrunk)
+                } else {
+                    empty_pre
+                };
+                let empty_bytes = empty_alloc.saturating_sub(empty_remaining_pre);
                 fps.main.redecode_compressed(&mut ctx, tracked, empty_bytes)
             }
             Self::Locked(_) => Ok(()),
@@ -504,11 +562,25 @@ impl WorkerState {
 
     /// Creates a new worker state matching `layout`, `aggs`, `scatter_spec`, and
     /// optional `locked_keys`.
+    #[cfg(test)]
     pub(crate) fn new(
         layout: &KeyLayout,
         aggs: &[AggKind],
         scatter_spec: &ScatterSpec,
         locked_keys: Option<Arc<LockedKeys>>,
+    ) -> Self {
+        Self::new_with_pool(layout, aggs, scatter_spec, locked_keys, None)
+    }
+
+    /// Creates a new worker state with an optional [`MemoryPool`] so every
+    /// scatter block roll pre-admits its exact capacity before checking out
+    /// buffers from [`crate::oracle::memory::oracle_region_depot`].
+    pub(crate) fn new_with_pool(
+        layout: &KeyLayout,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        locked_keys: Option<Arc<LockedKeys>>,
+        pool: Option<&Arc<dyn MemoryPool>>,
     ) -> Self {
         if let Some(locked) = locked_keys {
             return Self::Locked(LockedAggState::new(locked, layout, aggs));
@@ -519,31 +591,155 @@ impl WorkerState {
             },
             KeyLayout::FixedU32(schema) => Self::FixedU32 {
                 schema: schema.clone(),
-                state: WorkerKeyState::new(aggs, scatter_spec),
+                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
                 dense: DenseU32Mode::Pending,
             },
             KeyLayout::FixedU64(schema) => Self::FixedU64 {
                 schema: schema.clone(),
-                state: WorkerKeyState::new(aggs, scatter_spec),
+                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
             },
             KeyLayout::FixedU128(schema) => Self::FixedU128 {
                 schema: schema.clone(),
-                state: WorkerKeyState::new(aggs, scatter_spec),
+                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
             },
             KeyLayout::GermanStr(schema) => Self::GermanStr {
                 schema: schema.clone(),
-                state: WorkerKeyState::new(aggs, scatter_spec),
+                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
                 pending_dict: Box::new(PendingDictPreAgg::default()),
             },
             KeyLayout::RowBytes(schema) => Self::RowBytes {
                 schema: schema.clone(),
-                state: WorkerKeyState::new(aggs, scatter_spec),
+                state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
             },
             KeyLayout::FixedPlusStr(schema) => Self::FixedPlusStr(FixedPlusStrWorkerState {
                 empty_str: EmptyStrKeyState::new(&schema.fixed_schema),
                 schema: schema.clone(),
-                main: WorkerKeyState::new(aggs, scatter_spec),
+                main: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
+                pool: pool.cloned(),
             }),
+        }
+    }
+
+    /// Returns total transient scatter pre-admission bytes held across worker states.
+    fn scatter_preadmit_bytes(&self) -> usize {
+        match self {
+            Self::Empty { .. } | Self::Locked(_) => 0,
+            Self::FixedU32 { state, .. } => state.scatter_preadmit_bytes(),
+            Self::FixedU64 { state, .. } => state.scatter_preadmit_bytes(),
+            Self::FixedU128 { state, .. } => state.scatter_preadmit_bytes(),
+            Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => {
+                state.scatter_preadmit_bytes()
+            }
+            Self::FixedPlusStr(fps) => fps
+                .main
+                .scatter_preadmit_bytes()
+                .saturating_add(fps.empty_str.scatter_preadmit_bytes()),
+        }
+    }
+
+    /// Reconciles `tracked` alongside this worker's pre-admitted scatter
+    /// reservations so `tracked.reserved() + scatter_preadmit_bytes() == target_bytes`
+    /// with zero 2x peak and zero uncharged gap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
+    /// syncing any remaining non-scatter growth exceeds the query memory pool.
+    pub(crate) fn reconcile_scatter_preadmit(
+        &mut self,
+        tracked: &mut TrackedReservation,
+        target_bytes: usize,
+        exact: bool,
+    ) -> DataFusionResult<()> {
+        let pre = self.scatter_preadmit_bytes();
+        let remaining_pre = if pre > target_bytes {
+            let shrunk = self.shrink_scatter_preadmit(pre - target_bytes);
+            pre.saturating_sub(shrunk)
+        } else {
+            pre
+        };
+        let tracked_target = target_bytes.saturating_sub(remaining_pre);
+        if exact {
+            tracked.sync_exact(tracked_target)
+        } else {
+            tracked.sync(tracked_target)
+        }
+    }
+
+    /// Shrinks up to `bytes` across this worker's scatter pre-admission
+    /// reservations, returning total bytes released.
+    fn shrink_scatter_preadmit(&mut self, bytes: usize) -> usize {
+        match self {
+            Self::Empty { .. } | Self::Locked(_) => 0,
+            Self::FixedU32 { state, .. } => state.shrink_scatter_preadmit(bytes),
+            Self::FixedU64 { state, .. } => state.shrink_scatter_preadmit(bytes),
+            Self::FixedU128 { state, .. } => state.shrink_scatter_preadmit(bytes),
+            Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => {
+                state.shrink_scatter_preadmit(bytes)
+            }
+            Self::FixedPlusStr(fps) => {
+                let mut released = fps.main.shrink_scatter_preadmit(bytes);
+                if released < bytes {
+                    released = released
+                        .saturating_add(fps.empty_str.shrink_scatter_preadmit(bytes - released));
+                }
+                released
+            }
+        }
+    }
+
+    /// Extracts all non-empty scatter pre-admission reservations from this
+    /// worker into `out` before [`Self`] is consumed into Phase 2 partitions.
+    pub(crate) fn take_scatter_reservations(&mut self, out: &mut Vec<TrackedReservation>) {
+        match self {
+            Self::Empty { .. } | Self::Locked(_) => {}
+            Self::FixedU32 { state, .. } => {
+                if let Some(r) = state.take_scatter_reservation() {
+                    out.push(r);
+                }
+            }
+            Self::FixedU64 { state, .. } => {
+                if let Some(r) = state.take_scatter_reservation() {
+                    out.push(r);
+                }
+            }
+            Self::FixedU128 { state, .. } => {
+                if let Some(r) = state.take_scatter_reservation() {
+                    out.push(r);
+                }
+            }
+            Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => {
+                if let Some(r) = state.take_scatter_reservation() {
+                    out.push(r);
+                }
+            }
+            Self::FixedPlusStr(fps) => {
+                if let Some(r) = fps.main.take_scatter_reservation() {
+                    out.push(r);
+                }
+                fps.empty_str.take_scatter_reservations(out);
+            }
+        }
+    }
+
+    /// Propagates any deferred `ResourcesExhausted` error recorded during
+    /// scatter block pre-admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
+    /// scatter block pre-admission failed.
+    fn take_oom_err(&mut self) -> DataFusionResult<()> {
+        match self {
+            Self::Empty { .. } | Self::Locked(_) => Ok(()),
+            Self::FixedU32 { state, .. } => state.take_oom_err(),
+            Self::FixedU64 { state, .. } => state.take_oom_err(),
+            Self::FixedU128 { state, .. } => state.take_oom_err(),
+            Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => state.take_oom_err(),
+            Self::FixedPlusStr(fps) => {
+                fps.main.take_oom_err()?;
+                fps.empty_str.take_oom_err()
+            }
         }
     }
 
@@ -573,13 +769,35 @@ impl WorkerState {
     }
 
     /// Ingests an entire [`DecodedSegment`] into this worker state, resolving
-    /// segment-level key views once outside the row loop.
+    /// segment-level key views once outside the row loop and propagating any
+    /// deferred scatter pre-admission OOM on every exit path.
     ///
     /// # Errors
     ///
     /// Returns a [`datafusion::error::DataFusionError`] if decoding, row
     /// conversion, or reservation fails.
     pub(crate) fn ingest_segment(
+        &mut self,
+        seg: &DecodedSegment,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        scratch: &mut WorkerScratch<'_>,
+        bufs: &mut SegmentScratchBufs,
+    ) -> DataFusionResult<()> {
+        let res = self.ingest_segment_inner(seg, aggs, scatter_spec, scratch, bufs);
+        let oom = self.take_oom_err();
+        res?;
+        oom
+    }
+
+    /// Inner layout-dispatched segment ingestion helper; callers must check
+    /// [`Self::take_oom_err`] on return.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if key packing, scatter
+    /// column resolution, dictionary decoding, or memory reservation fails.
+    fn ingest_segment_inner(
         &mut self,
         seg: &DecodedSegment,
         aggs: &[AggKind],
@@ -833,7 +1051,11 @@ impl WorkerState {
                         match &mut fps.empty_str {
                             EmptyStrKeyState::U64(es_opt) => {
                                 let es = es_opt.get_or_insert_with(|| {
-                                    Box::new(WorkerKeyState::new(aggs, scatter_spec))
+                                    Box::new(WorkerKeyState::new_with_pool(
+                                        aggs,
+                                        scatter_spec,
+                                        fps.pool.as_ref(),
+                                    ))
                                 });
                                 ingest_fixed_plus_str_dict_count_only(
                                     &mut fps.main,
@@ -846,7 +1068,11 @@ impl WorkerState {
                             }
                             EmptyStrKeyState::U128(es_opt) => {
                                 let es = es_opt.get_or_insert_with(|| {
-                                    Box::new(WorkerKeyState::new(aggs, scatter_spec))
+                                    Box::new(WorkerKeyState::new_with_pool(
+                                        aggs,
+                                        scatter_spec,
+                                        fps.pool.as_ref(),
+                                    ))
                                 });
                                 ingest_fixed_plus_str_dict_count_only(
                                     &mut fps.main,
@@ -952,7 +1178,11 @@ impl WorkerState {
                     match &mut fps.empty_str {
                         EmptyStrKeyState::U64(es_opt) => {
                             let es = es_opt.get_or_insert_with(|| {
-                                Box::new(WorkerKeyState::new(aggs, scatter_spec))
+                                Box::new(WorkerKeyState::new_with_pool(
+                                    aggs,
+                                    scatter_spec,
+                                    fps.pool.as_ref(),
+                                ))
                             });
                             ingest_fixed_plus_str_resolved_count_only(
                                 &mut fps.main,
@@ -965,7 +1195,11 @@ impl WorkerState {
                         }
                         EmptyStrKeyState::U128(es_opt) => {
                             let es = es_opt.get_or_insert_with(|| {
-                                Box::new(WorkerKeyState::new(aggs, scatter_spec))
+                                Box::new(WorkerKeyState::new_with_pool(
+                                    aggs,
+                                    scatter_spec,
+                                    fps.pool.as_ref(),
+                                ))
                             });
                             ingest_fixed_plus_str_resolved_count_only(
                                 &mut fps.main,
@@ -1378,18 +1612,31 @@ fn ingest_fixed_int_segment<K: FixedIntKey>(
 /// Borrowed `(key, hash)` slice paired with its selected source row indices.
 type KeyHashSplit<'a, K> = (&'a [(K, u64)], &'a [u32]);
 
+/// Borrowed lazy empty-string worker state slot paired with its optional query
+/// memory pool.
+type EmptySideSlot<'a, E> = (
+    &'a mut Option<Box<WorkerKeyState<E>>>,
+    Option<&'a Arc<dyn MemoryPool>>,
+);
+
 /// Shared split ingestion for `FixedPlusStr` driving both the `main` state and
 /// the lazily-initialized narrow (`u64`) or wide (`u128`) empty-string state
 /// from a single [`ResolvedSegment`].
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if scatter column
+/// resolution or dictionary decoding fails.
 fn ingest_fixed_plus_str_split<E: FixedIntKey>(
     main: &mut WorkerKeyState<(u128, HashedGermanStr)>,
-    es_opt: &mut Option<Box<WorkerKeyState<E>>>,
+    empty_side: EmptySideSlot<'_, E>,
     main_split: KeyHashSplit<'_, (u128, HashedGermanStr)>,
     empty_split: KeyHashSplit<'_, E>,
     plan: (&DecodedSegment, &[AggKind], &ScatterSpec),
     scratch: &mut WorkerScratch<'_>,
     bufs: &mut SegmentScratchBufs,
 ) -> DataFusionResult<()> {
+    let (es_opt, pool) = empty_side;
     let (main_khs, main_rows) = main_split;
     let (empty_khs, empty_rows) = empty_split;
     let (seg, aggs, scatter_spec) = plan;
@@ -1401,7 +1648,9 @@ fn ingest_fixed_plus_str_split<E: FixedIntKey>(
     };
     main.ingest_segment_selection(main_khs, main_sel, resolved, aggs, scratch, work);
     if !empty_rows.is_empty() {
-        let es = es_opt.get_or_insert_with(|| Box::new(WorkerKeyState::new(aggs, scatter_spec)));
+        let es = es_opt.get_or_insert_with(|| {
+            Box::new(WorkerKeyState::new_with_pool(aggs, scatter_spec, pool))
+        });
         let empty_sel = if empty_rows.len() == seg.len {
             RowSelection::Dense
         } else {

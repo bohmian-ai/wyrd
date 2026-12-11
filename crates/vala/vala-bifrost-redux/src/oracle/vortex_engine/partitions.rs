@@ -2,6 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::oracle::memory::{RegionDepot, oracle_region_depot, vec_growth_bytes_for};
+
 use super::agg_state::{AccSlot, ScatterSpec, TypedScatterCol};
 use super::german_str::{HashedGermanStr, SharedBorrowedDicts};
 use super::key_layout::{
@@ -164,6 +166,53 @@ impl<K: GroupKey> FlushedPart<K> {
     }
 }
 
+impl<K: GroupKey> Drop for FlushedPart<K> {
+    /// Returns resident `keys` and `accs` backing buffers to
+    /// [`oracle_region_depot`] for cross-query reuse.
+    fn drop(&mut self) {
+        let depot = oracle_region_depot();
+        depot.put_vec(std::mem::take(&mut self.keys));
+        depot.put_vec(std::mem::take(&mut self.accs));
+    }
+}
+
+/// Estimates additional heap bytes needed by [`reserve_empty_vec_pooled`] to
+/// grow `vec` to at least `min_elems` elements, accounting for
+/// [`RegionDepot`] size-class rounding at or above `4 KiB` so callers can
+/// pre-admit the full post-checkout capacity with zero gap.
+#[inline]
+#[must_use]
+pub(crate) fn pooled_empty_vec_growth_bytes<T>(vec: &Vec<T>, min_elems: usize) -> usize {
+    if vec.capacity() >= min_elems {
+        return 0;
+    }
+    if vec.is_empty() {
+        let target_bytes = RegionDepot::pooled_vec_capacity_bytes::<T>(min_elems);
+        let cur_bytes = vec.capacity().saturating_mul(size_of::<T>());
+        target_bytes.saturating_sub(cur_bytes)
+    } else {
+        vec_growth_bytes_for(vec, min_elems)
+    }
+}
+
+/// Ensures `vec` has capacity for at least `min_elems` elements, leasing from
+/// [`oracle_region_depot`] when `vec` is empty (returning any smaller previous
+/// backing allocation before checkout so old and new buffers never overlap).
+#[inline]
+pub(crate) fn reserve_empty_vec_pooled<T: Send + 'static>(vec: &mut Vec<T>, min_elems: usize) {
+    if vec.capacity() >= min_elems {
+        return;
+    }
+    if vec.is_empty() {
+        let depot = oracle_region_depot();
+        let old = std::mem::take(vec);
+        depot.put_vec(old);
+        *vec = depot.take_vec(min_elems);
+    } else {
+        vec.reserve(min_elems);
+    }
+}
+
 /// Raw scattered partition stream from one worker (NO 8 B hash — recomputed during merge).
 pub(crate) struct PartitionScatter<K: GroupKey> {
     /// Scattered group keys.
@@ -184,22 +233,52 @@ impl<K: GroupKey> PartitionScatter<K> {
         }
     }
 
-    /// Creates a pre-allocated [`PartitionScatter`] with capacity `cap` matching
-    /// `template`'s column schema (zero doubling reallocations during ingest).
+    /// Estimates the exact heap bytes allocated by [`Self::with_capacity_like`]
+    /// for `cap` rows, including [`RegionDepot`] size-class rounding at or above
+    /// `4 KiB` and matching payload-column capacity so `roll_scatter_block`
+    /// pre-admits 100% of the checked-out block with zero gap.
+    #[must_use]
+    pub(crate) fn estimate_capacity_bytes(template: &Self, cap: usize, with_rle: bool) -> usize {
+        let key_bytes = RegionDepot::pooled_vec_capacity_bytes::<K>(cap);
+        let effective_cap = key_bytes
+            .checked_div(size_of::<K>())
+            .map_or(cap, |n| n.max(cap));
+        let run_len_bytes = if with_rle && template.cols.is_empty() {
+            RegionDepot::pooled_vec_capacity_bytes::<u16>(effective_cap)
+        } else {
+            0
+        };
+        let col_bytes: usize = template
+            .cols
+            .iter()
+            .map(|c| c.estimated_reserve_bytes(effective_cap))
+            .sum();
+        key_bytes
+            .saturating_add(run_len_bytes)
+            .saturating_add(col_bytes)
+    }
+
+    /// Creates a pre-allocated [`PartitionScatter`] with capacity at least `cap`
+    /// matching `template`'s column schema (zero doubling reallocations during
+    /// ingest), leasing large `keys` and `run_lens` buffers (`>= 4 KiB`) from
+    /// [`oracle_region_depot`] and sizing `cols` to match `keys.capacity()`.
     ///
     /// Allocates `run_lens` only when `with_rle && template.cols.is_empty()` so
     /// inline-payload `u128` scatter blocks pay zero `run_lens` overhead.
     pub(crate) fn with_capacity_like(template: &Self, cap: usize, with_rle: bool) -> Self {
+        let depot = oracle_region_depot();
+        let keys: Vec<K> = depot.take_vec(cap);
+        let effective_cap = keys.capacity().max(cap);
         let mut cols = Vec::with_capacity(template.cols.len());
         for col in &template.cols {
             let mut c = col.new_empty_like();
-            c.reserve(cap);
+            c.reserve(effective_cap);
             cols.push(c);
         }
         Self {
-            keys: Vec::with_capacity(cap),
+            keys,
             run_lens: if with_rle && template.cols.is_empty() {
-                Vec::with_capacity(cap)
+                depot.take_vec(effective_cap)
             } else {
                 Vec::new()
             },
@@ -235,6 +314,16 @@ impl<K: GroupKey> PartitionScatter<K> {
         for c in &mut self.cols {
             c.tag_arena_id(worker_idx);
         }
+    }
+}
+
+impl<K: GroupKey> Drop for PartitionScatter<K> {
+    /// Returns resident `keys` and `run_lens` backing buffers to
+    /// [`oracle_region_depot`] for cross-query reuse.
+    fn drop(&mut self) {
+        let depot = oracle_region_depot();
+        depot.put_vec(std::mem::take(&mut self.keys));
+        depot.put_vec(std::mem::take(&mut self.run_lens));
     }
 }
 

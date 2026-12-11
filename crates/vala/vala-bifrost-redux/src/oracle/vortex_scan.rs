@@ -153,15 +153,6 @@ impl VortexAttemptContext {
             .and_then(|guard| guard.get(&col_id).copied())
     }
 
-    /// Replaces the set of column IDs eligible for hash/fingerprint-only
-    /// front-coded dictionary decoding without full string expansion.
-    pub(crate) fn bind_hash_only_cols(&self, cols: impl IntoIterator<Item = u32>) {
-        if let Ok(mut guard) = self.hash_only_cols.write() {
-            guard.clear();
-            guard.extend(cols);
-        }
-    }
-
     /// Returns whether `col_id` is marked for hash/fingerprint-only dictionary
     /// consumption without full string payload expansion.
     #[must_use]
@@ -403,43 +394,6 @@ pub(super) fn bind_plan_attempt_context(
     for child in plan.children() {
         bind_plan_attempt_context(child.as_ref(), cancel.clone(), memory_pool.clone());
     }
-}
-
-/// RAII guard restoring [`VortexAttemptContext::hash_only_cols`] to empty when
-/// a hash/fingerprint-only scan completes or unwinds.
-pub(crate) struct HashOnlyColsGuard {
-    /// Bound attempt context whose `hash_only_cols` set is cleared on drop.
-    attempt: Option<Arc<VortexAttemptContext>>,
-}
-
-impl Drop for HashOnlyColsGuard {
-    /// Clears `hash_only_cols` so subsequent scans on the same session resume
-    /// default full-string decoding.
-    fn drop(&mut self) {
-        if let Some(attempt) = &self.attempt {
-            attempt.bind_hash_only_cols(std::iter::empty());
-        }
-    }
-}
-
-/// Binds `cols` as hash/fingerprint-only columns on `source`'s attached
-/// [`VortexAttemptContext`] for the lifetime of the returned
-/// [`HashOnlyColsGuard`].
-#[must_use]
-pub(crate) fn bind_source_hash_only_cols(
-    source: &VortexSource,
-    cols: impl IntoIterator<Item = u32>,
-) -> HashOnlyColsGuard {
-    use vortex::session::SessionExt as _;
-
-    let attempt = source
-        .vortex_session()
-        .get_opt::<VortexAttemptSession>()
-        .map(|var| Arc::clone(&var.0));
-    if let Some(ref ctx) = attempt {
-        ctx.bind_hash_only_cols(cols);
-    }
-    HashOnlyColsGuard { attempt }
 }
 
 /// One object's Vortex reads, failing as stale when the object is gone and

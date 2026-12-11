@@ -126,6 +126,9 @@ pub(crate) struct SegmentScratchBufs {
     pub(crate) row_converter: Option<arrow::row::RowConverter>,
     /// Disjoint mutable work buffers used alongside borrowed [`ResolvedSegment`] views.
     pub(crate) work: SegmentWorkBufs,
+    /// Local per-worker count of key hashes actually computed across ingested
+    /// segments (accumulated per segment with zero per-row atomic traffic).
+    pub(crate) hashes_computed: usize,
 }
 
 impl SegmentScratchBufs {
@@ -634,6 +637,8 @@ impl WorkerState {
                             scratch.ctx,
                             &mut bufs.fixed_keys,
                         )?;
+                        bufs.hashes_computed =
+                            bufs.hashes_computed.saturating_add(bufs.fixed_keys.len());
                         state.scatter_inline_u128_segment(&bufs.fixed_keys, inline.key_mask);
                     } else {
                         let mut fixed_keys = std::mem::take(&mut bufs.fixed_keys);
@@ -643,6 +648,7 @@ impl WorkerState {
                         for &k in &fixed_keys {
                             khs.push((k, k.hash_fixed()));
                         }
+                        bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
                         let start_pos_res: DataFusionResult<usize> = (|| {
                             let (resolved, work) =
                                 bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
@@ -676,6 +682,7 @@ impl WorkerState {
                     }
                 } else if state.is_scattered() {
                     let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+                    bufs.hashes_computed = bufs.hashes_computed.saturating_add(fixed_keys.len());
                     let res: DataFusionResult<()> = (|| {
                         let (resolved, work) =
                             bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
@@ -691,6 +698,7 @@ impl WorkerState {
                     for &k in &bufs.fixed_keys {
                         khs.push((k, k.hash_fixed()));
                     }
+                    bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
                     let res: DataFusionResult<()> = (|| {
                         let (resolved, work) =
                             bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
@@ -729,6 +737,7 @@ impl WorkerState {
                 for &(gs, h) in &bufs.str_keys {
                     khs.push((HashedGermanStr::new(gs, h), h));
                 }
+                bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
                 let res: DataFusionResult<()> = (|| {
                     let (resolved, work) =
                         bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
@@ -776,6 +785,7 @@ impl WorkerState {
                     Ok(())
                 };
                 let res: DataFusionResult<()> = encode_res.and_then(|()| {
+                    bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
                     let (resolved, work) =
                         bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
                     state.ingest_segment_selection(
@@ -811,6 +821,7 @@ impl WorkerState {
                 {
                     let off = *offset;
                     if count_only {
+                        bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
                         let dict_slice = DictSlice {
                             codes,
                             codes_validity,
@@ -886,6 +897,7 @@ impl WorkerState {
                             })?;
                         }
                     }
+                    bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
                     return fps.ingest_batched(seg, aggs, scatter_spec, scratch, bufs);
                 }
                 resolve_str_segment(
@@ -894,6 +906,7 @@ impl WorkerState {
                     scratch,
                     &mut bufs.str_keys,
                 )?;
+                bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
                 if count_only {
                     match &mut fps.empty_str {
                         EmptyStrKeyState::U64(es_opt) => {
@@ -928,6 +941,7 @@ impl WorkerState {
                 }
             }
             Self::Locked(locked) => {
+                bufs.hashes_computed = bufs.hashes_computed.saturating_add(seg.len);
                 locked.ingest_segment(seg, aggs, scratch, bufs)?;
             }
         }
@@ -1207,6 +1221,7 @@ fn ingest_fixed_u32_segment(
             for &k in tail_keys {
                 khs.push((k, k.hash_fixed()));
             }
+            bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
             let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
             let tail_sel = if has_nulls {
                 RowSelection::Selected(&non_null_rows[tail_start..])
@@ -1279,6 +1294,7 @@ fn ingest_fixed_int_segment<K: FixedIntKey>(
                 null_rows.push(r32);
             }
         }
+        bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
         let res: DataFusionResult<()> = (|| {
             let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
             state.ingest_segment_selection(
@@ -1297,6 +1313,7 @@ fn ingest_fixed_int_segment<K: FixedIntKey>(
         res
     } else if state.is_scattered() {
         let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+        bufs.hashes_computed = bufs.hashes_computed.saturating_add(fixed_keys.len());
         let res: DataFusionResult<()> = (|| {
             let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
             state.scatter_fixed_segment_fused(&fixed_keys, resolved, scratch, work);
@@ -1310,6 +1327,7 @@ fn ingest_fixed_int_segment<K: FixedIntKey>(
             let k = K::from_u128_word(w);
             khs.push((k, k.hash_fixed()));
         }
+        bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
         let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
         state.ingest_segment_selection(khs, RowSelection::Dense, resolved, aggs, scratch, work);
         Ok(())

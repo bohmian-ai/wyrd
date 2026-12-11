@@ -274,9 +274,20 @@ pub(crate) struct DictValuesCache {
     /// Set to `true` whenever this worker observes at least one
     /// [`BorrowedDict::Compressed`] dictionary during ingest.
     saw_compressed: bool,
+    /// Number of dictionary slices decoded/materialized on cache miss by this
+    /// worker (local counter flushed once per worker; zero per-row atomics).
+    slices_materialized: usize,
 }
 
 impl DictValuesCache {
+    /// Returns the total number of dictionary slices decoded/materialized on
+    /// cache miss by this worker.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn slices_materialized(&self) -> usize {
+        self.slices_materialized
+    }
+
     /// Records that this worker observed at least one compressed `OnPair` dictionary.
     #[inline]
     pub(crate) fn mark_saw_compressed(&mut self) {
@@ -379,6 +390,7 @@ impl DictValuesCache {
             if self.str_entries.len() >= DICT_CACHE_CAPACITY {
                 self.str_entries.pop();
             }
+            self.slices_materialized = self.slices_materialized.saturating_add(1);
             self.str_entries.insert(0, entry);
             return Ok((&mut self.str_entries[0], false));
         }
@@ -413,6 +425,7 @@ impl DictValuesCache {
         if self.str_entries.len() >= DICT_CACHE_CAPACITY {
             self.str_entries.pop();
         }
+        self.slices_materialized = self.slices_materialized.saturating_add(1);
         self.str_entries.insert(0, entry);
         Ok((&mut self.str_entries[0], false))
     }
@@ -456,6 +469,7 @@ impl DictValuesCache {
         if self.prim_entries.len() >= DICT_CACHE_CAPACITY {
             self.prim_entries.pop();
         }
+        self.slices_materialized = self.slices_materialized.saturating_add(1);
         self.prim_entries.insert(0, entry);
         Ok(&self.prim_entries[0])
     }

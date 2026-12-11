@@ -97,8 +97,12 @@ use super::memory::{
     CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
 };
 use super::work_diagnostics_enabled;
+use crate::oracle::profile::{
+    BYTES_READ_METRIC, DECODE_NS_METRIC, FILES_OPENED_METRIC, GENERIC_DECODE_SPANS_METRIC,
+    SCAN_SCHEDULE_NS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
+};
 use crate::oracle::vortex_engine::dict_eval::COMPACT_NULL_ID;
-use crate::oracle::vortex_engine::morsel::MorselScheduler;
+use crate::oracle::vortex_engine::morsel::{MorselScheduler, file_scanned_bytes};
 use crate::oracle::vortex_engine::vector::{
     DecodedSegment, DictValuesCache, VortexColumn, peel_scan_batch, read_arrow_bytes,
     read_f64_col_row, read_i64_col_row, read_u64_col_row, resolve_u64_segment,
@@ -1665,6 +1669,19 @@ impl VortexTopKScanExec {
             .then(|| MetricBuilder::new(&metrics).counter(TOPK_GRANULES_PRUNED_METRIC, 0));
         let granules_claimed_metric = diag_enabled
             .then(|| MetricBuilder::new(&metrics).counter(TOPK_GRANULES_CLAIMED_METRIC, 0));
+        let substrate = TopKSubstrateMetrics {
+            files_opened: MetricBuilder::new(&metrics).counter(FILES_OPENED_METRIC, 0),
+            scans_built: MetricBuilder::new(&metrics).counter(SCANS_BUILT_METRIC, 0),
+            segments_scanned: MetricBuilder::new(&metrics).counter(SEGMENTS_SCANNED_METRIC, 0),
+            bytes_read: MetricBuilder::new(&metrics).counter(BYTES_READ_METRIC, 0),
+            scan_schedule_ns: diag_enabled
+                .then(|| MetricBuilder::new(&metrics).counter(SCAN_SCHEDULE_NS_METRIC, 0)),
+            decode_ns: diag_enabled
+                .then(|| MetricBuilder::new(&metrics).counter(DECODE_NS_METRIC, 0)),
+        };
+        if diag_enabled {
+            let _ = MetricBuilder::new(&metrics).counter(GENERIC_DECODE_SPANS_METRIC, 0);
+        }
 
         // `LIMIT 0`: zero files opened, zero payload rows gathered.
         if spec.fetch == 0 {
@@ -1706,6 +1723,10 @@ impl VortexTopKScanExec {
 
         // Pre-admit scheduling morsel vectors and deduplication tables against
         // `FusedReservation` BEFORE allocating or populating them.
+        let schedule_start = substrate
+            .scan_schedule_ns
+            .as_ref()
+            .map(|_| std::time::Instant::now());
         let (total_raw_files, raw_sched_bytes) =
             estimate_raw_schedule_bytes(&spec.file_scan_config);
         if total_raw_files == 0 {
@@ -1974,6 +1995,10 @@ impl VortexTopKScanExec {
                 )
                 .saturating_add(scheduled_owned_bytes),
         )?;
+        if let (Some(start), Some(counter)) = (schedule_start, substrate.scan_schedule_ns.as_ref())
+        {
+            counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
+        }
 
         if scheduled_morsels.is_empty() {
             return Ok((
@@ -2075,6 +2100,7 @@ impl VortexTopKScanExec {
                 Arc::clone(&shared_bound),
                 granules_pruned_metric.clone(),
                 prepared_tiles_metric.clone(),
+                substrate.clone(),
                 worker_cancel.clone(),
             )
             .await?;
@@ -2166,6 +2192,7 @@ impl VortexTopKScanExec {
                 let bound_w = Arc::clone(&shared_bound);
                 let pruned_w = granules_pruned_metric.clone();
                 let prepared_w = prepared_tiles_metric.clone();
+                let substrate_w = substrate.clone();
                 let cancel_w = worker_cancel.clone();
                 join_set.spawn(async move {
                     run_phase1_worker(
@@ -2182,6 +2209,7 @@ impl VortexTopKScanExec {
                         bound_w,
                         pruned_w,
                         prepared_w,
+                        substrate_w,
                         cancel_w,
                     )
                     .await
@@ -2368,11 +2396,15 @@ impl VortexTopKScanExec {
                     .row_ranks
                     .capacity()
                     .saturating_mul(size_of::<(u64, usize)>());
+                let p2_file = &unique_files[task.file_idx as usize];
+                substrate.files_opened.add(1);
+                substrate.scans_built.add(1);
+                substrate.bytes_read.add(file_scanned_bytes(p2_file));
                 let (combined, row_ranks) = fetch_phase2_file(
                     &opener,
                     &object_store,
                     &phase2_vortex_session,
-                    &unique_files[task.file_idx as usize],
+                    p2_file,
                     task.row_ranks,
                     &spec.output_schema,
                     spec.phase2_col_remap.as_deref(),
@@ -2438,6 +2470,7 @@ impl VortexTopKScanExec {
                 let remap_w = spec.phase2_col_remap.clone();
                 let varlen_cols_w = Arc::clone(&spec.phase2_varlen_col_names);
                 let selected_metric_w = phase2_selected_rows_metric.clone();
+                let substrate_w = substrate.clone();
                 let pool_w = Arc::clone(pool);
                 let cancel_w = phase2_cancel.clone();
                 p2_join_set.spawn(async move {
@@ -2452,6 +2485,7 @@ impl VortexTopKScanExec {
                         remap_w,
                         varlen_cols_w,
                         selected_metric_w,
+                        substrate_w,
                         pool_w,
                         cancel_w,
                     )
@@ -2559,11 +2593,15 @@ impl VortexTopKScanExec {
                         task.row_ranks
                             .capacity()
                             .saturating_mul(size_of::<(u64, usize)>());
+                    let p2_file = &unique_files[task.file_idx as usize];
+                    substrate.files_opened.add(1);
+                    substrate.scans_built.add(1);
+                    substrate.bytes_read.add(file_scanned_bytes(p2_file));
                     let (combined, row_ranks) = fetch_phase2_file(
                         &opener,
                         &object_store,
                         &phase2_vortex_session,
-                        &unique_files[task.file_idx as usize],
+                        p2_file,
                         task.row_ranks,
                         &spec.output_schema,
                         spec.phase2_col_remap.as_deref(),
@@ -5279,12 +5317,16 @@ async fn run_phase2_gather_worker(
     phase2_col_remap: Option<Vec<usize>>,
     phase2_varlen_col_names: Arc<[String]>,
     phase2_selected_rows_metric: Option<Count>,
+    substrate: TopKSubstrateMetrics,
     pool: Arc<dyn MemoryPool>,
     cancel: CancellationToken,
 ) -> DataFusionResult<Phase2WorkerOutput> {
     let mut worker_res = FusedReservation::new("VortexTopKScanExec[phase2_fetch]", &pool);
     let mut worker_batches: Vec<(RecordBatch, Vec<(u64, usize)>)> = Vec::new();
     let mut worker_retained_bytes = 0usize;
+    let mut w_files_opened = 0usize;
+    let mut w_scans_built = 0usize;
+    let mut w_bytes_read = 0usize;
 
     loop {
         check_cancelled(Some(&cancel))?;
@@ -5311,11 +5353,15 @@ async fn run_phase2_gather_worker(
             .saturating_add(rank_bytes);
         worker_res.sync_exact(in_flight_base)?;
 
+        let p2_file = &unique_files[task.file_idx as usize];
+        w_files_opened = w_files_opened.saturating_add(1);
+        w_scans_built = w_scans_built.saturating_add(1);
+        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(p2_file));
         let (combined, row_ranks) = fetch_phase2_file(
             &opener,
             &object_store,
             &vortex_session,
-            &unique_files[task.file_idx as usize],
+            p2_file,
             task.row_ranks,
             &output_schema,
             phase2_col_remap.as_deref(),
@@ -5346,7 +5392,28 @@ async fn run_phase2_gather_worker(
         worker_res.sync_exact(worker_retained_bytes.saturating_add(actual_vec_bytes))?;
     }
 
+    substrate.files_opened.add(w_files_opened);
+    substrate.scans_built.add(w_scans_built);
+    substrate.bytes_read.add(w_bytes_read);
+
     Ok((worker_batches, worker_retained_bytes, worker_res))
+}
+
+/// Substrate diagnostic counter handles emitted by [`VortexTopKScanExec`].
+#[derive(Clone)]
+struct TopKSubstrateMetrics {
+    /// Storage files opened across Phase 1 and Phase 2 workers.
+    files_opened: Count,
+    /// Physical scans built across Phase 1 and Phase 2 workers.
+    scans_built: Count,
+    /// Column segments scanned across Phase 1 workers.
+    segments_scanned: Count,
+    /// Scheduled storage bytes scanned across Phase 1 and Phase 2 workers.
+    bytes_read: Count,
+    /// Nanoseconds spent scheduling scan morsels (allocated only when `work_diagnostics_enabled()`).
+    scan_schedule_ns: Option<Count>,
+    /// Nanoseconds spent decoding/scanning batches (allocated only when `work_diagnostics_enabled()`).
+    decode_ns: Option<Count>,
 }
 
 /// Executes one Phase 1 work-stealing worker, returning its bounded Top-K
@@ -5381,6 +5448,7 @@ async fn run_phase1_worker(
     shared_bound: Arc<SharedTopKBound>,
     granules_pruned_metric: Option<datafusion::physical_plan::metrics::Count>,
     prepared_tiles_metric: Option<datafusion::physical_plan::metrics::Count>,
+    substrate: TopKSubstrateMetrics,
     worker_cancel: CancellationToken,
 ) -> DataFusionResult<(Vec<HeapEntry>, usize, FusedReservation)> {
     let heap_limit = spec.heap_limit();
@@ -5400,6 +5468,12 @@ async fn run_phase1_worker(
     let mut heap_bytes = 0usize;
     let mut row_idx_buf: Vec<u64> = Vec::new();
     let mut row_idx_valid_buf: Vec<u8> = Vec::new();
+    let mut w_files_opened = 0usize;
+    let mut w_scans_built = 0usize;
+    let mut w_segments_scanned = 0usize;
+    let mut w_bytes_read = 0usize;
+    let mut w_decode_ns = 0u64;
+    let record_decode_ns = substrate.decode_ns.is_some();
 
     loop {
         check_cancelled(Some(&worker_cancel))?;
@@ -5427,6 +5501,9 @@ async fn run_phase1_worker(
             }
             continue;
         }
+        w_files_opened = w_files_opened.saturating_add(1);
+        w_scans_built = w_scans_built.saturating_add(1);
+        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
         let open_fut = phase1_scan.source.open_scan_batches(
             Arc::clone(&object_store),
             &phase1_scan.config,
@@ -5452,11 +5529,13 @@ async fn run_phase1_worker(
                 break;
             };
             let batch = item?;
+            let decode_start = record_decode_ns.then(std::time::Instant::now);
             let segs = peel_scan_batch(batch, &needed_cols, &mut ctx)?;
             for seg in &segs {
                 if seg.len == 0 {
                     continue;
                 }
+                w_segments_scanned = w_segments_scanned.saturating_add(1);
                 check_cancelled(Some(&worker_cancel))?;
                 let (row_indices, row_idx_buf_bytes) = if spec.direct_emit_map.is_some() {
                     (None, 0_usize)
@@ -5517,7 +5596,19 @@ async fn run_phase1_worker(
                     shared_bound.report_worker_partial(worker_slot, &heap);
                 }
             }
+            if let Some(start) = decode_start {
+                w_decode_ns = w_decode_ns
+                    .saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            }
         }
+    }
+
+    substrate.files_opened.add(w_files_opened);
+    substrate.scans_built.add(w_scans_built);
+    substrate.segments_scanned.add(w_segments_scanned);
+    substrate.bytes_read.add(w_bytes_read);
+    if let Some(counter) = &substrate.decode_ns {
+        counter.add(usize::try_from(w_decode_ns).unwrap_or(usize::MAX));
     }
 
     resolver.retire_span();

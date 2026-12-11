@@ -51,7 +51,12 @@ use vortex::mask::Mask;
 use vortex::session::VortexSession;
 use vortex_datafusion::{VortexAccessPlan, VortexSource};
 
-use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, RunningClaim};
+use crate::oracle::profile::{
+    BYTES_READ_METRIC, FILES_OPENED_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
+};
+use crate::oracle::vortex_engine::morsel::{
+    Morsel, MorselScheduler, RunningClaim, file_scanned_bytes,
+};
 
 use super::aggregate::output::emit_scalar_batch;
 use super::aggregate::{ScalarAggAccumulator, ScalarAggState};
@@ -268,6 +273,13 @@ impl ExecutionPlan for FusedScalarAggregateExec {
             generic_decode_spans: MetricBuilder::new(&self.metrics)
                 .counter(GENERIC_DECODE_SPANS_METRIC, partition),
         });
+        let substrate = ScalarSubstrateMetrics {
+            files_opened: MetricBuilder::new(&self.metrics).counter(FILES_OPENED_METRIC, partition),
+            scans_built: MetricBuilder::new(&self.metrics).counter(SCANS_BUILT_METRIC, partition),
+            segments_scanned: MetricBuilder::new(&self.metrics)
+                .counter(SEGMENTS_SCANNED_METRIC, partition),
+            bytes_read: MetricBuilder::new(&self.metrics).counter(BYTES_READ_METRIC, partition),
+        };
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
@@ -277,6 +289,7 @@ impl ExecutionPlan for FusedScalarAggregateExec {
                 partition_filter,
                 partial_worker_sem,
                 work_diag,
+                substrate,
             )
             .await?;
             baseline.record_output(batch.num_rows());
@@ -306,6 +319,19 @@ fn scoped_file_scan_config(
     Cow::Owned(scoped)
 }
 
+/// Substrate diagnostic counter handles emitted by [`FusedScalarAggregateExec`].
+#[derive(Clone)]
+struct ScalarSubstrateMetrics {
+    /// Storage files opened across scalar scan workers.
+    files_opened: datafusion::physical_plan::metrics::Count,
+    /// Physical scans built across scalar scan workers.
+    scans_built: datafusion::physical_plan::metrics::Count,
+    /// Column segments scanned across scalar scan workers.
+    segments_scanned: datafusion::physical_plan::metrics::Count,
+    /// Scheduled storage bytes scanned across scalar scan workers.
+    bytes_read: datafusion::physical_plan::metrics::Count,
+}
+
 /// Shared immutable state handed to every spawned scalar aggregate worker.
 struct ScalarWorkerShared {
     /// Immutable scalar aggregate specification.
@@ -319,6 +345,8 @@ struct ScalarWorkerShared {
     cancel: CancellationToken,
     /// Optional work-diagnostic counters.
     work_diag: Option<WorkDiagnosticCounts>,
+    /// Substrate diagnostic counter handles.
+    substrate: ScalarSubstrateMetrics,
     /// Query-owned DataFusion memory pool.
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 }
@@ -456,7 +484,7 @@ async fn scan_morsel(
     spec: &FusedScalarSpec,
     object_store: &Arc<dyn ObjectStore>,
     scan_ctx: &mut ScalarScanBatchCtx<'_>,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<usize> {
     if scan_ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
@@ -479,6 +507,7 @@ async fn scan_morsel(
         None => open_fut.await?,
     };
 
+    let mut segments_scanned = 0usize;
     loop {
         let next_item = match scan_ctx.cancel {
             Some(token) => tokio::select! {
@@ -494,6 +523,7 @@ async fn scan_morsel(
             break;
         };
         let batch = item?;
+        segments_scanned = segments_scanned.saturating_add(1);
         consume_scan_batch(batch, spec, scan_ctx)?;
         let live_bytes = scan_ctx
             .scratch
@@ -502,7 +532,7 @@ async fn scan_morsel(
         reserve_high_water(scan_ctx.reservation, live_bytes)?;
     }
 
-    Ok(())
+    Ok(segments_scanned)
 }
 
 /// Runs one independently spawned adaptive-claim scalar aggregate worker.
@@ -563,14 +593,28 @@ async fn run_scalar_worker(
         work_diag: shared.work_diag.as_ref(),
     };
 
+    let mut w_files_opened = 0usize;
+    let mut w_scans_built = 0usize;
+    let mut w_segments_scanned = 0usize;
+    let mut w_bytes_read = 0usize;
     let mut current_claim = Some(first_claim);
     while let Some(claim) = current_claim {
         while let Some(morsel) = claim.next_morsel() {
-            scan_morsel(morsel, &shared.spec, &shared.object_store, &mut scan_ctx).await?;
+            w_files_opened = w_files_opened.saturating_add(1);
+            w_scans_built = w_scans_built.saturating_add(1);
+            w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
+            let segs =
+                scan_morsel(morsel, &shared.spec, &shared.object_store, &mut scan_ctx).await?;
+            w_segments_scanned = w_segments_scanned.saturating_add(segs);
         }
         drop(claim);
         current_claim = MorselScheduler::claim_for_worker(&shared.scheduler, worker_idx);
     }
+
+    shared.substrate.files_opened.add(w_files_opened);
+    shared.substrate.scans_built.add(w_scans_built);
+    shared.substrate.segments_scanned.add(w_segments_scanned);
+    shared.substrate.bytes_read.add(w_bytes_read);
 
     drop(scratch);
     reservation.sync_exact(acc.allocated_bytes())?;
@@ -2566,6 +2610,7 @@ async fn execute_scalar_scan(
     partition_filter: Option<usize>,
     partial_worker_sem: Arc<OnceLock<Arc<Semaphore>>>,
     work_diag: Option<WorkDiagnosticCounts>,
+    substrate: ScalarSubstrateMetrics,
 ) -> DataFusionResult<(arrow::record_batch::RecordBatch, FusedReservation)> {
     let pool = Arc::clone(context.memory_pool());
     let attempt_cancel = crate::oracle::bindings::bindings_for_task(&context)
@@ -2768,6 +2813,7 @@ async fn execute_scalar_scan(
         scheduler,
         cancel: exec_cancel.clone(),
         work_diag,
+        substrate,
         pool: Arc::clone(&pool),
     });
 

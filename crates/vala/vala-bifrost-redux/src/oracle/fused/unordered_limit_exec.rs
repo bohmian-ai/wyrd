@@ -49,7 +49,9 @@ use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNullExpr, Lit
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter_pushdown::PushedDown;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream,
@@ -79,7 +81,12 @@ use super::top_k_scan::{
 };
 use super::two_pass_exec::{CompositeKeyVal, TwoPassOutputCol, extract_composite_key_val};
 use super::unordered_limit::record_unordered_limit_locked_groups;
-use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler};
+use super::work_diagnostics_enabled;
+use crate::oracle::profile::{
+    BYTES_READ_METRIC, FILES_OPENED_METRIC, GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC,
+    SEGMENTS_SCANNED_METRIC,
+};
+use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
 use crate::oracle::vortex_engine::vector::{
     DecodedSegment, VortexColumn, peel_scan_batch, read_arrow_bytes,
 };
@@ -1985,7 +1992,8 @@ async fn drain_phase_b_stream(
     worker_res: &mut FusedReservation,
     base_bytes: usize,
     attempt_cancel: Option<&CancellationToken>,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<usize> {
+    let mut segments_scanned = 0usize;
     loop {
         let next_item = match attempt_cancel {
             Some(token) => tokio::select! {
@@ -2001,6 +2009,7 @@ async fn drain_phase_b_stream(
             break;
         };
         let batch = item?;
+        segments_scanned = segments_scanned.saturating_add(1);
         #[cfg(test)]
         let _active_guard = ActiveWorkerGuard::enter(&matcher.stats);
         #[cfg(test)]
@@ -2025,7 +2034,7 @@ async fn drain_phase_b_stream(
         )?;
         worker_res.sync(base_bytes)?;
     }
-    Ok(())
+    Ok(segments_scanned)
 }
 
 /// Converts a locked signed integer/temporal value `v` to a DataFusion
@@ -2177,6 +2186,19 @@ fn build_phase_b_primary_pushdown(
 /// Pre-admits counter and tile-scratch backing against [`FusedReservation`]
 /// BEFORE allocating.
 ///
+/// Substrate diagnostic counter handles emitted by [`FusedUnorderedLimitExec`].
+#[derive(Clone)]
+struct UnorderedLimitSubstrateMetrics {
+    /// Storage files opened across pilot and parallel workers.
+    files_opened: Count,
+    /// Physical scans built across pilot and parallel workers.
+    scans_built: Count,
+    /// Column segments scanned across pilot and parallel workers.
+    segments_scanned: Count,
+    /// Scheduled storage bytes scanned across pilot and parallel workers.
+    bytes_read: Count,
+}
+
 /// # Errors
 ///
 /// Returns [`DataFusionError`] on cancellation, scan/decode error, or memory
@@ -2197,6 +2219,7 @@ async fn run_phase_b_worker(
     object_store: Arc<dyn ObjectStore>,
     shared_dicts: Arc<SharedProbeDictCache>,
     pool: Arc<dyn MemoryPool>,
+    substrate: UnorderedLimitSubstrateMetrics,
     attempt_cancel: Option<CancellationToken>,
 ) -> DataFusionResult<(Vec<i64>, FusedReservation)> {
     let mut worker_res = FusedReservation::new("FusedUnorderedLimitExec[worker]", &pool);
@@ -2219,9 +2242,14 @@ async fn run_phase_b_worker(
         "FusedUnorderedLimitExec[prim_dict_probe]",
     );
 
+    let mut w_files_opened = 0usize;
+    let mut w_scans_built = 0usize;
+    let mut w_segments_scanned = 0usize;
+    let mut w_bytes_read = 0usize;
+
     // 1. Drain any remaining batches from the pilot morsel (worker 0 only).
     if let Some(mut stream) = initial_stream.take() {
-        drain_phase_b_stream(
+        let segs = drain_phase_b_stream(
             &mut stream,
             &spec.raw_schema,
             &matcher,
@@ -2234,6 +2262,7 @@ async fn run_phase_b_worker(
             attempt_cancel.as_ref(),
         )
         .await?;
+        w_segments_scanned = w_segments_scanned.saturating_add(segs);
     }
 
     // 2. Process the seeded initial morsel, then steal remaining morsels.
@@ -2242,6 +2271,9 @@ async fn run_phase_b_worker(
         .or_else(|| scheduler.next_for_worker(worker_idx))
     {
         check_cancelled(attempt_cancel.as_ref())?;
+        w_files_opened = w_files_opened.saturating_add(1);
+        w_scans_built = w_scans_built.saturating_add(1);
+        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
         let open_fut = phase_b_source.open_scan_batches(
             Arc::clone(&object_store),
             phase_b_config.as_ref(),
@@ -2258,7 +2290,7 @@ async fn run_phase_b_worker(
             },
             None => open_fut.await?,
         };
-        drain_phase_b_stream(
+        let segs = drain_phase_b_stream(
             &mut batch_stream,
             &spec.raw_schema,
             &matcher,
@@ -2271,7 +2303,13 @@ async fn run_phase_b_worker(
             attempt_cancel.as_ref(),
         )
         .await?;
+        w_segments_scanned = w_segments_scanned.saturating_add(segs);
     }
+
+    substrate.files_opened.add(w_files_opened);
+    substrate.scans_built.add(w_scans_built);
+    substrate.segments_scanned.add(w_segments_scanned);
+    substrate.bytes_read.add(w_bytes_read);
 
     resolver.retire_span();
     Ok((local_counts, worker_res))
@@ -2572,6 +2610,7 @@ async fn run_parallel_escape_worker(
     spec: Arc<FusedUnorderedLimitSpec>,
     object_store: Arc<dyn ObjectStore>,
     pool: Arc<dyn MemoryPool>,
+    substrate: UnorderedLimitSubstrateMetrics,
     attempt_cancel: Option<CancellationToken>,
     #[cfg(test)] stats: Arc<PhaseBStats>,
 ) -> DataFusionResult<(HashMap<Vec<CompositeKeyVal>, i64>, usize, FusedReservation)> {
@@ -2582,6 +2621,10 @@ async fn run_parallel_escape_worker(
     ))?;
     let mut local_map: HashMap<Vec<CompositeKeyVal>, i64> = HashMap::with_capacity(init_cap);
     let mut map_key_heap_bytes = 0usize;
+    let mut w_files_opened = 0usize;
+    let mut w_scans_built = 0usize;
+    let mut w_segments_scanned = 0usize;
+    let mut w_bytes_read = 0usize;
 
     let vx_session = spec.vortex_source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
@@ -2602,6 +2645,7 @@ async fn run_parallel_escape_worker(
                 break;
             };
             let scan_batch = item?;
+            w_segments_scanned = w_segments_scanned.saturating_add(1);
             #[cfg(test)]
             let _active_guard = ActiveWorkerGuard::enter(&stats);
             let live_map_bytes =
@@ -2637,6 +2681,9 @@ async fn run_parallel_escape_worker(
         .or_else(|| scheduler.next_for_worker(worker_idx))
     {
         check_cancelled(attempt_cancel.as_ref())?;
+        w_files_opened = w_files_opened.saturating_add(1);
+        w_scans_built = w_scans_built.saturating_add(1);
+        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
         let open_fut = spec.vortex_source.open_scan_batches(
             Arc::clone(&object_store),
             &spec.file_scan_config,
@@ -2668,6 +2715,7 @@ async fn run_parallel_escape_worker(
                 break;
             };
             let scan_batch = item?;
+            w_segments_scanned = w_segments_scanned.saturating_add(1);
             #[cfg(test)]
             let _active_guard = ActiveWorkerGuard::enter(&stats);
             let live_map_bytes =
@@ -2697,6 +2745,11 @@ async fn run_parallel_escape_worker(
             }
         }
     }
+
+    substrate.files_opened.add(w_files_opened);
+    substrate.scans_built.add(w_scans_built);
+    substrate.segments_scanned.add(w_segments_scanned);
+    substrate.bytes_read.add(w_bytes_read);
 
     let retained = hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(local_map.capacity())
         .saturating_add(map_key_heap_bytes);
@@ -2765,6 +2818,16 @@ async fn execute_unordered_limit_inner(
             None,
             EMPTY_PHASE_B_STATS,
         ));
+    }
+
+    let substrate = UnorderedLimitSubstrateMetrics {
+        files_opened: MetricBuilder::new(metrics).counter(FILES_OPENED_METRIC, partition),
+        scans_built: MetricBuilder::new(metrics).counter(SCANS_BUILT_METRIC, partition),
+        segments_scanned: MetricBuilder::new(metrics).counter(SEGMENTS_SCANNED_METRIC, partition),
+        bytes_read: MetricBuilder::new(metrics).counter(BYTES_READ_METRIC, partition),
+    };
+    if work_diagnostics_enabled() {
+        let _ = MetricBuilder::new(metrics).counter(GENERIC_DECODE_SPANS_METRIC, partition);
     }
 
     let pool = Arc::clone(context.memory_pool());
@@ -2853,6 +2916,9 @@ async fn execute_unordered_limit_inner(
             break;
         };
         pilot_morsels_scanned = pilot_morsels_scanned.saturating_add(1);
+        substrate.files_opened.add(1);
+        substrate.scans_built.add(1);
+        substrate.bytes_read.add(file_scanned_bytes(&morsel.file));
         let open_fut = spec.vortex_source.open_scan_batches(
             Arc::clone(&object_store),
             &spec.file_scan_config,
@@ -2878,6 +2944,7 @@ async fn execute_unordered_limit_inner(
                 break;
             };
             let scan_batch = item?;
+            substrate.segments_scanned.add(1);
             let live_pilot_bytes = locked_keys
                 .capacity()
                 .saturating_mul(size_of::<Vec<CompositeKeyVal>>())
@@ -3044,6 +3111,7 @@ async fn execute_unordered_limit_inner(
             let spec = Arc::clone(&spec);
             let object_store = Arc::clone(&object_store);
             let pool = Arc::clone(&pool);
+            let substrate_w = substrate.clone();
             let cancel = Some(worker_cancel.clone());
             #[cfg(test)]
             let stats_w = Arc::clone(&escape_stats);
@@ -3055,6 +3123,7 @@ async fn execute_unordered_limit_inner(
                 spec,
                 object_store,
                 pool,
+                substrate_w,
                 cancel,
                 #[cfg(test)]
                 stats_w,
@@ -3250,6 +3319,7 @@ async fn execute_unordered_limit_inner(
         let object_store = Arc::clone(&object_store);
         let shared_dicts = Arc::clone(&shared_dicts);
         let pool = Arc::clone(&pool);
+        let substrate_w = substrate.clone();
         let cancel = Some(worker_cancel.clone());
         join_set.spawn(run_phase_b_worker(
             worker_idx,
@@ -3263,6 +3333,7 @@ async fn execute_unordered_limit_inner(
             object_store,
             shared_dicts,
             pool,
+            substrate_w,
             cancel,
         ));
     }

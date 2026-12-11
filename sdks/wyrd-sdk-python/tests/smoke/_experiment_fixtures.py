@@ -73,6 +73,7 @@ COMPACT_DISCOVERY_CONTROLS: tuple[str, ...] = (
 """The exact three compact hosted tool controls expected in initial provider requests."""
 
 REQUIRED_REVIEW_TOOLS: tuple[str, ...] = (
+    "code.run",
     "experiments.search_runs",
     "experiments.list_artifacts",
     "cards.list",
@@ -440,6 +441,7 @@ def _drive_experiment_review_turn(
                 response_id="resp_refuse_missing_tools",
             )
         describe_calls = [
+            _function_call_item("desc_code_run", "wyrd_describe_tool", {"tool": "code.run"}),
             _function_call_item(
                 "desc_search_runs", "wyrd_describe_tool", {"tool": "experiments.search_runs"}
             ),
@@ -460,6 +462,7 @@ def _drive_experiment_review_turn(
     # Turn 3: after wyrd_describe_tool -> call experiments.search_runs for finished Runs.
     if "desc_search_runs" in tool_outputs and "search_runs" not in tool_outputs:
         desc_ids = (
+            "desc_code_run",
             "desc_search_runs",
             "desc_list_artifacts",
             "desc_cards_list",
@@ -947,19 +950,28 @@ def _build_review_service(model_name: str) -> Service:
         "Use the hosted tool discovery controls (wyrd_search_tools, wyrd_describe_tool, wyrd_tool) "
         "to inspect the latest finished Run of the named Experiment. "
         "Steps: "
-        "1) Discover and describe the Experiment and Artifact tools. "
-        "2) Call experiments.search_runs with statuses=['finished'] to select the latest finished Run. "
-        "3) Call experiments.list_artifacts for that Run and cards.list(kind='Artifact') to resolve "
-        "the exact Artifact CardRef (kind, name, version, uid) matching each output's storage_path. "
-        "4) Call artifacts.list_files on both Artifacts to get their exact file paths. "
-        "5) Call artifacts.download to download the plot PNG into /work/plot.png, then call "
-        "artifacts.open on that returned /work path with selection={'image': {}} to inspect the plot. "
-        "6) Call artifacts.open on the CSV table with selection={'table': {'limit': 50}} to inspect its rows. "
-        "7) Return a passing Verdict whose data holds: selected_run_id, plot_max_category (largest bar label "
-        "from the plot), plot_max_value (its integer value from the plot), table_selected_count "
-        f"(integer count for segment '{TABLE_TARGET_SEGMENT}' from the table), table_total "
-        "(integer sum of all count values in the table), plot_artifact_uid, plot_artifact_version, "
-        "table_artifact_uid, table_artifact_version. "
+        "1) Call wyrd_search_tools once, then batch wyrd_describe_tool calls in parallel for "
+        "code.run, experiments.search_runs, experiments.list_artifacts, cards.list, "
+        "artifacts.list_files, artifacts.download, and artifacts.open. "
+        "2) Use ONE code.run Python script with `await call_tool(name, arguments)` to chain all "
+        "JSON tool calls in a single turn: call experiments.search_runs(experiment=..., "
+        "statuses=['finished']) to pick the latest finished Run, call experiments.list_artifacts "
+        "and cards.list(kind='Artifact') to match each output's storage_path to its exact Artifact "
+        "CardRef (kind, name, version, uid), call artifacts.list_files on both Artifacts, call "
+        "artifacts.download to download the plot PNG into /work/plot.png, call artifacts.open on "
+        "the CSV table with selection={'table': {'limit': 50}} to compute the count for segment "
+        f"'{TABLE_TARGET_SEGMENT}' and the total count across all segments, and print a compact "
+        "JSON summary containing selected_run_id, plot_artifact_uid, plot_artifact_version, "
+        "table_artifact_uid, table_artifact_version, downloaded plot workspace path, table values, "
+        "and the CSV reference returned by artifacts.open. "
+        "3) Call artifacts.open DIRECTLY via wyrd_tool (not inside code.run) on the returned "
+        "/work/plot.png workspace path with selection={'image': {}} so the plot image pixels are "
+        "delivered to your vision input. "
+        "4) Return a passing Verdict whose data holds: selected_run_id, plot_max_category (largest "
+        "bar label from the plot), plot_max_value (its integer value from the plot), "
+        f"table_selected_count (integer count for segment '{TABLE_TARGET_SEGMENT}' from the table), "
+        "table_total (integer sum of all count values in the table), plot_artifact_uid, "
+        "plot_artifact_version, table_artifact_uid, table_artifact_version. "
         "Cite the exact references returned by artifacts.open for both the plot and table."
     )
     reviewer = Agent(
@@ -981,7 +993,7 @@ def _build_review_service(model_name: str) -> Service:
         ),
         tool_names=list(REQUIRED_REVIEW_TOOLS),
         execution_route=ExecutionRoute.wyrd_gateway(deployment="openai"),
-        run_config=AgentRunConfig(max_iterations=20, timeout_ms=120_000),
+        run_config=AgentRunConfig(max_iterations=12, timeout_ms=120_000),
     )
     verifier = Verifier(
         "experiment-review",

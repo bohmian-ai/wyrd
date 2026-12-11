@@ -130,6 +130,25 @@ pub fn request_from_conversation(
     let mut messages = seed_messages.to_vec();
     let provider = validate_prompt_loop_request(agent, template)?;
     let name = template.provider();
+    // Track provider call `id` -> function `name` for Gemini 3.x turns so
+    // `functionResponse` carries both the original function `name` and `id`.
+    let mut gemini_call_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let record_gemini_calls =
+        |message: &MessageNum, map: &mut std::collections::HashMap<String, String>| {
+            if let MessageNum::Gemini(content) = message {
+                for part in &content.parts {
+                    if let GooglePart::FunctionCall { function_call, .. } = part
+                        && let Some(id) = &function_call.id
+                    {
+                        map.insert(id.clone(), function_call.name.clone());
+                    }
+                }
+            }
+        };
+    for message in seed_messages {
+        record_gemini_calls(message, &mut gemini_call_names);
+    }
     // An OpenAI Chat tool message carries text only, and the tool messages
     // answering one assistant turn must follow it together, so tool media
     // waits here until the last of them is written.
@@ -142,12 +161,23 @@ pub fn request_from_conversation(
             media,
         } = turn
         {
-            let (message, after) =
-                tool_result_messages(provider, &name, call_id, *ok, content, media)?;
+            let gemini_fn_name = gemini_call_names.get(call_id).map(String::as_str);
+            let (message, after) = tool_result_messages(
+                provider,
+                &name,
+                call_id,
+                gemini_fn_name,
+                *ok,
+                content,
+                media,
+            )?;
             messages.push(message);
             held.extend(after);
         } else {
             messages.append(&mut held);
+            if let ConversationTurn::Assistant { message } = turn {
+                record_gemini_calls(message, &mut gemini_call_names);
+            }
             append_turn_message(agent, provider, &mut messages, turn)?;
         }
     }
@@ -262,7 +292,23 @@ pub fn rebuild_request_messages(
             for msg in new_messages {
                 match msg {
                     MessageNum::Gemini(message) if message.role != "system" => {
-                        req.contents.push(message.clone());
+                        let is_fn_resp = message
+                            .parts
+                            .iter()
+                            .any(|part| matches!(part, GooglePart::FunctionResponse { .. }));
+                        if is_fn_resp
+                            && message.role == "user"
+                            && let Some(last) = req.contents.last_mut()
+                            && last.role == "user"
+                            && last
+                                .parts
+                                .iter()
+                                .any(|part| matches!(part, GooglePart::FunctionResponse { .. }))
+                        {
+                            last.parts.extend(message.parts.iter().cloned());
+                        } else {
+                            req.contents.push(message.clone());
+                        }
                     }
                     MessageNum::Gemini(_) => {}
                     _ => return Err(mismatch(ProviderName::Google)),
@@ -458,6 +504,7 @@ fn tool_result_messages(
     provider: PromptLoopSupport,
     name: &ProviderName,
     call_id: &str,
+    gemini_fn_name: Option<&str>,
     ok: bool,
     content: &serde_json::Value,
     media: &[MediaRef],
@@ -532,9 +579,14 @@ fn tool_result_messages(
             )
         }
         PromptLoopSupport::Gemini => {
+            let (response_id, response_name) = match gemini_fn_name {
+                Some(fn_name) => (Some(call_id.to_owned()), fn_name.to_owned()),
+                None => (None, call_id.to_owned()),
+            };
             let mut parts = vec![GooglePart::FunctionResponse {
                 function_response: GoogleFunctionResponse {
-                    name: call_id.to_owned(),
+                    id: response_id,
+                    name: response_name,
                     response: serde_json::json!({ "content": content }),
                 },
             }];

@@ -281,6 +281,7 @@ pub(crate) mod common {
                         },
                         GooglePart::FunctionCall {
                             function_call: GoogleFunctionCall {
+                                id: None,
                                 name: "lookup".to_string(),
                                 args: json!({"q": "hello"}),
                             },

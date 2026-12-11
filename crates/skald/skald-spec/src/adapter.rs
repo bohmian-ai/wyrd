@@ -110,10 +110,15 @@ impl<'a> ResponseAdapter<'a> {
                         .iter()
                         .filter_map(|part| match part {
                             GooglePart::FunctionCall { function_call, .. } => Some(ToolCallView {
-                                id: Cow::Borrowed(&function_call.name),
+                                id: Cow::Borrowed(
+                                    function_call
+                                        .id
+                                        .as_deref()
+                                        .unwrap_or(function_call.name.as_str()),
+                                ),
                                 name: Cow::Borrowed(&function_call.name),
-                                // Gemini function calls do not expose a
-                                // separate call id and store args as JSON.
+                                // Gemini stores args as JSON; preserve provider `id` when present,
+                                // falling back to the function name for older responses without `id`.
                                 arguments: Cow::Owned(function_call.args.to_string()),
                             }),
                             _ => None,

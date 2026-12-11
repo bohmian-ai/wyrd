@@ -219,3 +219,83 @@ async fn signed_function_call_replays_its_signature_on_continuation() {
         assert_eq!(result_turn["function_response"]["name"], "lookup");
     }
 }
+
+/// Two parallel Gemini 3.x calls to the same function with distinct provider
+/// `id`s preserve both `id`s and their `thoughtSignature`s on replay, emit one
+/// merged `user` turn carrying both `function_response` parts with original
+/// `name` and matching `id`, and execute both tool calls in order.
+///
+/// # Panics
+/// Panics when the run fails or any replayed call/response `id` or `name` disagrees.
+#[tokio::test]
+async fn parallel_same_name_calls_preserve_provider_ids_and_merge_user_turn() {
+    let call_a = serde_json::json!({
+        "functionCall": {"id": "call_a", "name": "lookup", "args": {"q": "first"}},
+        "thoughtSignature": "sig-a"
+    });
+    let call_b = serde_json::json!({
+        "functionCall": {"id": "call_b", "name": "lookup", "args": {"q": "second"}},
+        "thoughtSignature": "sig-b"
+    });
+    let gateway = Arc::new(RecordingGoogleGateway {
+        replies: Mutex::new(VecDeque::from([
+            serde_json::json!({"candidates": [{
+                "content": {"role": "model", "parts": [call_a, call_b]},
+                "finishReason": "STOP"
+            }]}),
+            serde_json::json!({"candidates": [{
+                "content": {"role": "model", "parts": [{"text": "both done"}]},
+                "finishReason": "STOP"
+            }]}),
+        ])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let tool = Arc::new(RecordingTool::new(
+        "lookup",
+        serde_json::json!({"found": true}),
+    ));
+    let prompt = Prompt::from_native(
+        SpecPrompt::new(gemini_request(Vec::new()), "gemini-3.8-flash")
+            .expect("Gemini prompt should build"),
+    );
+    let run = Agent::new(prompt)
+        .with_tool(tool.clone())
+        .with_run_config(RunConfig {
+            max_iterations: 3,
+            ..Default::default()
+        })
+        .with_execution_route(wyrd_spec::ExecutionRoute::WyrdGateway {
+            deployment: ProviderDeploymentName::new("primary").expect("deployment name"),
+        })
+        .with_gateway_caller(gateway.clone())
+        .run_with(&ProviderRegistry::new(), None, "check both")
+        .await
+        .expect("Gemini parallel tool loop runs");
+
+    assert_eq!(run.output, "both done");
+    assert_eq!(tool.calls().len(), 2);
+    let requests = gateway.requests.lock().expect("requests lock");
+    assert_eq!(requests.len(), 2);
+    let contents = requests[1]["contents"].as_array().expect("contents");
+    assert_eq!(
+        contents.len(),
+        3,
+        "parallel tool results must merge into one user turn: {contents:?}"
+    );
+    let model_parts = contents[1]["parts"].as_array().expect("model parts");
+    assert_eq!(model_parts[0]["function_call"]["id"], "call_a");
+    assert_eq!(model_parts[0]["function_call"]["name"], "lookup");
+    assert_eq!(model_parts[0]["thought_signature"], "sig-a");
+    assert_eq!(model_parts[1]["function_call"]["id"], "call_b");
+    assert_eq!(model_parts[1]["function_call"]["name"], "lookup");
+    assert_eq!(model_parts[1]["thought_signature"], "sig-b");
+
+    let response_turn = &contents[2];
+    assert_eq!(response_turn["role"], "user");
+    let response_parts = response_turn["parts"].as_array().expect("response parts");
+    assert_eq!(response_parts.len(), 2);
+    assert_eq!(response_parts[0]["function_response"]["id"], "call_a");
+    assert_eq!(response_parts[0]["function_response"]["name"], "lookup");
+    assert_eq!(response_parts[1]["function_response"]["id"], "call_b");
+    assert_eq!(response_parts[1]["function_response"]["name"], "lookup");
+}

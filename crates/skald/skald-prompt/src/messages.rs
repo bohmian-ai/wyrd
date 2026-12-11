@@ -215,6 +215,7 @@ pub fn google_file_data_part(
 pub fn google_function_response_part(name: impl Into<String>, response: Value) -> GooglePart {
     GooglePart::FunctionResponse {
         function_response: GoogleFunctionResponse {
+            id: None,
             name: name.into(),
             response,
         },

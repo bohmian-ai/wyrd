@@ -180,12 +180,17 @@ pub struct GoogleFileData {
 /// Function call the model requested.
 ///
 /// Decoding is deliberately permissive (no `deny_unknown_fields`): Gemini and
-/// Vertex add members such as call identifiers, which are ignored rather than
-/// failing the whole answer. The part-level thought signature lives on
+/// Vertex may add members without failing the whole answer. The provider call
+/// `id` is preserved when present so replay and `functionResponse` match the
+/// exact call. The part-level thought signature lives on
 /// [`GooglePart::FunctionCall`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct GoogleFunctionCall {
+    /// Provider-assigned call identifier, present on Gemini 3.x models and
+    /// required to disambiguate parallel calls to the same function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     pub args: Value,
 }
@@ -194,6 +199,9 @@ pub struct GoogleFunctionCall {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GoogleFunctionResponse {
+    /// Provider-assigned call identifier echoed from [`GoogleFunctionCall::id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     pub response: Value,
 }

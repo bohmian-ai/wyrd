@@ -67,6 +67,7 @@ impl ProviderMessageConversion<GoogleContent> for OpenAiChatMessage {
                 role: "user".to_string(),
                 parts: vec![GooglePart::FunctionResponse {
                     function_response: GoogleFunctionResponse {
+                        id: None,
                         name: self.tool_call_id.clone().unwrap_or_default(),
                         response: Value::String(openai_message_text(self)),
                     },
@@ -78,6 +79,7 @@ impl ProviderMessageConversion<GoogleContent> for OpenAiChatMessage {
         if let Some(tool_calls) = &self.tool_calls {
             parts.extend(tool_calls.iter().map(|call| GooglePart::FunctionCall {
                 function_call: GoogleFunctionCall {
+                    id: None,
                     name: call.function.name.clone(),
                     args: serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null),
                 },
@@ -152,6 +154,7 @@ impl ProviderMessageConversion<GoogleContent> for AnthropicMessage {
                 AnthropicContentBlock::ToolUse { name, input, .. } => {
                     Some(GooglePart::FunctionCall {
                         function_call: GoogleFunctionCall {
+                            id: None,
                             name: name.clone(),
                             args: input.clone(),
                         },
@@ -161,6 +164,7 @@ impl ProviderMessageConversion<GoogleContent> for AnthropicMessage {
                 AnthropicContentBlock::ToolResult { content, .. } => {
                     Some(GooglePart::FunctionResponse {
                         function_response: GoogleFunctionResponse {
+                            id: None,
                             name: "tool_result".to_string(),
                             response: Value::String(anthropic_tool_result_content_text(content)),
                         },

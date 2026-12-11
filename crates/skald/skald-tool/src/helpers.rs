@@ -66,6 +66,7 @@ pub fn anthropic_tool_result_block(
 pub fn google_function_call_part(name: impl Into<String>, args: serde_json::Value) -> GooglePart {
     GooglePart::FunctionCall {
         function_call: GoogleFunctionCall {
+            id: None,
             name: name.into(),
             args,
         },
@@ -80,6 +81,7 @@ pub fn google_function_response_part(
 ) -> GooglePart {
     GooglePart::FunctionResponse {
         function_response: GoogleFunctionResponse {
+            id: None,
             name: name.into(),
             response,
         },

@@ -203,6 +203,29 @@ impl<T> Catalog<T> {
                     jsonschema::error::ValidationErrorKind::Required { property } => {
                         format!("missing required property {property} (violates `required`)")
                     }
+                    jsonschema::error::ValidationErrorKind::AdditionalProperties { .. } => {
+                        let schema_ptr = error.schema_path().as_str();
+                        let parent_ptr = schema_ptr
+                            .strip_suffix("/additionalProperties")
+                            .unwrap_or("");
+                        let allowed = item
+                            .entry
+                            .input_schema
+                            .pointer(parent_ptr)
+                            .and_then(|node| node.get("properties"))
+                            .and_then(Value::as_object)
+                            .map(|props| {
+                                let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+                                keys.sort_unstable();
+                                keys.join(", ")
+                            });
+                        match allowed {
+                            Some(keys) if !keys.is_empty() => format!(
+                                "unexpected property; allowed properties: [{keys}] (violates `additionalProperties`)"
+                            ),
+                            _ => "violates `additionalProperties`".to_owned(),
+                        }
+                    }
                     _ => format!("violates `{}`", error.kind().keyword()),
                 };
                 format!("at `{path}`: {detail} (schema `{}`)", error.schema_path())

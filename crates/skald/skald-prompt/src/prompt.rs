@@ -349,6 +349,7 @@ fn google_tool_result(name: String, content: &str) -> GoogleContent {
         role: "user".to_owned(),
         parts: vec![GooglePart::FunctionResponse {
             function_response: GoogleFunctionResponse {
+                id: None,
                 name,
                 response: serde_json::json!({ "content": content }),
             },

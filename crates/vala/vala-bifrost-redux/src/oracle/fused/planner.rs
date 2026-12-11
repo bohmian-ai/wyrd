@@ -25,8 +25,8 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::datasource::physical_plan::FileScanConfig;
-use datafusion::physical_expr::expressions::{Column, Literal};
-use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
+use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
+use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -43,7 +43,7 @@ use super::admission::{
     SecondaryScalarOrder, TwoPassAdmissionSpec, TwoPassEligibilityInput,
 };
 use super::aggregate_exec::FusedScalarAggregateExec;
-use super::dictionary::countwalk::{DictGroupAggKind, DictTopKSpec};
+use super::dictionary::countwalk::{DictGroupAggKind, DictTopKSpec, LengthMetric};
 use super::distinct::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec};
 use super::distinct_exec::{FusedDistinctRidersExec, FusedDistinctRidersSpec};
 use super::grouped_exec::{FusedDictGroupExec, FusedDictGroupSpec};
@@ -428,13 +428,19 @@ fn try_fuse_dict_group_aggregate(
         aggs.push(kind);
     }
 
-    // Verify exact output schema column count and types.
-    if 1 + aggs.len() != out_schema.fields().len() {
+    // Verify exact output schema column count and types across Single, Final,
+    // and Partial modes (`AvgLengthSameCol` emits `[UInt64, Float64]` in Partial).
+    let expected_agg_cols: usize = aggs.iter().map(|a| a.output_col_count(output_mode)).sum();
+    if 1 + expected_agg_cols != out_schema.fields().len() {
         return None;
     }
-    for (agg, actual_field) in aggs.iter().zip(out_schema.fields().iter().skip(1)) {
-        if agg.output_type() != *actual_field.data_type() {
-            return None;
+    let mut field_idx = 1_usize;
+    for agg in &aggs {
+        for exp_dt in agg.output_types(output_mode) {
+            if out_schema.field(field_idx).data_type() != &exp_dt {
+                return None;
+            }
+            field_idx += 1;
         }
     }
 
@@ -2205,6 +2211,103 @@ fn try_fuse_unordered_grouped_limit(
     )))
 }
 
+/// Extracts a [`LengthMetric`] when `expr` evaluates `character_length` /
+/// `char_length` / `length` (on UTF-8) or `octet_length` / `byte_length` (on
+/// UTF-8 or binary) directly over `source_scan_col`, peeling any lossless
+/// numeric casts DataFusion inserts around the length result for `AVG`/`SUM`
+/// and any lossless string/binary representation casts on `source_scan_col`.
+fn extract_same_col_length_metric(
+    expr: &Arc<dyn PhysicalExpr>,
+    leaf: &MatchedLeaf,
+    source_scan_col: usize,
+) -> Option<LengthMetric> {
+    let mut cur = compose_expr_onto_raw(expr, leaf)?;
+    // Peel lossless widening/numeric casts inserted by DataFusion around
+    // `character_length`/`octet_length` (e.g. `Int32 -> Float64` for `AVG`,
+    // `Int32 -> Int64` for `SUM`). Never peel narrowing integer casts.
+    while let Some(cast) = (cur.as_ref() as &dyn Any).downcast_ref::<CastExpr>() {
+        let inner = cast.expr();
+        let inner_dt = inner.data_type(&leaf.raw_schema).ok()?;
+        let lossless = matches!(
+            (&inner_dt, cast.cast_type()),
+            (
+                DataType::Int32,
+                DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            ) | (
+                DataType::Int64,
+                DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            ) | (
+                DataType::UInt32,
+                DataType::UInt32 | DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            ) | (DataType::UInt64, DataType::UInt64 | DataType::Float64)
+        );
+        if !lossless {
+            break;
+        }
+        cur = Arc::clone(inner);
+    }
+
+    let sfn = (cur.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>()?;
+    if sfn.args().len() != 1 {
+        return None;
+    }
+
+    // Peel optional guaranteed-lossless string/binary representation casts on
+    // the length argument (never peeling narrowing casts such as
+    // `LargeUtf8 -> Utf8`, `LargeBinary -> Binary`, `Utf8View -> Utf8`, or
+    // `BinaryView -> Binary`, which can overflow 32-bit offsets).
+    let mut arg = Arc::clone(&sfn.args()[0]);
+    while let Some(cast) = (arg.as_ref() as &dyn Any).downcast_ref::<CastExpr>() {
+        let inner = cast.expr();
+        let inner_dt = inner.data_type(&leaf.raw_schema).ok()?;
+        let lossless_str_or_bin = matches!(
+            (&inner_dt, cast.cast_type()),
+            (
+                DataType::Utf8,
+                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
+            ) | (DataType::Utf8View, DataType::Utf8View | DataType::LargeUtf8,)
+                | (DataType::LargeUtf8, DataType::LargeUtf8)
+                | (
+                    DataType::Binary,
+                    DataType::Binary | DataType::BinaryView | DataType::LargeBinary,
+                )
+                | (
+                    DataType::BinaryView,
+                    DataType::BinaryView | DataType::LargeBinary,
+                )
+                | (DataType::LargeBinary, DataType::LargeBinary)
+        );
+        if !lossless_str_or_bin {
+            break;
+        }
+        arg = Arc::clone(inner);
+    }
+
+    let col = (arg.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+    if col.index() != source_scan_col {
+        return None;
+    }
+    let src_dt = leaf.raw_schema.field(source_scan_col).data_type();
+    // Verify concrete built-in DataFusion scalar UDF identity (never matching
+    // by function name alone) so custom UDFs named `character_length` or
+    // `octet_length` are declined.
+    let udf_any = sfn.fun().inner().as_ref() as &dyn Any;
+    if udf_any.is::<datafusion::functions::string::octet_length::OctetLengthFunc>()
+        && is_str_or_bin_type(src_dt)
+    {
+        Some(LengthMetric::ByteLength)
+    } else if udf_any.is::<datafusion::functions::unicode::character_length::CharacterLengthFunc>()
+        && matches!(
+            src_dt,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    {
+        Some(LengthMetric::CharLength)
+    } else {
+        None
+    }
+}
+
 /// Converts one DataFusion [`AggregateFunctionExpr`] into a
 /// [`DictGroupAggKind`] referencing `source_scan_col` (or `COUNT(*)`).
 fn match_dict_group_aggr(
@@ -2212,10 +2315,10 @@ fn match_dict_group_aggr(
     leaf: &MatchedLeaf,
     source_scan_col: usize,
 ) -> Option<DictGroupAggKind> {
-    let name = aggr.fun().name();
+    let builtin = identify_builtin_scalar_aggr(aggr)?;
     let args = aggr.expressions();
-    match name {
-        "count" => {
+    match builtin {
+        BuiltinScalarAggr::Count => {
             if is_count_star_aggr(aggr) {
                 return Some(DictGroupAggKind::CountStar);
             }
@@ -2228,26 +2331,72 @@ fn match_dict_group_aggr(
             }
             None
         }
-        "min" | "max" => {
+        BuiltinScalarAggr::Avg => {
+            if args.len() != 1 || *aggr.field().data_type() != DataType::Float64 {
+                return None;
+            }
+            let metric = extract_same_col_length_metric(&args[0], leaf, source_scan_col)?;
+            Some(DictGroupAggKind::AvgLengthSameCol { metric })
+        }
+        BuiltinScalarAggr::Sum => {
+            if args.len() != 1 {
+                return None;
+            }
+            let output_type = aggr.field().data_type().clone();
+            if !matches!(
+                output_type,
+                DataType::Int64 | DataType::UInt64 | DataType::Float64
+            ) {
+                return None;
+            }
+            let metric = extract_same_col_length_metric(&args[0], leaf, source_scan_col)?;
+            Some(DictGroupAggKind::SumLengthSameCol {
+                metric,
+                output_type,
+            })
+        }
+        BuiltinScalarAggr::Min | BuiltinScalarAggr::Max => {
             if args.len() != 1 {
                 return None;
             }
             let composed = compose_expr_onto_raw(&args[0], leaf)?;
-            let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-            if col.index() != source_scan_col {
+            if let Some(col) = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()
+                && col.index() == source_scan_col
+            {
+                let dt = leaf.raw_schema.field(source_scan_col).data_type().clone();
+                if !is_str_or_bin_type(&dt) {
+                    return None;
+                }
+                return Some(if matches!(builtin, BuiltinScalarAggr::Min) {
+                    DictGroupAggKind::MinSameCol { data_type: dt }
+                } else {
+                    DictGroupAggKind::MaxSameCol { data_type: dt }
+                });
+            }
+            let output_type = aggr.field().data_type().clone();
+            if !matches!(
+                output_type,
+                DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Float64
+            ) {
                 return None;
             }
-            let dt = leaf.raw_schema.field(source_scan_col).data_type().clone();
-            if !is_str_or_bin_type(&dt) {
-                return None;
-            }
-            Some(if name == "min" {
-                DictGroupAggKind::MinSameCol { data_type: dt }
+            let metric = extract_same_col_length_metric(&args[0], leaf, source_scan_col)?;
+            Some(if matches!(builtin, BuiltinScalarAggr::Min) {
+                DictGroupAggKind::MinLengthSameCol {
+                    metric,
+                    output_type,
+                }
             } else {
-                DictGroupAggKind::MaxSameCol { data_type: dt }
+                DictGroupAggKind::MaxLengthSameCol {
+                    metric,
+                    output_type,
+                }
             })
         }
-        _ => None,
     }
 }
 
@@ -3371,6 +3520,150 @@ mod tests {
             "direct `.open_object_store(` calls in src/oracle/ production code bypass VortexStoreSession; \
              route through `vortex_scan::open_session_vortex_file` or `open_session_footer` instead:\n{}",
             violations.join("\n")
+        );
+    }
+
+    /// Verifies that `extract_same_col_length_metric` requires concrete
+    /// built-in DataFusion `CharacterLengthFunc` / `OctetLengthFunc` identity
+    /// (declining custom UDFs that merely share the name `"character_length"`
+    /// or `"octet_length"`) and declines narrowing string/binary casts such as
+    /// `LargeUtf8 -> Utf8` while accepting guaranteed-lossless casts such as
+    /// `Utf8 -> LargeUtf8`.
+    #[test]
+    fn length_metric_matcher_rejects_custom_udf_and_narrowing_string_casts() {
+        use arrow::datatypes::{Field, Schema};
+        use datafusion::common::config::ConfigOptions;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::logical_expr::{
+            ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+        };
+        use datafusion::physical_expr::expressions::CastExpr;
+        use vortex::session::VortexSession;
+        use vortex_datafusion::VortexSource;
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct CustomNamedLenUdf {
+            name: &'static str,
+            sig: Signature,
+        }
+
+        impl ScalarUDFImpl for CustomNamedLenUdf {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn signature(&self) -> &Signature {
+                &self.sig
+            }
+            fn return_type(&self, _arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
+                Ok(DataType::Int32)
+            }
+            fn invoke_with_args(
+                &self,
+                _args: ScalarFunctionArgs,
+            ) -> datafusion::error::Result<ColumnarValue> {
+                unreachable!("planner-only test")
+            }
+        }
+
+        let raw_schema = Arc::new(Schema::new(vec![
+            Field::new("s_utf8", DataType::Utf8, true),
+            Field::new("s_large", DataType::LargeUtf8, true),
+        ]));
+        let vortex_source = Arc::new(VortexSource::new(
+            Arc::clone(&raw_schema).into(),
+            VortexSession::empty(),
+        ));
+        let file_scan_config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::clone(&vortex_source)
+                as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        )
+        .build();
+        let leaf = MatchedLeaf {
+            file_scan_config,
+            vortex_source,
+            raw_schema: Arc::clone(&raw_schema),
+            scan_stats: None,
+            cols: vec![LeafCol::Scan(0), LeafCol::Scan(1)],
+            input_schema: Arc::clone(&raw_schema),
+        };
+        let cfg = Arc::new(ConfigOptions::default());
+        let return_i32 = Arc::new(Field::new("len", DataType::Int32, true));
+
+        // 1. Custom UDF named "character_length" MUST be declined.
+        let custom_char = Arc::new(ScalarUDF::new_from_impl(CustomNamedLenUdf {
+            name: "character_length",
+            sig: Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+        }));
+        let custom_char_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "character_length",
+            custom_char,
+            vec![Arc::new(Column::new("s_utf8", 0))],
+            Arc::clone(&return_i32),
+            Arc::clone(&cfg),
+        ));
+        assert_eq!(
+            extract_same_col_length_metric(&custom_char_expr, &leaf, 0),
+            None,
+            "custom UDF named character_length must be declined"
+        );
+
+        // 2. Custom UDF named "octet_length" MUST be declined.
+        let custom_octet = Arc::new(ScalarUDF::new_from_impl(CustomNamedLenUdf {
+            name: "octet_length",
+            sig: Signature::exact(vec![DataType::Utf8], Volatility::Immutable),
+        }));
+        let custom_octet_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "octet_length",
+            custom_octet,
+            vec![Arc::new(Column::new("s_utf8", 0))],
+            Arc::clone(&return_i32),
+            Arc::clone(&cfg),
+        ));
+        assert_eq!(
+            extract_same_col_length_metric(&custom_octet_expr, &leaf, 0),
+            None,
+            "custom UDF named octet_length must be declined"
+        );
+
+        // 3. Built-in CharacterLengthFunc with guaranteed-lossless Utf8 -> LargeUtf8 is accepted.
+        let builtin_char = datafusion::functions::unicode::character_length();
+        let widen_arg: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+            Arc::new(Column::new("s_utf8", 0)),
+            DataType::LargeUtf8,
+            None,
+        ));
+        let builtin_widen_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "character_length",
+            Arc::clone(&builtin_char),
+            vec![widen_arg],
+            Arc::clone(&return_i32),
+            Arc::clone(&cfg),
+        ));
+        assert_eq!(
+            extract_same_col_length_metric(&builtin_widen_expr, &leaf, 0),
+            Some(LengthMetric::CharLength),
+            "built-in character_length with lossless Utf8 -> LargeUtf8 cast must be accepted"
+        );
+
+        // 4. Built-in CharacterLengthFunc with narrowing LargeUtf8 -> Utf8 MUST be declined.
+        let narrow_arg: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+            Arc::new(Column::new("s_large", 1)),
+            DataType::Utf8,
+            None,
+        ));
+        let builtin_narrow_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "character_length",
+            builtin_char,
+            vec![narrow_arg],
+            return_i32,
+            cfg,
+        ));
+        assert_eq!(
+            extract_same_col_length_metric(&builtin_narrow_expr, &leaf, 1),
+            None,
+            "narrowing LargeUtf8 -> Utf8 cast must not be peeled"
         );
     }
 }

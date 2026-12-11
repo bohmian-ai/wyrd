@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, BooleanArray, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
-    StringViewArray, TimestampMicrosecondArray,
+    Array, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray, RecordBatch,
+    StringArray, StringViewArray, TimestampMicrosecondArray,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
@@ -1724,4 +1724,361 @@ async fn large_offset_dict_sql_pushes_limit_plus_offset_retention_bound() {
         "LIMIT 10 OFFSET 1000 output must match oracle slice 1000..1010 in exact order"
     );
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Real-file SQL proof for Q28-shaped length-derived dictionary aggregate
+/// riders on [`FusedDictGroupExec`]:
+///
+/// 1. Asserts `SELECT REGEXP_REPLACE(referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k,
+///    AVG(LENGTH(referer)) AS l, COUNT(*) AS c, MIN(referer) FROM t WHERE referer <> ''
+///    GROUP BY k HAVING COUNT(*) > N ORDER BY l DESC LIMIT K` selects
+///    `FusedDictGroupExec` (never falling back to `VortexAggregateExec`).
+/// 2. Verifies exact row-by-row parity against ordinary DataFusion execution
+///    across multi-file Vortex inputs containing ASCII URLs, multi-byte UTF-8
+///    URLs (`char_length != octet_length`), empty strings, and `NULL`s.
+/// 3. Verifies `AVG`/`SUM`/`MIN`/`MAX` of both `LENGTH` (`char_length`) and
+///    `OCTET_LENGTH` (`byte_length`), `NULL` preservation when `count == 0`,
+///    and `pool.reserved() == 0` on both normal completion and OOM refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q28_dict_length_rider_selects_fused_exec_and_matches_datafusion_parity() {
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    type Q28Row = (Option<String>, Option<f64>, i64, Option<String>);
+    type MatrixRow = (
+        Option<String>,
+        Option<f64>,
+        Option<f64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i32>,
+        Option<i32>,
+        i64,
+    );
+
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+
+    let mut rows_f1: Vec<(bool, Option<&str>)> = Vec::new();
+    let mut rows_f2: Vec<(bool, Option<&str>)> = Vec::new();
+
+    // Host 1: ASCII URLs (www. + non-www. collapse into same derived host).
+    for _ in 0..8 {
+        rows_f1.push((true, Some("https://www.alpha.example/short/1")));
+        rows_f2.push((true, Some("http://alpha.example/much/longer/path/22222")));
+    }
+    // Host 2: Multi-byte UTF-8 URLs where char_length != octet_length.
+    for _ in 0..6 {
+        rows_f1.push((true, Some("https://www.café.example/über/日本語/a")));
+        rows_f2.push((true, Some("https://café.example/résumé/🚀/bbbbbb")));
+    }
+    // Host 3: Very long ASCII URLs (highest AVG(LENGTH), survives HAVING).
+    for _ in 0..7 {
+        rows_f1.push((
+            true,
+            Some("https://www.gamma.example/very/long/segment/0123456789/abcdefghij"),
+        ));
+        rows_f2.push((
+            true,
+            Some("https://gamma.example/another/long/segment/0123456789/klmnopqrst"),
+        ));
+    }
+    // Host 4: Below HAVING COUNT(*) > 5 threshold (total 4 rows).
+    for _ in 0..2 {
+        rows_f1.push((true, Some("https://tiny.example/x")));
+        rows_f2.push((true, Some("https://tiny.example/yy")));
+    }
+    // Host 5: Medium-length URLs with multi-byte emoji (survives HAVING).
+    for _ in 0..5 {
+        rows_f1.push((true, Some("http://delta.example/🌟🌟🌟/p")));
+        rows_f2.push((true, Some("http://www.delta.example/🌟/qqqqqqq")));
+    }
+    // Empty strings and NULLs across both files.
+    for _ in 0..4 {
+        rows_f1.push((true, Some("")));
+        rows_f2.push((true, Some("")));
+        rows_f1.push((true, None));
+        rows_f2.push((true, None));
+    }
+
+    let batch1 = build_keep_val_batch(1_700_000_090_000_000, &rows_f1, "keep", "referer");
+    let batch2 = build_keep_val_batch(1_700_000_095_000_000, &rows_f2, "keep", "referer");
+    let schema = batch1.schema();
+    let bytes1 = write_two_layer_vortex(&batch1, tenant, "q28-part1");
+    let bytes2 = write_two_layer_vortex(&batch2, tenant, "q28-part2");
+
+    let rel1 = "data/q28_part1.vortex";
+    let rel2 = "data/q28_part2.vortex";
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel1), bytes1.clone().into())
+        .await
+        .expect("put q28 part1");
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel2), bytes2.clone().into())
+        .await
+        .expect("put q28 part2");
+    let files = vec![
+        (rel1.to_owned(), bytes1.len()),
+        (rel2.to_owned(), bytes2.len()),
+    ];
+
+    // 1) Exact Q28 shape: REGEXP_REPLACE + AVG(LENGTH) + COUNT(*) + MIN + WHERE + HAVING + ORDER BY l DESC + LIMIT.
+    let q28_sql = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                   AVG(LENGTH(referer)) AS l, \
+                   COUNT(*) AS c, \
+                   MIN(referer) AS m \
+                   FROM t \
+                   WHERE referer <> '' \
+                   GROUP BY k \
+                   HAVING COUNT(*) > 5 \
+                   ORDER BY l DESC, k ASC \
+                   LIMIT 3";
+
+    let (_, ref_batches) = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        files.clone(),
+        q28_sql,
+        false,
+    )
+    .await
+    .expect("reference DataFusion Q28 must succeed");
+
+    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        64 * 1024 * 1024,
+    ))));
+    let (fused_plan, fused_batches) = execute_fused_multi_file_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        files.clone(),
+        q28_sql,
+        Arc::clone(&pool) as Arc<dyn MemoryPool>,
+        2,
+    )
+    .await
+    .expect("fused Q28 must succeed");
+
+    assert!(
+        find_fused_dict_group_exec(&fused_plan).is_some(),
+        "Q28 plan must select FusedDictGroupExec, got:\n{}",
+        datafusion::physical_plan::displayable(fused_plan.as_ref()).indent(true)
+    );
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "memory pool must settle to 0 after Q28 execution"
+    );
+
+    let extract_q28 = |batches: &[RecordBatch]| -> Vec<Q28Row> {
+        let mut out = Vec::new();
+        for b in batches {
+            let avgs = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("AVG(LENGTH) must be Float64");
+            let cnts = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("COUNT(*) must be Int64");
+            for r in 0..b.num_rows() {
+                out.push((
+                    opt_str_at(b.column(0).as_ref(), r),
+                    (!avgs.is_null(r)).then(|| avgs.value(r)),
+                    cnts.value(r),
+                    opt_str_at(b.column(3).as_ref(), r),
+                ));
+            }
+        }
+        out
+    };
+    let ref_rows = extract_q28(&ref_batches);
+    let fused_rows = extract_q28(&fused_batches);
+    assert_eq!(ref_rows.len(), 3, "Q28 LIMIT 3 must return 3 rows");
+    assert_eq!(fused_rows.len(), ref_rows.len());
+    for (i, (f, r)) in fused_rows.iter().zip(ref_rows.iter()).enumerate() {
+        assert_eq!(f.0, r.0, "Q28 row {i} key mismatch");
+        assert_eq!(f.2, r.2, "Q28 row {i} count mismatch");
+        assert_eq!(f.3, r.3, "Q28 row {i} MIN(referer) mismatch");
+        match (f.1, r.1) {
+            (Some(fv), Some(rv)) => assert!(
+                (fv - rv).abs() <= 1e-12,
+                "Q28 row {i} AVG(LENGTH) mismatch: fused={fv} vs ref={rv}"
+            ),
+            (None, None) => {}
+            (fv, rv) => panic!("Q28 row {i} AVG(LENGTH) null mismatch: fused={fv:?} vs ref={rv:?}"),
+        }
+    }
+
+    // 2) Full length-rider matrix: AVG/SUM/MIN/MAX of LENGTH vs OCTET_LENGTH
+    //    including NULLs, empty strings, and multi-byte UTF-8.
+    let matrix_sql = "SELECT referer, \
+                      AVG(LENGTH(referer)) AS avg_c, \
+                      AVG(OCTET_LENGTH(referer)) AS avg_b, \
+                      SUM(LENGTH(referer)) AS sum_c, \
+                      SUM(OCTET_LENGTH(referer)) AS sum_b, \
+                      MIN(LENGTH(referer)) AS min_c, \
+                      MAX(OCTET_LENGTH(referer)) AS max_b, \
+                      COUNT(*) AS cnt \
+                      FROM t \
+                      GROUP BY referer \
+                      ORDER BY referer ASC NULLS LAST";
+
+    let (_, ref_matrix_batches) = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        files.clone(),
+        matrix_sql,
+        false,
+    )
+    .await
+    .expect("reference DataFusion length matrix must succeed");
+
+    let matrix_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        64 * 1024 * 1024,
+    ))));
+    let (matrix_plan, fused_matrix_batches) = execute_fused_multi_file_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&schema),
+        files.clone(),
+        matrix_sql,
+        Arc::clone(&matrix_pool) as Arc<dyn MemoryPool>,
+        2,
+    )
+    .await
+    .expect("fused length matrix must succeed");
+
+    assert!(
+        find_fused_dict_group_exec(&matrix_plan).is_some(),
+        "length matrix plan must select FusedDictGroupExec"
+    );
+    assert_eq!(matrix_pool.reserved(), 0);
+
+    let extract_matrix = |batches: &[RecordBatch]| -> Vec<MatrixRow> {
+        let mut out = Vec::new();
+        for b in batches {
+            let avg_c = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("avg_c");
+            let avg_b = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("avg_b");
+            let sum_c = b
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("sum_c");
+            let sum_b = b
+                .column(4)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("sum_b");
+            let min_c = b
+                .column(5)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("min_c");
+            let max_b = b
+                .column(6)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("max_b");
+            let cnt = b
+                .column(7)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("cnt");
+            for r in 0..b.num_rows() {
+                out.push((
+                    opt_str_at(b.column(0).as_ref(), r),
+                    (!avg_c.is_null(r)).then(|| avg_c.value(r)),
+                    (!avg_b.is_null(r)).then(|| avg_b.value(r)),
+                    (!sum_c.is_null(r)).then(|| sum_c.value(r)),
+                    (!sum_b.is_null(r)).then(|| sum_b.value(r)),
+                    (!min_c.is_null(r)).then(|| min_c.value(r)),
+                    (!max_b.is_null(r)).then(|| max_b.value(r)),
+                    cnt.value(r),
+                ));
+            }
+        }
+        out
+    };
+    let ref_matrix = extract_matrix(&ref_matrix_batches);
+    let fused_matrix = extract_matrix(&fused_matrix_batches);
+    assert_eq!(
+        fused_matrix, ref_matrix,
+        "length matrix must match DataFusion row-for-row"
+    );
+
+    // Verify NULL group emits NULL for all length aggs and non-zero COUNT(*).
+    let null_row = fused_matrix
+        .iter()
+        .find(|r| r.0.is_none())
+        .expect("NULL referer group must be present");
+    assert_eq!(null_row.1, None);
+    assert_eq!(null_row.2, None);
+    assert_eq!(null_row.3, None);
+    assert_eq!(null_row.4, None);
+    assert_eq!(null_row.5, None);
+    assert_eq!(null_row.6, None);
+    assert_eq!(null_row.7, 8);
+
+    // Verify empty string group emits 0.0 / 0.
+    let empty_row = fused_matrix
+        .iter()
+        .find(|r| r.0.as_deref() == Some(""))
+        .expect("empty referer group must be present");
+    assert_eq!(empty_row.1, Some(0.0));
+    assert_eq!(empty_row.2, Some(0.0));
+    assert_eq!(empty_row.3, Some(0));
+    assert_eq!(empty_row.4, Some(0));
+    assert_eq!(empty_row.5, Some(0));
+    assert_eq!(empty_row.6, Some(0));
+    assert_eq!(empty_row.7, 8);
+
+    // Verify multi-byte UTF-8 row has distinct char_length and octet_length.
+    let utf8_row = fused_matrix
+        .iter()
+        .find(|r| r.0.as_deref() == Some("https://café.example/résumé/🚀/bbbbbb"))
+        .expect("UTF-8 referer group must be present");
+    assert!(
+        utf8_row.1 < utf8_row.2 && utf8_row.3 < utf8_row.4,
+        "multi-byte UTF-8 char_length must be strictly less than octet_length: {utf8_row:?}"
+    );
+
+    // 3) Strict OOM refusal on Q28 settles memory pool to 0 bytes.
+    let tight_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(64))));
+    let oom = execute_fused_multi_file_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        schema,
+        files,
+        q28_sql,
+        Arc::clone(&tight_pool) as Arc<dyn MemoryPool>,
+        2,
+    )
+    .await;
+    assert!(
+        matches!(oom, Err(DataFusionError::ResourcesExhausted(_))),
+        "tight memory pool must return ResourcesExhausted, got {oom:?}"
+    );
+    assert_eq!(
+        tight_pool.reserved(),
+        0,
+        "tight pool must settle to 0 bytes after OOM refusal"
+    );
 }

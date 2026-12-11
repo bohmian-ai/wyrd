@@ -1570,6 +1570,7 @@ async fn execute_distinct_riders_scan(
                     probe.leave();
                 }
 
+                aggregator.unbind_dict_caches();
                 drop(tile_cols);
                 drop(col_scratches);
                 drop(scratch_res);
@@ -3322,20 +3323,22 @@ async fn try_ingest_file_full_dict_domain(
     Ok((true, true, slice_count))
 }
 
-/// Attempts to extract a full, unmasked, non-null [`RetainedFlatDict`] whose
-/// Vortex [`Dict`] layout guarantees every dictionary entry is referenced by at
-/// least one row in `base_off..base_off + base_len` (or across the whole
-/// unfiltered file when `whole_unfiltered_file` is `true`).
+/// Attempts to extract the dictionary `values` array from a single unmasked
+/// Vortex [`Dict`] leaf whose layout guarantees every dictionary entry is
+/// referenced by at least one row in `base_off..base_off + base_len` (or across
+/// the whole unfiltered file when `whole_unfiltered_file` is `true`).
 ///
 /// Returns `None` if the column is chunked across multiple leaves, sliced
-/// without `whole_unfiltered_file`, nullable in either codes or values, or does
-/// not carry `dict.has_all_values_referenced() == true`.
-fn try_extract_full_referenced_flat_dict(
+/// without `whole_unfiltered_file`, nullable in codes, or does not carry
+/// `dict.has_all_values_referenced() == true`. Callers admit either a non-null
+/// [`RetainedFlatDict`] or a [`CachedDecodedVarBinView`] (respecting dictionary
+/// entry validity).
+fn try_extract_full_referenced_dict_values(
     field_arr: &VortexArrayRef,
     base_off: usize,
     base_len: usize,
     whole_unfiltered_file: bool,
-) -> Option<RetainedFlatDict> {
+) -> Option<VortexArrayRef> {
     let mut peeled = Vec::new();
     peel_chunked_and_slice(field_arr, base_off, base_len, 0, &mut peeled);
     if peeled.len() != 1 {
@@ -3357,8 +3360,7 @@ fn try_extract_full_referenced_flat_dict(
     ) {
         return None;
     }
-    let values = unwrap_shared(dict.values().clone());
-    extract_retained_flat_dict(&values)
+    Some(unwrap_shared(dict.values().clone()))
 }
 
 /// Consumes one [`VortexScanBatch`] into `aggregator` using Journey 2
@@ -3476,19 +3478,62 @@ fn consume_distinct_scan_batch_inner(
                 // when the Vortex `Dict` layout guarantees every dictionary entry
                 // is referenced and both ancestor and codes are non-null over the
                 // full un-sliced span, read the dictionary value set directly
-                // without preparing or decoding per-row codes.
+                // (both `RetainedFlatDict` and `CachedDecodedVarBinView`) without
+                // preparing or decoding per-row codes.
                 if allow_full_dict_fast_path
                     && matches!(base_ancestor, Validity::NonNullable | Validity::AllValid)
                     && let Some(d_col_idx) = aggregator.is_global_single_bytes_distinct()
-                    && let Some(retained) = try_extract_full_referenced_flat_dict(
+                    && let Some(values_arr) = try_extract_full_referenced_dict_values(
                         struct_arr.unmasked_field(d_col_idx),
                         base_off,
                         base_len,
                         whole_unfiltered_file,
                     )
                 {
-                    aggregator.ingest_global_full_dict(0, &retained, base_len)?;
-                    continue;
+                    if let Some(retained) = extract_retained_flat_dict(&values_arr)
+                        && !retained.has_nulls()
+                    {
+                        aggregator.ingest_global_full_dict(0, &retained, base_len)?;
+                        continue;
+                    }
+                    let prior_scratch = scratch_res.reserved();
+                    let mut prepared_aux_total = 0usize;
+                    let col_field = raw_schema.field(d_col_idx);
+                    if let Some(backing) = resolve_dict_values_backing(
+                        &values_arr,
+                        col_field,
+                        prior_scratch,
+                        &mut prepared_aux_total,
+                        scratch_res,
+                        ctx,
+                        cancel,
+                    )? {
+                        match backing {
+                            ResolvedDictBacking::Flat(retained) => {
+                                aggregator.ingest_global_full_dict(0, &retained, base_len)?;
+                            }
+                            ResolvedDictBacking::VarBinView { dict, validity } => {
+                                let (entry_hashes, precomputed_hashes) =
+                                    crate::oracle::vortex_scan::session_decoded_onpair_cache(
+                                        ctx.session(),
+                                    )
+                                    .map_or((None, 0), |cache| {
+                                        cache.entry_hashes_or_init(&dict, &validity)
+                                    });
+                                aggregator.ingest_global_full_cached_varbinview(
+                                    0,
+                                    &dict,
+                                    &validity,
+                                    entry_hashes,
+                                    precomputed_hashes,
+                                    base_len,
+                                )?;
+                            }
+                        }
+                        scratch_res.sync_exact(prior_scratch)?;
+                        continue;
+                    }
+                    scratch_res.sync_exact(prior_scratch)?;
                 }
 
                 // If any needed columns are multi-chunk `Dict` / `Filter(Dict)`

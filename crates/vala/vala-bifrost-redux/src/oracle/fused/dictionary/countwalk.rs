@@ -1290,6 +1290,64 @@ const CACHED_PREFIX_DELIM_UNMAPPED: u32 = u32::MAX;
 /// length/emptiness kernels).
 const NATIVE_DERIVED_CHUNK_CODES: usize = 1_024;
 
+/// Number of coalesced derived-key runs buffered on the stack inside
+/// [`DictGroupAccumulator::consume_live_codes_native_prefix_delim`] so
+/// [`GroupKeyTable::prefetch`] can overlap `FlatTagTable` L3/DRAM probe
+/// latency across multiple runs before interning.
+const NATIVE_DERIVED_RUN_BATCH: usize = 8;
+
+/// Coalesced run of consecutive dictionary codes sharing one derived byte key
+/// inside [`DictGroupAccumulator::consume_live_codes_native_prefix_delim`].
+#[derive(Clone, Copy)]
+struct PendingDerivedRun<'a> {
+    /// Borrowed derived key bytes from the active dictionary slice.
+    derived: &'a [u8],
+    /// Precomputed 64-bit canonical hash of [`Self::derived`].
+    hash: u64,
+    /// Sum of code frequencies across the run.
+    run_count: u64,
+    /// Start index of the run in `chunk_codes`.
+    run_start: usize,
+    /// Exclusive end index of the run in `chunk_codes`.
+    next_idx: usize,
+    /// Minimum code observed in the run (used when the dictionary is sorted).
+    min_code: u32,
+    /// Maximum code observed in the run (used when the dictionary is sorted).
+    max_code: u32,
+    /// Frequency-weighted sum of original byte lengths across the run.
+    byte_sum: u128,
+    /// Minimum original byte length across the run.
+    byte_min: u64,
+    /// Maximum original byte length across the run.
+    byte_max: u64,
+    /// Frequency-weighted sum of original UTF-8 char lengths across the run.
+    char_sum: u128,
+    /// Minimum original UTF-8 char length across the run.
+    char_min: u64,
+    /// Maximum original UTF-8 char length across the run.
+    char_max: u64,
+}
+
+impl PendingDerivedRun<'_> {
+    /// Empty sentinel used to initialize fixed-size stack run batches without
+    /// heap allocation.
+    const EMPTY: Self = Self {
+        derived: &[],
+        hash: 0,
+        run_count: 0,
+        run_start: 0,
+        next_idx: 0,
+        min_code: 0,
+        max_code: 0,
+        byte_sum: 0,
+        byte_min: LEN_MINMAX_EMPTY,
+        byte_max: 0,
+        char_sum: 0,
+        char_min: LEN_MINMAX_EMPTY,
+        char_max: 0,
+    };
+}
+
 /// Cached zero-copy subslice descriptor and precomputed 64-bit hash for one
 /// dictionary entry under [`PrefixDelimPattern`].
 #[derive(Clone, Copy, Debug)]
@@ -2991,6 +3049,77 @@ impl DictGroupAccumulator {
         Ok(())
     }
 
+    /// Flushes a stack-buffered batch of coalesced derived-key runs into
+    /// `self.keys`, `self.count_lanes`, length accumulators, and extremum
+    /// trackers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation or propagates
+    /// dictionary lookup errors from extremum tracking.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any run's `run.run_start..run.next_idx` range is out of
+    /// bounds for `chunk_codes` when scanning unsorted dictionary extremums.
+    fn flush_pending_derived_runs(
+        &mut self,
+        runs: &[PendingDerivedRun<'_>],
+        chunk_codes: &[u32],
+        active_dict_slot: Option<u32>,
+        is_sorted: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
+        let needs_len = self.has_length_agg();
+        let needs_registry = active_dict_slot.is_some();
+        for run in runs {
+            #[cfg(test)]
+            {
+                self.derived_key_interns = self.derived_key_interns.saturating_add(1);
+            }
+            let (group_id, is_new) =
+                self.keys
+                    .intern_bytes_with_hash(run.derived, run.hash, &self.registry);
+            if is_new {
+                self.push_new_group();
+            }
+            for lane in &mut self.count_lanes {
+                lane[group_id] = lane[group_id].saturating_add(run.run_count);
+            }
+            if needs_len {
+                self.fold_length_run(
+                    group_id,
+                    run.run_count,
+                    (run.byte_sum, run.byte_min, run.byte_max),
+                    (run.char_sum, run.char_min, run.char_max),
+                );
+            }
+            if needs_registry {
+                if is_sorted {
+                    self.update_extremums_from_dict_code(group_id, active_dict_slot, run.min_code)?;
+                    if run.max_code != run.min_code {
+                        self.update_extremums_from_dict_code(
+                            group_id,
+                            active_dict_slot,
+                            run.max_code,
+                        )?;
+                    }
+                } else {
+                    for (ext_idx, &c) in chunk_codes[run.run_start..run.next_idx].iter().enumerate()
+                    {
+                        if (ext_idx & RADIX_CANCEL_POLL_MASK) == 0
+                            && cancel.is_some_and(CancellationToken::is_cancelled)
+                        {
+                            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                        }
+                        self.update_extremums_from_dict_code(group_id, active_dict_slot, c)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Zero-copy native Pass-2 live-code countwalk for
     /// [`NativeKernel::PrefixDelimExtract`] (anchored URL host extraction),
     /// bypassing Arrow `StringViewBuilder` payload copying and DataFusion regex
@@ -3128,11 +3257,18 @@ impl DictGroupAccumulator {
             // inner lookahead already fetched and extracted the boundary code,
             // avoiding duplicate dictionary lookups and regex/delimiter scans.
             let mut pending_next: Option<(u32, &[u8], &[u8])> = None;
+            // Stack-allocated run batch so `self.keys.prefetch(first_hash)`
+            // overlaps `FlatTagTable` L3/DRAM misses across up to 8 runs.
+            let mut run_batch = [PendingDerivedRun::EMPTY; NATIVE_DERIVED_RUN_BATCH];
+            let mut batch_len = 0_usize;
             while run_start < chunk_len {
                 if (run_start & RADIX_CANCEL_POLL_MASK) == 0
                     && cancel.is_some_and(CancellationToken::is_cancelled)
                 {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
+                }
+                if run_start + PREFETCH_AHEAD < chunk_len {
+                    dict_slice.prefetch_code(chunk_codes[run_start + PREFETCH_AHEAD]);
                 }
                 let first_code = chunk_codes[run_start];
                 let (first_orig, first_derived, first_hash): (&[u8], &[u8], u64) =
@@ -3162,6 +3298,10 @@ impl DictGroupAccumulator {
                         };
                         (orig, derived, hash)
                     };
+
+                // Issue hash-table prefetch immediately while coalescing the
+                // rest of this run and subsequent runs in the batch.
+                self.keys.prefetch(first_hash);
 
                 let first_freq = counter.count_of(first_code);
                 let mut run_count = first_freq;
@@ -3267,55 +3407,43 @@ impl DictGroupAccumulator {
                     next_idx += 1;
                 }
 
-                #[cfg(test)]
-                {
-                    self.derived_key_interns = self.derived_key_interns.saturating_add(1);
-                }
-                let (group_id, is_new) =
-                    self.keys
-                        .intern_bytes_with_hash(first_derived, first_hash, &self.registry);
-                if is_new {
-                    self.push_new_group();
-                }
-                for lane in &mut self.count_lanes {
-                    lane[group_id] = lane[group_id].saturating_add(run_count);
-                }
-                if needs_len {
-                    self.fold_length_run(
-                        group_id,
-                        run_count,
-                        (run_byte_sum, run_byte_min, run_byte_max),
-                        (run_char_sum, run_char_min, run_char_max),
-                    );
-                }
-                if needs_registry {
-                    if is_sorted {
-                        self.update_extremums_from_dict_code(
-                            group_id,
-                            active_dict_slot,
-                            run_min_code,
-                        )?;
-                        if run_max_code != run_min_code {
-                            self.update_extremums_from_dict_code(
-                                group_id,
-                                active_dict_slot,
-                                run_max_code,
-                            )?;
-                        }
-                    } else {
-                        for (ext_idx, &c) in chunk_codes[run_start..next_idx].iter().enumerate() {
-                            if (ext_idx & RADIX_CANCEL_POLL_MASK) == 0
-                                && cancel.is_some_and(CancellationToken::is_cancelled)
-                            {
-                                return Err(DataFusionError::Execution(
-                                    "query cancelled".to_owned(),
-                                ));
-                            }
-                            self.update_extremums_from_dict_code(group_id, active_dict_slot, c)?;
-                        }
-                    }
-                }
+                run_batch[batch_len] = PendingDerivedRun {
+                    derived: first_derived,
+                    hash: first_hash,
+                    run_count,
+                    run_start,
+                    next_idx,
+                    min_code: run_min_code,
+                    max_code: run_max_code,
+                    byte_sum: run_byte_sum,
+                    byte_min: run_byte_min,
+                    byte_max: run_byte_max,
+                    char_sum: run_char_sum,
+                    char_min: run_char_min,
+                    char_max: run_char_max,
+                };
+                batch_len += 1;
                 run_start = next_idx;
+
+                if batch_len == NATIVE_DERIVED_RUN_BATCH || run_start >= chunk_len {
+                    self.flush_pending_derived_runs(
+                        &run_batch[..batch_len],
+                        chunk_codes,
+                        active_dict_slot,
+                        is_sorted,
+                        cancel,
+                    )?;
+                    batch_len = 0;
+                }
+            }
+            if batch_len > 0 {
+                self.flush_pending_derived_runs(
+                    &run_batch[..batch_len],
+                    chunk_codes,
+                    active_dict_slot,
+                    is_sorted,
+                    cancel,
+                )?;
             }
 
             if let Some((reservation, external_bytes)) = pre_admit.as_mut() {
@@ -6704,37 +6832,44 @@ impl Ord for CompactWinnerHeapEntry {
     }
 }
 
-/// 32-byte open-addressed hash-count bucket inside [`CompactHashBucketTable`].
+/// 32-byte generation-stamped open-addressed hash-count bucket inside
+/// [`CompactHashBucketTable`].
 ///
-/// `total_count == 0` unambiguously marks an empty slot (since every emitted
-/// [`CompactHashRecord`] has `count >= 1`), allowing `hash == 0` without a
-/// separate occupied bitmap.
+/// `generation != table.current_gen` unambiguously marks an empty/stale slot
+/// (since freshly zeroed slots have `generation == 0` and `current_gen` is
+/// always `>= 1`), enabling `O(1)` partition clears with zero `memset` while
+/// still allowing `hash == 0` without a separate occupied bitmap.
 ///
 /// Each bucket also records the first contributing `(worker_idx, dict_slot,
 /// code)` and `contrib_count`. When `contrib_count == 1`, all rows in the
 /// bucket came from a single exact dictionary entry, so
 /// [`CompactHashBucketTable::resolve_exact_top_k`] resolves it directly from
-/// the bucket without rescanning partition records.
+/// the bucket without rescanning partition records. If `worker_idx > u16::MAX`,
+/// `contrib_count` is set to `2` so Phase B resolves exact provenance using the
+/// full `u32` worker index from `part_chunks`.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct CompactHashBucket {
     /// 64-bit string hash.
     hash: u64,
-    /// Exact upper bound on any single string's count in this hash bucket
-    /// (`0` = empty slot).
+    /// Exact upper bound on any single string's count in this hash bucket.
     total_count: u64,
-    /// Worker index of the first contribution inserted into this bucket.
-    first_worker_idx: u32,
     /// Dictionary slot (or `COMPACT_FALLBACK_DICT_SLOT`) of the first
     /// contribution inserted into this bucket.
     first_dict_slot: u32,
     /// Dictionary code (or fallback group index) of the first contribution
     /// inserted into this bucket.
     first_code: u32,
+    /// Generation stamp matching [`CompactHashBucketTable::current_gen`] for
+    /// live slots (`0` or any prior generation = empty slot).
+    generation: u32,
+    /// Worker index of the first contribution inserted into this bucket (valid
+    /// when `contrib_count == 1`).
+    first_worker_idx: u16,
     /// Distinct-source counter (`0` = empty, `1` = single exact source stored
     /// inline, `>= 2` = multiple sources requiring exact-equality collection
     /// only if selected as a Top-K candidate).
-    contrib_count: u32,
+    contrib_count: u16,
 }
 
 const _: () = {
@@ -7041,11 +7176,14 @@ impl CompactResolveScratch {
 pub(crate) struct CompactHashBucketTable {
     /// Power-of-two slot array (`len == 0` until first insert).
     slots: Vec<CompactHashBucket>,
-    /// Number of occupied slots (`total_count > 0`).
+    /// Number of occupied slots (`slot.generation == self.current_gen`).
     occupied: usize,
     /// Maximum occupied count before the next insert triggers a 2x rehash
     /// (`floor(slots.len() * 7 / 10)`, or `0` when empty).
     growth_limit: usize,
+    /// Active non-zero generation stamp (`1..=u32::MAX`) distinguishing live
+    /// slots from stale slots left by earlier partitions without zero-filling.
+    current_gen: u32,
     /// Reusable, memory-reserved candidate resolution scratch retained across
     /// resolution rounds and across radix partitions on one merge worker.
     resolve_scratch: CompactResolveScratch,
@@ -7053,6 +7191,11 @@ pub(crate) struct CompactHashBucketTable {
     /// zero-rehash partition pre-sizing in unit tests).
     #[cfg(test)]
     grow_count: usize,
+    /// Diagnostic count of full `self.slots.fill(...)` clears performed by
+    /// [`Self::clear_retain_capacity`] (only expected on `u32::MAX -> 1`
+    /// generation wraparound).
+    #[cfg(test)]
+    clear_full_fills: usize,
     /// Diagnostic count of full `self.slots` scans performed by the most recent
     /// [`Self::resolve_exact_top_k`] call.
     #[cfg(test)]
@@ -7071,9 +7214,12 @@ impl CompactHashBucketTable {
             slots: Vec::new(),
             occupied: 0,
             growth_limit: 0,
+            current_gen: 1,
             resolve_scratch: CompactResolveScratch::default(),
             #[cfg(test)]
             grow_count: 0,
+            #[cfg(test)]
+            clear_full_fills: 0,
             #[cfg(test)]
             resolve_slot_scans: 0,
             #[cfg(test)]
@@ -7090,12 +7236,25 @@ impl CompactHashBucketTable {
             .saturating_mul(size_of::<CompactHashBucket>())
     }
 
-    /// Zeroes all slots in place while retaining the backing allocation for
-    /// reuse across subsequent radix partitions.
+    /// Logically clears all slots in `O(1)` by advancing [`Self::current_gen`]
+    /// while retaining the backing allocation for reuse across subsequent radix
+    /// partitions.
+    ///
+    /// Only falls back to zero-filling [`Self::slots`] on `u32::MAX -> 0`
+    /// generation wraparound (once per `2^32 - 1` non-empty clears).
     pub(crate) fn clear_retain_capacity(&mut self) {
-        if self.occupied > 0 {
+        if self.occupied == 0 {
+            return;
+        }
+        self.occupied = 0;
+        self.current_gen = self.current_gen.wrapping_add(1);
+        if self.current_gen == 0 {
+            self.current_gen = 1;
             self.slots.fill(CompactHashBucket::default());
-            self.occupied = 0;
+            #[cfg(test)]
+            {
+                self.clear_full_fills = self.clear_full_fills.saturating_add(1);
+            }
         }
     }
 
@@ -7131,15 +7290,16 @@ impl CompactHashBucketTable {
         }
         new_slots.resize(new_cap, CompactHashBucket::default());
 
+        let current_gen = self.current_gen;
         let new_slice = new_slots.as_mut_slice();
         let mask = new_cap - 1;
         for bucket in &self.slots {
-            if bucket.total_count == 0 {
+            if bucket.generation != current_gen {
                 continue;
             }
             let mut idx = usize::try_from(bucket.hash).unwrap_or(0) & mask;
             loop {
-                if new_slice[idx].total_count == 0 {
+                if new_slice[idx].generation != current_gen {
                     new_slice[idx] = *bucket;
                     break;
                 }
@@ -7239,25 +7399,32 @@ impl CompactHashBucketTable {
     /// provenance (`contrib_count == 1` vs `>= 2`).
     #[inline]
     fn insert_no_grow(&mut self, rec: CompactHashRecord, worker_idx: u32) {
+        let current_gen = self.current_gen;
         let slots = self.slots.as_mut_slice();
         let mask = slots.len() - 1;
         let mut idx = usize::try_from(rec.hash).unwrap_or(0) & mask;
         loop {
             let slot = &mut slots[idx];
-            if slot.total_count == 0 {
+            if slot.generation != current_gen {
+                slot.generation = current_gen;
                 slot.hash = rec.hash;
                 slot.total_count = rec.count;
-                slot.first_worker_idx = worker_idx;
                 slot.first_dict_slot = rec.dict_slot;
                 slot.first_code = rec.code;
-                slot.contrib_count = 1;
+                if let Ok(w16) = u16::try_from(worker_idx) {
+                    slot.first_worker_idx = w16;
+                    slot.contrib_count = 1;
+                } else {
+                    slot.first_worker_idx = 0;
+                    slot.contrib_count = 2;
+                }
                 self.occupied = self.occupied.saturating_add(1);
                 return;
             }
             if slot.hash == rec.hash {
                 slot.total_count = slot.total_count.saturating_add(rec.count);
                 if slot.contrib_count == 1 {
-                    let diff = (slot.first_worker_idx ^ worker_idx)
+                    let diff = (u32::from(slot.first_worker_idx) ^ worker_idx)
                         | (slot.first_dict_slot ^ rec.dict_slot)
                         | (slot.first_code ^ rec.code);
                     if diff != 0 {
@@ -7295,6 +7462,7 @@ impl CompactHashBucketTable {
         const INGEST_PREFETCH_DIST: usize = 8;
 
         self.clear_retain_capacity();
+        let current_gen = self.current_gen;
         let total_records: usize = part_chunks.iter().map(|(_, blocks)| blocks.len).sum();
         if total_records == 0 {
             return Ok(());
@@ -7302,6 +7470,10 @@ impl CompactHashBucketTable {
         let mut completed_records = 0_usize;
         let poll_chunk = RADIX_CANCEL_POLL_MASK.saturating_add(1);
         for &(worker_idx, ref part_blocks) in part_chunks {
+            let (first_worker_u16, init_contrib_count) = match u16::try_from(worker_idx) {
+                Ok(w16) => (w16, 1_u16),
+                Err(_) => (0, 2_u16),
+            };
             for block in part_blocks.blocks() {
                 for chunk in block.chunks(poll_chunk) {
                     if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -7351,14 +7523,15 @@ impl CompactHashBucketTable {
                             let mut idx = usize::try_from(rec.hash).unwrap_or(0) & mask;
                             loop {
                                 let slot = &mut slots[idx];
-                                if slot.total_count == 0 {
+                                if slot.generation != current_gen {
                                     if occupied < growth_limit {
+                                        slot.generation = current_gen;
                                         slot.hash = rec.hash;
                                         slot.total_count = rec.count;
-                                        slot.first_worker_idx = worker_idx;
                                         slot.first_dict_slot = rec.dict_slot;
                                         slot.first_code = rec.code;
-                                        slot.contrib_count = 1;
+                                        slot.first_worker_idx = first_worker_u16;
+                                        slot.contrib_count = init_contrib_count;
                                         occupied = occupied.saturating_add(1);
                                     } else {
                                         need_grow_rec = Some(rec);
@@ -7368,7 +7541,7 @@ impl CompactHashBucketTable {
                                 if slot.hash == rec.hash {
                                     slot.total_count = slot.total_count.saturating_add(rec.count);
                                     if slot.contrib_count == 1 {
-                                        let diff = (slot.first_worker_idx ^ worker_idx)
+                                        let diff = (u32::from(slot.first_worker_idx) ^ worker_idx)
                                             | (slot.first_dict_slot ^ rec.dict_slot)
                                             | (slot.first_code ^ rec.code);
                                         if diff != 0 {
@@ -7454,7 +7627,7 @@ impl CompactHashBucketTable {
                 break;
             }
             let mut inline_buf = [0_u8; INLINE_STR_MAX];
-            let bytes = workers[bucket.first_worker_idx as usize].resolve_bytes(
+            let bytes = workers[usize::from(bucket.first_worker_idx)].resolve_bytes(
                 bucket.first_dict_slot,
                 bucket.first_code,
                 &mut inline_buf,
@@ -7705,7 +7878,7 @@ impl CompactHashBucketTable {
             let bucket = &slots[slot_idx];
             if bucket.contrib_count == 1 {
                 let mut inline_buf = [0_u8; INLINE_STR_MAX];
-                let bytes = workers[bucket.first_worker_idx as usize].resolve_bytes(
+                let bytes = workers[usize::from(bucket.first_worker_idx)].resolve_bytes(
                     bucket.first_dict_slot,
                     bucket.first_code,
                     &mut inline_buf,
@@ -7896,6 +8069,7 @@ impl CompactHashBucketTable {
         {
             self.resolve_slot_scans = self.resolve_slot_scans.saturating_add(1);
         }
+        let current_gen = self.current_gen;
         let mut max_remaining_unresolved = 0_u64;
         let mut heap_floor = 0_u64;
         let mut heap_full = false;
@@ -7905,10 +8079,10 @@ impl CompactHashBucketTable {
             {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            let cnt = bucket.total_count;
-            if cnt == 0 {
+            if bucket.generation != current_gen {
                 continue;
             }
+            let cnt = bucket.total_count;
             if !heap_full {
                 self.resolve_scratch.cand_heap.push(std::cmp::Reverse((
                     cnt,
@@ -8028,8 +8202,11 @@ impl CompactHashBucketTable {
                     {
                         return Err(DataFusionError::Execution("query cancelled".to_owned()));
                     }
+                    if bucket.generation != current_gen {
+                        continue;
+                    }
                     let cnt = bucket.total_count;
-                    if cnt == 0 || cnt < floor_count || cnt > max_remaining_unresolved {
+                    if cnt < floor_count || cnt > max_remaining_unresolved {
                         continue;
                     }
                     if cnt == max_remaining_unresolved
@@ -13151,6 +13328,201 @@ mod tests {
         assert_eq!(tight_table.slots.len(), 1_024);
         drop(tight_table);
         drop(tight_res);
+        assert_eq!(tight_pool.reserved(), 0);
+    }
+
+    /// Realistic-scale test verifying O(1) generation-stamped clearing on
+    /// [`CompactHashBucketTable`]:
+    ///
+    /// 1. `size_of::<CompactHashBucket>() == 32` is preserved with `generation: u32`
+    ///    and packed `(first_worker_idx: u16, contrib_count: u16)`.
+    /// 2. Across multiple disjoint radix partitions (including a large 20,000-key
+    ///    partition followed by smaller partitions with lower counts),
+    ///    [`CompactHashBucketTable::clear_retain_capacity`] advances
+    ///    `current_gen` with ZERO `slots.fill(...)` calls, and stale higher-count
+    ///    buckets from earlier generations never leak into `occupied` or
+    ///    [`CompactHashBucketTable::resolve_exact_top_k`] (including Round 2+).
+    /// 3. On `u32::MAX -> 1` generation wraparound, `clear_retain_capacity`
+    ///    falls back to zero-filling `slots` once and prevents stale `u32::MAX`
+    ///    buckets from leaking into the wrapped generation.
+    /// 4. Under a tight `MemoryPool` smaller than the initial 32 KiB slot table,
+    ///    `ingest_partition` rejects cleanly with `ResourcesExhausted` and
+    ///    `tight_pool.reserved() == 0`.
+    #[test]
+    fn compact_hash_bucket_table_generation_clear_skips_memset_and_handles_wraparound() {
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        use super::{
+            CompactHashBucket, CompactHashBucketTable, CompactHashRecord, CompactPartitionBlocks,
+            CompactWorkerRegistry, DictRegistry, DictTopKSpec, DictValuesSlice,
+        };
+        use crate::oracle::fused::memory::FusedReservation;
+
+        assert_eq!(size_of::<CompactHashBucket>(), 32);
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+
+        // Build a 25,000-entry dictionary covering all partitions.
+        let total_dict = 25_000_usize;
+        let dict_vals: Vec<String> = (0..total_dict)
+            .map(|i| format!("https://gen-clear.test/p/{i:06}"))
+            .collect();
+        let dict_refs: Vec<Option<&str>> = dict_vals.iter().map(|s| Some(s.as_str())).collect();
+        let vbv = VarBinViewArray::from_iter_nullable_str(dict_refs);
+        let val = vbv
+            .validity()
+            .and_then(|v| v.execute_mask(vbv.len(), &mut ctx))
+            .expect("mask");
+        let mut reg = DictRegistry::default();
+        let dict_slot = reg.register(DictValuesSlice::VarBinView {
+            values: vbv,
+            validity: val,
+        });
+        let workers = vec![CompactWorkerRegistry::from_registry_for_test(reg)];
+
+        let make_partition = |start: u32, len: u32, base_count: u64| {
+            let recs: Vec<CompactHashRecord> = (start..start + len)
+                .map(|i| CompactHashRecord {
+                    hash: 0x7100_0000_0000_0000_u64
+                        .wrapping_add(u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    count: base_count + u64::from(i - start) + 1,
+                    dict_slot,
+                    code: i,
+                })
+                .collect();
+            vec![(0_u32, CompactPartitionBlocks::from(recs))]
+        };
+
+        let mut table = CompactHashBucketTable::new();
+        let mut res = FusedReservation::new("gen_clear_table", &pool);
+        assert_eq!(table.current_gen, 1);
+        assert_eq!(table.clear_full_fills, 0);
+
+        // Clearing an already-empty table is a no-op (does not advance gen or fill).
+        table.clear_retain_capacity();
+        assert_eq!(table.current_gen, 1);
+        assert_eq!(table.clear_full_fills, 0);
+
+        // Partition 0: 20,000 distinct keys with very large counts (1_000_001..=1_020_000).
+        // Grows slots to 32,768.
+        let p0 = make_partition(0, 20_000, 1_000_000);
+        table
+            .ingest_partition(&p0, &mut res, 0, None)
+            .expect("ingest p0");
+        assert_eq!(table.occupied, 20_000);
+        assert_eq!(table.current_gen, 1);
+        assert_eq!(table.clear_full_fills, 0);
+        let retained_slots = table.slots.len();
+        assert!(retained_slots >= 32_768);
+        let grows_after_p0 = table.grow_count;
+
+        let spec = DictTopKSpec {
+            limit: 5,
+            count_agg_idx: 0,
+            key_tie_break: Some((false, false)),
+        };
+        let (w0, w0_res) = table
+            .resolve_exact_top_k(&p0, &workers, spec, None, &pool)
+            .expect("resolve p0");
+        assert_eq!(w0.len(), 5);
+        assert_eq!(w0[0].count, 1_020_000);
+        assert_eq!(w0[0].key_bytes, dict_vals[19_999].as_bytes());
+        drop(w0);
+        drop(w0_res);
+
+        // Partitions 1..=4: disjoint smaller partitions with MUCH lower counts.
+        // Every clear must advance `current_gen` in O(1) with ZERO full fills,
+        // retain `slots.len()`, and never leak stale high-count buckets from p0.
+        let followups: [(u32, u32, u64); 4] = [
+            (20_000, 500, 100),
+            (20_500, 2_000, 50),
+            (22_500, 100, 10),
+            (22_600, 1_500, 5),
+        ];
+        for (idx, &(start, len, base_count)) in followups.iter().enumerate() {
+            let part = make_partition(start, len, base_count);
+            table
+                .ingest_partition(&part, &mut res, 0, None)
+                .expect("ingest followup partition");
+            assert_eq!(table.occupied, len as usize);
+            assert_eq!(table.slots.len(), retained_slots);
+            assert_eq!(table.grow_count, grows_after_p0);
+            assert_eq!(
+                table.current_gen,
+                u32::try_from(idx + 2).expect("small gen")
+            );
+            assert_eq!(
+                table.clear_full_fills, 0,
+                "generation clear must skip full slot memset on normal partitions"
+            );
+
+            let (winners, w_res) = table
+                .resolve_exact_top_k(&part, &workers, spec, None, &pool)
+                .expect("resolve followup partition");
+            assert_eq!(winners.len(), 5);
+            let expected_top_count = base_count + u64::from(len);
+            let expected_top_code = (start + len - 1) as usize;
+            assert_eq!(winners[0].count, expected_top_count);
+            assert_eq!(
+                winners[0].key_bytes,
+                dict_vals[expected_top_code].as_bytes()
+            );
+            drop(winners);
+            drop(w_res);
+        }
+
+        // Verify `u32::MAX -> 1` wraparound fallback clears all stale slots cleanly.
+        table.clear_retain_capacity();
+        table.current_gen = u32::MAX;
+        let p_max = make_partition(24_100, 400, 9_000_000);
+        table
+            .ingest_partition(&p_max, &mut res, 0, None)
+            .expect("ingest at gen u32::MAX");
+        assert_eq!(table.occupied, 400);
+        assert_eq!(table.current_gen, u32::MAX);
+        assert_eq!(table.clear_full_fills, 0);
+
+        // Next partition triggers wraparound (`u32::MAX -> 0 -> 1` + full fill).
+        let p_wrap = make_partition(24_500, 200, 1);
+        table
+            .ingest_partition(&p_wrap, &mut res, 0, None)
+            .expect("ingest after u32::MAX wraparound");
+        assert_eq!(table.occupied, 200);
+        assert_eq!(table.current_gen, 1);
+        assert_eq!(
+            table.clear_full_fills, 1,
+            "u32::MAX wraparound must fall back to exactly one full slot clear"
+        );
+        let (w_wrap, w_wrap_res) = table
+            .resolve_exact_top_k(&p_wrap, &workers, spec, None, &pool)
+            .expect("resolve after wraparound");
+        assert_eq!(w_wrap.len(), 5);
+        assert_eq!(w_wrap[0].count, 201);
+        assert_eq!(w_wrap[0].key_bytes, dict_vals[24_699].as_bytes());
+        drop(w_wrap);
+        drop(w_wrap_res);
+
+        drop(table);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+
+        // Tight-pool OOM: 16 KiB pool rejects the initial 32 KiB slot table
+        // cleanly and settles `tight_pool.reserved() == 0`.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024));
+        let mut oom_table = CompactHashBucketTable::new();
+        let mut oom_res = FusedReservation::new("gen_clear_oom", &tight_pool);
+        let oom_err = oom_table
+            .ingest_partition(&p_wrap, &mut oom_res, 0, None)
+            .expect_err("16 KiB pool must reject 32 KiB CompactHashBucketTable");
+        assert!(
+            matches!(oom_err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {oom_err:?}"
+        );
+        drop(oom_table);
+        drop(oom_res);
         assert_eq!(tight_pool.reserved(), 0);
     }
 }

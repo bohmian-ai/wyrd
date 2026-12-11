@@ -188,12 +188,24 @@ impl<T> Catalog<T> {
             .take(MAX_VIOLATIONS + 1)
             .map(|error| {
                 let at = error.instance_path().to_string();
-                format!(
-                    "at `{}`: violates `{}` (schema `{}`)",
-                    if at.is_empty() { "/" } else { &at },
-                    error.kind().keyword(),
-                    error.schema_path(),
-                )
+                let path = if at.is_empty() { "/" } else { &at };
+                let detail = match error.kind() {
+                    jsonschema::error::ValidationErrorKind::Type { kind } => match kind {
+                        jsonschema::error::TypeKind::Single(single) => {
+                            format!("expected `{single}` (violates `type`)")
+                        }
+                        jsonschema::error::TypeKind::Multiple(types) => {
+                            let names: Vec<String> =
+                                types.into_iter().map(|t| t.to_string()).collect();
+                            format!("expected one of [{}] (violates `type`)", names.join(", "))
+                        }
+                    },
+                    jsonschema::error::ValidationErrorKind::Required { property } => {
+                        format!("missing required property {property} (violates `required`)")
+                    }
+                    _ => format!("violates `{}`", error.kind().keyword()),
+                };
+                format!("at `{path}`: {detail} (schema `{}`)", error.schema_path())
             })
             .collect();
         if violations.is_empty() {

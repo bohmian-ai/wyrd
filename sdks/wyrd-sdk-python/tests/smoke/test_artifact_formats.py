@@ -425,7 +425,7 @@ def _build_four_dialect_verifier(
                 response_format="verdict",
                 model_settings=OpenAISettings(
                     max_completion_tokens=MAX_OUTPUT_TOKENS,
-                    reasoning_effort="low",
+                    reasoning_effort="none",
                 ),
             ),
             tool_sources=sources,

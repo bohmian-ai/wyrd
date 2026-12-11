@@ -543,7 +543,7 @@ fn tool_result_messages(
             }
             (
                 MessageNum::Gemini(GoogleContent {
-                    role: "function".to_owned(),
+                    role: "user".to_owned(),
                     parts,
                 }),
                 None,

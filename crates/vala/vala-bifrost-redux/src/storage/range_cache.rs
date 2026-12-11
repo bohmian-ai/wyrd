@@ -1681,6 +1681,15 @@ impl CachedDecodedVarBinView {
             DecodedDictBacking::Flat { flat, .. } => flat.is_charged(),
         }
     }
+
+    /// Returns the tenant-qualified 32-byte BLAKE3 cache digest when this
+    /// decoded dictionary was admitted into [`DecodedOnPairCache`], or `None`
+    /// for uncached/origin-free dictionaries.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cache_key_digest(&self) -> Option<[u8; 32]> {
+        self.cache_key.map(|k| k.digest)
+    }
 }
 
 impl std::ops::Deref for CachedDecodedVarBinView {
@@ -1763,6 +1772,9 @@ pub(crate) struct DecodedOnPairCache {
     /// Optional unified [`ImmutableFileCache`] receiving contiguous [`FlatDict`]
     /// entries for tenant-scoped warehouse dictionaries.
     immutable_file_cache: Option<Arc<ImmutableFileCache>>,
+    /// Bounded, resource-charged cache of prepared bucket-ordered dictionary
+    /// owner runs for global `COUNT(DISTINCT bytes)`.
+    owner_run_cache: Arc<crate::oracle::fused::merge::owner_runs::DictOwnerRunCache>,
     /// Bounded `(object, segment_id) -> (col_id, dict_slice_id)` index
     /// populated by file validation so legacy dictionary decoders also resolve
     /// canonical field and slice coordinates for [`FlatDictKey`].
@@ -1790,6 +1802,12 @@ impl DecodedOnPairCache {
         } else {
             (limit_bytes / DECODED_ONPAIR_SHARDS).max(1)
         };
+        let owner_run_cache = Arc::new(
+            crate::oracle::fused::merge::owner_runs::DictOwnerRunCache::new(
+                limit_bytes,
+                resources.clone(),
+            ),
+        );
         Self {
             shards: std::array::from_fn(|_| {
                 Mutex::new(DecodedOnPairShard {
@@ -1802,6 +1820,7 @@ impl DecodedOnPairCache {
             total_bytes: AtomicUsize::new(0),
             resources,
             immutable_file_cache: None,
+            owner_run_cache,
             dict_slice_map: RwLock::new(HashMap::new()),
             compressed_hits: AtomicU64::new(0),
             compressed_misses: AtomicU64::new(0),
@@ -1890,10 +1909,21 @@ impl DecodedOnPairCache {
         }
     }
 
+    /// Returns the shared [`DictOwnerRunCache`] bound to this cache's budget
+    /// and [`OracleMetadataResources`] owner.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn owner_run_cache(
+        &self,
+    ) -> &Arc<crate::oracle::fused::merge::owner_runs::DictOwnerRunCache> {
+        &self.owner_run_cache
+    }
+
     /// Drops every cached dictionary entry and releases all associated
     /// memory-ledger reservations.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn clear(&self) {
+        self.owner_run_cache.clear();
         for shard in &self.shards {
             if let Ok(mut guard) = shard.lock() {
                 while let Some((_, entry)) = guard.lru.pop_lru() {

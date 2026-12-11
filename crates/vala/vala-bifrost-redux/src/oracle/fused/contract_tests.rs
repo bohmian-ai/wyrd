@@ -883,7 +883,9 @@ async fn fused_operator_contract_work_budgets() {
             scans_built: num_files..=num_files,
             segments_scanned: num_files..=num_files,
             bytes_read: total_fixture_bytes..=total_fixture_bytes,
-            hashes_computed: total_rows..=total_rows,
+            // Direct composite ingest reuses adjacent identical CASE key runs and
+            // counts only actual hash evaluations (3,952 run heads << 8,192 rows).
+            hashes_computed: 3_952..=3_952,
             dict_slices: 0..=num_files,
             require_full_string_fallback_producer: true,
             topk_payload_rows: None,

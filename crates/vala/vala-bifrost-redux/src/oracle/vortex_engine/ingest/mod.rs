@@ -134,6 +134,10 @@ pub(crate) struct SegmentScratchBufs {
     /// Local per-worker count of key hashes actually computed across ingested
     /// segments (accumulated per segment with zero per-row atomic traffic).
     pub(crate) hashes_computed: usize,
+    /// Reusable composite string-handle scratch buffers hoisted across segments.
+    pub(crate) composite_rows: composite::CompositeRows,
+    /// Composite direct-ingest work counters (probes, hashes, arena records).
+    pub(crate) composite_stats: composite::CompositeIngestStats,
 }
 
 impl SegmentScratchBufs {
@@ -438,10 +442,13 @@ pub(crate) enum WorkerState {
         /// Cross-segment L1 dictionary code pre-aggregation state.
         pending_dict: Box<PendingDictPreAgg>,
     },
-    /// Arrow `RowConverter` fallback key state.
+    /// Arrow `RowConverter` fallback / native composite key state.
     RowBytes {
         /// Multi-column `RowBytes` schema.
         schema: RowBytesKeySchema,
+        /// Typed composite key/state layout selected once per execution when
+        /// `schema.composite` is active.
+        composite_plan: Option<(composite::CompositeLayout, composite::FixedIngestPlan)>,
         /// Worker key/accumulator state.
         state: WorkerKeyState<HashedGermanStr>,
     },
@@ -612,6 +619,12 @@ impl WorkerState {
                 pending_dict: Box::new(PendingDictPreAgg::default()),
             },
             KeyLayout::RowBytes(schema) => Self::RowBytes {
+                composite_plan: schema.composite.as_ref().map(|c| {
+                    (
+                        composite::CompositeLayout::select(c),
+                        composite::FixedIngestPlan::select(aggs),
+                    )
+                }),
                 schema: schema.clone(),
                 state: WorkerKeyState::new_with_pool(aggs, scatter_spec, pool),
             },
@@ -934,52 +947,85 @@ impl WorkerState {
                 bufs.str_khs = khs;
                 res?;
             }
-            Self::RowBytes { schema, state } => {
-                let mut khs = std::mem::take(&mut bufs.str_khs);
-                let encode_res = if let Some(composite) = &schema.composite {
+            Self::RowBytes {
+                schema,
+                composite_plan,
+                state,
+            } => {
+                if let (Some(composite), Some((layout, plan))) =
+                    (&schema.composite, composite_plan.as_ref())
+                {
                     let mut fixed_keys = std::mem::take(&mut bufs.fixed_keys);
-                    let r = composite::encode_composite_segment(
-                        composite,
-                        seg,
-                        scratch,
-                        &mut fixed_keys,
-                        &mut khs,
-                    );
+                    let mut composite_rows = std::mem::take(&mut bufs.composite_rows);
+                    let mut tail_khs = std::mem::take(&mut bufs.str_khs);
+                    let res: DataFusionResult<()> = (|| {
+                        composite::resolve_composite_rows(
+                            composite,
+                            seg,
+                            scratch,
+                            &mut fixed_keys,
+                            &mut composite_rows,
+                        )?;
+                        let mut stats = bufs.composite_stats;
+                        let (resolved, work) =
+                            bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+                        let before = stats.hashes;
+                        state.ingest_composite_segment(
+                            &composite_rows,
+                            *layout,
+                            plan,
+                            &fixed_keys,
+                            resolved,
+                            aggs,
+                            scratch.local_dicts.as_slice(),
+                            scratch.arena,
+                            work,
+                            &mut tail_khs,
+                            &mut stats,
+                        );
+                        bufs.composite_stats = stats;
+                        bufs.hashes_computed =
+                            bufs.hashes_computed.saturating_add(stats.hashes - before);
+                        Ok(())
+                    })();
                     bufs.fixed_keys = fixed_keys;
-                    r
+                    bufs.composite_rows = composite_rows;
+                    bufs.str_khs = tail_khs;
+                    res?;
                 } else {
-                    let converter = if let Some(c) = bufs.row_converter.as_ref() {
-                        c
-                    } else {
-                        bufs.row_converter = Some(schema.converter()?);
-                        bufs.row_converter.as_ref().expect("just initialized")
-                    };
-                    let keys = schema.encode_segment(seg, converter, scratch.arena, scratch.ctx)?;
-                    khs.clear();
-                    khs.reserve(keys.len());
-                    let empty_store = StrStore::single(&[], scratch.arena.as_slice());
-                    for gs in keys {
-                        let h = empty_store.hash_with(gs, scratch.hasher);
-                        khs.push((HashedGermanStr::new(gs, h), h));
-                    }
-                    Ok(())
-                };
-                let res: DataFusionResult<()> = encode_res.and_then(|()| {
-                    bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
-                    let (resolved, work) =
-                        bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
-                    state.ingest_segment_selection(
-                        &khs,
-                        RowSelection::Dense,
-                        resolved,
-                        aggs,
-                        scratch,
-                        work,
-                    );
-                    Ok(())
-                });
-                bufs.str_khs = khs;
-                res?;
+                    let mut khs = std::mem::take(&mut bufs.str_khs);
+                    let res: DataFusionResult<()> = (|| {
+                        let converter = if let Some(c) = bufs.row_converter.as_ref() {
+                            c
+                        } else {
+                            bufs.row_converter = Some(schema.converter()?);
+                            bufs.row_converter.as_ref().expect("just initialized")
+                        };
+                        let keys =
+                            schema.encode_segment(seg, converter, scratch.arena, scratch.ctx)?;
+                        khs.clear();
+                        khs.reserve(keys.len());
+                        let empty_store = StrStore::single(&[], scratch.arena.as_slice());
+                        for gs in keys {
+                            let h = empty_store.hash_with(gs, scratch.hasher);
+                            khs.push((HashedGermanStr::new(gs, h), h));
+                        }
+                        bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
+                        let (resolved, work) =
+                            bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+                        state.ingest_segment_selection(
+                            &khs,
+                            RowSelection::Dense,
+                            resolved,
+                            aggs,
+                            scratch,
+                            work,
+                        );
+                        Ok(())
+                    })();
+                    bufs.str_khs = khs;
+                    res?;
+                }
             }
             Self::FixedPlusStr(fps) => {
                 fps.schema.fixed_schema.pack_segment_u128(
@@ -2455,6 +2501,24 @@ mod tests {
     use super::super::tests::setup_vortex_table;
     use super::{DENSE_U32_MAX_RANGE, INGEST_L2_MAX_ENTRIES};
 
+    /// Recursively sums the named DataFusion metric across `plan` and all of
+    /// its child operators.
+    fn sum_metric_tree(
+        plan: &dyn datafusion::physical_plan::ExecutionPlan,
+        name: &str,
+    ) -> Option<usize> {
+        let mut total: Option<usize> = plan
+            .metrics()
+            .and_then(|m| m.sum_by_name(name))
+            .map(|v| v.as_usize());
+        for child in plan.children() {
+            if let Some(v) = sum_metric_tree(child.as_ref(), name) {
+                total = Some(total.unwrap_or(0).saturating_add(v));
+            }
+        }
+        total
+    }
+
     /// Executes `sql` against both DataFusion's baseline `AggregateExec` and
     /// `fuse_vortex_plans`, asserting exact formatted result parity, presence of
     /// `expect_layout` in the fused physical plan, and `pool.reserved() == 0`
@@ -2465,7 +2529,7 @@ mod tests {
     ///
     /// Panics if SQL parsing, planning, execution, result parity, fused layout
     /// verification, or post-drop `pool.reserved() == 0` assertion fails.
-    async fn assert_fused_parity(
+    pub(super) async fn assert_fused_parity(
         ctx: &SessionContext,
         sql: &str,
         expect_layout: &str,
@@ -2495,10 +2559,7 @@ mod tests {
             .to_string();
         assert_eq!(baseline_fmt, fused_fmt, "result mismatch for `{sql}`");
 
-        let hashes = fused_plan
-            .metrics()
-            .and_then(|m| m.sum_by_name("hashes_computed"))
-            .map(|v| v.as_usize());
+        let hashes = sum_metric_tree(fused_plan.as_ref(), "hashes_computed");
         drop(fused_batches);
         drop(fused_plan);
         drop(baseline_batches);

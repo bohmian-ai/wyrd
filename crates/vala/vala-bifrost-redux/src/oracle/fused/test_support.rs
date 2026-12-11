@@ -406,9 +406,9 @@ impl MemoryPool for PeakTrackingPool {
 thread_local! {
     /// Whether the current thread is actively counting heap allocations.
     static THREAD_ALLOC_ACTIVE: Cell<bool> = const { Cell::new(false) };
-    /// Number of heap allocations recorded on the current thread while
+    /// Heap allocation statistics recorded on the current thread while
     /// [`THREAD_ALLOC_ACTIVE`] is `true`.
-    static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static THREAD_ALLOC_STATS: Cell<AllocStats> = const { Cell::new(AllocStats::ZERO) };
     /// Nesting depth of active [`run_in_worker_hot_loop_scope`] regions on the
     /// current thread. Only allocations on threads with depth `> 0` are routed
     /// into [`WORKER_SCOPE_ALLOCS`].
@@ -431,6 +431,25 @@ static WORKER_SCOPE_SPANS: AtomicUsize = AtomicUsize::new(0);
 /// concurrent tests never interleave worker-scope counters.
 static WORKER_SCOPE_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Whether a [`ProcessAllocScope`] is currently observing all-thread
+/// allocations across spawned tasks.
+static PROCESS_SCOPE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Aggregated `alloc` + `alloc_zeroed` calls observed inside [`ProcessAllocScope`].
+static PROCESS_SCOPE_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Aggregated `realloc` calls observed inside [`ProcessAllocScope`].
+static PROCESS_SCOPE_REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Aggregated allocated bytes observed inside [`ProcessAllocScope`].
+static PROCESS_SCOPE_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Aggregated reallocated bytes observed inside [`ProcessAllocScope`].
+static PROCESS_SCOPE_REALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide async mutex serializing [`ProcessAllocScope`] owners.
+static PROCESS_SCOPE_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Test-only [`GlobalAlloc`] delegating directly to [`System`] while recording
 /// per-thread heap allocation counts inside [`count_thread_allocations`] and
 /// worker-scoped hot-loop counts inside [`WorkerAllocScope`].
@@ -439,17 +458,85 @@ struct CountingSystemAllocator;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: CountingSystemAllocator = CountingSystemAllocator;
 
-/// Increments [`THREAD_ALLOC_COUNT`] when the current thread is inside an
-/// active [`count_thread_allocations`] scope, and increments
-/// [`WORKER_SCOPE_ALLOCS`] when the current thread is inside an active
-/// [`run_in_worker_hot_loop_scope`] region while a [`WorkerAllocScope`] is
-/// active.
+/// Exact heap allocator-call statistics observed on one thread inside a
+/// [`count_thread_allocation_stats`] scope.
+///
+/// `alloc_calls` covers `alloc` and `alloc_zeroed`; `realloc_calls` covers
+/// `realloc`. Byte totals are the requested sizes (`Layout::size` for
+/// allocations, the new size for reallocations) and exclude frees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AllocStats {
+    /// Number of `alloc` and `alloc_zeroed` calls.
+    pub(crate) alloc_calls: usize,
+    /// Number of `realloc` calls.
+    pub(crate) realloc_calls: usize,
+    /// Total bytes requested by `alloc` and `alloc_zeroed`.
+    pub(crate) allocated_bytes: usize,
+    /// Total new-size bytes requested by `realloc`.
+    pub(crate) reallocated_bytes: usize,
+}
+
+impl AllocStats {
+    /// All-zero statistics.
+    const ZERO: Self = Self {
+        alloc_calls: 0,
+        realloc_calls: 0,
+        allocated_bytes: 0,
+        reallocated_bytes: 0,
+    };
+
+    /// Returns `alloc_calls + realloc_calls`, the legacy
+    /// [`count_thread_allocations`] total.
+    #[must_use]
+    pub(crate) const fn total_calls(self) -> usize {
+        self.alloc_calls.saturating_add(self.realloc_calls)
+    }
+
+    /// Returns the component-wise saturating sum of `self` and `other`.
+    const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            alloc_calls: self.alloc_calls.saturating_add(other.alloc_calls),
+            realloc_calls: self.realloc_calls.saturating_add(other.realloc_calls),
+            allocated_bytes: self.allocated_bytes.saturating_add(other.allocated_bytes),
+            reallocated_bytes: self
+                .reallocated_bytes
+                .saturating_add(other.reallocated_bytes),
+        }
+    }
+}
+
+/// Allocator entry point that produced a recorded event.
+#[derive(Clone, Copy)]
+enum AllocKind {
+    /// `alloc` or `alloc_zeroed` of the given byte size.
+    Alloc(usize),
+    /// `realloc` to the given new byte size.
+    Realloc(usize),
+}
+
+/// Records one allocator call into [`THREAD_ALLOC_STATS`] when the current
+/// thread is inside an active [`count_thread_allocation_stats`] scope, and
+/// increments [`WORKER_SCOPE_ALLOCS`] when the current thread is inside an
+/// active [`run_in_worker_hot_loop_scope`] region while a [`WorkerAllocScope`]
+/// is active.
 #[inline]
-fn record_thread_allocation() {
+fn record_thread_allocation(kind: AllocKind) {
     let _ = THREAD_ALLOC_ACTIVE.try_with(|active| {
         if active.get() {
-            let _ = THREAD_ALLOC_COUNT.try_with(|count| {
-                count.set(count.get().saturating_add(1));
+            let _ = THREAD_ALLOC_STATS.try_with(|stats| {
+                let delta = match kind {
+                    AllocKind::Alloc(bytes) => AllocStats {
+                        alloc_calls: 1,
+                        allocated_bytes: bytes,
+                        ..AllocStats::ZERO
+                    },
+                    AllocKind::Realloc(bytes) => AllocStats {
+                        realloc_calls: 1,
+                        reallocated_bytes: bytes,
+                        ..AllocStats::ZERO
+                    },
+                };
+                stats.set(stats.get().saturating_add(delta));
             });
         }
     });
@@ -458,6 +545,18 @@ fn record_thread_allocation() {
             WORKER_SCOPE_ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
     });
+    if PROCESS_SCOPE_ACTIVE.load(Ordering::Relaxed) {
+        match kind {
+            AllocKind::Alloc(bytes) => {
+                PROCESS_SCOPE_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+                PROCESS_SCOPE_ALLOC_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
+            AllocKind::Realloc(bytes) => {
+                PROCESS_SCOPE_REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+                PROCESS_SCOPE_REALLOC_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 // SAFETY: Every allocation method delegates directly to `std::alloc::System`
@@ -469,7 +568,7 @@ fn record_thread_allocation() {
 )]
 unsafe impl GlobalAlloc for CountingSystemAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_thread_allocation();
+        record_thread_allocation(AllocKind::Alloc(layout.size()));
         // SAFETY: Caller upholds `GlobalAlloc::alloc` safety invariants.
         unsafe { System.alloc(layout) }
     }
@@ -480,55 +579,106 @@ unsafe impl GlobalAlloc for CountingSystemAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_thread_allocation();
+        record_thread_allocation(AllocKind::Alloc(layout.size()));
         // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` safety invariants.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record_thread_allocation();
+        record_thread_allocation(AllocKind::Realloc(new_size));
         // SAFETY: Caller upholds `GlobalAlloc::realloc` safety invariants.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
-/// RAII guard restoring [`THREAD_ALLOC_ACTIVE`] and [`THREAD_ALLOC_COUNT`] on
-/// normal exit or unwind from [`count_thread_allocations`].
+/// RAII guard restoring [`THREAD_ALLOC_ACTIVE`] and [`THREAD_ALLOC_STATS`] on
+/// normal exit or unwind from [`count_thread_allocation_stats`].
 struct ThreadAllocScopeGuard {
     /// Previously active flag on the current thread.
     prev_active: bool,
-    /// Previously accumulated count on the current thread.
-    prev_count: usize,
+    /// Previously accumulated statistics on the current thread.
+    prev_stats: AllocStats,
 }
 
 impl Drop for ThreadAllocScopeGuard {
     fn drop(&mut self) {
-        let observed = THREAD_ALLOC_COUNT.with(Cell::get);
+        let observed = THREAD_ALLOC_STATS.with(Cell::get);
         THREAD_ALLOC_ACTIVE.with(|active| active.set(self.prev_active));
         let restored = if self.prev_active {
-            self.prev_count.saturating_add(observed)
+            self.prev_stats.saturating_add(observed)
         } else {
-            self.prev_count
+            self.prev_stats
         };
-        THREAD_ALLOC_COUNT.with(|count| count.set(restored));
+        THREAD_ALLOC_STATS.with(|stats| stats.set(restored));
     }
+}
+
+/// Executes `f` on the current thread and returns `(result, stats)`, where
+/// `stats` is the exact set of global allocator calls and requested bytes
+/// performed on this thread during `f`.
+///
+/// Scopes nest: an enclosing scope also observes the inner scope's calls.
+pub(crate) fn count_thread_allocation_stats<R>(f: impl FnOnce() -> R) -> (R, AllocStats) {
+    let prev_active = THREAD_ALLOC_ACTIVE.with(Cell::get);
+    let prev_stats = THREAD_ALLOC_STATS.with(Cell::get);
+    THREAD_ALLOC_STATS.with(|stats| stats.set(AllocStats::ZERO));
+    THREAD_ALLOC_ACTIVE.with(|active| active.set(true));
+    let _guard = ThreadAllocScopeGuard {
+        prev_active,
+        prev_stats,
+    };
+    let result = f();
+    let stats = THREAD_ALLOC_STATS.with(Cell::get);
+    (result, stats)
 }
 
 /// Executes `f` on the current thread and returns `(result, alloc_count)`,
 /// where `alloc_count` is the exact number of global allocator `alloc`,
 /// `alloc_zeroed`, and `realloc` calls performed on this thread during `f`.
 pub(crate) fn count_thread_allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let prev_active = THREAD_ALLOC_ACTIVE.with(Cell::get);
-    let prev_count = THREAD_ALLOC_COUNT.with(Cell::get);
-    THREAD_ALLOC_COUNT.with(|count| count.set(0));
-    THREAD_ALLOC_ACTIVE.with(|active| active.set(true));
-    let _guard = ThreadAllocScopeGuard {
-        prev_active,
-        prev_count,
-    };
-    let result = f();
-    let allocs = THREAD_ALLOC_COUNT.with(Cell::get);
-    (result, allocs)
+    let (result, stats) = count_thread_allocation_stats(f);
+    (result, stats.total_calls())
+}
+
+/// Scoped cross-thread allocator observer aggregating [`AllocStats`] across
+/// all threads (including `spawn_blocking` workers) while active.
+///
+/// Serialized via [`PROCESS_SCOPE_MUTEX`] and disabled automatically on drop.
+pub(crate) struct ProcessAllocScope {
+    /// Exclusive guard preventing concurrent tests from overlapping scopes.
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl ProcessAllocScope {
+    /// Acquires exclusive ownership of the cross-thread allocator observer,
+    /// resets counters to zero, and activates recording.
+    pub(crate) async fn enter() -> Self {
+        let lock = PROCESS_SCOPE_MUTEX.lock().await;
+        PROCESS_SCOPE_ALLOC_CALLS.store(0, Ordering::SeqCst);
+        PROCESS_SCOPE_REALLOC_CALLS.store(0, Ordering::SeqCst);
+        PROCESS_SCOPE_ALLOC_BYTES.store(0, Ordering::SeqCst);
+        PROCESS_SCOPE_REALLOC_BYTES.store(0, Ordering::SeqCst);
+        PROCESS_SCOPE_ACTIVE.store(true, Ordering::SeqCst);
+        Self { _lock: lock }
+    }
+
+    /// Returns the aggregated [`AllocStats`] observed across all threads since
+    /// this scope was entered.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> AllocStats {
+        AllocStats {
+            alloc_calls: PROCESS_SCOPE_ALLOC_CALLS.load(Ordering::SeqCst),
+            realloc_calls: PROCESS_SCOPE_REALLOC_CALLS.load(Ordering::SeqCst),
+            allocated_bytes: PROCESS_SCOPE_ALLOC_BYTES.load(Ordering::SeqCst),
+            reallocated_bytes: PROCESS_SCOPE_REALLOC_BYTES.load(Ordering::SeqCst),
+        }
+    }
+}
+
+impl Drop for ProcessAllocScope {
+    fn drop(&mut self) {
+        PROCESS_SCOPE_ACTIVE.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Scoped multi-thread allocation observer aggregating heap allocations

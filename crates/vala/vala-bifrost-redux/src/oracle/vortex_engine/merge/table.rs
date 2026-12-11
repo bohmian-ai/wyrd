@@ -1,11 +1,15 @@
 //! Retained merge hash table, unified prefetch-ring probe/insert, and reusable
 //! per-worker merge scratch buffers.
 
+use std::sync::Arc;
+
 use arrow::array::ArrayRef;
+use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
+use num_traits::ToPrimitive as _;
 
 use crate::oracle::memory::{
     estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak, oracle_region_depot,
@@ -14,6 +18,7 @@ use crate::oracle::memory::{
 
 use super::super::agg_state::{
     AccSlot, AccWordLayout, AggKind, InlineFastPlan, InlinePayloadSpec, ScatterSpec,
+    TypedScatterCol,
 };
 use super::super::german_str::{StrStore, table_hash};
 use super::super::having::matches_all_having;
@@ -134,6 +139,418 @@ impl<K: GroupKey> Drop for MergeScratch<K> {
     }
 }
 
+/// Compiled fixed-layout aggregate state operation for direct word-packed
+/// merging without per-row [`AggKind`] / [`DataType`] branching or generic
+/// [`AccSlot`] reconstruction.
+#[derive(Clone, Copy, Debug)]
+enum FixedMergeOp {
+    /// `COUNT(*)` stored in 1 word at `off`.
+    CountStar {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `COUNT(col)` stored in 1 word at `off`.
+    Count {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `SUM(signed)` stored in 2 words `(off = sum, off + 1 = has_val)`.
+    SumI64 {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `SUM(unsigned)` stored in 2 words `(off = sum, off + 1 = has_val)`.
+    SumU64 {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `SUM(float)` stored in 2 words `(off = sum_bits, off + 1 = has_val)`.
+    SumF64 {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `AVG(col)` sharing a count word elsewhere: 1 word `off = sum_bits`.
+    AvgShared {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `AVG(col)` with dedicated 2 words `(off = sum_bits, off + 1 = count)`.
+    AvgOwned {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `MIN(signed)` stored in 2 words `(off = val, off + 1 = has_val)`.
+    MinI64 {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `MAX(signed)` stored in 2 words `(off = val, off + 1 = has_val)`.
+    MaxI64 {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `MIN(unsigned)` stored in 2 words `(off = val, off + 1 = has_val)`.
+    MinU64 {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `MAX(unsigned)` stored in 2 words `(off = val, off + 1 = has_val)`.
+    MaxU64 {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `MIN(float)` stored in 2 words `(off = val_bits, off + 1 = has_val)`.
+    MinF64 {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+    /// `MAX(float)` stored in 2 words `(off = val_bits, off + 1 = has_val)`.
+    MaxF64 {
+        /// Source aggregate index in `0..aggs.len()`.
+        agg_idx: usize,
+        /// Starting `u64` word offset within a group's packed word slice.
+        off: usize,
+    },
+}
+
+impl FixedMergeOp {
+    /// Returns the source aggregate index `0..aggs.len()` for this operation.
+    #[inline]
+    const fn agg_idx(self) -> usize {
+        match self {
+            Self::CountStar { agg_idx, .. }
+            | Self::Count { agg_idx, .. }
+            | Self::SumI64 { agg_idx, .. }
+            | Self::SumU64 { agg_idx, .. }
+            | Self::SumF64 { agg_idx, .. }
+            | Self::AvgShared { agg_idx, .. }
+            | Self::AvgOwned { agg_idx, .. }
+            | Self::MinI64 { agg_idx, .. }
+            | Self::MaxI64 { agg_idx, .. }
+            | Self::MinU64 { agg_idx, .. }
+            | Self::MaxU64 { agg_idx, .. }
+            | Self::MinF64 { agg_idx, .. }
+            | Self::MaxF64 { agg_idx, .. } => agg_idx,
+        }
+    }
+
+    /// Merges one pre-aggregated [`AccSlot`] directly into `gw` at `self`'s
+    /// compiled word offset without temporary `AccSlot` reconstruction.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gw` is shorter than the word range (`off..off + 1` or
+    /// `off..off + 2`) required by this operation.
+    #[inline]
+    fn merge_flushed(self, gw: &mut [u64], other: AccSlot) {
+        match self {
+            Self::CountStar { off, .. } | Self::Count { off, .. } => {
+                gw[off] = gw[off].wrapping_add(other.lo);
+            }
+            Self::SumI64 { off, .. } | Self::SumU64 { off, .. } => {
+                if other.hi != 0 {
+                    gw[off] = gw[off].wrapping_add(other.lo);
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::SumF64 { off, .. } => {
+                if other.hi != 0 {
+                    let prev = if gw[off + 1] == 0 {
+                        0.0
+                    } else {
+                        f64::from_bits(gw[off])
+                    };
+                    gw[off] = (prev + f64::from_bits(other.lo)).to_bits();
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::AvgShared { off, .. } => {
+                if other.hi != 0 {
+                    gw[off] = (f64::from_bits(gw[off]) + f64::from_bits(other.lo)).to_bits();
+                }
+            }
+            Self::AvgOwned { off, .. } => {
+                if other.hi != 0 {
+                    let prev = if gw[off + 1] == 0 {
+                        0.0
+                    } else {
+                        f64::from_bits(gw[off])
+                    };
+                    gw[off] = (prev + f64::from_bits(other.lo)).to_bits();
+                    gw[off + 1] = gw[off + 1].wrapping_add(other.hi);
+                }
+            }
+            Self::MinI64 { off, .. } => {
+                if other.hi != 0
+                    && (gw[off + 1] == 0 || other.lo.cast_signed() < gw[off].cast_signed())
+                {
+                    gw[off] = other.lo;
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MaxI64 { off, .. } => {
+                if other.hi != 0
+                    && (gw[off + 1] == 0 || other.lo.cast_signed() > gw[off].cast_signed())
+                {
+                    gw[off] = other.lo;
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MinU64 { off, .. } => {
+                if other.hi != 0 && (gw[off + 1] == 0 || other.lo < gw[off]) {
+                    gw[off] = other.lo;
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MaxU64 { off, .. } => {
+                if other.hi != 0 && (gw[off + 1] == 0 || other.lo > gw[off]) {
+                    gw[off] = other.lo;
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MinF64 { off, .. } => {
+                if other.hi != 0 {
+                    let v = f64::from_bits(other.lo);
+                    if gw[off + 1] == 0 || v.total_cmp(&f64::from_bits(gw[off])).is_lt() {
+                        gw[off] = other.lo;
+                        gw[off + 1] = 1;
+                    }
+                }
+            }
+            Self::MaxF64 { off, .. } => {
+                if other.hi != 0 {
+                    let v = f64::from_bits(other.lo);
+                    if gw[off + 1] == 0 || v.total_cmp(&f64::from_bits(gw[off])).is_gt() {
+                        gw[off] = other.lo;
+                        gw[off + 1] = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Updates `gw` at `self`'s compiled word offset directly from a bound
+    /// scattered column `col` at `(row, run_len)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `gw` is shorter than the word range (`off..off + 1` or
+    /// `off..off + 2`) required by this operation or if `row` is out of bounds
+    /// for `col`.
+    #[inline]
+    fn update_scattered(self, gw: &mut [u64], col: Option<&TypedScatterCol>, row: usize, rl: u64) {
+        match self {
+            Self::CountStar { off, .. } => {
+                gw[off] = gw[off].wrapping_add(rl);
+            }
+            Self::Count { off, .. } => {
+                if let Some(c) = col
+                    && c.is_valid(row)
+                {
+                    gw[off] = gw[off].wrapping_add(rl);
+                }
+            }
+            Self::SumI64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_i64(row)
+                {
+                    let delta = v.wrapping_mul(rl.cast_signed());
+                    gw[off] = gw[off].wrapping_add(delta.cast_unsigned());
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::SumU64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_u64(row)
+                {
+                    gw[off] = gw[off].wrapping_add(v.wrapping_mul(rl));
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::SumF64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_f64(row)
+                {
+                    let prev = if gw[off + 1] == 0 {
+                        0.0
+                    } else {
+                        f64::from_bits(gw[off])
+                    };
+                    gw[off] = (prev + v * rl.to_f64().unwrap_or(0.0)).to_bits();
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::AvgShared { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_f64(row)
+                {
+                    gw[off] = (f64::from_bits(gw[off]) + v * rl.to_f64().unwrap_or(0.0)).to_bits();
+                }
+            }
+            Self::AvgOwned { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_f64(row)
+                {
+                    let prev = if gw[off + 1] == 0 {
+                        0.0
+                    } else {
+                        f64::from_bits(gw[off])
+                    };
+                    gw[off] = (prev + v * rl.to_f64().unwrap_or(0.0)).to_bits();
+                    gw[off + 1] = gw[off + 1].wrapping_add(rl);
+                }
+            }
+            Self::MinI64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_i64(row)
+                    && (gw[off + 1] == 0 || v < gw[off].cast_signed())
+                {
+                    gw[off] = v.cast_unsigned();
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MaxI64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_i64(row)
+                    && (gw[off + 1] == 0 || v > gw[off].cast_signed())
+                {
+                    gw[off] = v.cast_unsigned();
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MinU64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_u64(row)
+                    && (gw[off + 1] == 0 || v < gw[off])
+                {
+                    gw[off] = v;
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MaxU64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_u64(row)
+                    && (gw[off + 1] == 0 || v > gw[off])
+                {
+                    gw[off] = v;
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MinF64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_f64(row)
+                    && (gw[off + 1] == 0 || v.total_cmp(&f64::from_bits(gw[off])).is_lt())
+                {
+                    gw[off] = v.to_bits();
+                    gw[off + 1] = 1;
+                }
+            }
+            Self::MaxF64 { off, .. } => {
+                if let Some(c) = col
+                    && let Some(v) = c.get_f64(row)
+                    && (gw[off + 1] == 0 || v.total_cmp(&f64::from_bits(gw[off])).is_gt())
+                {
+                    gw[off] = v.to_bits();
+                    gw[off + 1] = 1;
+                }
+            }
+        }
+    }
+}
+
+/// Fixed-layout merge plan selected once per [`MergeTable`] from the query's
+/// aggregate list and [`AccWordLayout`], avoiding per-row [`AggKind`] dispatch
+/// and generic raw aggregate-column replay on all admitted layouts.
+#[derive(Clone, Debug)]
+enum FixedMergePlan {
+    /// Zero aggregates (`GROUP BY` / `DISTINCT` only).
+    Empty,
+    /// Single `COUNT(*)` stored in 1 word per group.
+    CountStar,
+    /// Fixed-width numeric/count/avg aggregate suite merged directly in words.
+    FixedOps(Arc<[FixedMergeOp]>),
+    /// Exact generic fallback for byte extremes (`MinBytes`/`MaxBytes`) or
+    /// other unsupported aggregate layouts.
+    Generic,
+}
+
+impl FixedMergePlan {
+    /// Compiles a [`FixedMergePlan`] once for `(aggs, word_layout)`.
+    fn compile(aggs: &[AggKind], word_layout: &AccWordLayout) -> Self {
+        if aggs.is_empty() {
+            return Self::Empty;
+        }
+        if aggs.len() == 1 && matches!(aggs[0], AggKind::CountStar) {
+            return Self::CountStar;
+        }
+        let mut ops = Vec::with_capacity(aggs.len());
+        for (ai, kind) in aggs.iter().enumerate() {
+            let off = word_layout.offsets[ai];
+            let op = match kind {
+                AggKind::CountStar => FixedMergeOp::CountStar { agg_idx: ai, off },
+                AggKind::Count { .. } => FixedMergeOp::Count { agg_idx: ai, off },
+                AggKind::Sum { output_type, .. } => match output_type {
+                    DataType::Float32 | DataType::Float64 => {
+                        FixedMergeOp::SumF64 { agg_idx: ai, off }
+                    }
+                    DataType::UInt64 => FixedMergeOp::SumU64 { agg_idx: ai, off },
+                    _ => FixedMergeOp::SumI64 { agg_idx: ai, off },
+                },
+                AggKind::Avg { .. } => {
+                    if word_layout.shared_count_offsets[ai].is_some() {
+                        FixedMergeOp::AvgShared { agg_idx: ai, off }
+                    } else {
+                        FixedMergeOp::AvgOwned { agg_idx: ai, off }
+                    }
+                }
+                AggKind::Min { data_type, .. } => match data_type {
+                    DataType::Float32 | DataType::Float64 => {
+                        FixedMergeOp::MinF64 { agg_idx: ai, off }
+                    }
+                    DataType::UInt64 => FixedMergeOp::MinU64 { agg_idx: ai, off },
+                    _ => FixedMergeOp::MinI64 { agg_idx: ai, off },
+                },
+                AggKind::Max { data_type, .. } => match data_type {
+                    DataType::Float32 | DataType::Float64 => {
+                        FixedMergeOp::MaxF64 { agg_idx: ai, off }
+                    }
+                    DataType::UInt64 => FixedMergeOp::MaxU64 { agg_idx: ai, off },
+                    _ => FixedMergeOp::MaxI64 { agg_idx: ai, off },
+                },
+                AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {
+                    return Self::Generic;
+                }
+            };
+            ops.push(op);
+        }
+        Self::FixedOps(Arc::from(ops))
+    }
+}
+
 /// Reusable merge hash table + dense key and compact word-packed accumulator storage.
 pub(crate) struct MergeTable<K: GroupKey> {
     /// Open-addressed 1-hop tag table mapping key hashes to dense group indices.
@@ -150,22 +567,39 @@ pub(crate) struct MergeTable<K: GroupKey> {
     pub(crate) acc_words: Vec<u64>,
     /// Word layout mapping each aggregate to its 1-word (8 B) or 2-word (16 B) offset.
     pub(crate) word_layout: AccWordLayout,
+    /// Fixed-layout merge plan compiled once from `(aggs, word_layout)`.
+    fixed_plan: FixedMergePlan,
     /// Cached maximum `keys.len()` before any of `table`, `keys`, `hashes`, or
     /// `acc_words` requires growth, avoiding per-row division and capacity checks.
     fast_insert_limit: usize,
+    /// Count of scattered rows merged through the generic fallback replay path
+    /// (always `0` for admitted fixed-layout plans).
+    generic_replay_rows: usize,
 }
 
 impl<K: GroupKey> MergeTable<K> {
     /// Creates an empty reusable [`MergeTable`].
     pub(crate) fn new(aggs: &[AggKind]) -> Self {
+        let word_layout = AccWordLayout::new(aggs);
+        let fixed_plan = FixedMergePlan::compile(aggs, &word_layout);
         Self {
             table: FlatTagTable::new(),
             keys: Vec::new(),
             hashes: Vec::new(),
             acc_words: Vec::new(),
-            word_layout: AccWordLayout::new(aggs),
+            word_layout,
+            fixed_plan,
             fast_insert_limit: 0,
+            generic_replay_rows: 0,
         }
+    }
+
+    /// Returns the number of scattered rows merged through the generic fallback
+    /// replay path (`0` whenever the aggregate suite is admitted by [`FixedMergePlan`]).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn generic_replay_rows(&self) -> usize {
+        self.generic_replay_rows
     }
 
     /// Recomputes [`Self::fast_insert_limit`] from current table and vector capacities.
@@ -231,6 +665,7 @@ impl<K: GroupKey> MergeTable<K> {
         let est_bytes = Self::estimate_capacity_bytes(cap, aggs);
         tracked.try_grow_to(base_bytes.saturating_add(est_bytes))?;
         let word_layout = AccWordLayout::new(aggs);
+        let fixed_plan = FixedMergePlan::compile(aggs, &word_layout);
         let stride = word_layout.stride;
         let mut table = Self {
             table: FlatTagTable::with_capacity(cap),
@@ -242,7 +677,9 @@ impl<K: GroupKey> MergeTable<K> {
             },
             acc_words: Vec::with_capacity(cap.saturating_mul(stride)),
             word_layout,
+            fixed_plan,
             fast_insert_limit: 0,
+            generic_replay_rows: 0,
         };
         table.fast_insert_limit = table.compute_fast_insert_limit();
         tracked.sync(base_bytes.saturating_add(table.allocated_bytes()))?;
@@ -292,6 +729,7 @@ impl<K: GroupKey> MergeTable<K> {
         self.keys.clear();
         self.hashes.clear();
         self.acc_words.clear();
+        self.generic_replay_rows = 0;
     }
 
     /// Estimates heap bytes retained by this table and its key/hash/accumulator vectors.
@@ -546,9 +984,17 @@ impl<K: GroupKey> MergeTable<K> {
         let aggs = ctx.aggs;
         let store = ctx.store;
         let num_aggs = aggs.len();
-        let is_single_count_star = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
-        if is_single_count_star {
-            self.probe_and_update_stream(
+        let plan = self.fixed_plan.clone();
+        match plan {
+            FixedMergePlan::Empty => self.probe_and_update_stream(
+                (&chunk.keys, hashes, u128::MAX),
+                ctx,
+                tracked,
+                base_bytes,
+                prev_alloc,
+                |_, _, _, _| {},
+            ),
+            FixedMergePlan::CountStar => self.probe_and_update_stream(
                 (&chunk.keys, hashes, u128::MAX),
                 ctx,
                 tracked,
@@ -557,9 +1003,23 @@ impl<K: GroupKey> MergeTable<K> {
                 |acc_words, _, slot, i| {
                     acc_words[slot] = acc_words[slot].wrapping_add(chunk.accs[i].lo);
                 },
-            )
-        } else {
-            self.probe_and_update_stream(
+            ),
+            FixedMergePlan::FixedOps(ops) => self.probe_and_update_stream(
+                (&chunk.keys, hashes, u128::MAX),
+                ctx,
+                tracked,
+                base_bytes,
+                prev_alloc,
+                |acc_words, word_layout, slot, i| {
+                    let stride = word_layout.stride;
+                    let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
+                    let src_base = i * num_aggs;
+                    for &op in ops.iter() {
+                        op.merge_flushed(gw, chunk.accs[src_base + op.agg_idx()]);
+                    }
+                },
+            ),
+            FixedMergePlan::Generic => self.probe_and_update_stream(
                 (&chunk.keys, hashes, u128::MAX),
                 ctx,
                 tracked,
@@ -575,7 +1035,7 @@ impl<K: GroupKey> MergeTable<K> {
                         }
                     }
                 },
-            )
+            ),
         }
     }
 
@@ -765,10 +1225,18 @@ impl<K: GroupKey> MergeTable<K> {
                 prev_alloc,
             );
         }
-        let is_single_count_star = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
         let has_rle = !sp.run_lens.is_empty();
-        if is_single_count_star {
-            self.probe_and_update_stream(
+        let plan = self.fixed_plan.clone();
+        match plan {
+            FixedMergePlan::Empty => self.probe_and_update_stream(
+                (sp.keys, sp.hashes, u128::MAX),
+                ctx,
+                tracked,
+                base_bytes,
+                prev_alloc,
+                |_, _, _, _| {},
+            ),
+            FixedMergePlan::CountStar => self.probe_and_update_stream(
                 (sp.keys, sp.hashes, u128::MAX),
                 ctx,
                 tracked,
@@ -782,30 +1250,52 @@ impl<K: GroupKey> MergeTable<K> {
                     };
                     acc_words[slot] = acc_words[slot].wrapping_add(rl);
                 },
-            )
-        } else {
-            self.probe_and_update_stream(
+            ),
+            FixedMergePlan::FixedOps(ops) => self.probe_and_update_stream(
                 (sp.keys, sp.hashes, u128::MAX),
                 ctx,
                 tracked,
                 base_bytes,
                 prev_alloc,
                 |acc_words, word_layout, slot, i| {
-                    if num_aggs > 0 {
-                        let rl = if has_rle {
-                            u64::from(sp.run_lens[i])
-                        } else {
-                            1
-                        };
-                        let stride = word_layout.stride;
-                        let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
-                        for (ai, kind) in aggs.iter().enumerate() {
-                            let col = scatter_spec.agg_to_col[ai].map(|ci| &sp.cols[ci]);
-                            word_layout.update_from_scatter(gw, ai, kind, col, (i, rl), store);
-                        }
+                    let rl = if has_rle {
+                        u64::from(sp.run_lens[i])
+                    } else {
+                        1
+                    };
+                    let stride = word_layout.stride;
+                    let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
+                    for &op in ops.iter() {
+                        let col = scatter_spec.agg_to_col[op.agg_idx()].map(|ci| &sp.cols[ci]);
+                        op.update_scattered(gw, col, i, rl);
                     }
                 },
-            )
+            ),
+            FixedMergePlan::Generic => {
+                self.generic_replay_rows = self.generic_replay_rows.saturating_add(sp.keys.len());
+                self.probe_and_update_stream(
+                    (sp.keys, sp.hashes, u128::MAX),
+                    ctx,
+                    tracked,
+                    base_bytes,
+                    prev_alloc,
+                    |acc_words, word_layout, slot, i| {
+                        if num_aggs > 0 {
+                            let rl = if has_rle {
+                                u64::from(sp.run_lens[i])
+                            } else {
+                                1
+                            };
+                            let stride = word_layout.stride;
+                            let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
+                            for (ai, kind) in aggs.iter().enumerate() {
+                                let col = scatter_spec.agg_to_col[ai].map(|ci| &sp.cols[ci]);
+                                word_layout.update_from_scatter(gw, ai, kind, col, (i, rl), store);
+                            }
+                        }
+                    },
+                )
+            }
         }
     }
 
@@ -952,8 +1442,9 @@ impl<K: GroupKey> MergeTable<K> {
                 } else {
                     &[]
                 };
-                self.word_layout.unpack_group(gw, aggs, &mut row_scratch);
-                out_accs.extend_from_slice(&row_scratch);
+                for (ai, kind) in aggs.iter().enumerate() {
+                    out_accs.push(self.word_layout.read_slot(gw, ai, kind));
+                }
             }
         } else {
             for (gi, &k) in self.keys.iter().enumerate() {

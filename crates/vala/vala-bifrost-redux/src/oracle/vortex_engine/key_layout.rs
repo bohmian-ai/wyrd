@@ -775,13 +775,6 @@ impl CompositeDictKeySchema {
         if self.str_cols.len() <= 8 { 1 } else { 8 }
     }
 
-    /// Total arena record byte length for one composite key.
-    #[inline]
-    #[must_use]
-    pub(crate) fn record_bytes(&self) -> usize {
-        self.fixed_bytes() + self.valid_bytes() + self.str_cols.len() * 8
-    }
-
     /// Decodes a slice of composite key [`GermanStr`] records back into Arrow
     /// output arrays in original SQL `GROUP BY` order.
     ///

@@ -33,7 +33,8 @@ use self::radix::{
     RadixScatterDst, RadixScatterInput, ScatteredSlice, scatter_into_flat_slab,
     scatter_into_owned_buckets, scatter_into_radix_buckets_in_place, scatter_slice_into_flat_slab,
 };
-use self::table::{MergeScratch, MergeTable};
+use self::table::MergeScratch;
+pub(crate) use self::table::MergeTable;
 use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
 use super::german_str::{BYTE_HASHER_SEED, GermanStr, StrStore};
 use super::having::{HavingPredicate, matches_all_having};

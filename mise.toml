@@ -694,6 +694,10 @@ run = "pnpm exec vitest run tests/integration/query-bifrost.test.ts tests/integr
 description = "Complete Bifrost change gate: fmt, Clippy, dependency and tenant-isolation checks, plus every Bifrost test tier and language surface."
 depends = ["check", "check:deps", "check:tenant-isolation", "test:bifrost"]
 
+[tasks."verify:bifrost:cost-contracts"]
+description = "Deterministic Oracle executable cost contracts: layout ceilings, allocator and reservation budgets, and encoded-route fallback counts. Fails when the selection is empty."
+run = "cargo nextest run --locked -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/cost_contracts::/)'"
+
 [tasks."verify:python-sdk"]
 description = """Complete Python SDK gate: fmt, Clippy, codegen, Python format/lint/types, the wheel boundary, and
 every Python test tier. py:test:integration selects every integration-marked test, so it already runs the Bifrost,

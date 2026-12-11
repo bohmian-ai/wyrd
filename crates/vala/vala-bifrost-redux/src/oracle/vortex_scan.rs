@@ -1388,9 +1388,360 @@ fn build_flat_dict_parts_from_front_coded(
     Ok((flat, validity))
 }
 
+/// Maximum number of decoded `<= 32`-entry restart blocks retained in one
+/// [`CachedFrontCodedFingerprintsEntry`]'s bounded memo before FIFO eviction.
+const MAX_MEMOIZED_RESTART_BLOCKS: usize = 256;
+
+/// Maximum cumulative payload and offset bytes retained in one
+/// [`CachedFrontCodedFingerprintsEntry`]'s bounded restart-block memo.
+const MAX_MEMOIZED_RESTART_BLOCK_BYTES: usize = 2 << 20;
+
+/// Compact decoded representation of one `<= 32`-entry front-coded restart
+/// block retained in [`RestartBlockMemo`] so repeated and sibling-entry lookups
+/// avoid re-executing compressed `OnPair`/`Pco` arrays.
+#[derive(Debug)]
+struct DecodedRestartBlock {
+    /// Contiguous reconstructed bytes for all valid entries in this block.
+    bytes: Box<[u8]>,
+    /// Prefix offsets (`len == block_len + 1`) indexing into `bytes`.
+    offsets: Box<[u32]>,
+    /// Bitmask of valid (non-NULL) entries within this `<= 32`-entry block.
+    valid_mask: u32,
+    /// Exact per-block heap bytes charged for this block (`payload + offsets +
+    /// struct + Arc strong/weak header`), independent of collection capacity.
+    block_bytes: usize,
+}
+
+impl DecodedRestartBlock {
+    /// Returns the reconstructed byte slice for entry `offset_in_block`, or
+    /// `None` if that entry is NULL or out of bounds.
+    #[inline]
+    fn entry(&self, offset_in_block: usize) -> Option<&[u8]> {
+        if offset_in_block >= 32 || (self.valid_mask & (1_u32 << offset_in_block)) == 0 {
+            return None;
+        }
+        let start = *self.offsets.get(offset_in_block)? as usize;
+        let end = *self.offsets.get(offset_in_block + 1)? as usize;
+        self.bytes.get(start..end)
+    }
+
+    /// Computes the exact per-block heap footprint in bytes for a memoized
+    /// restart block with `payload_bytes` reconstructed bytes and `block_len`
+    /// entries (`payload + offsets + struct + Arc` strong/weak header).
+    #[inline]
+    fn block_bytes_for(payload_bytes: usize, block_len: usize) -> usize {
+        let offsets_bytes = block_len
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<u32>());
+        let arc_header_bytes = 2_usize.saturating_mul(std::mem::size_of::<usize>());
+        payload_bytes
+            .saturating_add(offsets_bytes)
+            .saturating_add(std::mem::size_of::<Self>())
+            .saturating_add(arc_header_bytes)
+    }
+}
+
+/// Bounded, durably governed FIFO memo of decoded `<= 32`-entry restart blocks
+/// for one [`CachedFrontCodedFingerprintsEntry`], tracking per-block bytes,
+/// in-flight concurrent reservations, and actual `HashMap`/`VecDeque` capacity
+/// separately and releasing all charged bytes on drop.
+#[derive(Debug, Default)]
+struct RestartBlockMemo {
+    /// Decoded blocks keyed by restart-block index (`code / FRONT_CODE_BLOCK_SIZE`).
+    blocks: HashMap<u32, Arc<DecodedRestartBlock>>,
+    /// Insertion order for bounded FIFO eviction.
+    order: std::collections::VecDeque<u32>,
+    /// Cumulative per-block heap bytes currently retained across `blocks`.
+    total_block_bytes: usize,
+    /// Number of in-flight concurrent misses holding pre-reserved memo slots.
+    pending_slots: usize,
+    /// Cumulative per-block heap bytes reserved by in-flight concurrent misses.
+    pending_bytes: usize,
+    /// Durable query-execution memory reservation tracking exact retained
+    /// `total_block_bytes + pending_bytes + collection_bytes()` until drop.
+    reservation: Option<MemoryReservation>,
+}
+
+impl RestartBlockMemo {
+    /// Creates an empty [`RestartBlockMemo`] backed by optional durable
+    /// `reservation`.
+    fn with_reservation(reservation: Option<MemoryReservation>) -> Self {
+        Self {
+            blocks: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            total_block_bytes: 0,
+            pending_slots: 0,
+            pending_bytes: 0,
+            reservation,
+        }
+    }
+
+    /// Computes conservative power-of-two bucket count for a `hashbrown` map
+    /// with reported capacity `cap`.
+    #[inline]
+    fn hash_map_buckets(cap: usize) -> usize {
+        if cap == 0 {
+            0
+        } else if cap <= 3 {
+            4
+        } else if cap <= 7 {
+            8
+        } else {
+            cap.saturating_mul(8).div_ceil(7).next_power_of_two()
+        }
+    }
+
+    /// Computes conservative backing bytes for `buckets` `hashbrown` slots plus
+    /// control bytes and SIMD group padding.
+    #[inline]
+    fn hash_map_bytes_for_buckets(buckets: usize) -> usize {
+        if buckets == 0 {
+            0
+        } else {
+            buckets
+                .saturating_mul(std::mem::size_of::<(u32, Arc<DecodedRestartBlock>)>() + 1)
+                .saturating_add(16)
+        }
+    }
+
+    /// Returns the exact conservative heap bytes currently allocated by the
+    /// `HashMap` bucket table (with control bytes) and `VecDeque` backing
+    /// buffer.
+    #[inline]
+    fn collection_bytes(&self) -> usize {
+        Self::hash_map_bytes_for_buckets(Self::hash_map_buckets(self.blocks.capacity()))
+            .saturating_add(
+                self.order
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+    }
+
+    /// Returns the exact total durable bytes currently tracked by this memo
+    /// (`total_block_bytes + pending_bytes + collection_bytes()`).
+    #[inline]
+    fn total_charged_bytes(&self) -> usize {
+        self.total_block_bytes
+            .saturating_add(self.pending_bytes)
+            .saturating_add(self.collection_bytes())
+    }
+
+    /// Attempts to grow or shrink [`Self::reservation`] to `target_bytes`.
+    fn try_sync_reservation(&mut self, target_bytes: usize) -> bool {
+        let Some(res) = self.reservation.as_mut() else {
+            return true;
+        };
+        let current = res.size();
+        if target_bytes > current {
+            res.try_grow(target_bytes - current).is_ok()
+        } else {
+            if current > target_bytes {
+                res.shrink(current - target_bytes);
+            }
+            true
+        }
+    }
+
+    /// Shrinks [`Self::reservation`] down to [`Self::total_charged_bytes`] when
+    /// the current reservation exceeds actual retained + pending + collection
+    /// bytes. Never ignores a growth failure.
+    fn shrink_reservation_to_exact(&mut self) {
+        let target = self.total_charged_bytes();
+        if let Some(res) = self.reservation.as_mut() {
+            let current = res.size();
+            if current > target {
+                res.shrink(current - target);
+            }
+        }
+    }
+
+    /// Looks up a previously decoded restart block by `block_idx`.
+    #[inline]
+    fn get(&self, block_idx: u32) -> Option<Arc<DecodedRestartBlock>> {
+        self.blocks.get(&block_idx).map(Arc::clone)
+    }
+
+    /// Pre-reserves `block_bytes` (plus conservative next power-of-two
+    /// `hashbrown` bucket-table and `VecDeque` capacity growth) in
+    /// [`Self::reservation`] BEFORE allocating memoized block buffers, counting
+    /// in-flight `pending_slots` and `pending_bytes` against
+    /// [`MAX_MEMOIZED_RESTART_BLOCKS`] and
+    /// [`MAX_MEMOIZED_RESTART_BLOCK_BYTES`] and evicting oldest FIFO entries
+    /// (shrinking only evicted per-block bytes while keeping allocated
+    /// collection capacity charged).
+    fn try_reserve_for_insert(&mut self, block_idx: u32, block_bytes: usize) -> bool {
+        if self.blocks.contains_key(&block_idx) || block_bytes > MAX_MEMOIZED_RESTART_BLOCK_BYTES {
+            return false;
+        }
+        while self.blocks.len().saturating_add(self.pending_slots) >= MAX_MEMOIZED_RESTART_BLOCKS
+            || self
+                .total_block_bytes
+                .saturating_add(self.pending_bytes)
+                .saturating_add(block_bytes)
+                > MAX_MEMOIZED_RESTART_BLOCK_BYTES
+        {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.blocks.remove(&evict_key) {
+                self.total_block_bytes = self.total_block_bytes.saturating_sub(evicted.block_bytes);
+            }
+        }
+        if self.blocks.len().saturating_add(self.pending_slots) >= MAX_MEMOIZED_RESTART_BLOCKS
+            || self
+                .total_block_bytes
+                .saturating_add(self.pending_bytes)
+                .saturating_add(block_bytes)
+                > MAX_MEMOIZED_RESTART_BLOCK_BYTES
+        {
+            self.shrink_reservation_to_exact();
+            return false;
+        }
+
+        let needed_entries = self
+            .blocks
+            .len()
+            .saturating_add(self.pending_slots)
+            .saturating_add(1);
+        let cur_buckets = Self::hash_map_buckets(self.blocks.capacity());
+        let projected_buckets = if needed_entries > self.blocks.capacity() {
+            cur_buckets
+                .saturating_mul(2)
+                .max(8)
+                .max(Self::hash_map_buckets(needed_entries))
+        } else {
+            cur_buckets
+        };
+        let projected_fifo_cap = if needed_entries > self.order.capacity() {
+            self.order
+                .capacity()
+                .saturating_mul(2)
+                .max(4)
+                .max(needed_entries.next_power_of_two())
+        } else {
+            self.order.capacity()
+        };
+        let projected_collection_bytes = Self::hash_map_bytes_for_buckets(projected_buckets)
+            .saturating_add(projected_fifo_cap.saturating_mul(std::mem::size_of::<u32>()));
+        let target_bytes = self
+            .total_block_bytes
+            .saturating_add(self.pending_bytes)
+            .saturating_add(block_bytes)
+            .saturating_add(projected_collection_bytes);
+
+        if !self.try_sync_reservation(target_bytes) {
+            self.shrink_reservation_to_exact();
+            return false;
+        }
+        let extra_map = needed_entries.saturating_sub(self.blocks.len());
+        let extra_fifo = needed_entries.saturating_sub(self.order.len());
+        if self.blocks.try_reserve(extra_map).is_err()
+            || self.order.try_reserve(extra_fifo).is_err()
+        {
+            self.shrink_reservation_to_exact();
+            return false;
+        }
+        let exact_after_reserve = self
+            .total_block_bytes
+            .saturating_add(self.pending_bytes)
+            .saturating_add(block_bytes)
+            .saturating_add(self.collection_bytes());
+        if !self.try_sync_reservation(exact_after_reserve) {
+            self.shrink_reservation_to_exact();
+            return false;
+        }
+        self.pending_slots = self.pending_slots.saturating_add(1);
+        self.pending_bytes = self.pending_bytes.saturating_add(block_bytes);
+        true
+    }
+
+    /// Releases `block_bytes` previously reserved via
+    /// [`Self::try_reserve_for_insert`] when block reconstruction fails or is
+    /// aborted before [`Self::commit_reserved`].
+    fn release_uninserted(&mut self, block_bytes: usize) {
+        self.pending_slots = self.pending_slots.saturating_sub(1);
+        self.pending_bytes = self.pending_bytes.saturating_sub(block_bytes);
+        self.shrink_reservation_to_exact();
+    }
+
+    /// Commits a block whose `block.block_bytes` were previously reserved via
+    /// [`Self::try_reserve_for_insert`]. If another thread inserted `block_idx`
+    /// concurrently, releases the duplicate block bytes while preserving exact
+    /// collection capacity accounting.
+    fn commit_reserved(&mut self, block_idx: u32, block: Arc<DecodedRestartBlock>) {
+        self.pending_slots = self.pending_slots.saturating_sub(1);
+        self.pending_bytes = self.pending_bytes.saturating_sub(block.block_bytes);
+        if !self.blocks.contains_key(&block_idx)
+            && self.blocks.len() < self.blocks.capacity()
+            && self.order.len() < self.order.capacity()
+        {
+            self.total_block_bytes = self.total_block_bytes.saturating_add(block.block_bytes);
+            self.blocks.insert(block_idx, block);
+            self.order.push_back(block_idx);
+        }
+        self.shrink_reservation_to_exact();
+    }
+}
+
+/// RAII guard for one in-flight [`RestartBlockMemo`] reservation, ensuring
+/// `pending_slots`, `pending_bytes`, and [`MemoryReservation`] are always
+/// released on early return or error if [`Self::commit`] is not called.
+struct PendingRestartBlockGuard<'a> {
+    /// Owning memo mutex.
+    memo: &'a std::sync::Mutex<RestartBlockMemo>,
+    /// Reserved per-block bytes for this in-flight miss.
+    block_bytes: usize,
+    /// Whether ownership was transferred via [`Self::commit`].
+    committed: bool,
+}
+
+impl<'a> PendingRestartBlockGuard<'a> {
+    /// Attempts to pre-reserve `block_bytes` for `block_idx` and returns a
+    /// guard that commits or releases the reservation automatically.
+    fn try_reserve(
+        memo: &'a std::sync::Mutex<RestartBlockMemo>,
+        block_idx: u32,
+        block_bytes: usize,
+    ) -> Option<Self> {
+        let reserved = memo
+            .lock()
+            .is_ok_and(|mut guard| guard.try_reserve_for_insert(block_idx, block_bytes));
+        reserved.then(|| Self {
+            memo,
+            block_bytes,
+            committed: false,
+        })
+    }
+
+    /// Returns the per-block bytes reserved by this guard.
+    #[inline]
+    fn block_bytes(&self) -> usize {
+        self.block_bytes
+    }
+
+    /// Commits `block` under `block_idx` and disarms drop release.
+    fn commit(mut self, block_idx: u32, block: Arc<DecodedRestartBlock>) {
+        self.committed = true;
+        if let Ok(mut guard) = self.memo.lock() {
+            guard.commit_reserved(block_idx, block);
+        }
+    }
+}
+
+impl Drop for PendingRestartBlockGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Ok(mut guard) = self.memo.lock()
+        {
+            guard.release_uninserted(self.block_bytes);
+        }
+    }
+}
+
 /// Retained compact front-coded dictionary fingerprint entry pairing an exact
 /// 16-byte-per-code [`DictFingerprintTable`], the lightweight front-coded
-/// source handle for deferred single-block exact-byte resolution, and the
+/// source handle for deferred single-block exact-byte resolution, a bounded
+/// restart-block memo for repeated/sibling compressed lookups, and the
 /// query-execution [`MemoryReservation`] kept alive until the last borrower
 /// drops.
 #[derive(Debug)]
@@ -1400,6 +1751,10 @@ pub(crate) struct CachedFrontCodedFingerprintsEntry {
     /// Original front-coded source array retained for O(1) single-block
     /// deferred exact-byte resolution on collision or Top-K winner emission.
     raw_encoded: vortex::array::ArrayRef,
+    /// Bounded FIFO memo of decoded `<= 32`-entry restart blocks for compressed
+    /// (`OnPair`/`Pco`) sources so repeated candidate and sibling lookups avoid
+    /// re-decompressing the same restart block.
+    block_memo: std::sync::Mutex<RestartBlockMemo>,
     /// Query-execution memory reservation held for the exact lifetime of this
     /// retained entry (`16 B/code` table + validity + defined struct/map overhead).
     _reservation: Option<MemoryReservation>,
@@ -1407,6 +1762,14 @@ pub(crate) struct CachedFrontCodedFingerprintsEntry {
     /// [`Self::resolve_entry_bytes_into`].
     #[cfg(test)]
     resolve_block_calls: std::sync::atomic::AtomicUsize,
+    /// Test-only cumulative count of compressed dictionary views materialized
+    /// across [`Self::resolve_entry_bytes_into`] calls.
+    #[cfg(test)]
+    decoded_compressed_views: std::sync::atomic::AtomicUsize,
+    /// Test-only high-water mark of compressed dictionary views materialized in
+    /// any single [`Self::resolve_entry_bytes_into`] call.
+    #[cfg(test)]
+    max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize,
 }
 
 impl CachedFrontCodedFingerprintsEntry {
@@ -1422,8 +1785,11 @@ impl CachedFrontCodedFingerprintsEntry {
         Self {
             table,
             raw_encoded,
+            block_memo: std::sync::Mutex::new(RestartBlockMemo::default()),
             _reservation: None,
             resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
+            decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
+            max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1436,24 +1802,66 @@ impl CachedFrontCodedFingerprintsEntry {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Resets the deferred restart-block decode counter to zero for tests.
+    /// Returns the cumulative number of compressed dictionary views
+    /// materialized across [`Self::resolve_entry_bytes_into`] calls.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn decoded_compressed_views(&self) -> usize {
+        self.decoded_compressed_views
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns the maximum number of compressed dictionary views materialized
+    /// in any single [`Self::resolve_entry_bytes_into`] call.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn max_decoded_compressed_views_per_call(&self) -> usize {
+        self.max_decoded_compressed_views_per_call
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns the durable bytes currently charged and retained in this entry's
+    /// restart-block memo.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn memo_charged_bytes(&self) -> usize {
+        self.block_memo
+            .lock()
+            .map_or(0, |memo| memo.total_charged_bytes())
+    }
+
+    /// Resets the deferred restart-block decode counters to zero for tests.
     #[cfg(test)]
     pub(crate) fn reset_resolve_block_calls(&self) {
         self.resolve_block_calls
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.decoded_compressed_views
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.max_decoded_compressed_views_per_call
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Resolves the exact UTF-8/binary bytes of dictionary entry `code` into
     /// caller-owned reusable scratch buffer `out` by decoding ONLY its
-    /// enclosing 32-entry front-coded restart block without expanding the full
-    /// dictionary. Calls `admit_scratch(needed_len)` BEFORE growing `out` via
-    /// `try_reserve_exact`. Returns `Ok(true)` if `code` is valid, or
-    /// `Ok(false)` if `code` is NULL or out of bounds.
+    /// enclosing `<= 32`-entry front-coded restart block without expanding the
+    /// full dictionary.
+    ///
+    /// For compressed (non-borrowed) encodings such as `OnPair` with `Pco`
+    /// children, checks the bounded, durably governed per-entry restart-block
+    /// memo first; on a miss, admits transient view storage through
+    /// `admit_scratch` BEFORE decode allocation, slices `raw_encoded` to the
+    /// full enclosing `<= 32`-entry restart block `[block_start..block_full_end)`
+    /// BEFORE canonicalizing to `VarBinViewArray`, and pre-reserves durable
+    /// memo bytes (payload, offsets, and map/FIFO overhead) in the entry's
+    /// `MemoryReservation` BEFORE allocating memoized block buffers. Calls
+    /// `admit_scratch(needed_len)` BEFORE growing `out` via `try_reserve_exact`.
+    /// Returns `Ok(true)` if `code` is valid, or `Ok(false)` if `code` is NULL
+    /// or out of bounds.
     ///
     /// # Errors
     ///
-    /// Returns a Vortex error if `admit_scratch` rejects growth or if the
-    /// front-coded block cannot be decoded.
+    /// Returns a Vortex error if `admit_scratch` rejects transient decode or
+    /// scratch growth, or if the front-coded restart block cannot be decoded.
     pub(crate) fn resolve_entry_bytes_into(
         &self,
         code: u32,
@@ -1462,13 +1870,14 @@ impl CachedFrontCodedFingerprintsEntry {
         admit_scratch: &mut impl FnMut(usize) -> VortexResult<()>,
     ) -> VortexResult<bool> {
         use vortex::array::arrays::VarBinViewArray;
+        use vortex::array::arrays::varbinview::BinaryView;
         use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
 
         out.clear();
         let Ok(target_idx) = usize::try_from(code) else {
             return Ok(false);
         };
-        if !self.table.is_valid(code) {
+        if !self.table.is_valid(code) || target_idx >= self.raw_encoded.len() {
             return Ok(false);
         }
         #[cfg(test)]
@@ -1476,64 +1885,297 @@ impl CachedFrontCodedFingerprintsEntry {
             self.resolve_block_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let source = if let Some(borrowed) =
-            FrontCodedEncodedSource::try_borrow(&self.raw_encoded, exec_ctx)
-        {
-            borrowed
-        } else {
-            let vbv = self
-                .raw_encoded
-                .clone()
-                .execute::<VarBinViewArray>(exec_ctx)?;
-            let buffers = vbv
-                .data_buffers()
-                .iter()
-                .map(|handle| handle.as_host().clone())
-                .collect();
-            FrontCodedEncodedSource::VarBinView { vbv, buffers }
-        };
-        let mask = source.validity_mask(exec_ctx)?;
-        let all_valid = mask.all_true();
-        let block_start = (target_idx / FRONT_CODE_BLOCK_SIZE) * FRONT_CODE_BLOCK_SIZE;
-        for idx in block_start..=target_idx {
-            if !all_valid && !mask.value(idx) {
-                out.clear();
-                continue;
-            }
-            let encoded = source.encoded_slice(idx).ok_or_else(|| {
-                vortex::error::vortex_err!("corrupt front-coded dictionary entry at index {idx}")
-            })?;
-            if idx % FRONT_CODE_BLOCK_SIZE == 0 {
-                let needed_len = encoded.len();
-                out.clear();
-                if needed_len > out.capacity() {
-                    let peak_bytes = out.capacity().saturating_add(needed_len);
+        let block_idx_usize = target_idx / FRONT_CODE_BLOCK_SIZE;
+        let block_start = block_idx_usize * FRONT_CODE_BLOCK_SIZE;
+        let offset_in_block = target_idx - block_start;
+        if let Ok(block_idx) = u32::try_from(block_idx_usize) {
+            let cached_block = self
+                .block_memo
+                .lock()
+                .ok()
+                .and_then(|memo| memo.get(block_idx));
+            if let Some(block) = cached_block {
+                let Some(entry) = block.entry(offset_in_block) else {
+                    return Ok(false);
+                };
+                if entry.len() > out.capacity() {
+                    let peak_bytes = out.capacity().saturating_add(entry.len());
                     admit_scratch(peak_bytes)?;
-                    out.try_reserve_exact(needed_len).map_err(|err| {
+                    out.try_reserve_exact(entry.len()).map_err(|err| {
                         vortex::error::vortex_err!(
                             "failed to reserve exact front-coded block scratch: {err}"
                         )
                     })?;
                 }
-                out.extend_from_slice(encoded);
-            } else {
-                let (shared, suffix) = parse_front_coded_prefix(encoded, idx, out.len())?;
-                let needed_len = shared.saturating_add(suffix.len());
-                if needed_len > out.capacity() {
-                    let peak_bytes = out.capacity().saturating_add(needed_len);
-                    admit_scratch(peak_bytes)?;
-                    out.try_reserve_exact(needed_len.saturating_sub(out.len()))
-                        .map_err(|err| {
-                            vortex::error::vortex_err!(
-                                "failed to reserve exact front-coded block scratch: {err}"
-                            )
-                        })?;
-                }
-                out.truncate(shared);
-                out.extend_from_slice(suffix);
+                out.extend_from_slice(entry);
+                return Ok(true);
             }
         }
-        Ok(true)
+        let block_end = target_idx + 1;
+        let block_full_end = block_start
+            .saturating_add(FRONT_CODE_BLOCK_SIZE)
+            .min(self.raw_encoded.len());
+        let mut transient_decode_bytes = 0_usize;
+        let (source, slice_offset, decode_end, is_compressed) = if let Some(borrowed) =
+            FrontCodedEncodedSource::try_borrow(&self.raw_encoded, exec_ctx)
+        {
+            (borrowed, 0_usize, block_end, false)
+        } else {
+            // Admit transient view-array storage BEFORE slicing/decompressing the
+            // enclosing `<= 32`-entry restart block so a refused pool never runs
+            // compressed decode allocations.
+            let block_len = block_full_end - block_start;
+            transient_decode_bytes = block_len.saturating_mul(std::mem::size_of::<BinaryView>());
+            admit_scratch(out.capacity().saturating_add(transient_decode_bytes))?;
+            let sliced = self.raw_encoded.slice(block_start..block_full_end)?;
+            let vbv = sliced.execute::<VarBinViewArray>(exec_ctx)?;
+            #[cfg(test)]
+            {
+                let view_count = vbv.len();
+                self.decoded_compressed_views
+                    .fetch_add(view_count, std::sync::atomic::Ordering::Relaxed);
+                self.max_decoded_compressed_views_per_call
+                    .fetch_max(view_count, std::sync::atomic::Ordering::Relaxed);
+            }
+            let buffers = vbv
+                .data_buffers()
+                .iter()
+                .map(|handle| handle.as_host().clone())
+                .collect();
+            (
+                FrontCodedEncodedSource::VarBinView { vbv, buffers },
+                block_start,
+                block_full_end,
+                true,
+            )
+        };
+        let mut memo_block: Option<DecodedRestartBlock> = None;
+        let mut pending_memo_guard: Option<PendingRestartBlockGuard<'_>> = None;
+        let decode_result = (|| -> VortexResult<bool> {
+            let mask = source.validity_mask(exec_ctx)?;
+            let all_valid = mask.all_true();
+            if !is_compressed {
+                for idx in block_start..decode_end {
+                    let local_idx = idx - slice_offset;
+                    if !all_valid && !mask.value(local_idx) {
+                        out.clear();
+                        continue;
+                    }
+                    let encoded = source.encoded_slice(local_idx).ok_or_else(|| {
+                        vortex::error::vortex_err!(
+                            "corrupt front-coded dictionary entry at index {idx}"
+                        )
+                    })?;
+                    if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+                        let needed_len = encoded.len();
+                        out.clear();
+                        if needed_len > out.capacity() {
+                            let peak_bytes = out.capacity().saturating_add(needed_len);
+                            admit_scratch(peak_bytes)?;
+                            out.try_reserve_exact(needed_len).map_err(|err| {
+                                vortex::error::vortex_err!(
+                                    "failed to reserve exact front-coded block scratch: {err}"
+                                )
+                            })?;
+                        }
+                        out.extend_from_slice(encoded);
+                    } else {
+                        let (shared, suffix) = parse_front_coded_prefix(encoded, idx, out.len())?;
+                        let needed_len = shared.saturating_add(suffix.len());
+                        if needed_len > out.capacity() {
+                            let peak_bytes = out.capacity().saturating_add(needed_len);
+                            admit_scratch(peak_bytes)?;
+                            out.try_reserve_exact(needed_len.saturating_sub(out.len()))
+                                .map_err(|err| {
+                                    vortex::error::vortex_err!(
+                                        "failed to reserve exact front-coded block scratch: {err}"
+                                    )
+                                })?;
+                        }
+                        out.truncate(shared);
+                        out.extend_from_slice(suffix);
+                    }
+                }
+                return Ok(true);
+            }
+
+            // Compressed path: compute exact reconstructed payload size across
+            // the `<= 32`-entry restart block and durably pre-reserve memo
+            // storage (per-block payload + offsets + Arc header + collection
+            // capacity) via a RAII pending guard BEFORE allocating memoized
+            // block buffers.
+            let block_len = decode_end - block_start;
+            let mut exact_payload_bytes = 0_usize;
+            let mut scan_prev_len = 0_usize;
+            let mut can_memo = block_len <= 32 && u32::try_from(block_idx_usize).is_ok();
+            if can_memo {
+                for idx in block_start..decode_end {
+                    let local_idx = idx - slice_offset;
+                    if !all_valid && !mask.value(local_idx) {
+                        scan_prev_len = 0;
+                        continue;
+                    }
+                    let Some(encoded) = source.encoded_slice(local_idx) else {
+                        can_memo = false;
+                        break;
+                    };
+                    let cur_len = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+                        encoded.len()
+                    } else if let Ok((shared, suffix)) =
+                        parse_front_coded_prefix(encoded, idx, scan_prev_len)
+                    {
+                        shared.saturating_add(suffix.len())
+                    } else {
+                        can_memo = false;
+                        break;
+                    };
+                    exact_payload_bytes = exact_payload_bytes.saturating_add(cur_len);
+                    scan_prev_len = cur_len;
+                }
+                if u32::try_from(exact_payload_bytes).is_err() {
+                    can_memo = false;
+                }
+            }
+
+            if can_memo && let Ok(block_idx) = u32::try_from(block_idx_usize) {
+                let candidate_block_bytes =
+                    DecodedRestartBlock::block_bytes_for(exact_payload_bytes, block_len);
+                pending_memo_guard = PendingRestartBlockGuard::try_reserve(
+                    &self.block_memo,
+                    block_idx,
+                    candidate_block_bytes,
+                );
+            }
+            let memo_ok = pending_memo_guard.is_some();
+
+            let mut block_bytes = if memo_ok {
+                Vec::with_capacity(exact_payload_bytes)
+            } else {
+                Vec::new()
+            };
+            let mut block_offsets = if memo_ok {
+                let mut v = Vec::with_capacity(block_len.saturating_add(1));
+                v.push(0_u32);
+                v
+            } else {
+                Vec::new()
+            };
+            let mut valid_mask = 0_u32;
+            let mut prev_start = 0_usize;
+            let mut prev_end = 0_usize;
+            let mut target_valid = false;
+
+            for idx in block_start..decode_end {
+                let local_idx = idx - slice_offset;
+                if idx > target_idx && !memo_ok {
+                    break;
+                }
+                if !all_valid && !mask.value(local_idx) {
+                    if idx <= target_idx {
+                        out.clear();
+                    }
+                    if memo_ok {
+                        let cur_end = block_bytes.len();
+                        block_offsets.push(u32::try_from(cur_end).expect("checked fits u32"));
+                        prev_start = cur_end;
+                        prev_end = cur_end;
+                    }
+                    continue;
+                }
+                let encoded = source.encoded_slice(local_idx).ok_or_else(|| {
+                    vortex::error::vortex_err!(
+                        "corrupt front-coded dictionary entry at index {idx}"
+                    )
+                })?;
+
+                if idx <= target_idx {
+                    if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+                        let needed_len = encoded.len();
+                        out.clear();
+                        if needed_len > out.capacity() {
+                            let peak_bytes = out
+                                .capacity()
+                                .saturating_add(needed_len)
+                                .saturating_add(transient_decode_bytes);
+                            admit_scratch(peak_bytes)?;
+                            out.try_reserve_exact(needed_len).map_err(|err| {
+                                vortex::error::vortex_err!(
+                                    "failed to reserve exact front-coded block scratch: {err}"
+                                )
+                            })?;
+                        }
+                        out.extend_from_slice(encoded);
+                    } else {
+                        let (shared, suffix) = parse_front_coded_prefix(encoded, idx, out.len())?;
+                        let needed_len = shared.saturating_add(suffix.len());
+                        if needed_len > out.capacity() {
+                            let peak_bytes = out
+                                .capacity()
+                                .saturating_add(needed_len)
+                                .saturating_add(transient_decode_bytes);
+                            admit_scratch(peak_bytes)?;
+                            out.try_reserve_exact(needed_len.saturating_sub(out.len()))
+                                .map_err(|err| {
+                                    vortex::error::vortex_err!(
+                                        "failed to reserve exact front-coded block scratch: {err}"
+                                    )
+                                })?;
+                        }
+                        out.truncate(shared);
+                        out.extend_from_slice(suffix);
+                    }
+                    if idx == target_idx {
+                        target_valid = true;
+                    }
+                    if memo_ok {
+                        let cur_start = block_bytes.len();
+                        block_bytes.extend_from_slice(out);
+                        let cur_end = block_bytes.len();
+                        block_offsets.push(u32::try_from(cur_end).expect("checked fits u32"));
+                        valid_mask |= 1_u32 << local_idx;
+                        prev_start = cur_start;
+                        prev_end = cur_end;
+                    }
+                } else if memo_ok {
+                    let cur_start = block_bytes.len();
+                    let prev_len = prev_end.saturating_sub(prev_start);
+                    let (shared, suffix) = parse_front_coded_prefix(encoded, idx, prev_len)?;
+                    block_bytes.extend_from_within(prev_start..prev_start + shared);
+                    block_bytes.extend_from_slice(suffix);
+                    let cur_end = block_bytes.len();
+                    block_offsets.push(u32::try_from(cur_end).expect("checked fits u32"));
+                    valid_mask |= 1_u32 << local_idx;
+                    prev_start = cur_start;
+                    prev_end = cur_end;
+                }
+            }
+
+            if let Some(guard) = pending_memo_guard.as_ref()
+                && block_offsets.len() == block_len + 1
+            {
+                memo_block = Some(DecodedRestartBlock {
+                    bytes: block_bytes.into_boxed_slice(),
+                    offsets: block_offsets.into_boxed_slice(),
+                    valid_mask,
+                    block_bytes: guard.block_bytes(),
+                });
+            }
+            Ok(target_valid)
+        })();
+        drop(source);
+        if transient_decode_bytes > 0 {
+            let _ = admit_scratch(out.capacity());
+        }
+        if let (Ok(true), Some(block), Some(guard), Ok(block_idx)) = (
+            &decode_result,
+            memo_block,
+            pending_memo_guard.take(),
+            u32::try_from(block_idx_usize),
+        ) {
+            guard.commit(block_idx, Arc::new(block));
+        }
+        drop(pending_memo_guard);
+        decode_result
     }
 
     /// Resolves the exact UTF-8/binary bytes of dictionary entry `code` by
@@ -1723,15 +2365,24 @@ fn build_front_coded_fingerprints_direct(
 
     immutable_file_cache.record_fingerprint_only_build();
 
+    let memo_res = attempt
+        .memory_pool()
+        .map(|pool| MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo").register(&pool));
+
     Ok(CachedFrontCodedFingerprintsEntry {
         table: DictFingerprintTable {
             fingerprints: fingerprints.into_boxed_slice(),
             validity: (!all_valid).then(|| mask.to_bit_buffer()),
         },
         raw_encoded: values.clone(),
+        block_memo: std::sync::Mutex::new(RestartBlockMemo::with_reservation(memo_res)),
         _reservation: table_res,
         #[cfg(test)]
         resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
     })
 }
 
@@ -18123,6 +18774,901 @@ pub(crate) mod tests {
             scribe_only_depot.stats().retained_bytes,
             0,
             "dropping Scribe-only runtime without trim() must release all parked buffers"
+        );
+    }
+
+    /// Encodes raw UTF-8 or binary dictionary values into Vortex's front-coded
+    /// wire representation (32-entry restart blocks, single-byte `< 127` prefix
+    /// or `[127][decimal][0x1F]` extended prefix, prefix reset on NULLs).
+    fn encode_front_coded_test_bytes(
+        values: &[Option<&[u8]>],
+        is_binary: bool,
+    ) -> vortex::array::ArrayRef {
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+        let mut encoded: Vec<Option<Vec<u8>>> = Vec::with_capacity(values.len());
+        let mut prev: Option<&[u8]> = None;
+        for (idx, val) in values.iter().enumerate() {
+            let Some(cur) = val else {
+                encoded.push(None);
+                prev = None;
+                continue;
+            };
+            if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+                encoded.push(Some(cur.to_vec()));
+            } else if let Some(p) = prev {
+                let mut shared = p.iter().zip(cur.iter()).take_while(|(a, b)| a == b).count();
+                if !is_binary {
+                    let cur_str = std::str::from_utf8(cur).expect("valid utf8 test entry");
+                    while shared > 0 && !cur_str.is_char_boundary(shared) {
+                        shared -= 1;
+                    }
+                }
+                let mut buf = Vec::new();
+                if shared < 127 {
+                    buf.push(u8::try_from(shared).expect("shared fits u8"));
+                } else {
+                    buf.push(127_u8);
+                    buf.extend_from_slice(shared.to_string().as_bytes());
+                    buf.push(0x1F_u8);
+                }
+                buf.extend_from_slice(&cur[shared..]);
+                encoded.push(Some(buf));
+            } else {
+                let mut buf = Vec::with_capacity(cur.len() + 1);
+                buf.push(0_u8);
+                buf.extend_from_slice(cur);
+                encoded.push(Some(buf));
+            }
+            prev = Some(cur);
+        }
+
+        let all_some = values.iter().all(Option::is_some);
+        if is_binary {
+            if all_some {
+                VarBinViewArray::from_iter_bin(encoded.iter().map(|b| b.as_deref().expect("some")))
+                    .into_array()
+            } else {
+                VarBinViewArray::from_iter_nullable_bin(encoded.iter().map(Option::as_deref))
+                    .into_array()
+            }
+        } else if all_some {
+            VarBinViewArray::from_iter_str(
+                encoded.iter().map(|b| {
+                    std::str::from_utf8(b.as_deref().expect("some")).expect("encoded utf8")
+                }),
+            )
+            .into_array()
+        } else {
+            VarBinViewArray::from_iter_nullable_str(encoded.iter().map(|opt| {
+                opt.as_deref()
+                    .map(|b| std::str::from_utf8(b).expect("encoded utf8"))
+            }))
+            .into_array()
+        }
+    }
+
+    /// Persists a real front-coded dictionary encoded with `OnPair` and `Pco`
+    /// children (`codes`, `codes_offsets`, `uncompressed_lengths`) into a
+    /// tagged Vortex buffer and scans it back, asserting the persisted encoding
+    /// tree is `OnPair` with `Pco` children.
+    async fn persist_front_coded_onpair_pco(
+        session: &VortexSession,
+        values: &[Option<&[u8]>],
+        is_binary: bool,
+        path_str: &'static str,
+        seg_id: u32,
+    ) -> vortex::array::ArrayRef {
+        use futures_util::TryStreamExt as _;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::PrimitiveArray;
+        use vortex::encodings::pco::Pco;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex_onpair::{OnPair, OnPairArrayExt as _, OnPairArraySlotsExt as _};
+
+        let mut build_ctx = session.create_execution_ctx();
+        let fc_arr = encode_front_coded_test_bytes(values, is_binary);
+        let onpair_raw =
+            vortex_onpair::onpair_compress(&fc_arr, vortex_onpair::DEFAULT_CONFIG, &mut build_ctx)
+                .expect("compress front-coded dictionary with OnPair");
+        let op = onpair_raw
+            .as_opt::<OnPair>()
+            .expect("compressed array must be OnPair");
+
+        let codes_prim = op
+            .codes()
+            .clone()
+            .execute::<PrimitiveArray>(&mut build_ctx)
+            .expect("materialize OnPair codes");
+        let offsets_prim = op
+            .codes_offsets()
+            .clone()
+            .execute::<PrimitiveArray>(&mut build_ctx)
+            .expect("materialize OnPair codes_offsets");
+        let lengths_prim = op
+            .uncompressed_lengths()
+            .clone()
+            .execute::<PrimitiveArray>(&mut build_ctx)
+            .expect("materialize OnPair uncompressed_lengths");
+
+        let pco_codes = Pco::from_primitive(codes_prim.as_view(), 3, 256, &mut build_ctx)
+            .expect("compress OnPair codes with PCO")
+            .into_array();
+        let pco_offsets = Pco::from_primitive(offsets_prim.as_view(), 3, 256, &mut build_ctx)
+            .expect("compress OnPair codes_offsets with PCO")
+            .into_array();
+        let pco_lengths = Pco::from_primitive(lengths_prim.as_view(), 3, 256, &mut build_ctx)
+            .expect("compress OnPair uncompressed_lengths with PCO")
+            .into_array();
+
+        let onpair_pco = OnPair::try_new(
+            op.dtype().clone(),
+            op.dict_bytes_handle().clone(),
+            op.dict_offsets().clone(),
+            pco_codes,
+            pco_offsets,
+            pco_lengths,
+            op.array_validity().clone(),
+        )
+        .expect("build OnPair array with PCO children")
+        .into_array();
+
+        let mut buf = Vec::new();
+        session
+            .write_options()
+            .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+            .write(&mut buf, onpair_pco.to_array_stream())
+            .await
+            .expect("persist OnPair+PCO front-coded dictionary");
+        let tagged = SegmentExternalOwner::tag_buffer(
+            ByteBuffer::from(buf),
+            SegmentIdentity {
+                tenant_id: *FIXTURE_TENANT,
+                object: ObjectIdentity::from_path(path_str, None),
+                segment_id: seg_id,
+            },
+            *blake3::hash(path_str.as_bytes()).as_bytes(),
+        );
+        let opened = session
+            .open_options()
+            .open_buffer(tagged)
+            .expect("open persisted OnPair+PCO dictionary");
+        let mut stream = opened
+            .scan()
+            .expect("scan persisted OnPair+PCO dictionary")
+            .into_array_stream()
+            .expect("stream persisted OnPair+PCO dictionary");
+        let persisted = stream
+            .try_next()
+            .await
+            .expect("read persisted OnPair+PCO chunk")
+            .expect("persisted OnPair+PCO chunk present");
+
+        let persisted_op = persisted
+            .as_opt::<OnPair>()
+            .expect("persisted front-coded dictionary must remain OnPair");
+        assert!(
+            persisted_op.codes().is::<Pco>(),
+            "persisted OnPair codes child must be PCO"
+        );
+        assert!(
+            persisted_op.codes_offsets().is::<Pco>(),
+            "persisted OnPair codes_offsets child must be PCO"
+        );
+        assert!(
+            persisted_op.uncompressed_lengths().is::<Pco>(),
+            "persisted OnPair uncompressed_lengths child must be PCO"
+        );
+        persisted
+    }
+
+    /// Physical work budget gate for compressed (`OnPair` + `Pco`) front-coded
+    /// restart-block resolution:
+    /// - Persists real `OnPair`+`Pco` front-coded dictionaries (asserting the
+    ///   actual encoding tree) at small (1,024) and large (65,536) cardinality
+    ///   with identical target blocks.
+    /// - Asserts `<= 32` decoded OnPair views per call and bounded Vortex
+    ///   decode allocator bytes independent of dictionary cardinality (fails if
+    ///   full-array `raw_encoded.execute()` is restored).
+    /// - Exercises `K=10` and `K=1010` (`LIMIT 10 OFFSET 1000`) equal-count
+    ///   lexical ASC/DESC ties across multiple persisted dictionaries through
+    ///   the production `CompactHashBucketTable::resolve_exact_top_k_with_ctx`.
+    /// - Covers NULL, empty string, and binary values plus `admit_scratch`
+    ///   refusal before decode allocation with clean reservation release.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compressed_restart_resolution_physical_work_budget() {
+        use std::collections::HashMap;
+
+        use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+        use vortex::array::memory::RecyclingBufferAllocator;
+        use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+        use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+        use crate::oracle::fused::dictionary::countwalk::{
+            CompactFingerprintCollector, CompactHashBucketTable, DictGroupAggKind, DictTopKSpec,
+            DictValuesSlice,
+        };
+        use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+        use crate::oracle::fused::test_support::count_thread_allocation_stats;
+        use crate::oracle::memory::TrackedReservation;
+
+        const SMALL_N: usize = 1_024;
+        const LARGE_N: usize = 65_536;
+
+        let build_session = oracle_vortex_session();
+        let make_url = |i: usize| -> String {
+            format!(
+                "https://news.example.org/section-{:03}/block-{:04}/article-{:05}?utm=fc_restart",
+                i / 512,
+                i / FRONT_CODE_BLOCK_SIZE,
+                i,
+            )
+        };
+        let small_owned: Vec<String> = (0..SMALL_N).map(make_url).collect();
+        let large_owned: Vec<String> = (0..LARGE_N).map(make_url).collect();
+        let small_refs: Vec<Option<&[u8]>> =
+            small_owned.iter().map(|s| Some(s.as_bytes())).collect();
+        let large_refs: Vec<Option<&[u8]>> =
+            large_owned.iter().map(|s| Some(s.as_bytes())).collect();
+
+        let small_persisted = persist_front_coded_onpair_pco(
+            &build_session,
+            &small_refs,
+            false,
+            "warehouse/fc_restart/small_onpair_pco.vortex",
+            1,
+        )
+        .await;
+        let large_persisted = persist_front_coded_onpair_pco(
+            &build_session,
+            &large_refs,
+            false,
+            "warehouse/fc_restart/large_onpair_pco.vortex",
+            2,
+        )
+        .await;
+
+        let file_cache = Arc::new(ImmutableFileCache::new(64 << 20, None));
+        let pool = RecordingMemoryPool::new(128 << 20);
+        let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let attempt = VortexAttemptContext::new();
+        attempt.bind(None, Some(Arc::clone(&pool_dyn)));
+        let fc_cache = FrontCodedDictCache::new(
+            Arc::clone(&file_cache),
+            attempt,
+            Arc::new(RwLock::new(HashMap::new())),
+        );
+
+        let mut build_ctx = build_session.create_execution_ctx();
+        let small_entry = fc_cache
+            .decode_front_coded_fingerprints_sync(&small_persisted, &mut build_ctx)
+            .expect("build small compressed fingerprint entry");
+        let large_entry = fc_cache
+            .decode_front_coded_fingerprints_sync(&large_persisted, &mut build_ctx)
+            .expect("build large compressed fingerprint entry");
+
+        // 1. Physical work budget: resolving identical cold restart blocks in
+        //    small vs 64x-larger OnPair+PCO dictionaries must decode <= 32
+        //    views per call and NOT scale linearly with dictionary cardinality
+        //    under BOTH Vortex buffer allocation AND process global allocator
+        //    accounting (which captures PCO Vec EOF padding and scratch).
+        let cold_block_codes: [u32; 6] = [0, 33, 239, 527, 992, 1023];
+
+        let small_alloc = RecyclingBufferAllocator::new(0);
+        let mut small_ctx = build_session
+            .fork()
+            .with_allocator(small_alloc.as_allocator_ref())
+            .create_execution_ctx();
+        let mut scratch = Vec::with_capacity(256);
+        let ((), small_proc_alloc) = count_thread_allocation_stats(|| {
+            for &code in &cold_block_codes {
+                let ok = small_entry
+                    .resolve_entry_bytes_into(code, &mut scratch, &mut small_ctx, &mut |_| Ok(()))
+                    .expect("resolve small cold target block");
+                assert!(ok);
+                assert_eq!(scratch.as_slice(), small_owned[code as usize].as_bytes());
+            }
+        });
+        let small_stats = small_alloc.stats();
+
+        let pool_before_large_cold = pool.reserved();
+        let large_alloc = RecyclingBufferAllocator::new(0);
+        let mut large_ctx = build_session
+            .fork()
+            .with_allocator(large_alloc.as_allocator_ref())
+            .create_execution_ctx();
+        scratch.clear();
+        let ((), large_proc_alloc) = count_thread_allocation_stats(|| {
+            for &code in &cold_block_codes {
+                let ok = large_entry
+                    .resolve_entry_bytes_into(code, &mut scratch, &mut large_ctx, &mut |_| Ok(()))
+                    .expect("resolve large cold target block");
+                assert!(ok);
+                assert_eq!(scratch.as_slice(), large_owned[code as usize].as_bytes());
+            }
+        });
+        let large_stats = large_alloc.stats();
+        let large_memo_charged = large_entry.memo_charged_bytes();
+        assert!(
+            large_memo_charged > 0,
+            "cold compressed block resolves must populate the durable restart-block memo"
+        );
+        assert_eq!(
+            pool.reserved(),
+            pool_before_large_cold.saturating_add(large_memo_charged),
+            "retained memoized restart blocks must remain durably charged in the memory pool"
+        );
+
+        assert_eq!(small_entry.resolve_block_calls(), cold_block_codes.len());
+        assert_eq!(large_entry.resolve_block_calls(), cold_block_codes.len());
+        assert!(
+            small_entry.max_decoded_compressed_views_per_call() <= FRONT_CODE_BLOCK_SIZE,
+            "small OnPair+PCO resolve must materialize <= {FRONT_CODE_BLOCK_SIZE} views per call, got {}",
+            small_entry.max_decoded_compressed_views_per_call()
+        );
+        assert!(
+            large_entry.max_decoded_compressed_views_per_call() <= FRONT_CODE_BLOCK_SIZE,
+            "large OnPair+PCO resolve must materialize <= {FRONT_CODE_BLOCK_SIZE} views per call, got {}",
+            large_entry.max_decoded_compressed_views_per_call()
+        );
+        assert!(
+            large_stats.requested_bytes <= small_stats.requested_bytes.saturating_mul(4),
+            "64x larger OnPair+PCO dictionary Vortex decode bytes must not scale linearly with cardinality (small={small_stats:?}, large={large_stats:?})"
+        );
+        let small_proc_bytes = small_proc_alloc
+            .allocated_bytes
+            .saturating_add(small_proc_alloc.reallocated_bytes);
+        let large_proc_bytes = large_proc_alloc
+            .allocated_bytes
+            .saturating_add(large_proc_alloc.reallocated_bytes);
+        assert!(
+            small_proc_bytes > 0 && large_proc_bytes > 0,
+            "process allocator accounting must observe real OnPair+PCO decode work (small={small_proc_alloc:?}, large={large_proc_alloc:?})"
+        );
+        assert!(
+            large_proc_bytes <= small_proc_bytes.saturating_mul(4),
+            "64x larger OnPair+PCO dictionary process allocator bytes must not scale linearly with cardinality (small={small_proc_alloc:?}, large={large_proc_alloc:?})"
+        );
+        assert!(
+            large_stats.backing_alloc_bytes < (LARGE_N as u64) * 16,
+            "large OnPair+PCO resolve must stay far below a single full-dictionary VarBinView materialization (large={large_stats:?})"
+        );
+
+        // 1b. Bounded restart-block memoization: repeating the same codes AND
+        //     resolving sibling codes inside already-decoded 32-entry restart
+        //     blocks must perform 0 additional OnPair+PCO decodes, 0 Vortex
+        //     buffer allocations, and 0 process heap allocations.
+        let views_after_cold = large_entry.decoded_compressed_views();
+        let repeat_alloc = RecyclingBufferAllocator::new(0);
+        let mut repeat_ctx = build_session
+            .fork()
+            .with_allocator(repeat_alloc.as_allocator_ref())
+            .create_execution_ctx();
+        let repeat_and_sibling_codes: [u32; 12] =
+            [0, 1, 15, 31, 32, 33, 47, 63, 224, 239, 255, 1023];
+        let ((), repeat_proc_alloc) = count_thread_allocation_stats(|| {
+            for &code in &repeat_and_sibling_codes {
+                let ok = large_entry
+                    .resolve_entry_bytes_into(code, &mut scratch, &mut repeat_ctx, &mut |_| Ok(()))
+                    .expect("resolve memoized repeat/sibling code");
+                assert!(ok);
+                assert_eq!(scratch.as_slice(), large_owned[code as usize].as_bytes());
+            }
+        });
+        assert_eq!(
+            large_entry.decoded_compressed_views(),
+            views_after_cold,
+            "memoized repeat and sibling-in-block resolutions must decode 0 additional compressed views"
+        );
+        let repeat_vortex_stats = repeat_alloc.stats();
+        assert_eq!(
+            repeat_vortex_stats.backing_alloc_calls, 0,
+            "memoized repeat and sibling resolutions must issue 0 Vortex decode allocations (got {repeat_vortex_stats:?})"
+        );
+        assert_eq!(
+            repeat_proc_alloc.total_calls(),
+            0,
+            "memoized repeat and sibling resolutions with reusable scratch must perform 0 process heap allocations (got {repeat_proc_alloc:?})"
+        );
+
+        // Also verify late blocks near the middle and end of the 65,536-entry dictionary.
+        for &late_code in &[32_768_u32, 32_799_u32, 65_504_u32, 65_535_u32] {
+            let ok = large_entry
+                .resolve_entry_bytes_into(late_code, &mut scratch, &mut large_ctx, &mut |_| Ok(()))
+                .expect("resolve late large block");
+            assert!(ok);
+            assert_eq!(
+                scratch.as_slice(),
+                large_owned[late_code as usize].as_bytes()
+            );
+        }
+        assert!(
+            large_entry.max_decoded_compressed_views_per_call() <= FRONT_CODE_BLOCK_SIZE,
+            "late large OnPair+PCO blocks must materialize <= {FRONT_CODE_BLOCK_SIZE} views per call"
+        );
+
+        // 2. K=10 and K=1010 (LIMIT 10 OFFSET 1000) equal-count lexical ASC/DESC
+        //    tie resolution across multiple persisted OnPair+PCO dictionaries.
+        let dict_a_owned: Vec<String> = (0..700)
+            .map(|i| format!("https://tie.example.org/shared-a/key-{i:04}"))
+            .collect();
+        let dict_b_owned: Vec<String> = (0..700)
+            .map(|i| {
+                if i < 100 {
+                    // Overlap first 100 keys with dict_a to exercise cross-dict aggregation.
+                    dict_a_owned[i].clone()
+                } else {
+                    format!("https://tie.example.org/shared-b/key-{i:04}")
+                }
+            })
+            .collect();
+        let dict_a_refs: Vec<Option<&[u8]>> =
+            dict_a_owned.iter().map(|s| Some(s.as_bytes())).collect();
+        let dict_b_refs: Vec<Option<&[u8]>> =
+            dict_b_owned.iter().map(|s| Some(s.as_bytes())).collect();
+        let dict_a_persisted = persist_front_coded_onpair_pco(
+            &build_session,
+            &dict_a_refs,
+            false,
+            "warehouse/fc_restart/tie_dict_a.vortex",
+            3,
+        )
+        .await;
+        let dict_b_persisted = persist_front_coded_onpair_pco(
+            &build_session,
+            &dict_b_refs,
+            false,
+            "warehouse/fc_restart/tie_dict_b.vortex",
+            4,
+        )
+        .await;
+        let dict_a_entry = fc_cache
+            .decode_front_coded_fingerprints_sync(&dict_a_persisted, &mut build_ctx)
+            .expect("build tie dict_a fingerprint entry");
+        let dict_b_entry = fc_cache
+            .decode_front_coded_fingerprints_sync(&dict_b_persisted, &mut build_ctx)
+            .expect("build tie dict_b fingerprint entry");
+
+        let mut expected_counts: HashMap<Vec<u8>, u64> = HashMap::new();
+        let mut codes_a = Vec::new();
+        for (i, s) in dict_a_owned.iter().enumerate() {
+            let reps: usize = if i < 5 { 5 } else { 2 };
+            for _ in 0..reps {
+                codes_a.push(u32::try_from(i).expect("code fits u32"));
+            }
+            *expected_counts.entry(s.as_bytes().to_vec()).or_insert(0) += reps as u64;
+        }
+        let mut codes_b = Vec::new();
+        for (i, s) in dict_b_owned.iter().enumerate() {
+            let reps: usize = if i < 100 { 1 } else { 2 };
+            for _ in 0..reps {
+                codes_b.push(u32::try_from(i).expect("code fits u32"));
+            }
+            *expected_counts.entry(s.as_bytes().to_vec()).or_insert(0) += reps as u64;
+        }
+
+        let aggs = vec![DictGroupAggKind::CountStar];
+        let mut counter_a = SliceCodeCounter::default();
+        counter_a.prepare_for_dict(dict_a_owned.len());
+        counter_a
+            .consume_tile(PrimitiveTile {
+                values: &codes_a,
+                validity: TileValidity::AllValid,
+            })
+            .expect("count dict_a codes");
+        let mut counter_b = SliceCodeCounter::default();
+        counter_b.prepare_for_dict(dict_b_owned.len());
+        counter_b
+            .consume_tile(PrimitiveTile {
+                values: &codes_b,
+                validity: TileValidity::AllValid,
+            })
+            .expect("count dict_b codes");
+
+        let topk_pool = RecordingMemoryPool::new(64 << 20);
+        let topk_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&topk_pool) as Arc<dyn MemoryPool>;
+        let mut collector = CompactFingerprintCollector::new(&aggs, 1);
+        let mut col_res = TrackedReservation::new("fc_restart_topk_col", &topk_pool_dyn);
+        collector
+            .consume_live_codes_with_reservation(
+                DictValuesSlice::FrontCodedFingerprints(Arc::clone(&dict_a_entry)),
+                &counter_a,
+                None,
+                Some((&mut col_res, 0)),
+            )
+            .expect("collect dict_a");
+        collector
+            .consume_live_codes_with_reservation(
+                DictValuesSlice::FrontCodedFingerprints(Arc::clone(&dict_b_entry)),
+                &counter_b,
+                None,
+                Some((&mut col_res, 0)),
+            )
+            .expect("collect dict_b");
+        let (reg, parts, _, _) = collector.into_parts();
+        let regs = vec![reg];
+        let chunks = vec![(0_u32, parts.into_iter().next().expect("part 0"))];
+        let mut tbl = CompactHashBucketTable::new();
+        let mut tbl_res = TrackedReservation::new("fc_restart_topk_tbl", &topk_pool_dyn);
+        tbl.ingest_partition(&chunks, &mut tbl_res, 0, None)
+            .expect("ingest multi-dict partition");
+
+        for (limit, key_desc) in [
+            (10_usize, false),
+            (10_usize, true),
+            (1_010, false),
+            (1_010, true),
+        ] {
+            dict_a_entry.reset_resolve_block_calls();
+            dict_b_entry.reset_resolve_block_calls();
+            let mut resolve_ctx = build_session.create_execution_ctx();
+            let (winners, winners_res) = tbl
+                .resolve_exact_top_k_with_ctx(
+                    &chunks,
+                    &regs,
+                    DictTopKSpec {
+                        limit,
+                        count_agg_idx: 0,
+                        key_tie_break: Some((key_desc, false)),
+                    },
+                    None,
+                    &topk_pool_dyn,
+                    Some(&mut resolve_ctx),
+                )
+                .expect("resolve exact top-k ties");
+
+            let mut expected: Vec<(Vec<u8>, u64)> = expected_counts
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect();
+            expected.sort_by(|a, b| {
+                b.1.cmp(&a.1).then_with(|| {
+                    if key_desc {
+                        b.0.cmp(&a.0)
+                    } else {
+                        a.0.cmp(&b.0)
+                    }
+                })
+            });
+            expected.truncate(limit);
+
+            let mut actual: Vec<(Vec<u8>, u64)> = winners
+                .iter()
+                .map(|w| (w.key_bytes.clone(), w.count))
+                .collect();
+            actual.sort_by(|a, b| {
+                b.1.cmp(&a.1).then_with(|| {
+                    if key_desc {
+                        b.0.cmp(&a.0)
+                    } else {
+                        a.0.cmp(&b.0)
+                    }
+                })
+            });
+            assert_eq!(
+                actual, expected,
+                "exact top-K winners mismatch for limit={limit} key_desc={key_desc}"
+            );
+            assert!(
+                dict_a_entry.max_decoded_compressed_views_per_call() <= FRONT_CODE_BLOCK_SIZE,
+                "dict_a top-K resolution must decode <= {FRONT_CODE_BLOCK_SIZE} views per call"
+            );
+            assert!(
+                dict_b_entry.max_decoded_compressed_views_per_call() <= FRONT_CODE_BLOCK_SIZE,
+                "dict_b top-K resolution must decode <= {FRONT_CODE_BLOCK_SIZE} views per call"
+            );
+            drop(winners);
+            drop(winners_res);
+        }
+        drop(tbl);
+        drop(tbl_res);
+        drop(chunks);
+        drop(regs);
+        drop(col_res);
+        assert_eq!(
+            topk_pool.reserved(),
+            0,
+            "all top-K pool reservations must release cleanly"
+        );
+
+        // 3. NULL, empty string, and binary values in persisted OnPair+PCO
+        //    front-coded dictionaries.
+        let mut nullable_utf8_owned: Vec<Option<String>> = Vec::with_capacity(96);
+        for i in 0..96 {
+            let entry = match i {
+                0 | 10 | 64 => None,
+                1 | 32 | 65 => Some(String::new()),
+                _ => Some(format!(
+                    "https://nullable.example.org/p-{:02}/row-{i:03}",
+                    i / 16
+                )),
+            };
+            nullable_utf8_owned.push(entry);
+        }
+        let nullable_utf8_refs: Vec<Option<&[u8]>> = nullable_utf8_owned
+            .iter()
+            .map(|opt| opt.as_deref().map(str::as_bytes))
+            .collect();
+        let nullable_utf8_persisted = persist_front_coded_onpair_pco(
+            &build_session,
+            &nullable_utf8_refs,
+            false,
+            "warehouse/fc_restart/nullable_utf8_onpair_pco.vortex",
+            5,
+        )
+        .await;
+        let nullable_utf8_entry = fc_cache
+            .decode_front_coded_fingerprints_sync(&nullable_utf8_persisted, &mut build_ctx)
+            .expect("build nullable utf8 fingerprint entry");
+        for (i, expected) in nullable_utf8_owned.iter().enumerate() {
+            let code = u32::try_from(i).expect("idx fits u32");
+            let ok = nullable_utf8_entry
+                .resolve_entry_bytes_into(code, &mut scratch, &mut build_ctx, &mut |_| Ok(()))
+                .expect("resolve nullable utf8 entry");
+            match expected {
+                None => assert!(!ok, "NULL code {i} must resolve to Ok(false)"),
+                Some(s) => {
+                    assert!(ok, "valid code {i} must resolve to Ok(true)");
+                    assert_eq!(scratch.as_slice(), s.as_bytes());
+                }
+            }
+        }
+        assert!(
+            !nullable_utf8_entry
+                .resolve_entry_bytes_into(999, &mut scratch, &mut build_ctx, &mut |_| Ok(()))
+                .expect("OOB code returns Ok(false)")
+        );
+        assert!(
+            nullable_utf8_entry.max_decoded_compressed_views_per_call() <= FRONT_CODE_BLOCK_SIZE
+        );
+
+        let mut nullable_bin_owned: Vec<Option<Vec<u8>>> = Vec::with_capacity(96);
+        for i in 0..96_u8 {
+            let entry = match i {
+                0 | 17 => None,
+                1 | 32 => Some(Vec::new()),
+                _ => Some(vec![0x00, 0xFF, 0xFE, 0x80, i / 8, i, 0x7F, 0x81]),
+            };
+            nullable_bin_owned.push(entry);
+        }
+        let nullable_bin_refs: Vec<Option<&[u8]>> =
+            nullable_bin_owned.iter().map(Option::as_deref).collect();
+        let nullable_bin_persisted = persist_front_coded_onpair_pco(
+            &build_session,
+            &nullable_bin_refs,
+            true,
+            "warehouse/fc_restart/nullable_bin_onpair_pco.vortex",
+            6,
+        )
+        .await;
+        let nullable_bin_entry = fc_cache
+            .decode_front_coded_fingerprints_sync(&nullable_bin_persisted, &mut build_ctx)
+            .expect("build nullable binary fingerprint entry");
+        for (i, expected) in nullable_bin_owned.iter().enumerate() {
+            let code = u32::try_from(i).expect("idx fits u32");
+            let ok = nullable_bin_entry
+                .resolve_entry_bytes_into(code, &mut scratch, &mut build_ctx, &mut |_| Ok(()))
+                .expect("resolve nullable binary entry");
+            match expected {
+                None => assert!(!ok, "NULL binary code {i} must resolve to Ok(false)"),
+                Some(bytes) => {
+                    assert!(ok, "valid binary code {i} must resolve to Ok(true)");
+                    assert_eq!(scratch.as_slice(), bytes.as_slice());
+                }
+            }
+        }
+        assert!(
+            nullable_bin_entry.max_decoded_compressed_views_per_call() <= FRONT_CODE_BLOCK_SIZE
+        );
+
+        // 4. `admit_scratch` refusal BEFORE compressed decode allocation with
+        //    clean reservation release (use a cold unmemoized block).
+        let cold_refusal_code: u32 = 10_015;
+        let tight_pool = RecordingMemoryPool::new(64);
+        let tight_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_pool) as Arc<dyn MemoryPool>;
+        let tight_res =
+            MemoryConsumer::new("fc_restart_refusal_before_decode").register(&tight_pool_dyn);
+        let refusal_alloc = RecyclingBufferAllocator::new(0);
+        let mut refusal_ctx = build_session
+            .fork()
+            .with_allocator(refusal_alloc.as_allocator_ref())
+            .create_execution_ctx();
+        let views_before = large_entry.decoded_compressed_views();
+        let mut tight_scratch = Vec::new();
+        let err = large_entry
+            .resolve_entry_bytes_into(
+                cold_refusal_code,
+                &mut tight_scratch,
+                &mut refusal_ctx,
+                &mut |needed| {
+                    tight_res
+                        .try_resize(needed)
+                        .map_err(|e| vortex::error::vortex_err!("{e}"))
+                },
+            )
+            .expect_err("tight pool must refuse before compressed decode allocation");
+        assert!(
+            err.to_string().contains("Resources") || err.to_string().contains("Failed to allocate"),
+            "unexpected refusal error: {err}"
+        );
+        let refusal_stats = refusal_alloc.stats();
+        assert_eq!(
+            refusal_stats.backing_alloc_calls, 0,
+            "refusal must occur BEFORE any OnPair/PCO Vortex buffer allocation (got {refusal_stats:?})"
+        );
+        assert_eq!(
+            refusal_stats.requested_bytes, 0,
+            "refusal must occur BEFORE requesting any decode bytes (got {refusal_stats:?})"
+        );
+        assert_eq!(
+            large_entry.decoded_compressed_views(),
+            views_before,
+            "refusal must not materialize compressed views"
+        );
+        drop(tight_res);
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "tight pool reservation must release cleanly on refusal"
+        );
+
+        // Confirm transient decode reservation shrinks back to `scratch.capacity()`
+        // after a successful compressed resolve and releases to 0 on drop.
+        let ok_pool = RecordingMemoryPool::new(1 << 20);
+        let ok_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&ok_pool) as Arc<dyn MemoryPool>;
+        let ok_res = MemoryConsumer::new("fc_restart_transient_shrink").register(&ok_pool_dyn);
+        let mut ok_scratch = Vec::new();
+        let ok = large_entry
+            .resolve_entry_bytes_into(
+                cold_refusal_code,
+                &mut ok_scratch,
+                &mut large_ctx,
+                &mut |needed| {
+                    ok_res
+                        .try_resize(needed)
+                        .map_err(|e| vortex::error::vortex_err!("{e}"))
+                },
+            )
+            .expect("resolve with adequate pool");
+        assert!(ok);
+        assert_eq!(
+            ok_res.size(),
+            ok_scratch.capacity(),
+            "transient compressed view reservation must shrink back to scratch capacity after resolve"
+        );
+        drop(ok_res);
+        assert_eq!(ok_pool.reserved(), 0);
+
+        // Verify all retained fingerprint table + durable restart-block memo
+        // reservations release to 0 on drop.
+        assert!(
+            pool.reserved() > 0,
+            "retained entries and restart-block memos must hold positive pool charge before drop"
+        );
+        drop(nullable_bin_entry);
+        drop(nullable_utf8_entry);
+        drop(dict_b_entry);
+        drop(dict_a_entry);
+        drop(large_entry);
+        drop(small_entry);
+        drop(fc_cache);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "dropping all fingerprint entries and memos must release 100% of pool reservations"
+        );
+
+        // 5. Focused RestartBlockMemo accounting: FIFO eviction keeps
+        //    collection capacity charged while shrinking only evicted block
+        //    bytes, concurrent duplicate insertion releases duplicate block
+        //    bytes, and post-reservation abort via PendingRestartBlockGuard
+        //    releases pending_slots/pending_bytes cleanly.
+        let memo_pool = RecordingMemoryPool::new(8 << 20);
+        let memo_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&memo_pool) as Arc<dyn MemoryPool>;
+        let memo_res = MemoryConsumer::new("fc_restart_memo_accounting").register(&memo_pool_dyn);
+        let memo = std::sync::Mutex::new(RestartBlockMemo::with_reservation(Some(memo_res)));
+        let make_block = |payload_len: usize| -> Arc<DecodedRestartBlock> {
+            let bytes = vec![b'x'; payload_len].into_boxed_slice();
+            let offsets =
+                vec![0_u32, u32::try_from(payload_len).expect("len fits u32")].into_boxed_slice();
+            let block_bytes = DecodedRestartBlock::block_bytes_for(payload_len, 1);
+            Arc::new(DecodedRestartBlock {
+                bytes,
+                offsets,
+                valid_mask: 1,
+                block_bytes,
+            })
+        };
+
+        // Fill to MAX_MEMOIZED_RESTART_BLOCKS + 4 to force 4 FIFO evictions.
+        let total_inserts = u32::try_from(MAX_MEMOIZED_RESTART_BLOCKS + 4).expect("fits u32");
+        for idx in 0..total_inserts {
+            let blk = make_block(64);
+            let guard = PendingRestartBlockGuard::try_reserve(&memo, idx, blk.block_bytes)
+                .expect("reserve memo slot");
+            guard.commit(idx, blk);
+        }
+        {
+            let m = memo.lock().expect("memo lock");
+            assert_eq!(m.blocks.len(), MAX_MEMOIZED_RESTART_BLOCKS);
+            assert_eq!(m.pending_slots, 0);
+            assert_eq!(m.pending_bytes, 0);
+            assert!(m.get(0).is_none() && m.get(3).is_none());
+            assert!(m.get(4).is_some() && m.get(total_inserts - 1).is_some());
+            assert!(m.collection_bytes() > 0);
+            assert_eq!(memo_pool.reserved(), m.total_charged_bytes());
+        }
+
+        // Simulate two concurrent misses racing on the same new block_idx:
+        // second commit is a duplicate and must release its duplicate block_bytes.
+        let dup_idx = total_inserts + 10;
+        let blk_first = make_block(128);
+        let blk_second = make_block(128);
+        let g1 = PendingRestartBlockGuard::try_reserve(&memo, dup_idx, blk_first.block_bytes)
+            .expect("reserve first concurrent miss");
+        let g2 = PendingRestartBlockGuard::try_reserve(&memo, dup_idx, blk_second.block_bytes)
+            .expect("reserve second concurrent miss");
+        {
+            let m = memo.lock().expect("memo lock");
+            assert_eq!(m.pending_slots, 2);
+            assert_eq!(m.pending_bytes, blk_first.block_bytes * 2);
+            assert_eq!(memo_pool.reserved(), m.total_charged_bytes());
+        }
+        g1.commit(dup_idx, blk_first);
+        let reserved_after_first = memo_pool.reserved();
+        g2.commit(dup_idx, Arc::clone(&blk_second));
+        assert_eq!(
+            memo_pool.reserved(),
+            reserved_after_first.saturating_sub(blk_second.block_bytes),
+            "duplicate concurrent commit must release duplicate block_bytes while keeping collection capacity charged"
+        );
+        {
+            let m = memo.lock().expect("memo lock");
+            assert_eq!(m.pending_slots, 0);
+            assert_eq!(m.pending_bytes, 0);
+            assert_eq!(memo_pool.reserved(), m.total_charged_bytes());
+        }
+
+        // Post-reservation abort: dropping PendingRestartBlockGuard without
+        // commit must decrement pending_slots/pending_bytes and shrink pool.
+        let abort_idx = total_inserts + 20;
+        let abort_bytes = DecodedRestartBlock::block_bytes_for(256, 1);
+        let reserved_before_abort = memo_pool.reserved();
+        let abort_guard = PendingRestartBlockGuard::try_reserve(&memo, abort_idx, abort_bytes)
+            .expect("reserve abortable miss");
+        let reserved_with_active = memo_pool.reserved();
+        assert!(reserved_with_active >= reserved_before_abort.saturating_add(abort_bytes));
+        // Failing a second concurrent `try_reserve` (over byte cap) must NOT
+        // drop a bogus guard or disturb the first active guard's pending state.
+        assert!(
+            PendingRestartBlockGuard::try_reserve(
+                &memo,
+                abort_idx + 1,
+                MAX_MEMOIZED_RESTART_BLOCK_BYTES + 1,
+            )
+            .is_none()
+        );
+        {
+            let m = memo.lock().expect("memo lock");
+            assert_eq!(m.pending_slots, 1);
+            assert_eq!(m.pending_bytes, abort_bytes);
+            assert_eq!(memo_pool.reserved(), reserved_with_active);
+        }
+        drop(abort_guard);
+        {
+            let m = memo.lock().expect("memo lock");
+            assert_eq!(m.pending_slots, 0);
+            assert_eq!(m.pending_bytes, 0);
+            assert_eq!(memo_pool.reserved(), m.total_charged_bytes());
+        }
+        drop(memo);
+        assert_eq!(
+            memo_pool.reserved(),
+            0,
+            "dropping RestartBlockMemo must release 100% of block + collection capacity reservations"
         );
     }
 }

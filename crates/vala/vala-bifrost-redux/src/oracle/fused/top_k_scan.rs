@@ -1591,6 +1591,70 @@ pub(crate) struct PartSortColumn {
     pub(crate) nulls_first: bool,
 }
 
+/// Shared handle to a [`PreparedFileIndex`] retained by [`PartSortEvidence`].
+///
+/// Production scan plans always retain [`Self::Charged`], sharing the cache's
+/// `Arc<ChargedEntry<PreparedFileIndex>>` by reference with zero deep copies
+/// of column or granule statistics and keeping the entry's
+/// `OracleMetadataResources` charge alive across cache eviction until the final
+/// scan borrower drops.
+#[derive(Debug, Clone)]
+pub(crate) enum SharedPreparedFileIndex {
+    /// Pool-charged cache entry whose reservation survives cache eviction while
+    /// any scan plan or morsel retains a handle.
+    Charged(Arc<ChargedEntry<PreparedFileIndex>>),
+    /// Standalone uncharged index constructed directly by unit tests without a
+    /// backing [`crate::storage::file_cache::ImmutableFileCache`].
+    #[cfg(test)]
+    Uncharged(Arc<PreparedFileIndex>),
+}
+
+impl SharedPreparedFileIndex {
+    /// Wraps a pool-charged [`ChargedEntry<PreparedFileIndex>`] handle by
+    /// reference without cloning its contents.
+    #[must_use]
+    pub(crate) const fn from_charged(entry: Arc<ChargedEntry<PreparedFileIndex>>) -> Self {
+        Self::Charged(entry)
+    }
+
+    /// Wraps a standalone uncharged [`PreparedFileIndex`] for unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_uncharged(index: PreparedFileIndex) -> Self {
+        Self::Uncharged(Arc::new(index))
+    }
+
+    /// Returns a shared reference to the underlying [`PreparedFileIndex`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_index(&self) -> &PreparedFileIndex {
+        match self {
+            Self::Charged(entry) => entry.value(),
+            #[cfg(test)]
+            Self::Uncharged(index) => index.as_ref(),
+        }
+    }
+}
+
+impl AsRef<PreparedFileIndex> for SharedPreparedFileIndex {
+    /// Returns a shared reference to the underlying [`PreparedFileIndex`].
+    #[inline]
+    fn as_ref(&self) -> &PreparedFileIndex {
+        self.as_index()
+    }
+}
+
+impl std::ops::Deref for SharedPreparedFileIndex {
+    /// Dereferences directly to the shared [`PreparedFileIndex`].
+    type Target = PreparedFileIndex;
+
+    /// Returns a shared reference to the underlying [`PreparedFileIndex`].
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_index()
+    }
+}
+
 /// Per-part sort metadata and prepared granule index attached to a single
 /// physical Vortex file (Option A: sibling parts may overlap in leading-key
 /// range and may carry different sort orders).
@@ -1598,13 +1662,13 @@ pub(crate) struct PartSortColumn {
 pub(crate) struct PartSortEvidence {
     /// Ordered sort columns stamped on this specific part (`empty` means unsorted).
     pub(crate) sort_columns: Vec<PartSortColumn>,
-    /// Prepared file and per-granule statistics index for this part, if available.
-    pub(crate) prepared_index: Option<Arc<PreparedFileIndex>>,
+    /// Shared prepared file and per-granule statistics index for this part, if available.
+    pub(crate) prepared_index: Option<SharedPreparedFileIndex>,
 }
 
 impl PartSortEvidence {
     /// Builds [`PartSortEvidence`] from an Iceberg [`iceberg::spec::SortOrder`]
-    /// and optional [`PreparedFileIndex`].
+    /// and optional shared [`PreparedFileIndex`].
     ///
     /// Only identity-transformed sort fields with positive Iceberg field IDs
     /// are retained; non-identity transforms stop the prefix so derived
@@ -1612,7 +1676,7 @@ impl PartSortEvidence {
     #[must_use]
     pub(crate) fn from_iceberg_sort_order(
         order: &iceberg::spec::SortOrder,
-        prepared_index: Option<Arc<PreparedFileIndex>>,
+        prepared_index: Option<SharedPreparedFileIndex>,
     ) -> Self {
         let mut sort_columns = Vec::with_capacity(order.fields.len());
         for field in &order.fields {
@@ -9072,7 +9136,7 @@ mod tests {
                 descending: false,
                 nulls_first: false,
             }],
-            prepared_index: Some(Arc::new(PreparedFileIndex {
+            prepared_index: Some(SharedPreparedFileIndex::from_uncharged(PreparedFileIndex {
                 row_count: 2,
                 granule_rows: 8192,
                 columns: vec![PreparedColumnStats {
@@ -9120,7 +9184,7 @@ mod tests {
                 descending: false,
                 nulls_first: false,
             }],
-            prepared_index: Some(Arc::new(PreparedFileIndex {
+            prepared_index: Some(SharedPreparedFileIndex::from_uncharged(PreparedFileIndex {
                 row_count: 5,
                 granule_rows: 8192,
                 columns: vec![PreparedColumnStats {
@@ -9219,7 +9283,7 @@ mod tests {
                 descending: false,
                 nulls_first: false,
             }],
-            prepared_index: Some(Arc::new(PreparedFileIndex {
+            prepared_index: Some(SharedPreparedFileIndex::from_uncharged(PreparedFileIndex {
                 row_count: 2,
                 granule_rows: 8192,
                 columns: vec![PreparedColumnStats {
@@ -9436,7 +9500,7 @@ mod tests {
             Arc::clone(&ctx.runtime_env()),
         );
 
-        let prepared_index = Arc::new(PreparedFileIndex {
+        let prepared_index = SharedPreparedFileIndex::from_uncharged(PreparedFileIndex {
             row_count: 9,
             granule_rows: 2,
             columns: vec![PreparedColumnStats {
@@ -12341,7 +12405,7 @@ mod tests {
             Arc::clone(&ctx.runtime_env()),
         );
 
-        let prepared_index = Arc::new(PreparedFileIndex {
+        let prepared_index = SharedPreparedFileIndex::from_uncharged(PreparedFileIndex {
             row_count: 32,
             granule_rows: 2,
             columns: vec![PreparedColumnStats {
@@ -12918,7 +12982,7 @@ mod tests {
                     descending: false,
                     nulls_first: false,
                 }],
-                prepared_index: Some(Arc::new(PreparedFileIndex {
+                prepared_index: Some(SharedPreparedFileIndex::from_uncharged(PreparedFileIndex {
                     row_count: nrows_u64,
                     granule_rows: nrows_u32,
                     columns: vec![PreparedColumnStats {

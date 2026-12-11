@@ -384,8 +384,38 @@ pub(crate) fn update_direct_aggs_slice(
     selection: RowSelection<'_>,
     scratch: &mut WorkerScratch<'_>,
 ) -> DataFusionResult<Vec<usize>> {
-    let mut fallback_aggs = Vec::new();
     let row_indices = selection.prefix_slice(slot_indices.len());
+    if row_indices.is_none()
+        && let Some((
+            count_idx,
+            avg_idx,
+            VortexColumn::Dict {
+                codes,
+                codes_validity,
+                values,
+                offset,
+                ..
+            },
+        )) = fused_count_avg_dict_pair(aggs, seg)
+    {
+        let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+        if update_count_avg_dict_fused(
+            accs,
+            (num_aggs, count_idx, avg_idx),
+            (
+                codes,
+                codes_validity,
+                *offset,
+                &cached.values,
+                &cached.validity,
+            ),
+            slot_indices,
+            scratch.ctx,
+        )? {
+            return Ok(Vec::new());
+        }
+    }
+    let mut fallback_aggs = Vec::new();
     for (agg_idx, kind) in aggs.iter().enumerate() {
         let handled = update_single_agg_direct(
             accs,
@@ -400,6 +430,227 @@ pub(crate) fn update_direct_aggs_slice(
         }
     }
     Ok(fallback_aggs)
+}
+
+/// Recognizes the two-aggregate shape `{COUNT(*), AVG(dict)}` (either order)
+/// whose `AVG` argument is an uncompacted [`VortexColumn::Dict`], returning
+/// `(count_idx, avg_idx, dict_column)` so both can be folded in one traversal.
+///
+/// # Panics
+///
+/// Panics if an `AVG` `proj_col` is out of bounds for `seg.columns`.
+fn fused_count_avg_dict_pair<'a>(
+    aggs: &[AggKind],
+    seg: &'a DecodedSegment,
+) -> Option<(usize, usize, &'a VortexColumn)> {
+    let [a, b] = aggs else {
+        return None;
+    };
+    let (count_idx, avg_idx, proj_col) = match (a, b) {
+        (AggKind::CountStar, AggKind::Avg { proj_col, .. }) => (0, 1, *proj_col),
+        (AggKind::Avg { proj_col, .. }, AggKind::CountStar) => (1, 0, *proj_col),
+        _ => return None,
+    };
+    let col = &seg.columns[proj_col];
+    matches!(
+        col,
+        VortexColumn::Dict {
+            compacted: None,
+            ..
+        }
+    )
+    .then_some((count_idx, avg_idx, col))
+}
+
+/// Largest integer magnitude below which `f64` addition of integral values is
+/// exact (`2^53`).
+const F64_EXACT_INT_LIMIT: f64 = 9_007_199_254_740_992.0;
+
+/// Folds `run_len` identical samples `f` into an `AVG` slot, multiplying once
+/// when every partial sum is an exactly representable integer and otherwise
+/// replaying the samples one by one so the result is bit-identical to
+/// sequential accumulation.
+#[inline]
+fn update_avg_run(slot: &mut AccSlot, f: f64, run_len: u64) {
+    if run_len == 1 {
+        slot.update_avg_f64(f);
+        return;
+    }
+    let prev = if slot.hi == 0 {
+        0.0
+    } else {
+        f64::from_bits(slot.lo)
+    };
+    let add = f * run_len as f64;
+    if f.fract() == 0.0 && prev.fract() == 0.0 && prev.abs() + add.abs() <= F64_EXACT_INT_LIMIT {
+        slot.lo = (prev + add).to_bits();
+        slot.hi = slot.hi.wrapping_add(run_len);
+    } else {
+        for _ in 0..run_len {
+            slot.update_avg_f64(f);
+        }
+    }
+}
+
+/// Single-pass `COUNT(*)` + `AVG(dict)` accumulation state: tracks the current
+/// slot's `COUNT(*)` and `AVG` accumulators in registers and coalesces
+/// consecutive identical non-null dictionary codes into one run.
+struct CountAvgFold {
+    /// Slot index currently held in registers.
+    cur_s: u32,
+    /// Flat `accs` index of the current slot's `COUNT(*)` accumulator.
+    count_idx: usize,
+    /// Flat `accs` index of the current slot's `AVG` accumulator.
+    avg_idx: usize,
+    /// Rows seen for the current slot not yet written to `accs`.
+    count: u64,
+    /// Register copy of the current slot's `AVG` accumulator.
+    avg: AccSlot,
+    /// Pending coalesced `(code, value, run_len)` not yet folded into `avg`.
+    pending: Option<(usize, f64, u64)>,
+}
+
+impl CountAvgFold {
+    /// Starts a fold positioned on `first_s`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `first_s` addresses beyond `accs`.
+    fn new(accs: &[AccSlot], layout: (usize, usize, usize), first_s: u32) -> Self {
+        let (num_aggs, count_idx, avg_idx) = layout;
+        let base = (first_s as usize) * num_aggs;
+        Self {
+            cur_s: first_s,
+            count_idx: base + count_idx,
+            avg_idx: base + avg_idx,
+            count: 0,
+            avg: accs[base + avg_idx],
+            pending: None,
+        }
+    }
+
+    /// Applies the pending coalesced `AVG` run to the register accumulator.
+    #[inline]
+    fn flush_run(&mut self) {
+        if let Some((_, f, run)) = self.pending.take() {
+            update_avg_run(&mut self.avg, f, run);
+        }
+    }
+
+    /// Writes the register state of the current slot back into `accs`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the current slot addresses beyond `accs`.
+    #[inline]
+    fn write_back(&mut self, accs: &mut [AccSlot]) {
+        self.flush_run();
+        accs[self.count_idx].lo = accs[self.count_idx].lo.wrapping_add(self.count);
+        accs[self.avg_idx] = self.avg;
+        self.count = 0;
+    }
+
+    /// Records one row in slot `s`; `sample` is `Some((code, value))` when the
+    /// row contributes a non-null `AVG` sample.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `s` addresses beyond `accs`.
+    #[inline]
+    fn push(
+        &mut self,
+        accs: &mut [AccSlot],
+        layout: (usize, usize, usize),
+        s: u32,
+        sample: Option<(usize, f64)>,
+    ) {
+        if s != self.cur_s {
+            self.write_back(accs);
+            let (num_aggs, count_idx, avg_idx) = layout;
+            let base = (s as usize) * num_aggs;
+            self.cur_s = s;
+            self.count_idx = base + count_idx;
+            self.avg_idx = base + avg_idx;
+            self.avg = accs[self.avg_idx];
+        }
+        self.count += 1;
+        if let Some((code, f)) = sample {
+            match &mut self.pending {
+                Some((c, _, run)) if *c == code => *run += 1,
+                _ => {
+                    self.flush_run();
+                    self.pending = Some((code, f, 1));
+                }
+            }
+        }
+    }
+}
+
+/// Fused `COUNT(*)` + `AVG(dict)` accumulation: walks `(slot, dict code)` once,
+/// updating both aggregates per `AccSlot` touch and coalescing consecutive
+/// identical `(slot, code)` runs, while keeping `COUNT(*)` over all rows
+/// separate from the non-null `AVG` denominator.
+///
+/// Returns `Ok(false)` (touching nothing) when the dictionary value type is
+/// not numeric.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if FastLanes dictionary
+/// code unpacking fails.
+///
+/// # Panics
+///
+/// Panics if any slot index is out of bounds for `accs`, or if a decoded
+/// dictionary code is out of bounds for `dict_vals`.
+fn update_count_avg_dict_fused(
+    accs: &mut [AccSlot],
+    layout: (usize, usize, usize),
+    dict: (
+        &super::super::vector::DictCodes,
+        &vortex::mask::Mask,
+        usize,
+        &PrimitiveArray,
+        &vortex::mask::Mask,
+    ),
+    slot_indices: &[u32],
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<bool> {
+    let (codes, codes_validity, offset, dict_vals, vals_validity) = dict;
+    let Some(&first_s) = slot_indices.first() else {
+        return Ok(true);
+    };
+    let codes_all_valid = codes_validity.all_true();
+    let vals_all_valid = vals_validity.all_true();
+    macro_rules! fold {
+        ($dv:expr, $to_f64:expr) => {{
+            let dv = $dv;
+            let mut fold = CountAvgFold::new(accs, layout, first_s);
+            visit_dict_codes(codes, offset, slot_indices.len(), ctx, |r, code| {
+                let sample = if (codes_all_valid || codes_validity.value(offset + r))
+                    && (vals_all_valid || vals_validity.value(code))
+                {
+                    ($to_f64)(dv[code]).map(|f| (code, f))
+                } else {
+                    None
+                };
+                fold.push(accs, layout, slot_indices[r], sample);
+            })?;
+            fold.write_back(accs);
+            Ok(true)
+        }};
+    }
+    match dict_vals.ptype() {
+        PType::I16 => fold!(dict_vals.as_slice::<i16>(), |v| Some(f64::from(v))),
+        PType::I32 => fold!(dict_vals.as_slice::<i32>(), |v| Some(f64::from(v))),
+        PType::I64 => fold!(dict_vals.as_slice::<i64>(), |v: i64| v.to_f64()),
+        PType::U16 => fold!(dict_vals.as_slice::<u16>(), |v| Some(f64::from(v))),
+        PType::U32 => fold!(dict_vals.as_slice::<u32>(), |v| Some(f64::from(v))),
+        PType::U64 => fold!(dict_vals.as_slice::<u64>(), |v: u64| v.to_f64()),
+        PType::F32 => fold!(dict_vals.as_slice::<f32>(), |v| Some(f64::from(v))),
+        PType::F64 => fold!(dict_vals.as_slice::<f64>(), Some),
+        _ => Ok(false),
+    }
 }
 
 /// Accumulates one non-null count run across `slot_indices`, folding

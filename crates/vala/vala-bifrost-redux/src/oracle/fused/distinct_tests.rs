@@ -7552,3 +7552,94 @@ fn dict_merge_table_flat_counts_and_global_varbinview_bitmap_dedup_parity() {
         );
     }
 }
+
+/// Grouped `Final`/`Single` count-only dedup across 600,000 pairs (above
+/// `DISTINCT_PARALLEL_THRESHOLD`, so parallel sub-bucket workers run) with NULL group keys,
+/// repeated pairs, and forced shared hashes must match a `HashSet` oracle
+/// exactly, while a tight pool refuses with `ResourcesExhausted` and settles
+/// `pool.reserved() == 0`. The scratch fast path that skips per-pair growth
+/// arithmetic is also driven through repeated table and vector growth.
+///
+/// # Panics
+///
+/// Panics if any dedup result, refusal, or reservation balance deviates from
+/// the oracle.
+#[test]
+fn grouped_distinct_final_count_only_folds_directly_without_retaining_pairs() {
+    use std::collections::{HashMap, HashSet};
+
+    use super::super::merge::{BYTE_HASHER_SEED, ByteArena, Int64GroupKey};
+    use super::{DedupContext, DistinctDedupScratch, DistinctPair};
+
+    let arena = ByteArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+    let n_unique: i64 = 300_000;
+    let mut pairs: Vec<DistinctPair<Int64GroupKey, i64>> = Vec::new();
+    let mut oracle: HashMap<Option<i64>, HashSet<i64>> = HashMap::new();
+    for dup in 0..2_i64 {
+        for i in 0..n_unique {
+            let group = if i % 97 == 0 { None } else { Some(i % 61) };
+            let val = i / 3;
+            let pair = if i % 5 == 0 {
+                DistinctPair::new(Int64GroupKey(group), val, 0xABCD_EF01_2345_6789)
+            } else {
+                DistinctPair::from_key_val(Int64GroupKey(group), val, &arena, &hasher)
+            };
+            pairs.push(pair);
+            if dup == 0 {
+                oracle.entry(group).or_default().insert(val);
+            }
+        }
+    }
+    // Forced-collision pairs can alias a non-forced pair only by hash, never by
+    // (key, val), so the oracle above stays exact.
+    let expected: HashMap<Option<i64>, u64> = oracle
+        .iter()
+        .map(|(g, s)| (*g, u64::try_from(s.len()).expect("fits")))
+        .collect();
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024));
+    let ctx = DedupContext {
+        arena: &arena,
+        hasher: &hasher,
+        memory_pool: &pool,
+        ingest_res: None,
+        max_dedup_threads: 4,
+        cancel: None,
+        workers_probe: None,
+    };
+    let mut got: HashMap<Option<i64>, u64> = HashMap::new();
+    DistinctPartitionChunks::I64(vec![pairs.clone()])
+        .dedup_counts(&ctx, |k, c| {
+            *got.entry(k.0).or_default() += c;
+            Ok(())
+        })
+        .expect("grouped final count dedup");
+    assert_eq!(got, expected);
+    assert_eq!(pool.reserved(), 0);
+
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+    let tight_ctx = DedupContext {
+        memory_pool: &tight,
+        ..ctx
+    };
+    let err = DistinctPartitionChunks::I64(vec![pairs.clone()])
+        .dedup_counts(&tight_ctx, |_, _| Ok(()))
+        .expect_err("tight pool must refuse");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(tight.reserved(), 0);
+
+    let scratch_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024 * 1024));
+    let mut tracked = super::super::merge::TrackedReservation::new("scratch", &scratch_pool);
+    let mut scratch = DistinctDedupScratch::<Int64GroupKey, i64>::with_capacity(4);
+    let mut accepted: HashSet<(Option<i64>, i64)> = HashSet::new();
+    for pair in &pairs {
+        let inserted = scratch
+            .try_insert_pair(*pair, &arena, &mut tracked, 0)
+            .expect("scratch insert");
+        assert_eq!(inserted, accepted.insert((pair.key.0, pair.val)));
+    }
+    let unique: usize = oracle.values().map(HashSet::len).sum();
+    assert_eq!(accepted.len(), unique);
+}

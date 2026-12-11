@@ -103,10 +103,12 @@ external MCP tools use the same hosted discovery path. A session selecting no
 tools gains no tool capability. Arbitrary local/custom Skald tools outside this
 binding are outside this change.
 
-Search/browse returns bounded deterministic pages of selected IDs, concise
-summaries, source and effect metadata. Describe returns one selected tool's exact
-description/input schema, available output schema, source/effects and
-on-call authorization information. Neither executes the tool or grants authority.
+Search/browse returns bounded deterministic pages (default limit 20) of selected
+IDs, concise first-sentence summaries, source and effect metadata. Describe
+accepts one selected tool ID (`tool`) or a bounded deduplicated batch (`tools`,
+up to 10 selected IDs) and returns each selected tool's description, lossless
+compacted input schema, available output schema, source/effects and on-call
+authorization information. Neither executes the tool or grants authority.
 The closed invocation envelope is {tool: <selected ID>, arguments: <object>}.
 Known IDs may skip discovery. The controls cannot invoke themselves. Initial
 control schemas and instructions do not enumerate the catalog or embed its

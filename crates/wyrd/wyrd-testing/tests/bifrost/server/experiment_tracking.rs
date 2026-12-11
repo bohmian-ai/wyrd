@@ -1159,3 +1159,93 @@ async fn an_output_binding_must_name_the_registered_table() -> Result<(), Server
     server.shutdown().await?;
     Ok(())
 }
+
+/// Listing Run file artifacts resolves `card_ref` and `relative_path` in a
+/// constant number of Postgres statements at both 1 and 50 files (zero N+1).
+///
+/// # Errors
+/// Returns any server, client, or assertion failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn list_artifacts_resolves_card_refs_in_constant_sql_statements()
+-> Result<(), ServerJourneyError> {
+    let statements = wyrd_testing::StatementCapture::installed(&["artifacts"]);
+    let server = WyrdTestServer::start_bound().await?;
+    let client = sdk_client(&server, "exp-artifacts-budget").await?;
+    let experiments = Experiments::connect_with(&client).await?;
+
+    let seed_run = |name: &'static str, count: usize| {
+        let experiments = &experiments;
+        async move {
+            let run = experiments
+                .start_run(StartRun::builder(name).build()?)
+                .await?;
+            let run_id = run.run_id().clone();
+            for index in 0..count {
+                run.log_text(
+                    &format!("payload-{index}"),
+                    &format!("notes/file-{index:02}.txt"),
+                )
+                .await?;
+            }
+            run.end(RunStatus::Finished).await?;
+            Ok::<RunId, ServerJourneyError>(run_id)
+        }
+    };
+
+    let run_one = seed_run("artifacts-budget-1", 1).await?;
+    let run_fifty = seed_run("artifacts-budget-50", 50).await?;
+
+    // Wait until both Runs' file artifacts are read-visible in Bifrost.
+    artifacts_until(&experiments, &run_one, |items| items.len() == 1).await?;
+    artifacts_until(&experiments, &run_fifty, |items| items.len() == 50).await?;
+
+    let query = RunArtifactsQuery {
+        limit: Some(100),
+        ..Default::default()
+    };
+
+    let _ = statements.take();
+    let page_one = experiments.list_artifacts(&run_one, &query).await?;
+    let stmts_one = statements.take();
+
+    let _ = statements.take();
+    let page_fifty = experiments.list_artifacts(&run_fifty, &query).await?;
+    let stmts_fifty = statements.take();
+
+    assert_eq!(page_one.items.len(), 1);
+    assert_eq!(page_fifty.items.len(), 50);
+    for artifact in page_one.items.iter().chain(page_fifty.items.iter()) {
+        match artifact {
+            RunArtifact::File {
+                card_ref,
+                relative_path,
+                ..
+            } => {
+                assert!(
+                    card_ref.is_some(),
+                    "RunArtifact::File must carry resolved card_ref"
+                );
+                assert!(
+                    relative_path.is_some(),
+                    "RunArtifact::File must carry resolved relative_path"
+                );
+            }
+            RunArtifact::Table { .. } => return Err("unexpected table artifact".into()),
+        }
+    }
+
+    assert!(
+        !stmts_one.is_empty(),
+        "StatementCapture must observe SQL statements inside Tracking::artifacts"
+    );
+    assert_eq!(
+        stmts_one.len(),
+        stmts_fifty.len(),
+        "Tracking::artifacts SQL statement count must stay constant between 1 ({}) and 50 ({}) files:\n1 file: {stmts_one:#?}\n50 files: {stmts_fifty:#?}",
+        stmts_one.len(),
+        stmts_fifty.len()
+    );
+    server.shutdown().await?;
+    Ok(())
+}

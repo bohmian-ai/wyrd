@@ -1043,7 +1043,7 @@ on RunRecord.
 | RunSummary | `run_id`, exact `experiment_ref`, `run_name?`, `parent_run_id?`, `status`, `started_at`, `ended_at?`, `description?`, `labels`, `parameters`, `metrics: list[MetricSummary]`, `source?` |
 | RunRecord | RunSummary plus `cards: list[RunCardAssociation]`, `hardware: HardwareRecording` |
 | RunCardAssociation | exact registered `card`; no role/context fields |
-| RunArtifact | logical `path`, `kind=file|table`, server `recorded_at`; file storage reference or native `table_uid`/`table_name`; existing exact Artifact identity remains available through ordinary file publication/read paths |
+| RunArtifact | logical `path`, `kind=file|table`, server `recorded_at`; file items carry `storage_path` plus optional resolved `card_ref?` and `relative_path?` (resolved in bulk without per-row queries when backed by a stored Artifact Card, usable directly with `artifacts.open` or `artifacts.download`); table items carry native `table_uid`/`table_name` |
 | MetricPoint / MetricSummary | `name`, finite `value`, `step`, observation `timestamp`, server `recorded_at`; summary selects the latest point under REQ-005 |
 | Page[T] | `items`, `next_cursor?` |
 | PageRequest | `cursor?`, `limit` default 50, maximum 200, subject to resource limits |

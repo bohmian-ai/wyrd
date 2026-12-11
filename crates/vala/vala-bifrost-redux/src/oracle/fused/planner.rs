@@ -24,7 +24,6 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
-use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr};
@@ -2030,42 +2029,19 @@ fn try_fuse_ordered_top_k_scan(
         }
     }
 
-    // Narrow-output guard: two-phase late materialization saves column I/O when
-    // the output carries wide payload columns (`output_col_count > sort_col_count + 1`,
-    // e.g. Q23 `SELECT *`), at least one genuinely deferred payload column that
-    // is neither a sort key nor already read by the pushed filter predicate, or
-    // a numeric/temporal leading sort key with proven exact sort-key bounds
-    // making the scan bound-prunable (ZoneWalk / exact per-granule or per-file
-    // min/max statistics). Narrow queries without deferred payload or proven
-    // pruning bounds stay on DataFusion's vectorized `SortExec`.
-    if raw_out_indices.len() <= raw_lex_ordering.len() + 1 {
-        let pred_col_names: std::collections::HashSet<String> = leaf
-            .vortex_source
-            .predicate()
-            .map(|pred| {
-                datafusion::physical_expr::utils::collect_columns(pred)
-                    .into_iter()
-                    .map(|c| c.name().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let has_deferred_payload = raw_out_indices.iter().any(|&raw_idx| {
-            let is_sort_col = raw_lex_ordering.iter().any(|se| {
-                (se.expr.as_ref() as &dyn Any)
-                    .downcast_ref::<Column>()
-                    .is_some_and(|c| c.index() == raw_idx)
-            });
-            let is_pred_col = pred_col_names.contains(leaf.raw_schema.field(raw_idx).name());
-            !is_sort_col && !is_pred_col
-        });
-        let has_numeric_advantage = has_narrow_numeric_top_k_advantage(
-            &leaf.file_scan_config,
-            &leaf.raw_schema,
-            &raw_lex_ordering[0],
-        );
-        if !has_deferred_payload && !has_numeric_advantage {
-            return None;
-        }
+    // Capability rule: admit whenever the leading sort key has a supported
+    // type; narrow numeric, narrow dictionary-string, and wide shapes all use
+    // the bounded-heap scan with late payload gather.
+    let leading_dt = leaf
+        .raw_schema
+        .field(
+            (raw_lex_ordering[0].expr.as_ref() as &dyn Any)
+                .downcast_ref::<Column>()?
+                .index(),
+        )
+        .data_type();
+    if !super::top_k_scan::is_supported_sort_type(leading_dt) {
+        return None;
     }
 
     let exec = VortexTopKScanExec::try_new(
@@ -2086,140 +2062,6 @@ fn try_fuse_ordered_top_k_scan(
         exec
     };
     Some(Arc::new(exec))
-}
-
-/// Returns `true` when `dt` is a fixed-width numeric or temporal leading sort
-/// key eligible for ZoneWalk bound pruning and early-stop in
-/// [`VortexTopKScanExec`].
-#[inline]
-const fn is_numeric_orderable_top_k_key(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Timestamp(_, _)
-    )
-}
-
-/// Returns `true` when a narrow ordered Top-K scan with a numeric/temporal
-/// leading sort key has proven exact sort-key bounds making the scan
-/// bound-prunable in [`VortexTopKScanExec`] (either via Option-A ZoneWalk /
-/// exact multi-granule [`PreparedFileIndex`] bounds on at least one unsliced
-/// file, or exact per-file min/max statistics across multiple unsliced files).
-fn has_narrow_numeric_top_k_advantage(
-    file_scan_config: &FileScanConfig,
-    raw_schema: &SchemaRef,
-    leading_sort: &PhysicalSortExpr,
-) -> bool {
-    let Some(leading_col) = (leading_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
-    else {
-        return false;
-    };
-    let Some(leading_field) = raw_schema.fields().get(leading_col.index()) else {
-        return false;
-    };
-    let leading_dt = leading_field.data_type();
-    if !is_numeric_orderable_top_k_key(leading_dt) {
-        return false;
-    }
-
-    let coalesced_files =
-        super::top_k_scan::coalesce_full_file_ranges(&file_scan_config.file_groups);
-
-    if let Some(leading_field_id) = leading_field
-        .metadata()
-        .get("PARQUET:field_id")
-        .and_then(|raw| raw.parse::<u32>().ok())
-    {
-        let evidence_prunable = coalesced_files.iter().any(|(_, file)| {
-            file.range.is_none()
-                && file
-                    .extensions
-                    .get::<vortex_datafusion::VortexAccessPlan>()
-                    .is_none()
-                && file
-                    .extensions
-                    .get::<super::top_k_scan::PartSortEvidence>()
-                    .is_some_and(|ev| {
-                        if matches!(
-                            super::top_k_scan::evaluate_part_zone_walk(
-                                ev,
-                                leading_field_id,
-                                leading_dt,
-                                leading_sort.options,
-                            ),
-                            super::top_k_scan::ZoneWalkEligibility::Eligible { .. }
-                        ) {
-                            return true;
-                        }
-                        ev.prepared_index.as_ref().is_some_and(|idx| {
-                            idx.columns
-                                .iter()
-                                .find(|c| c.col_id == leading_field_id)
-                                .is_some_and(|col| {
-                                    col.granules.len() > 1 && col.granules.iter().all(|g| g.exact)
-                                })
-                        })
-                    })
-        });
-        if evidence_prunable {
-            return true;
-        }
-    }
-
-    // Check whether multiple unsliced files carry exact per-file leading-key
-    // bounds (`min_value` for ASC, `max_value` for DESC, plus exact null count
-    // when `NULLS FIRST` on a nullable column) so the scan is bound-prunable.
-    let Ok(file_col_idx) = file_scan_config
-        .file_schema()
-        .index_of(leading_field.name())
-    else {
-        return false;
-    };
-    let exact_bounded_files = coalesced_files
-        .iter()
-        .filter(|(_, file)| {
-            file.range.is_none()
-                && file
-                    .extensions
-                    .get::<vortex_datafusion::VortexAccessPlan>()
-                    .is_none()
-                && file.statistics.as_ref().is_some_and(|stats| {
-                    stats
-                        .column_statistics
-                        .get(file_col_idx)
-                        .is_some_and(|col_stat| {
-                            let bound_exact = if leading_sort.options.descending {
-                                matches!(
-                                    col_stat.max_value,
-                                    datafusion::common::stats::Precision::Exact(_)
-                                )
-                            } else {
-                                matches!(
-                                    col_stat.min_value,
-                                    datafusion::common::stats::Precision::Exact(_)
-                                )
-                            };
-                            let null_ok = !leading_sort.options.nulls_first
-                                || !leading_field.is_nullable()
-                                || matches!(
-                                    col_stat.null_count,
-                                    datafusion::common::stats::Precision::Exact(_)
-                                );
-                            bound_exact && null_ok
-                        })
-                })
-        })
-        .count();
-    exact_bounded_files > 1
 }
 
 // ---------------------------------------------------------------------------
@@ -2710,7 +2552,6 @@ fn match_scalar_aggr(
 
 #[cfg(test)]
 mod tests {
-    use vortex_datafusion::VortexSource;
 
     use super::*;
     use arrow::array::{Int64Array, RecordBatch, StringArray};
@@ -2927,6 +2768,7 @@ mod tests {
             ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
         };
         use datafusion::datasource::memory::DataSourceExec;
+        use datafusion::datasource::physical_plan::FileScanConfig;
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
         use datafusion::physical_plan::collect;
         use datafusion::prelude::SessionConfig;
@@ -3094,8 +2936,8 @@ mod tests {
         let table = Arc::new(ListingTable::try_new(table_cfg).expect("listing table"));
         ctx.register_table("t", table).expect("register");
 
-        // 1. Without exact sort-key bounds (even with `total_files > 1`),
-        //    narrow Q24/Q26/Q25 all decline.
+        // 1. Even without file statistics, general capability-based Top-K
+        //    admission admits canonical narrow Q24/Q26/Q25 shapes.
         for (label, sql) in [
             (
                 "Q24_unbounded",
@@ -3120,13 +2962,13 @@ mod tests {
             );
             let fused = fuse_vortex_plans(plan);
             assert!(
-                !contains_top_k(&fused),
-                "{label}: narrow Top-K without exact bounds must NOT admit VortexTopKScanExec"
+                contains_top_k(&fused),
+                "{label}: supported narrow Top-K must admit VortexTopKScanExec"
             );
         }
 
-        // 2. With exact sort-key bounds, Q24 and Q26 admit VortexTopKScanExec
-        //    and match baseline; Q25 (Utf8 leading key) still declines.
+        // 2. With exact sort-key bounds, Q24, Q26, and Q25 all admit
+        //    VortexTopKScanExec and match baseline.
         let file_bounds = [(10_i64, 30_i64), (5_i64, 40_i64)];
         for (label, sql, expect_admitted) in [
             (
@@ -3142,7 +2984,7 @@ mod tests {
             (
                 "Q25",
                 "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY search_phrase LIMIT 2",
-                false,
+                true,
             ),
         ] {
             let baseline = ctx
@@ -3200,95 +3042,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Verifies `has_narrow_numeric_top_k_advantage` recognizes repartitioned
-    /// multi-file Vortex scans whose contiguous `0..size` byte ranges coalesce
-    /// back into unsliced files with exact leading sort-key bounds, while
-    /// declining partial genuine byte-range subsets.
-    #[test]
-    fn narrow_numeric_top_k_advantage_recognizes_repartitioned_full_file_ranges() {
-        use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
-        use datafusion::datasource::listing::{FileRange, PartitionedFile};
-        use datafusion::datasource::object_store::ObjectStoreUrl;
-        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, FileSource};
-        use datafusion::scalar::ScalarValue;
-
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "event_time",
-            DataType::Int64,
-            false,
-        )]));
-        let session = crate::oracle::vortex_scan::oracle_vortex_session();
-        let source = VortexSource::new(Arc::clone(&schema).into(), session);
-
-        let make_stats = |min_v: i64, max_v: i64| {
-            Arc::new(Statistics {
-                num_rows: Precision::Exact(100),
-                total_byte_size: Precision::Absent,
-                column_statistics: vec![ColumnStatistics {
-                    null_count: Precision::Exact(0),
-                    min_value: Precision::Exact(ScalarValue::Int64(Some(min_v))),
-                    max_value: Precision::Exact(ScalarValue::Int64(Some(max_v))),
-                    ..ColumnStatistics::new_unknown()
-                }],
-            })
-        };
-
-        let mut f0_a =
-            PartitionedFile::new("part-0.vortex", 1000).with_statistics(make_stats(0, 99));
-        f0_a.range = Some(FileRange { start: 0, end: 500 });
-        let mut f0_b =
-            PartitionedFile::new("part-0.vortex", 1000).with_statistics(make_stats(0, 99));
-        f0_b.range = Some(FileRange {
-            start: 500,
-            end: 1000,
-        });
-
-        let mut f1_a =
-            PartitionedFile::new("part-1.vortex", 1000).with_statistics(make_stats(100, 199));
-        f1_a.range = Some(FileRange { start: 0, end: 500 });
-        let mut f1_b =
-            PartitionedFile::new("part-1.vortex", 1000).with_statistics(make_stats(100, 199));
-        f1_b.range = Some(FileRange {
-            start: 500,
-            end: 1000,
-        });
-
-        let sort_expr = PhysicalSortExpr {
-            expr: Arc::new(Column::new("event_time", 0)),
-            options: arrow::compute::SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        };
-
-        // Full contiguous 0..1000 across 2 files -> coalesces to 2 unsliced bounded files -> true.
-        let full_fsc = FileScanConfigBuilder::new(
-            ObjectStoreUrl::parse("memory://repart-planner").expect("url"),
-            Arc::new(source.clone()) as Arc<dyn FileSource>,
-        )
-        .with_file_groups(vec![
-            FileGroup::new(vec![f0_a.clone(), f1_a.clone()]),
-            FileGroup::new(vec![f0_b, f1_b]),
-        ])
-        .build();
-        assert!(
-            has_narrow_numeric_top_k_advantage(&full_fsc, &schema, &sort_expr),
-            "repartitioned contiguous 0..size multi-file scan must have narrow numeric Top-K advantage"
-        );
-
-        // Partial genuine subsets (0..500 only) -> must NOT coalesce -> false.
-        let partial_fsc = FileScanConfigBuilder::new(
-            ObjectStoreUrl::parse("memory://repart-planner").expect("url"),
-            Arc::new(source) as Arc<dyn FileSource>,
-        )
-        .with_file_groups(vec![FileGroup::new(vec![f0_a, f1_a])])
-        .build();
-        assert!(
-            !has_narrow_numeric_top_k_advantage(&partial_fsc, &schema, &sort_expr),
-            "partial byte-range subsets must NOT be treated as unsliced bounded files"
-        );
     }
 
     /// Recursively collects all `.rs` files under `dir` in deterministic sorted order.

@@ -19,6 +19,32 @@ use super::{
 /// Software prefetch lookahead distance for merge hash probes.
 const PREFETCH_DIST: usize = 8;
 
+/// Maximum non-negative `i64` group key indexed directly by
+/// [`MergeTable::dense_int_slots`] during integrated owner folding (`64 KiB`,
+/// L2-resident).
+const MERGE_DENSE_INT_LIMIT: usize = 16_384;
+
+/// Sentinel stored in [`MergeTable::dense_int_slots`] for unresolved slots.
+const MERGE_DENSE_UNRESOLVED: u32 = u32::MAX;
+
+/// Extracts a small non-negative integer group index (`0..MERGE_DENSE_INT_LIMIT`)
+/// from a monomorphized [`MergeGroupKey`] with zero runtime overhead for
+/// non-integer key types.
+#[inline]
+fn small_nonneg_int_key<K: MergeGroupKey>(key: K) -> Option<usize> {
+    let any = &key as &dyn std::any::Any;
+    let val = if let Some(&super::Int64GroupKey(v)) = any.downcast_ref::<super::Int64GroupKey>() {
+        v?
+    } else if let Some(&super::FusedGroupKey::Int64(v)) = any.downcast_ref::<super::FusedGroupKey>()
+    {
+        v?
+    } else {
+        return None;
+    };
+    let idx = usize::try_from(val).ok()?;
+    (idx < MERGE_DENSE_INT_LIMIT).then_some(idx)
+}
+
 /// Reusable merge hash table mapping group keys to dense per-group rider
 /// accumulators and `COUNT(DISTINCT)` states.
 pub(crate) struct MergeTable<K: MergeGroupKey> {
@@ -45,6 +71,20 @@ pub(crate) struct MergeTable<K: MergeGroupKey> {
     /// their [`DistinctScalar`] payloads, keeping [`Self::allocated_bytes`]
     /// `O(1)`.
     distinct_val_bytes: usize,
+    /// One-slot MRU cache `(key, slot)` avoiding repeated probes for
+    /// consecutive surviving pairs belonging to the same group.
+    last_slot: Option<(K, usize)>,
+    /// Lazily pre-admitted dense direct-index lookup for small non-negative
+    /// integer group keys (`0..MERGE_DENSE_INT_LIMIT`), eliminating hash
+    /// probes during integrated owner folding.
+    dense_int_slots: Vec<u32>,
+    /// Sticky flag preventing repeated reservation attempts if the pool refuses
+    /// lazy `dense_int_slots` admission.
+    dense_int_failed: bool,
+    /// Count of post-dedup group re-probes (always `0` on direct/serial
+    /// integrated owner folding; incremented only by parallel sub-bucket merge).
+    #[cfg(test)]
+    post_dedup_group_reprobes: usize,
 }
 
 impl<K: MergeGroupKey> MergeTable<K> {
@@ -66,6 +106,11 @@ impl<K: MergeGroupKey> MergeTable<K> {
             num_distincts,
             collect_distinct_values,
             distinct_val_bytes: 0,
+            last_slot: None,
+            dense_int_slots: Vec::new(),
+            dense_int_failed: false,
+            #[cfg(test)]
+            post_dedup_group_reprobes: 0,
         }
     }
 
@@ -133,6 +178,11 @@ impl<K: MergeGroupKey> MergeTable<K> {
             num_distincts,
             collect_distinct_values,
             distinct_val_bytes: 0,
+            last_slot: None,
+            dense_int_slots: Vec::new(),
+            dense_int_failed: false,
+            #[cfg(test)]
+            post_dedup_group_reprobes: 0,
         }
     }
 
@@ -146,6 +196,69 @@ impl<K: MergeGroupKey> MergeTable<K> {
         self.distinct_counts.clear();
         self.distinct_values.clear();
         self.distinct_val_bytes = 0;
+        self.last_slot = None;
+        self.dense_int_slots = Vec::new();
+        self.dense_int_failed = false;
+    }
+
+    /// Returns the number of post-dedup group re-probes recorded on this table.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn post_dedup_group_reprobes(&self) -> usize {
+        self.post_dedup_group_reprobes
+    }
+
+    /// Records a post-dedup group probe outcome: increments
+    /// `post_dedup_group_reprobes` whenever a post-dedup fold call probes an
+    /// already-present group in [`MergeTable`].
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn record_post_dedup_probe(&mut self, inserted: bool) {
+        if !inserted {
+            self.post_dedup_group_reprobes = self.post_dedup_group_reprobes.saturating_add(1);
+        }
+    }
+
+    /// Returns the number of groups currently in this table.
+    #[inline]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Resolves an existing `key` to its dense group slot without mutating
+    /// `self` (`Sync`-safe for read-only parallel sub-bucket folding), checking
+    /// `dense_int_slots` before probing [`FlatTagTable`] with exact equality.
+    #[inline]
+    #[must_use]
+    pub(crate) fn find_slot(
+        &self,
+        key: K,
+        arena: &ByteArena,
+        hasher: &LocalByteHasher,
+    ) -> Option<usize> {
+        if !self.dense_int_slots.is_empty()
+            && let Some(dense_idx) = small_nonneg_int_key(key)
+        {
+            let cached = self.dense_int_slots[dense_idx];
+            if cached != MERGE_DENSE_UNRESOLVED {
+                return Some(cached as usize);
+            }
+        }
+        let hash = key.hash_key(arena, hasher);
+        let th = table_hash(hash);
+        let keys_ref: &[K] = &self.keys;
+        let hashes_ref: &[u64] = &self.hashes;
+        let found = if K::STORES_HASH {
+            self.table.find(th, |&slot| {
+                let s = slot as usize;
+                hashes_ref[s] == hash && keys_ref[s].eq_key(key, arena)
+            })
+        } else {
+            self.table
+                .find(th, |&slot| keys_ref[slot as usize].eq_key(key, arena))
+        };
+        found.map(|&s| s as usize)
     }
 
     /// Returns the allocated key-slot capacity of this table (tests only).
@@ -180,6 +293,11 @@ impl<K: MergeGroupKey> MergeTable<K> {
                     .saturating_mul(size_of::<Vec<DistinctScalar>>()),
             )
             .saturating_add(self.distinct_val_bytes)
+            .saturating_add(
+                self.dense_int_slots
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
     }
 
     /// Estimates peak additional heap bytes required if inserting one new group
@@ -297,11 +415,147 @@ impl<K: MergeGroupKey> MergeTable<K> {
                     self.distinct_values.push(Vec::new());
                 }
             }
+            if !self.dense_int_slots.is_empty()
+                && let Some(dense_idx) = small_nonneg_int_key(key)
+            {
+                self.dense_int_slots[dense_idx] = idx;
+            }
             if table_peak > 0 && old_table_bytes > 0 {
                 tracked.sync(base_bytes.saturating_add(self.allocated_bytes()))?;
             }
         }
         Ok((idx as usize, inserted))
+    }
+
+    /// Folds one newly deduplicated `(key, distinct_val)` survivor directly
+    /// into `self`'s group state in `Single`/`Final` mode without any
+    /// intermediate group table or post-dedup group re-probing.
+    ///
+    /// Uses the 1-slot MRU cache and lazy `O(1)` dense integer slot index when
+    /// applicable, falling back to [`Self::try_probe_or_insert`] with exact
+    /// equality verification otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new group
+    /// exceeds the query memory pool.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct groups in one partition exceeds
+    /// `u32::MAX`.
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "direct owner fold passing key, distinct index, rider kinds, arena, hasher, reservation, and base bytes"
+    )]
+    pub(crate) fn try_fold_distinct_one(
+        &mut self,
+        key: K,
+        distinct_idx: usize,
+        rider_kinds: &[RiderKind],
+        arena: &ByteArena,
+        hasher: &LocalByteHasher,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<()> {
+        if let Some((last_k, last_slot)) = self.last_slot
+            && last_k.eq_key(key, arena)
+        {
+            self.add_distinct_count(last_slot, distinct_idx, 1);
+            return Ok(());
+        }
+
+        if let Some(dense_idx) = small_nonneg_int_key(key) {
+            if self.dense_int_slots.is_empty() && !self.dense_int_failed && self.keys.len() >= 64 {
+                let dense_bytes = MERGE_DENSE_INT_LIMIT.saturating_mul(size_of::<u32>());
+                if tracked
+                    .try_grow_to(
+                        base_bytes
+                            .saturating_add(self.allocated_bytes())
+                            .saturating_add(dense_bytes),
+                    )
+                    .is_ok()
+                {
+                    let mut dense = vec![MERGE_DENSE_UNRESOLVED; MERGE_DENSE_INT_LIMIT];
+                    for (existing_slot, &existing_k) in self.keys.iter().enumerate() {
+                        if let Some(ei) = small_nonneg_int_key(existing_k) {
+                            dense[ei] =
+                                u32::try_from(existing_slot).expect("partition groups fit in u32");
+                        }
+                    }
+                    self.dense_int_slots = dense;
+                } else {
+                    self.dense_int_failed = true;
+                }
+            }
+            if !self.dense_int_slots.is_empty() {
+                let cached = self.dense_int_slots[dense_idx];
+                if cached != MERGE_DENSE_UNRESOLVED {
+                    let slot = cached as usize;
+                    self.add_distinct_count(slot, distinct_idx, 1);
+                    self.last_slot = Some((key, slot));
+                    return Ok(());
+                }
+            }
+        }
+
+        let h = key.hash_key(arena, hasher);
+        let (slot, _) =
+            self.try_probe_or_insert(key, h, rider_kinds, arena, hasher, tracked, base_bytes)?;
+        self.add_distinct_count(slot, distinct_idx, 1);
+        self.last_slot = Some((key, slot));
+        Ok(())
+    }
+
+    /// Folds one newly deduplicated `(key, scalar)` survivor directly into
+    /// `self`'s group state in `Partial` mode without any intermediate group
+    /// table or post-dedup group re-probing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new group
+    /// or appending `val` exceeds the query memory pool.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of distinct groups in one partition exceeds
+    /// `u32::MAX` or `distinct_idx >= self.num_distincts`.
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "direct owner partial fold passing key, distinct index, scalar, rider kinds, arena, hasher, reservation, and base bytes"
+    )]
+    pub(crate) fn try_fold_distinct_value(
+        &mut self,
+        key: K,
+        distinct_idx: usize,
+        val: DistinctScalar,
+        rider_kinds: &[RiderKind],
+        arena: &ByteArena,
+        hasher: &LocalByteHasher,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<()> {
+        let slot = if let Some((last_k, last_slot)) = self.last_slot
+            && last_k.eq_key(key, arena)
+        {
+            last_slot
+        } else if let Some(dense_idx) = small_nonneg_int_key(key)
+            && !self.dense_int_slots.is_empty()
+            && self.dense_int_slots[dense_idx] != MERGE_DENSE_UNRESOLVED
+        {
+            let s = self.dense_int_slots[dense_idx] as usize;
+            self.last_slot = Some((key, s));
+            s
+        } else {
+            let h = key.hash_key(arena, hasher);
+            let (s, _) =
+                self.try_probe_or_insert(key, h, rider_kinds, arena, hasher, tracked, base_bytes)?;
+            self.last_slot = Some((key, s));
+            s
+        };
+        self.try_add_distinct_value(slot, distinct_idx, val, tracked, base_bytes)
     }
 
     /// Merges one [`RiderChunk`] into `self` using a zero-allocation
@@ -446,6 +700,9 @@ impl<K: MergeGroupKey> MergeTable<K> {
         base_bytes: usize,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Vec<MergedGroup<K>>> {
+        self.last_slot = None;
+        self.dense_int_slots = Vec::new();
+        self.dense_int_failed = false;
         let n = self.keys.len();
         let num_riders = self.num_riders;
         let num_distincts = self.num_distincts;

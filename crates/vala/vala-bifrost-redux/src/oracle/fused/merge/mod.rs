@@ -9,6 +9,7 @@
 //! power-of-two L2-resident radix sub-buckets via [`radix`] while stream-freeing
 //! drained ingest chunks so peak memory stays bounded under [`TrackedReservation`].
 
+pub(crate) mod owner_runs;
 pub(crate) mod radix;
 pub(crate) mod table;
 
@@ -24,8 +25,7 @@ use datafusion::execution::memory_pool::MemoryPool;
 use tokio_util::sync::CancellationToken;
 
 use crate::oracle::fused::distinct::{
-    DISTINCT_PARALLEL_THRESHOLD, DISTINCT_PARTITIONS, DedupContext, DistinctPartitionChunks,
-    DistinctScalar,
+    DISTINCT_PARALLEL_THRESHOLD, DISTINCT_PARTITIONS, DistinctPartitionChunks, DistinctScalar,
 };
 use crate::oracle::fused::spec::AggregateOutputMode;
 pub(crate) use crate::oracle::memory::{
@@ -1095,6 +1095,9 @@ pub(crate) struct MergeSplitDiagnostics {
     /// Minimum `base_bytes` passed to leaf admission across all radix leaf
     /// merges (`None` when no radix leaf merge ran).
     pub(crate) min_leaf_base_bytes: Option<usize>,
+    /// Post-dedup group re-probes performed against [`MergeTable`] (`0` on
+    /// direct and serial integrated owner-folding paths).
+    pub(crate) post_dedup_group_reprobes: usize,
 }
 
 #[cfg(test)]
@@ -1111,6 +1114,9 @@ impl MergeSplitDiagnostics {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        self.post_dedup_group_reprobes = self
+            .post_dedup_group_reprobes
+            .saturating_add(other.post_dedup_group_reprobes);
     }
 }
 
@@ -1812,6 +1818,7 @@ fn merge_partition_impl<K: MergeGroupKey>(
             max_leaf_table_cap: table.keys_capacity(),
             used_parallel: false,
             min_leaf_base_bytes: None,
+            post_dedup_group_reprobes: table.post_dedup_group_reprobes(),
         };
         let out = table.try_drain_groups(&mut tracked, 0, ctx.cancel)?;
         drop(table);
@@ -1881,6 +1888,7 @@ fn merge_partition_impl<K: MergeGroupKey>(
         max_leaf_table_cap: 0,
         used_parallel: false,
         min_leaf_base_bytes: None,
+        post_dedup_group_reprobes: 0,
     };
 
     if buckets.len() > 1
@@ -2390,6 +2398,7 @@ fn merge_radix_bucket_recursive<'arena, K: MergeGroupKey>(
                 .min_leaf_base_bytes
                 .map_or(base_bytes, |prev| prev.min(base_bytes)),
         );
+        sink.split_diag.post_dedup_group_reprobes = sink.table.post_dedup_group_reprobes();
     }
     let drained = sink
         .table
@@ -2430,8 +2439,9 @@ fn merge_radix_bucket_recursive<'arena, K: MergeGroupKey>(
     Ok(())
 }
 
-/// Deduplicates each distinct aggregate's chunks and records either exact counts
-/// (`Single`/`Final`) or unique values (`Partial`) into `table`.
+/// Deduplicates each distinct aggregate's chunks and folds surviving pairs
+/// directly into `table`'s owner-local group states without intermediate group
+/// tables or post-dedup group re-probing on direct and serial paths.
 ///
 /// # Errors
 ///
@@ -2445,50 +2455,11 @@ fn apply_distinct_chunks<K: MergeGroupKey>(
     tracked: &mut TrackedReservation,
     base_bytes: usize,
 ) -> DataFusionResult<()> {
-    let dedup_ctx = DedupContext {
-        arena: ctx.arena,
-        hasher: ctx.hasher,
-        memory_pool: ctx.memory_pool,
-        ingest_res: ctx.ingest_res,
-        max_dedup_threads: ctx.max_dedup_threads,
-        cancel: ctx.cancel,
-        #[cfg(test)]
-        workers_probe: None,
-    };
     for (distinct_idx, chunks) in distinct_chunks {
         if ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
-        if ctx.mode.is_partial() {
-            chunks.dedup_values(&dedup_ctx, |group_key, val| {
-                let h = group_key.hash_key(ctx.arena, ctx.hasher);
-                let (slot, _) = table.try_probe_or_insert(
-                    group_key,
-                    h,
-                    ctx.rider_kinds,
-                    ctx.arena,
-                    ctx.hasher,
-                    tracked,
-                    base_bytes,
-                )?;
-                table.try_add_distinct_value(slot, distinct_idx, val, tracked, base_bytes)
-            })?;
-        } else {
-            chunks.dedup_counts(&dedup_ctx, |group_key, delta| {
-                let h = group_key.hash_key(ctx.arena, ctx.hasher);
-                let (slot, _) = table.try_probe_or_insert(
-                    group_key,
-                    h,
-                    ctx.rider_kinds,
-                    ctx.arena,
-                    ctx.hasher,
-                    tracked,
-                    base_bytes,
-                )?;
-                table.add_distinct_count(slot, distinct_idx, delta);
-                Ok(())
-            })?;
-        }
+        chunks.fold_into_merge_table(distinct_idx, table, ctx, tracked, base_bytes)?;
     }
     Ok(())
 }

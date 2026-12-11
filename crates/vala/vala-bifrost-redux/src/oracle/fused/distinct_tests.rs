@@ -7643,3 +7643,1091 @@ fn grouped_distinct_final_count_only_folds_directly_without_retaining_pairs() {
     let unique: usize = oracle.values().map(HashSet::len).sum();
     assert_eq!(accepted.len(), unique);
 }
+
+/// Work-budget and exactness contract for immutable cached dictionary-owner
+/// runs (global `COUNT(DISTINCT bytes)`) and integrated owner folding
+/// (grouped `COUNT(DISTINCT)` + riders):
+///
+/// 1. Single-dictionary warm reuse: `owner_run_builds == 1` across 2 executions.
+/// 2. 100 million logical rows across 18 files with overlapping dictionaries,
+///    SQL `NULL` exclusion, empty-string `""` inclusion, warm execution with
+///    zero rebuilds (`owner_run_builds == 18`), zero duplicate admission across
+///    duplicate slices/workers, and `Partial` mode parity.
+/// 3. Filtered/partial scan fallback excludes unreferenced dictionary entries.
+/// 4. Forced hash collisions verify exact byte equality via `DictRegistry`
+///    (never fingerprint-only equality).
+/// 5. Bounded cache eviction, explicit invalidation/clear restart equivalence,
+///    and tenant isolation under `OracleMetadataResources`.
+/// 6. Grouped DISTINCT + riders (low/high cardinality + skew, widths 1 and 16)
+///    for both `Int64GroupKey` (`post_dedup_group_reprobes == 0`) and
+///    `GroupedDict` integrated owner folding.
+/// 7. `pool.reserved() == 0` on both success and tight-pool OOM.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end work-budget contract verifying 100M-row global owner runs, eviction, collisions, grouped integrated folding, and OOM settlement"
+)]
+async fn distinct_owner_runs_100m_rows_exact_once_per_dictionary_and_group() {
+    use std::collections::{HashMap, HashSet};
+
+    use arrow::array::{Int64Array, StringArray, UInt32Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::buffer::BitBuffer;
+    use wyrd_spec::DataTenantId;
+
+    use crate::oracle::fused::merge::owner_runs::{DictOwnerRunCache, DictOwnerRuns};
+    use crate::oracle::fused::merge::{
+        BYTE_HASHER_SEED, ByteArena, Int64GroupKey, MergeGroupKey, PartitionMergeContext,
+        RiderChunk, RiderKind, RiderState, TrackedReservation, merge_partition,
+        merge_partition_with_thresholds, mix_u64,
+    };
+    use crate::oracle::fused::spec::AggregateOutputMode;
+    use crate::resources::OracleResources;
+    use crate::storage::file_cache::{
+        FlatDict, FlatDictKey, ImmutableFileCache, NullableFlatDict, ObjectIdentity,
+        RetainedFlatDict,
+    };
+
+    use super::{
+        DedupContext, DictCodeRef, DictRegistry, DistinctColSpec, DistinctPartitionChunks,
+        DistinctSwwcStage, DistinctValKind, DistinctWorkerStream, FusedDistinctAggregator,
+        FusedDistinctSpec, GlobalDictDedupScratch, GlobalDictEntry, IngestBudget, RiderColSpec,
+        dedup_global_dict_with_owner_runs, merge_workers_parallel,
+    };
+
+    let build_cached_flat = |file_cache: &ImmutableFileCache,
+                             tenant: DataTenantId,
+                             file_idx: u32,
+                             entries: &[Option<&str>]|
+     -> RetainedFlatDict {
+        let mut offsets = Vec::with_capacity(entries.len() + 1);
+        let mut bytes = Vec::new();
+        let mut valid_bits = Vec::with_capacity(entries.len());
+        let mut has_null = false;
+        let mut empty_code = None;
+        offsets.push(0u32);
+        for (idx, opt) in entries.iter().enumerate() {
+            if let Some(s) = opt {
+                if s.is_empty() && empty_code.is_none() {
+                    empty_code = u32::try_from(idx).ok();
+                }
+                bytes.extend_from_slice(s.as_bytes());
+                valid_bits.push(true);
+            } else {
+                has_null = true;
+                valid_bits.push(false);
+            }
+            offsets.push(u32::try_from(bytes.len()).expect("bytes fit in u32"));
+        }
+        let flat = FlatDict {
+            offsets: offsets.into(),
+            bytes,
+            is_sorted: false,
+            empty_code,
+            is_binary: false,
+        };
+        let key = FlatDictKey {
+            tenant_id: tenant,
+            object: ObjectIdentity::from_path(&format!("hits/part-{file_idx:02}.vortex"), None),
+            col_id: 7,
+            dict_slice_id: file_idx,
+        };
+        if has_null {
+            let nullable = NullableFlatDict {
+                flat,
+                validity: Some(BitBuffer::from_iter(valid_bits)),
+            };
+            let est = nullable.retained_bytes();
+            let entry = file_cache
+                .get_or_insert_nullable_flat_dict_cancellable(key, est, None, || {
+                    Ok::<_, &str>(nullable)
+                })
+                .expect("cache insert nullable flat dict");
+            match entry {
+                crate::storage::file_cache::CacheOutcome::Cached(c) => {
+                    RetainedFlatDict::CachedNullable(c)
+                }
+                crate::storage::file_cache::CacheOutcome::Uncached(_) => {
+                    panic!("expected CachedNullable entry in generous file cache")
+                }
+            }
+        } else {
+            let est = flat.retained_bytes();
+            let entry = file_cache
+                .get_or_insert_flat_dict(key, est, || Ok::<_, &str>(flat))
+                .expect("cache insert flat dict");
+            match entry {
+                crate::storage::file_cache::CacheOutcome::Cached(c) => RetainedFlatDict::Cached(c),
+                crate::storage::file_cache::CacheOutcome::Uncached(_) => {
+                    panic!("expected Cached entry in generous file cache")
+                }
+            }
+        }
+    };
+
+    let global_spec = FusedDistinctSpec {
+        group_col: None,
+        distincts: vec![DistinctColSpec {
+            col_idx: 0,
+            val_kind: DistinctValKind::Bytes,
+            data_type: DataType::Utf8,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+    let oracle_res = OracleResources::for_test();
+    let meta_res = oracle_res.metadata();
+    let file_cache = ImmutableFileCache::new(64 * 1024 * 1024, Some(meta_res.clone()));
+    let tenant_a = DataTenantId::new_v7();
+    let tenant_b = DataTenantId::new_v7();
+
+    // 1. Single-dictionary 2-execution warm check: build_count == 1 across 2 executions.
+    let single_cache = Arc::new(DictOwnerRunCache::new(
+        16 * 1024 * 1024,
+        Some(meta_res.clone()),
+    ));
+    let single_dict = build_cached_flat(
+        &file_cache,
+        tenant_a,
+        900,
+        &[Some(""), None, Some("alpha"), Some("beta"), Some("gamma")],
+    );
+    for _exec in 0..2 {
+        let mut agg = FusedDistinctAggregator::new_for_worker(
+            global_spec.clone(),
+            Arc::clone(&pool),
+            None,
+            0,
+        );
+        agg.set_owner_run_cache(Arc::clone(&single_cache));
+        agg.ingest_global_full_dict(0, &single_dict, 5_000_000)
+            .expect("ingest single dict");
+        // Re-admitting the same dictionary on the same worker must not duplicate the owner run.
+        agg.ingest_global_full_dict(0, &single_dict, 1)
+            .expect("duplicate slice ingest on same worker");
+        assert_eq!(
+            agg.owner_run_count(0),
+            1,
+            "duplicate slices of the same dictionary must admit exactly 1 owner run"
+        );
+        let (batch, res) = merge_workers_parallel(
+            global_spec.clone(),
+            vec![agg],
+            AggregateOutputMode::Single,
+            Arc::clone(&pool),
+            2,
+            None,
+            None,
+        )
+        .await
+        .expect("single dict merge");
+        let cnt = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64 count")
+            .value(0);
+        // Empty string "" is included; NULL is excluded => 4 unique non-null values.
+        assert_eq!(cnt, 4);
+        drop(batch);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+    assert_eq!(
+        single_cache.owner_run_builds(),
+        1,
+        "warm execution must reuse prepared owner run with build_count == 1 across 2 executions"
+    );
+    assert!(single_cache.used_bytes() > 0);
+    let cached_run = single_cache
+        .get_or_build_flat(&single_dict)
+        .expect("warm run hit");
+    assert_eq!(cached_run.len(), 4);
+    drop(cached_run);
+
+    // 2. 100,000,000 logical rows across 18 files with overlapping dictionaries,
+    //    NULL exclusion, empty-string inclusion, warm reuse, and zero duplicate
+    //    admission across slices/workers.
+    let run_cache = Arc::new(DictOwnerRunCache::new(
+        32 * 1024 * 1024,
+        Some(meta_res.clone()),
+    ));
+    let mut file_dicts = Vec::with_capacity(18);
+    let mut expected_global: HashSet<String> = HashSet::new();
+    for file_idx in 0..18u32 {
+        let mut owned_strings: Vec<Option<String>> = Vec::with_capacity(140);
+        // Empty string included, NULL excluded.
+        owned_strings.push(Some(String::new()));
+        owned_strings.push(None);
+        // Shared cross-file terms (high overlap across all 18 files).
+        for s in 0..40u32 {
+            owned_strings.push(Some(format!("shared-phrase-{s:03}")));
+        }
+        // Adjacent-file overlapping terms.
+        for s in 0..25u32 {
+            owned_strings.push(Some(format!("ring-{:02}-{s:02}", (file_idx + s) % 18)));
+        }
+        // File-unique terms.
+        for s in 0..64u32 {
+            owned_strings.push(Some(format!("file-{file_idx:02}-uniq-{s:03}")));
+        }
+        for s in owned_strings.iter().flatten() {
+            expected_global.insert(s.clone());
+        }
+        let borrowed: Vec<Option<&str>> = owned_strings.iter().map(|o| o.as_deref()).collect();
+        file_dicts.push(build_cached_flat(
+            &file_cache,
+            tenant_a,
+            file_idx,
+            &borrowed,
+        ));
+    }
+
+    let run_100m_global =
+        |cache: &Arc<DictOwnerRunCache>, mode: AggregateOutputMode, duplicate_slices: bool| {
+            let spec = global_spec.clone();
+            let pool = Arc::clone(&pool);
+            let dicts = file_dicts.clone();
+            let cache = Arc::clone(cache);
+            async move {
+                let mut workers: Vec<FusedDistinctAggregator> = (0..4u32)
+                    .map(|wid| {
+                        let mut w = FusedDistinctAggregator::new_for_worker(
+                            spec.clone(),
+                            Arc::clone(&pool),
+                            None,
+                            wid,
+                        );
+                        w.set_owner_run_cache(Arc::clone(&cache));
+                        w
+                    })
+                    .collect();
+                let base_rows_per_file = 100_000_000usize / 18;
+                let remainder = 100_000_000usize % 18;
+                let mut total_logical_rows = 0usize;
+                for (idx, d) in dicts.iter().enumerate() {
+                    let rows = base_rows_per_file + usize::from(idx < remainder);
+                    total_logical_rows += rows;
+                    let w_idx = idx % workers.len();
+                    workers[w_idx]
+                        .ingest_global_full_dict(0, d, rows)
+                        .expect("ingest file dict");
+                    if duplicate_slices {
+                        // Re-admit the same dictionary on another worker to verify
+                        // cross-worker pointer deduplication (zero duplicate admission).
+                        let peer = (w_idx + 1) % workers.len();
+                        workers[peer]
+                            .ingest_global_full_dict(0, d, 1)
+                            .expect("duplicate slice ingest");
+                    }
+                }
+                assert_eq!(total_logical_rows, 100_000_000);
+                let (batch, res) =
+                    merge_workers_parallel(spec, workers, mode, Arc::clone(&pool), 4, None, None)
+                        .await
+                        .expect("100M global merge");
+                (batch, res)
+            }
+        };
+
+    // Cold execution: builds exactly 18 runs (one per dictionary).
+    let (batch_cold, res_cold) =
+        run_100m_global(&run_cache, AggregateOutputMode::Single, false).await;
+    let cold_count = batch_cold
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("i64 count")
+        .value(0);
+    assert_eq!(
+        usize::try_from(cold_count).expect("non-negative"),
+        expected_global.len()
+    );
+    assert_eq!(run_cache.owner_run_builds(), 18);
+    drop(batch_cold);
+    drop(res_cold);
+    assert_eq!(pool.reserved(), 0);
+
+    // Warm execution with duplicate slices across workers: 0 rebuilds!
+    let (batch_warm, res_warm) =
+        run_100m_global(&run_cache, AggregateOutputMode::Single, true).await;
+    let warm_count = batch_warm
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("i64 count")
+        .value(0);
+    assert_eq!(warm_count, cold_count);
+    assert_eq!(
+        run_cache.owner_run_builds(),
+        18,
+        "warm 100M-row execution must reuse all 18 prepared runs with 0 rebuilds"
+    );
+    drop(batch_warm);
+    drop(res_warm);
+    assert_eq!(pool.reserved(), 0);
+
+    // Partial mode parity with owner runs.
+    let (batch_partial, res_partial) =
+        run_100m_global(&run_cache, AggregateOutputMode::Partial, false).await;
+    let partial_list = batch_partial
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::ListArray>()
+        .expect("partial list array");
+    assert_eq!(partial_list.value(0).len(), expected_global.len());
+    drop(batch_partial);
+    drop(res_partial);
+    assert_eq!(pool.reserved(), 0);
+
+    // 3. Unused dictionary entries excluded on filtered/partial scans (non-full-dict fallback).
+    {
+        let mut agg = FusedDistinctAggregator::new_for_worker(
+            global_spec.clone(),
+            Arc::clone(&pool),
+            None,
+            0,
+        );
+        agg.set_owner_run_cache(Arc::clone(&run_cache));
+        // Dictionary has 4 values, but only codes 0 ("") and 2 ("used") are referenced.
+        let dict_vals = Arc::new(StringArray::from(vec!["", "unused-1", "used", "unused-2"]));
+        let keys = UInt32Array::from(vec![Some(0), None, Some(2), Some(0), Some(2)]);
+        let dict_arr = Arc::new(
+            arrow::array::DictionaryArray::<arrow::datatypes::UInt32Type>::try_new(keys, dict_vals)
+                .expect("dict array"),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "phrase",
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let rb = RecordBatch::try_new(schema, vec![dict_arr]).expect("record batch");
+        agg.ingest_batch(&rb).expect("filtered/partial dict batch");
+        let (batch, res) = merge_workers_parallel(
+            global_spec.clone(),
+            vec![agg],
+            AggregateOutputMode::Single,
+            Arc::clone(&pool),
+            2,
+            None,
+            None,
+        )
+        .await
+        .expect("partial-ref merge");
+        let cnt = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64 count")
+            .value(0);
+        assert_eq!(
+            cnt, 2,
+            "unreferenced dictionary entries and NULLs must be excluded on non-full-dict scans"
+        );
+        drop(batch);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // 4. Forced hash collisions: exact byte equality via DictRegistry BOTH in
+    //    GlobalDictDedupScratch AND directly through dedup_global_dict_with_owner_runs.
+    {
+        let mut reg = DictRegistry::for_worker(0);
+        let mut res = TrackedReservation::new("collision_reg", &pool);
+        let mut budget = IngestBudget::new(&mut res, 0);
+        let col_dict = build_cached_flat(
+            &file_cache,
+            tenant_a,
+            901,
+            &[Some("collide-a"), Some("collide-b"), Some("collide-a")],
+        );
+        let did = reg
+            .register_flat(&col_dict, &mut budget)
+            .expect("register collision dict");
+        let forced_hash = 0xDEAD_BEEF_CAFE_BABEu64;
+        let forced_part = usize::try_from(forced_hash & 31).expect("part fits");
+        let forced_run = Arc::new(DictOwnerRuns::from_forced_hashes_for_test(
+            &col_dict,
+            &[(forced_hash, 0), (forced_hash, 1), (forced_hash, 2)],
+        ));
+        let arena = ByteArena::new();
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let dedup_ctx = DedupContext {
+            arena: &arena,
+            hasher: &hasher,
+            memory_pool: &pool,
+            ingest_res: None,
+            max_dedup_threads: 1,
+            cancel: None,
+            workers_probe: None,
+        };
+        let owner_run_unique = dedup_global_dict_with_owner_runs(
+            forced_part,
+            &[(did, forced_run)],
+            Vec::new(),
+            &reg,
+            &dedup_ctx,
+            None,
+        )
+        .expect("forced collision owner-run dedup");
+        assert_eq!(
+            owner_run_unique, 2,
+            "owner-run dedup must verify exact bytes on forced hash collision (never fingerprint-only)"
+        );
+
+        let mut scratch = GlobalDictDedupScratch::with_capacity(8);
+        let mut scratch_res = TrackedReservation::new("collision_scratch", &pool);
+        assert!(
+            scratch
+                .try_insert(
+                    GlobalDictEntry {
+                        val_hash: forced_hash,
+                        code_ref: DictCodeRef::new(did, 0),
+                    },
+                    &reg,
+                    &mut scratch_res,
+                    0,
+                )
+                .expect("insert collide-a")
+        );
+        assert!(
+            scratch
+                .try_insert(
+                    GlobalDictEntry {
+                        val_hash: forced_hash,
+                        code_ref: DictCodeRef::new(did, 1),
+                    },
+                    &reg,
+                    &mut scratch_res,
+                    0,
+                )
+                .expect("insert collide-b despite identical hash"),
+            "distinct bytes with forced identical hash must NOT be falsely deduplicated"
+        );
+        assert!(
+            !scratch
+                .try_insert(
+                    GlobalDictEntry {
+                        val_hash: forced_hash,
+                        code_ref: DictCodeRef::new(did, 2),
+                    },
+                    &reg,
+                    &mut scratch_res,
+                    0,
+                )
+                .expect("duplicate collide-a"),
+            "equal bytes with same hash must deduplicate"
+        );
+        drop(scratch);
+        drop(scratch_res);
+        drop(reg);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // 5. Eviction, explicit invalidation/clear equivalence, and tenant isolation.
+    {
+        // Tight run cache ceiling (~2 runs fit) forces LRU eviction across 18 dicts.
+        let tight_run_cache = Arc::new(DictOwnerRunCache::new(24 * 1024, Some(meta_res.clone())));
+        let (batch_evict, res_evict) =
+            run_100m_global(&tight_run_cache, AggregateOutputMode::Single, false).await;
+        let evict_count = batch_evict
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64 count")
+            .value(0);
+        assert_eq!(evict_count, cold_count);
+        assert!(
+            tight_run_cache.owner_run_evictions() > 0,
+            "tight run cache ceiling must trigger LRU evictions"
+        );
+        assert!(
+            tight_run_cache.map_reserved_bytes() > 0
+                && tight_run_cache.map_reserved_bytes() <= tight_run_cache.used_bytes(),
+            "retained LRU map backing must remain charged against OracleMetadataResources until clear()"
+        );
+        drop(batch_evict);
+        drop(res_evict);
+        tight_run_cache.clear();
+        assert_eq!(tight_run_cache.used_bytes(), 0);
+        assert_eq!(
+            tight_run_cache.map_reserved_bytes(),
+            0,
+            "clear() must release retained LRU map metadata reservation"
+        );
+
+        // Invalidate one dictionary and verify exact restart equivalence.
+        run_cache.invalidate_flat(&file_dicts[0]);
+        let (batch_after_inv, res_after_inv) =
+            run_100m_global(&run_cache, AggregateOutputMode::Single, false).await;
+        assert_eq!(
+            batch_after_inv
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64 count")
+                .value(0),
+            cold_count
+        );
+        assert_eq!(run_cache.owner_run_builds(), 19);
+        drop(batch_after_inv);
+        drop(res_after_inv);
+
+        // Tenant isolation: same file path/col/slice under tenant_b gets its own run.
+        let dict_tenant_b = build_cached_flat(
+            &file_cache,
+            tenant_b,
+            0,
+            &[Some("tenant-b-only-1"), Some("tenant-b-only-2")],
+        );
+        let builds_before = run_cache.owner_run_builds();
+        let run_b = run_cache
+            .get_or_build_flat(&dict_tenant_b)
+            .expect("tenant_b run");
+        assert_eq!(run_b.len(), 2);
+        assert_eq!(run_cache.owner_run_builds(), builds_before + 1);
+        drop(run_b);
+        run_cache.clear();
+        single_cache.clear();
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // 6. Grouped DISTINCT + riders (low/high cardinality + skew, widths 1 and 16):
+    //    verify integrated owner folding eliminates post-dedup group re-probing.
+    {
+        let arena = ByteArena::new();
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let mut d0_stream: DistinctWorkerStream<Int64GroupKey, i64> =
+            DistinctWorkerStream::new(false);
+        let mut d1_stream: DistinctWorkerStream<Int64GroupKey, i32> =
+            DistinctWorkerStream::new(false);
+        let mut d0_stage = DistinctSwwcStage::new();
+        let mut d1_stage = DistinctSwwcStage::new();
+        let rider_kinds = vec![
+            RiderKind::CountStar,
+            RiderKind::Sum {
+                input_type: DataType::Int64,
+                output_type: DataType::Int64,
+            },
+            RiderKind::Avg {
+                input_type: DataType::Int64,
+            },
+        ];
+        let mut rider_chunk = RiderChunk::<Int64GroupKey>::with_capacity(2_048, rider_kinds.len());
+        let mut rider_chunk_par =
+            RiderChunk::<Int64GroupKey>::with_capacity(2_048, rider_kinds.len());
+
+        let mut exp_d0: HashMap<Option<i64>, HashSet<i64>> = HashMap::new();
+        let mut exp_d1: HashMap<Option<i64>, HashSet<i32>> = HashMap::new();
+        let mut exp_cnt: HashMap<Option<i64>, i64> = HashMap::new();
+        let mut exp_sum: HashMap<Option<i64>, i64> = HashMap::new();
+
+        // Collect 128 groups (including skewed hot group + NULL group) routed to partition 0.
+        let mut p0_groups: Vec<Option<i64>> = Vec::new();
+        let mut cand = 0i64;
+        while p0_groups.len() < 128 {
+            let gk = Int64GroupKey(Some(cand));
+            if gk.hash_key(&arena, &hasher).trailing_zeros() >= 5 {
+                p0_groups.push(Some(cand));
+            }
+            cand += 1;
+        }
+        for (i, &g) in p0_groups.iter().enumerate() {
+            let gk = Int64GroupKey(g);
+            let gh = gk.hash_key(&arena, &hasher);
+            // Skew: group 0 gets 400 rows, others get 16 rows.
+            let rows = if i == 0 { 400 } else { 16 };
+            for r in 0..rows {
+                let v0 = i64::from((r * 7) % 53);
+                let v1: i32 = (r * 3) % 19;
+                let rider_val = i64::from(r + 1);
+                let r_count = RiderState::Count(1);
+                let r_sum = RiderState::SumI64 {
+                    sum: rider_val,
+                    has_value: true,
+                };
+                let r_avg = RiderState::Avg {
+                    sum: f64::from(i32::try_from(rider_val).expect("fits in i32")),
+                    count: 1,
+                };
+                rider_chunk.push_row(gk, &[r_count.clone(), r_sum.clone(), r_avg.clone()]);
+                rider_chunk_par.push_row(gk, &[r_count, r_sum, r_avg]);
+                *exp_cnt.entry(g).or_default() += 1;
+                *exp_sum.entry(g).or_default() += rider_val;
+
+                d0_stage.push(
+                    gk,
+                    gh,
+                    v0,
+                    mix_u64(v0.cast_unsigned()),
+                    &arena,
+                    &mut d0_stream,
+                );
+                d1_stage.push(
+                    gk,
+                    gh,
+                    v1,
+                    mix_u64(u64::from(v1.cast_unsigned())),
+                    &arena,
+                    &mut d1_stream,
+                );
+                exp_d0.entry(g).or_default().insert(v0);
+                exp_d1.entry(g).or_default().insert(v1);
+            }
+        }
+        d0_stage.flush(&mut d0_stream);
+        d1_stage.flush(&mut d1_stream);
+        let mut d0_parts = d0_stream.finish();
+        let mut d1_parts = d1_stream.finish();
+        let p0_d0 = std::mem::take(&mut d0_parts[0]);
+        let p0_d1 = std::mem::take(&mut d1_parts[0]);
+
+        let ctx = PartitionMergeContext {
+            rider_kinds: &rider_kinds,
+            num_distincts: 2,
+            mode: AggregateOutputMode::Single,
+            arena: &arena,
+            hasher: &hasher,
+            memory_pool: &pool,
+            ingest_res: None,
+            max_dedup_threads: 1,
+            cancel: None,
+            top_k: None,
+        };
+        let merged = merge_partition(
+            vec![rider_chunk],
+            vec![
+                (0, DistinctPartitionChunks::I64(p0_d0.clone())),
+                (1, DistinctPartitionChunks::I32(p0_d1.clone())),
+            ],
+            &ctx,
+        )
+        .expect("integrated owner-fold merge");
+        assert_eq!(
+            merged.split_diagnostics().post_dedup_group_reprobes,
+            0,
+            "integrated owner folding must eliminate post-dedup group re-probing"
+        );
+        let (groups, reservations) = merged.into_parts();
+        assert_eq!(groups.len(), p0_groups.len());
+        for g in &groups {
+            let key = g.key.0;
+            assert_eq!(
+                g.distinct_counts[0],
+                u64::try_from(exp_d0[&key].len()).expect("fits")
+            );
+            assert_eq!(
+                g.distinct_counts[1],
+                u64::try_from(exp_d1[&key].len()).expect("fits")
+            );
+            assert!(matches!(g.riders[0], RiderState::Count(c) if c == exp_cnt[&key]));
+            assert!(
+                matches!(g.riders[1], RiderState::SumI64 { sum, has_value: true } if sum == exp_sum[&key])
+            );
+        }
+        drop(reservations);
+        assert_eq!(pool.reserved(), 0);
+
+        // Parallel grouped folding (`max_dedup_threads > 1`) also preserves
+        // `post_dedup_group_reprobes == 0` and exact parity.
+        let par_ctx = PartitionMergeContext {
+            max_dedup_threads: 4,
+            ..ctx
+        };
+        let par_merged = merge_partition_with_thresholds(
+            vec![rider_chunk_par],
+            vec![
+                (0, DistinctPartitionChunks::I64(p0_d0)),
+                (1, DistinctPartitionChunks::I32(p0_d1)),
+            ],
+            &par_ctx,
+            64,
+            64,
+        )
+        .expect("parallel integrated owner-fold merge");
+        assert_eq!(
+            par_merged.split_diagnostics().post_dedup_group_reprobes,
+            0,
+            "parallel grouped folding must eliminate post-dedup group re-probing"
+        );
+        let (par_groups, par_res) = par_merged.into_parts();
+        assert_eq!(par_groups.len(), p0_groups.len());
+        for g in &par_groups {
+            let key = g.key.0;
+            assert_eq!(
+                g.distinct_counts[0],
+                u64::try_from(exp_d0[&key].len()).expect("fits")
+            );
+            assert_eq!(
+                g.distinct_counts[1],
+                u64::try_from(exp_d1[&key].len()).expect("fits")
+            );
+            assert!(matches!(g.riders[0], RiderState::Count(c) if c == exp_cnt[&key]));
+            assert!(
+                matches!(g.riders[1], RiderState::SumI64 { sum, has_value: true } if sum == exp_sum[&key])
+            );
+        }
+        drop(par_res);
+        assert_eq!(pool.reserved(), 0);
+
+        // Directly exercise `ParallelSlotFold` (rider-populated `MergeTable` +
+        // `> DISTINCT_DIRECT_THRESHOLD` pairs + `max_dedup_threads = 4` +
+        // `workers_probe`) and assert parallel workers ran with 0 re-probes.
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+            use crate::oracle::fused::merge::table::MergeTable;
+
+            let mut par_table =
+                MergeTable::<Int64GroupKey>::with_capacity(p0_groups.len(), &rider_kinds, 1, false);
+            let mut par_tracked = TrackedReservation::new("test_parallel_slot_fold", &pool);
+            par_tracked
+                .sync_exact(par_table.allocated_bytes())
+                .expect("init par_table res");
+            let mut par_stream: DistinctWorkerStream<Int64GroupKey, i64> =
+                DistinctWorkerStream::new(false);
+            let mut par_stage = DistinctSwwcStage::new();
+            let mut par_expected: HashMap<Option<i64>, HashSet<i64>> = HashMap::new();
+            // 128 groups * 280 pairs = 35,840 pairs (> DISTINCT_DIRECT_THRESHOLD = 32,768).
+            for &g in &p0_groups {
+                let gk = Int64GroupKey(g);
+                let gh = gk.hash_key(&arena, &hasher);
+                let _ = par_table
+                    .try_probe_or_insert(gk, gh, &rider_kinds, &arena, &hasher, &mut par_tracked, 0)
+                    .expect("seed rider group");
+                for r in 0..280i64 {
+                    let v = (r * 13) % 97;
+                    par_stage.push(
+                        gk,
+                        gh,
+                        v,
+                        mix_u64(v.cast_unsigned()),
+                        &arena,
+                        &mut par_stream,
+                    );
+                    par_expected.entry(g).or_default().insert(v);
+                }
+            }
+            par_stage.flush(&mut par_stream);
+            let mut par_parts = par_stream.finish();
+            let par_p0 = std::mem::take(&mut par_parts[0]);
+            let workers_probe = AtomicUsize::new(0);
+            DistinctPartitionChunks::I64(par_p0)
+                .fold_into_merge_table_with_threshold(
+                    0,
+                    &mut par_table,
+                    &par_ctx,
+                    &mut par_tracked,
+                    0,
+                    64,
+                    Some(&workers_probe),
+                )
+                .expect("ParallelSlotFold must succeed");
+            assert!(
+                workers_probe.load(AtomicOrdering::SeqCst) > 0,
+                "ParallelSlotFold parallel sub-bucket workers must execute"
+            );
+            assert_eq!(
+                par_table.post_dedup_group_reprobes(),
+                0,
+                "ParallelSlotFold must fold into direct-indexed slots with 0 MergeTable re-probes"
+            );
+            let drained = par_table
+                .try_drain_groups(&mut par_tracked, 0, None)
+                .expect("drain ParallelSlotFold groups");
+            assert_eq!(drained.len(), p0_groups.len());
+            for g in &drained {
+                assert_eq!(
+                    g.distinct_counts[0],
+                    u64::try_from(par_expected[&g.key.0].len()).expect("fits")
+                );
+            }
+            drop(drained);
+            drop(par_table);
+            drop(par_tracked);
+            assert_eq!(pool.reserved(), 0);
+
+            // Empty-table parallel folding with shared groups across 4
+            // overlapping input chunks: group-hash sub-bucketing guarantees
+            // each group belongs to strictly 1 worker (`post_dedup_group_reprobes == 0`).
+            let mut empty_table =
+                MergeTable::<Int64GroupKey>::with_capacity(p0_groups.len(), &[], 1, false);
+            let mut empty_tracked =
+                TrackedReservation::new("test_empty_parallel_group_fold", &pool);
+            empty_tracked
+                .sync_exact(empty_table.allocated_bytes())
+                .expect("init empty_table res");
+            let mut overlapping_chunks = Vec::new();
+            let mut empty_expected: HashMap<Option<i64>, HashSet<i64>> = HashMap::new();
+            for chunk_idx in 0..4i64 {
+                let mut s: DistinctWorkerStream<Int64GroupKey, i64> =
+                    DistinctWorkerStream::new(false);
+                let mut st = DistinctSwwcStage::new();
+                for &g in &p0_groups {
+                    let gk = Int64GroupKey(g);
+                    let gh = gk.hash_key(&arena, &hasher);
+                    for r in 0..70i64 {
+                        let v = (r * 13 + chunk_idx * 17) % 97;
+                        st.push(gk, gh, v, mix_u64(v.cast_unsigned()), &arena, &mut s);
+                        empty_expected.entry(g).or_default().insert(v);
+                    }
+                }
+                st.flush(&mut s);
+                let mut parts = s.finish();
+                overlapping_chunks.extend(std::mem::take(&mut parts[0]));
+            }
+            let empty_ctx = PartitionMergeContext {
+                rider_kinds: &[],
+                num_distincts: 1,
+                mode: AggregateOutputMode::Single,
+                arena: &arena,
+                hasher: &hasher,
+                memory_pool: &pool,
+                ingest_res: None,
+                max_dedup_threads: 4,
+                cancel: None,
+                top_k: None,
+            };
+            let empty_workers_probe = AtomicUsize::new(0);
+            DistinctPartitionChunks::I64(overlapping_chunks.clone())
+                .fold_into_merge_table_with_threshold(
+                    0,
+                    &mut empty_table,
+                    &empty_ctx,
+                    &mut empty_tracked,
+                    0,
+                    64,
+                    Some(&empty_workers_probe),
+                )
+                .expect("empty-table parallel group-hash fold must succeed");
+            assert!(
+                empty_workers_probe.load(AtomicOrdering::SeqCst) > 1,
+                "empty-table parallel group-hash fold must fan out across multiple workers"
+            );
+            assert_eq!(
+                empty_table.post_dedup_group_reprobes(),
+                0,
+                "group-hash sub-bucketing must insert every group once with 0 cross-worker re-probes"
+            );
+            let empty_drained = empty_table
+                .try_drain_groups(&mut empty_tracked, 0, None)
+                .expect("drain empty-table parallel groups");
+            assert_eq!(empty_drained.len(), p0_groups.len());
+            for g in &empty_drained {
+                assert_eq!(
+                    g.distinct_counts[0],
+                    u64::try_from(empty_expected[&g.key.0].len()).expect("fits")
+                );
+            }
+            drop(empty_drained);
+            drop(empty_table);
+            drop(empty_tracked);
+            assert_eq!(pool.reserved(), 0);
+
+            // Empty-table `Partial` parallel folding over the same 128 shared
+            // groups across 4 overlapping chunks: `LocalGroupValues` groups
+            // interleaved survivors per key so `MergeTable` sees 0 re-probes.
+            let mut partial_table =
+                MergeTable::<Int64GroupKey>::with_capacity(p0_groups.len(), &[], 1, true);
+            let mut partial_tracked =
+                TrackedReservation::new("test_empty_parallel_partial_fold", &pool);
+            partial_tracked
+                .sync_exact(partial_table.allocated_bytes())
+                .expect("init partial_table res");
+            let partial_ctx = PartitionMergeContext {
+                mode: AggregateOutputMode::Partial,
+                ..empty_ctx
+            };
+            let partial_workers_probe = AtomicUsize::new(0);
+            DistinctPartitionChunks::I64(overlapping_chunks)
+                .fold_into_merge_table_with_threshold(
+                    0,
+                    &mut partial_table,
+                    &partial_ctx,
+                    &mut partial_tracked,
+                    0,
+                    64,
+                    Some(&partial_workers_probe),
+                )
+                .expect("empty-table Partial parallel fold must succeed");
+            assert!(
+                partial_workers_probe.load(AtomicOrdering::SeqCst) > 1,
+                "empty-table Partial parallel fold must fan out across multiple workers"
+            );
+            assert_eq!(
+                partial_table.post_dedup_group_reprobes(),
+                0,
+                "empty-table Partial parallel fold must insert every group once with 0 re-probes"
+            );
+            let partial_drained = partial_table
+                .try_drain_groups(&mut partial_tracked, 0, None)
+                .expect("drain empty-table Partial parallel groups");
+            assert_eq!(partial_drained.len(), p0_groups.len());
+            for g in &partial_drained {
+                assert_eq!(g.distinct_values[0].len(), empty_expected[&g.key.0].len());
+            }
+            drop(partial_drained);
+            drop(partial_table);
+            drop(partial_tracked);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    // 7. GroupedDict (Q13 shape) integrated owner folding + tight-pool OOM settlement.
+    {
+        let grouped_dict_spec = FusedDistinctSpec {
+            group_col: Some((0, DataType::Utf8)),
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                val_kind: DistinctValKind::I64,
+                data_type: DataType::Int64,
+            }],
+            riders: vec![RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            }],
+            output_mode: AggregateOutputMode::Single,
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "phrase",
+                DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new("user_id", DataType::Int64, true),
+        ]));
+        let make_dict_batch = |dict_vals: &[&str], rows: &[(Option<u32>, Option<i64>)]| {
+            let vals = Arc::new(StringArray::from(dict_vals.to_vec()));
+            let keys = UInt32Array::from(rows.iter().map(|(k, _)| *k).collect::<Vec<_>>());
+            let dict_arr = Arc::new(
+                arrow::array::DictionaryArray::<arrow::datatypes::UInt32Type>::try_new(keys, vals)
+                    .expect("dict array"),
+            );
+            let uids = Arc::new(Int64Array::from(
+                rows.iter().map(|(_, u)| *u).collect::<Vec<_>>(),
+            ));
+            RecordBatch::try_new(Arc::clone(&schema), vec![dict_arr, uids]).expect("batch")
+        };
+
+        let b0 = make_dict_batch(
+            &["", "hot", "cold"],
+            &[
+                (Some(0), Some(10)),
+                (Some(0), Some(10)),
+                (Some(1), Some(1)),
+                (Some(1), Some(2)),
+                (Some(1), None),
+                (None, Some(99)),
+            ],
+        );
+        let b1 = make_dict_batch(
+            &["hot", "extra", ""],
+            &[
+                (Some(0), Some(2)),
+                (Some(0), Some(3)),
+                (Some(1), Some(7)),
+                (Some(2), Some(11)),
+            ],
+        );
+
+        let mut w0 = FusedDistinctAggregator::new_for_worker(
+            grouped_dict_spec.clone(),
+            Arc::clone(&pool),
+            None,
+            0,
+        );
+        let mut w1 = FusedDistinctAggregator::new_for_worker(
+            grouped_dict_spec.clone(),
+            Arc::clone(&pool),
+            None,
+            1,
+        );
+        w0.ingest_batch(&b0).expect("w0 grouped dict");
+        w1.ingest_batch(&b1).expect("w1 grouped dict");
+        let (batch, res) = merge_workers_parallel(
+            grouped_dict_spec.clone(),
+            vec![w0, w1],
+            AggregateOutputMode::Single,
+            Arc::clone(&pool),
+            2,
+            None,
+            None,
+        )
+        .await
+        .expect("grouped dict merge");
+        let g_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("group utf8");
+        let d_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("distinct i64");
+        let c_col = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count i64");
+        let mut got: HashMap<Option<String>, (i64, i64)> = HashMap::new();
+        for r in 0..batch.num_rows() {
+            let k = (!g_col.is_null(r)).then(|| g_col.value(r).to_owned());
+            got.insert(k, (d_col.value(r), c_col.value(r)));
+        }
+        assert_eq!(got.get(&Some(String::new())), Some(&(2, 3)));
+        assert_eq!(got.get(&Some("hot".to_owned())), Some(&(3, 5)));
+        assert_eq!(got.get(&Some("extra".to_owned())), Some(&(1, 1)));
+        assert_eq!(got.get(&None), Some(&(1, 1)));
+        drop(batch);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+
+        // Tight-pool OOM that PASSES ingest completely and fails cleanly in
+        // `merge_workers_parallel` (Partial mode forces materialization against
+        // the tight query pool), settling `pool.reserved() == 0`.
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024));
+        let tight_cache = Arc::new(DictOwnerRunCache::new(
+            16 * 1024 * 1024,
+            Some(meta_res.clone()),
+        ));
+        let mut agg = FusedDistinctAggregator::new_for_worker(
+            global_spec.clone(),
+            Arc::clone(&tight_pool),
+            None,
+            0,
+        );
+        agg.set_owner_run_cache(Arc::clone(&tight_cache));
+        for d in &file_dicts {
+            agg.ingest_global_full_dict(0, d, 100_000)
+                .expect("ingest must succeed under 8 KiB pool so merge stage is tested");
+        }
+        assert_eq!(agg.owner_run_count(0), 18);
+        let Err(err) = merge_workers_parallel(
+            global_spec,
+            vec![agg],
+            AggregateOutputMode::Partial,
+            Arc::clone(&tight_pool),
+            2,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("tight pool must refuse global owner-run merge stage");
+        };
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        tight_cache.clear();
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "merge-stage tight-pool OOM must settle pool.reserved() == 0"
+        );
+    }
+}

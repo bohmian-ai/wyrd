@@ -1354,6 +1354,11 @@ async fn execute_distinct_riders_scan(
                     diag_w,
                     worker_id,
                 );
+                if let Some(onpair_cache) =
+                    crate::oracle::vortex_scan::session_decoded_onpair_cache(&sess_w)
+                {
+                    aggregator.set_owner_run_cache(Arc::clone(onpair_cache.owner_run_cache()));
+                }
                 let mut scratch_res = FusedReservation::new(
                     format!("FusedDistinctRidersExec::tile_scratch[{worker_idx}]"),
                     &pool_w,

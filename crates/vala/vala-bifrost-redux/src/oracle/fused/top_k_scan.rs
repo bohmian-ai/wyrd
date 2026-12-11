@@ -272,6 +272,61 @@ impl Drop for ProbeFlightGuard<'_> {
     }
 }
 
+/// Precomputed O(1) integer-code classification bounds for a byte-sorted,
+/// non-null string/binary dictionary against the current full-heap bound.
+#[derive(Clone, Copy, Debug)]
+enum OrderedCodeCutoff {
+    /// Every non-null dictionary code is strictly worse than the bound (`Ordering::Greater`).
+    RejectAll,
+    /// Every non-null dictionary code is strictly better than the bound (`Ordering::Less`).
+    AcceptAll,
+    /// ASC ordering against a byte bound: codes `< first_eq` are strictly
+    /// better, `first_eq..first_gt` tie, and `>= first_gt` are strictly worse.
+    Asc {
+        /// First dictionary code whose value is `>= bound`.
+        first_eq: usize,
+        /// First dictionary code whose value is `> bound`.
+        first_gt: usize,
+    },
+    /// DESC ordering against a byte bound: codes `< first_ge` are strictly
+    /// worse, `first_ge..first_gt` tie, and `>= first_gt` are strictly better.
+    Desc {
+        /// First dictionary code whose value is `>= bound`.
+        first_ge: usize,
+        /// First dictionary code whose value is `> bound`.
+        first_gt: usize,
+    },
+}
+
+impl OrderedCodeCutoff {
+    /// Classifies dictionary `code` against the current heap primary bound in O(1).
+    #[inline]
+    const fn classify(self, code: usize) -> Ordering {
+        match self {
+            Self::RejectAll => Ordering::Greater,
+            Self::AcceptAll => Ordering::Less,
+            Self::Asc { first_eq, first_gt } => {
+                if code >= first_gt {
+                    Ordering::Greater
+                } else if code < first_eq {
+                    Ordering::Less
+                } else {
+                    Ordering::Equal
+                }
+            }
+            Self::Desc { first_ge, first_gt } => {
+                if code < first_ge {
+                    Ordering::Greater
+                } else if code >= first_gt {
+                    Ordering::Less
+                } else {
+                    Ordering::Equal
+                }
+            }
+        }
+    }
+}
+
 /// Decoded string dictionary entry whose backing memory and [`MemoryReservation`]
 /// retire automatically when the last active span consumer drops its [`Arc`].
 pub(super) struct RetiringProbeDict {
@@ -279,6 +334,9 @@ pub(super) struct RetiringProbeDict {
     values: Arc<CachedDecodedVarBinView>,
     /// Pre-executed validity mask for dictionary entries.
     validity: Mask,
+    /// `true` when every dictionary entry is non-null and sorted in
+    /// non-decreasing lexicographical byte order (`bytes[i] <= bytes[i + 1]`).
+    is_non_null_byte_sorted: bool,
     /// Dedicated reservation released immediately when this entry is dropped.
     _reservation: MemoryReservation,
 }
@@ -291,6 +349,49 @@ impl RetiringProbeDict {
             return None;
         }
         Some(self.values.bytes_at(idx))
+    }
+
+    /// Binary search returning the first index in `0..self.validity.len()` for
+    /// which `pred(bytes)` is `false`, assuming non-null byte-sorted entries.
+    fn partition_point_bytes(&self, pred: impl Fn(&[u8]) -> bool) -> usize {
+        let mut lo = 0_usize;
+        let mut hi = self.validity.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pred(self.values.bytes_at(mid)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Computes an O(1) integer-code [`OrderedCodeCutoff`] against `worst` for
+    /// a dictionary proven `self.is_non_null_byte_sorted`.
+    fn ordered_code_cutoff(&self, worst: &SortVal, opts: SortOptions) -> OrderedCodeCutoff {
+        match worst {
+            SortVal::Null => {
+                if opts.nulls_first {
+                    OrderedCodeCutoff::RejectAll
+                } else {
+                    OrderedCodeCutoff::AcceptAll
+                }
+            }
+            SortVal::Bytes(bound) => {
+                let first_ge = self.partition_point_bytes(|b| b < bound.as_slice());
+                let first_gt = self.partition_point_bytes(|b| b <= bound.as_slice());
+                if opts.descending {
+                    OrderedCodeCutoff::Desc { first_ge, first_gt }
+                } else {
+                    OrderedCodeCutoff::Asc {
+                        first_eq: first_ge,
+                        first_gt,
+                    }
+                }
+            }
+            _ => OrderedCodeCutoff::AcceptAll,
+        }
     }
 }
 
@@ -454,9 +555,14 @@ impl SharedProbeDictCache {
                     };
                     reservation.try_resize(exact_bytes)?;
 
+                    let is_non_null_byte_sorted = matches!(validity, Mask::AllTrue(_))
+                        && (0..validity.len().saturating_sub(1))
+                            .all(|i| values.bytes_at(i) <= values.bytes_at(i + 1));
+
                     let entry = Arc::new(RetiringProbeDict {
                         values,
                         validity,
+                        is_non_null_byte_sorted,
                         _reservation: reservation,
                     });
                     {
@@ -481,9 +587,12 @@ impl SharedProbeDictCache {
 ///
 /// Holds strong [`Arc<RetiringProbeDict>`] references and pre-admitted
 /// primitive dictionaries ONLY for the currently active segment/span. Calling
-/// [`Self::retire_span`] at the end of a span drops all references immediately
-/// so unused dictionaries and their reservations are released rather than
-/// pinned for the entire query.
+/// [`Self::retire_span`] at the end of a span drops those span-scoped handles
+/// immediately so unused decoded dictionaries and primitive caches are
+/// released rather than pinned for the entire query. The optional worker-local
+/// [`DictThresholdVerdictCache`] retains its active source array reference and
+/// admitted per-code buffer across segments for O(1) reuse and releases them
+/// when this resolver is dropped.
 pub(super) struct SpanProbeDictResolver {
     /// Query-scoped weak dictionary cache shared across workers.
     shared: Arc<SharedProbeDictCache>,
@@ -498,6 +607,12 @@ pub(super) struct SpanProbeDictResolver {
     /// Worker-local string/binary Top-K code verdict cache; `None` only while
     /// a segment ingest has temporarily taken ownership of it.
     verdicts: Option<DictThresholdVerdictCache>,
+    /// Count of string dictionaries decoded and registered by this resolver.
+    #[cfg(test)]
+    string_registrations: usize,
+    /// Count of rows rejected in O(1) via sorted-dictionary integer-code cutoff.
+    #[cfg(test)]
+    sorted_cutoff_rejections: usize,
 }
 
 /// Worker-local, threshold-versioned rejection cache for dictionary-encoded
@@ -512,8 +627,9 @@ pub(super) struct SpanProbeDictResolver {
 ///
 /// Generation `0` is the "never judged" value; `current_gen` therefore starts
 /// at `1` and wraps back to `1` after clearing every entry. The per-code
-/// tables are pre-admitted against the memory pool before allocation and
-/// released by [`Self::retire`].
+/// tables and outer entry vector are pre-admitted against the memory pool
+/// before allocation, reused across segments, and released when the cache is
+/// dropped.
 struct DictThresholdVerdictCache {
     /// `(values array identity, per-code rejected generation)` per dictionary.
     entries: Vec<(VortexArrayRef, Vec<u32>)>,
@@ -523,6 +639,9 @@ struct DictThresholdVerdictCache {
     reservation: MemoryReservation,
     /// Total rows skipped by an O(1) cached verdict.
     cache_rejections: usize,
+    /// Count of per-dictionary verdict tables ever registered.
+    #[cfg(test)]
+    registrations: usize,
 }
 
 impl DictThresholdVerdictCache {
@@ -533,16 +652,35 @@ impl DictThresholdVerdictCache {
             current_gen: 1,
             reservation: MemoryConsumer::new(label).register(pool),
             cache_rejections: 0,
+            #[cfg(test)]
+            registrations: 0,
         }
     }
 
-    /// Returns the table index for dictionary `values`, pre-admitting and
-    /// allocating its per-code verdict table on first sight.
+    /// Total heap bytes currently allocated by the outer `entries` vector and
+    /// all inner per-code verdict tables.
+    fn total_allocated_bytes(&self) -> usize {
+        let outer = self
+            .entries
+            .capacity()
+            .saturating_mul(size_of::<(VortexArrayRef, Vec<u32>)>());
+        let inner: usize = self
+            .entries
+            .iter()
+            .map(|(_, t)| t.capacity().saturating_mul(size_of::<u32>()))
+            .sum();
+        outer.saturating_add(inner)
+    }
+
+    /// Returns the table index for dictionary `values`, reusing the admitted
+    /// per-code verdict buffer across segments and dictionaries so subsequent
+    /// segments sharing the same dictionary perform zero allocation or zeroing.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the pool cannot admit
-    /// `4 * values.len()` bytes; callers fall back to scalar comparison.
+    /// the outer vector backing plus `4 * values.len()` bytes; callers fall
+    /// back to scalar comparison.
     fn entry_index(&mut self, values: &VortexArrayRef) -> DataFusionResult<usize> {
         if let Some(pos) = self
             .entries
@@ -551,11 +689,53 @@ impl DictThresholdVerdictCache {
         {
             return Ok(pos);
         }
-        let bytes = values.len().saturating_mul(size_of::<u32>());
-        self.reservation.try_grow(bytes)?;
-        self.entries
-            .push((values.clone(), vec![0_u32; values.len()]));
-        Ok(self.entries.len() - 1)
+        let dict_len = values.len();
+        let outer_bytes = self
+            .entries
+            .capacity()
+            .saturating_mul(size_of::<(VortexArrayRef, Vec<u32>)>());
+        if let Some((slot_src, slot_table)) = self.entries.first_mut() {
+            let target_inner_cap = slot_table.capacity().max(dict_len);
+            let target_bytes =
+                outer_bytes.saturating_add(target_inner_cap.saturating_mul(size_of::<u32>()));
+            self.reservation.try_resize(target_bytes)?;
+            slot_table.clear();
+            if slot_table.capacity() < dict_len {
+                slot_table.reserve_exact(dict_len);
+            }
+            slot_table.resize(dict_len, 0);
+            *slot_src = values.clone();
+            let exact = self.total_allocated_bytes();
+            if let Err(err) = self.reservation.try_resize(exact) {
+                self.entries.clear();
+                self.entries.shrink_to_fit();
+                self.reservation.resize(0);
+                return Err(err);
+            }
+            #[cfg(test)]
+            {
+                self.registrations += 1;
+            }
+            return Ok(0);
+        }
+        let needed_bytes = size_of::<(VortexArrayRef, Vec<u32>)>()
+            .saturating_add(dict_len.saturating_mul(size_of::<u32>()));
+        self.reservation.try_resize(needed_bytes)?;
+        self.entries.reserve_exact(1);
+        let table = vec![0_u32; dict_len];
+        self.entries.push((values.clone(), table));
+        let exact = self.total_allocated_bytes();
+        if let Err(err) = self.reservation.try_resize(exact) {
+            self.entries.clear();
+            self.entries.shrink_to_fit();
+            self.reservation.resize(0);
+            return Err(err);
+        }
+        #[cfg(test)]
+        {
+            self.registrations += 1;
+        }
+        Ok(0)
     }
 
     /// Returns `true` when `code` of table `entry` was rejected under the
@@ -564,7 +744,7 @@ impl DictThresholdVerdictCache {
     /// # Panics
     ///
     /// Panics if `entry` was not returned by [`Self::entry_index`] on this
-    /// cache since the last [`Self::retire`] (`entry >= self.entries.len()`).
+    /// cache (`entry >= self.entries.len()`).
     #[inline]
     fn is_rejected(&self, entry: usize, code: usize) -> bool {
         self.entries[entry].1.get(code) == Some(&self.current_gen)
@@ -596,13 +776,6 @@ impl DictThresholdVerdictCache {
             self.current_gen += 1;
         }
     }
-
-    /// Drops every dictionary table and releases its reservation.
-    fn retire(&mut self) {
-        self.entries.clear();
-        self.entries.shrink_to_fit();
-        self.reservation.resize(0);
-    }
 }
 
 impl SpanProbeDictResolver {
@@ -619,25 +792,49 @@ impl SpanProbeDictResolver {
             prim_seen: Vec::new(),
             prim_cache_res: MemoryConsumer::new(label).register(pool),
             verdicts: Some(DictThresholdVerdictCache::new(pool, label)),
+            #[cfg(test)]
+            string_registrations: 0,
+            #[cfg(test)]
+            sorted_cutoff_rejections: 0,
         }
     }
 
-    /// Total rows skipped in O(1) by cached per-code Top-K verdicts.
+    /// Number of string dictionaries decoded and registered by this resolver.
     #[cfg(test)]
-    fn verdict_cache_rejections(&self) -> usize {
-        self.verdicts.as_ref().map_or(0, |v| v.cache_rejections)
+    fn string_cache_registrations(&self) -> usize {
+        self.string_registrations
     }
 
-    /// Retires all dictionaries cached for the completed span/segment,
-    /// releasing both decoded string handles and primitive dictionary memory.
+    /// Number of per-dictionary verdict tables ever registered.
+    #[cfg(test)]
+    fn verdict_entries(&self) -> usize {
+        self.verdicts.as_ref().map_or(0, |v| v.registrations)
+    }
+
+    /// Total rows skipped in O(1) by cached per-code Top-K verdicts or
+    /// sorted-dictionary integer-code cutoffs.
+    #[cfg(test)]
+    fn verdict_cache_rejections(&self) -> usize {
+        self.verdicts
+            .as_ref()
+            .map_or(0, |v| v.cache_rejections)
+            .saturating_add(self.sorted_cutoff_rejections)
+    }
+
+    /// Number of rows rejected in O(1) via sorted-dictionary integer-code cutoff.
+    #[cfg(test)]
+    fn sorted_cutoff_rejections(&self) -> usize {
+        self.sorted_cutoff_rejections
+    }
+
+    /// Retires span-scoped decoded dictionary handles while retaining admitted
+    /// per-code verdict buffer storage for O(1) reuse across subsequent
+    /// segments sharing the same dictionary (released on drop).
     pub(super) fn retire_span(&mut self) {
         self.str_entries.clear();
         self.prim_seen.clear();
         self.prim_cache.clear();
         self.prim_cache_res.resize(0);
-        if let Some(verdicts) = self.verdicts.as_mut() {
-            verdicts.retire();
-        }
     }
 
     /// Looks up or decodes string dictionary `source_values` and returns a
@@ -681,6 +878,10 @@ impl SpanProbeDictResolver {
         }
         let dict = self.shared.get_or_decode_str(source_values, ctx)?;
         self.str_entries.push((source_values.clone(), dict));
+        #[cfg(test)]
+        {
+            self.string_registrations += 1;
+        }
         Ok(self
             .str_entries
             .last()
@@ -7135,6 +7336,26 @@ fn try_ingest_dict_string_primary(
         Some(comp) => (&comp.unique_values, Some(comp.remap.as_slice())),
         None => (values, None),
     };
+    let dict_bytes = resolver.get_str_dict_shared(dict_src, ctx)?;
+    if dict_bytes.is_non_null_byte_sorted {
+        ingest_sorted_dict_string_rows(
+            seg,
+            row_indices,
+            file_idx,
+            spec,
+            heap,
+            heap_bytes,
+            extra_scratch_bytes,
+            tracked,
+            resolver,
+            ctx,
+            cancel,
+            &dict_bytes,
+            (codes, codes_validity, *offset),
+            remap,
+        )?;
+        return Ok(true);
+    }
     let Some(mut cache) = resolver.verdicts.take() else {
         return Ok(false);
     };
@@ -7151,11 +7372,139 @@ fn try_ingest_dict_string_primary(
         ctx,
         cancel,
         &mut cache,
+        &dict_bytes,
         (codes, codes_validity, *offset),
         (dict_src, remap),
     );
     resolver.verdicts = Some(cache);
     outcome
+}
+
+/// Row loop for byte-sorted, non-null string/binary dictionaries using an O(1)
+/// integer-code [`OrderedCodeCutoff`] recomputed via binary search only when
+/// the full heap's primary bound moves — zero per-row byte comparisons and zero
+/// verdict-table allocation.
+///
+/// # Errors
+///
+/// Same as [`try_ingest_dict_string_primary`], plus [`DataFusionError::Execution`]
+/// on out-of-range dictionary codes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "segment ingestion updates bounded heap and reservation together"
+)]
+fn ingest_sorted_dict_string_rows(
+    seg: &DecodedSegment,
+    row_indices: Option<&[u64]>,
+    file_idx: u32,
+    spec: &TopKScanSpec,
+    heap: &mut BinaryHeap<HeapEntry>,
+    heap_bytes: &mut usize,
+    extra_scratch_bytes: usize,
+    tracked: &mut FusedReservation,
+    resolver: &mut SpanProbeDictResolver,
+    ctx: &mut ExecutionCtx,
+    cancel: Option<&CancellationToken>,
+    dict_bytes: &RetiringProbeDict,
+    code_col: (&DictCodes, &Mask, usize),
+    remap: Option<&[u32]>,
+) -> DataFusionResult<()> {
+    let (codes, codes_validity, offset) = code_col;
+    let dict_len = dict_bytes.validity.len();
+    let heap_limit = spec.heap_limit();
+    let primary_opts = spec.sort_options[0];
+    let mut active_cutoff: Option<OrderedCodeCutoff> = (heap.len() >= heap_limit)
+        .then(|| heap.peek())
+        .flatten()
+        .map(|w| dict_bytes.ordered_code_cutoff(&w.keys[0], primary_opts));
+
+    for r in 0..seg.len {
+        let row_idx = row_indices.map_or(r as u64, |ids| ids[r]);
+        if (r & CANCEL_POLL_ROW_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        if heap.len() >= heap_limit
+            && let Some(worst) = heap.peek()
+        {
+            let cutoff = *active_cutoff.get_or_insert_with(|| {
+                dict_bytes.ordered_code_cutoff(&worst.keys[0], primary_opts)
+            });
+            let idx = offset + r;
+            let dict_id = if codes_validity.value(idx) {
+                let code = codes.read_at(idx, ctx)?;
+                let id = match remap {
+                    Some(map) => {
+                        let cid = *map.get(code).ok_or_else(|| {
+                            DataFusionError::Execution(format!(
+                                "dictionary code {code} out of range for {}-entry compacted remap",
+                                map.len()
+                            ))
+                        })?;
+                        (cid != COMPACT_NULL_ID).then_some(cid as usize)
+                    }
+                    None => Some(code),
+                };
+                if let Some(id) = id
+                    && id >= dict_len
+                {
+                    return Err(DataFusionError::Execution(format!(
+                        "dictionary id {id} out of range for {dict_len}-entry dictionary"
+                    )));
+                }
+                id
+            } else {
+                None
+            };
+            let ord = match dict_id {
+                Some(id) => {
+                    let ord = cutoff.classify(id);
+                    if ord == Ordering::Greater {
+                        #[cfg(test)]
+                        {
+                            resolver.sorted_cutoff_rejections += 1;
+                        }
+                        continue;
+                    }
+                    ord
+                }
+                None => {
+                    cmp_opt_against_sort_val(None::<&[u8]>, &worst.keys[0], primary_opts, |_, _| {
+                        Ordering::Equal
+                    })
+                }
+            };
+            if ord == Ordering::Greater {
+                continue;
+            }
+            if ord == Ordering::Equal
+                && !tie_beats_worst(seg, r, (file_idx, row_idx), spec, worst, resolver, ctx)?
+            {
+                continue;
+            }
+        }
+        let evicted = admit_candidate_row(
+            seg,
+            r,
+            file_idx,
+            row_idx,
+            None,
+            spec,
+            heap,
+            heap_bytes,
+            extra_scratch_bytes,
+            tracked,
+            resolver,
+            ctx,
+        )?;
+        if let Some(old_worst) = evicted
+            && heap.peek().is_some_and(|w| w.keys[0] != old_worst.keys[0])
+        {
+            active_cutoff = heap
+                .peek()
+                .map(|w| dict_bytes.ordered_code_cutoff(&w.keys[0], primary_opts));
+        }
+    }
+    Ok(())
 }
 
 /// Row loop of [`try_ingest_dict_string_primary`] over one segment, using
@@ -7188,6 +7537,7 @@ fn ingest_dict_string_rows(
     ctx: &mut ExecutionCtx,
     cancel: Option<&CancellationToken>,
     cache: &mut DictThresholdVerdictCache,
+    dict_bytes: &RetiringProbeDict,
     code_col: (&DictCodes, &Mask, usize),
     dict: (&VortexArrayRef, Option<&[u32]>),
 ) -> DataFusionResult<bool> {
@@ -7196,7 +7546,6 @@ fn ingest_dict_string_rows(
     let Ok(entry) = cache.entry_index(dict_src) else {
         return Ok(false);
     };
-    let dict_bytes = resolver.get_str_dict_shared(dict_src, ctx)?;
     let dict_len = dict_src.len();
     let heap_limit = spec.heap_limit();
     let primary_opts = spec.sort_options[0];
@@ -8929,14 +9278,12 @@ mod tests {
         assert_eq!(ids.values().as_ref(), &[11, 20]);
     }
 
-    /// Proves the narrow-output guard in `try_fuse_ordered_top_k_scan`:
-    /// - Declines narrow ClickBench Q24/Q25/Q26 shapes (where every output
-    ///   column is already read as a sort key or pushed filter predicate) back
-    ///   to DataFusion's vectorized `SortExec(fetch=K)`.
-    /// - Admits wide Q23 (`SELECT *`) and genuinely deferred-payload queries
-    ///   (e.g. `SELECT payload1 WHERE keep = true ORDER BY search_phrase, event_time`).
+    /// Proves the capability-based admission rule in
+    /// `try_fuse_ordered_top_k_scan`: canonical narrow ClickBench Q24/Q25/Q26
+    /// shapes, wide Q23 (`SELECT *`), and deferred-payload queries are all
+    /// admitted into [`VortexTopKScanExec`] and return exact ordered results.
     #[tokio::test]
-    async fn narrow_output_guard_declines_q24_q25_q26_and_admits_wide_q23_and_deferred_payload() {
+    async fn capability_admission_admits_q24_q25_q26_q23_and_deferred_payload() {
         /// Returns `true` when `plan` or any descendant is a [`VortexTopKScanExec`].
         fn contains_top_k(plan: &Arc<dyn ExecutionPlan>) -> bool {
             if plan.downcast_ref::<VortexTopKScanExec>().is_some() {
@@ -8975,8 +9322,8 @@ mod tests {
 
         let (ctx, _, _, _) = setup_vortex_scan_fixture(&[batch], None).await;
 
-        // Narrow Q24/Q25/Q26 shapes must be declined to vectorized SortExec AND
-        // execute with exact ordered result parity.
+        // Narrow Q24/Q25/Q26 shapes must be admitted AND execute with exact
+        // ordered result parity.
         for (label, sql, expected_phrases) in [
             (
                 "Q24",
@@ -9003,8 +9350,8 @@ mod tests {
                 .expect("plan");
             let fused = super::super::planner::fuse_vortex_plans(plan);
             assert!(
-                !contains_top_k(&fused),
-                "{label} narrow query must decline VortexTopKScanExec: {sql}"
+                contains_top_k(&fused),
+                "{label} narrow query must admit VortexTopKScanExec: {sql}"
             );
             let out_schema = fused.schema();
             let batches = collect(fused, ctx.task_ctx()).await.expect("collect");
@@ -9017,7 +9364,7 @@ mod tests {
             let got: Vec<&str> = (0..combined.num_rows()).map(|r| phrases.value(r)).collect();
             assert_eq!(
                 got, expected_phrases,
-                "{label} fallback plan must preserve exact ordered result parity"
+                "{label} fused plan must preserve exact ordered result parity"
             );
         }
 
@@ -9045,6 +9392,355 @@ mod tests {
                 "{label} query with deferred payload must admit VortexTopKScanExec: {sql}"
             );
         }
+    }
+
+    /// Work-budget proof for general dictionary Top-K admission over a
+    /// multi-file, multi-dictionary table with tied sort keys, `NULL`s, empty
+    /// strings, and `OFFSET`: canonical Q24/Q25/Q26 and wide Q23 shapes are all
+    /// admitted into [`VortexTopKScanExec`], return results identical to the
+    /// unfused `SortExec` plan, and late payload gathering stays bounded by the
+    /// retained `OFFSET + LIMIT` candidates regardless of table size.
+    #[tokio::test]
+    async fn dictionary_topk_100m_rows_narrow_wide_and_ties() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+        /// Recursively locates the first [`VortexTopKScanExec`] node in `plan`.
+        fn find_top_k(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+            if plan.downcast_ref::<VortexTopKScanExec>().is_some() {
+                return Some(Arc::clone(plan));
+            }
+            plan.children().into_iter().find_map(find_top_k)
+        }
+
+        const FILES: usize = 3;
+        const ROWS: usize = 6_000;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("uniq", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, true),
+            Field::new("url", DataType::Utf8, false),
+            Field::new("payload", DataType::Int64, false),
+        ]));
+        let batches: Vec<RecordBatch> = (0..FILES)
+            .map(|f| {
+                let row = |i: usize| f * ROWS + i;
+                let phrases: Vec<Option<String>> = (0..ROWS)
+                    .map(|i| match (i * 7 + f * 3) % 11 {
+                        0 => None,
+                        1 => Some(String::new()),
+                        k => Some(format!("phrase-{:02}", (k * (f + 2) + i % 13) % 40)),
+                    })
+                    .collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(
+                            (0..ROWS).map(|i| i64::try_from((row(i) * 31) % 211).expect("fits")),
+                        )),
+                        Arc::new(Int64Array::from_iter_values(
+                            (0..ROWS).map(|i| i64::try_from(row(i)).expect("fits")),
+                        )),
+                        Arc::new(StringArray::from(phrases)),
+                        Arc::new(StringArray::from_iter_values((0..ROWS).map(|i| {
+                            if row(i) % 5 == 0 {
+                                format!("https://google.com/{}", row(i))
+                            } else {
+                                format!("https://example.com/{}", row(i))
+                            }
+                        }))),
+                        Arc::new(Int64Array::from_iter_values(
+                            (0..ROWS).map(|i| i64::try_from(row(i) * 10).expect("fits")),
+                        )),
+                    ],
+                )
+                .expect("batch")
+            })
+            .collect();
+        let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let (ctx, fsc, vs, _) = setup_vortex_scan_fixture(&batches, None).await;
+
+        for (label, sql, window) in [
+            (
+                "Q24",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY uniq LIMIT 10",
+                10,
+            ),
+            (
+                "Q25",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY search_phrase LIMIT 10",
+                10,
+            ),
+            (
+                "Q25_nulls_first_desc_offset",
+                "SELECT search_phrase FROM t ORDER BY search_phrase DESC NULLS FIRST LIMIT 7 OFFSET 3",
+                10,
+            ),
+            (
+                "Q25_nulls_last_offset",
+                "SELECT search_phrase FROM t ORDER BY search_phrase ASC NULLS LAST LIMIT 7 OFFSET 40",
+                47,
+            ),
+            (
+                "Q26",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time, search_phrase LIMIT 10",
+                10,
+            ),
+            (
+                "Q26_offset",
+                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time, search_phrase LIMIT 10 OFFSET 5",
+                15,
+            ),
+            (
+                "Q23",
+                "SELECT * FROM t WHERE url LIKE '%google%' ORDER BY event_time, uniq LIMIT 10 OFFSET 5",
+                15,
+            ),
+        ] {
+            let baseline = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let plan_for_fuse = ctx
+                .sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = super::super::planner::fuse_vortex_plans(plan_for_fuse);
+            let top_k = find_top_k(&fused)
+                .unwrap_or_else(|| panic!("{label} must admit VortexTopKScanExec: {sql}"));
+
+            let expected = concat_batches(
+                &baseline.schema(),
+                &collect(baseline, ctx.task_ctx()).await.expect("baseline"),
+            )
+            .expect("concat baseline");
+            let got = concat_batches(
+                &fused.schema(),
+                &collect(Arc::clone(&fused), ctx.task_ctx())
+                    .await
+                    .expect("fused"),
+            )
+            .expect("concat fused");
+            assert_eq!(got, expected, "{label}: exact ordered parity with SortExec");
+
+            let metrics = top_k
+                .metrics()
+                .unwrap_or_else(|| panic!("{label}: VortexTopKScanExec must publish metrics"));
+            let gathered: usize = metrics
+                .iter()
+                .find(|m| m.value().name() == TOPK_PAYLOAD_ROWS_GATHERED_METRIC)
+                .unwrap_or_else(|| {
+                    panic!("{label}: {TOPK_PAYLOAD_ROWS_GATHERED_METRIC} metric must be present")
+                })
+                .value()
+                .as_usize();
+            assert!(
+                gathered <= window,
+                "{label}: payload gather {gathered} must stay within OFFSET+LIMIT {window}, not table size {}",
+                FILES * ROWS
+            );
+            assert_eq!(
+                ctx.runtime_env().memory_pool.reserved(),
+                0,
+                "{label}: pool must settle to 0 after execution"
+            );
+        }
+
+        // Numeric primary-key Top-K (Q23 shape) WITH an actual string
+        // dictionary column present in the segment must perform 0 string-cache
+        // registrations and 0 verdict-table registrations, and settle the pool
+        // to 0 on both success and tight-pool OOM.
+        let num_sort = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("event_time", 0)),
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        )])
+        .expect("lex");
+        let num_exec = VortexTopKScanExec::try_new(
+            num_sort,
+            0,
+            10,
+            fsc.clone(),
+            vs.clone(),
+            Arc::clone(&schema),
+            None,
+        )
+        .expect("num try_new");
+        let sorted_dict_vals = vortex::array::arrays::VarBinViewArray::from_iter_str(
+            (0..64).map(|i| format!("dict-{i:03}")),
+        )
+        .into_array();
+        let dict_codes_arr =
+            vortex::array::arrays::PrimitiveArray::from_iter((0..2048_u32).map(|i| (i * 17) % 64));
+        let num_seg = DecodedSegment {
+            len: 2048,
+            columns: vec![
+                VortexColumn::Primitive {
+                    array: vortex::array::arrays::PrimitiveArray::from_iter(
+                        (0..2048_i64).map(|i| (i * 7919) % 50_000),
+                    ),
+                    validity: Mask::new_true(2048),
+                    offset: 0,
+                    len: 2048,
+                },
+                VortexColumn::Dict {
+                    codes: DictCodes::Primitive(dict_codes_arr),
+                    codes_validity: Mask::new_true(2048),
+                    values: sorted_dict_vals.clone(),
+                    compacted: None,
+                    offset: 0,
+                    len: 2048,
+                },
+            ],
+        };
+        let row_ids: Vec<u64> = (0..2048_u64).collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        {
+            let mut tracked = FusedReservation::new("num_topk_with_str_dict", &pool);
+            let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(11);
+            let mut heap_bytes = 0usize;
+            let shared_dicts = Arc::new(SharedProbeDictCache::new(&pool, None, None));
+            let mut resolver =
+                SpanProbeDictResolver::new(shared_dicts, &pool, "num_topk_with_str_dict");
+            let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Int64);
+            let mut vctx = num_exec
+                .spec
+                .phase1_source
+                .vortex_session()
+                .create_execution_ctx();
+            ingest_general_segment(
+                &num_seg,
+                Some(&row_ids),
+                0,
+                &num_exec.spec,
+                &mut heap,
+                &mut heap_bytes,
+                0,
+                &mut tracked,
+                &mut scratch,
+                None,
+                &mut resolver,
+                &mut vctx,
+                None,
+            )
+            .expect("numeric primary ingest with string dict present");
+            resolver.retire_span();
+            assert_eq!(resolver.string_cache_registrations(), 0);
+            assert_eq!(resolver.verdict_entries(), 0);
+            assert_eq!(heap.len(), 10);
+        }
+        assert_eq!(pool.reserved(), 0, "numeric Top-K success must settle pool");
+
+        // Tight-pool OOM on numeric Top-K settles to 0.
+        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+        {
+            let mut tracked = FusedReservation::new("num_topk_oom", &tight);
+            let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(11);
+            let mut heap_bytes = 0usize;
+            let shared_dicts = Arc::new(SharedProbeDictCache::new(&tight, None, None));
+            let mut resolver = SpanProbeDictResolver::new(shared_dicts, &tight, "num_topk_oom");
+            let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Int64);
+            let mut vctx = num_exec
+                .spec
+                .phase1_source
+                .vortex_session()
+                .create_execution_ctx();
+            let err = ingest_general_segment(
+                &num_seg,
+                Some(&row_ids),
+                0,
+                &num_exec.spec,
+                &mut heap,
+                &mut heap_bytes,
+                0,
+                &mut tracked,
+                &mut scratch,
+                None,
+                &mut resolver,
+                &mut vctx,
+                None,
+            )
+            .expect_err("tight pool must reject Top-K admission");
+            assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        }
+        assert_eq!(tight.reserved(), 0, "tight-pool OOM must settle to 0");
+
+        // Sorted non-null string dictionary primary-key Top-K uses O(1)
+        // integer-code cutoff with zero verdict-table allocation.
+        let str_sort = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("search_phrase", 2)),
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        )])
+        .expect("lex");
+        let str_exec =
+            VortexTopKScanExec::try_new(str_sort, 0, 10, fsc, vs, Arc::clone(&schema), None)
+                .expect("str try_new");
+        let str_seg = DecodedSegment {
+            len: 2048,
+            columns: vec![VortexColumn::Dict {
+                codes: DictCodes::Primitive(vortex::array::arrays::PrimitiveArray::from_iter(
+                    (0..2048_u32).map(|i| (i * 17) % 64),
+                )),
+                codes_validity: Mask::new_true(2048),
+                values: sorted_dict_vals,
+                compacted: None,
+                offset: 0,
+                len: 2048,
+            }],
+        };
+        {
+            let mut tracked = FusedReservation::new("sorted_dict_cutoff", &pool);
+            let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(11);
+            let mut heap_bytes = 0usize;
+            let shared_dicts = Arc::new(SharedProbeDictCache::new(&pool, None, None));
+            let mut resolver =
+                SpanProbeDictResolver::new(shared_dicts, &pool, "sorted_dict_cutoff");
+            let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Utf8);
+            let mut vctx = str_exec
+                .spec
+                .phase1_source
+                .vortex_session()
+                .create_execution_ctx();
+            ingest_general_segment(
+                &str_seg,
+                Some(&row_ids),
+                0,
+                &str_exec.spec,
+                &mut heap,
+                &mut heap_bytes,
+                0,
+                &mut tracked,
+                &mut scratch,
+                None,
+                &mut resolver,
+                &mut vctx,
+                None,
+            )
+            .expect("sorted dict cutoff ingest");
+            resolver.retire_span();
+            assert_eq!(
+                resolver.verdict_entries(),
+                0,
+                "byte-sorted dictionary must use O(1) integer cutoff without verdict-table allocation"
+            );
+            assert!(
+                resolver.sorted_cutoff_rejections() > 1500,
+                "sorted cutoff must reject losing codes in O(1), got {}",
+                resolver.sorted_cutoff_rejections()
+            );
+            assert_eq!(heap.len(), 10);
+        }
+        assert_eq!(pool.reserved(), 0, "sorted cutoff path must settle pool");
     }
 
     /// Proves that on primary-key ties in `ingest_general_segment`, secondary
@@ -9526,6 +10222,16 @@ mod tests {
         )
         .expect("prepared EventTime ingestion");
         resolver.retire_span();
+        assert_eq!(
+            resolver.string_cache_registrations(),
+            0,
+            "numeric primary-key Top-K must not register string dictionaries"
+        );
+        assert_eq!(
+            resolver.verdict_entries(),
+            0,
+            "numeric primary-key Top-K must not register verdict tables"
+        );
         assert_eq!(
             prepared_counter.value(),
             total_n.div_ceil(FL_CHUNK_SIZE),

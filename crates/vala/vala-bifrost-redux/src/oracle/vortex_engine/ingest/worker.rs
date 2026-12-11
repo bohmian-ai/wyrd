@@ -10,11 +10,16 @@ use crate::oracle::memory::{flat_tag_table_next_growth_peak, vec_growth_bytes_fo
 use super::super::agg_state::{
     AccSlot, AggKind, PreResolvedDictAgg, ResolvedSegment, RowSelection, ScatterSpec,
 };
-use super::super::german_str::{BorrowedDict, StrArena, StrStore, mix_u64, mix_u128, table_hash};
+use super::super::german_str::{
+    BorrowedDict, HashedGermanStr, StrArena, StrStore, mix_u64, mix_u128, table_hash,
+};
 use super::super::key_layout::GroupKey;
 use super::super::memory::TrackedReservation;
 use super::super::partitions::{FlushedPart, NUM_PARTITIONS, PartitionScatter, SCATTER_BLOCK_CAP};
 use super::super::vector::WorkerScratch;
+use super::composite::{
+    CompositeIngestStats, CompositeLayout, CompositeProbe, CompositeRows, FixedIngestPlan,
+};
 use super::dictionary::RedecodeCtx;
 use super::{INGEST_L2_MAX_ENTRIES, SegmentWorkBufs};
 
@@ -768,10 +773,31 @@ impl<K: GroupKey> WorkerKeyState<K> {
             return;
         }
 
-        // 3. Scattered mode: stack-staged count-only RLE or hoisted SoA column scatter.
-        let tail_khs = &keys_and_hashes[start_pos..];
+        self.scatter_tail(
+            &keys_and_hashes[start_pos..],
+            start_pos,
+            selection,
+            resolved,
+            (scratch.local_dicts, scratch.arena),
+            work,
+        );
+    }
+
+    /// Scatters rows `start_pos..` (rows not consumed by L2) into the radix
+    /// partition buffers: stack-staged count-only RLE or hoisted SoA column scatter.
+    ///
+    /// `tail_khs` holds the keys of exactly the unconsumed rows `start_pos..`.
+    pub(crate) fn scatter_tail(
+        &mut self,
+        tail_khs: &[(K, u64)],
+        start_pos: usize,
+        selection: RowSelection<'_>,
+        resolved: ResolvedSegment<'_>,
+        (dicts, arena): (&[BorrowedDict], &StrArena),
+        work: &mut SegmentWorkBufs,
+    ) {
         if resolved.cols.is_empty() {
-            let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+            let store = StrStore::single(dicts, arena.as_slice());
             let mut stage = IngestRleSwwcStage::<K>::new();
             for &(key, hash) in tail_khs {
                 stage.push(key, hash, &store, self);
@@ -1590,5 +1616,247 @@ impl WorkerKeyState<u128> {
         }
         stage.flush(self);
         hashes
+    }
+}
+
+impl WorkerKeyState<HashedGermanStr> {
+    /// Ingests one dense composite segment directly from resolved fixed words
+    /// and dictionary handles.
+    ///
+    /// Each row is probed once against the L2 table by `(hash, exact
+    /// cross-dictionary equality)`; adjacent identical rows reuse the previous
+    /// hash and slot. An owned arena record is allocated only when a probe
+    /// misses and inserts a new group. Supported aggregate states (`Empty`,
+    /// `CountStar`, `FixedOps`) are updated directly inside the single-probe
+    /// loop without staging slot indices; unsupported layouts (`MinBytes` /
+    /// `MaxBytes`) retain the exact columnar fallback. When the L2 table
+    /// overflows (high-cardinality input), the remaining rows bypass L2 into the
+    /// radix scatter buffers carrying their hashes.
+    ///
+    /// `tail_khs` is reusable scratch for the scattered tail keys.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "composite ingest threads the resolved rows, layout, ingest plan, key words, aggregate view, scratch, and counters of one segment"
+    )]
+    pub(crate) fn ingest_composite_segment(
+        &mut self,
+        rows: &CompositeRows,
+        layout: CompositeLayout,
+        plan: &FixedIngestPlan,
+        fixed_keys: &[u128],
+        resolved: ResolvedSegment<'_>,
+        aggs: &[AggKind],
+        dicts: &[BorrowedDict],
+        arena: &mut StrArena,
+        work: &mut SegmentWorkBufs,
+        tail_khs: &mut Vec<(HashedGermanStr, u64)>,
+        stats: &mut CompositeIngestStats,
+    ) {
+        let n = rows.len();
+        stats.rows = stats.rows.saturating_add(n);
+        if n == 0 {
+            return;
+        }
+        let mut start_pos = 0usize;
+        if !self.scattered_mode {
+            let mut overflowed = false;
+            let mut prev_slot = 0usize;
+            match plan {
+                FixedIngestPlan::Empty => {
+                    for r in 0..n {
+                        if !rows.same_as_prev(fixed_keys, r) {
+                            let probe = rows.probe_at(fixed_keys, r);
+                            stats.hashes = stats.hashes.saturating_add(1);
+                            stats.probes = stats.probes.saturating_add(1);
+                            prev_slot = self.l2_probe_composite(
+                                rows, layout, probe, r, aggs, dicts, arena, stats,
+                            );
+                        }
+                        let _ = prev_slot;
+                        start_pos = r + 1;
+                        if self.l2_keys.len() >= self.l2_max_entries {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+                }
+                FixedIngestPlan::CountStar => {
+                    for r in 0..n {
+                        let slot = if rows.same_as_prev(fixed_keys, r) {
+                            prev_slot
+                        } else {
+                            let probe = rows.probe_at(fixed_keys, r);
+                            stats.hashes = stats.hashes.saturating_add(1);
+                            stats.probes = stats.probes.saturating_add(1);
+                            let slot = self.l2_probe_composite(
+                                rows, layout, probe, r, aggs, dicts, arena, stats,
+                            );
+                            prev_slot = slot;
+                            slot
+                        };
+                        self.l2_accs[slot].lo = self.l2_accs[slot].lo.wrapping_add(1);
+                        start_pos = r + 1;
+                        if self.l2_keys.len() >= self.l2_max_entries {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+                }
+                FixedIngestPlan::FixedOps(ops) => {
+                    let num_aggs = self.num_aggs;
+                    for r in 0..n {
+                        let slot = if rows.same_as_prev(fixed_keys, r) {
+                            prev_slot
+                        } else {
+                            let probe = rows.probe_at(fixed_keys, r);
+                            stats.hashes = stats.hashes.saturating_add(1);
+                            stats.probes = stats.probes.saturating_add(1);
+                            let slot = self.l2_probe_composite(
+                                rows, layout, probe, r, aggs, dicts, arena, stats,
+                            );
+                            prev_slot = slot;
+                            slot
+                        };
+                        let base = slot * num_aggs;
+                        let group_accs = &mut self.l2_accs[base..base + num_aggs];
+                        for &op in ops {
+                            op.update_row(group_accs, resolved, r);
+                        }
+                        start_pos = r + 1;
+                        if self.l2_keys.len() >= self.l2_max_entries {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+                }
+                FixedIngestPlan::Generic => {
+                    work.l2_slot_indices.clear();
+                    work.l2_slot_indices.reserve(n);
+                    for r in 0..n {
+                        let slot = if rows.same_as_prev(fixed_keys, r) {
+                            prev_slot
+                        } else {
+                            let probe = rows.probe_at(fixed_keys, r);
+                            stats.hashes = stats.hashes.saturating_add(1);
+                            stats.probes = stats.probes.saturating_add(1);
+                            let slot = self.l2_probe_composite(
+                                rows, layout, probe, r, aggs, dicts, arena, stats,
+                            );
+                            prev_slot = slot;
+                            slot
+                        };
+                        work.l2_slot_indices
+                            .push(u32::try_from(slot).expect("L2 slot fits in u32"));
+                        start_pos = r + 1;
+                        if self.l2_keys.len() >= self.l2_max_entries {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+                    let store = StrStore::single(dicts, arena.as_slice());
+                    AccSlot::update_l2_from_resolved(
+                        &mut self.l2_accs,
+                        aggs,
+                        resolved,
+                        &work.l2_slot_indices,
+                        RowSelection::Dense.prefix_slice(start_pos),
+                        &store,
+                    );
+                }
+            }
+            if overflowed {
+                self.enter_scatter_mode();
+            }
+            if start_pos >= n {
+                return;
+            }
+        }
+        rows.materialize_tail(layout, fixed_keys, start_pos, arena, stats, tail_khs);
+        self.scatter_tail(
+            tail_khs,
+            start_pos,
+            RowSelection::Dense,
+            resolved,
+            (dicts, arena),
+            work,
+        );
+    }
+
+    /// Probes the L2 table for composite row `r` and returns its slot, building
+    /// the owned arena record only when the probe misses.
+    #[inline]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one probe threads rows, layout, identity, row index, aggregates, scratch, and counters"
+    )]
+    fn l2_probe_composite(
+        &mut self,
+        rows: &CompositeRows,
+        layout: CompositeLayout,
+        probe: CompositeProbe,
+        r: usize,
+        aggs: &[AggKind],
+        dicts: &[BorrowedDict],
+        arena: &mut StrArena,
+        stats: &mut CompositeIngestStats,
+    ) -> usize {
+        let hash = probe.hash();
+        let th = table_hash(hash);
+        let next_idx = u32::try_from(self.l2_keys.len()).expect("L2 keys fit in u32");
+        let (idx, inserted) = {
+            let store = StrStore::single(dicts, arena.as_slice());
+            let keys_ref: &[HashedGermanStr] = &self.l2_keys;
+            let hashes_ref: &[u64] = &self.l2_hashes;
+            let (&mut idx, inserted) = self.l2_table.get_or_insert_with(
+                th,
+                |&slot| {
+                    let s = slot as usize;
+                    hashes_ref[s] == hash
+                        && rows.eq_stored(layout, probe, r, keys_ref[s].str, &store)
+                },
+                |&slot| table_hash(hashes_ref[slot as usize]),
+                || next_idx,
+            );
+            (idx, inserted)
+        };
+        if inserted {
+            let key = rows.materialize(layout, probe, r, arena);
+            stats.arena_records = stats.arena_records.saturating_add(1);
+            self.l2_keys.push(key);
+            self.l2_hashes.push(hash);
+            if self.num_aggs > 0
+                && self.l2_accs.len().saturating_add(self.num_aggs) > self.l2_accs.capacity()
+            {
+                self.l2_accs.reserve(self.num_aggs);
+            }
+            for kind in aggs {
+                self.l2_accs.push(AccSlot::init(kind));
+            }
+        }
+        idx as usize
+    }
+}
+
+#[cfg(test)]
+impl<K: GroupKey> WorkerKeyState<K> {
+    /// Returns the L2-resident distinct keys and their flat row-major accumulators.
+    pub(crate) fn l2_keys_and_accs(&self) -> (&[K], &[AccSlot]) {
+        (&self.l2_keys, &self.l2_accs)
+    }
+
+    /// Returns the total rows retained in raw scatter buffers and flushed parts
+    /// are not counted; only raw (unaggregated) scattered keys are returned.
+    pub(crate) fn scattered_key_count(&self) -> usize {
+        let done: usize = self
+            .completed_scatter_parts
+            .iter()
+            .flat_map(|v| v.iter())
+            .map(|p| p.keys.len())
+            .sum();
+        done + self
+            .scatter_parts
+            .iter()
+            .map(|p| p.keys.len())
+            .sum::<usize>()
     }
 }

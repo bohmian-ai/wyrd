@@ -321,15 +321,18 @@ impl RegionDepot {
         if min_bytes == 0 {
             return Vec::new();
         }
-        if let Some(class) = Self::take_class_of(min_bytes)
-            && let Ok(mut state) = self.state.lock()
-            && let Some((_, mut buf)) = state.buckets[class].pop_back()
-        {
-            buf.clear();
-            self.parked_bytes
-                .fetch_sub(buf.capacity(), AtomicOrdering::Relaxed);
-            self.takes.fetch_add(1, AtomicOrdering::Relaxed);
-            return buf;
+        if let Some(class) = Self::take_class_of(min_bytes) {
+            #[cfg(test)]
+            reservation_counters::note_lock_acquire();
+            if let Ok(mut state) = self.state.lock()
+                && let Some((_, mut buf)) = state.buckets[class].pop_back()
+            {
+                buf.clear();
+                self.parked_bytes
+                    .fetch_sub(buf.capacity(), AtomicOrdering::Relaxed);
+                self.takes.fetch_add(1, AtomicOrdering::Relaxed);
+                return buf;
+            }
         }
         let cap = Self::region_bytes(min_bytes);
         self.allocs.fetch_add(1, AtomicOrdering::Relaxed);
@@ -352,6 +355,8 @@ impl RegionDepot {
         buf.clear();
         let mut evicted_bytes = Vec::new();
         let mut evicted_typed = Vec::new();
+        #[cfg(test)]
+        reservation_counters::note_lock_acquire();
         if let Ok(mut state) = self.state.lock() {
             self.evict_to_fit_locked(&mut state, cap, &mut evicted_bytes, &mut evicted_typed);
             state.clock = state.clock.wrapping_add(1);
@@ -383,6 +388,8 @@ impl RegionDepot {
         }
         if let Some(class) = Self::take_class_of(min_bytes) {
             let key = (TypeId::of::<T>(), class);
+            #[cfg(test)]
+            reservation_counters::note_lock_acquire();
             let popped = self.state.lock().ok().and_then(|mut state| {
                 let entry = state.typed_buckets.get_mut(&key)?.pop_back()?;
                 if state
@@ -461,6 +468,8 @@ impl RegionDepot {
         };
         let mut evicted_bytes = Vec::new();
         let mut evicted_typed = Vec::new();
+        #[cfg(test)]
+        reservation_counters::note_lock_acquire();
         if let Ok(mut state) = self.state.lock() {
             self.evict_to_fit_locked(
                 &mut state,
@@ -525,6 +534,8 @@ impl RegionDepot {
             }
             let mut evicted_bytes = Vec::new();
             let mut evicted_typed = Vec::new();
+            #[cfg(test)]
+            reservation_counters::note_lock_acquire();
             if let Ok(mut state) = self.state.lock() {
                 self.evict_to_fit_locked(
                     &mut state,
@@ -575,6 +586,8 @@ impl RegionDepot {
         let type_id = TypeId::of::<T>();
         let mut evicted_bytes = Vec::new();
         let mut evicted_typed = Vec::new();
+        #[cfg(test)]
+        reservation_counters::note_lock_acquire();
         if let Ok(mut state) = self.state.lock() {
             self.evict_to_fit_locked(
                 &mut state,
@@ -952,6 +965,163 @@ pub(crate) async fn abort_and_drain_join_set<T: 'static>(join_set: &mut JoinSet<
     while join_set.join_next().await.is_some() {}
 }
 
+/// Test-only per-thread and cross-thread counters for [`TrackedReservation`]
+/// pool traffic.
+///
+/// Compiled only under `cfg(test)`, so production reservations carry no
+/// counter fields, branches, or atomics.
+#[cfg(test)]
+mod reservation_counters {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Pool-traffic and mutex-acquisition totals observed through
+    /// [`TrackedReservation`], [`IngestReservationPool`], and [`RegionDepot`].
+    ///
+    /// [`TrackedReservation`]: super::TrackedReservation
+    /// [`IngestReservationPool`]: super::IngestReservationPool
+    /// [`RegionDepot`]: super::RegionDepot
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct ReservationCounts {
+        /// Calls to any [`TrackedReservation`] growth/shrink entry point,
+        /// including attempts that resolve to a no-op without calling the pool.
+        pub(crate) reservation_attempts: usize,
+        /// Calls that reached the underlying DataFusion `MemoryReservation`
+        /// (`try_grow` or `shrink`).
+        pub(crate) pool_growth_calls: usize,
+        /// Actual `std::sync::Mutex::lock()` acquisitions on
+        /// [`IngestReservationPool`] and [`RegionDepot`].
+        pub(crate) reservation_lock_acquires: usize,
+    }
+
+    thread_local! {
+        /// Running totals for the current thread.
+        static COUNTS: Cell<ReservationCounts> = const {
+            Cell::new(ReservationCounts {
+                reservation_attempts: 0,
+                pool_growth_calls: 0,
+                reservation_lock_acquires: 0,
+            })
+        };
+    }
+
+    /// Whether a [`ReservationScope`] is actively observing cross-thread
+    /// reservation traffic.
+    static SCOPE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    /// Cross-thread reservation attempts accumulated inside [`ReservationScope`].
+    static SCOPE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    /// Cross-thread pool growth/shrink calls accumulated inside [`ReservationScope`].
+    static SCOPE_POOL_CALLS: AtomicUsize = AtomicUsize::new(0);
+    /// Cross-thread mutex lock acquisitions accumulated inside [`ReservationScope`].
+    static SCOPE_LOCKS: AtomicUsize = AtomicUsize::new(0);
+    /// Serializes [`ReservationScope`] owners so concurrent async tests never
+    /// interleave cross-thread counts.
+    static SCOPE_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Records one [`TrackedReservation`] entry-point call.
+    #[inline]
+    pub(super) fn note_attempt() {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v.reservation_attempts = v.reservation_attempts.saturating_add(1);
+            c.set(v);
+        });
+        if SCOPE_ACTIVE.load(Ordering::Relaxed) {
+            SCOPE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records one call that reached the underlying DataFusion
+    /// `MemoryReservation` (`try_grow` or `shrink`).
+    #[inline]
+    pub(super) fn note_pool_call() {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v.pool_growth_calls = v.pool_growth_calls.saturating_add(1);
+            c.set(v);
+        });
+        if SCOPE_ACTIVE.load(Ordering::Relaxed) {
+            SCOPE_POOL_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records one actual `Mutex::lock()` acquisition on
+    /// [`IngestReservationPool`] or [`RegionDepot`].
+    #[inline]
+    pub(super) fn note_lock_acquire() {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            v.reservation_lock_acquires = v.reservation_lock_acquires.saturating_add(1);
+            c.set(v);
+        });
+        if SCOPE_ACTIVE.load(Ordering::Relaxed) {
+            SCOPE_LOCKS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Runs `f` and returns `(result, delta)` with the reservation traffic
+    /// generated on this thread while `f` ran.
+    pub(crate) fn count_reservation_work<R>(f: impl FnOnce() -> R) -> (R, ReservationCounts) {
+        let before = COUNTS.with(Cell::get);
+        let result = f();
+        let after = COUNTS.with(Cell::get);
+        (
+            result,
+            ReservationCounts {
+                reservation_attempts: after.reservation_attempts - before.reservation_attempts,
+                pool_growth_calls: after.pool_growth_calls - before.pool_growth_calls,
+                reservation_lock_acquires: after.reservation_lock_acquires
+                    - before.reservation_lock_acquires,
+            },
+        )
+    }
+
+    /// Scoped cross-thread observer aggregating [`TrackedReservation`] traffic
+    /// across spawned worker threads.
+    ///
+    /// Serialized across tests via [`SCOPE_MUTEX`] and automatically disabled
+    /// on drop.
+    pub(crate) struct ReservationScope {
+        /// Exclusive guard preventing concurrent tests from overlapping scopes.
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ReservationScope {
+        /// Acquires exclusive ownership of the cross-thread observer, resets
+        /// counters to zero, and activates recording.
+        pub(crate) async fn enter() -> Self {
+            let lock = SCOPE_MUTEX.lock().await;
+            SCOPE_ATTEMPTS.store(0, Ordering::SeqCst);
+            SCOPE_POOL_CALLS.store(0, Ordering::SeqCst);
+            SCOPE_LOCKS.store(0, Ordering::SeqCst);
+            SCOPE_ACTIVE.store(true, Ordering::SeqCst);
+            Self { _lock: lock }
+        }
+
+        /// Returns the aggregated reservation counts observed across all
+        /// threads since this scope was entered.
+        #[must_use]
+        pub(crate) fn snapshot(&self) -> ReservationCounts {
+            ReservationCounts {
+                reservation_attempts: SCOPE_ATTEMPTS.load(Ordering::SeqCst),
+                pool_growth_calls: SCOPE_POOL_CALLS.load(Ordering::SeqCst),
+                reservation_lock_acquires: SCOPE_LOCKS.load(Ordering::SeqCst),
+            }
+        }
+    }
+
+    impl Drop for ReservationScope {
+        fn drop(&mut self) {
+            SCOPE_ACTIVE.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use self::reservation_counters::{
+    ReservationCounts, ReservationScope, count_reservation_work,
+};
+
 /// Query-owned DataFusion memory-pool reservation tracking scratch, hash-table,
 /// accumulator, and retained output bytes for one Oracle operator execution.
 ///
@@ -1003,12 +1173,18 @@ impl TrackedReservation {
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
     /// the query memory pool cannot admit the growth delta.
     pub(crate) fn sync(&mut self, current_bytes: usize) -> DataFusionResult<()> {
+        #[cfg(test)]
+        reservation_counters::note_attempt();
         if current_bytes > self.reserved {
             let delta = current_bytes - self.reserved;
+            #[cfg(test)]
+            reservation_counters::note_pool_call();
             self.reservation.try_grow(delta)?;
             self.reserved = current_bytes;
         } else if self.reserved - current_bytes >= MEMORY_SYNC_GRANULARITY {
             let delta = self.reserved - current_bytes;
+            #[cfg(test)]
+            reservation_counters::note_pool_call();
             self.reservation.shrink(delta);
             self.reserved = current_bytes;
         }
@@ -1023,10 +1199,16 @@ impl TrackedReservation {
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
     /// the query memory pool cannot admit `current_bytes`.
     pub(crate) fn sync_exact(&mut self, current_bytes: usize) -> DataFusionResult<()> {
+        #[cfg(test)]
+        reservation_counters::note_attempt();
         if current_bytes > self.reserved {
+            #[cfg(test)]
+            reservation_counters::note_pool_call();
             self.reservation.try_grow(current_bytes - self.reserved)?;
             self.reserved = current_bytes;
         } else if current_bytes < self.reserved {
+            #[cfg(test)]
+            reservation_counters::note_pool_call();
             self.reservation.shrink(self.reserved - current_bytes);
             self.reserved = current_bytes;
         }
@@ -1041,7 +1223,11 @@ impl TrackedReservation {
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
     /// the query memory pool cannot admit the growth delta.
     pub(crate) fn try_grow_to(&mut self, needed_bytes: usize) -> DataFusionResult<()> {
+        #[cfg(test)]
+        reservation_counters::note_attempt();
         if needed_bytes > self.reserved {
+            #[cfg(test)]
+            reservation_counters::note_pool_call();
             self.reservation.try_grow(needed_bytes - self.reserved)?;
             self.reserved = needed_bytes;
         }
@@ -1063,8 +1249,12 @@ impl TrackedReservation {
     /// Shrinks up to `bytes` from this reservation, returning the actual number
     /// of bytes shrunk.
     pub(crate) fn shrink_up_to(&mut self, bytes: usize) -> usize {
+        #[cfg(test)]
+        reservation_counters::note_attempt();
         let delta = self.reserved.min(bytes);
         if delta > 0 {
+            #[cfg(test)]
+            reservation_counters::note_pool_call();
             self.reservation.shrink(delta);
             self.reserved -= delta;
         }
@@ -1098,6 +1288,8 @@ impl IngestReservationPool {
         if bytes == 0 {
             return;
         }
+        #[cfg(test)]
+        reservation_counters::note_lock_acquire();
         if let Ok(mut guard) = self.reservations.lock() {
             for res in guard.iter_mut() {
                 if bytes == 0 {
@@ -1111,6 +1303,8 @@ impl IngestReservationPool {
     /// Shrinks excess reserved bytes down to `target_bytes` while keeping at
     /// least `target_bytes` continuously charged with zero release/reacquire gap.
     pub(crate) fn shrink_to(&self, target_bytes: usize) {
+        #[cfg(test)]
+        reservation_counters::note_lock_acquire();
         if let Ok(mut guard) = self.reservations.lock() {
             let total: usize = guard.iter().map(TrackedReservation::reserved_bytes).sum();
             let mut excess = total.saturating_sub(target_bytes);
@@ -1129,6 +1323,8 @@ impl IngestReservationPool {
         if res.reserved_bytes() == 0 {
             return;
         }
+        #[cfg(test)]
+        reservation_counters::note_lock_acquire();
         if let Ok(mut guard) = self.reservations.lock() {
             guard.push(res);
         }

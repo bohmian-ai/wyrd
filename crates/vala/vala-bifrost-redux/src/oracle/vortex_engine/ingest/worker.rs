@@ -400,6 +400,44 @@ impl<K: GroupKey> WorkerKeyState<K> {
         (res.size() > 0).then(|| TrackedReservation::from_reservation(res))
     }
 
+    /// Pre-admits scratch-vector capacity growth (including old + new buffer
+    /// coexistence overlap during reallocation) against [`Self::scatter_res`]
+    /// BEFORE allocating `vec`, then releases the old-buffer overlap once
+    /// reallocation completes so steady-state reservation tracks exact capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving the new
+    /// buffer capacity exceeds the query memory pool; `vec` is left unchanged.
+    #[inline]
+    pub(crate) fn try_reserve_scratch_vec<T>(
+        &mut self,
+        vec: &mut Vec<T>,
+        needed: usize,
+    ) -> DataFusionResult<()> {
+        if vec.capacity() >= needed {
+            vec.clear();
+            return Ok(());
+        }
+        let cur_bytes = vec.capacity().saturating_mul(size_of::<T>());
+        let target_cap = needed.max(vec.capacity().saturating_mul(2));
+        let new_bytes = target_cap.saturating_mul(size_of::<T>());
+        if let Some(res) = self.scatter_res.as_mut() {
+            res.try_grow(new_bytes)?;
+        }
+        vec.clear();
+        vec.reserve_exact(target_cap);
+        if let Some(res) = self.scatter_res.as_mut()
+            && cur_bytes > 0
+        {
+            let release = cur_bytes.min(res.size());
+            if release > 0 {
+                res.shrink(release);
+            }
+        }
+        Ok(())
+    }
+
     /// Takes and propagates any deferred `ResourcesExhausted` error recorded
     /// during [`Self::roll_scatter_block`].
     ///
@@ -420,6 +458,31 @@ impl<K: GroupKey> WorkerKeyState<K> {
     #[inline]
     pub(crate) fn is_scattered(&self) -> bool {
         self.scattered_mode
+    }
+
+    /// Returns the maximum number of aggregate payload columns across all
+    /// active and completed scatter blocks (always `0` for count-only scatter).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn max_scatter_payload_cols(&self) -> usize {
+        self.scatter_parts
+            .iter()
+            .chain(self.completed_scatter_parts.iter().flatten())
+            .map(|sp| sp.cols.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns total scattered key entries across all active and completed
+    /// scatter blocks.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn total_scattered_entries(&self) -> usize {
+        self.scatter_parts
+            .iter()
+            .chain(self.completed_scatter_parts.iter().flatten())
+            .map(|sp| sp.keys.len())
+            .sum()
     }
 
     /// Appends pre-partitioned [`FlushedPart`] chunks (e.g. flushed from a

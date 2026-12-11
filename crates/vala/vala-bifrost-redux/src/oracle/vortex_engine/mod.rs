@@ -71,13 +71,13 @@ use self::german_str::{
     BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrOutputDecoder, StrStore,
 };
 use self::having::HavingPredicate;
-use self::ingest::{EmptyStrKeyState, SegmentScratchBufs, WorkerKeyState, WorkerState};
-use self::key_layout::{GroupKey, KeyLayout};
+use self::ingest::{FixedPlusStrLane, SegmentScratchBufs, WorkerKeyState, WorkerState};
+use self::key_layout::{CompactFixed64StrKey, GroupKey, KeyLayout};
 use self::memory::{IngestReservationPool, TrackedReservation};
 use self::merge::{MergeRunRequest, aggregate_output_partition};
 use self::morsel::{MorselScheduler, file_scanned_bytes};
 use self::partitions::{
-    EmptyStrPartitions, IngestOutput, IngestPartitions, NUM_PARTITIONS, PartitionInput,
+    FixedPlusStrPartitions, IngestOutput, IngestPartitions, NUM_PARTITIONS, PartitionInput,
     PartitionSlot,
 };
 use self::top_k::TopKSpec;
@@ -854,58 +854,61 @@ fn assemble_ingest_partitions(
             }),
         },
         KeyLayout::FixedPlusStr(schema) => {
-            let mut main_parts: [PartitionInput<(u128, german_str::HashedGermanStr)>;
-                NUM_PARTITIONS] = std::array::from_fn(|_| PartitionInput::default());
-            let narrow_empty = schema.fixed_schema.total_bits <= 64;
-            if narrow_empty {
+            if schema.is_narrow_fixed() {
+                let mut main_parts: [PartitionInput<CompactFixed64StrKey>; NUM_PARTITIONS] =
+                    std::array::from_fn(|_| PartitionInput::default());
                 let mut empty_parts: [PartitionInput<u64>; NUM_PARTITIONS] =
                     std::array::from_fn(|_| PartitionInput::default());
                 for (w_idx, st) in worker_states.into_iter().enumerate() {
                     if let WorkerState::FixedPlusStr(fps) = st {
                         let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-                        finish_into_parts(fps.main, w16, aggs, store, &mut main_parts);
-                        match fps.empty_str {
-                            EmptyStrKeyState::U64(Some(s)) => {
-                                finish_into_parts(*s, w16, aggs, store, &mut empty_parts);
+                        match fps.lane {
+                            FixedPlusStrLane::U64 { main, empty_str } => {
+                                finish_into_parts(main, w16, aggs, store, &mut main_parts);
+                                if let Some(s) = empty_str {
+                                    finish_into_parts(*s, w16, aggs, store, &mut empty_parts);
+                                }
                             }
-                            EmptyStrKeyState::U64(None) => {}
-                            EmptyStrKeyState::U128(_) => {
-                                unreachable!("narrow FixedPlusStr always uses U64 empty_str")
+                            FixedPlusStrLane::U128 { .. } => {
+                                unreachable!("narrow FixedPlusStr always uses U64 lane")
                             }
                         }
                     }
                 }
                 IngestPartitions::FixedPlusStr {
                     schema: schema.clone(),
-                    main: main_parts.map(|p| Mutex::new(Some(p))),
-                    empty_str: EmptyStrPartitions::U64(Box::new(
-                        empty_parts.map(|p| Mutex::new(Some(p))),
-                    )),
+                    lanes: FixedPlusStrPartitions::U64 {
+                        main: Box::new(main_parts.map(|p| Mutex::new(Some(p)))),
+                        empty_str: Box::new(empty_parts.map(|p| Mutex::new(Some(p)))),
+                    },
                 }
             } else {
+                let mut main_parts: [PartitionInput<(u128, german_str::HashedGermanStr)>;
+                    NUM_PARTITIONS] = std::array::from_fn(|_| PartitionInput::default());
                 let mut empty_parts: [PartitionInput<u128>; NUM_PARTITIONS] =
                     std::array::from_fn(|_| PartitionInput::default());
                 for (w_idx, st) in worker_states.into_iter().enumerate() {
                     if let WorkerState::FixedPlusStr(fps) = st {
                         let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-                        finish_into_parts(fps.main, w16, aggs, store, &mut main_parts);
-                        match fps.empty_str {
-                            EmptyStrKeyState::U128(Some(s)) => {
-                                finish_into_parts(*s, w16, aggs, store, &mut empty_parts);
+                        match fps.lane {
+                            FixedPlusStrLane::U128 { main, empty_str } => {
+                                finish_into_parts(main, w16, aggs, store, &mut main_parts);
+                                if let Some(s) = empty_str {
+                                    finish_into_parts(*s, w16, aggs, store, &mut empty_parts);
+                                }
                             }
-                            EmptyStrKeyState::U128(None) => {}
-                            EmptyStrKeyState::U64(_) => {
-                                unreachable!("wide FixedPlusStr always uses U128 empty_str")
+                            FixedPlusStrLane::U64 { .. } => {
+                                unreachable!("wide FixedPlusStr always uses U128 lane")
                             }
                         }
                     }
                 }
                 IngestPartitions::FixedPlusStr {
                     schema: schema.clone(),
-                    main: main_parts.map(|p| Mutex::new(Some(p))),
-                    empty_str: EmptyStrPartitions::U128(Box::new(
-                        empty_parts.map(|p| Mutex::new(Some(p))),
-                    )),
+                    lanes: FixedPlusStrPartitions::U128 {
+                        main: Box::new(main_parts.map(|p| Mutex::new(Some(p)))),
+                        empty_str: Box::new(empty_parts.map(|p| Mutex::new(Some(p)))),
+                    },
                 }
             }
         }

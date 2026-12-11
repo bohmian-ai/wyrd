@@ -41,10 +41,12 @@
 
 use std::any::Any;
 use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt::{Debug, Display, Formatter};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arrow::array::{
     Array, ArrayRef, BinaryBuilder, BinaryViewBuilder, BooleanBuilder, Date32Builder,
@@ -115,7 +117,10 @@ use crate::oracle::vortex_engine::vector::{
     DecodedSegment, DictCodes, DictValuesCache, VortexColumn, peel_scan_batch, read_arrow_bytes,
     read_f64_col_row, read_i64_col_row, read_u64_col_row, resolve_u64_segment,
 };
-use crate::storage::file_cache::{GranuleStats, PreparedFileIndex, StatScalar};
+use crate::storage::file_cache::{
+    ChargedEntry, FlatDict, GranuleStats, PreparedFileIndex, RetainedFlatDict, StatScalar,
+    UncachedFlatDictReservation,
+};
 use crate::storage::{CachedDecodedVarBinView, DecodedOnPairCache};
 
 /// Maximum `skip + fetch` eligible for 2-phase late-materialization [`VortexTopKScanExec`].
@@ -327,6 +332,257 @@ impl OrderedCodeCutoff {
     }
 }
 
+/// Fixed power-of-two capacity for the process-wide immutable dictionary
+/// byte-sortedness metadata table. Allocated once at initialization with zero
+/// dynamic table growth on insert; each slot holds only a lightweight owner key
+/// (`[u8; 32]` digest or `Weak` owner handle) and a shared single-flight
+/// `OnceLock<bool>` — zero dictionary payload memory is retained.
+const IMMUTABLE_SORTEDNESS_CACHE_CAPACITY: usize = 4096;
+
+/// Process-wide test counter of actual adjacent-entry dictionary sortedness
+/// proofs executed across all queries and segments.
+#[cfg(test)]
+static SORTEDNESS_PROOF_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the cumulative count of adjacent-entry dictionary sortedness proofs
+/// executed in this process (used by work-budget tests to verify warm repeats
+/// and secondary string keys execute zero additional proofs).
+#[cfg(test)]
+fn global_sortedness_proof_runs() -> usize {
+    SORTEDNESS_PROOF_RUNS.load(AtomicOrdering::Relaxed)
+}
+
+/// Lookup key for [`ImmutableDictSortednessCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SortednessLookupKey {
+    /// Tenant-qualified 32-byte BLAKE3 digest from [`DecodedOnPairCache`].
+    CacheDigest([u8; 32]),
+    /// Address of a live [`ChargedEntry<FlatDict>`], validated against ABA
+    /// reuse via [`SortednessOwnerGuard::CachedFlatDict`].
+    CachedFlatDictPtr(usize),
+    /// Address of a live [`UncachedFlatDictReservation`], validated against
+    /// ABA reuse via [`SortednessOwnerGuard::UncachedFlatDict`].
+    UncachedFlatDictPtr(usize),
+    /// Address of a live [`CachedDecodedVarBinView`], validated against ABA
+    /// reuse via [`SortednessOwnerGuard::DecodedVarBinView`].
+    DecodedVarBinViewPtr(usize),
+}
+
+impl SortednessLookupKey {
+    /// Returns the fixed-table slot index in `0..IMMUTABLE_SORTEDNESS_CACHE_CAPACITY`.
+    #[inline]
+    fn slot_index(self) -> usize {
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        usize::try_from(hasher.finish()).unwrap_or(0) & (IMMUTABLE_SORTEDNESS_CACHE_CAPACITY - 1)
+    }
+}
+
+/// Weak liveness guard paired with a cached sortedness proof so pointer-keyed
+/// entries never suffer ABA aliasing and never pin dictionary payload memory.
+enum SortednessOwnerGuard {
+    /// Content/origin digest — self-authenticating without a weak handle.
+    Digest,
+    /// Weak handle to the cached [`FlatDict`] owner.
+    CachedFlatDict(Weak<ChargedEntry<FlatDict>>),
+    /// Weak handle to the uncached [`FlatDict`] reservation owner.
+    UncachedFlatDict(Weak<UncachedFlatDictReservation>),
+    /// Weak handle to the shared [`CachedDecodedVarBinView`] owner.
+    DecodedVarBinView(Weak<CachedDecodedVarBinView>),
+}
+
+impl SortednessOwnerGuard {
+    /// Returns `true` while the guarded immutable owner is still alive.
+    #[inline]
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Digest => true,
+            Self::CachedFlatDict(w) => w.strong_count() > 0,
+            Self::UncachedFlatDict(w) => w.strong_count() > 0,
+            Self::DecodedVarBinView(w) => w.strong_count() > 0,
+        }
+    }
+}
+
+/// Lightweight immutable dictionary owner handle carried by [`RetiringProbeDict`]
+/// without taking an additional strong reference to dictionary payload bytes.
+enum SortednessOwnerHandle {
+    /// Tenant-qualified 32-byte BLAKE3 digest from [`DecodedOnPairCache`].
+    CacheDigest([u8; 32]),
+    /// Weak handle and address of a [`ChargedEntry<FlatDict>`] kept alive by
+    /// [`RetiringProbeDict::values`].
+    CachedFlatDict {
+        /// Stable address of the `ChargedEntry<FlatDict>` allocation.
+        ptr: usize,
+        /// Weak liveness token preventing ABA aliasing.
+        weak: Weak<ChargedEntry<FlatDict>>,
+    },
+    /// Weak handle and address of an [`UncachedFlatDictReservation`] kept alive
+    /// by [`RetiringProbeDict::values`].
+    UncachedFlatDict {
+        /// Stable address of the `UncachedFlatDictReservation` allocation.
+        ptr: usize,
+        /// Weak liveness token preventing ABA aliasing.
+        weak: Weak<UncachedFlatDictReservation>,
+    },
+    /// Weak handle and address of a shared [`CachedDecodedVarBinView`] kept
+    /// alive by [`RetiringProbeDict::values`].
+    DecodedVarBinView {
+        /// Stable address of the `CachedDecodedVarBinView` allocation.
+        ptr: usize,
+        /// Weak liveness token preventing ABA aliasing.
+        weak: Weak<CachedDecodedVarBinView>,
+    },
+}
+
+impl SortednessOwnerHandle {
+    /// Returns the lookup key for this owner handle.
+    #[inline]
+    const fn lookup_key(&self) -> SortednessLookupKey {
+        match self {
+            Self::CacheDigest(digest) => SortednessLookupKey::CacheDigest(*digest),
+            Self::CachedFlatDict { ptr, .. } => SortednessLookupKey::CachedFlatDictPtr(*ptr),
+            Self::UncachedFlatDict { ptr, .. } => SortednessLookupKey::UncachedFlatDictPtr(*ptr),
+            Self::DecodedVarBinView { ptr, .. } => SortednessLookupKey::DecodedVarBinViewPtr(*ptr),
+        }
+    }
+
+    /// Clones a [`SortednessOwnerGuard`] for storage in a cache slot.
+    fn to_guard(&self) -> SortednessOwnerGuard {
+        match self {
+            Self::CacheDigest(_) => SortednessOwnerGuard::Digest,
+            Self::CachedFlatDict { weak, .. } => SortednessOwnerGuard::CachedFlatDict(weak.clone()),
+            Self::UncachedFlatDict { weak, .. } => {
+                SortednessOwnerGuard::UncachedFlatDict(weak.clone())
+            }
+            Self::DecodedVarBinView { weak, .. } => {
+                SortednessOwnerGuard::DecodedVarBinView(weak.clone())
+            }
+        }
+    }
+
+    /// Returns `true` when `guard` refers to the exact same live owner as `self`.
+    fn matches_guard(&self, guard: &SortednessOwnerGuard) -> bool {
+        match (self, guard) {
+            (Self::CacheDigest(_), SortednessOwnerGuard::Digest) => true,
+            (Self::CachedFlatDict { weak, .. }, SortednessOwnerGuard::CachedFlatDict(slot_w)) => {
+                weak.upgrade()
+                    .zip(slot_w.upgrade())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b))
+            }
+            (
+                Self::UncachedFlatDict { weak, .. },
+                SortednessOwnerGuard::UncachedFlatDict(slot_w),
+            ) => weak
+                .upgrade()
+                .zip(slot_w.upgrade())
+                .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b)),
+            (
+                Self::DecodedVarBinView { weak, .. },
+                SortednessOwnerGuard::DecodedVarBinView(slot_w),
+            ) => weak
+                .upgrade()
+                .zip(slot_w.upgrade())
+                .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b)),
+            _ => false,
+        }
+    }
+}
+
+/// Fixed-table slot pairing an immutable dictionary owner guard with a
+/// single-flight [`OnceLock<bool>`] sortedness proof cell.
+struct SortednessSlot {
+    /// Lookup key stored in this slot.
+    key: SortednessLookupKey,
+    /// Liveness guard verifying pointer-keyed entries still point to the same
+    /// immutable dictionary owner.
+    guard: SortednessOwnerGuard,
+    /// Single-flight proof cell shared by concurrent cold workers and later
+    /// warm executions so the adjacent-entry scan runs at most once per owner.
+    proof: Arc<OnceLock<bool>>,
+}
+
+/// Fixed-capacity pre-sized open-addressed metadata cache mapping immutable
+/// dictionary owners to their single-flight [`OnceLock<bool>`] byte-sortedness
+/// proof cell.
+///
+/// Survives both `retire_span()` across segments and repeated warm queries
+/// without pinning dictionary payload bytes or performing dynamic table growth.
+/// Collisions probe linearly so live and in-flight proof cells are never
+/// overwritten by a colliding key.
+struct ImmutableDictSortednessCache {
+    /// Pre-sized open-addressed slot table (never resized after initialization;
+    /// once a slot becomes `Some`, it is only overwritten in-place so `None`
+    /// remains a sound end-of-probe sentinel).
+    slots: Mutex<Box<[Option<SortednessSlot>]>>,
+}
+
+impl ImmutableDictSortednessCache {
+    /// Creates the pre-sized fixed-capacity immutable sortedness metadata table.
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(IMMUTABLE_SORTEDNESS_CACHE_CAPACITY);
+        slots.resize_with(IMMUTABLE_SORTEDNESS_CACHE_CAPACITY, || None);
+        Self {
+            slots: Mutex::new(slots.into_boxed_slice()),
+        }
+    }
+
+    /// Returns the shared single-flight [`OnceLock<bool>`] proof cell for
+    /// immutable `owner` using open-addressed linear probing in the pre-sized
+    /// slot table.
+    ///
+    /// Probes for an existing live matching key first; otherwise reuses the
+    /// first empty or expired-`Weak` slot, or (only if the probe sequence is
+    /// completely full) evicts a completed (`proof.get().is_some()`) slot.
+    /// Never overwrites an in-flight (`proof.get().is_none()`) slot.
+    fn get_or_create_cell(&self, owner: &SortednessOwnerHandle) -> Arc<OnceLock<bool>> {
+        let key = owner.lookup_key();
+        let base = key.slot_index();
+        let mask = IMMUTABLE_SORTEDNESS_CACHE_CAPACITY - 1;
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut first_reusable: Option<usize> = None;
+        let mut first_completed: Option<usize> = None;
+        for step in 0..IMMUTABLE_SORTEDNESS_CACHE_CAPACITY {
+            let idx = (base + step) & mask;
+            match &slots[idx] {
+                Some(slot) if slot.key == key && owner.matches_guard(&slot.guard) => {
+                    return Arc::clone(&slot.proof);
+                }
+                Some(slot) if !slot.guard.is_alive() => {
+                    first_reusable.get_or_insert(idx);
+                }
+                Some(slot) => {
+                    if slot.proof.get().is_some() {
+                        first_completed.get_or_insert(idx);
+                    }
+                }
+                None => {
+                    first_reusable.get_or_insert(idx);
+                    break;
+                }
+            }
+        }
+        let proof = Arc::new(OnceLock::new());
+        if let Some(target) = first_reusable.or(first_completed) {
+            slots[target] = Some(SortednessSlot {
+                key,
+                guard: owner.to_guard(),
+                proof: Arc::clone(&proof),
+            });
+        }
+        proof
+    }
+}
+
+/// Returns the process-wide pre-sized immutable dictionary sortedness cache.
+fn immutable_sortedness_cache() -> &'static ImmutableDictSortednessCache {
+    static CACHE: OnceLock<ImmutableDictSortednessCache> = OnceLock::new();
+    CACHE.get_or_init(ImmutableDictSortednessCache::new)
+}
+
 /// Decoded string dictionary entry whose backing memory and [`MemoryReservation`]
 /// retire automatically when the last active span consumer drops its [`Arc`].
 pub(super) struct RetiringProbeDict {
@@ -334,9 +590,17 @@ pub(super) struct RetiringProbeDict {
     values: Arc<CachedDecodedVarBinView>,
     /// Pre-executed validity mask for dictionary entries.
     validity: Mask,
-    /// `true` when every dictionary entry is non-null and sorted in
-    /// non-decreasing lexicographical byte order (`bytes[i] <= bytes[i + 1]`).
-    is_non_null_byte_sorted: bool,
+    /// Optional immutable owner key used to share sortedness proofs across
+    /// spans and warm queries without pinning dictionary payload bytes.
+    sortedness_owner: Option<SortednessOwnerHandle>,
+    /// Lazily populated single-flight byte-sortedness proof for primary string
+    /// Top-K cutoffs. Never computed eagerly during dictionary decode so
+    /// secondary string keys and non-primary probes pay zero sortedness work.
+    is_non_null_byte_sorted: OnceLock<bool>,
+    /// Count of `bytes_opt` dictionary byte reads performed on this handle
+    /// (used by work-budget tests to prove rejected rows perform zero byte reads).
+    #[cfg(test)]
+    bytes_opt_calls: AtomicUsize,
     /// Dedicated reservation released immediately when this entry is dropped.
     _reservation: MemoryReservation,
 }
@@ -345,10 +609,21 @@ impl RetiringProbeDict {
     /// Returns the borrowed byte slice at dictionary code `idx`, or `None` for `NULL`.
     #[inline]
     fn bytes_opt(&self, idx: usize) -> Option<&[u8]> {
+        #[cfg(test)]
+        {
+            self.bytes_opt_calls.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         if !self.validity.value(idx) {
             return None;
         }
         Some(self.values.bytes_at(idx))
+    }
+
+    /// Returns the cumulative number of [`Self::bytes_opt`] calls on this handle.
+    #[cfg(test)]
+    #[inline]
+    fn bytes_opt_calls(&self) -> usize {
+        self.bytes_opt_calls.load(AtomicOrdering::Relaxed)
     }
 
     /// Binary search returning the first index in `0..self.validity.len()` for
@@ -509,9 +784,28 @@ impl SharedProbeDictCache {
                     };
                     let retained_opt =
                         crate::storage::file_cache::extract_retained_flat_dict(source_values);
-                    let values = if let Some(retained) = retained_opt {
+                    let (values, sortedness_owner) = if let Some(retained) = retained_opt {
                         reservation.try_grow(validity_est)?;
-                        Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(retained))
+                        let owner = match &retained {
+                            RetainedFlatDict::Cached(entry) => {
+                                Some(SortednessOwnerHandle::CachedFlatDict {
+                                    ptr: Arc::as_ptr(entry) as usize,
+                                    weak: Arc::downgrade(entry),
+                                })
+                            }
+                            RetainedFlatDict::Uncached(entry) => {
+                                Some(SortednessOwnerHandle::UncachedFlatDict {
+                                    ptr: Arc::as_ptr(entry) as usize,
+                                    weak: Arc::downgrade(entry),
+                                })
+                            }
+                            RetainedFlatDict::CachedNullable(_)
+                            | RetainedFlatDict::UncachedNullable(_) => None,
+                        };
+                        (
+                            Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(retained)),
+                            owner,
+                        )
                     } else {
                         // Pre-admit conservative decoded upper bound BEFORE invoking
                         // cache fallback or Vortex decoding (16 B/entry views +
@@ -527,7 +821,7 @@ impl SharedProbeDictCache {
                             )
                             .saturating_add(validity_est);
                         reservation.try_grow(est_bytes)?;
-                        if let Some(cache) = &self.onpair_cache {
+                        let decoded_view = if let Some(cache) = &self.onpair_cache {
                             cache.get_or_decode_varbinview_with_context(
                                 source_values,
                                 ctx,
@@ -540,7 +834,38 @@ impl SharedProbeDictCache {
                                 .execute::<VarBinViewArray>(ctx)
                                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
                             Arc::new(CachedDecodedVarBinView::new_uncached(decoded))
-                        }
+                        };
+                        let owner = match decoded_view.retained_flat_dict() {
+                            Some(RetainedFlatDict::Cached(entry)) => {
+                                Some(SortednessOwnerHandle::CachedFlatDict {
+                                    ptr: Arc::as_ptr(entry) as usize,
+                                    weak: Arc::downgrade(entry),
+                                })
+                            }
+                            Some(RetainedFlatDict::Uncached(entry)) => {
+                                Some(SortednessOwnerHandle::UncachedFlatDict {
+                                    ptr: Arc::as_ptr(entry) as usize,
+                                    weak: Arc::downgrade(entry),
+                                })
+                            }
+                            Some(
+                                RetainedFlatDict::CachedNullable(_)
+                                | RetainedFlatDict::UncachedNullable(_),
+                            ) => None,
+                            None => {
+                                if let Some(digest) = decoded_view.cache_key_digest() {
+                                    Some(SortednessOwnerHandle::CacheDigest(digest))
+                                } else if decoded_view.is_cache_charged() {
+                                    Some(SortednessOwnerHandle::DecodedVarBinView {
+                                        ptr: Arc::as_ptr(&decoded_view) as usize,
+                                        weak: Arc::downgrade(&decoded_view),
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        (decoded_view, owner)
                     };
 
                     let validity = values.validity_mask(ctx)?;
@@ -555,14 +880,13 @@ impl SharedProbeDictCache {
                     };
                     reservation.try_resize(exact_bytes)?;
 
-                    let is_non_null_byte_sorted = matches!(validity, Mask::AllTrue(_))
-                        && (0..validity.len().saturating_sub(1))
-                            .all(|i| values.bytes_at(i) <= values.bytes_at(i + 1));
-
                     let entry = Arc::new(RetiringProbeDict {
                         values,
                         validity,
-                        is_non_null_byte_sorted,
+                        sortedness_owner,
+                        is_non_null_byte_sorted: OnceLock::new(),
+                        #[cfg(test)]
+                        bytes_opt_calls: AtomicUsize::new(0),
                         _reservation: reservation,
                     });
                     {
@@ -613,6 +937,17 @@ pub(super) struct SpanProbeDictResolver {
     /// Count of rows rejected in O(1) via sorted-dictionary integer-code cutoff.
     #[cfg(test)]
     sorted_cutoff_rejections: usize,
+    /// Count of adjacent-entry sortedness proofs executed by this resolver for
+    /// primary string dictionaries.
+    #[cfg(test)]
+    sortedness_proof_runs: usize,
+    /// Count of sortedness proofs executed for secondary string keys (always 0).
+    #[cfg(test)]
+    secondary_sortedness_proof_runs: usize,
+    /// Count of dictionary byte reads performed for rows rejected by
+    /// `OrderedCodeCutoff` (always 0).
+    #[cfg(test)]
+    rejected_row_byte_reads: usize,
 }
 
 /// Worker-local, threshold-versioned rejection cache for dictionary-encoded
@@ -796,7 +1131,65 @@ impl SpanProbeDictResolver {
             string_registrations: 0,
             #[cfg(test)]
             sorted_cutoff_rejections: 0,
+            #[cfg(test)]
+            sortedness_proof_runs: 0,
+            #[cfg(test)]
+            secondary_sortedness_proof_runs: 0,
+            #[cfg(test)]
+            rejected_row_byte_reads: 0,
         }
+    }
+
+    /// Number of adjacent-entry sortedness proofs executed by this resolver.
+    #[cfg(test)]
+    fn sortedness_proof_runs(&self) -> usize {
+        self.sortedness_proof_runs
+    }
+
+    /// Number of sortedness proofs executed for secondary string keys (always 0).
+    #[cfg(test)]
+    fn secondary_sortedness_proof_runs(&self) -> usize {
+        self.secondary_sortedness_proof_runs
+    }
+
+    /// Number of dictionary byte reads performed for rows rejected by
+    /// [`OrderedCodeCutoff`] (always 0).
+    #[cfg(test)]
+    fn rejected_row_byte_reads(&self) -> usize {
+        self.rejected_row_byte_reads
+    }
+
+    /// Resolves whether primary string dictionary `dict` is all-valid and
+    /// sorted in non-decreasing byte order, caching the proof single-flight
+    /// once per immutable dictionary owner across concurrent workers, spans,
+    /// and warm queries without pinning dictionary payload memory.
+    ///
+    /// Called exclusively by the primary string-key Top-K path so secondary
+    /// string keys never pay sortedness proof comparisons.
+    fn is_primary_dict_non_null_byte_sorted(&mut self, dict: &RetiringProbeDict) -> bool {
+        if let Some(&cached) = dict.is_non_null_byte_sorted.get() {
+            return cached;
+        }
+        if !matches!(dict.validity, Mask::AllTrue(_)) {
+            return *dict.is_non_null_byte_sorted.get_or_init(|| false);
+        }
+        let prove_once = || {
+            #[cfg(test)]
+            {
+                SORTEDNESS_PROOF_RUNS.fetch_add(1, AtomicOrdering::Relaxed);
+                self.sortedness_proof_runs += 1;
+            }
+            (0..dict.validity.len().saturating_sub(1))
+                .all(|i| dict.values.bytes_at(i) <= dict.values.bytes_at(i + 1))
+        };
+        let is_sorted = if let Some(owner) = &dict.sortedness_owner {
+            let cell = immutable_sortedness_cache().get_or_create_cell(owner);
+            *cell.get_or_init(prove_once)
+        } else {
+            *dict.is_non_null_byte_sorted.get_or_init(prove_once)
+        };
+        let _ = dict.is_non_null_byte_sorted.set(is_sorted);
+        is_sorted
     }
 
     /// Number of string dictionaries decoded and registered by this resolver.
@@ -1017,15 +1410,39 @@ impl SpanProbeDictResolver {
                     if cid == COMPACT_NULL_ID {
                         return Ok(f(None));
                     }
+                    #[cfg(test)]
+                    let proofs_before = global_sortedness_proof_runs();
                     let dict = self.get_str_dict(&comp.unique_values, ctx)?;
-                    return Ok(f(dict.bytes_opt(cid as usize)));
+                    let res = f(dict.bytes_opt(cid as usize));
+                    #[cfg(test)]
+                    {
+                        self.secondary_sortedness_proof_runs +=
+                            global_sortedness_proof_runs().saturating_sub(proofs_before);
+                    }
+                    return Ok(res);
                 }
+                #[cfg(test)]
+                let proofs_before = global_sortedness_proof_runs();
                 let dict = self.get_str_dict(values, ctx)?;
-                Ok(f(dict.bytes_opt(code)))
+                let res = f(dict.bytes_opt(code));
+                #[cfg(test)]
+                {
+                    self.secondary_sortedness_proof_runs +=
+                        global_sortedness_proof_runs().saturating_sub(proofs_before);
+                }
+                Ok(res)
             }
             VortexColumn::OnPair { array, offset, .. } => {
+                #[cfg(test)]
+                let proofs_before = global_sortedness_proof_runs();
                 let dict = self.get_str_dict(array, ctx)?;
-                Ok(f(dict.bytes_opt(*offset + row)))
+                let res = f(dict.bytes_opt(*offset + row));
+                #[cfg(test)]
+                {
+                    self.secondary_sortedness_proof_runs +=
+                        global_sortedness_proof_runs().saturating_sub(proofs_before);
+                }
+                Ok(res)
             }
             VortexColumn::Primitive { .. }
             | VortexColumn::PackedPrimitive { .. }
@@ -7337,7 +7754,7 @@ fn try_ingest_dict_string_primary(
         None => (values, None),
     };
     let dict_bytes = resolver.get_str_dict_shared(dict_src, ctx)?;
-    if dict_bytes.is_non_null_byte_sorted {
+    if resolver.is_primary_dict_non_null_byte_sorted(&dict_bytes) {
         ingest_sorted_dict_string_rows(
             seg,
             row_indices,
@@ -7455,6 +7872,8 @@ fn ingest_sorted_dict_string_rows(
             } else {
                 None
             };
+            #[cfg(test)]
+            let reads_before = dict_bytes.bytes_opt_calls();
             let ord = match dict_id {
                 Some(id) => {
                     let ord = cutoff.classify(id);
@@ -7462,6 +7881,8 @@ fn ingest_sorted_dict_string_rows(
                         #[cfg(test)]
                         {
                             resolver.sorted_cutoff_rejections += 1;
+                            resolver.rejected_row_byte_reads +=
+                                dict_bytes.bytes_opt_calls().saturating_sub(reads_before);
                         }
                         continue;
                     }
@@ -7474,6 +7895,11 @@ fn ingest_sorted_dict_string_rows(
                 }
             };
             if ord == Ordering::Greater {
+                #[cfg(test)]
+                {
+                    resolver.rejected_row_byte_reads +=
+                        dict_bytes.bytes_opt_calls().saturating_sub(reads_before);
+                }
                 continue;
             }
             if ord == Ordering::Equal
@@ -9278,10 +9704,12 @@ mod tests {
         assert_eq!(ids.values().as_ref(), &[11, 20]);
     }
 
-    /// Proves the capability-based admission rule in
-    /// `try_fuse_ordered_top_k_scan`: canonical narrow ClickBench Q24/Q25/Q26
-    /// shapes, wide Q23 (`SELECT *`), and deferred-payload queries are all
-    /// admitted into [`VortexTopKScanExec`] and return exact ordered results.
+    /// Proves the structural-advantage admission rule in
+    /// `try_fuse_ordered_top_k_scan`: narrow unbounded ClickBench Q24/Q25/Q26
+    /// shapes without deferred payload or exact pruning bounds decline
+    /// [`VortexTopKScanExec`] (retaining vectorized `SortExec(fetch=K)` with
+    /// exact ordered results), while wide Q23 (`SELECT *`) and genuinely
+    /// deferred-payload queries admit [`VortexTopKScanExec`].
     #[tokio::test]
     async fn capability_admission_admits_q24_q25_q26_q23_and_deferred_payload() {
         /// Returns `true` when `plan` or any descendant is a [`VortexTopKScanExec`].
@@ -9322,8 +9750,9 @@ mod tests {
 
         let (ctx, _, _, _) = setup_vortex_scan_fixture(&[batch], None).await;
 
-        // Narrow Q24/Q25/Q26 shapes must be admitted AND execute with exact
-        // ordered result parity.
+        // Narrow Q24/Q25/Q26 shapes without exact pruning bounds or deferred
+        // payload must retain vectorized `SortExec(fetch=K)` AND execute with
+        // exact ordered result parity.
         for (label, sql, expected_phrases) in [
             (
                 "Q24",
@@ -9350,8 +9779,8 @@ mod tests {
                 .expect("plan");
             let fused = super::super::planner::fuse_vortex_plans(plan);
             assert!(
-                contains_top_k(&fused),
-                "{label} narrow query must admit VortexTopKScanExec: {sql}"
+                !contains_top_k(&fused),
+                "{label} unbounded narrow query without deferred payload must retain SortExec: {sql}"
             );
             let out_schema = fused.schema();
             let batches = collect(fused, ctx.task_ctx()).await.expect("collect");
@@ -9364,7 +9793,7 @@ mod tests {
             let got: Vec<&str> = (0..combined.num_rows()).map(|r| phrases.value(r)).collect();
             assert_eq!(
                 got, expected_phrases,
-                "{label} fused plan must preserve exact ordered result parity"
+                "{label} plan must preserve exact ordered result parity"
             );
         }
 
@@ -9394,11 +9823,11 @@ mod tests {
         }
     }
 
-    /// Work-budget proof for general dictionary Top-K admission over a
-    /// multi-file, multi-dictionary table with tied sort keys, `NULL`s, empty
-    /// strings, and `OFFSET`: canonical Q24/Q25/Q26 and wide Q23 shapes are all
-    /// admitted into [`VortexTopKScanExec`], return results identical to the
-    /// unfused `SortExec` plan, and late payload gathering stays bounded by the
+    /// Work-budget proof for dictionary Top-K admission over a multi-file,
+    /// multi-dictionary table with tied sort keys, `NULL`s, empty strings, and
+    /// `OFFSET`: deferred-payload Q24/Q25/Q26 and wide Q23 shapes are admitted
+    /// into [`VortexTopKScanExec`], return results identical to the unfused
+    /// `SortExec` plan, and late payload gathering stays bounded by the
     /// retained `OFFSET + LIMIT` candidates regardless of table size.
     #[tokio::test]
     async fn dictionary_topk_100m_rows_narrow_wide_and_ties() {
@@ -9461,33 +9890,33 @@ mod tests {
 
         for (label, sql, window) in [
             (
-                "Q24",
-                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY uniq LIMIT 10",
+                "Q24_deferred",
+                "SELECT search_phrase, payload FROM t WHERE search_phrase <> '' ORDER BY uniq LIMIT 10",
                 10,
             ),
             (
-                "Q25",
-                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY search_phrase LIMIT 10",
+                "Q25_deferred",
+                "SELECT search_phrase, payload FROM t WHERE search_phrase <> '' ORDER BY search_phrase, uniq LIMIT 10",
                 10,
             ),
             (
                 "Q25_nulls_first_desc_offset",
-                "SELECT search_phrase FROM t ORDER BY search_phrase DESC NULLS FIRST LIMIT 7 OFFSET 3",
+                "SELECT search_phrase, payload FROM t ORDER BY search_phrase DESC NULLS FIRST, uniq ASC LIMIT 7 OFFSET 3",
                 10,
             ),
             (
                 "Q25_nulls_last_offset",
-                "SELECT search_phrase FROM t ORDER BY search_phrase ASC NULLS LAST LIMIT 7 OFFSET 40",
+                "SELECT search_phrase, payload FROM t ORDER BY search_phrase ASC NULLS LAST, uniq ASC LIMIT 7 OFFSET 40",
                 47,
             ),
             (
-                "Q26",
-                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time, search_phrase LIMIT 10",
+                "Q26_deferred",
+                "SELECT search_phrase, payload FROM t WHERE search_phrase <> '' ORDER BY event_time, search_phrase, uniq LIMIT 10",
                 10,
             ),
             (
                 "Q26_offset",
-                "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time, search_phrase LIMIT 10 OFFSET 5",
+                "SELECT search_phrase, payload FROM t WHERE search_phrase <> '' ORDER BY event_time, search_phrase, uniq LIMIT 10 OFFSET 5",
                 15,
             ),
             (
@@ -9741,6 +10170,715 @@ mod tests {
             assert_eq!(heap.len(), 10);
         }
         assert_eq!(pool.reserved(), 0, "sorted cutoff path must settle pool");
+    }
+
+    /// Work-budget contract proving:
+    /// 1. Byte-sortedness proofs are cached ONCE per immutable dictionary owner
+    ///    and survive `retire_span()` across segments AND across warm query
+    ///    executions (`sortedness_proof_runs == unique_immutable_dicts`, `+0`
+    ///    on subsequent segments and warm repeats).
+    /// 2. Q26 shape (`ORDER BY event_time, search_phrase`) never computes
+    ///    sortedness proofs for secondary string dictionaries
+    ///    (`secondary_sortedness_proof_runs == 0`), and performs
+    ///    `string_cache_registrations == 0` when numeric primary keys eliminate
+    ///    rows.
+    /// 3. Q25 sorted-dictionary cutoff rejects losing codes in O(1) with
+    ///    `rejected_rows > 0`, `rejected_row_byte_reads == 0`,
+    ///    `verdict_table_allocations == 0`, exact tie/NULL/OFFSET parity, and
+    ///    `pool.reserved() == 0` on both success and tight-pool OOM.
+    #[tokio::test]
+    async fn topk_immutable_sortedness_cache_zero_secondary_proofs_and_zero_rejected_byte_reads() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("search_phrase", DataType::Utf8, true),
+            Field::new("payload", DataType::Int64, false),
+        ]));
+        let seed_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("b"),
+                    None,
+                    Some("c"),
+                ])),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            ],
+        )
+        .expect("seed batch");
+        let (_ctx, fsc, vs, _) = setup_vortex_scan_fixture(&[seed_batch], None).await;
+
+        let onpair_cache = Arc::new(DecodedOnPairCache::new(16 * 1024 * 1024, None));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+
+        // Build two distinct immutable sorted dictionaries backed by
+        // `RetainedFlatDict` (the production immutable dictionary owner) so
+        // sortedness proofs survive both `retire_span()` across segments AND
+        // brand-new warm query executions.
+        let make_immutable_sorted_dict = |prefix: &str, count: usize| -> VortexArrayRef {
+            let mut offsets = Vec::with_capacity(count + 1);
+            let mut bytes = Vec::new();
+            offsets.push(0_u32);
+            for i in 0..count {
+                let s = format!("{prefix}-{i:04}");
+                bytes.extend_from_slice(s.as_bytes());
+                offsets.push(u32::try_from(bytes.len()).expect("offsets fit u32"));
+            }
+            let retained = RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
+                flat: FlatDict {
+                    offsets: vortex::buffer::Buffer::<u32>::from(offsets),
+                    bytes,
+                    is_sorted: false,
+                    empty_code: None,
+                    is_binary: false,
+                },
+                reservation: None,
+            }));
+            crate::storage::file_cache::varbin_array_from_retained_flat_dict(
+                retained,
+                vortex::dtype::DType::Utf8(vortex::dtype::Nullability::NonNullable),
+            )
+        };
+        let dict_a = make_immutable_sorted_dict("alpha", 128);
+        let dict_b = make_immutable_sorted_dict("beta", 128);
+
+        // -----------------------------------------------------------------
+        // Part 1 & 3: Q25 sorted-dict cutoff across multiple segments with
+        // `retire_span()` between every segment AND a warm repeat execution.
+        // -----------------------------------------------------------------
+        let q25_sort = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("search_phrase", 1)),
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        )])
+        .expect("q25 lex");
+        let skip = 3_usize;
+        let fetch = 7_usize;
+        let q25_exec = VortexTopKScanExec::try_new(
+            q25_sort,
+            skip,
+            fetch,
+            fsc.clone(),
+            vs.clone(),
+            Arc::clone(&schema),
+            None,
+        )
+        .expect("q25 try_new");
+
+        let make_str_seg = |dict: &VortexArrayRef, base_code: u32, with_nulls: bool| {
+            let len = 1024_usize;
+            let codes = vortex::array::arrays::PrimitiveArray::from_iter(
+                (0..len).map(|i| (base_code + u32::try_from((i * 19) % 128).expect("u32")) % 128),
+            );
+            let validity = if with_nulls {
+                Mask::from_iter((0..len).map(|i| i % 37 != 0))
+            } else {
+                Mask::new_true(len)
+            };
+            DecodedSegment {
+                len,
+                columns: vec![VortexColumn::Dict {
+                    codes: DictCodes::Primitive(codes),
+                    codes_validity: validity,
+                    values: dict.clone(),
+                    compacted: None,
+                    offset: 0,
+                    len,
+                }],
+            }
+        };
+
+        let seg_a0 = make_str_seg(&dict_a, 0, true);
+        let seg_a1 = make_str_seg(&dict_a, 11, false);
+        let seg_b0 = make_str_seg(&dict_b, 5, true);
+        let seg_b1 = make_str_seg(&dict_b, 23, false);
+        let row_ids: Vec<u64> = (0..1024_u64).collect();
+
+        // Compute exact reference Top-(skip+fetch) over all 4 segments.
+        let mut expected_rows: Vec<(Option<String>, u32, u64)> = Vec::new();
+        for (file_idx, (dict_prefix, base_code, with_nulls)) in [
+            ("alpha", 0_u32, true),
+            ("alpha", 11_u32, false),
+            ("beta", 5_u32, true),
+            ("beta", 23_u32, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for r in 0..1024_usize {
+                let val = if with_nulls && r % 37 == 0 {
+                    None
+                } else {
+                    let code = (base_code + u32::try_from((r * 19) % 128).expect("u32")) % 128;
+                    Some(format!("{dict_prefix}-{code:04}"))
+                };
+                expected_rows.push((val, u32::try_from(file_idx).expect("u32"), r as u64));
+            }
+        }
+        expected_rows.sort_by(|a, b| match (&a.0, &b.0) {
+            (Some(x), Some(y)) => x.cmp(y).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => (a.1, a.2).cmp(&(b.1, b.2)),
+        });
+        let expected_window: Vec<Option<String>> = expected_rows
+            .into_iter()
+            .skip(skip)
+            .take(fetch)
+            .map(|(v, _, _)| v)
+            .collect();
+
+        let proofs_before_cold = global_sortedness_proof_runs();
+        {
+            let mut tracked = FusedReservation::new("q25_cold", &pool);
+            let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(skip + fetch + 1);
+            let mut heap_bytes = 0_usize;
+            let shared_dicts = Arc::new(SharedProbeDictCache::new(
+                &pool,
+                Some(Arc::clone(&onpair_cache)),
+                None,
+            ));
+            let mut resolver = SpanProbeDictResolver::new(shared_dicts, &pool, "q25_cold");
+            let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Utf8);
+            let mut vctx = q25_exec
+                .spec
+                .phase1_source
+                .vortex_session()
+                .create_execution_ctx();
+
+            for (file_idx, seg) in [&seg_a0, &seg_a1, &seg_b0, &seg_b1].into_iter().enumerate() {
+                ingest_general_segment(
+                    seg,
+                    Some(&row_ids),
+                    u32::try_from(file_idx).expect("u32"),
+                    &q25_exec.spec,
+                    &mut heap,
+                    &mut heap_bytes,
+                    0,
+                    &mut tracked,
+                    &mut scratch,
+                    None,
+                    &mut resolver,
+                    &mut vctx,
+                    None,
+                )
+                .expect("q25 cold segment ingest");
+                // Retire span after EVERY segment to prove sortedness cache
+                // survives span retirement.
+                resolver.retire_span();
+            }
+
+            assert_eq!(
+                resolver.sortedness_proof_runs(),
+                2,
+                "sortedness proof must run ONCE per unique immutable dictionary across 4 segments"
+            );
+            assert_eq!(
+                global_sortedness_proof_runs() - proofs_before_cold,
+                2,
+                "global sortedness proof runs must equal unique_immutable_dicts (2)"
+            );
+            assert_eq!(
+                resolver.verdict_entries(),
+                0,
+                "sorted-dict cutoff must perform 0 verdict_table_allocations"
+            );
+            assert_eq!(
+                resolver.rejected_row_byte_reads(),
+                0,
+                "sorted-dict cutoff must perform 0 rejected_row_byte_reads"
+            );
+            assert!(
+                resolver.sorted_cutoff_rejections() > 3500,
+                "sorted-dict cutoff must reject losing rows in O(1), got {}",
+                resolver.sorted_cutoff_rejections()
+            );
+
+            // Verify exact tie/NULL/OFFSET parity.
+            let mut winners: Vec<HeapEntry> = heap.into_vec();
+            winners.sort_by(HeapEntry::cmp_order);
+            let got_window: Vec<Option<String>> = winners
+                .into_iter()
+                .skip(skip)
+                .take(fetch)
+                .map(|e| match &e.keys[0] {
+                    SortVal::Bytes(b) => Some(String::from_utf8(b.clone()).expect("utf8")),
+                    SortVal::Null => None,
+                    other => panic!("unexpected primary key {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                got_window, expected_window,
+                "Q25 sorted-dict cutoff must match exact tie/NULL/OFFSET order"
+            );
+        }
+        assert_eq!(pool.reserved(), 0, "Q25 cold run must settle pool to 0");
+
+        // Warm repeat execution: brand-new SharedProbeDictCache + resolver on
+        // the same immutable dictionaries MUST execute +0 sortedness proofs!
+        let proofs_before_warm = global_sortedness_proof_runs();
+        {
+            let mut tracked = FusedReservation::new("q25_warm", &pool);
+            let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(skip + fetch + 1);
+            let mut heap_bytes = 0_usize;
+            let shared_dicts = Arc::new(SharedProbeDictCache::new(
+                &pool,
+                Some(Arc::clone(&onpair_cache)),
+                None,
+            ));
+            let mut resolver = SpanProbeDictResolver::new(shared_dicts, &pool, "q25_warm");
+            let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Utf8);
+            let mut vctx = q25_exec
+                .spec
+                .phase1_source
+                .vortex_session()
+                .create_execution_ctx();
+
+            for (file_idx, seg) in [&seg_a0, &seg_a1, &seg_b0, &seg_b1].into_iter().enumerate() {
+                ingest_general_segment(
+                    seg,
+                    Some(&row_ids),
+                    u32::try_from(file_idx).expect("u32"),
+                    &q25_exec.spec,
+                    &mut heap,
+                    &mut heap_bytes,
+                    0,
+                    &mut tracked,
+                    &mut scratch,
+                    None,
+                    &mut resolver,
+                    &mut vctx,
+                    None,
+                )
+                .expect("q25 warm segment ingest");
+                resolver.retire_span();
+            }
+
+            assert_eq!(
+                resolver.sortedness_proof_runs(),
+                0,
+                "warm repeat execution must execute 0 additional sortedness proofs"
+            );
+            assert_eq!(
+                global_sortedness_proof_runs() - proofs_before_warm,
+                0,
+                "warm repeat global sortedness proof delta must be 0"
+            );
+            assert_eq!(resolver.verdict_entries(), 0);
+            assert_eq!(resolver.rejected_row_byte_reads(), 0);
+            assert!(resolver.sorted_cutoff_rejections() > 3500);
+        }
+        assert_eq!(pool.reserved(), 0, "Q25 warm run must settle pool to 0");
+
+        // Tight-pool OOM on Q25 sorted-dict path must fail with
+        // ResourcesExhausted and settle the pool to 0.
+        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+        {
+            let mut tracked = FusedReservation::new("q25_tight_oom", &tight);
+            let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(skip + fetch + 1);
+            let mut heap_bytes = 0_usize;
+            let shared_dicts = Arc::new(SharedProbeDictCache::new(&tight, None, None));
+            let mut resolver = SpanProbeDictResolver::new(shared_dicts, &tight, "q25_tight_oom");
+            let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Utf8);
+            let mut vctx = q25_exec
+                .spec
+                .phase1_source
+                .vortex_session()
+                .create_execution_ctx();
+            let err = ingest_general_segment(
+                &seg_a0,
+                Some(&row_ids),
+                0,
+                &q25_exec.spec,
+                &mut heap,
+                &mut heap_bytes,
+                0,
+                &mut tracked,
+                &mut scratch,
+                None,
+                &mut resolver,
+                &mut vctx,
+                None,
+            )
+            .expect_err("tight 64B pool must reject Q25 dict Top-K");
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got {err:?}"
+            );
+        }
+        assert_eq!(tight.reserved(), 0, "Q25 tight-pool OOM must settle to 0");
+
+        // -----------------------------------------------------------------
+        // Part 2: Q26 shape (`ORDER BY event_time, search_phrase`):
+        // - When numeric primary key eliminates all rows of a segment on a full
+        //   heap: `secondary_sortedness_proof_runs == 0`,
+        //   `sortedness_proof_runs == 0`, `string_cache_registrations == 0`.
+        // - Even when primary-key ties touch the secondary string dictionary:
+        //   `secondary_sortedness_proof_runs == 0` and
+        //   `sortedness_proof_runs == 0`, with exact tie/NULL/OFFSET parity.
+        // -----------------------------------------------------------------
+        let q26_sort = LexOrdering::new(vec![
+            PhysicalSortExpr::new(
+                Arc::new(Column::new("event_time", 0)),
+                SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            ),
+            PhysicalSortExpr::new(
+                Arc::new(Column::new("search_phrase", 1)),
+                SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            ),
+        ])
+        .expect("q26 lex");
+        let q26_exec =
+            VortexTopKScanExec::try_new(q26_sort, 2, 5, fsc, vs, Arc::clone(&schema), None)
+                .expect("q26 try_new");
+
+        // Brand-new immutable secondary string dictionary never seen before.
+        let dict_q26_unused = vortex::array::arrays::VarBinArray::from_iter(
+            (0..256).map(|i| Some(format!("q26-unused-{i:04}"))),
+            vortex::dtype::DType::Utf8(vortex::dtype::Nullability::NonNullable),
+        )
+        .into_array();
+        let dict_q26_ties = vortex::array::arrays::VarBinArray::from_iter(
+            (0..64).map(|i| Some(format!("q26-tie-{i:04}"))),
+            vortex::dtype::DType::Utf8(vortex::dtype::Nullability::NonNullable),
+        )
+        .into_array();
+
+        let proofs_before_q26 = global_sortedness_proof_runs();
+        {
+            let mut tracked = FusedReservation::new("q26_primary_elim", &pool);
+            let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(8);
+            let mut heap_bytes = 0_usize;
+            let shared_dicts = Arc::new(SharedProbeDictCache::new(
+                &pool,
+                Some(Arc::clone(&onpair_cache)),
+                None,
+            ));
+            let mut resolver = SpanProbeDictResolver::new(shared_dicts, &pool, "q26_primary_elim");
+            let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Int64);
+            let mut vctx = q26_exec
+                .spec
+                .phase1_source
+                .vortex_session()
+                .create_execution_ctx();
+
+            // Pre-fill heap with 7 tight numeric primary keys (event_time = 1..=7)
+            // using a plain non-dict ArrowFallback secondary column so the
+            // resolver has 0 string_cache_registrations before the eliminated segment.
+            let seed_seg = DecodedSegment {
+                len: 7,
+                columns: vec![
+                    VortexColumn::Primitive {
+                        array: vortex::array::arrays::PrimitiveArray::from_iter(1_i64..=7_i64),
+                        validity: Mask::new_true(7),
+                        offset: 0,
+                        len: 7,
+                    },
+                    VortexColumn::ArrowFallback {
+                        array: Arc::new(StringArray::from(vec![
+                            "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+                        ])),
+                        offset: 0,
+                        len: 7,
+                    },
+                ],
+            };
+            ingest_general_segment(
+                &seed_seg,
+                Some(&row_ids[..7]),
+                0,
+                &q26_exec.spec,
+                &mut heap,
+                &mut heap_bytes,
+                0,
+                &mut tracked,
+                &mut scratch,
+                None,
+                &mut resolver,
+                &mut vctx,
+                None,
+            )
+            .expect("q26 seed ingest");
+
+            // Segment whose numeric primary keys are ALL > 7: every row must be
+            // eliminated by EventTime without ever touching dict_q26_unused!
+            let eliminated_seg = DecodedSegment {
+                len: 1024,
+                columns: vec![
+                    VortexColumn::Primitive {
+                        array: vortex::array::arrays::PrimitiveArray::from_iter(100_i64..1124_i64),
+                        validity: Mask::new_true(1024),
+                        offset: 0,
+                        len: 1024,
+                    },
+                    VortexColumn::Dict {
+                        codes: DictCodes::Primitive(
+                            vortex::array::arrays::PrimitiveArray::from_iter(
+                                (0..1024_u32).map(|i| i % 256),
+                            ),
+                        ),
+                        codes_validity: Mask::new_true(1024),
+                        values: dict_q26_unused,
+                        compacted: None,
+                        offset: 0,
+                        len: 1024,
+                    },
+                ],
+            };
+            ingest_general_segment(
+                &eliminated_seg,
+                Some(&row_ids),
+                1,
+                &q26_exec.spec,
+                &mut heap,
+                &mut heap_bytes,
+                0,
+                &mut tracked,
+                &mut scratch,
+                None,
+                &mut resolver,
+                &mut vctx,
+                None,
+            )
+            .expect("q26 eliminated segment ingest");
+            resolver.retire_span();
+
+            assert_eq!(
+                resolver.string_cache_registrations(),
+                0,
+                "Q26 segment eliminated by numeric primary key must perform 0 string_cache_registrations"
+            );
+            assert_eq!(
+                resolver.secondary_sortedness_proof_runs(),
+                0,
+                "Q26 must perform 0 secondary_sortedness_proof_runs"
+            );
+            assert_eq!(
+                resolver.sortedness_proof_runs(),
+                0,
+                "Q26 must perform 0 sortedness_proof_runs"
+            );
+
+            // Now ingest a segment with primary-key ties (event_time = 7) that
+            // MUST resolve secondary string dictionary entries to break ties,
+            // yet STILL perform 0 sortedness proofs on the secondary dictionary!
+            let tie_seg = DecodedSegment {
+                len: 64,
+                columns: vec![
+                    VortexColumn::Primitive {
+                        array: vortex::array::arrays::PrimitiveArray::from_iter(
+                            std::iter::repeat_n(7_i64, 64),
+                        ),
+                        validity: Mask::new_true(64),
+                        offset: 0,
+                        len: 64,
+                    },
+                    VortexColumn::Dict {
+                        codes: DictCodes::Primitive(
+                            vortex::array::arrays::PrimitiveArray::from_iter((0..64_u32).rev()),
+                        ),
+                        codes_validity: Mask::from_iter((0..64).map(|i| i % 16 != 0)),
+                        values: dict_q26_ties,
+                        compacted: None,
+                        offset: 0,
+                        len: 64,
+                    },
+                ],
+            };
+            ingest_general_segment(
+                &tie_seg,
+                Some(&row_ids[..64]),
+                2,
+                &q26_exec.spec,
+                &mut heap,
+                &mut heap_bytes,
+                0,
+                &mut tracked,
+                &mut scratch,
+                None,
+                &mut resolver,
+                &mut vctx,
+                None,
+            )
+            .expect("q26 tie segment ingest");
+            resolver.retire_span();
+
+            assert_eq!(
+                resolver.secondary_sortedness_proof_runs(),
+                0,
+                "Q26 secondary tie-break must perform 0 secondary_sortedness_proof_runs"
+            );
+            assert_eq!(
+                resolver.sortedness_proof_runs(),
+                0,
+                "Q26 secondary tie-break must perform 0 sortedness_proof_runs"
+            );
+            assert_eq!(
+                global_sortedness_proof_runs() - proofs_before_q26,
+                0,
+                "Q26 must add 0 global sortedness proof runs even on secondary string ties"
+            );
+
+            // Verify exact tie-break result: event_time 7 ties with "s7", and
+            // "q26-tie-0000" < "s7", so it must replace (7, "s7") in the Top-7.
+            let mut winners: Vec<HeapEntry> = heap.into_vec();
+            winners.sort_by(HeapEntry::cmp_order);
+            let got_tail: Vec<(i64, String)> = winners
+                .into_iter()
+                .skip(2)
+                .take(5)
+                .map(|e| {
+                    let t = match e.keys[0] {
+                        SortVal::I64(v) => v,
+                        ref other => panic!("expected i64, got {other:?}"),
+                    };
+                    let s = match &e.keys[1] {
+                        SortVal::Bytes(b) => String::from_utf8(b.clone()).expect("utf8"),
+                        other => panic!("expected bytes, got {other:?}"),
+                    };
+                    (t, s)
+                })
+                .collect();
+            assert_eq!(
+                got_tail,
+                vec![
+                    (3, "s3".to_owned()),
+                    (4, "s4".to_owned()),
+                    (5, "s5".to_owned()),
+                    (6, "s6".to_owned()),
+                    (7, "q26-tie-0000".to_owned()),
+                ],
+                "Q26 secondary string tie-break must produce exact ordered OFFSET+LIMIT window"
+            );
+        }
+        assert_eq!(pool.reserved(), 0, "Q26 test must settle pool to 0");
+
+        // -----------------------------------------------------------------
+        // Part 4: Concurrent 2-thread cold single-flight sortedness proof:
+        // two workers racing on a brand-new immutable dictionary must execute
+        // the sortedness proof EXACTLY ONCE (not twice).
+        // -----------------------------------------------------------------
+        let dict_race = make_immutable_sorted_dict("race", 4096);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let proofs_before_race = global_sortedness_proof_runs();
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let d = dict_race.clone();
+                let b = Arc::clone(&barrier);
+                let p = Arc::clone(&pool);
+                let c = Arc::clone(&onpair_cache);
+                std::thread::spawn(move || {
+                    let shared = Arc::new(SharedProbeDictCache::new(&p, Some(c), None));
+                    let mut resolver = SpanProbeDictResolver::new(shared, &p, "race_worker");
+                    let session = vortex::session::VortexSession::empty();
+                    let mut vctx = session.create_execution_ctx();
+                    let entry = resolver
+                        .get_str_dict_shared(&d, &mut vctx)
+                        .expect("decode race dict");
+                    b.wait();
+                    let sorted = resolver.is_primary_dict_non_null_byte_sorted(&entry);
+                    resolver.retire_span();
+                    sorted
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(
+                h.join().expect("race worker thread"),
+                "sorted race dictionary must prove sorted"
+            );
+        }
+        assert_eq!(
+            global_sortedness_proof_runs() - proofs_before_race,
+            1,
+            "two concurrent cold workers racing on one immutable dictionary must execute exactly 1 sortedness proof"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "concurrent cold proof must settle pool to 0"
+        );
+
+        // -----------------------------------------------------------------
+        // Part 5: Hash-collision open-addressed linear probing (A -> B -> A):
+        // two distinct immutable keys hashing to the same slot must NOT evict
+        // each other, preserving both in-flight single-flight cells and warm
+        // reuse across concurrent access.
+        // -----------------------------------------------------------------
+        let collision_cache = Arc::new(ImmutableDictSortednessCache::new());
+        let mut digest_a = [0_u8; 32];
+        digest_a[0] = 1;
+        let target_slot = SortednessLookupKey::CacheDigest(digest_a).slot_index();
+        let mut digest_b = [0_u8; 32];
+        let mut nonce = 1_u64;
+        loop {
+            digest_b[..8].copy_from_slice(&nonce.to_le_bytes());
+            if digest_b != digest_a
+                && SortednessLookupKey::CacheDigest(digest_b).slot_index() == target_slot
+            {
+                break;
+            }
+            nonce += 1;
+        }
+        let owner_a = SortednessOwnerHandle::CacheDigest(digest_a);
+        let owner_b = SortednessOwnerHandle::CacheDigest(digest_b);
+
+        // Claim A (in-flight: cell_a.get().is_none()), then insert colliding B
+        // and complete B; A's in-flight cell must still be returned for A.
+        let cell_a_inflight = collision_cache.get_or_create_cell(&owner_a);
+        assert!(cell_a_inflight.get().is_none());
+        let cell_b = collision_cache.get_or_create_cell(&owner_b);
+        assert!(!Arc::ptr_eq(&cell_a_inflight, &cell_b));
+        assert!(!*cell_b.get_or_init(|| false));
+
+        // Concurrent lookup of A while B is resident in the same probe cluster
+        // must hit the exact same in-flight cell_a and complete it once.
+        let barrier_col = Arc::new(std::sync::Barrier::new(2));
+        let col_runs = Arc::new(AtomicUsize::new(0));
+        let col_threads: Vec<_> = (0..2)
+            .map(|_| {
+                let cache = Arc::clone(&collision_cache);
+                let b = Arc::clone(&barrier_col);
+                let runs = Arc::clone(&col_runs);
+                std::thread::spawn(move || {
+                    let oa = SortednessOwnerHandle::CacheDigest(digest_a);
+                    b.wait();
+                    let cell = cache.get_or_create_cell(&oa);
+                    *cell.get_or_init(|| {
+                        runs.fetch_add(1, AtomicOrdering::Relaxed);
+                        true
+                    })
+                })
+            })
+            .collect();
+        for t in col_threads {
+            assert!(t.join().expect("collision thread"));
+        }
+        assert_eq!(
+            col_runs.load(AtomicOrdering::Relaxed),
+            1,
+            "colliding A -> B -> A concurrent lookup must execute A's proof exactly once"
+        );
+        // Warm A -> B -> A re-lookups return the exact same completed cells.
+        assert!(Arc::ptr_eq(
+            &cell_a_inflight,
+            &collision_cache.get_or_create_cell(&owner_a)
+        ));
+        assert!(Arc::ptr_eq(
+            &cell_b,
+            &collision_cache.get_or_create_cell(&owner_b)
+        ));
     }
 
     /// Proves that on primary-key ties in `ingest_general_segment`, secondary

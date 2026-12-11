@@ -50,6 +50,7 @@ Local development mode (via mise):
 Options:
   -h, --help                Show this help text and exit.
   --debug                   Use/build debug binaries (target/debug) instead of dist.
+  --release                 Use/build non-LTO release binaries (target/profiling/release) for fast triage.
   All other flags are forwarded directly to `capacity clickbench`.
 
 Environment variables:
@@ -308,6 +309,7 @@ PY
 main() {
   local cli_args=()
   local debug_mode=0
+  local release_mode=0
   local arg
   for arg in "$@"; do
     case "$arg" in
@@ -317,6 +319,9 @@ main() {
         ;;
       --debug)
         debug_mode=1
+        ;;
+      --release)
+        release_mode=1
         ;;
       --)
         ;;
@@ -331,6 +336,9 @@ main() {
   if [[ "$debug_mode" -eq 1 ]]; then
     local_bin_dir="${REPO_ROOT}/target/debug"
     build_task="bench:build:debug"
+  elif [[ "$release_mode" -eq 1 ]]; then
+    local_bin_dir="${REPO_ROOT}/target/profiling/release"
+    build_task="bench:build:release"
   fi
   if is_truthy "${WYRD_CLICKBENCH_AUTO_BUILD:-0}"; then
     mise run "$build_task"

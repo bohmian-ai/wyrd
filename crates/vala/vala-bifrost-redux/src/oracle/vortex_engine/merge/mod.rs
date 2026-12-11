@@ -42,7 +42,7 @@ use super::key_layout::{FixedPlusStrOutputSlot, GroupKey};
 use super::memory::{IngestReservationPool, ScatterAccounting, TrackedReservation};
 use super::output::build_output_batches;
 use super::partitions::{
-    EmptyStrPartitions, FlushedPart, IngestOutput, IngestPartitions, NUM_PARTITIONS,
+    FixedPlusStrPartitions, FlushedPart, IngestOutput, IngestPartitions, NUM_PARTITIONS,
     PartitionInput, PartitionScatter, PartitionSlot, RadixSplitSpec,
 };
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSpec};
@@ -281,35 +281,34 @@ pub(crate) fn aggregate_output_partition(
                 schema.decode_keys(&raw, &store)
             },
         ),
-        IngestPartitions::FixedPlusStr {
-            schema,
-            main,
-            empty_str,
-        } => {
-            let mut all_batches = run_merge_parts(
-                main,
-                &part_indices,
-                &ctx,
-                &mut tracked,
-                |k_opt, ci| {
-                    let (fixed, hgs) = k_opt.expect("FixedPlusStr main never uses null side");
-                    match schema.output_order[ci] {
-                        FixedPlusStrOutputSlot::Fixed(fi) => {
-                            schema.fixed_schema.borrowed_sort_val(fixed, fi)
+        IngestPartitions::FixedPlusStr { schema, lanes } => match lanes {
+            FixedPlusStrPartitions::U64 { main, empty_str } => {
+                let mut all_batches = run_merge_parts(
+                    main,
+                    &part_indices,
+                    &ctx,
+                    &mut tracked,
+                    |k_opt, ci| {
+                        let k = k_opt.expect("FixedPlusStr main never uses null side");
+                        match schema.output_order[ci] {
+                            FixedPlusStrOutputSlot::Fixed(fi) => schema
+                                .fixed_schema
+                                .borrowed_sort_val(u128::from(k.fixed), fi),
+                            FixedPlusStrOutputSlot::Str => BorrowedSortVal::German(k.str),
                         }
-                        FixedPlusStrOutputSlot::Str => BorrowedSortVal::German(hgs.str),
-                    }
-                },
-                |ks| {
-                    let fk: Vec<u128> = ks.iter().map(|k| k.expect("non-null").0).collect();
-                    let sk: Vec<GermanStr> =
-                        ks.iter().map(|k| k.expect("non-null").1.str).collect();
-                    schema.decode_keys(&fk, &sk, &store)
-                },
-            )?;
-            let mut empty_batches = match empty_str {
-                EmptyStrPartitions::U64(parts_u64) => run_merge_parts(
-                    parts_u64,
+                    },
+                    |ks| {
+                        let fk: Vec<u128> = ks
+                            .iter()
+                            .map(|k| u128::from(k.expect("non-null").fixed))
+                            .collect();
+                        let sk: Vec<GermanStr> =
+                            ks.iter().map(|k| k.expect("non-null").str).collect();
+                        schema.decode_keys(&fk, &sk, &store)
+                    },
+                )?;
+                let mut empty_batches = run_merge_parts(
+                    empty_str,
                     &part_indices,
                     &ctx,
                     &mut tracked,
@@ -331,9 +330,34 @@ pub(crate) fn aggregate_output_partition(
                         let sk = vec![GermanStr::EMPTY; fk.len()];
                         schema.decode_keys(&fk, &sk, &store)
                     },
-                )?,
-                EmptyStrPartitions::U128(parts_u128) => run_merge_parts(
-                    parts_u128,
+                )?;
+                all_batches.append(&mut empty_batches);
+                Ok(all_batches)
+            }
+            FixedPlusStrPartitions::U128 { main, empty_str } => {
+                let mut all_batches = run_merge_parts(
+                    main,
+                    &part_indices,
+                    &ctx,
+                    &mut tracked,
+                    |k_opt, ci| {
+                        let (fixed, hgs) = k_opt.expect("FixedPlusStr main never uses null side");
+                        match schema.output_order[ci] {
+                            FixedPlusStrOutputSlot::Fixed(fi) => {
+                                schema.fixed_schema.borrowed_sort_val(fixed, fi)
+                            }
+                            FixedPlusStrOutputSlot::Str => BorrowedSortVal::German(hgs.str),
+                        }
+                    },
+                    |ks| {
+                        let fk: Vec<u128> = ks.iter().map(|k| k.expect("non-null").0).collect();
+                        let sk: Vec<GermanStr> =
+                            ks.iter().map(|k| k.expect("non-null").1.str).collect();
+                        schema.decode_keys(&fk, &sk, &store)
+                    },
+                )?;
+                let mut empty_batches = run_merge_parts(
+                    empty_str,
                     &part_indices,
                     &ctx,
                     &mut tracked,
@@ -351,11 +375,11 @@ pub(crate) fn aggregate_output_partition(
                         let sk = vec![GermanStr::EMPTY; fk.len()];
                         schema.decode_keys(&fk, &sk, &store)
                     },
-                )?,
-            };
-            all_batches.append(&mut empty_batches);
-            Ok(all_batches)
-        }
+                )?;
+                all_batches.append(&mut empty_batches);
+                Ok(all_batches)
+            }
+        },
     }
 }
 
@@ -1612,6 +1636,72 @@ pub(crate) fn execute_merge_partition_with_all_thresholds<K: GroupKey>(
     res
 }
 
+/// Output of [`execute_merge_partitions_reusing_flat_slab`] capturing merged
+/// batches and per-partition `(ptr, capacity)` snapshots of the retained
+/// [`FlatSlabScratch::keys`] buffer.
+#[cfg(test)]
+pub(crate) struct FlatSlabReuseResult {
+    /// Finalized output batches across all merged partitions.
+    pub(crate) batches: Vec<RecordBatch>,
+    /// `(flat_slab.keys.as_ptr() as usize, flat_slab.keys.capacity())` recorded
+    /// after each merged partition.
+    pub(crate) keys_snapshots: Vec<(usize, usize)>,
+}
+
+/// Executes the merge stage across multiple partitions reusing ONE
+/// [`FlatSlabScratch`], ONE [`MergeTable`], and ONE [`MergeScratch`] (matching
+/// production [`run_merge_parts`]) with explicit `(direct, leaf_128, two_level)`
+/// thresholds.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if memory reservation, distinct dedup, key
+/// decoding, or batch construction fails.
+#[cfg(test)]
+pub(crate) fn execute_merge_partitions_reusing_flat_slab<K: GroupKey>(
+    inputs: Vec<PartitionInput<K>>,
+    ctx: &MergeContext<'_>,
+    tracked: &mut TrackedReservation,
+    thresholds_tuple: (usize, usize, usize),
+    key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
+    decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
+) -> DataFusionResult<FlatSlabReuseResult> {
+    let mut scratch = MergeScratch::<K>::new(ctx.aggs.len());
+    let mut reusable_table = MergeTable::<K>::new(ctx.aggs);
+    let mut flat_slab = FlatSlabScratch::<K>::new();
+    tracked.sync_exact(scratch.allocated_bytes())?;
+    let thresholds = MergeThresholds {
+        direct: thresholds_tuple.0,
+        leaf_128: thresholds_tuple.1,
+        two_level: thresholds_tuple.2,
+    };
+    let mut batches = Vec::new();
+    let mut keys_snapshots = Vec::with_capacity(inputs.len());
+    for inp in inputs {
+        let mut part_batches = execute_merge_partition_inner(
+            inp,
+            ctx,
+            thresholds,
+            tracked,
+            &mut scratch,
+            &mut reusable_table,
+            &mut flat_slab,
+            key_sort_val,
+            decode_keys,
+        )?;
+        keys_snapshots.push((flat_slab.keys.as_ptr() as usize, flat_slab.keys.capacity()));
+        batches.append(&mut part_batches);
+    }
+    drop(flat_slab);
+    drop(reusable_table);
+    drop(scratch);
+    tracked.sync_exact(0)?;
+    Ok(FlatSlabReuseResult {
+        batches,
+        keys_snapshots,
+    })
+}
+
 /// Core merge partition execution sharing `scratch`, `reusable_table`, and
 /// `flat_slab` across all partitions owned by a single output-partition worker.
 ///
@@ -1721,7 +1811,7 @@ fn execute_merge_partition_inner<K: GroupKey>(
         }
     }
 
-    let use_flat_slab = scatter_spec.cols.is_empty() && size_of::<K>() <= 16;
+    let use_flat_slab = scatter_spec.cols.is_empty() && size_of::<K>() <= 24;
     let use_two_level = total_rows > thresholds.two_level;
     if use_flat_slab && !use_two_level {
         // 1-pass L2-resident 64- or 128-way contiguous flat-slab scatter reusing

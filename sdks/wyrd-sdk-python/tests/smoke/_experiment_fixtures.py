@@ -1137,7 +1137,14 @@ def _extract_response_calls(response_payload: Any) -> tuple[str, ...]:
             continue
         name = str(item.get("name") or "")
         raw_args = item.get("arguments")
-        args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args else {}
+        if isinstance(raw_args, str) and raw_args:
+            try:
+                args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                labels.append(f"{name}(invalid_json)" if name else "invalid_json")
+                continue
+        else:
+            args = {}
         if name == "wyrd_describe_tool" and isinstance(args, Mapping):
             if isinstance(args.get("tools"), list):
                 joined = ", ".join(str(t) for t in args["tools"])

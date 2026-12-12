@@ -104,6 +104,13 @@ pub(crate) struct VortexAttemptContext {
     /// Stable column IDs whose front-coded dictionaries are consumed strictly
     /// for hash/fingerprint identity without expanding full string payloads.
     hash_only_cols: RwLock<std::collections::HashSet<u32>>,
+    /// Stable column IDs whose front-coded dictionaries are consumed for
+    /// hash/fingerprint identity alongside pushed emptiness/nullability
+    /// predicates (`= ''`, `<> ''`, `IS [NOT] NULL`), served as compact
+    /// emptiness-preserving `VarBinView`s attached to `16 B/code`
+    /// [`CachedFrontCodedFingerprintsEntry`] tables without full payload
+    /// expansion.
+    hash_only_emptiness_cols: RwLock<std::collections::HashSet<u32>>,
 }
 
 impl VortexAttemptContext {
@@ -115,6 +122,7 @@ impl VortexAttemptContext {
             memory_pool: RwLock::new(None),
             length_only_cols: RwLock::new(HashMap::new()),
             hash_only_cols: RwLock::new(std::collections::HashSet::new()),
+            hash_only_emptiness_cols: RwLock::new(std::collections::HashSet::new()),
         })
     }
 
@@ -171,6 +179,25 @@ impl VortexAttemptContext {
     #[must_use]
     fn is_hash_only_col(&self, col_id: u32) -> bool {
         self.hash_only_cols
+            .read()
+            .is_ok_and(|guard| guard.contains(&col_id))
+    }
+
+    /// Replaces the set of column IDs eligible for front-coded fingerprint-only
+    /// dictionary consumption with emptiness/nullability predicate preservation
+    /// (`= ''`, `<> ''`, `IS [NOT] NULL`) without full string payload expansion.
+    pub(crate) fn bind_hash_only_emptiness_cols(&self, cols: impl IntoIterator<Item = u32>) {
+        if let Ok(mut guard) = self.hash_only_emptiness_cols.write() {
+            guard.clear();
+            guard.extend(cols);
+        }
+    }
+
+    /// Returns whether `col_id` is marked for hash/fingerprint-only dictionary
+    /// consumption with emptiness/nullability predicate preservation.
+    #[must_use]
+    fn is_hash_only_emptiness_col(&self, col_id: u32) -> bool {
+        self.hash_only_emptiness_cols
             .read()
             .is_ok_and(|guard| guard.contains(&col_id))
     }
@@ -320,6 +347,7 @@ impl Drop for HashOnlyColsGuard {
     fn drop(&mut self) {
         if let Some(attempt) = self.attempt.take() {
             attempt.bind_hash_only_cols(std::iter::empty());
+            attempt.bind_hash_only_emptiness_cols(std::iter::empty());
         }
         if let Some(fc_cache) = self.fc_cache.take() {
             fc_cache.clear_hash_only_front_coded_keys();
@@ -349,6 +377,22 @@ pub(crate) fn scoped_bind_hash_only_cols(
     HashOnlyColsGuard { attempt, fc_cache }
 }
 
+/// Captures a [`HashOnlyColsGuard`] directly from an active [`VortexSession`]
+/// so operators whose `hash_only_cols` / `hash_only_emptiness_cols` were bound
+/// via [`bind_plan_attempt_context`] deterministically release any governed
+/// `hash_only_front_coded_keys` reservation when ingest completes or aborts.
+#[must_use]
+pub(crate) fn scoped_hash_only_guard_from_session(session: &VortexSession) -> HashOnlyColsGuard {
+    use vortex::session::SessionExt as _;
+    let attempt = session
+        .get_opt::<VortexAttemptSession>()
+        .map(|var| Arc::clone(&var.0));
+    let fc_cache = session
+        .get_opt::<VortexFrontCodedCacheSession>()
+        .map(|var| Arc::clone(&var.0));
+    HashOnlyColsGuard { attempt, fc_cache }
+}
+
 /// Resolves a raw front-coded dictionary `values` array into a governed
 /// 16-byte-per-code [`CachedFrontCodedFingerprintsEntry`] when `exec_ctx`'s
 /// session carries a [`FrontCodedDictCache`] and `values` belongs to a
@@ -367,6 +411,9 @@ pub(crate) fn try_resolve_front_coded_fingerprints(
     exec_ctx: &mut vortex::array::ExecutionCtx,
 ) -> DataFusionResult<Option<Arc<CachedFrontCodedFingerprintsEntry>>> {
     use vortex::session::SessionExt as _;
+    if let Some(entry) = extract_front_coded_fingerprints(values) {
+        return Ok(Some(entry));
+    }
     let Some(fc_cache) = exec_ctx
         .session()
         .get_opt::<VortexFrontCodedCacheSession>()
@@ -512,13 +559,21 @@ pub(super) fn bind_plan_attempt_context(
     {
         bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());
         let len_only_cols = super::vortex_engine::dict_eval::length_and_emptiness_only_col_ids(agg);
-        if let Some(session_var) = {
+        let (hash_only_cols, hash_only_emptiness_cols) =
+            super::vortex_engine::ingest::hash_only_col_ids_for_vortex_agg(agg);
+        let session = agg.vortex_source().vortex_session();
+        {
             use vortex::session::SessionExt as _;
-            agg.vortex_source()
-                .vortex_session()
-                .get_opt::<VortexAttemptSession>()
-        } {
-            session_var.0.bind_length_only_cols(len_only_cols);
+            if let Some(session_var) = session.get_opt::<VortexAttemptSession>() {
+                session_var.0.bind_length_only_cols(len_only_cols);
+                session_var.0.bind_hash_only_cols(hash_only_cols);
+                session_var
+                    .0
+                    .bind_hash_only_emptiness_cols(hash_only_emptiness_cols);
+            }
+            if let Some(fc_var) = session.get_opt::<VortexFrontCodedCacheSession>() {
+                fc_var.0.clear_hash_only_front_coded_keys();
+            }
         }
     }
     for child in plan.children() {
@@ -1756,10 +1811,18 @@ pub(crate) struct CachedFrontCodedFingerprintsEntry {
     /// Original front-coded source array retained for O(1) single-block
     /// deferred exact-byte resolution on collision or Top-K winner emission.
     raw_encoded: vortex::array::ArrayRef,
+    /// First dictionary code whose valid entry is the empty string `""`, if any.
+    empty_code: Option<u32>,
+    /// Additional dictionary codes whose valid entry is `""` when a dictionary
+    /// contains duplicate empty entries (`None` in all deduplicated dicts).
+    extra_empty_codes: Option<Arc<[u32]>>,
     /// Bounded FIFO memo of decoded `<= 32`-entry restart blocks for compressed
     /// (`OnPair`/`Pco`) sources so repeated candidate and sibling lookups avoid
     /// re-decompressing the same restart block.
     block_memo: std::sync::Mutex<RestartBlockMemo>,
+    /// Query-execution memory pool used to govern lazy restart-block decode and
+    /// streamed entry-visit scratch buffers.
+    pool: Option<Arc<dyn MemoryPool>>,
     /// Query-execution memory reservation held for the exact lifetime of this
     /// retained entry (`16 B/code` table + validity + defined struct/map overhead).
     _reservation: Option<MemoryReservation>,
@@ -1779,6 +1842,9 @@ pub(crate) struct CachedFrontCodedFingerprintsEntry {
     /// any single [`Self::resolve_entry_bytes_into`] call.
     #[cfg(test)]
     max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize,
+    /// Test-only counter of entries visited via [`Self::visit_entries_streamed`].
+    #[cfg(test)]
+    streamed_entries_visited: std::sync::atomic::AtomicUsize,
 }
 
 impl CachedFrontCodedFingerprintsEntry {
@@ -1794,13 +1860,240 @@ impl CachedFrontCodedFingerprintsEntry {
         Self {
             table: Arc::new(table),
             raw_encoded,
+            empty_code: None,
+            extra_empty_codes: None,
             block_memo: std::sync::Mutex::new(RestartBlockMemo::default()),
+            pool: None,
             _reservation: None,
             _resident: None,
             resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
             decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
             max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
+            streamed_entries_visited: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Attaches a [`MemoryPool`] to a test [`CachedFrontCodedFingerprintsEntry`]
+    /// so lazy resolution and streamed traversal tests can assert memory-pool
+    /// refusal before allocation.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_pool_for_test(mut self, pool: Arc<dyn MemoryPool>) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
+    /// Returns the number of entries visited via [`Self::visit_entries_streamed`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn streamed_entries_visited(&self) -> usize {
+        self.streamed_entries_visited
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns `true` when `code` is a valid empty-string (`""`) dictionary entry.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_empty_code(&self, code: u32) -> bool {
+        if self.empty_code == Some(code) {
+            return true;
+        }
+        self.extra_empty_codes
+            .as_deref()
+            .is_some_and(|extra| extra.contains(&code))
+    }
+
+    /// Returns the unique empty-string code when the dictionary contains
+    /// strictly one empty entry, enabling O(1) register comparison on hot loops.
+    #[inline]
+    #[must_use]
+    pub(crate) fn unique_empty_code(&self) -> Option<u32> {
+        if self.extra_empty_codes.is_none() {
+            self.empty_code
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the exact UTF-8/binary bytes of dictionary entry `code` using
+    /// the shared Oracle [`VortexSession`] and invokes `f` with the resolved
+    /// `Option<&[u8]>` while the scratch reservation remains live, decoding
+    /// only the enclosing `<= 32`-entry restart block without expanding the
+    /// full dictionary.
+    ///
+    /// Governs transient decode and scratch growth (using the exact `old + next`
+    /// peak already computed by [`Self::resolve_entry_bytes_into`]) against
+    /// `self.pool` when bound, and drops the scratch buffer BEFORE releasing
+    /// its memory reservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if the memory pool refuses scratch growth or if
+    /// the front-coded restart block cannot be decoded.
+    pub(crate) fn with_resolved_entry_bytes<R>(
+        &self,
+        code: u32,
+        f: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> VortexResult<R> {
+        use vortex::array::VortexSessionExecute as _;
+        let mut exec_ctx = ORACLE_VORTEX_SESSION.create_execution_ctx();
+        let mut scratch_res = self.pool.as_ref().map(|pool| {
+            MemoryConsumer::new("bifrost-vortex-front-coded-lazy-resolve").register(pool)
+        });
+        let mut out = Vec::<u8>::new();
+        let mut admit = |peak_bytes: usize| -> VortexResult<()> {
+            if let Some(ref mut res) = scratch_res {
+                if peak_bytes > res.size() {
+                    res.try_grow(peak_bytes.saturating_sub(res.size())).map_err(|err| {
+                        vortex::error::vortex_err!(
+                            "query memory pool exhausted growing lazy front-coded resolve scratch: {err}"
+                        )
+                    })?;
+                } else if peak_bytes < res.size() {
+                    res.shrink(res.size().saturating_sub(peak_bytes));
+                }
+            }
+            Ok(())
+        };
+        let valid = self.resolve_entry_bytes_into(code, &mut out, &mut exec_ctx, &mut admit)?;
+        let result = f(valid.then_some(out.as_slice()));
+        drop(out);
+        drop(scratch_res);
+        Ok(result)
+    }
+
+    /// Streams every entry `(code, Option<&[u8]>)` of this front-coded
+    /// dictionary in a single pass using one `O(max_entry_len)` rolling buffer
+    /// governed by `pool` (or `self.pool`), with full `old + next` reallocation
+    /// overlap admission and zero full `FlatDict` expansion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on memory-pool refusal,
+    /// [`DataFusionError::Execution`] on cooperative cancellation,
+    /// [`DataFusionError::External`] on corrupt front-coded data, or propagates
+    /// any error returned by `f`.
+    pub(crate) fn visit_entries_streamed(
+        &self,
+        pool: Option<&Arc<dyn MemoryPool>>,
+        cancel: Option<&CancellationToken>,
+        mut f: impl FnMut(u32, Option<&[u8]>) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
+
+        let mut exec_ctx = ORACLE_VORTEX_SESSION.create_execution_ctx();
+        let active_pool = pool.or(self.pool.as_ref());
+        let n = self.raw_encoded.len();
+        let mut staging_res = active_pool
+            .map(|p| MemoryConsumer::new("bifrost-vortex-front-coded-stream-staging").register(p));
+        let source = if let Some(borrowed) =
+            FrontCodedEncodedSource::try_borrow(&self.raw_encoded, &mut exec_ctx)
+        {
+            borrowed
+        } else {
+            let staging_est = usize::try_from(self.raw_encoded.nbytes())
+                .unwrap_or(0)
+                .max(n.saturating_mul(std::mem::size_of::<u128>()));
+            if let Some(ref mut res) = staging_res {
+                res.try_grow(staging_est)?;
+            }
+            let vbv = self
+                .raw_encoded
+                .clone()
+                .execute::<VarBinViewArray>(&mut exec_ctx)
+                .map_err(|err| DataFusionError::External(Box::new(err)))?;
+            let buffers = vbv
+                .data_buffers()
+                .iter()
+                .map(|handle| handle.as_host().clone())
+                .collect();
+            FrontCodedEncodedSource::VarBinView { vbv, buffers }
+        };
+
+        let initial_cap = 128_usize;
+        let mut rolling_res = active_pool
+            .map(|p| MemoryConsumer::new("bifrost-vortex-front-coded-stream-rolling").register(p));
+        if let Some(ref mut res) = rolling_res {
+            res.try_grow(initial_cap)?;
+        }
+        let mut rolling_buf: Vec<u8> = Vec::new();
+        if rolling_buf.try_reserve_exact(initial_cap).is_err() {
+            return Err(DataFusionError::ResourcesExhausted(
+                "allocator refused front-coded streamed rolling buffer".to_owned(),
+            ));
+        }
+        let mut reserved_cap = rolling_buf.capacity();
+        if let Some(ref mut res) = rolling_res
+            && reserved_cap > res.size()
+        {
+            res.try_grow(reserved_cap - res.size())?;
+        }
+        let all_valid = self.table.validity.is_none();
+
+        for idx in 0..n {
+            if idx.trailing_zeros() >= 10 && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            let code = u32::try_from(idx).expect("dictionary code fits in u32");
+            #[cfg(test)]
+            {
+                self.streamed_entries_visited
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if !all_valid && !self.table.is_valid(code) {
+                rolling_buf.clear();
+                f(code, None)?;
+                continue;
+            }
+            let encoded = source.encoded_slice(idx).ok_or_else(|| {
+                DataFusionError::External(Box::new(vortex::error::vortex_err!(
+                    "corrupt front-coded dictionary entry at index {idx}"
+                )))
+            })?;
+            let (shared, suffix) = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+                (0_usize, encoded)
+            } else {
+                parse_front_coded_prefix(encoded, idx, rolling_buf.len())
+                    .map_err(|err| DataFusionError::External(Box::new(err)))?
+            };
+            let needed_len = shared.saturating_add(suffix.len());
+            if needed_len > reserved_cap {
+                let next_cap = needed_len.next_power_of_two();
+                if let Some(ref mut res) = rolling_res {
+                    res.try_grow(next_cap)?;
+                }
+                if rolling_buf
+                    .try_reserve_exact(next_cap.saturating_sub(rolling_buf.len()))
+                    .is_err()
+                {
+                    if let Some(ref mut res) = rolling_res {
+                        res.shrink(next_cap.min(res.size()));
+                    }
+                    return Err(DataFusionError::ResourcesExhausted(
+                        "allocator refused growing front-coded streamed rolling buffer".to_owned(),
+                    ));
+                }
+                let old_cap = reserved_cap;
+                reserved_cap = rolling_buf.capacity();
+                if let Some(ref mut res) = rolling_res {
+                    res.shrink(old_cap.min(res.size()));
+                    let extra = reserved_cap.saturating_sub(next_cap);
+                    if extra > 0 {
+                        res.try_grow(extra)?;
+                    }
+                }
+            }
+            rolling_buf.truncate(shared);
+            rolling_buf.extend_from_slice(suffix);
+            f(code, Some(rolling_buf.as_slice()))?;
+        }
+        drop(rolling_buf);
+        drop(rolling_res);
+        drop(source);
+        drop(staging_res);
+        Ok(())
     }
 
     /// Returns the number of deferred restart-block decodes performed on this
@@ -2317,6 +2610,8 @@ fn build_front_coded_fingerprints_direct(
     let mut fingerprints = Vec::with_capacity(n);
     let mut rolling_buf: Vec<u8> = Vec::with_capacity(initial_rolling_cap);
     let mut reserved_rolling_cap = rolling_buf.capacity();
+    let mut empty_code: Option<u32> = None;
+    let mut extra_empty_codes: Vec<u32> = Vec::new();
 
     for idx in 0..n {
         if !all_valid && !mask.value(idx) {
@@ -2338,19 +2633,80 @@ fn build_front_coded_fingerprints_direct(
         let needed_len = shared.saturating_add(suffix.len());
         if needed_len > reserved_rolling_cap {
             let next_cap = needed_len.next_power_of_two();
-            let delta = next_cap.saturating_sub(reserved_rolling_cap);
+            // Admit full `old + next` reallocation overlap BEFORE growing
+            // `rolling_buf`, then release `old` once the buffer moves.
             if let Some(ref mut res) = table_res {
-                res.try_grow(delta).map_err(|err| {
+                res.try_grow(next_cap).map_err(|err| {
                     FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
                         "query memory pool exhausted growing fingerprint rolling scratch: {err}"
                     ))
                 })?;
             }
-            rolling_buf.reserve(next_cap.saturating_sub(rolling_buf.len()));
+            if rolling_buf
+                .try_reserve_exact(next_cap.saturating_sub(rolling_buf.len()))
+                .is_err()
+            {
+                if let Some(ref mut res) = table_res {
+                    res.shrink(next_cap.min(res.size()));
+                }
+                return Err(FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                    "allocator refused growing fingerprint rolling scratch"
+                )));
+            }
+            let old_cap = reserved_rolling_cap;
             reserved_rolling_cap = rolling_buf.capacity();
+            if let Some(ref mut res) = table_res {
+                res.shrink(old_cap.min(res.size()));
+                let extra = reserved_rolling_cap.saturating_sub(next_cap);
+                if extra > 0 {
+                    res.try_grow(extra).map_err(|err| {
+                        FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                            "query memory pool exhausted reconciling fingerprint rolling scratch: {err}"
+                        ))
+                    })?;
+                }
+            }
         }
         rolling_buf.truncate(shared);
         rolling_buf.extend_from_slice(suffix);
+        if rolling_buf.is_empty()
+            && let Ok(code_u32) = u32::try_from(idx)
+        {
+            if empty_code.is_none() {
+                empty_code = Some(code_u32);
+            } else {
+                if extra_empty_codes.len() == extra_empty_codes.capacity() {
+                    let old_cap_bytes = extra_empty_codes
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<u32>());
+                    let next_cap = extra_empty_codes.capacity().saturating_mul(2).max(4);
+                    let next_cap_bytes = next_cap.saturating_mul(std::mem::size_of::<u32>());
+                    // Admit full `old + next` reallocation overlap BEFORE growing.
+                    if let Some(ref mut res) = table_res {
+                        res.try_grow(next_cap_bytes).map_err(|err| {
+                            FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                                "query memory pool exhausted growing duplicate empty-code list: {err}"
+                            ))
+                        })?;
+                    }
+                    if extra_empty_codes
+                        .try_reserve_exact(next_cap.saturating_sub(extra_empty_codes.len()))
+                        .is_err()
+                    {
+                        if let Some(ref mut res) = table_res {
+                            res.shrink(next_cap_bytes.min(res.size()));
+                        }
+                        return Err(FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                            "allocator refused growing duplicate empty-code list"
+                        )));
+                    }
+                    if let Some(ref mut res) = table_res {
+                        res.shrink(old_cap_bytes.min(res.size()));
+                    }
+                }
+                extra_empty_codes.push(code_u32);
+            }
+        }
         fingerprints.push([
             primary_hasher.hash_bytes(&rolling_buf),
             secondary_hasher.hash_bytes(&rolling_buf),
@@ -2359,18 +2715,41 @@ fn build_front_coded_fingerprints_direct(
     drop(rolling_buf);
     drop(source);
 
+    let extra_empty_bytes = extra_empty_codes
+        .len()
+        .saturating_mul(std::mem::size_of::<u32>());
+    // Admit transient `Vec -> Box<[u32]> -> Arc<[u32]>` conversion overlap BEFORE converting.
+    if extra_empty_bytes > 0
+        && let Some(ref mut res) = table_res
+    {
+        res.try_grow(extra_empty_bytes).map_err(|err| {
+            FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                "query memory pool exhausted finalizing duplicate empty-code metadata: {err}"
+            ))
+        })?;
+    }
+    let extra_empty_arc = (!extra_empty_codes.is_empty())
+        .then(|| Arc::<[u32]>::from(extra_empty_codes.into_boxed_slice()));
+    let final_retained_bytes = retained_bytes.saturating_add(extra_empty_bytes);
     if let Some(ref mut res) = table_res {
-        let excess = res.size().saturating_sub(retained_bytes);
-        if excess > 0 {
-            res.shrink(excess);
+        if res.size() > final_retained_bytes {
+            res.shrink(res.size() - final_retained_bytes);
+        } else if final_retained_bytes > res.size() {
+            res.try_grow(final_retained_bytes - res.size())
+                .map_err(|err| {
+                    FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                        "query memory pool exhausted reserving duplicate empty-code metadata: {err}"
+                    ))
+                })?;
         }
     }
 
     immutable_file_cache.record_fingerprint_only_build();
 
-    let memo_res = attempt
-        .memory_pool()
-        .map(|pool| MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo").register(&pool));
+    let attempt_pool = attempt.memory_pool();
+    let memo_res = attempt_pool
+        .as_ref()
+        .map(|pool| MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo").register(pool));
 
     Ok(CachedFrontCodedFingerprintsEntry {
         table: Arc::new(DictFingerprintTable {
@@ -2378,7 +2757,10 @@ fn build_front_coded_fingerprints_direct(
             validity: (!all_valid).then(|| mask.to_bit_buffer()),
         }),
         raw_encoded: values.clone(),
+        empty_code,
+        extra_empty_codes: extra_empty_arc,
         block_memo: std::sync::Mutex::new(RestartBlockMemo::with_reservation(memo_res)),
+        pool: attempt_pool,
         _reservation: table_res,
         _resident: None,
         #[cfg(test)]
@@ -2387,6 +2769,8 @@ fn build_front_coded_fingerprints_direct(
         decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
         #[cfg(test)]
         max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        streamed_entries_visited: std::sync::atomic::AtomicUsize::new(0),
     })
 }
 
@@ -2886,6 +3270,110 @@ impl CachedFrontCodedLengths {
         let _ = slot.set(built.clone());
         Ok(built)
     }
+}
+
+/// Zero-copy external buffer owner attaching a
+/// [`CachedFrontCodedFingerprintsEntry`] to the 1-byte `'x'` backing buffer of
+/// an emptiness-preserving `VarBinViewArray` so Vortex pushed predicates
+/// (`= ''`, `<> ''`, `IS [NOT] NULL`) evaluate natively while downstream
+/// grouping operators extract the `16 B/code` fingerprint table in `O(1)`.
+struct FrontCodedFingerprintsOwner {
+    /// Retained `16 B/code` fingerprint entry kept alive for the lifetime of
+    /// the returned `VarBinViewArray`.
+    entry: Arc<CachedFrontCodedFingerprintsEntry>,
+    /// Execution-pool reservation covering the compact `BinaryView` descriptor
+    /// array (`len * 16` bytes) for the lifetime of the returned `VarBinViewArray`.
+    _views_reservation: Option<MemoryReservation>,
+}
+
+impl AsRef<[u8]> for FrontCodedFingerprintsOwner {
+    fn as_ref(&self) -> &[u8] {
+        b"x"
+    }
+}
+
+/// Extracts [`CachedFrontCodedFingerprintsEntry`] in `O(1)` when `array` is an
+/// emptiness-preserving `VarBinViewArray` produced by
+/// [`varbinview_from_front_coded_fingerprints_emptiness`].
+#[must_use]
+pub(crate) fn extract_front_coded_fingerprints(
+    array: &vortex::array::ArrayRef,
+) -> Option<Arc<CachedFrontCodedFingerprintsEntry>> {
+    use vortex::array::arrays::VarBinView;
+    let vbv = array.as_opt::<VarBinView>()?;
+    let host = vbv.data_buffers().first()?.as_host_opt()?;
+    let owner = host.external_owner::<FrontCodedFingerprintsOwner>()?;
+    if vbv.len() != owner.entry.table.len() {
+        return None;
+    }
+    Some(Arc::clone(&owner.entry))
+}
+
+/// Wraps a [`CachedFrontCodedFingerprintsEntry`] into a compact
+/// emptiness-preserving `VarBinViewArray` (`""` for empty/NULL entries, inlined
+/// `"x"` for non-empty entries, exact `Validity`, and exact `dtype`) so Vortex
+/// pushed emptiness/nullability predicates evaluate natively without expanding
+/// full front-coded string payloads.
+///
+/// # Errors
+///
+/// Returns a Vortex error if reserving the compact `BinaryView` descriptor
+/// buffer against `attempt`'s memory pool fails.
+fn varbinview_from_front_coded_fingerprints_emptiness(
+    entry: &Arc<CachedFrontCodedFingerprintsEntry>,
+    dtype: vortex::array::dtype::DType,
+    attempt: &VortexAttemptContext,
+) -> VortexResult<vortex::array::ArrayRef> {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::arrays::varbinview::BinaryView;
+    use vortex::array::validity::Validity;
+
+    let n = entry.table.len();
+    let views_bytes = n.saturating_mul(std::mem::size_of::<BinaryView>());
+    let views_reservation = reserve_execution_before_alloc(
+        attempt,
+        "bifrost-vortex-front-coded-fp-emptiness-views",
+        views_bytes,
+        "allocating emptiness-preserving BinaryView descriptors for fingerprint-only dict",
+    )?;
+    let mut views = Vec::<BinaryView>::new();
+    if views.try_reserve_exact(n).is_err() {
+        return Err(vortex::error::vortex_err!(
+            "allocator refused emptiness-preserving BinaryView descriptors"
+        ));
+    }
+    let non_empty_view = BinaryView::make_view(b"x", 0, 0);
+    for idx in 0..n {
+        let code = u32::try_from(idx).unwrap_or(u32::MAX);
+        if !entry.table.is_valid(code) || entry.is_empty_code(code) {
+            views.push(BinaryView::empty_view());
+        } else {
+            views.push(non_empty_view);
+        }
+    }
+    let (dtype, validity) = match &entry.table.validity {
+        None => {
+            let validity = Validity::from(dtype.nullability());
+            (dtype, validity)
+        }
+        Some(bits) => (dtype.as_nullable(), Validity::from(bits.clone())),
+    };
+    let data_buf = ByteBuffer::from_external_owner(
+        FrontCodedFingerprintsOwner {
+            entry: Arc::clone(entry),
+            _views_reservation: views_reservation,
+        },
+        Alignment::of::<u8>(),
+    );
+    let views_buf = vortex::buffer::Buffer::<BinaryView>::from(views).into_byte_buffer();
+    let arr = VarBinViewArray::new_handle(
+        BufferHandle::new_host(views_buf),
+        Arc::from([BufferHandle::new_host(data_buf)]),
+        dtype,
+        validity,
+    );
+    Ok(arr.into_array())
 }
 
 /// Zero-copy external buffer owner attaching [`CachedFrontCodedLengthsEntry`]
@@ -3668,13 +4156,17 @@ impl FrontCodedDictCache {
                 .front_coded_fingerprints()
                 .get(key)
         {
-            let memo_res = self.attempt.memory_pool().map(|pool| {
-                MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo").register(&pool)
+            let attempt_pool = self.attempt.memory_pool();
+            let memo_res = attempt_pool.as_ref().map(|pool| {
+                MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo").register(pool)
             });
             let entry = Arc::new(CachedFrontCodedFingerprintsEntry {
                 table: Arc::clone(&resident.table),
                 raw_encoded: resident.raw_encoded.clone(),
+                empty_code: resident.empty_code,
+                extra_empty_codes: resident.extra_empty_codes.clone(),
                 block_memo: std::sync::Mutex::new(RestartBlockMemo::with_reservation(memo_res)),
+                pool: attempt_pool,
                 _reservation: None,
                 _resident: Some(resident),
                 #[cfg(test)]
@@ -3683,6 +4175,8 @@ impl FrontCodedDictCache {
                 decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                streamed_entries_visited: std::sync::atomic::AtomicUsize::new(0),
             });
             let mut guard = self
                 .fingerprints_cache
@@ -3722,6 +4216,8 @@ impl FrontCodedDictCache {
                         key,
                         Arc::clone(&entry.table),
                         entry.raw_encoded.clone(),
+                        entry.empty_code,
+                        entry.extra_empty_codes.clone(),
                         resources,
                     );
             }
@@ -4261,6 +4757,14 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
             self.record_hash_only_front_coded_key(key)?;
             return Ok(values);
         }
+        if is_mapped && self.attempt.is_hash_only_emptiness_col(key.col_id) {
+            let entry = self.decode_front_coded_fingerprints_sync(&values, exec_ctx)?;
+            return varbinview_from_front_coded_fingerprints_emptiness(
+                &entry,
+                dtype,
+                &self.attempt,
+            );
+        }
         let cancel = self.attempt.cancellation_token();
         let _leader_guard = match self.acquire_cold_flight_sync(key, &cancel)? {
             ColdFlightAcquire::Cached(retained) => {
@@ -4446,6 +4950,15 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
             if is_mapped && self.attempt.is_hash_only_col(key.col_id) {
                 self.record_hash_only_front_coded_key(key)?;
                 return Ok(values);
+            }
+            if is_mapped && self.attempt.is_hash_only_emptiness_col(key.col_id) {
+                let mut exec_ctx = session.create_execution_ctx();
+                let entry = self.decode_front_coded_fingerprints_sync(&values, &mut exec_ctx)?;
+                return varbinview_from_front_coded_fingerprints_emptiness(
+                    &entry,
+                    dtype,
+                    &self.attempt,
+                );
             }
             let cancel = self.attempt.cancellation_token();
             let _leader_guard = match self.acquire_cold_flight_async(key, &cancel).await? {
@@ -5032,6 +5545,10 @@ pub(crate) struct ResidentFrontCodedFingerprints {
     /// Original front-coded source array retained for O(1) deferred
     /// single-block exact-byte resolution on collision or Top-K winner emission.
     raw_encoded: vortex::array::ArrayRef,
+    /// First dictionary code whose valid entry is `""`, if any.
+    empty_code: Option<u32>,
+    /// Additional dictionary codes whose valid entry is `""`, if duplicates exist.
+    extra_empty_codes: Option<Arc<[u32]>>,
     /// Exact retained byte weight for this resident entry (table + compressed
     /// source + resident struct + `Arc` header + slot metadata).
     #[cfg(test)]
@@ -5166,10 +5683,15 @@ impl FrontCodedFingerprintsStore {
         key: FlatDictKey,
         table: Arc<DictFingerprintTable>,
         raw_encoded: vortex::array::ArrayRef,
+        empty_code: Option<u32>,
+        extra_empty_codes: Option<Arc<[u32]>>,
         resources: &OracleMetadataResources,
     ) {
+        let extra_empty_bytes = extra_empty_codes
+            .as_deref()
+            .map_or(0, |s| s.len().saturating_mul(std::mem::size_of::<u32>()));
         let charged_bytes = Self::entry_charged_bytes(
-            table.retained_bytes(),
+            table.retained_bytes().saturating_add(extra_empty_bytes),
             usize::try_from(raw_encoded.nbytes()).unwrap_or(0),
         );
         let mut guard = self
@@ -5218,6 +5740,8 @@ impl FrontCodedFingerprintsStore {
                 entry: Arc::new(ResidentFrontCodedFingerprints {
                     table,
                     raw_encoded,
+                    empty_code,
+                    extra_empty_codes,
                     #[cfg(test)]
                     charged_bytes,
                     _reservation: entry_reservation,
@@ -20961,5 +21485,799 @@ pub(crate) mod tests {
             pred_cold_builds,
             "warm predicate grouping scan must reuse cached FlatDict with 0 rebuilds"
         );
+    }
+
+    /// Verifies that front-coded dictionary consumers across
+    /// `VortexAggregateExec` (`FixedPlusStr` narrow `U64` count-only, wide
+    /// `U128` headers + non-count aggregates `SUM`/`AVG`, and emptiness
+    /// predicates `<> ''`) and `FusedDictGroupExec` perform **0** full
+    /// `FlatDict` string payload expansions (`flat_dict_builds == 0`), while
+    /// full-payload consumers (real-byte predicates / `MIN(str)`) still
+    /// materialize exact bytes, with exact NULLs, empty strings, forced
+    /// collisions, representative lifetime across eviction, and zero leaked
+    /// reservations.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn front_coded_consumers_materialize_only_required_dictionary_state() {
+        use arrow::array::{Array as _, Float64Array, Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use datafusion::common::tree_node::{Transformed, TreeNode as _};
+        use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::VarBinArray;
+        use vortex::array::dtype::{DType, Nullability};
+        use vortex::compressor::BtrBlocksCompressorBuilder;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::file::WriteStrategyBuilder;
+        use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+
+        const SLICES: usize = 2;
+        const ROWS_PER_SLICE: usize = 640;
+        const TOTAL_ROWS: usize = SLICES * ROWS_PER_SLICE;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("counter_id", DataType::Int64, false),
+            Field::new("metric", DataType::Int64, false),
+            Field::new("phrase", DataType::Utf8, true),
+        ]));
+
+        let mut expected_u64_counts: HashMap<(i64, Option<String>), i64> = HashMap::new();
+        let mut expected_u64_nonempty: HashMap<(i64, Option<String>), i64> = HashMap::new();
+        let mut expected_u128_aggs: HashMap<(i64, i64, Option<String>), (i64, i64)> =
+            HashMap::new();
+        let mut expected_dict_counts: HashMap<Option<String>, i64> = HashMap::new();
+        let mut expected_like_counts: HashMap<(i64, Option<String>), i64> = HashMap::new();
+
+        let make_batch = |slice_idx: usize,
+                          u64_counts: &mut HashMap<(i64, Option<String>), i64>,
+                          u64_nonempty: &mut HashMap<(i64, Option<String>), i64>,
+                          u128_aggs: &mut HashMap<(i64, i64, Option<String>), (i64, i64)>,
+                          dict_counts: &mut HashMap<Option<String>, i64>,
+                          like_counts: &mut HashMap<(i64, Option<String>), i64>|
+         -> RecordBatch {
+            let mut uids = Vec::with_capacity(ROWS_PER_SLICE);
+            let mut cids = Vec::with_capacity(ROWS_PER_SLICE);
+            let mut metrics = Vec::with_capacity(ROWS_PER_SLICE);
+            let mut phrases: Vec<Option<String>> = Vec::with_capacity(ROWS_PER_SLICE);
+            for i in 0..ROWS_PER_SLICE {
+                let uid = i64::try_from(i % 7).expect("uid");
+                let cid = i64::try_from((i % 5) + 100).expect("cid");
+                let metric = i64::try_from((i % 13) + 1).expect("metric");
+                let phrase = match i % 16 {
+                    0 => None,
+                    1 => Some(String::new()),
+                    2 => Some(format!(
+                        "https://needle-match.example/s{slice_idx}/item-{}",
+                        i % 4
+                    )),
+                    _ => Some(format!(
+                        "https://search.example/s{slice_idx}/phrase-{:03}",
+                        i % 24
+                    )),
+                };
+                *u64_counts.entry((uid, phrase.clone())).or_insert(0) += 1;
+                if phrase.as_deref().is_some_and(|s| !s.is_empty()) {
+                    *u64_nonempty.entry((uid, phrase.clone())).or_insert(0) += 1;
+                }
+                let e = u128_aggs
+                    .entry((uid, cid, phrase.clone()))
+                    .or_insert((0, 0));
+                e.0 += 1;
+                e.1 += metric;
+                *dict_counts.entry(phrase.clone()).or_insert(0) += 1;
+                if phrase
+                    .as_deref()
+                    .is_some_and(|s| s.contains("needle-match"))
+                {
+                    *like_counts.entry((uid, phrase.clone())).or_insert(0) += 1;
+                }
+                uids.push(uid);
+                cids.push(cid);
+                metrics.push(metric);
+                phrases.push(phrase);
+            }
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(uids)),
+                    Arc::new(Int64Array::from(cids)),
+                    Arc::new(Int64Array::from(metrics)),
+                    Arc::new(StringArray::from(phrases)),
+                ],
+            )
+            .expect("record batch")
+        };
+
+        let storage = storage_schema(&schema);
+        let build_session = oracle_vortex_session();
+        let strategy = WriteStrategyBuilder::from_session(&build_session)
+            .with_row_block_size(ROWS_PER_SLICE)
+            .with_data_block_target_bytes(None)
+            .with_segment_row_multiple(ROWS_PER_SLICE)
+            .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+            .with_dict_options(DictLayoutOptions {
+                constraints: DictLayoutConstraints {
+                    max_bytes: 64 << 20,
+                    max_len: u32::try_from(ROWS_PER_SLICE).expect("slice len fits u32"),
+                },
+                probe_len: ROWS_PER_SLICE,
+                strings_only: true,
+                max_ndv_ratio: Some(0.65),
+                max_rows: Some(ROWS_PER_SLICE),
+                sort_values: true,
+            })
+            .with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(&build_session)
+                    .with_compact()
+                    .exclude_zstd(),
+            )
+            .build();
+        let mut v_batches = Vec::with_capacity(SLICES);
+        let mut dtype_opt = None;
+        for slice_idx in 0..SLICES {
+            let batch = make_batch(
+                slice_idx,
+                &mut expected_u64_counts,
+                &mut expected_u64_nonempty,
+                &mut expected_u128_aggs,
+                &mut expected_dict_counts,
+                &mut expected_like_counts,
+            );
+            let arr = build_session
+                .arrow()
+                .from_arrow_record_batch(batch, &storage)
+                .expect("arrow to vortex");
+            if dtype_opt.is_none() {
+                dtype_opt = Some(arr.dtype().clone());
+            }
+            v_batches.push(arr);
+        }
+        let mut sink = Vec::new();
+        let mut writer = build_session
+            .write_options()
+            .include_nested_statistics()
+            .with_strategy(strategy)
+            .writer(&mut sink, dtype_opt.expect("dtype"));
+        for arr in v_batches {
+            writer.push(arr).await.expect("push slice");
+        }
+        let seal = crate::vortex::VortexSeal::new(
+            &schema,
+            "test-front-coded-consumers-only-required".to_owned(),
+            *FIXTURE_TENANT,
+            None,
+        );
+        let _ = writer
+            .finish_with_metadata(seal.segments().expect("seal segments"))
+            .await
+            .expect("finish vortex file");
+        let file_bytes = Bytes::from(sink);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let file_cache = Arc::clone(
+            warehouse
+                .storage()
+                .immutable_file_cache()
+                .expect("immutable_file_cache"),
+        );
+        let path_str = "warehouse/fc_consumers/fixed_plus_str.vortex".to_owned();
+        let sealed_len = file_bytes.len();
+        warehouse
+            .storage()
+            .objects()
+            .put(&Path::from(path_str.as_str()), file_bytes.into())
+            .await
+            .expect("put sealed file");
+
+        let run_sql = |sql: &str, pool: Arc<RecordingMemoryPool>| {
+            let warehouse = Arc::clone(&warehouse);
+            let schema = Arc::clone(&schema);
+            let path_str = path_str.clone();
+            let sql = sql.to_owned();
+            async move {
+                let df_ctx = datafusion::prelude::SessionContext::new();
+                df_ctx
+                    .register_table(
+                        "t",
+                        Arc::new(
+                            datafusion::datasource::MemTable::try_new(
+                                Arc::clone(&schema),
+                                vec![Vec::new()],
+                            )
+                            .expect("memtable"),
+                        ),
+                    )
+                    .expect("register");
+                let opts = crate::resources::OracleSessionShape::for_test().config_options();
+                let source = vortex_source_with_options(
+                    &HotObjects::Warehouse(Arc::clone(&warehouse)),
+                    *FIXTURE_TENANT,
+                    &schema,
+                    true,
+                    None,
+                );
+                let base_scan = super::super::exec::hot_file_scan(
+                    source,
+                    vec![super::super::exec::HotFileSource {
+                        location: path_str,
+                        size_bytes: sealed_len,
+                        row_count: Some(u64::try_from(TOTAL_ROWS).expect("u64")),
+                        event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                            crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                        ),
+                    }],
+                    &HotObjects::Warehouse(warehouse),
+                    &schema,
+                    None,
+                    &Arc::new(opts.clone()),
+                    None,
+                )
+                .expect("base scan");
+                let swapped = df_ctx
+                    .sql(&sql)
+                    .await
+                    .expect("sql")
+                    .create_physical_plan()
+                    .await
+                    .expect("plan")
+                    .transform_up(|node| {
+                        if !node.children().is_empty() {
+                            return Ok(Transformed::no(node));
+                        }
+                        let cols = node
+                            .schema()
+                            .fields()
+                            .iter()
+                            .map(|f| {
+                                let idx = schema.index_of(f.name()).expect("col");
+                                datafusion::physical_expr::projection::ProjectionExpr::new(
+                                    Arc::new(datafusion::physical_expr::expressions::Column::new(
+                                        f.name(),
+                                        idx,
+                                    )),
+                                    f.name(),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        Ok(Transformed::yes(Arc::new(
+                            datafusion::physical_plan::projection::ProjectionExec::try_new(
+                                cols,
+                                Arc::clone(&base_scan),
+                            )?,
+                        )))
+                    })
+                    .expect("swap")
+                    .data;
+                let filtered =
+                    datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
+                        .optimize(swapped, &opts)
+                        .expect("filter pushdown");
+                let projected =
+                    datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
+                        .optimize(filtered, &opts)
+                        .expect("projection pushdown");
+                let fused = super::super::fused::fuse_vortex_plans(projected);
+                let grant = super::super::bindings::OracleExecutionGrant::for_test(
+                    crate::oracle::QueryClass::Analytical,
+                );
+                bind_plan_attempt_context(
+                    fused.as_ref(),
+                    Some(grant.cancellation.clone()),
+                    Some(Arc::clone(&pool)
+                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+                );
+                let task_ctx = super::super::bindings::bind_test_session(
+                    datafusion::prelude::SessionConfig::new(),
+                    pool,
+                    grant,
+                );
+                let batches = datafusion::physical_plan::collect(Arc::clone(&fused), task_ctx)
+                    .await
+                    .expect("collect sql");
+                (fused, batches)
+            }
+        };
+
+        let sql_pool = RecordingMemoryPool::new(128 << 20);
+
+        // 1. VortexAggregateExec FixedPlusStr narrow U64 COUNT(*): 0 FlatDict builds.
+        let (plan_u64, batches_u64) = run_sql(
+            "SELECT user_id, phrase, COUNT(*) AS c FROM t GROUP BY user_id, phrase ORDER BY c DESC, user_id ASC, phrase ASC LIMIT 15",
+            Arc::clone(&sql_pool),
+        )
+        .await;
+        let plan_u64_str = datafusion::physical_plan::displayable(plan_u64.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            plan_u64_str.contains("VortexAggregateExec") && plan_u64_str.contains("FixedPlusStr"),
+            "expected FixedPlusStr VortexAggregateExec:\n{plan_u64_str}"
+        );
+        let cmp_opt_nulls_last = |a: &Option<String>, b: &Option<String>| match (a, b) {
+            (Some(x), Some(y)) => x.cmp(y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        let mut exp_u64: Vec<((i64, Option<String>), i64)> =
+            expected_u64_counts.into_iter().collect();
+        exp_u64.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.0.cmp(&b.0.0))
+                .then_with(|| cmp_opt_nulls_last(&a.0.1, &b.0.1))
+        });
+        exp_u64.truncate(15);
+        let mut got_u64 = Vec::new();
+        for batch in &batches_u64 {
+            let uids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("uid");
+            let ps = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("phrase");
+            let cs = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("c");
+            for r in 0..batch.num_rows() {
+                got_u64.push((
+                    (
+                        uids.value(r),
+                        (!ps.is_null(r)).then(|| ps.value(r).to_owned()),
+                    ),
+                    cs.value(r),
+                ));
+            }
+        }
+        assert_eq!(got_u64, exp_u64, "narrow U64 FixedPlusStr exact parity");
+        drop(plan_u64);
+        drop(batches_u64);
+        assert_eq!(sql_pool.reserved(), 0);
+
+        // 2. VortexAggregateExec FixedPlusStr narrow U64 with emptiness predicate (`phrase <> ''`): 0 FlatDict builds.
+        let (plan_ne, batches_ne) = run_sql(
+            "SELECT user_id, phrase, COUNT(*) AS c FROM t WHERE phrase <> '' GROUP BY user_id, phrase ORDER BY c DESC, user_id ASC, phrase ASC LIMIT 15",
+            Arc::clone(&sql_pool),
+        )
+        .await;
+        let mut exp_ne: Vec<((i64, Option<String>), i64)> =
+            expected_u64_nonempty.into_iter().collect();
+        exp_ne.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.0.cmp(&b.0.0))
+                .then_with(|| cmp_opt_nulls_last(&a.0.1, &b.0.1))
+        });
+        exp_ne.truncate(15);
+        let mut got_ne = Vec::new();
+        for batch in &batches_ne {
+            let uids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("uid");
+            let ps = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("phrase");
+            let cs = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("c");
+            for r in 0..batch.num_rows() {
+                got_ne.push((
+                    (
+                        uids.value(r),
+                        (!ps.is_null(r)).then(|| ps.value(r).to_owned()),
+                    ),
+                    cs.value(r),
+                ));
+            }
+        }
+        assert_eq!(
+            got_ne, exp_ne,
+            "FixedPlusStr with phrase <> '' exact parity"
+        );
+        drop(plan_ne);
+        drop(batches_ne);
+        assert_eq!(sql_pool.reserved(), 0);
+
+        // 3. VortexAggregateExec FixedPlusStr wide U128 header (2x Int64 = 128 bits)
+        //    + non-count aggregates (SUM + AVG): exercises ingest/mod.rs:1223 with 0 FlatDict builds.
+        let (plan_u128, batches_u128) = run_sql(
+            "SELECT user_id, counter_id, phrase, COUNT(*) AS c, SUM(metric) AS s, AVG(metric) AS a \
+             FROM t GROUP BY user_id, counter_id, phrase ORDER BY c DESC, user_id ASC, counter_id ASC, phrase ASC LIMIT 15",
+            Arc::clone(&sql_pool),
+        )
+        .await;
+        let plan_u128_str = datafusion::physical_plan::displayable(plan_u128.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            plan_u128_str.contains("VortexAggregateExec") && plan_u128_str.contains("FixedPlusStr"),
+            "expected wide U128 FixedPlusStr VortexAggregateExec:\n{plan_u128_str}"
+        );
+        let mut exp_u128: Vec<_> = expected_u128_aggs.into_iter().collect();
+        exp_u128.sort_by(|a, b| {
+            b.1.0
+                .cmp(&a.1.0)
+                .then_with(|| a.0.0.cmp(&b.0.0))
+                .then_with(|| a.0.1.cmp(&b.0.1))
+                .then_with(|| cmp_opt_nulls_last(&a.0.2, &b.0.2))
+        });
+        exp_u128.truncate(15);
+        let mut got_u128 = Vec::new();
+        for batch in &batches_u128 {
+            let uids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("uid");
+            let cids = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("cid");
+            let ps = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("phrase");
+            let cs = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("c");
+            let ss = batch
+                .column(4)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("s");
+            let avgs = batch
+                .column(5)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("a");
+            for r in 0..batch.num_rows() {
+                let c = cs.value(r);
+                let s = ss.value(r);
+                assert!((avgs.value(r) - (s as f64 / c as f64)).abs() < 1e-9);
+                got_u128.push((
+                    (
+                        uids.value(r),
+                        cids.value(r),
+                        (!ps.is_null(r)).then(|| ps.value(r).to_owned()),
+                    ),
+                    (c, s),
+                ));
+            }
+        }
+        assert_eq!(
+            got_u128, exp_u128,
+            "wide U128 FixedPlusStr + SUM/AVG exact parity"
+        );
+        drop(plan_u128);
+        drop(batches_u128);
+        assert_eq!(sql_pool.reserved(), 0);
+
+        // 4. FusedDictGroupExec compact Top-K grouping: 0 FlatDict builds.
+        let (plan_dict, batches_dict) = run_sql(
+            "SELECT phrase, COUNT(*) AS c FROM t GROUP BY phrase ORDER BY c DESC, phrase ASC LIMIT 10",
+            Arc::clone(&sql_pool),
+        )
+        .await;
+        let mut exp_dict: Vec<(Option<String>, i64)> = expected_dict_counts.into_iter().collect();
+        exp_dict.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| cmp_opt_nulls_last(&a.0, &b.0)));
+        exp_dict.truncate(10);
+        let mut got_dict = Vec::new();
+        for batch in &batches_dict {
+            let ps = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("phrase");
+            let cs = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("c");
+            for r in 0..batch.num_rows() {
+                got_dict.push((
+                    (!ps.is_null(r)).then(|| ps.value(r).to_owned()),
+                    cs.value(r),
+                ));
+            }
+        }
+        assert_eq!(got_dict, exp_dict, "FusedDictGroupExec exact parity");
+        drop(plan_dict);
+        drop(batches_dict);
+        assert_eq!(sql_pool.reserved(), 0);
+
+        // Zero FlatDict payload expansions across ALL fingerprint-only consumers!
+        let stats_fp_only = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            stats_fp_only.flat_dict_builds, 0,
+            "VortexAggregateExec FixedPlusStr (U64/U128/non-count/emptiness) and FusedDictGroupExec must perform 0 FlatDict payload expansions"
+        );
+        assert_eq!(
+            stats_fp_only.direct_decode_payload_bytes, 0,
+            "0 FlatDict payload bytes may be expanded by fingerprint-only consumers"
+        );
+        assert!(
+            stats_fp_only.fingerprint_only_builds >= SLICES as u64,
+            "fingerprint-only consumers must populate FrontCodedFingerprintsStore"
+        );
+
+        // 5. Representative lifetime across cache eviction: pin a live borrower
+        //    across FrontCodedFingerprintsStore::clear(), verify it stays valid
+        //    and resolves exact bytes after eviction, and verify the metadata
+        //    ledger releases its exact bytes only when the last borrower drops.
+        let sql_metadata = warehouse
+            .storage()
+            .metadata_resources()
+            .expect("warehouse metadata_resources");
+        let resident_bytes = file_cache.front_coded_fingerprints().resident_bytes();
+        assert!(resident_bytes > 0);
+        let pinned_borrower: Arc<ResidentFrontCodedFingerprints> = {
+            let guard = file_cache
+                .front_coded_fingerprints()
+                .state
+                .lock()
+                .expect("lock");
+            Arc::clone(&guard.entries.values().next().expect("resident entry").entry)
+        };
+        let pinned_entry_bytes = pinned_borrower.charged_bytes;
+        let ledger_before_clear = sql_metadata.process_memory_used_bytes();
+        file_cache.front_coded_fingerprints().clear();
+        let ledger_after_clear = sql_metadata.process_memory_used_bytes();
+        assert!(
+            ledger_after_clear
+                > ledger_before_clear.saturating_sub(u64::try_from(resident_bytes).expect("u64")),
+            "pinned borrower must keep its MetadataReservation alive across cache eviction"
+        );
+        // Borrower still resolves exact bytes after eviction.
+        assert!(!pinned_borrower.table.is_empty());
+        let mut evict_fc_entry_1 = Vec::new();
+        evict_fc_entry_1.push(6_u8); // shared prefix "evict-"
+        evict_fc_entry_1.extend_from_slice(b"survived");
+        let evict_fc_arr = VarBinArray::from_iter(
+            [
+                Some(b"evict-first".as_slice()),
+                Some(evict_fc_entry_1.as_slice()),
+            ],
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array();
+        let evicted_cached_entry = CachedFrontCodedFingerprintsEntry {
+            table: Arc::clone(&pinned_borrower.table),
+            raw_encoded: evict_fc_arr,
+            empty_code: pinned_borrower.empty_code,
+            extra_empty_codes: pinned_borrower.extra_empty_codes.clone(),
+            block_memo: std::sync::Mutex::new(RestartBlockMemo::default()),
+            pool: Some(
+                Arc::clone(&sql_pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>
+            ),
+            _reservation: None,
+            _resident: Some(Arc::clone(&pinned_borrower)),
+            #[cfg(test)]
+            resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            streamed_entries_visited: std::sync::atomic::AtomicUsize::new(0),
+        };
+        drop(pinned_borrower);
+        let decoded_after_evict = evicted_cached_entry
+            .with_resolved_entry_bytes(1, |opt| opt.map(<[u8]>::to_vec))
+            .expect("pinned borrower must decode exact entry bytes after cache eviction");
+        assert_eq!(
+            decoded_after_evict.as_deref(),
+            Some(b"evict-survived".as_slice()),
+            "post-eviction lazy decode must reconstruct exact front-coded bytes"
+        );
+        assert_eq!(sql_pool.reserved(), 0);
+        drop(evicted_cached_entry);
+        let ledger_after_drop = sql_metadata.process_memory_used_bytes();
+        assert_eq!(
+            ledger_after_clear.saturating_sub(ledger_after_drop),
+            u64::try_from(pinned_entry_bytes).expect("u64"),
+            "dropping the last borrower must release its exact MetadataReservation bytes"
+        );
+        assert_eq!(
+            ledger_before_clear.saturating_sub(ledger_after_drop),
+            u64::try_from(resident_bytes).expect("u64"),
+            "eviction + last borrower drop must settle 100% of resident fingerprint bytes"
+        );
+
+        // 6. Full-payload consumer (real-byte LIKE predicate) genuinely needs
+        //    resident bytes: expands FlatDict and returns exact results.
+        let (plan_like, batches_like) = run_sql(
+            "SELECT user_id, phrase, COUNT(*) AS c FROM t WHERE phrase LIKE '%needle-match%' GROUP BY user_id, phrase ORDER BY c DESC, user_id ASC, phrase ASC LIMIT 10",
+            Arc::clone(&sql_pool),
+        )
+        .await;
+        let mut exp_like: Vec<((i64, Option<String>), i64)> =
+            expected_like_counts.into_iter().collect();
+        exp_like.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.0.cmp(&b.0.0))
+                .then_with(|| cmp_opt_nulls_last(&a.0.1, &b.0.1))
+        });
+        exp_like.truncate(10);
+        let mut got_like = Vec::new();
+        for batch in &batches_like {
+            let uids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("uid");
+            let ps = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("phrase");
+            let cs = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("c");
+            for r in 0..batch.num_rows() {
+                got_like.push((
+                    (
+                        uids.value(r),
+                        (!ps.is_null(r)).then(|| ps.value(r).to_owned()),
+                    ),
+                    cs.value(r),
+                ));
+            }
+        }
+        assert_eq!(got_like, exp_like, "real-byte LIKE predicate exact parity");
+        drop(plan_like);
+        drop(batches_like);
+        assert_eq!(sql_pool.reserved(), 0);
+        assert!(
+            file_cache.dict_hot_path_stats().flat_dict_builds >= SLICES as u64,
+            "real-byte LIKE consumer must still materialize FlatDict bytes"
+        );
+
+        // 7. End-to-end FixedPlusStr forced 64-bit hash collision grouping on
+        //    BorrowedDict::FrontCodedFingerprints + governed memory refusal
+        //    before allocation.
+        let mut fc_entry_1 = Vec::new();
+        fc_entry_1.push(10_u8); // shared prefix "collision-"
+        fc_entry_1.extend_from_slice(b"right-payload");
+        let fc_arr = VarBinArray::from_iter(
+            [
+                Some(b"collision-left-payload".as_slice()),
+                Some(fc_entry_1.as_slice()),
+            ],
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array();
+        let coll_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(1 << 20),
+        );
+        let coll_entry = Arc::new(
+            CachedFrontCodedFingerprintsEntry::new_for_test(
+                crate::storage::file_cache::DictFingerprintTable {
+                    fingerprints: vec![[0xCAFE_BABE_u64, 1], [0xCAFE_BABE_u64, 2]]
+                        .into_boxed_slice(),
+                    validity: None,
+                },
+                fc_arr.clone(),
+            )
+            .with_pool_for_test(Arc::clone(&coll_pool)),
+        );
+        let reg = crate::oracle::vortex_engine::german_str::SharedBorrowedDictRegistry::new(
+            &coll_pool, false,
+        );
+        let slot = reg
+            .register_front_coded_fingerprints(&fc_arr, Arc::clone(&coll_entry), &build_session)
+            .expect("register front-coded fingerprints");
+        let shared = reg.snapshot();
+        let arena = crate::oracle::vortex_engine::german_str::StrArena::new();
+        let store =
+            crate::oracle::vortex_engine::german_str::StrStore::single(&shared, arena.as_slice());
+        let k0 = crate::oracle::vortex_engine::key_layout::CompactFixed64StrKey::new(
+            42,
+            crate::oracle::vortex_engine::german_str::GermanStr::from_fp128_dict_entry(slot, 0, 1),
+            0xCAFE_BABE_u64,
+        );
+        let k1 = crate::oracle::vortex_engine::key_layout::CompactFixed64StrKey::new(
+            42,
+            crate::oracle::vortex_engine::german_str::GermanStr::from_fp128_dict_entry(slot, 1, 2),
+            0xCAFE_BABE_u64,
+        );
+        assert!(
+            !<crate::oracle::vortex_engine::key_layout::CompactFixed64StrKey as crate::oracle::vortex_engine::key_layout::GroupKey>::eq_key(k0, k1, &store),
+            "FixedPlusStr keys sharing fp_lo with distinct fp_hi must not coalesce"
+        );
+        // Aggregate colliding FixedPlusStr keys through WorkerKeyState and verify
+        // exact 2 distinct groups with exact counts and lazy survivor decoding.
+        let coll_aggs = [crate::oracle::vortex_engine::agg_state::AggKind::CountStar];
+        let coll_scatter = crate::oracle::vortex_engine::agg_state::ScatterSpec::build(&coll_aggs);
+        let mut coll_state = crate::oracle::vortex_engine::ingest::WorkerKeyState::<
+            crate::oracle::vortex_engine::key_layout::CompactFixed64StrKey,
+        >::new_with_pool(&coll_aggs, &coll_scatter, Some(&coll_pool));
+        coll_state.ingest_count_only_run(k0, 0xCAFE_BABE_u64, 3, &coll_aggs, &shared, &arena);
+        coll_state.ingest_count_only_run(k1, 0xCAFE_BABE_u64, 2, &coll_aggs, &shared, &arena);
+        coll_state.ingest_count_only_run(k0, 0xCAFE_BABE_u64, 4, &coll_aggs, &shared, &arena);
+        let finished = coll_state.finish(0, &coll_aggs);
+        let mut decoder = crate::oracle::vortex_engine::german_str::StrOutputDecoder::new();
+        let mut coll_groups: std::collections::BTreeMap<(u64, Option<Vec<u8>>), u64> =
+            std::collections::BTreeMap::new();
+        for part_vec in &finished.flushed {
+            for flushed in part_vec {
+                for (i, &k) in flushed.keys.iter().enumerate() {
+                    let s = decoder
+                        .with_decoded_bytes(&store, k.str, |opt| opt.map(<[u8]>::to_vec))
+                        .expect("decode colliding survivor");
+                    let cnt = flushed.accs[i].lo;
+                    *coll_groups.entry((k.fixed, s)).or_insert(0) += cnt;
+                }
+            }
+        }
+        assert_eq!(
+            coll_groups.len(),
+            2,
+            "forced 64-bit collision must aggregate into 2 distinct FixedPlusStr groups"
+        );
+        assert_eq!(
+            coll_groups.get(&(42, Some(b"collision-left-payload".to_vec()))),
+            Some(&7)
+        );
+        assert_eq!(
+            coll_groups.get(&(42, Some(b"collision-right-payload".to_vec()))),
+            Some(&2)
+        );
+        drop(finished);
+        drop(shared);
+        drop(reg);
+        drop(coll_entry);
+        assert_eq!(coll_pool.reserved(), 0);
+
+        // Governed memory refusal before allocation on tight pool (lazy resolve + registration).
+        let zero_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(8));
+        let tight_entry = Arc::new(
+            CachedFrontCodedFingerprintsEntry::new_for_test(
+                crate::storage::file_cache::DictFingerprintTable {
+                    fingerprints: vec![[0xCAFE_BABE_u64, 1], [0xCAFE_BABE_u64, 2]]
+                        .into_boxed_slice(),
+                    validity: None,
+                },
+                fc_arr.clone(),
+            )
+            .with_pool_for_test(Arc::clone(&zero_pool)),
+        );
+        assert!(
+            tight_entry.with_resolved_entry_bytes(0, |_| ()).is_err(),
+            "8-byte pool must refuse lazy front-coded resolve before growing scratch"
+        );
+        assert_eq!(zero_pool.reserved(), 0);
+        let tight_reg = crate::oracle::vortex_engine::german_str::SharedBorrowedDictRegistry::new(
+            &zero_pool, false,
+        );
+        let reg_err = tight_reg
+            .register_front_coded_fingerprints(&fc_arr, Arc::clone(&tight_entry), &build_session)
+            .expect_err("8-byte pool must refuse slot vector growth before allocation");
+        assert!(
+            matches!(reg_err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {reg_err:?}"
+        );
+        drop(tight_reg);
+        assert_eq!(zero_pool.reserved(), 0);
     }
 }

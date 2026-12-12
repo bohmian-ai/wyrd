@@ -1471,7 +1471,7 @@ fn partition_selected_in_place(
         }
         steps = steps.saturating_add(1);
         let (src_u32, grp_u32) = selected[lo];
-        let hash = sources[src_u32 as usize].keys().hashes()[grp_u32 as usize];
+        let hash = sources[src_u32 as usize].group_hash(grp_u32 as usize);
         if ((hash >> bit_pos) & 1) == 0 {
             lo += 1;
         } else {
@@ -1694,9 +1694,14 @@ fn merge_partition_bounded(
         }
         return Err(err);
     }
+    let is_derived_fp = state.dest_acc.is_derived_fp()
+        || state
+            .sources
+            .iter()
+            .any(DictGroupAccumulator::is_derived_fp);
     let grew = state
         .dest_acc
-        .reserve_for_empty_merge(selected.len(), arena_hint);
+        .reserve_for_empty_merge(selected.len(), arena_hint, is_derived_fp);
     #[cfg(test)]
     if let Some(stats) = state.stats {
         stats.leaf_merges.fetch_add(1, Ordering::Relaxed);
@@ -1920,13 +1925,15 @@ async fn merge_partials_parallel_radix(
     let mut part_counts = vec![0_usize; num_parts];
     let mut total_entries = 0_usize;
     for (acc, _) in &partials {
-        total_entries = total_entries.saturating_add(acc.len());
-        for (idx, &hash) in acc.keys().hashes().iter().enumerate() {
+        let acc_len = acc.len();
+        total_entries = total_entries.saturating_add(acc_len);
+        for idx in 0..acc_len {
             if (idx & SCATTER_CANCEL_POLL_MASK) == 0
                 && cancel.is_some_and(CancellationToken::is_cancelled)
             {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
+            let hash = acc.group_hash(idx);
             let p = radix_partition_index(hash, num_parts);
             part_counts[p] = part_counts[p].saturating_add(1);
         }
@@ -1945,12 +1952,14 @@ async fn merge_partials_parallel_radix(
 
     for (src_idx, (acc, res)) in partials.into_iter().enumerate() {
         let src_u32 = u32::try_from(src_idx).expect("worker index fits in u32");
-        for (grp_idx, &hash) in acc.keys().hashes().iter().enumerate() {
+        let acc_len = acc.len();
+        for grp_idx in 0..acc_len {
             if (grp_idx & SCATTER_CANCEL_POLL_MASK) == 0
                 && cancel.is_some_and(CancellationToken::is_cancelled)
             {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
+            let hash = acc.group_hash(grp_idx);
             let p = radix_partition_index(hash, num_parts);
             let grp_u32 = u32::try_from(grp_idx).expect("group index fits in u32");
             buckets[p].push((src_u32, grp_u32));

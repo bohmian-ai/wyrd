@@ -1362,17 +1362,32 @@ pub(crate) enum BorrowedDict {
     Decoded(Arc<CachedDecodedVarBinView>),
     /// Compressed `OnPair` dictionary holding little-endian `u16` token bytes.
     Compressed(Arc<CompressedOnPairDict>),
+    /// Governed `16 B/code` front-coded fingerprint dictionary resolving
+    /// surviving winner strings lazily per enclosing `<= 32`-entry restart
+    /// block without expanding full `FlatDict` string payloads.
+    FrontCodedFingerprints(Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>),
 }
 
 impl BorrowedDict {
     /// Returns the raw comparison/hashing byte slice for entry `idx`
     /// (UTF-8/binary bytes for [`Self::Decoded`], compressed token bytes for
     /// [`Self::Compressed`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if called directly on [`Self::FrontCodedFingerprints`], which
+    /// resolves lazily through [`StrOutputDecoder::with_decoded_bytes`] or
+    /// [`StrStore::with_bytes`].
     #[inline]
     pub(crate) fn bytes_at(&self, idx: usize) -> &[u8] {
         match self {
             Self::Decoded(v) => v.bytes_at(idx),
             Self::Compressed(c) => c.token_bytes_at(idx),
+            Self::FrontCodedFingerprints(_) => {
+                unreachable!(
+                    "FrontCodedFingerprints resolves lazily via with_bytes / StrOutputDecoder"
+                )
+            }
         }
     }
 }
@@ -1536,6 +1551,9 @@ struct BorrowedDictRegistryState {
     any_compressed: bool,
     /// Single shared reservation accounting for all borrowed dictionary memory.
     reservation: MemoryReservation,
+    /// Optional RAII guard releasing session-level `hash_only_cols` and
+    /// `hash_only_front_coded_keys` reservations when ingest completes.
+    hash_only_guard: Option<crate::oracle::vortex_scan::HashOnlyColsGuard>,
 }
 
 impl SharedBorrowedDictRegistry {
@@ -1580,6 +1598,7 @@ impl SharedBorrowedDictRegistry {
                 },
                 any_compressed: false,
                 reservation,
+                hash_only_guard: None,
             }),
         }
     }
@@ -2146,6 +2165,179 @@ impl SharedBorrowedDictRegistry {
         ))
     }
 
+    /// Registers a governed `16 B/code` front-coded fingerprint dictionary
+    /// (deduplicated by `source_values` pointer or shared fingerprint table
+    /// identity) for lazy survivor string resolution without expanding full
+    /// `FlatDict` payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving the slot
+    /// metadata exceeds the query memory pool, or [`DataFusionError::Execution`]
+    /// if the dictionary slot or entry count exceeds `GermanStr` limits or the
+    /// internal mutex is poisoned.
+    pub(crate) fn register_front_coded_fingerprints(
+        &self,
+        source_values: &VortexArrayRef,
+        entry: Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        session: &vortex::session::VortexSession,
+    ) -> DataFusionResult<u32> {
+        let mut guard = self.inner.lock().map_err(|_| {
+            DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
+        })?;
+        if guard.hash_only_guard.is_none() {
+            guard.hash_only_guard =
+                Some(crate::oracle::vortex_scan::scoped_hash_only_guard_from_session(session));
+        }
+        if let Some((pos, _)) = guard.dicts.iter().enumerate().find(|(_, (src, d))| {
+            matches!(
+                d,
+                BorrowedDict::FrontCodedFingerprints(existing)
+                    if Arc::ptr_eq(&existing.table, &entry.table)
+                        || src
+                            .as_ref()
+                            .is_some_and(|s| VortexArrayRef::ptr_eq(s, source_values))
+            )
+        }) {
+            return u32::try_from(pos).map_err(|_| {
+                DataFusionError::Execution("shared dictionary count exceeds u32".to_owned())
+            });
+        }
+        let slot = guard.dicts.len();
+        if slot > MAX_FP128_DICT_SLOT as usize {
+            return Err(DataFusionError::Execution(
+                "shared dictionary count exceeds 30-bit Fp128 GermanStr limit".to_owned(),
+            ));
+        }
+        if u32::try_from(entry.table.len()).is_err() {
+            return Err(DataFusionError::Execution(
+                "front-coded fingerprint dictionary entry count exceeds u32".to_owned(),
+            ));
+        }
+        let need_dicts_grow = guard.dicts.len() == guard.dicts.capacity();
+        let need_hashes_grow = guard.slot_hashes.len() == guard.slot_hashes.capacity();
+        let need_fp128_grow = guard.slot_fp128.len() == guard.slot_fp128.capacity();
+        let old_dicts_bytes = guard
+            .dicts
+            .capacity()
+            .saturating_mul(size_of::<(Option<VortexArrayRef>, BorrowedDict)>());
+        let old_hashes_bytes = guard
+            .slot_hashes
+            .capacity()
+            .saturating_mul(size_of::<Option<ChargedSlotHashes>>());
+        let old_fp128_bytes = guard.slot_fp128.capacity().saturating_mul(size_of::<
+            Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
+        >());
+        let next_dicts_cap = if need_dicts_grow {
+            guard.dicts.len().saturating_add(1)
+        } else {
+            guard.dicts.capacity()
+        };
+        let next_hashes_cap = if need_hashes_grow {
+            guard.slot_hashes.len().saturating_add(1)
+        } else {
+            guard.slot_hashes.capacity()
+        };
+        let next_fp128_cap = if need_fp128_grow {
+            guard.slot_fp128.len().saturating_add(1)
+        } else {
+            guard.slot_fp128.capacity()
+        };
+        let next_dicts_bytes =
+            next_dicts_cap.saturating_mul(size_of::<(Option<VortexArrayRef>, BorrowedDict)>());
+        let next_hashes_bytes =
+            next_hashes_cap.saturating_mul(size_of::<Option<ChargedSlotHashes>>());
+        let next_fp128_bytes = next_fp128_cap.saturating_mul(size_of::<
+            Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
+        >());
+        // Pre-admit full `old + next` reallocation overlap across all 3 internal
+        // vectors BEFORE calling fallible `try_reserve_exact(1)`.
+        let peak_growth = (if need_dicts_grow { next_dicts_bytes } else { 0 })
+            .saturating_add(if need_hashes_grow {
+                next_hashes_bytes
+            } else {
+                0
+            })
+            .saturating_add(if need_fp128_grow { next_fp128_bytes } else { 0 });
+        if peak_growth > 0 {
+            guard.reservation.try_grow(peak_growth)?;
+        }
+        let reserve_ok = (!need_dicts_grow || guard.dicts.try_reserve_exact(1).is_ok())
+            && (!need_hashes_grow || guard.slot_hashes.try_reserve_exact(1).is_ok())
+            && (!need_fp128_grow || guard.slot_fp128.try_reserve_exact(1).is_ok());
+        if !reserve_ok {
+            if peak_growth > 0 {
+                let actual_delta = guard
+                    .dicts
+                    .capacity()
+                    .saturating_mul(size_of::<(Option<VortexArrayRef>, BorrowedDict)>())
+                    .saturating_sub(old_dicts_bytes)
+                    .saturating_add(
+                        guard
+                            .slot_hashes
+                            .capacity()
+                            .saturating_mul(size_of::<Option<ChargedSlotHashes>>())
+                            .saturating_sub(old_hashes_bytes),
+                    )
+                    .saturating_add(
+                        guard
+                            .slot_fp128
+                            .capacity()
+                            .saturating_mul(size_of::<
+                                Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
+                            >())
+                            .saturating_sub(old_fp128_bytes),
+                    );
+                let release = peak_growth.saturating_sub(actual_delta);
+                if release > 0 {
+                    guard
+                        .reservation
+                        .shrink(release.min(guard.reservation.size()));
+                }
+            }
+            return Err(DataFusionError::ResourcesExhausted(
+                "allocator refused growing SharedBorrowedDictRegistry slot vectors".to_owned(),
+            ));
+        }
+        if peak_growth > 0 {
+            let actual_delta = guard
+                .dicts
+                .capacity()
+                .saturating_mul(size_of::<(Option<VortexArrayRef>, BorrowedDict)>())
+                .saturating_sub(old_dicts_bytes)
+                .saturating_add(
+                    guard
+                        .slot_hashes
+                        .capacity()
+                        .saturating_mul(size_of::<Option<ChargedSlotHashes>>())
+                        .saturating_sub(old_hashes_bytes),
+                )
+                .saturating_add(
+                    guard
+                        .slot_fp128
+                        .capacity()
+                        .saturating_mul(size_of::<
+                            Option<Arc<crate::storage::file_cache::FlatDictFp128Table>>,
+                        >())
+                        .saturating_sub(old_fp128_bytes),
+                );
+            if peak_growth > actual_delta {
+                guard
+                    .reservation
+                    .shrink((peak_growth - actual_delta).min(guard.reservation.size()));
+            } else if actual_delta > peak_growth {
+                guard.reservation.try_grow(actual_delta - peak_growth)?;
+            }
+        }
+        guard.dicts.push((
+            Some(source_values.clone()),
+            BorrowedDict::FrontCodedFingerprints(entry),
+        ));
+        guard.slot_hashes.push(None);
+        guard.slot_fp128.push(None);
+        Ok(u32::try_from(slot).expect("slot bounded by MAX_FP128_DICT_SLOT"))
+    }
+
     /// Registers an owned constant string/binary value (deduplicated by exact
     /// bytes) as a valid single-entry dictionary slot (`code = 0`) and returns
     /// `(DictHandle, semantic_hash)`.
@@ -2632,8 +2824,27 @@ impl StrOutputDecoder {
         s: GermanStr,
         f: impl FnOnce(Option<&[u8]>) -> R,
     ) -> DataFusionResult<R> {
+        if s.is_fp128() && !s.is_fp128_null() {
+            let (slot, code) = s.fp128_coords();
+            if let BorrowedDict::FrontCodedFingerprints(entry) = &store.dicts[slot] {
+                let code_u32 = u32::try_from(code).map_err(|_| {
+                    DataFusionError::Execution("fp128 dict code exceeds u32".to_owned())
+                })?;
+                return entry.with_resolved_entry_bytes(code_u32, f).map_err(|err| {
+                    let msg = err.to_string();
+                    if msg.contains("ResourcesExhausted")
+                        || msg.contains("memory pool exhausted")
+                        || msg.contains("Failed to allocate additional")
+                    {
+                        DataFusionError::ResourcesExhausted(msg)
+                    } else {
+                        DataFusionError::External(Box::new(err))
+                    }
+                });
+            }
+        }
         if !s.is_compressed_ref() {
-            return Ok(store.with_bytes(s, f));
+            return store.try_with_bytes(s, f);
         }
         if s.is_compressed_inline() {
             let slot = if let Some(slot) = self.first_compressed_slot {
@@ -2834,71 +3045,151 @@ impl<'a> StrStore<'a> {
         true
     }
 
-    /// Invokes `f` with the resolved `Option<&[u8]>` of `s` without heap allocation.
+    /// Fallibly resolves `s` to its `Option<&[u8]>` slice and invokes `f`,
+    /// propagating memory-pool exhaustion or corrupt front-coded block errors
+    /// instead of suppressing them into `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if lazy restart-block
+    /// scratch reservation is refused, or [`DataFusionError::External`] if
+    /// decoding a front-coded restart block fails.
     #[inline]
-    pub(crate) fn with_bytes<R>(&self, s: GermanStr, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+    pub(crate) fn try_with_bytes<R>(
+        &self,
+        s: GermanStr,
+        f: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> DataFusionResult<R> {
         if s.is_null() {
-            f(None)
+            Ok(f(None))
         } else if s.is_inline_or_null() {
             let (buf, len) = s.inline_bytes();
-            f(Some(&buf[..len]))
+            Ok(f(Some(&buf[..len])))
+        } else if s.is_fp128() {
+            let (slot, code) = s.fp128_coords();
+            if let BorrowedDict::FrontCodedFingerprints(entry) = &self.dicts[slot] {
+                let code_u32 = u32::try_from(code).map_err(|_| {
+                    DataFusionError::Execution("fp128 dict code exceeds u32".to_owned())
+                })?;
+                entry.with_resolved_entry_bytes(code_u32, f).map_err(|err| {
+                    let msg = err.to_string();
+                    if msg.contains("ResourcesExhausted")
+                        || msg.contains("memory pool exhausted")
+                        || msg.contains("Failed to allocate additional")
+                    {
+                        DataFusionError::ResourcesExhausted(msg)
+                    } else {
+                        DataFusionError::External(Box::new(err))
+                    }
+                })
+            } else {
+                Ok(f(Some(self.dicts[slot].bytes_at(code))))
+            }
         } else {
-            f(Some(self.resolve_out_of_line(s)))
+            Ok(f(Some(self.resolve_out_of_line(s))))
         }
+    }
+
+    /// Invokes `f` with the resolved `Option<&[u8]>` of `s` without heap allocation
+    /// for resident dictionaries, or lazily decodes the enclosing restart block for
+    /// [`BorrowedDict::FrontCodedFingerprints`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if lazy front-coded restart-block resolution fails (corrupt data
+    /// or memory-pool refusal), never silently coercing a decode fault into
+    /// SQL `NULL`.
+    #[inline]
+    pub(crate) fn with_bytes<R>(&self, s: GermanStr, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
+        self.try_with_bytes(s, f)
+            .expect("front-coded dictionary entry resolution must not fail silently")
+    }
+
+    /// Fallibly returns `true` when `a` and `b` represent identical SQL string
+    /// values (treating `NULL == NULL` for grouping equality), propagating
+    /// front-coded restart-block decode or memory-pool errors instead of
+    /// panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if lazy front-coded
+    /// restart-block resolution exceeds the query memory pool, or
+    /// [`DataFusionError::External`] if the underlying front-coded block is
+    /// corrupt.
+    #[inline]
+    pub(crate) fn try_eq(&self, a: GermanStr, b: GermanStr) -> DataFusionResult<bool> {
+        #[cfg(test)]
+        super::partitions::record_str_store_eq_call();
+        if a.is_fp128() || b.is_fp128() {
+            return self.try_with_bytes(a, |ab| self.try_with_bytes(b, |bb| ab == bb))?;
+        }
+        if a.len != b.len || a.prefix4 != b.prefix4 {
+            return Ok(false);
+        }
+        if a.is_inline_or_null() {
+            return Ok(a.payload == b.payload);
+        }
+        if a.payload == b.payload {
+            return Ok(true);
+        }
+        if a.is_composite_key() {
+            return Ok(self.eq_composite(a, b));
+        }
+        Ok(self.resolve_out_of_line(a) == self.resolve_out_of_line(b))
     }
 
     /// Returns `true` when `a` and `b` represent identical SQL string values
     /// (treating `NULL == NULL` for grouping equality).
+    ///
+    /// # Panics
+    ///
+    /// Panics if lazy front-coded restart-block resolution fails; fallible
+    /// callers should prefer [`Self::try_eq`].
     #[inline]
     pub(crate) fn eq(&self, a: GermanStr, b: GermanStr) -> bool {
-        #[cfg(test)]
-        super::partitions::record_str_store_eq_call();
-        if a.is_fp128() || b.is_fp128() {
-            return self.with_bytes(a, |ab| self.with_bytes(b, |bb| ab == bb));
-        }
-        if a.len != b.len || a.prefix4 != b.prefix4 {
-            return false;
-        }
-        if a.is_inline_or_null() {
-            return a.payload == b.payload;
-        }
-        if a.payload == b.payload {
-            return true;
-        }
-        if a.is_composite_key() {
-            return self.eq_composite(a, b);
-        }
-        self.resolve_out_of_line(a) == self.resolve_out_of_line(b)
+        self.try_eq(a, b)
+            .expect("front-coded dictionary entry equality resolution must not fail silently")
     }
 
-    /// Compares two non-null [`GermanStr`] values lexicographically, checking
-    /// `prefix4` first, then bytes `4..12` in registers before falling back to
-    /// full slice comparison so common-prefix URLs (`"http://"`, `"https://"`)
-    /// diverge without a `libc::memcmp` call.
+    /// Fallibly compares two non-null [`GermanStr`] values lexicographically,
+    /// checking `prefix4` first, then bytes `4..12` in registers before falling
+    /// back to full slice comparison, propagating any lazy front-coded
+    /// restart-block decode or memory-pool errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if lazy front-coded
+    /// restart-block resolution exceeds the query memory pool, or
+    /// [`DataFusionError::External`] if the underlying front-coded block is
+    /// corrupt.
     #[inline]
-    pub(crate) fn cmp_non_null(&self, a: GermanStr, b: GermanStr) -> Ordering {
+    pub(crate) fn try_cmp_non_null(
+        &self,
+        a: GermanStr,
+        b: GermanStr,
+    ) -> DataFusionResult<Ordering> {
         debug_assert!(!a.is_null() && !b.is_null());
         if a.is_fp128() || b.is_fp128() {
             if a.is_fp128() && b.is_fp128() && a.len == b.len && a.prefix4 == b.prefix4 {
-                return Ordering::Equal;
+                return Ok(Ordering::Equal);
             }
-            return self.with_bytes(a, |ab| {
-                self.with_bytes(b, |bb| ab.unwrap_or_default().cmp(bb.unwrap_or_default()))
-            });
+            return self.try_with_bytes(a, |ab| {
+                self.try_with_bytes(b, |bb| ab.unwrap_or_default().cmp(bb.unwrap_or_default()))
+            })?;
         }
         let min_prefix = (a.len.min(b.len) as usize).min(4);
         let p_ord = a.prefix4[..min_prefix].cmp(&b.prefix4[..min_prefix]);
         if p_ord != Ordering::Equal {
-            return p_ord;
+            return Ok(p_ord);
         }
         if a.len <= 4 || b.len <= 4 {
-            return a.len.cmp(&b.len);
+            return Ok(a.len.cmp(&b.len));
         }
         if !a.is_inline_or_null() && !b.is_inline_or_null() && a.payload == b.payload {
-            return Ordering::Equal;
+            return Ok(Ordering::Equal);
         }
-        self.with_bytes(a, |ab| {
-            self.with_bytes(b, |bb| {
+        self.try_with_bytes(a, |ab| {
+            self.try_with_bytes(b, |bb| {
                 let ab = ab.unwrap_or_default();
                 let bb = bb.unwrap_or_default();
                 let b4 = ab[4].cmp(&bb[4]);
@@ -2920,7 +3211,22 @@ impl<'a> StrStore<'a> {
                 }
                 ab[4..].cmp(&bb[4..])
             })
-        })
+        })?
+    }
+
+    /// Compares two non-null [`GermanStr`] values lexicographically, checking
+    /// `prefix4` first, then bytes `4..12` in registers before falling back to
+    /// full slice comparison so common-prefix URLs (`"http://"`, `"https://"`)
+    /// diverge without a `libc::memcmp` call.
+    ///
+    /// # Panics
+    ///
+    /// Panics if lazy front-coded restart-block resolution fails; fallible
+    /// callers should prefer [`Self::try_cmp_non_null`].
+    #[inline]
+    pub(crate) fn cmp_non_null(&self, a: GermanStr, b: GermanStr) -> Ordering {
+        self.try_cmp_non_null(a, b)
+            .expect("front-coded dictionary entry comparison resolution must not fail silently")
     }
 
     /// Hashes `s` with `hasher`, returning [`STR_NULL_HASH`] for SQL `NULL`.

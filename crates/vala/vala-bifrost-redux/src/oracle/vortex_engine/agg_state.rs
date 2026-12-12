@@ -820,6 +820,11 @@ impl PreResolvedDictAgg {
                             }
                         }
                     }
+                    super::german_str::BorrowedDict::FrontCodedFingerprints(_) => {
+                        unreachable!(
+                            "FrontCodedFingerprints is only registered for FixedPlusStr key columns"
+                        )
+                    }
                 }
                 Ok(())
             }

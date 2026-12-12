@@ -340,13 +340,54 @@ fn anthropic_tool(tool: &ToolDescriptor) -> AnthropicTool {
     }
 }
 
+/// True when a property schema is an open untyped object (`{"type": "object"}`
+/// with no declared `properties` and `additionalProperties` either absent or
+/// `true`). Typed map schemas (`additionalProperties: { ... }`) and closed
+/// objects (`additionalProperties: false`) return `false`.
+fn is_open_untyped_object(prop: &serde_json::Value) -> bool {
+    let Some(obj) = prop.as_object() else {
+        return false;
+    };
+    let is_object = obj.get("type").and_then(serde_json::Value::as_str) == Some("object");
+    let has_props = obj
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|p| !p.is_empty());
+    let open_additional = matches!(
+        obj.get("additionalProperties"),
+        None | Some(serde_json::Value::Bool(true))
+    );
+    is_object && !has_props && open_additional
+}
+
+/// Top-level property names of `schema` that [`google_tool`] projects from an
+/// open untyped object into a JSON-encoded object string for Gemini.
+///
+/// The Gemini execution boundary calls this helper to decode only the exact
+/// properties it projected, keeping declaration and execution in sync.
+#[must_use]
+pub fn gemini_projected_open_object_fields(schema: &serde_json::Value) -> Vec<String> {
+    schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .map(|props| {
+            props
+                .iter()
+                .filter(|(_, prop)| is_open_untyped_object(prop))
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Projects open untyped object properties (`{"type": "object"}` with no
-/// declared `properties` and `additionalProperties` not `false`, such as
+/// declared `properties` and `additionalProperties` absent or `true`, such as
 /// `wyrd_tool.arguments`) into a JSON-string parameter on Gemini.
 ///
 /// Gemini's `VALIDATED` function-calling grammar decoder malfunctions on open
 /// empty object schemas when structured output is combined with tools; normal
-/// typed object schemas with declared `properties` are left untouched.
+/// typed object schemas and typed map schemas (`additionalProperties: { ... }`)
+/// are left untouched.
 fn gemini_project_parameters(mut schema: serde_json::Value) -> serde_json::Value {
     let Some(props) = schema
         .get_mut("properties")
@@ -355,20 +396,8 @@ fn gemini_project_parameters(mut schema: serde_json::Value) -> serde_json::Value
         return schema;
     };
     for prop in props.values_mut() {
-        let Some(obj) = prop.as_object_mut() else {
-            continue;
-        };
-        let is_object = obj.get("type").and_then(serde_json::Value::as_str) == Some("object");
-        let has_props = obj
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|p| !p.is_empty());
-        let closed = obj
-            .get("additionalProperties")
-            .and_then(serde_json::Value::as_bool)
-            == Some(false);
-        if is_object && !has_props && !closed {
-            let desc = obj
+        if is_open_untyped_object(prop) {
+            let desc = prop
                 .get("description")
                 .and_then(serde_json::Value::as_str)
                 .map_or_else(
@@ -429,7 +458,8 @@ mod round_trip {
 
     /// `gemini_project_parameters` projects open untyped object properties
     /// (such as `wyrd_tool.arguments`) into a JSON-string schema while leaving
-    /// typed object properties untouched.
+    /// typed object properties and typed map schemas (`additionalProperties: { ... }`)
+    /// untouched.
     #[test]
     fn gemini_project_parameters_rewrites_only_open_untyped_objects() {
         let schema = json!({
@@ -437,11 +467,16 @@ mod round_trip {
             "properties": {
                 "tool": {"type": "string"},
                 "arguments": {"type": "object", "additionalProperties": true, "description": "Tool args."},
+                "labels": {"type": "object", "additionalProperties": {"type": "string"}},
                 "card": {"type": "object", "properties": {"name": {"type": "string"}}, "additionalProperties": false}
             },
             "required": ["tool", "arguments"],
             "additionalProperties": false
         });
+        assert_eq!(
+            super::gemini_projected_open_object_fields(&schema),
+            vec!["arguments"]
+        );
         let projected = super::gemini_project_parameters(schema);
         assert_eq!(projected["properties"]["tool"]["type"], "string");
         assert_eq!(projected["properties"]["arguments"]["type"], "string");
@@ -450,6 +485,11 @@ mod round_trip {
                 .as_str()
                 .unwrap()
                 .contains("JSON-encoded object string")
+        );
+        assert_eq!(projected["properties"]["labels"]["type"], "object");
+        assert_eq!(
+            projected["properties"]["labels"]["additionalProperties"]["type"],
+            "string"
         );
         assert_eq!(projected["properties"]["card"]["type"], "object");
         assert_eq!(

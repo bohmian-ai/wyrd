@@ -1618,26 +1618,6 @@ impl ControlTool {
                 }
             }
             Control::Invoke => {
-                // Gemini projects open-object `arguments` as a JSON-encoded
-                // object string; normalize only this field back into a JSON
-                // object before validating `InvokeToolRequest` and the target
-                // tool's schema.
-                let mut args = args;
-                if let Some(obj) = args.as_object_mut()
-                    && let Some(Value::String(raw_json)) = obj.get("arguments")
-                {
-                    let parsed: Value = serde_json::from_str(raw_json).map_err(|error| {
-                        ToolError::InvalidInput(format!(
-                            "wyrd.tool `arguments` string must be valid JSON object: {error}"
-                        ))
-                    })?;
-                    if !parsed.is_object() {
-                        return Err(ToolError::InvalidInput(
-                            "wyrd.tool `arguments` string must decode to a JSON object".to_owned(),
-                        ));
-                    }
-                    obj.insert("arguments".to_owned(), parsed);
-                }
                 let request: InvokeToolRequest =
                     serde_json::from_value(args).map_err(|_| malformed())?;
                 let (entry, &at) = selected(catalog, &request.tool)?;

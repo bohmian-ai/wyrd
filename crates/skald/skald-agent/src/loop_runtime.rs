@@ -787,6 +787,7 @@ impl Agent {
                 };
             }
 
+            let is_gemini = matches!(response, ProviderResponse::GeminiGenerateContent(_));
             conversation.append_assistant(assistant.clone());
             self.validate_tools_attached(&tool_calls)?;
             let tools_snapshot = self.tools.clone();
@@ -818,7 +819,14 @@ impl Agent {
                             .ok_or_else(|| AgentError::ToolNotInAgent {
                                 name: call.name.clone(),
                             })?;
-                        let raw_args = match call.args {
+                        let decoded_args = call.args.and_then(|args| {
+                            if is_gemini {
+                                decode_gemini_projected_open_objects(&tool.input_schema(), args)
+                            } else {
+                                Ok(args)
+                            }
+                        });
+                        let raw_args = match decoded_args {
                             Ok(args) => args,
                             Err(detail) => {
                                 let invalid_error = AgentError::InvalidToolArgs {
@@ -1654,6 +1662,39 @@ fn tool_descriptors(tools: &[Arc<dyn AgentTool>]) -> Vec<ToolDescriptor> {
             parameters: tool.input_schema(),
         })
         .collect()
+}
+
+/// Decodes top-level fields of `args` that Gemini projected from an open
+/// untyped object into a JSON-encoded object string (via
+/// `skald_spec::request::gemini_projected_open_object_fields`).
+///
+/// Leaves all other fields untouched and returns a parse error when a
+/// projected string does not decode to a JSON object.
+fn decode_gemini_projected_open_objects(
+    schema: &serde_json::Value,
+    mut args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let fields = skald_spec::request::gemini_projected_open_object_fields(schema);
+    if fields.is_empty() {
+        return Ok(args);
+    }
+    let Some(obj) = args.as_object_mut() else {
+        return Ok(args);
+    };
+    for field in fields {
+        if let Some(serde_json::Value::String(raw_json)) = obj.get(&field) {
+            let parsed: serde_json::Value = serde_json::from_str(raw_json).map_err(|error| {
+                format!("field `{field}` must be a valid JSON object string: {error}")
+            })?;
+            if !parsed.is_object() {
+                return Err(format!(
+                    "field `{field}` JSON string must decode to a JSON object"
+                ));
+            }
+            obj.insert(field, parsed);
+        }
+    }
+    Ok(args)
 }
 
 fn tool_calls_from_response(response: &skald_spec::ProviderResponse) -> Vec<ToolCall> {

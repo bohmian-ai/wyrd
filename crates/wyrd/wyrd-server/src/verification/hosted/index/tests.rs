@@ -5,14 +5,15 @@ use std::sync::{Arc, Barrier};
 
 use tempfile::TempDir;
 use vala_verify::blocks::BlockError;
-use wyrd_extract::{ExtractLimits, Extraction};
+use wyrd_extract::{EXTRACT_VERSION, ExtractError, ExtractLimits, Extraction};
 use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::MediaFormat;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_storage::{LocalSigner, StorageHandle, tenant_path};
 
-use super::{CitationIndex, IndexCounts};
+use super::{CitationIndex, IndexCounts, profile};
+use wyrd_spec::card::verifier::extract::ExtractOutput;
 
 /// The building-block sample PDF, the bytes an SDK upload stores.
 ///
@@ -55,23 +56,46 @@ async fn lookup(
     storage: &Arc<StorageHandle>,
     tenant: DataTenantId,
     bytes: &[u8],
-) -> Result<wyrd_spec::card::verifier::extract::ExtractOutput, BlockError> {
+) -> Result<ExtractOutput, BlockError> {
+    lookup_as(
+        index,
+        storage,
+        tenant,
+        bytes,
+        MediaFormat::Pdf,
+        ExtractLimits::default(),
+    )
+    .await
+    .map(|found| found.expect("the sample extracts"))
+}
+
+/// [`lookup`] of `bytes` read as `format` under `limits`, keeping the
+/// extractor's refusal.
+///
+/// # Panics
+/// Panics when the blocking thread panics.
+async fn lookup_as(
+    index: &Arc<CitationIndex>,
+    storage: &Arc<StorageHandle>,
+    tenant: DataTenantId,
+    bytes: &[u8],
+    format: MediaFormat,
+    limits: ExtractLimits,
+) -> Result<Result<ExtractOutput, ExtractError>, BlockError> {
     let (index, storage, bytes) = (Arc::clone(index), Arc::clone(storage), bytes.to_vec());
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         index
-            .output(
-                &storage,
-                &runtime,
-                tenant,
-                &bytes,
-                MediaFormat::Pdf,
-                &ExtractLimits::default(),
-            )
-            .map(|found| found.expect("the sample extracts").output.clone())
+            .output(&storage, &runtime, tenant, &bytes, format, &limits)
+            .map(|found| found.map(|indexed| indexed.output.clone()))
     })
     .await
     .expect("the lookup thread")
+}
+
+/// The index object profile of a PDF read under the default limits.
+fn pdf_profile() -> String {
+    profile(MediaFormat::Pdf, &ExtractLimits::default())
 }
 
 /// One build serves later lookups from memory, and a new process over the
@@ -140,17 +164,65 @@ async fn tenants_bytes_and_versions_never_share_an_entry() {
         .expect("built");
     assert_eq!(index.counts(), counts(3, 0, 0));
     for (owner, bytes) in [(tenant, &pdf), (other, &pdf), (tenant, &changed)] {
-        let path = tenant_path::citation_index(
-            owner,
-            &Sha256Hex::digest(bytes),
-            wyrd_extract::EXTRACT_VERSION,
-        )
-        .expect("valid path");
+        let path = tenant_path::citation_index(owner, &Sha256Hex::digest(bytes), &pdf_profile())
+            .expect("valid path");
         assert!(root.path().join(&path.full).is_file(), "{}", path.full);
     }
-    let next = tenant_path::citation_index(tenant, &Sha256Hex::digest(&pdf), "wyrd-extract/2")
+    let next_version = pdf_profile().replacen(EXTRACT_VERSION, "wyrd-extract/2", 1);
+    let next = tenant_path::citation_index(tenant, &Sha256Hex::digest(&pdf), &next_version)
         .expect("valid path");
     assert!(!root.path().join(&next.full).exists());
+}
+
+/// Equal bytes read as another format extract as that format, and a
+/// document indexed under looser limits is refused by a process whose
+/// limits refuse it cold, rather than served from the stored entry.
+///
+/// # Panics
+/// Panics when a format or limit reuses another profile's entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn formats_and_limits_select_their_own_entry() {
+    let (_root, storage) = storage();
+    let index = Arc::new(CitationIndex::new(ByteLedger::new(u64::MAX), u64::MAX));
+    let tenant = DataTenantId::new_v7();
+    let json = br#"{"policy": "refunds within 30 days"}"#;
+    let limits = ExtractLimits::default();
+    let text = lookup_as(&index, &storage, tenant, json, MediaFormat::Text, limits)
+        .await
+        .expect("no infrastructure failure");
+    let value = lookup_as(&index, &storage, tenant, json, MediaFormat::Json, limits)
+        .await
+        .expect("no infrastructure failure");
+    assert!(matches!(text, Ok(ExtractOutput::Text { .. })), "{text:?}");
+    assert!(matches!(value, Ok(ExtractOutput::Json { .. })), "{value:?}");
+    assert_eq!(index.counts(), counts(2, 0, 0));
+
+    let pages = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../fixtures/cards/verifier_building_blocks/samples/three-pages.pdf"
+    ))
+    .expect("the three-page PDF fixture");
+    lookup_as(&index, &storage, tenant, &pages, MediaFormat::Pdf, limits)
+        .await
+        .expect("no infrastructure failure")
+        .expect("the three pages extract");
+    let restarted = Arc::new(CitationIndex::new(ByteLedger::new(u64::MAX), u64::MAX));
+    let one_page = ExtractLimits {
+        extract_max_pages: 1,
+        ..ExtractLimits::default()
+    };
+    let refused = lookup_as(
+        &restarted,
+        &storage,
+        tenant,
+        &pages,
+        MediaFormat::Pdf,
+        one_page,
+    )
+    .await
+    .expect("no infrastructure failure");
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(restarted.counts(), IndexCounts::default());
 }
 
 /// Simultaneous misses of one key build once and share its output, and
@@ -237,12 +309,8 @@ async fn storage_and_memory_failures_are_retryable_and_publish_nothing() {
     let (root, storage) = storage();
     let tenant = DataTenantId::new_v7();
     let pdf = sample_pdf();
-    let path = tenant_path::citation_index(
-        tenant,
-        &Sha256Hex::digest(&pdf),
-        wyrd_extract::EXTRACT_VERSION,
-    )
-    .expect("valid path");
+    let path = tenant_path::citation_index(tenant, &Sha256Hex::digest(&pdf), &pdf_profile())
+        .expect("valid path");
     let object = root.path().join(&path.full);
     // A file where the index directory belongs fails the write.
     let ancestor = root.path().join(tenant.to_string()).join("citation-index");
@@ -315,11 +383,7 @@ async fn refused_documents_are_never_recorded() {
     .expect("no infrastructure failure");
     assert!(refused);
     assert_eq!(index.counts(), IndexCounts::default());
-    let path = tenant_path::citation_index(
-        tenant,
-        &Sha256Hex::digest(&broken),
-        wyrd_extract::EXTRACT_VERSION,
-    )
-    .expect("valid path");
+    let path = tenant_path::citation_index(tenant, &Sha256Hex::digest(&broken), &pdf_profile())
+        .expect("valid path");
     assert!(!root.path().join(&path.full).exists());
 }

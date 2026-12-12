@@ -17,8 +17,8 @@
 //! that read, never from client upload metadata. Concurrent misses of one key
 //! coalesce into one build. A refused document, a cancelled build, or a
 //! storage or memory failure publishes nothing, so a later access retries.
-//! Retained outputs are charged to the process memory ledger and bounded by
-//! a retention budget; an output larger than that budget is still returned
+//! Outputs are charged to the process memory ledger by an upper bound on
+//! their decoded size, and retained ones bounded by a retention budget; an output larger than that budget is still returned
 //! to its caller, charged while it is used, and served from storage next.
 
 use std::collections::HashMap;
@@ -41,8 +41,30 @@ use wyrd_storage::tenant_path;
 // Deployment memory limit if retention measurably matters.
 pub const RETAINED_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// One index identity: tenant, server-computed digest, extractor version.
-type Key = (DataTenantId, Sha256Hex, &'static str);
+/// One index identity: tenant, server-computed digest, and the extractor
+/// [`profile`] that produced the output.
+type Key = (DataTenantId, Sha256Hex, String);
+
+/// The extractor identity of an output: [`EXTRACT_VERSION`], the format the
+/// bytes were read as, and the limits they were read under.
+///
+/// Equal bytes declared as different formats extract differently, and a
+/// lowered limit must refuse what it refuses on a cold build, so each is part
+/// of the identity; a changed limit or version builds a new entry.
+#[must_use]
+pub fn profile(format: MediaFormat, limits: &ExtractLimits) -> String {
+    let ExtractLimits {
+        archive_max_bytes,
+        archive_max_entries,
+        archive_max_ratio,
+        extract_max_pages,
+        extract_text_max_bytes,
+    } = limits;
+    format!(
+        "{EXTRACT_VERSION}/{format}/{archive_max_bytes}-{archive_max_entries}-\
+         {archive_max_ratio}-{extract_max_pages}-{extract_text_max_bytes}"
+    )
+}
 
 /// A canonical output and the process memory its use holds.
 ///
@@ -52,7 +74,7 @@ type Key = (DataTenantId, Sha256Hex, &'static str);
 pub struct Indexed {
     /// The canonical extraction of the document.
     pub output: ExtractOutput,
-    /// Process memory charged for `output`, sized by its serialized form.
+    /// Process memory charged for `output`, sized by [`resident_bound`].
     _memory: ByteCharge,
 }
 
@@ -165,7 +187,7 @@ impl CitationIndex {
         format: MediaFormat,
         limits: &ExtractLimits,
     ) -> Result<Result<Arc<Indexed>, ExtractError>, BlockError> {
-        let key: Key = (tenant, Sha256Hex::digest(bytes), EXTRACT_VERSION);
+        let key: Key = (tenant, Sha256Hex::digest(bytes), profile(format, limits));
         if let Some(found) = self.remembered(&key) {
             return Ok(Ok(self.hit(&self.memory_hits, "memory_hit", found)));
         }
@@ -174,17 +196,19 @@ impl CitationIndex {
         if let Some(found) = self.remembered(&key) {
             return Ok(Ok(self.hit(&self.memory_hits, "memory_hit", found)));
         }
-        let path = tenant_path::citation_index(tenant, &key.1, EXTRACT_VERSION).map_err(|_| {
+        let path = tenant_path::citation_index(tenant, &key.1, &key.2).map_err(|_| {
             BlockError::Terminal {
-                reason: "the extractor version is not a valid index path".to_owned(),
+                reason: "the extractor profile is not a valid index path".to_owned(),
             }
         })?;
         let bound = stored_bound(limits);
         match runtime.block_on(storage.get_object_bounded(&path, bound)) {
             Ok(stored) if (stored.len() as u64) <= bound => {
-                let charge = self.charge(stored.len())?;
+                let size = resident_bound(&stored);
+                // The object and its decoded form are both held while decoding.
+                let mut charge = self.charge(stored.len() as u64 + size)?;
                 if let Ok(output) = serde_json::from_slice::<ExtractOutput>(&stored) {
-                    let size = stored.len() as u64;
+                    charge.shrink(stored.len() as u64);
                     drop(stored);
                     let found = self.retain(key, output, charge, size);
                     return Ok(Ok(self.hit(&self.storage_hits, "storage_hit", found)));
@@ -207,8 +231,10 @@ impl CitationIndex {
         let json = serde_json::to_vec(&output).map_err(|error| BlockError::Terminal {
             reason: format!("the extraction output does not serialize: {error}"),
         })?;
-        let size = json.len() as u64;
-        let charge = self.charge(json.len())?;
+        let size = resident_bound(&json);
+        let written = json.len() as u64;
+        // The output and its serialized form are both held until written.
+        let mut charge = self.charge(written + size)?;
         // An existing object is an equal concurrent or earlier build of the
         // same bytes and extractor, so not creating is as good as creating.
         runtime
@@ -219,6 +245,7 @@ impl CitationIndex {
                     reason: "the citation index cannot be written now".to_owned(),
                 }
             })?;
+        charge.shrink(written);
         let found = self.retain(key, output, charge, size);
         Ok(Ok(self.hit(&self.extracted, "extracted", found)))
     }
@@ -253,7 +280,7 @@ impl CitationIndex {
         }
         builds.retain(|_, waiting| waiting.strong_count() > 0);
         let lock = Arc::new(Mutex::new(()));
-        builds.insert(*key, Arc::downgrade(&lock));
+        builds.insert(key.clone(), Arc::downgrade(&lock));
         lock
     }
 
@@ -261,12 +288,10 @@ impl CitationIndex {
     ///
     /// # Errors
     /// Returns [`BlockError::Busy`] when process memory cannot hold them.
-    fn charge(&self, bytes: usize) -> Result<ByteCharge, BlockError> {
-        self.memory
-            .try_charge(bytes as u64)
-            .map_err(|_| BlockError::Busy {
-                reason: "process memory cannot hold the citation index now".to_owned(),
-            })
+    fn charge(&self, bytes: u64) -> Result<ByteCharge, BlockError> {
+        self.memory.try_charge(bytes).map_err(|_| BlockError::Busy {
+            reason: "process memory cannot hold the citation index now".to_owned(),
+        })
     }
 
     /// `output` as a shared entry, retained under `key` when `size` fits the
@@ -292,7 +317,7 @@ impl CitationIndex {
                 .entries
                 .iter()
                 .min_by_key(|(_, (_, _, used))| *used)
-                .map(|(key, _)| *key)
+                .map(|(key, _)| key.clone())
             else {
                 break;
             };
@@ -311,6 +336,19 @@ impl CitationIndex {
         retained.bytes += size;
         found
     }
+}
+
+/// An upper bound on the process memory the decoded form of `json`, one
+/// serialized [`ExtractOutput`], holds: its bytes plus one [`serde_json::Value`]
+/// worth of header per value, counted from every byte that can open or
+/// separate one. A string holding such a byte only raises the bound.
+fn resident_bound(json: &[u8]) -> u64 {
+    let values = json
+        .iter()
+        .filter(|byte| matches!(byte, b',' | b'[' | b'{' | b':'))
+        .count() as u64
+        + 1;
+    json.len() as u64 + values * size_of::<serde_json::Value>() as u64
 }
 
 /// The largest index object a lookup reads: the extracted text bound with

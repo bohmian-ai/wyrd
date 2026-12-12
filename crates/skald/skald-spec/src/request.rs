@@ -340,6 +340,54 @@ fn anthropic_tool(tool: &ToolDescriptor) -> AnthropicTool {
     }
 }
 
+/// Projects open untyped object properties (`{"type": "object"}` with no
+/// declared `properties` and `additionalProperties` not `false`, such as
+/// `wyrd_tool.arguments`) into a JSON-string parameter on Gemini.
+///
+/// Gemini's `VALIDATED` function-calling grammar decoder malfunctions on open
+/// empty object schemas when structured output is combined with tools; normal
+/// typed object schemas with declared `properties` are left untouched.
+fn gemini_project_parameters(mut schema: serde_json::Value) -> serde_json::Value {
+    let Some(props) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return schema;
+    };
+    for prop in props.values_mut() {
+        let Some(obj) = prop.as_object_mut() else {
+            continue;
+        };
+        let is_object = obj.get("type").and_then(serde_json::Value::as_str) == Some("object");
+        let has_props = obj
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|p| !p.is_empty());
+        let closed = obj
+            .get("additionalProperties")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
+        if is_object && !has_props && !closed {
+            let desc = obj
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(
+                    || "Compact JSON-encoded object matching the tool's input schema.".to_owned(),
+                    |existing| {
+                        format!(
+                            "{existing} Pass as a compact JSON-encoded object string matching the tool's input schema."
+                        )
+                    },
+                );
+            *prop = serde_json::json!({
+                "type": "string",
+                "description": desc,
+            });
+        }
+    }
+    schema
+}
+
 fn google_tool(tools: &[ToolDescriptor]) -> GoogleTool {
     GoogleTool {
         function_declarations: Some(
@@ -349,7 +397,7 @@ fn google_tool(tools: &[ToolDescriptor]) -> GoogleTool {
                     GoogleFunctionDeclaration::json_schema(
                         tool.name.clone(),
                         Some(tool.description.clone()),
-                        tool.parameters.clone(),
+                        gemini_project_parameters(tool.parameters.clone()),
                     )
                 })
                 .collect(),
@@ -377,6 +425,37 @@ mod round_trip {
         let json = serde_json::to_string(value).unwrap();
         let reparsed: T = serde_json::from_str(&json).unwrap();
         assert_eq!(&reparsed, value);
+    }
+
+    /// `gemini_project_parameters` projects open untyped object properties
+    /// (such as `wyrd_tool.arguments`) into a JSON-string schema while leaving
+    /// typed object properties untouched.
+    #[test]
+    fn gemini_project_parameters_rewrites_only_open_untyped_objects() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string"},
+                "arguments": {"type": "object", "additionalProperties": true, "description": "Tool args."},
+                "card": {"type": "object", "properties": {"name": {"type": "string"}}, "additionalProperties": false}
+            },
+            "required": ["tool", "arguments"],
+            "additionalProperties": false
+        });
+        let projected = super::gemini_project_parameters(schema);
+        assert_eq!(projected["properties"]["tool"]["type"], "string");
+        assert_eq!(projected["properties"]["arguments"]["type"], "string");
+        assert!(
+            projected["properties"]["arguments"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("JSON-encoded object string")
+        );
+        assert_eq!(projected["properties"]["card"]["type"], "object");
+        assert_eq!(
+            projected["properties"]["card"]["properties"]["name"]["type"],
+            "string"
+        );
     }
 
     #[test]

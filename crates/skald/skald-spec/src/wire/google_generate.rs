@@ -204,6 +204,10 @@ pub struct GoogleFunctionResponse {
     pub id: Option<String>,
     pub name: String,
     pub response: Value,
+    /// Multimodal parts (such as `inline_data` images) returned by the tool,
+    /// nested inside `functionResponse` as Gemini 3 requires.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<GooglePart>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

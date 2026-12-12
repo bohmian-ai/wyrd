@@ -352,6 +352,7 @@ fn google_tool_result(name: String, content: &str) -> GoogleContent {
                 id: None,
                 name,
                 response: serde_json::json!({ "content": content }),
+                parts: Vec::new(),
             },
         }],
     }

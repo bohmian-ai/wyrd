@@ -659,6 +659,15 @@ def _extract_turn_state(
                         tool_results.append(resp["result"])
                     elif isinstance(resp, dict):
                         tool_results.append(resp)
+                    for nested in fn_resp.get("parts") or []:
+                        nested_inline = nested.get("inline_data") or nested.get("inlineData")
+                        if nested_inline:
+                            mime = (
+                                nested_inline.get("mime_type")
+                                or nested_inline.get("mimeType")
+                                or ""
+                            )
+                            images.append((mime, base64.b64decode(nested_inline["data"])))
                 inline = part.get("inline_data") or part.get("inlineData")
                 if inline:
                     mime = inline.get("mime_type") or inline.get("mimeType") or ""

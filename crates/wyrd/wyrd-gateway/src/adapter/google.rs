@@ -301,6 +301,7 @@ fn conversation(messages: &[OpenAiChatMessage]) -> Vec<GoogleContent> {
                             id: None,
                             name,
                             response,
+                            parts: Vec::new(),
                         },
                     }],
                 )

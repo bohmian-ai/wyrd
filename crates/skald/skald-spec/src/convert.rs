@@ -70,6 +70,7 @@ impl ProviderMessageConversion<GoogleContent> for OpenAiChatMessage {
                         id: None,
                         name: self.tool_call_id.clone().unwrap_or_default(),
                         response: Value::String(openai_message_text(self)),
+                        parts: Vec::new(),
                     },
                 }],
             });
@@ -167,6 +168,7 @@ impl ProviderMessageConversion<GoogleContent> for AnthropicMessage {
                             id: None,
                             name: "tool_result".to_string(),
                             response: Value::String(anthropic_tool_result_content_text(content)),
+                            parts: Vec::new(),
                         },
                     })
                 }

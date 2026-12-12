@@ -84,6 +84,7 @@ pub fn google_function_response_part(
             id: None,
             name: name.into(),
             response,
+            parts: Vec::new(),
         },
     }
 }

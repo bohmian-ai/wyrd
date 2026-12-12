@@ -218,6 +218,7 @@ pub fn google_function_response_part(name: impl Into<String>, response: Value) -
             id: None,
             name: name.into(),
             response,
+            parts: Vec::new(),
         },
     }
 }

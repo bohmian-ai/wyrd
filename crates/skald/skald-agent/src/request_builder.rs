@@ -583,16 +583,18 @@ fn tool_result_messages(
                 Some(fn_name) => (Some(call_id.to_owned()), fn_name.to_owned()),
                 None => (None, call_id.to_owned()),
             };
-            let mut parts = vec![GooglePart::FunctionResponse {
+            let mut media_parts = Vec::with_capacity(media.len());
+            for item in media {
+                media_parts.push(item.google_part(name.clone()).map_err(refused)?);
+            }
+            let parts = vec![GooglePart::FunctionResponse {
                 function_response: GoogleFunctionResponse {
                     id: response_id,
                     name: response_name,
                     response: serde_json::json!({ "content": content }),
+                    parts: media_parts,
                 },
             }];
-            for item in media {
-                parts.push(item.google_part(name.clone()).map_err(refused)?);
-            }
             (
                 MessageNum::Gemini(GoogleContent {
                     role: "user".to_owned(),
@@ -845,7 +847,7 @@ mod tests {
         let parts = &gemini["contents"][0]["parts"];
         assert_eq!(parts[0]["function_response"]["name"], "c1", "{gemini}");
         assert_eq!(
-            parts[1]["inline_data"],
+            parts[0]["function_response"]["parts"][0]["inline_data"],
             serde_json::json!({"mime_type": "image/png", "data": "iVBORw0KGgo="}),
             "{gemini}"
         );

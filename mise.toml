@@ -721,6 +721,8 @@ run = [
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::vortex_scan::tests::compressed_restart_resolution_physical_work_budget)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::exec::tests::prepared_index_shared_owner_budget)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=storage::range_cache::tests::segment_cache_adoption_copy_budget)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::vortex_scan::tests::front_coded_predicate_and_grouping_decode_each_dictionary_once)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::grouped_exec::tests::count_topk_renders_only_global_survivors)'",
 ]
 
 [tasks."verify:python-sdk"]

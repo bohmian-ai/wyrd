@@ -701,7 +701,21 @@ fn consume_dict_scan_batch_inner(
                             true
                         } else {
                             let allow_fingerprint_only =
-                                matches!(scan_ctx.target, DictBatchTarget::Compact(_));
+                                matches!(scan_ctx.target, DictBatchTarget::Compact(_))
+                                    || scan_ctx.key_expr.is_some_and(|expr| {
+                                        let input_schema = Arc::new(arrow::datatypes::Schema::new(
+                                            vec![Arc::clone(scan_ctx.source_field)],
+                                        ));
+                                        matches!(
+                                            crate::oracle::vortex_engine::dict_eval::detect_native_kernel(
+                                                expr,
+                                                &input_schema,
+                                            ),
+                                            Some(
+                                                crate::oracle::vortex_engine::dict_eval::NativeKernel::PrefixDelimExtract(_)
+                                            )
+                                        )
+                                    });
                             let dict_slice = resolve_dict_values_slice(
                                 &values,
                                 scan_ctx.ctx,

@@ -1222,7 +1222,58 @@ impl WorkerState {
                     }
                     bufs.str_keys.clear();
                     bufs.str_keys.reserve(seg.len);
-                    if let Some(retained) = extract_retained_flat_dict_any(values) {
+                    if let Some(fp_entry) =
+                        crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(
+                            values,
+                            scratch.ctx,
+                        )?
+                    {
+                        let dict_slot = scratch.shared_dicts.register_front_coded_fingerprints(
+                            values,
+                            Arc::clone(&fp_entry),
+                            scratch.ctx.session(),
+                        )?;
+                        if (dict_slot as usize) >= scratch.local_dicts.len() {
+                            *scratch.local_dicts = scratch.shared_dicts.snapshot();
+                        }
+                        let fps = &fp_entry.table.fingerprints;
+                        let dict_all_valid = fp_entry.table.validity.is_none();
+                        if codes_validity.all_true() {
+                            visit_dict_codes(codes, off, seg.len, scratch.ctx, |_, code| {
+                                let c32 = u32::try_from(code).expect("dict code fits in u32");
+                                if !dict_all_valid && !fp_entry.table.is_valid(c32) {
+                                    bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
+                                } else if fp_entry.is_empty_code(c32) {
+                                    bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                } else {
+                                    let [fp_lo, fp_hi] = fps[code];
+                                    bufs.str_keys.push((
+                                        GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi),
+                                        fp_lo,
+                                    ));
+                                }
+                            })?;
+                        } else {
+                            visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
+                                if codes_validity.value(off + r) {
+                                    let c32 = u32::try_from(code).expect("dict code fits in u32");
+                                    if !dict_all_valid && !fp_entry.table.is_valid(c32) {
+                                        bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
+                                    } else if fp_entry.is_empty_code(c32) {
+                                        bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                    } else {
+                                        let [fp_lo, fp_hi] = fps[code];
+                                        bufs.str_keys.push((
+                                            GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi),
+                                            fp_lo,
+                                        ));
+                                    }
+                                } else {
+                                    bufs.str_keys.push((GermanStr::FP128_NULL, STR_NULL_HASH));
+                                }
+                            })?;
+                        }
+                    } else if let Some(retained) = extract_retained_flat_dict_any(values) {
                         let (dict_slot, decoded) = scratch
                             .shared_dicts
                             .get_or_decode_varbinview(values, scratch.ctx)?;
@@ -1432,7 +1483,7 @@ impl WorkerState {
                     let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
                     for (gs, sh) in &mut bufs.str_keys {
                         if !gs.is_empty_non_null() {
-                            *sh = store.with_bytes(*gs, fp128_opt_lo);
+                            *sh = store.try_with_bytes(*gs, fp128_opt_lo)?;
                         }
                     }
                 }
@@ -2590,22 +2641,581 @@ struct DictSlice<'a> {
     len: usize,
 }
 
-/// Fused single-pass `FixedPlusStr` `COUNT(*)` Dict ingestion generic over
-/// narrow 64-bit ([`CompactFixed64StrKey`] / `u64`) or wide 128-bit
-/// (`(u128, HashedGermanStr)` / `u128`) key lanes, hoisting both
-/// `scattered_mode` and [`super::vector::CachedStrDict::fast_empty_str_code`]
-/// outside [`visit_dict_codes`].
+/// Resolved string-key classification for one dictionary code during
+/// `FixedPlusStr` count-only ingestion.
+#[derive(Clone, Copy)]
+enum DictCodeKey {
+    /// Non-null empty string (`""`), routed to the empty-string lane.
+    Empty,
+    /// Non-empty string or SQL `NULL`, routed to the main lane as
+    /// `(GermanStr, hash)`.
+    Main(GermanStr, u64),
+}
+
+/// Representation-specific dictionary code reader feeding the unified
+/// `FixedPlusStr` count-only ingest stage.
+trait FixedPlusStrDictReader {
+    /// Resolves dictionary `code` (a valid code index) into either
+    /// [`DictCodeKey::Empty`] or [`DictCodeKey::Main`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `code` exceeds `u32::MAX` or the underlying dictionary bounds.
+    fn resolve_code(&mut self, code: usize) -> DictCodeKey;
+
+    /// Returns the `(GermanStr, hash)` pair used when a row's dictionary code
+    /// is SQL `NULL`.
+    fn null_key(&self) -> (GermanStr, u64);
+}
+
+/// Dictionary code reader over a governed `16 B/code` front-coded fingerprint
+/// table ([`crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry`]).
+struct FrontCodedFp128Reader<'a> {
+    /// Cached front-coded fingerprint entry.
+    fp_entry: &'a crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry,
+    /// Registered slot in `SharedBorrowedDictRegistry` for lazy survivor decode.
+    dict_slot: u32,
+    /// `true` when the dictionary values array contains no SQL `NULL` entries.
+    dict_all_valid: bool,
+    /// Unique dictionary code holding `""`, if exactly one exists.
+    unique_empty: Option<u32>,
+}
+
+impl FixedPlusStrDictReader for FrontCodedFp128Reader<'_> {
+    #[inline]
+    fn resolve_code(&mut self, code: usize) -> DictCodeKey {
+        let c32 = u32::try_from(code).expect("dict code fits in u32");
+        if !self.dict_all_valid && !self.fp_entry.table.is_valid(c32) {
+            return DictCodeKey::Main(GermanStr::FP128_NULL, STR_NULL_HASH);
+        }
+        if self
+            .unique_empty
+            .map_or_else(|| self.fp_entry.is_empty_code(c32), |ec| ec == c32)
+        {
+            return DictCodeKey::Empty;
+        }
+        let [fp_lo, fp_hi] = self.fp_entry.table.fingerprints[code];
+        DictCodeKey::Main(
+            GermanStr::from_fp128_dict_entry(self.dict_slot, c32, fp_hi),
+            fp_lo,
+        )
+    }
+
+    #[inline]
+    fn null_key(&self) -> (GermanStr, u64) {
+        (GermanStr::FP128_NULL, STR_NULL_HASH)
+    }
+}
+
+/// Dictionary code reader over a cache-resident flat dictionary
+/// ([`crate::storage::file_cache::RetainedFlatDict`]) paired with cached
+/// `16 B/code` `Fp128` fingerprints.
+struct FlatDictFp128Reader<'a> {
+    /// Cache-resident flat dictionary for emptiness and null checks.
+    retained: &'a crate::storage::file_cache::RetainedFlatDict,
+    /// Cached per-code `[fp_lo, fp_hi]` fingerprints.
+    entry_fps: &'a [[u64; 2]],
+    /// Registered slot in `SharedBorrowedDictRegistry`.
+    dict_slot: u32,
+}
+
+impl FixedPlusStrDictReader for FlatDictFp128Reader<'_> {
+    #[inline]
+    fn resolve_code(&mut self, code: usize) -> DictCodeKey {
+        let c32 = u32::try_from(code).expect("dict code fits in u32");
+        match self.retained.get_bytes(c32) {
+            Some(b"") => DictCodeKey::Empty,
+            Some(_) => {
+                let [fp_lo, fp_hi] = self.entry_fps[code];
+                DictCodeKey::Main(
+                    GermanStr::from_fp128_dict_entry(self.dict_slot, c32, fp_hi),
+                    fp_lo,
+                )
+            }
+            None => DictCodeKey::Main(GermanStr::FP128_NULL, STR_NULL_HASH),
+        }
+    }
+
+    #[inline]
+    fn null_key(&self) -> (GermanStr, u64) {
+        (GermanStr::FP128_NULL, STR_NULL_HASH)
+    }
+}
+
+/// Dictionary code reader over a decoded `VarBinView` dictionary paired with
+/// cached `16 B/code` `Fp128` fingerprints.
+struct DecodedDictFp128Reader<'a> {
+    /// Cached string dictionary metadata (validity and emptiness checks).
+    cached: &'a super::vector::CachedStrDict,
+    /// Cached per-code `[fp_lo, fp_hi]` fingerprints.
+    entry_fps: &'a [[u64; 2]],
+    /// Registered slot in `SharedBorrowedDictRegistry`.
+    dict_slot: u32,
+    /// `true` when all dictionary entries are non-null.
+    dict_all_valid: bool,
+    /// Unique dictionary code holding `""`, if exactly one exists.
+    fast_empty: Option<usize>,
+}
+
+impl FixedPlusStrDictReader for DecodedDictFp128Reader<'_> {
+    #[inline]
+    fn resolve_code(&mut self, code: usize) -> DictCodeKey {
+        if self
+            .fast_empty
+            .map_or_else(|| self.cached.is_empty_str_code(code), |ec| code == ec)
+        {
+            return DictCodeKey::Empty;
+        }
+        if self.dict_all_valid || self.cached.validity.value(code) {
+            let c32 = u32::try_from(code).expect("dict code fits in u32");
+            let [fp_lo, fp_hi] = self.entry_fps[code];
+            DictCodeKey::Main(
+                GermanStr::from_fp128_dict_entry(self.dict_slot, c32, fp_hi),
+                fp_lo,
+            )
+        } else {
+            DictCodeKey::Main(GermanStr::FP128_NULL, STR_NULL_HASH)
+        }
+    }
+
+    #[inline]
+    fn null_key(&self) -> (GermanStr, u64) {
+        (GermanStr::FP128_NULL, STR_NULL_HASH)
+    }
+}
+
+/// Fallback dictionary code reader over a non-decoded
+/// [`super::vector::CachedStrDict`] using inline/borrowed [`GermanStr`] hashing.
+struct CachedStrDictReader<'a> {
+    /// Cached string dictionary.
+    cached: &'a mut super::vector::CachedStrDict,
+    /// Per-worker byte hasher.
+    hasher: &'a LocalByteHasher,
+    /// Precomputed hash for SQL `NULL`.
+    null_hash: u64,
+    /// Unique dictionary code holding `""`, if exactly one exists.
+    fast_empty: Option<usize>,
+}
+
+impl FixedPlusStrDictReader for CachedStrDictReader<'_> {
+    #[inline]
+    fn resolve_code(&mut self, code: usize) -> DictCodeKey {
+        if self
+            .fast_empty
+            .map_or_else(|| self.cached.is_empty_str_code(code), |ec| code == ec)
+        {
+            return DictCodeKey::Empty;
+        }
+        let (gs, sh) = self.cached.resolve(code, self.hasher);
+        DictCodeKey::Main(gs, sh)
+    }
+
+    #[inline]
+    fn null_key(&self) -> (GermanStr, u64) {
+        (GermanStr::NULL, self.null_hash)
+    }
+}
+
+/// Sink interface for the single shared `FixedPlusStr` count-only ingest stage.
+///
+/// Implementations maintain independent destination-stream RLE state for the
+/// main `(fixed, str)` lane and the empty-string `fixed` lane, flushing either
+/// into SWWC scatter stages (when both lanes are scattered) or directly into
+/// [`WorkerKeyState::ingest_count_only_run`].
+trait FixedPlusStrCountSink<W: FixedPlusStrWord> {
+    /// Records one row whose string key is the non-null empty string `""`.
+    fn push_empty(&mut self, fixed: W);
+
+    /// Records one row whose string key is non-empty or SQL `NULL`.
+    fn push_main(&mut self, fixed: W, gs: GermanStr, sh: u64);
+}
+
+/// Scattered-mode count-only sink backed by [`IngestSwwcRunStage`] with
+/// independent `u16`-capped RLE state for `main` and `es`.
+struct ScatteredCountSink<'a, W: FixedPlusStrWord> {
+    /// Main `(fixed, str)` worker state (already in scattered mode).
+    main: &'a mut WorkerKeyState<W::MainKey>,
+    /// Empty-string `fixed` worker state (already in scattered mode).
+    es: &'a mut WorkerKeyState<W>,
+    /// Borrowed string store for key equality during RLE coalescing.
+    store: StrStore<'a>,
+    /// SWWC scatter stage for `main`.
+    main_stage: IngestSwwcRunStage<W::MainKey>,
+    /// SWWC scatter stage for `es`.
+    es_stage: IngestSwwcRunStage<W>,
+    /// Pending `(key, hash)` run for `main`.
+    main_prev: Option<(W::MainKey, u64)>,
+    /// Length of pending `main` run (`<= u16::MAX`).
+    main_run: u16,
+    /// Pending `fixed` key run for `es`.
+    es_prev: Option<W>,
+    /// Length of pending `es` run (`<= u16::MAX`).
+    es_run: u16,
+}
+
+impl<'a, W: FixedPlusStrWord> ScatteredCountSink<'a, W> {
+    /// Creates a new scattered count-only sink over `main` and `es`.
+    fn new(
+        main: &'a mut WorkerKeyState<W::MainKey>,
+        es: &'a mut WorkerKeyState<W>,
+        local_dicts: &'a [BorrowedDict],
+        arena: &'a StrArena,
+    ) -> Self {
+        Self {
+            main,
+            es,
+            store: StrStore::single(local_dicts, arena.as_slice()),
+            main_stage: IngestSwwcRunStage::new(),
+            es_stage: IngestSwwcRunStage::new(),
+            main_prev: None,
+            main_run: 0,
+            es_prev: None,
+            es_run: 0,
+        }
+    }
+
+    /// Flushes any pending RLE runs and SWWC staging buffers into `main` and
+    /// `es`.
+    fn finish(mut self) {
+        if let Some((prev_k, prev_h)) = self.main_prev {
+            self.main_stage
+                .push_run(prev_k, prev_h, self.main_run, self.main);
+        }
+        if let Some(prev_ek) = self.es_prev {
+            self.es_stage
+                .push_run(prev_ek, prev_ek.hash_fixed(), self.es_run, self.es);
+        }
+        self.main_stage.flush(self.main);
+        self.es_stage.flush(self.es);
+    }
+}
+
+impl<W: FixedPlusStrWord> FixedPlusStrCountSink<W> for ScatteredCountSink<'_, W> {
+    #[inline]
+    fn push_empty(&mut self, fixed: W) {
+        if self.es_prev == Some(fixed) && self.es_run < u16::MAX {
+            self.es_run += 1;
+        } else {
+            if let Some(prev_ek) = self.es_prev {
+                self.es_stage
+                    .push_run(prev_ek, prev_ek.hash_fixed(), self.es_run, self.es);
+            }
+            self.es_prev = Some(fixed);
+            self.es_run = 1;
+        }
+    }
+
+    #[inline]
+    fn push_main(&mut self, fixed: W, gs: GermanStr, sh: u64) {
+        let key = fixed.make_main_key(gs, sh);
+        if let Some((prev_k, _)) = self.main_prev
+            && prev_k.eq_key(key, &self.store)
+            && self.main_run < u16::MAX
+        {
+            self.main_run += 1;
+        } else {
+            if let Some((prev_k, prev_h)) = self.main_prev {
+                self.main_stage
+                    .push_run(prev_k, prev_h, self.main_run, self.main);
+            }
+            self.main_prev = Some((key, fixed.hash_main(sh)));
+            self.main_run = 1;
+        }
+    }
+}
+
+/// Direct-mode count-only sink backed by
+/// [`WorkerKeyState::ingest_count_only_run`] with independent `u64` RLE state
+/// for `main` and `es`.
+struct DirectCountSink<'a, W: FixedPlusStrWord> {
+    /// Main `(fixed, str)` worker state.
+    main: &'a mut WorkerKeyState<W::MainKey>,
+    /// Empty-string `fixed` worker state.
+    es: &'a mut WorkerKeyState<W>,
+    /// Aggregate kinds for count updates.
+    aggs: &'a [AggKind],
+    /// Worker-local dictionary snapshot.
+    local_dicts: &'a [BorrowedDict],
+    /// Worker-local string arena.
+    arena: &'a StrArena,
+    /// Borrowed string store for key equality during RLE coalescing.
+    store: StrStore<'a>,
+    /// Pending `(key, hash)` run for `main`.
+    main_prev: Option<(W::MainKey, u64)>,
+    /// Length of pending `main` run.
+    main_run: u64,
+    /// Pending `fixed` key run for `es`.
+    es_prev: Option<W>,
+    /// Length of pending `es` run.
+    es_run: u64,
+}
+
+impl<'a, W: FixedPlusStrWord> DirectCountSink<'a, W> {
+    /// Creates a new direct count-only sink over `main` and `es`.
+    fn new(
+        main: &'a mut WorkerKeyState<W::MainKey>,
+        es: &'a mut WorkerKeyState<W>,
+        aggs: &'a [AggKind],
+        local_dicts: &'a [BorrowedDict],
+        arena: &'a StrArena,
+    ) -> Self {
+        Self {
+            main,
+            es,
+            aggs,
+            local_dicts,
+            arena,
+            store: StrStore::single(local_dicts, arena.as_slice()),
+            main_prev: None,
+            main_run: 0,
+            es_prev: None,
+            es_run: 0,
+        }
+    }
+
+    /// Flushes a single RLE run into `state`, routing unit runs through
+    /// [`WorkerKeyState::ingest_count_only_row`] and multi-row runs through
+    /// [`WorkerKeyState::ingest_count_only_run`].
+    #[inline]
+    fn flush_run<K: GroupKey>(
+        state: &mut WorkerKeyState<K>,
+        key: K,
+        hash: u64,
+        run_len: u64,
+        aggs: &[AggKind],
+        local_dicts: &[BorrowedDict],
+        arena: &StrArena,
+    ) {
+        if run_len == 1 {
+            state.ingest_count_only_row(key, hash, aggs, local_dicts, arena);
+        } else {
+            state.ingest_count_only_run(key, hash, run_len, aggs, local_dicts, arena);
+        }
+    }
+
+    /// Flushes any pending RLE runs into `main` and `es`.
+    fn finish(self) {
+        if let Some((prev_k, prev_h)) = self.main_prev {
+            Self::flush_run(
+                self.main,
+                prev_k,
+                prev_h,
+                self.main_run,
+                self.aggs,
+                self.local_dicts,
+                self.arena,
+            );
+        }
+        if let Some(prev_ek) = self.es_prev {
+            Self::flush_run(
+                self.es,
+                prev_ek,
+                prev_ek.hash_fixed(),
+                self.es_run,
+                self.aggs,
+                self.local_dicts,
+                self.arena,
+            );
+        }
+    }
+}
+
+impl<W: FixedPlusStrWord> FixedPlusStrCountSink<W> for DirectCountSink<'_, W> {
+    #[inline]
+    fn push_empty(&mut self, fixed: W) {
+        if self.es_prev == Some(fixed) {
+            self.es_run += 1;
+        } else {
+            if let Some(prev_ek) = self.es_prev {
+                Self::flush_run(
+                    self.es,
+                    prev_ek,
+                    prev_ek.hash_fixed(),
+                    self.es_run,
+                    self.aggs,
+                    self.local_dicts,
+                    self.arena,
+                );
+            }
+            self.es_prev = Some(fixed);
+            self.es_run = 1;
+        }
+    }
+
+    #[inline]
+    fn push_main(&mut self, fixed: W, gs: GermanStr, sh: u64) {
+        let key = fixed.make_main_key(gs, sh);
+        if let Some((prev_k, _)) = self.main_prev
+            && prev_k.eq_key(key, &self.store)
+        {
+            self.main_run += 1;
+        } else {
+            if let Some((prev_k, prev_h)) = self.main_prev {
+                Self::flush_run(
+                    self.main,
+                    prev_k,
+                    prev_h,
+                    self.main_run,
+                    self.aggs,
+                    self.local_dicts,
+                    self.arena,
+                );
+            }
+            self.main_prev = Some((key, fixed.hash_main(sh)));
+            self.main_run = 1;
+        }
+    }
+}
+
+/// Source feeding rows into the single shared `FixedPlusStr` count-only ingest
+/// stage.
+trait FixedPlusStrCountSource<W: FixedPlusStrWord> {
+    /// Feeds every row in this segment into `sink`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if unpacking dictionary
+    /// codes fails.
+    fn feed<S: FixedPlusStrCountSink<W>>(self, sink: &mut S) -> DataFusionResult<()>;
+}
+
+/// Dictionary-backed count-only source pairing a [`FixedPlusStrDictReader`]
+/// with a 1-entry register cache for consecutive identical dictionary codes.
+struct DictCountSource<'a, W: FixedPlusStrWord, R: FixedPlusStrDictReader> {
+    /// Segment dictionary slice.
+    dict: DictSlice<'a>,
+    /// Vortex execution context for FastLanes code unpacking.
+    ctx: &'a mut vortex::array::ExecutionCtx,
+    /// Packed fixed-width keys aligned with `dict.len`.
+    fixed_keys: &'a [W],
+    /// Representation-specific dictionary code reader.
+    reader: R,
+}
+
+impl<W: FixedPlusStrWord, R: FixedPlusStrDictReader> FixedPlusStrCountSource<W>
+    for DictCountSource<'_, W, R>
+{
+    fn feed<S: FixedPlusStrCountSink<W>>(self, sink: &mut S) -> DataFusionResult<()> {
+        /// Sentinel `cached_code` value representing no cached dictionary entry.
+        const NULL_CODE_SENTINEL: u64 = u64::MAX;
+
+        let off = self.dict.offset;
+        let fixed_keys = self.fixed_keys;
+        let mut reader = self.reader;
+        let (null_gs, null_sh) = reader.null_key();
+        let mut cached_code: u64 = NULL_CODE_SENTINEL;
+        let mut cached_key = DictCodeKey::Main(null_gs, null_sh);
+
+        let mut resolve_cached = |code: usize| -> DictCodeKey {
+            let code_tag = u64::from(u32::try_from(code).expect("dict code fits in u32"));
+            if code_tag != cached_code {
+                cached_key = reader.resolve_code(code);
+                cached_code = code_tag;
+            }
+            cached_key
+        };
+
+        if self.dict.codes_validity.all_true() {
+            visit_dict_codes(self.dict.codes, off, self.dict.len, self.ctx, |r, code| {
+                let fixed = fixed_keys[r];
+                match resolve_cached(code) {
+                    DictCodeKey::Empty => sink.push_empty(fixed),
+                    DictCodeKey::Main(gs, sh) => sink.push_main(fixed, gs, sh),
+                }
+            })
+        } else {
+            visit_dict_codes(self.dict.codes, off, self.dict.len, self.ctx, |r, code| {
+                let fixed = fixed_keys[r];
+                if self.dict.codes_validity.value(off + r) {
+                    match resolve_cached(code) {
+                        DictCodeKey::Empty => sink.push_empty(fixed),
+                        DictCodeKey::Main(gs, sh) => sink.push_main(fixed, gs, sh),
+                    }
+                } else {
+                    sink.push_main(fixed, null_gs, null_sh);
+                }
+            })
+        }
+    }
+}
+
+/// Pre-resolved `(fixed_keys, str_keys)` count-only source feeding the shared
+/// count-only stage.
+struct ResolvedCountSource<'a, W: FixedPlusStrWord> {
+    /// Packed fixed-width keys.
+    fixed_keys: &'a [W],
+    /// Pre-resolved `(GermanStr, hash)` pairs.
+    str_keys: &'a [(GermanStr, u64)],
+}
+
+impl<W: FixedPlusStrWord> FixedPlusStrCountSource<W> for ResolvedCountSource<'_, W> {
+    fn feed<S: FixedPlusStrCountSink<W>>(self, sink: &mut S) -> DataFusionResult<()> {
+        for (&fixed, &(gs, sh)) in self.fixed_keys.iter().zip(self.str_keys.iter()) {
+            if gs.is_empty_non_null() {
+                sink.push_empty(fixed);
+            } else {
+                sink.push_main(fixed, gs, sh);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Single shared `FixedPlusStr` `COUNT(*)` ingest stage for all dictionary and
+/// pre-resolved string representations.
+///
+/// Dispatches once per segment between scattered SWWC run staging (when both
+/// `main` and `es` are already scattered) and direct RLE ingestion, then drives
+/// `source` through that sink and flushes all pending runs.
 ///
 /// # Errors
 ///
-/// Returns a [`datafusion::error::DataFusionError`] if dictionary decoding or
-/// FastLanes code unpacking fails.
+/// Returns a [`datafusion::error::DataFusionError`] if `source` fails to unpack
+/// dictionary codes.
+///
+/// # Panics
+///
+/// Panics if internal partition-index, dictionary-code, or L2 slot-index
+/// invariants are violated.
+fn ingest_fixed_plus_str_count_only<W: FixedPlusStrWord, Src: FixedPlusStrCountSource<W>>(
+    main: &mut WorkerKeyState<W::MainKey>,
+    es: &mut WorkerKeyState<W>,
+    aggs: &[AggKind],
+    local_dicts: &[BorrowedDict],
+    arena: &StrArena,
+    source: Src,
+) -> DataFusionResult<()> {
+    if main.is_scattered() && es.is_scattered() {
+        let mut sink = ScatteredCountSink::new(main, es, local_dicts, arena);
+        source.feed(&mut sink)?;
+        sink.finish();
+    } else {
+        let mut sink = DirectCountSink::new(main, es, aggs, local_dicts, arena);
+        source.feed(&mut sink)?;
+        sink.finish();
+    }
+    Ok(())
+}
+
+/// Fused single-pass `FixedPlusStr` `COUNT(*)` Dict ingestion generic over
+/// narrow 64-bit ([`CompactFixed64StrKey`] / `u64`) or wide 128-bit
+/// (`(u128, HashedGermanStr)` / `u128`) key lanes.
+///
+/// Selects the narrowest representation reader (governed `16 B/code`
+/// front-coded `Fp128`, cache-resident flat-dict `Fp128`, decoded `VarBinView`
+/// `Fp128`, or fallback [`super::vector::CachedStrDict`]) and feeds it into the
+/// single shared [`ingest_fixed_plus_str_count_only`] stage.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if dictionary resolution,
+/// `Fp128` registration, or FastLanes code unpacking fails.
 ///
 /// # Panics
 ///
 /// Panics if `fixed_keys.len() < dict.len`, if any decoded dictionary code is
-/// out of bounds for the resolved dictionary, or if `dict.offset + dict.len`
-/// exceeds `dict.codes_validity.len()`.
+/// out of bounds for the resolved dictionary or exceeds `u32::MAX`, or if
+/// `dict.offset + dict.len` exceeds `dict.codes_validity.len()`.
 fn ingest_fixed_plus_str_dict_count_only<W: FixedPlusStrWord>(
     main: &mut WorkerKeyState<W::MainKey>,
     es: &mut WorkerKeyState<W>,
@@ -2614,11 +3224,70 @@ fn ingest_fixed_plus_str_dict_count_only<W: FixedPlusStrWord>(
     scratch: &mut WorkerScratch<'_>,
     fixed_keys: &[W],
 ) -> DataFusionResult<()> {
-    if let Some(retained) = extract_retained_flat_dict_any(dict.values) {
-        return ingest_fixed_plus_str_flat_dict_count_only(
-            main, es, dict, &retained, aggs, scratch, fixed_keys,
+    if let Some(fp_entry) =
+        crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(dict.values, scratch.ctx)?
+    {
+        let dict_slot = scratch.shared_dicts.register_front_coded_fingerprints(
+            dict.values,
+            Arc::clone(&fp_entry),
+            scratch.ctx.session(),
+        )?;
+        if (dict_slot as usize) >= scratch.local_dicts.len() {
+            *scratch.local_dicts = scratch.shared_dicts.snapshot();
+        }
+        let reader = FrontCodedFp128Reader {
+            dict_all_valid: fp_entry.table.validity.is_none(),
+            unique_empty: fp_entry.unique_empty_code(),
+            fp_entry: fp_entry.as_ref(),
+            dict_slot,
+        };
+        let source = DictCountSource {
+            dict,
+            ctx: scratch.ctx,
+            fixed_keys,
+            reader,
+        };
+        return ingest_fixed_plus_str_count_only(
+            main,
+            es,
+            aggs,
+            scratch.local_dicts.as_slice(),
+            scratch.arena,
+            source,
         );
     }
+
+    if let Some(retained) = extract_retained_flat_dict_any(dict.values) {
+        let (dict_slot, decoded) = scratch
+            .shared_dicts
+            .get_or_decode_varbinview(dict.values, scratch.ctx)?;
+        let entry_fps = scratch
+            .shared_dicts
+            .entry_fp128_for_decoded(dict_slot, &decoded)?;
+        if (dict_slot as usize) >= scratch.local_dicts.len() {
+            *scratch.local_dicts = scratch.shared_dicts.snapshot();
+        }
+        let reader = FlatDictFp128Reader {
+            retained: &retained,
+            entry_fps: entry_fps.as_slice(),
+            dict_slot,
+        };
+        let source = DictCountSource {
+            dict,
+            ctx: scratch.ctx,
+            fixed_keys,
+            reader,
+        };
+        return ingest_fixed_plus_str_count_only(
+            main,
+            es,
+            aggs,
+            scratch.local_dicts.as_slice(),
+            scratch.arena,
+            source,
+        );
+    }
+
     let (cached, was_hit) =
         scratch
             .dict_cache
@@ -2631,524 +3300,279 @@ fn ingest_fixed_plus_str_dict_count_only<W: FixedPlusStrWord>(
         let entry_fps = scratch
             .shared_dicts
             .entry_fp128_for_decoded(dict_slot, decoded)?;
-        let local_dicts: &[BorrowedDict] = scratch.local_dicts.as_slice();
-        let arena: &StrArena = scratch.arena;
-        let fast_empty = cached.fast_empty_str_code();
-        let dict_validity = &cached.validity;
-        let dict_all_valid = dict_validity.all_true();
-        let off = dict.offset;
-
-        let resolve_fp128 = |code: usize| -> (GermanStr, u64) {
-            if dict_all_valid || dict_validity.value(code) {
-                let c32 = u32::try_from(code).expect("dict code fits in u32");
-                let [fp_lo, fp_hi] = entry_fps[code];
-                (
-                    GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi),
-                    fp_lo,
-                )
-            } else {
-                (GermanStr::FP128_NULL, STR_NULL_HASH)
-            }
+        let reader = DecodedDictFp128Reader {
+            cached,
+            entry_fps: entry_fps.as_slice(),
+            dict_slot,
+            dict_all_valid: cached.validity.all_true(),
+            fast_empty: cached.fast_empty_str_code(),
         };
-
-        if main.is_scattered() && es.is_scattered() {
-            let store = StrStore::single(local_dicts, arena.as_slice());
-            let mut main_stage = IngestSwwcRunStage::<W::MainKey>::new();
-            let mut es_stage = IngestSwwcRunStage::<W>::new();
-            let mut main_prev: Option<(W::MainKey, u64)> = None;
-            let mut main_run: u16 = 0;
-            let mut es_prev: Option<W> = None;
-            let mut es_run: u16 = 0;
-
-            let mut push_es = |ek: W| {
-                if es_prev == Some(ek) && es_run < u16::MAX {
-                    es_run += 1;
-                } else {
-                    if let Some(prev_ek) = es_prev {
-                        es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
-                    }
-                    es_prev = Some(ek);
-                    es_run = 1;
-                }
-            };
-            let mut push_main = |fixed: W, gs: GermanStr, sh: u64| {
-                let key = fixed.make_main_key(gs, sh);
-                if let Some((prev_k, _)) = main_prev
-                    && prev_k.eq_key(key, &store)
-                    && main_run < u16::MAX
-                {
-                    main_run += 1;
-                } else {
-                    if let Some((prev_k, prev_h)) = main_prev {
-                        main_stage.push_run(prev_k, prev_h, main_run, main);
-                    }
-                    main_prev = Some((key, fixed.hash_main(sh)));
-                    main_run = 1;
-                }
-            };
-
-            if dict.codes_validity.all_true() {
-                if let Some(empty_code) = fast_empty {
-                    visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                        let fixed = fixed_keys[r];
-                        if code == empty_code {
-                            push_es(fixed);
-                        } else {
-                            let (gs, sh) = resolve_fp128(code);
-                            push_main(fixed, gs, sh);
-                        }
-                    })?;
-                } else {
-                    visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                        let fixed = fixed_keys[r];
-                        if cached.is_empty_str_code(code) {
-                            push_es(fixed);
-                        } else {
-                            let (gs, sh) = resolve_fp128(code);
-                            push_main(fixed, gs, sh);
-                        }
-                    })?;
-                }
-            } else {
-                visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                    let fixed = fixed_keys[r];
-                    if dict.codes_validity.value(off + r) {
-                        if cached.is_empty_str_code(code) {
-                            push_es(fixed);
-                        } else {
-                            let (gs, sh) = resolve_fp128(code);
-                            push_main(fixed, gs, sh);
-                        }
-                    } else {
-                        push_main(fixed, GermanStr::FP128_NULL, STR_NULL_HASH);
-                    }
-                })?;
-            }
-            if let Some((prev_k, prev_h)) = main_prev {
-                main_stage.push_run(prev_k, prev_h, main_run, main);
-            }
-            if let Some(prev_ek) = es_prev {
-                es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
-            }
-            main_stage.flush(main);
-            es_stage.flush(es);
-        } else if dict.codes_validity.all_true() {
-            if let Some(empty_code) = fast_empty {
-                visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                    let fixed = fixed_keys[r];
-                    if code == empty_code {
-                        es.ingest_count_only_row(
-                            fixed,
-                            fixed.hash_fixed(),
-                            aggs,
-                            local_dicts,
-                            arena,
-                        );
-                    } else {
-                        let (gs, sh) = resolve_fp128(code);
-                        let (key, h) = fixed.make_main_key_and_hash(gs, sh);
-                        main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
-                    }
-                })?;
-            } else {
-                visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                    let fixed = fixed_keys[r];
-                    if cached.is_empty_str_code(code) {
-                        es.ingest_count_only_row(
-                            fixed,
-                            fixed.hash_fixed(),
-                            aggs,
-                            local_dicts,
-                            arena,
-                        );
-                    } else {
-                        let (gs, sh) = resolve_fp128(code);
-                        let (key, h) = fixed.make_main_key_and_hash(gs, sh);
-                        main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
-                    }
-                })?;
-            }
-        } else {
-            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                let fixed = fixed_keys[r];
-                if dict.codes_validity.value(off + r) {
-                    if cached.is_empty_str_code(code) {
-                        es.ingest_count_only_row(
-                            fixed,
-                            fixed.hash_fixed(),
-                            aggs,
-                            local_dicts,
-                            arena,
-                        );
-                    } else {
-                        let (gs, sh) = resolve_fp128(code);
-                        let (key, h) = fixed.make_main_key_and_hash(gs, sh);
-                        main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
-                    }
-                } else {
-                    let (key, h) =
-                        fixed.make_main_key_and_hash(GermanStr::FP128_NULL, STR_NULL_HASH);
-                    main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
-                }
-            })?;
-        }
-        return Ok(());
+        let source = DictCountSource {
+            dict,
+            ctx: scratch.ctx,
+            fixed_keys,
+            reader,
+        };
+        return ingest_fixed_plus_str_count_only(
+            main,
+            es,
+            aggs,
+            scratch.local_dicts.as_slice(),
+            scratch.arena,
+            source,
+        );
     }
-    let local_dicts: &[BorrowedDict] = scratch.local_dicts.as_slice();
-    let arena: &StrArena = scratch.arena;
-    let hasher = scratch.hasher;
-    let null_hash = hash_opt_bytes(hasher, None);
+
     let fast_empty = cached.fast_empty_str_code();
-    let off = dict.offset;
-    if main.is_scattered() && es.is_scattered() {
-        let store = StrStore::single(local_dicts, arena.as_slice());
-        let mut main_stage = IngestSwwcRunStage::<W::MainKey>::new();
-        let mut es_stage = IngestSwwcRunStage::<W>::new();
-        let mut main_prev: Option<(W::MainKey, u64)> = None;
-        let mut main_run: u16 = 0;
-        let mut es_prev: Option<W> = None;
-        let mut es_run: u16 = 0;
-
-        let mut push_es = |ek: W| {
-            if es_prev == Some(ek) && es_run < u16::MAX {
-                es_run += 1;
-            } else {
-                if let Some(prev_ek) = es_prev {
-                    es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
-                }
-                es_prev = Some(ek);
-                es_run = 1;
-            }
-        };
-        let mut push_main = |fixed: W, gs: GermanStr, sh: u64| {
-            let key = fixed.make_main_key(gs, sh);
-            if let Some((prev_k, _)) = main_prev
-                && prev_k.eq_key(key, &store)
-                && main_run < u16::MAX
-            {
-                main_run += 1;
-            } else {
-                if let Some((prev_k, prev_h)) = main_prev {
-                    main_stage.push_run(prev_k, prev_h, main_run, main);
-                }
-                main_prev = Some((key, fixed.hash_main(sh)));
-                main_run = 1;
-            }
-        };
-
-        if dict.codes_validity.all_true() {
-            if let Some(empty_code) = fast_empty {
-                visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                    let fixed = fixed_keys[r];
-                    if code == empty_code {
-                        push_es(fixed);
-                    } else {
-                        let (gs, sh) = cached.resolve(code, hasher);
-                        push_main(fixed, gs, sh);
-                    }
-                })?;
-            } else {
-                visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                    let fixed = fixed_keys[r];
-                    if cached.is_empty_str_code(code) {
-                        push_es(fixed);
-                    } else {
-                        let (gs, sh) = cached.resolve(code, hasher);
-                        push_main(fixed, gs, sh);
-                    }
-                })?;
-            }
-        } else {
-            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                let fixed = fixed_keys[r];
-                if dict.codes_validity.value(off + r) {
-                    if cached.is_empty_str_code(code) {
-                        push_es(fixed);
-                    } else {
-                        let (gs, sh) = cached.resolve(code, hasher);
-                        push_main(fixed, gs, sh);
-                    }
-                } else {
-                    push_main(fixed, GermanStr::NULL, null_hash);
-                }
-            })?;
-        }
-        if let Some((prev_k, prev_h)) = main_prev {
-            main_stage.push_run(prev_k, prev_h, main_run, main);
-        }
-        if let Some(prev_ek) = es_prev {
-            es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
-        }
-        main_stage.flush(main);
-        es_stage.flush(es);
-    } else if dict.codes_validity.all_true() {
-        if let Some(empty_code) = fast_empty {
-            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                let fixed = fixed_keys[r];
-                if code == empty_code {
-                    es.ingest_count_only_row(fixed, fixed.hash_fixed(), aggs, local_dicts, arena);
-                } else {
-                    let (gs, sh) = cached.resolve(code, hasher);
-                    let (key, h) = fixed.make_main_key_and_hash(gs, sh);
-                    main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
-                }
-            })?;
-        } else {
-            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                let fixed = fixed_keys[r];
-                if cached.is_empty_str_code(code) {
-                    es.ingest_count_only_row(fixed, fixed.hash_fixed(), aggs, local_dicts, arena);
-                } else {
-                    let (gs, sh) = cached.resolve(code, hasher);
-                    let (key, h) = fixed.make_main_key_and_hash(gs, sh);
-                    main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
-                }
-            })?;
-        }
-    } else {
-        visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-            let fixed = fixed_keys[r];
-            if dict.codes_validity.value(off + r) {
-                if cached.is_empty_str_code(code) {
-                    es.ingest_count_only_row(fixed, fixed.hash_fixed(), aggs, local_dicts, arena);
-                } else {
-                    let (gs, sh) = cached.resolve(code, hasher);
-                    let (key, h) = fixed.make_main_key_and_hash(gs, sh);
-                    main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
-                }
-            } else {
-                let (key, h) = fixed.make_main_key_and_hash(GermanStr::NULL, null_hash);
-                main.ingest_count_only_row(key, h, aggs, local_dicts, arena);
-            }
-        })?;
-    }
-    Ok(())
+    let reader = CachedStrDictReader {
+        cached,
+        hasher: scratch.hasher,
+        null_hash: hash_opt_bytes(scratch.hasher, None),
+        fast_empty,
+    };
+    let source = DictCountSource {
+        dict,
+        ctx: scratch.ctx,
+        fixed_keys,
+        reader,
+    };
+    ingest_fixed_plus_str_count_only(
+        main,
+        es,
+        aggs,
+        scratch.local_dicts.as_slice(),
+        scratch.arena,
+        source,
+    )
 }
 
-/// Fused single-pass `FixedPlusStr` `COUNT(*)` ingestion directly over a
-/// cache-resident [`crate::storage::file_cache::RetainedFlatDict`] (all-valid
-/// or nullable), keying non-empty entries by their cached per-dictionary
-/// 128-bit `Fp128` (`[lo, hi]`, `exact: true`) and maintaining independent
-/// destination-stream RLE state for `main` (non-empty/NULL strings) and `es`
-/// (empty strings) while caching the last resolved dictionary code in registers.
+/// Returns `(pure_hash_only_col_ids, emptiness_hash_only_col_ids)` for
+/// [`super::VortexAggregateExec`] when its string grouping column is proven
+/// eligible for `16 B/code` front-coded fingerprint consumption without
+/// expanding full `FlatDict` payloads.
 ///
-/// # Errors
-///
-/// Returns a [`datafusion::error::DataFusionError`] if registering the
-/// dictionary, reserving the per-dictionary `Fp128` buffer, or unpacking
-/// FastLanes codes fails.
-///
-/// # Panics
-///
-/// Panics if a decoded dictionary code exceeds `u32::MAX` or `entry_fps`
-/// bounds, or if `fixed_keys.len() < dict.len`.
-fn ingest_fixed_plus_str_flat_dict_count_only<W: FixedPlusStrWord>(
-    main: &mut WorkerKeyState<W::MainKey>,
-    es: &mut WorkerKeyState<W>,
-    dict: DictSlice<'_>,
-    retained: &crate::storage::file_cache::RetainedFlatDict,
-    aggs: &[AggKind],
-    scratch: &mut WorkerScratch<'_>,
-    fixed_keys: &[W],
-) -> DataFusionResult<()> {
-    const NULL_CODE_SENTINEL: u64 = u64::MAX;
+/// A `FixedPlusStr` string key column qualifies as `pure_hash_only` when no
+/// pushed/residual predicate, other projection, computed column, or aggregate
+/// reads its string bytes, and as `emptiness_hash_only` when pushed predicates
+/// reference it strictly for emptiness or nullability (`= ''`, `<> ''`,
+/// `IS [NOT] NULL`).
+#[must_use]
+pub(crate) fn hash_only_col_ids_for_vortex_agg(
+    agg: &super::VortexAggregateExec,
+) -> (Vec<u32>, Vec<u32>) {
+    use std::any::Any;
 
-    let (dict_slot, decoded) = scratch
-        .shared_dicts
-        .get_or_decode_varbinview(dict.values, scratch.ctx)?;
-    let entry_fps = scratch
-        .shared_dicts
-        .entry_fp128_for_decoded(dict_slot, &decoded)?;
-    if (dict_slot as usize) >= scratch.local_dicts.len() {
-        *scratch.local_dicts = scratch.shared_dicts.snapshot();
-    }
-    let local_dicts: &[BorrowedDict] = scratch.local_dicts.as_slice();
-    let arena: &StrArena = scratch.arena;
-    let store = StrStore::single(local_dicts, arena.as_slice());
-    let off = dict.offset;
+    use arrow::datatypes::DataType;
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{
+        BinaryExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
+    };
 
-    let mut cached_code: u64 = NULL_CODE_SENTINEL;
-    let mut cached_is_empty = false;
-    let mut cached_gs = GermanStr::FP128_NULL;
-    let mut cached_sh = STR_NULL_HASH;
-
-    macro_rules! resolve_dict_code {
-        ($code:expr) => {{
-            let code_tag = u64::from(u32::try_from($code).expect("dict code fits in u32"));
-            if code_tag != cached_code {
-                let c32 = u32::try_from(code_tag).expect("dict code fits in u32");
-                match retained.get_bytes(c32) {
-                    Some(b"") => {
-                        cached_is_empty = true;
-                    }
-                    Some(_) => {
-                        cached_is_empty = false;
-                        let [fp_lo, fp_hi] = entry_fps[$code];
-                        cached_gs = GermanStr::from_fp128_dict_entry(dict_slot, c32, fp_hi);
-                        cached_sh = fp_lo;
-                    }
-                    None => {
-                        cached_is_empty = false;
-                        cached_gs = GermanStr::FP128_NULL;
-                        cached_sh = STR_NULL_HASH;
-                    }
-                }
-                cached_code = code_tag;
-            }
-        }};
+    /// Returns `true` when `expr` is a non-null empty string or binary literal.
+    fn is_empty_str_lit(expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>) -> bool {
+        let Some(lit) = (expr.as_ref() as &dyn Any).downcast_ref::<Literal>() else {
+            return false;
+        };
+        matches!(
+            lit.value(),
+            ScalarValue::Utf8(Some(s))
+                | ScalarValue::LargeUtf8(Some(s))
+                | ScalarValue::Utf8View(Some(s))
+                if s.is_empty()
+        ) || matches!(
+            lit.value(),
+            ScalarValue::Binary(Some(b))
+                | ScalarValue::LargeBinary(Some(b))
+                | ScalarValue::BinaryView(Some(b))
+                if b.is_empty()
+        )
     }
 
-    if main.is_scattered() && es.is_scattered() {
-        let mut main_stage = IngestSwwcRunStage::<W::MainKey>::new();
-        let mut es_stage = IngestSwwcRunStage::<W>::new();
-        let mut main_prev: Option<(W::MainKey, u64)> = None;
-        let mut main_run: u16 = 0;
-        let mut es_prev: Option<W> = None;
-        let mut es_run: u16 = 0;
+    /// Returns `true` when `expr` is a `Column` referencing `target_idx` or
+    /// `target_name`.
+    fn is_target_col(
+        expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        target_idx: usize,
+        target_name: &str,
+    ) -> bool {
+        (expr.as_ref() as &dyn Any)
+            .downcast_ref::<Column>()
+            .is_some_and(|c| c.index() == target_idx || c.name() == target_name)
+    }
 
-        let mut push_es = |ek: W| {
-            if es_prev == Some(ek) && es_run < u16::MAX {
-                es_run += 1;
-            } else {
-                if let Some(prev_ek) = es_prev {
-                    es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
-                }
-                es_prev = Some(ek);
-                es_run = 1;
-            }
-        };
-        let mut push_main = |fixed: W, gs: GermanStr, sh: u64| {
-            let key = fixed.make_main_key(gs, sh);
-            if let Some((prev_k, _)) = main_prev
-                && prev_k.eq_key(key, &store)
-                && main_run < u16::MAX
-            {
-                main_run += 1;
-            } else {
-                if let Some((prev_k, prev_h)) = main_prev {
-                    main_stage.push_run(prev_k, prev_h, main_run, main);
-                }
-                main_prev = Some((key, fixed.hash_main(sh)));
-                main_run = 1;
-            }
-        };
+    /// Returns `true` if `expr` or any descendant references `(target_idx, target_name)`.
+    fn expr_refs_col(
+        expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        target_idx: usize,
+        target_name: &str,
+    ) -> bool {
+        if is_target_col(expr, target_idx, target_name) {
+            return true;
+        }
+        expr.children()
+            .iter()
+            .any(|child| expr_refs_col(child, target_idx, target_name))
+    }
 
-        if dict.codes_validity.all_true() {
-            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                let fixed = fixed_keys[r];
-                resolve_dict_code!(code);
-                if cached_is_empty {
-                    push_es(fixed);
-                } else {
-                    push_main(fixed, cached_gs, cached_sh);
+    /// Returns `true` when every reference to `(target_idx, target_name)` inside
+    /// `expr` tests strictly emptiness (`= ''` / `<> ''`) or nullability
+    /// (`IS [NOT] NULL`), combined via boolean `AND`/`OR`/`NOT`.
+    fn expr_only_emptiness_or_nullability(
+        expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        target_idx: usize,
+        target_name: &str,
+    ) -> bool {
+        if !expr_refs_col(expr, target_idx, target_name) {
+            return true;
+        }
+        if let Some(isn) = (expr.as_ref() as &dyn Any).downcast_ref::<IsNullExpr>() {
+            return is_target_col(isn.arg(), target_idx, target_name);
+        }
+        if let Some(isnn) = (expr.as_ref() as &dyn Any).downcast_ref::<IsNotNullExpr>() {
+            return is_target_col(isnn.arg(), target_idx, target_name);
+        }
+        if let Some(not) = (expr.as_ref() as &dyn Any).downcast_ref::<NotExpr>() {
+            return expr_only_emptiness_or_nullability(not.arg(), target_idx, target_name);
+        }
+        if let Some(bin) = (expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>() {
+            match bin.op() {
+                Operator::And | Operator::Or => {
+                    return expr_only_emptiness_or_nullability(bin.left(), target_idx, target_name)
+                        && expr_only_emptiness_or_nullability(
+                            bin.right(),
+                            target_idx,
+                            target_name,
+                        );
                 }
-            })?;
-        } else {
-            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                let fixed = fixed_keys[r];
-                if dict.codes_validity.value(off + r) {
-                    resolve_dict_code!(code);
-                    if cached_is_empty {
-                        push_es(fixed);
-                    } else {
-                        push_main(fixed, cached_gs, cached_sh);
-                    }
-                } else {
-                    push_main(fixed, GermanStr::FP128_NULL, STR_NULL_HASH);
+                Operator::Eq | Operator::NotEq => {
+                    return (is_target_col(bin.left(), target_idx, target_name)
+                        && is_empty_str_lit(bin.right()))
+                        || (is_target_col(bin.right(), target_idx, target_name)
+                            && is_empty_str_lit(bin.left()));
                 }
-            })?;
+                _ => return false,
+            }
         }
-        if let Some((prev_k, prev_h)) = main_prev {
-            main_stage.push_run(prev_k, prev_h, main_run, main);
+        false
+    }
+
+    let spec = &agg.spec;
+    let KeyLayout::FixedPlusStr(fps_schema) = &spec.layout else {
+        return (Vec::new(), Vec::new());
+    };
+    if !spec.file_scan_config.table_partition_cols().is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let str_proj_col = fps_schema.str_col.proj_col;
+    let Some(&scan_col_idx) = spec.needed_scan_cols.get(str_proj_col) else {
+        return (Vec::new(), Vec::new());
+    };
+
+    // Disqualify if any aggregate or computed column consumes the string key column.
+    for agg_kind in &spec.aggs {
+        match agg_kind {
+            AggKind::CountStar => {}
+            AggKind::Count { proj_col, .. }
+            | AggKind::Sum { proj_col, .. }
+            | AggKind::Avg { proj_col, .. }
+            | AggKind::Min { proj_col, .. }
+            | AggKind::Max { proj_col, .. }
+            | AggKind::MinBytes { proj_col, .. }
+            | AggKind::MaxBytes { proj_col, .. } => {
+                if *proj_col == str_proj_col {
+                    return (Vec::new(), Vec::new());
+                }
+            }
         }
-        if let Some(prev_ek) = es_prev {
-            es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
+    }
+    for cc in &spec.computed_cols {
+        if cc.input_proj_cols.contains(&str_proj_col) {
+            return (Vec::new(), Vec::new());
         }
-        main_stage.flush(main);
-        es_stage.flush(es);
+    }
+
+    let file_schema = spec.file_scan_config.file_schema();
+    let num_file_cols = file_schema.fields().len();
+    let proj = spec.file_scan_config.file_source().projection();
+    let table_col_idx = match proj {
+        None => scan_col_idx,
+        Some(proj_exprs) => {
+            let Some(pexpr) = proj_exprs.as_ref().get(scan_col_idx) else {
+                return (Vec::new(), Vec::new());
+            };
+            let Some(col) = (pexpr.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
+                return (Vec::new(), Vec::new());
+            };
+            let idx = col.index();
+            if idx >= num_file_cols || file_schema.field(idx).name() != col.name() {
+                return (Vec::new(), Vec::new());
+            }
+            idx
+        }
+    };
+    if table_col_idx >= num_file_cols {
+        return (Vec::new(), Vec::new());
+    }
+    let field = file_schema.field(table_col_idx);
+    if !matches!(
+        field.data_type(),
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    ) || field.data_type() != &fps_schema.str_col.data_type
+    {
+        return (Vec::new(), Vec::new());
+    }
+
+    if let Some(proj_exprs) = proj {
+        for (pos, pexpr) in proj_exprs.as_ref().iter().enumerate() {
+            if pos == scan_col_idx {
+                continue;
+            }
+            if expr_refs_col(&pexpr.expr, table_col_idx, field.name()) {
+                return (Vec::new(), Vec::new());
+            }
+        }
+    }
+
+    let converter = crate::oracle::vortex_scan::oracle_expression_converter();
+    let mut needs_emptiness_pred = false;
+    for pred in spec
+        .vortex_source
+        .predicate()
+        .into_iter()
+        .chain(spec.file_scan_config.file_source().filter().as_ref())
+    {
+        if !matches!(converter.try_convert(pred, file_schema), Ok(Some(_))) {
+            return (Vec::new(), Vec::new());
+        }
+        if expr_refs_col(pred, table_col_idx, field.name()) {
+            if !expr_only_emptiness_or_nullability(pred, table_col_idx, field.name()) {
+                return (Vec::new(), Vec::new());
+            }
+            needs_emptiness_pred = true;
+        }
+    }
+
+    let col_id = field
+        .metadata()
+        .get(crate::tables::fields::PARQUET_FIELD_ID)
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .unwrap_or_else(|| u32::try_from(table_col_idx).unwrap_or(u32::MAX));
+    if needs_emptiness_pred {
+        (Vec::new(), vec![col_id])
     } else {
-        let mut main_prev: Option<(W::MainKey, u64)> = None;
-        let mut main_run: u64 = 0;
-        let mut es_prev: Option<W> = None;
-        let mut es_run: u64 = 0;
-
-        let mut push_es = |ek: W| {
-            if es_prev == Some(ek) {
-                es_run += 1;
-            } else {
-                if let Some(prev_ek) = es_prev {
-                    es.ingest_count_only_run(
-                        prev_ek,
-                        prev_ek.hash_fixed(),
-                        es_run,
-                        aggs,
-                        local_dicts,
-                        arena,
-                    );
-                }
-                es_prev = Some(ek);
-                es_run = 1;
-            }
-        };
-        let mut push_main = |fixed: W, gs: GermanStr, sh: u64| {
-            let key = fixed.make_main_key(gs, sh);
-            if let Some((prev_k, _)) = main_prev
-                && prev_k.eq_key(key, &store)
-            {
-                main_run += 1;
-            } else {
-                if let Some((prev_k, prev_h)) = main_prev {
-                    main.ingest_count_only_run(prev_k, prev_h, main_run, aggs, local_dicts, arena);
-                }
-                main_prev = Some((key, fixed.hash_main(sh)));
-                main_run = 1;
-            }
-        };
-
-        if dict.codes_validity.all_true() {
-            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                let fixed = fixed_keys[r];
-                resolve_dict_code!(code);
-                if cached_is_empty {
-                    push_es(fixed);
-                } else {
-                    push_main(fixed, cached_gs, cached_sh);
-                }
-            })?;
-        } else {
-            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
-                let fixed = fixed_keys[r];
-                if dict.codes_validity.value(off + r) {
-                    resolve_dict_code!(code);
-                    if cached_is_empty {
-                        push_es(fixed);
-                    } else {
-                        push_main(fixed, cached_gs, cached_sh);
-                    }
-                } else {
-                    push_main(fixed, GermanStr::FP128_NULL, STR_NULL_HASH);
-                }
-            })?;
-        }
-        if let Some((prev_k, prev_h)) = main_prev {
-            main.ingest_count_only_run(prev_k, prev_h, main_run, aggs, local_dicts, arena);
-        }
-        if let Some(prev_ek) = es_prev {
-            es.ingest_count_only_run(
-                prev_ek,
-                prev_ek.hash_fixed(),
-                es_run,
-                aggs,
-                local_dicts,
-                arena,
-            );
-        }
+        (vec![col_id], Vec::new())
     }
-    Ok(())
 }
 
 /// Direct single-pass `FixedPlusStr` `COUNT(*)` ingestion over pre-resolved
-/// `(fixed_keys, str_keys)` generic over narrow 64-bit / wide 128-bit lanes.
+/// `(fixed_keys, str_keys)` generic over narrow 64-bit / wide 128-bit lanes,
+/// routed through the shared [`ingest_fixed_plus_str_count_only`] stage.
 ///
 /// # Panics
 ///
@@ -3161,66 +3585,12 @@ fn ingest_fixed_plus_str_resolved_count_only<W: FixedPlusStrWord>(
     fixed_keys: &[W],
     str_keys: &[(GermanStr, u64)],
 ) {
-    if main.is_scattered() && es.is_scattered() {
-        let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-        let mut main_stage = IngestSwwcRunStage::<W::MainKey>::new();
-        let mut es_stage = IngestSwwcRunStage::<W>::new();
-        let mut main_prev: Option<(W::MainKey, u64)> = None;
-        let mut main_run: u16 = 0;
-        let mut es_prev: Option<W> = None;
-        let mut es_run: u16 = 0;
-
-        for (&fixed, &(gs, sh)) in fixed_keys.iter().zip(str_keys.iter()) {
-            if gs.is_empty_non_null() {
-                if es_prev == Some(fixed) && es_run < u16::MAX {
-                    es_run += 1;
-                } else {
-                    if let Some(prev_ek) = es_prev {
-                        es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
-                    }
-                    es_prev = Some(fixed);
-                    es_run = 1;
-                }
-            } else {
-                let key = fixed.make_main_key(gs, sh);
-                if let Some((prev_k, _)) = main_prev
-                    && prev_k.eq_key(key, &store)
-                    && main_run < u16::MAX
-                {
-                    main_run += 1;
-                } else {
-                    if let Some((prev_k, prev_h)) = main_prev {
-                        main_stage.push_run(prev_k, prev_h, main_run, main);
-                    }
-                    main_prev = Some((key, fixed.hash_main(sh)));
-                    main_run = 1;
-                }
-            }
-        }
-        if let Some((prev_k, prev_h)) = main_prev {
-            main_stage.push_run(prev_k, prev_h, main_run, main);
-        }
-        if let Some(prev_ek) = es_prev {
-            es_stage.push_run(prev_ek, prev_ek.hash_fixed(), es_run, es);
-        }
-        main_stage.flush(main);
-        es_stage.flush(es);
-    } else {
-        for (&fixed, &(gs, sh)) in fixed_keys.iter().zip(str_keys.iter()) {
-            if gs.is_empty_non_null() {
-                es.ingest_count_only_row(
-                    fixed,
-                    fixed.hash_fixed(),
-                    aggs,
-                    scratch.local_dicts,
-                    scratch.arena,
-                );
-            } else {
-                let (key, h) = fixed.make_main_key_and_hash(gs, sh);
-                main.ingest_count_only_row(key, h, aggs, scratch.local_dicts, scratch.arena);
-            }
-        }
-    }
+    let source = ResolvedCountSource {
+        fixed_keys,
+        str_keys,
+    };
+    ingest_fixed_plus_str_count_only(main, es, aggs, scratch.local_dicts, scratch.arena, source)
+        .expect("ResolvedCountSource::feed is infallible");
 }
 
 #[cfg(test)]
@@ -3596,7 +3966,7 @@ mod tests {
     ///    transition (`is_scattered() == true`), RLE scatter coalescing, and
     ///    deferred scatter OOM (`ResourcesExhausted` + `pool.reserved() == 0`);
     /// 3. Composite `(fixed_key, dict_code)` flat-dictionary `COUNT(*)` run
-    ///    compaction in `ingest_fixed_plus_str_flat_dict_count_only` across
+    ///    compaction in `ingest_fixed_plus_str_count_only` across
     ///    consecutive runs, repeated-code / varying-fixed rows, `NULL`s, empty
     ///    strings, and L2-to-scatter overflow where BOTH `main` (28,000 non-empty
     ///    groups) and `es` (18,000 empty-string groups) strictly exceed

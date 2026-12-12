@@ -175,6 +175,15 @@ impl CachedStrDict {
                         }
                         entry.hash = hash_opt_bytes(hasher, Some(token_bytes));
                     }
+                    BorrowedDict::FrontCodedFingerprints(fp_entry) => {
+                        let [fp_lo, fp_hi] = fp_entry.table.fingerprints[idx];
+                        if !entry.gstr_resolved {
+                            entry.gstr =
+                                GermanStr::from_fp128_dict_entry(self.dict_slot, idx_u32, fp_hi);
+                            entry.gstr_resolved = true;
+                        }
+                        entry.hash = fp_lo;
+                    }
                 }
             } else {
                 entry.gstr = GermanStr::NULL;

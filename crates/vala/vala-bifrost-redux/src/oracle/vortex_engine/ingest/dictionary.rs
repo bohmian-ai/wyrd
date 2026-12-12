@@ -1309,6 +1309,11 @@ impl PendingDictPreAgg {
                             .push((HashedGermanStr::new(gs, h), Some(aidx), cnt));
                     }
                 }
+                BorrowedDict::FrontCodedFingerprints(_) => {
+                    unreachable!(
+                        "FrontCodedFingerprints is only registered for FixedPlusStr key columns"
+                    )
+                }
             }
         } else {
             match &dict {
@@ -1351,6 +1356,11 @@ impl PendingDictPreAgg {
                         self.resolved_runs
                             .push((HashedGermanStr::new(gs, h), Some(aidx), cnt));
                     }
+                }
+                BorrowedDict::FrontCodedFingerprints(_) => {
+                    unreachable!(
+                        "FrontCodedFingerprints is only registered for FixedPlusStr key columns"
+                    )
                 }
             }
         }
@@ -1551,6 +1561,11 @@ impl PendingDictPreAgg {
                         scratch.arena,
                     );
                 }
+            }
+            BorrowedDict::FrontCodedFingerprints(_) => {
+                unreachable!(
+                    "FrontCodedFingerprints is only registered for FixedPlusStr key columns"
+                )
             }
         }
 
@@ -1973,6 +1988,11 @@ impl PendingDictPreAgg {
                         scratch.arena,
                     );
                 }
+            }
+            BorrowedDict::FrontCodedFingerprints(_) => {
+                unreachable!(
+                    "FrontCodedFingerprints is only registered for FixedPlusStr key columns"
+                )
             }
         }
         if has_null_key {

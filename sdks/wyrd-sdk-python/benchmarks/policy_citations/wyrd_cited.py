@@ -202,8 +202,8 @@ class WyrdCitedArm:
             client = WyrdClient(
                 server_url=server.base_url, credential=server.api_key, grpc_url=server.grpc_url
             )
-            _deploy_provider(client, model, provider, secret)
-            documents = _upload(client, corpus.write_to_dir(Path(directory)))
+            deploy_provider(client, model, provider, secret)
+            documents = upload_documents(client, corpus.write_to_dir(Path(directory)))
             server.flush_bifrost(to="published")
             state = WyrdState.declare(policy_service(model), client)
             try:
@@ -271,7 +271,7 @@ class WyrdCitedArm:
         )
 
 
-def _deploy_provider(client: WyrdClient, model: str, provider: Provider, secret: str) -> None:
+def deploy_provider(client: WyrdClient, model: str, provider: Provider, secret: str) -> None:
     """Store the provider key as a managed credential and route ``model`` through the gateway."""
     cli.put_provider_credential(
         {
@@ -295,7 +295,7 @@ def _deploy_provider(client: WyrdClient, model: str, provider: Provider, secret:
     )
 
 
-def _upload(client: WyrdClient, paths: dict[str, Path]) -> dict[str, ArtifactRef]:
+def upload_documents(client: WyrdClient, paths: dict[str, Path]) -> dict[str, ArtifactRef]:
     """Upload each corpus file byte for byte as its Artifact Card; return each slot's file reference."""
     cards = Cards(client)
     return {

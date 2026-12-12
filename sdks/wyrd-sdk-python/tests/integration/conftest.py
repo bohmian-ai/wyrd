@@ -522,8 +522,9 @@ def judge_turn(messages: list[dict]) -> dict:
     judge passes, citing each ``cite`` entry: a literal ``{"reference"}``, a
     direct ``{"slot", "locator"}``, or ``{"result", "item"}`` naming the
     reference of that tool result's match or unit, an ``artifacts.open``
-    text unit, table row, or image included, so it cites only what a tool
-    actually returned. A citation
+    text unit, table row, or image included, or of a match a ``code.run``
+    program printed as JSON, so it cites only what a tool actually returned;
+    with ``"quote": true`` it quotes that item's text verbatim. A citation
     correction arrives as a later user message; the judge answers it with the
     same verdict.
     """
@@ -553,14 +554,17 @@ def judge_turn(messages: list[dict]) -> dict:
             citations.append({**cite, "quote": None})
             continue
         found = returned[cite["result"]]
+        if "output" in found:
+            found = json.loads(found["output"])
         content = found.get("content", {})
         opened = (
             content.get("text", {}).get("units")
             or content.get("table", {}).get("rows")
             or ([content["image"]] if "image" in content else [])
         )
-        items = found.get("matches", found.get("units", opened))
-        citations.append({"reference": items[cite["item"]]["reference"], "quote": None})
+        item = found.get("matches", found.get("units", opened))[cite["item"]]
+        quote = item["text"] if cite.get("quote") else None
+        citations.append({"reference": item["reference"], "quote": quote})
     verdict = {
         "outcome": "passed",
         "reason": "the cited evidence supports the claim",

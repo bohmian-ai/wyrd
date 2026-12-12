@@ -1458,6 +1458,10 @@ def test_artifact_upload_publishes_documents_unparsed(cards: Cards, tmp_path: Pa
     exact = {path: len(content) for path, content in files.items()}
     assert inventory(cards, ref) == exact, "only the originals, hand-made JSON included"
     assert cards.get(ref).spec["metadata"] == {"source": HANDBOOK}, "no report is added"
+    extract: dict[str, Any] = {"extract": True}
+    with pytest.raises(TypeError, match="extract"):
+        cards.upload_artifact(source, pinned_upload("document-extracted"), **extract)
+    assert cards.list(kind="Artifact", name="document-extracted").refs == [], "nothing is published"
 
     uploaded = cli.artifact_upload(source, name="cli-handbook", version="1.0.0")
     assert uploaded.version == "1.0.0"
@@ -1876,8 +1880,11 @@ def test_a_judge_cites_the_evidence_its_tools_returned(
     def line(slot: str, number: int) -> dict[str, Any]:
         return {"slot": slot, "locator": {"lines": {"start": number, "end": number}}}
 
-    # Uploaded files with no content type are cited by their lines, as citation validation reads them.
-    terms_line = '{"window_days": 30, "notes": ["no refunds on sale items"]}'
+    def pointer(slot: str, at: str) -> dict[str, Any]:
+        return {"slot": slot, "locator": {"json_pointer": at}}
+
+    # Text files are cited by their lines and JSON files by the pointer of each value, as
+    # citation validation reads them.
     assert evidence(found) == [
         ("/inputs/docs/policy.md", "# Returns", line(policy, 1)),
         (
@@ -1885,10 +1892,13 @@ def test_a_judge_cites_the_evidence_its_tools_returned(
             "Returns are accepted within 30 days of delivery.",
             line(policy, 2),
         ),
-        ("/inputs/docs/terms.json", terms_line, line(terms_slot, 1)),
+        ("/inputs/docs/terms.json", "no refunds on sale items", pointer(terms_slot, "/notes/0")),
     ]
     assert found["truncated"] is False
-    assert evidence(terms) == [("/inputs/docs/terms.json", terms_line, line(terms_slot, 1))]
+    assert evidence(terms) == [
+        ("/inputs/docs/terms.json", "30", pointer(terms_slot, "/window_days")),
+        ("/inputs/docs/terms.json", "no refunds on sale items", pointer(terms_slot, "/notes/0")),
+    ]
     assert terms["next"] is None
     references = [each["reference"] for each in [*found["matches"], *terms["units"]]]
     assert len(set(references)) == len(references), "every returned passage has its own reference"
@@ -2013,6 +2023,178 @@ def test_an_extracted_page_is_cited_as_the_original_page(
     assert supported["outcome"] == "passed", supported
     assert supported["citations"] == [{"slot": pdf, "locator": {"page": 3}}]
     assert "rejected_citations" not in supported
+
+
+RAW_SEARCH = {"query": "escalate", "path": "/inputs/policy.pdf", "view": "evidence"}
+"""The raw-PDF judge's first tool call: an evidence-view search of the mounted original."""
+
+RAW_READ = {"path": "/inputs/policy.pdf", "view": "evidence"}
+"""The raw-PDF judge's second tool call: the mounted original's evidence pages."""
+
+NESTED_EVIDENCE = (
+    "import json\n"
+    f"found = await call_tool('fs.search', {RAW_SEARCH!r})\n"
+    f"read = await call_tool('fs.read', {RAW_READ!r})\n"
+    "pages = [hit['source'] for hit in found['matches']]\n"
+    "print(json.dumps({'matches': [unit for unit in read['units']"
+    " if unit['source'] in pages]}))"
+)
+"""``code.run`` source making the raw-PDF judge's search and read itself and printing the hit page."""
+
+
+MARKED_POLICY = FIXTURES / "cards/artifact_workspaces/marked-policy.pdf"
+"""A two-page PDF whose second page alone says outages escalate with code ``MARKER-0000000000000000``."""
+
+
+def marked_policy(marker: str) -> bytes:
+    """``MARKED_POLICY`` naming ``marker``, of the placeholder's length, instead."""
+    return MARKED_POLICY.read_bytes().replace(b"MARKER-0000000000000000", marker.encode())
+
+
+def raw_judge(*script: tuple[str, Mapping[str, object]], **cite: object) -> dict[str, object]:
+    """The raw-PDF judge's ``judge`` input: play ``script``, then cite ``cite`` when given."""
+    calls = [{"tool": tool, "arguments": arguments} for tool, arguments in script]
+    return {"calls": calls, "cite": [cite] if cite else []}
+
+
+def judge_requests(receiver: Receiver, asked: int) -> list[dict[str, Any]]:
+    """Every raw-PDF judge request since ``asked``, in arrival order."""
+    return [
+        each.body
+        for each in receiver.to("/v1/chat/completions")[asked:]
+        if "FS JUDGE" in json.dumps(each.body)
+    ]
+
+
+def judge_returned(requests: list[dict[str, Any]]) -> list[Any]:
+    """What each tool call returned to the judge, from its last request."""
+    return [
+        json.loads(each["content"])
+        for each in requests[-1]["messages"]
+        if each.get("role") == "tool"
+    ]
+
+
+@pytest.fixture(scope="module")
+def raw_pdf_desk(
+    cards: Cards, wyrd_server: WyrdTestServer, tmp_path_factory: pytest.TempPathFactory
+) -> Probe:
+    """The ``raw-pdf-desk`` Service, run as a key granted every tool."""
+    return Probe(cards, wyrd_server, tmp_path_factory.mktemp("raw-pdf-desk"), "raw-pdf-desk")
+
+
+def test_a_raw_pdf_is_searched_read_and_cited_without_extraction(
+    cards: Cards, raw_pdf_desk: Probe, receiver: Receiver, tmp_path: Path
+) -> None:
+    marker = f"MARKER-{secrets.token_hex(8)}"
+    pdf = marked_policy(marker)
+    source = tree(tmp_path / "source", {"policy.pdf": pdf})
+    uploaded = cards.upload_artifact(source, pinned_upload("raw-policy"))
+    assert inventory(cards, uploaded) == {"policy.pdf": len(pdf)}, "only the original is uploaded"
+    probe = raw_pdf_desk
+    judge = raw_judge(
+        ("fs.search", RAW_SEARCH), ("fs.read", RAW_READ), result=1, item=1, quote=True
+    )
+    cited = {
+        "slot": "policy",
+        "locator": {"page": 2},
+        "quote": f"Outages escalate with code {marker}.",
+    }
+
+    # An uploaded Artifact, the same Artifact again, and a direct File all reach the raw path.
+    for policy in (
+        verify.ArtifactRef(uploaded),
+        verify.ArtifactRef(uploaded),
+        verify.File(source / "policy.pdf", format="pdf"),
+    ):
+        asked = len(receiver.to("/v1/chat/completions"))
+        result = probe.state.run().observe.verify(probe.verifier, judge=judge, policy=policy)
+
+        supported = requirement(result, "supported")
+        assert (result.verdict, supported["citations"]) == ("passed", [cited]), supported
+        assert "rejected_citations" not in supported, supported
+        [checked] = details(result.execution_id)["outcome"]["requirements"]
+        assert [call["tool"] for call in checked.get("tool_calls", [])] == ["fs.search", "fs.read"]
+        requests = judge_requests(receiver, asked)
+        [first, *_] = requests
+        assert [tool["function"]["name"] for tool in first["tools"]] == CONTROLS
+        assert marker not in json.dumps(first), "the marker reaches the model only through a tool"
+        [found, read] = judge_returned(requests)
+        assert [(hit["path"], hit["source"]) for hit in found["matches"]] == [
+            ("/inputs/policy.pdf", {"slot": "policy", "locator": {"page": 2}})
+        ], "the first search finds the raw page"
+        assert marker in found["matches"][0]["text"], found
+        assert [unit["source"]["locator"] for unit in read["units"]] == [
+            {"page": 1},
+            {"page": 2},
+        ], read
+        assert "fs.extract" not in json.dumps(requests), "no extraction tool is offered or called"
+    assert inventory(cards, uploaded) == {"policy.pdf": len(pdf)}, "no sidecar is prepared"
+
+    # An Agent that may run code makes the same evidence calls from its program.
+    asked = len(receiver.to("/v1/chat/completions"))
+    coded = probe.state.run().observe.verify(
+        "raw-pdf-desk-code",
+        judge=raw_judge(("code.run", {"source": NESTED_EVIDENCE}), result=0, item=0, quote=True),
+        policy=verify.ArtifactRef(uploaded),
+    )
+    supported = requirement(coded, "supported")
+    assert (coded.verdict, supported["citations"]) == ("passed", [cited]), supported
+    [checked] = details(coded.execution_id)["outcome"]["requirements"]
+    assert recipients(checked.get("tool_calls", [])) == [
+        ("model", "code.run"),
+        ("code", "fs.search"),
+        ("code", "fs.read"),
+    ]
+    assert all("error" not in call for call in checked.get("tool_calls", [])), checked
+    assert "fs.extract" not in json.dumps(judge_requests(receiver, asked))
+
+
+def test_raw_pdf_refusals_never_leak_its_marker(
+    raw_pdf_desk: Probe, wyrd_server: WyrdTestServer, receiver: Receiver, tmp_path: Path
+) -> None:
+    marker = f"MARKER-{secrets.token_hex(8)}"
+    path = tree(tmp_path / "source", {"policy.pdf": marked_policy(marker)}) / "policy.pdf"
+    policy = verify.File(path, format="pdf")
+    probe = raw_pdf_desk
+    denied = WyrdState.from_path(
+        probe.bundle,
+        WyrdClient(
+            credential=wyrd_server.scoped_api_key("raw_pdf_denied", grants({"tool": "fs.list"}))
+        ),
+    )
+    missing = {"path": "/inputs/missing.pdf", "view": "evidence"}
+    extract = {"path": "/inputs/policy.pdf", "output_path": "/work/policy.json"}
+    # A denied tool, a missing source, an undeclared tool, and an invented reference.
+    cases: list[tuple[WyrdState, dict[str, object], list[tuple[object, object]]]] = [
+        (
+            denied,
+            raw_judge(("fs.search", RAW_SEARCH), ("fs.read", RAW_READ)),
+            [(DENIED, None)] * 2,
+        ),
+        (
+            probe.state,
+            raw_judge(("fs.search", {**RAW_SEARCH, **missing}), ("fs.read", missing)),
+            [(VALIDATION, "workspace_missing")] * 2,
+        ),
+        (
+            probe.state,
+            raw_judge(("fs.extract", extract)),
+            [("WYRD_AGENT_404_TOOL_NOT_IN_AGENT", None)],
+        ),
+        (probe.state, raw_judge(reference="ref-0000000000000000-1"), []),
+    ]
+    for state, judge, refused in cases:
+        asked = len(receiver.to("/v1/chat/completions"))
+        result = state.run().observe.verify(probe.verifier, judge=judge, policy=policy)
+
+        supported = requirement(result, "supported")
+        assert (result.verdict, supported.get("citations", [])) == ("inconclusive", []), supported
+        requests = judge_requests(receiver, asked)
+        returned = judge_returned(requests)
+        assert [tool_refusal(each) for each in returned] == refused, returned
+        assert marker not in json.dumps(requests), "no refused path hands the marker to the model"
+        assert marker not in json.dumps(supported), supported
 
 
 def test_a_judge_cites_a_prior_run_output_it_opened(

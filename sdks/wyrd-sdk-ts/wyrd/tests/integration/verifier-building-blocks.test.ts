@@ -16,7 +16,8 @@
 // texts also fail the reader's provider, schema, and deadline and the code step
 // and check; scoped and delegated principals exercise every tool grant.
 // `handbook-desk`'s judges mount an uploaded Artifact's original and cite the
-// line `fs.read` returned.
+// line `fs.read` returned; `raw-pdf-desk`'s judge searches and reads a raw
+// mounted PDF and cites the page it found.
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,7 +25,7 @@ import { join, resolve } from "node:path";
 
 import { context, trace, TraceFlags } from "@opentelemetry/api";
 import { BasicTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
-import { expect, vi } from "vitest";
+import { expect, expectTypeOf, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -203,6 +204,9 @@ function upstream(request: ReceivedRequest): Reply {
   if (body.includes("HANDBOOK JUDGE")) {
     return toolResults ? judgeReply(handbookVerdict(body)) : toolTurn(READ_HANDBOOK);
   }
+  if (body.includes("FS JUDGE")) {
+    return rawPdfJudge(body);
+  }
   if (body.includes("INVESTIGATE: NESTED")) {
     return toolResults ? judgeReply('{"done":true}') : toolTurn([toolCall("call-code", TOOLS[2], { source: NESTED })]);
   }
@@ -328,6 +332,31 @@ function handbookVerdict(body: string): string {
     reason: `the handbook names ${marker}`,
     citations: [{ reference: unit.reference, quote: null }],
   });
+}
+
+/** The raw-PDF judge's first tool call: an evidence-view search of the raw mounted original. */
+const RAW_SEARCH = { query: "escalate", path: "/inputs/policy.pdf", view: "evidence" };
+
+/**
+ * The raw-PDF judge's next turn once `body` carries its tool results: first
+ * {@link RAW_SEARCH}, then an evidence-view `fs.read` of the same raw PDF, then
+ * a pass citing, by its issued reference and quoted whole, each read page that
+ * holds a `MARKER-`; a read that returned none cites nothing.
+ */
+function rawPdfJudge(body: string): Reply {
+  const returned = (JSON.parse(body) as { messages: { role: string; content: string }[] }).messages
+    .filter((message) => message.role === "tool")
+    .map((message) => JSON.parse(message.content) as { units?: { text: string; reference: string }[] });
+  if (returned.length === 0) {
+    return toolTurn([toolCall("call-search", "fs.search", RAW_SEARCH)]);
+  }
+  if (returned.length === 1) {
+    return toolTurn([toolCall("call-read", "fs.read", { path: "/inputs/policy.pdf", view: "evidence" })]);
+  }
+  const citations = (returned[1]?.units ?? [])
+    .filter((unit) => unit.text.includes("MARKER-"))
+    .map((unit) => ({ reference: unit.reference, quote: unit.text }));
+  return judgeReply(JSON.stringify({ outcome: "passed", reason: "the policy says so", citations }));
 }
 
 /** The `policy-review` inputs: an answer with `text` offering `refund` dollars, the policy, and its trace when there is one. */
@@ -1522,5 +1551,74 @@ test("uploaded artifacts are reused by service judges", async ({ server, provide
     expect(body.tools.map((tool) => tool.function.name)).toEqual(CONTROLS);
     expect(JSON.stringify(body.messages[0])).not.toContain(marker);
     expect(request.body).not.toContain("rota");
+  }
+});
+
+test("raw pdf is searched read and cited without extraction", async ({ server, provider }) => {
+  const marker = `MARKER-${randomBytes(8).toString("hex")}`;
+  const pdf = readFileSync(fixture("cards/artifact_workspaces/marked-policy.pdf"), "latin1").replace(
+    "MARKER-0000000000000000",
+    marker,
+  );
+  const source = mkdtempSync(join(tmpdir(), "wyrd-ts-raw-pdf-"));
+  const file = join(source, "policy.pdf");
+  writeFileSync(file, pdf, "latin1");
+  await configureGateway(WyrdClient.connect());
+  const cards = await Cards.connect();
+  const policy = await cards.uploadArtifact(source, { metadata: { name: "raw-policy", version: "1.0.0" } });
+  // An upload takes metadata and a spec only: there is no extraction option.
+  expectTypeOf<keyof Parameters<Cards["uploadArtifact"]>[1]>().toEqualTypeOf<"metadata" | "spec">();
+  const files = await cards.listArtifacts(policy);
+  expect(
+    files.artifacts.map((each) => [each.relative_path, each.size_bytes]),
+    "only the original",
+  ).toEqual([["policy.pdf", pdf.length]]);
+  const receipt = await cards.declareFromPath(fixture("cards/artifact_workspaces/raw-pdf-desk.yaml"));
+  const bundle = mkdtempSync(join(tmpdir(), "wyrd-ts-raw-pdf-desk-"));
+  await cards.pull(receipt.root, bundle);
+  const stateFor = (role: string, scope: unknown) =>
+    WyrdState.fromPath(bundle, {
+      client: WyrdClient.connect({ credential: server.scopedApiKey(role, grants(scope)) }),
+    });
+  const judge = stateFor("raw_pdf_judge", "all");
+  const verifyRaw = (state: WyrdState, input: verify.File | verify.ArtifactRef) =>
+    state.run().observe.verify("raw-pdf-desk-check", { judge: {}, policy: input });
+
+  for (const input of [new verify.ArtifactRef(policy), verify.File.path(file)]) {
+    const asked = provider.received.length;
+    const result = await verifyRaw(judge, input);
+
+    const judged = requirement(result, "supported");
+    expect(result.outcome.verdict, JSON.stringify(result)).toBe("passed");
+    expect(judged.citations).toEqual([
+      { slot: "policy", locator: { page: 2 }, quote: `Outages escalate with code ${marker}.` },
+    ]);
+    expect(judged.rejected_citations ?? []).toEqual([]);
+    const checked = (await details(result.execution_id)).outcome.requirements.find((each) => each.id === "supported");
+    expect(checked?.tool_calls?.map((call) => call.tool)).toEqual(["fs.search", "fs.read"]);
+    const [first, searched] = provider.received.slice(asked).map((request) => request.body);
+    expect(first, "only a tool shows the marker").not.toContain(marker);
+    const messages = (JSON.parse(searched ?? "{}") as { messages: { role: string; content: string }[] }).messages;
+    const found = JSON.parse(messages.find((message) => message.role === "tool")?.content ?? "{}") as {
+      matches: { source: unknown }[];
+    };
+    expect(
+      found.matches.map((match) => match.source),
+      "the first search finds the raw page",
+    ).toEqual([{ slot: "policy", locator: { page: 2 } }]);
+    for (const request of provider.received.slice(asked)) {
+      expect(request.body, "no extraction tool is offered or called").not.toContain("fs.extract");
+    }
+  }
+
+  const asked = provider.received.length;
+  const denied = await verifyRaw(stateFor("raw_pdf_denied", { tool: "fs.list" }), verify.File.path(file));
+  const judged = requirement(denied, "supported");
+  expect(judged.outcome).toBe("inconclusive");
+  expect(judged.citations ?? []).toEqual([]);
+  const asking = provider.received.slice(asked).map((request) => request.body);
+  expect(asking.at(-1)?.split(DENIED)).toHaveLength(3);
+  for (const body of asking) {
+    expect(body, "no refused path hands the marker to the model").not.toContain(marker);
   }
 });

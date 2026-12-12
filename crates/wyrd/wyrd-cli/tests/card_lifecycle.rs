@@ -348,6 +348,35 @@ fn declare_check_is_local_and_returns_machine_readable_card_projection() {
     assert!(report["cards"][0].get("source_path").is_none());
 }
 
+/// `wyrd artifact upload` publishes originals only: its help names no
+/// extraction option and the removed `--extract` flag is refused before any
+/// file is read or credential resolved.
+///
+/// # Panics
+/// Panics when the help offers extraction or the removed flag still parses.
+#[test]
+fn artifact_upload_offers_no_extraction() {
+    let help = run_cli(&["artifact", "upload", "--help"]);
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--name"), "{help}");
+    assert!(!help.to_lowercase().contains("extract"), "{help}");
+
+    let temp = tempfile::tempdir().expect("tempdir creates");
+    let source = temp.path().to_str().expect("source path is UTF-8");
+    let refused = run_cli(&["artifact", "upload", source, "--name", "docs", "--extract"]);
+    assert!(!refused.status.success(), "the removed flag is refused");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--extract"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}
+
 #[test]
 fn invalid_local_reference_returns_card_load_error_without_credentials() {
     let temp = tempfile::tempdir().expect("tempdir creates");

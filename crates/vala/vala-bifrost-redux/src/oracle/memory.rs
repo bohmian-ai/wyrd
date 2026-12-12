@@ -24,7 +24,9 @@ use std::task::{Context, Poll};
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use datafusion::error::Result as DataFusionResult;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use datafusion::physical_plan::RecordBatchStream;
 use futures_util::Stream;
@@ -1465,6 +1467,36 @@ mod reservation_counters {
 pub(crate) use self::reservation_counters::{
     ReservationCounts, ReservationScope, count_reservation_work,
 };
+
+/// Maximum single-owner region byte budget (`u32::MAX & !7`, 8-byte aligned),
+/// bounding region sizing only by addressable 32-bit offsets when the query
+/// [`MemoryPool`] has no finite ceiling.
+const MAX_OWNER_REGION_BYTES: usize = (u32::MAX as usize) & !7;
+
+/// Computes one concurrent owner's bounded region byte budget directly from
+/// `pool`'s available headroom divided across `concurrent_owners` (with no
+/// hardcoded MiB cap and no upward floor above remaining pool headroom).
+///
+/// When `pool` reports [`MemoryLimit::Finite(limit)`], each owner receives
+/// `(limit - pool.reserved()) / (concurrent_owners * 2)` capped at
+/// [`MAX_OWNER_REGION_BYTES`], leaving half of the remaining pool headroom for
+/// output batches and sibling operators. When `pool` reports
+/// [`MemoryLimit::Infinite`] or [`MemoryLimit::Unknown`], the owner region is
+/// bounded only by [`MAX_OWNER_REGION_BYTES`].
+#[must_use]
+pub(crate) fn pool_owner_region_bytes(
+    pool: &Arc<dyn MemoryPool>,
+    concurrent_owners: usize,
+) -> usize {
+    match pool.memory_limit() {
+        MemoryLimit::Finite(limit) => {
+            let avail = limit.saturating_sub(pool.reserved());
+            let divisor = concurrent_owners.max(1).saturating_mul(2);
+            (avail / divisor).min(MAX_OWNER_REGION_BYTES)
+        }
+        MemoryLimit::Infinite | MemoryLimit::Unknown => MAX_OWNER_REGION_BYTES,
+    }
+}
 
 /// Query-owned DataFusion memory-pool reservation tracking scratch, hash-table,
 /// accumulator, and retained output bytes for one Oracle operator execution.

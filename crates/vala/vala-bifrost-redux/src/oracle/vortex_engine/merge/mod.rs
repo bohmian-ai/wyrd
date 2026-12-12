@@ -40,31 +40,34 @@ use super::partitions::{
 };
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSpec};
 use super::unordered_limit::emit_locked_results;
+use crate::oracle::memory::pool_owner_region_bytes;
 
 /// Bit shift past ingest's `NUM_PARTITIONS` radix bits (`log2(32) = 5`).
 const MERGE_RADIX_SHIFT: u32 = NUM_PARTITIONS.trailing_zeros();
 
-/// Default bounded owner-region byte budget (`2 MiB`) for one [`MergeTable`]
-/// during direct source-run folding before triggering 8-way [`SubSplitFilter`]
-/// subdivision.
-const MERGE_OWNER_REGION_DEFAULT_BYTES: usize = 2 * 1024 * 1024;
-
-/// Minimum bounded group capacity allowed by [`owner_region_max_groups`].
-const MERGE_OWNER_REGION_MIN_GROUPS: usize = 64;
-
-/// Derives the bounded owner-table group cap from `region_bytes`, key width `K`,
-/// and packed accumulator word `stride`, keeping each source-run fold pass
-/// within its bounded L2-resident owner region before refining [`SubSplitFilter`]
-/// 8-way on overflow.
+/// Derives the exact largest group capacity whose [`MergeTable`] footprint
+/// (`FlatTagTable` + keys + optional hashes + packed accumulator words) fits
+/// within `region_bytes`, using [`MergeTable::estimate_capacity_bytes`].
+///
+/// Returns `None` when even a single group cannot fit within `region_bytes`.
 #[inline]
 #[must_use]
-fn owner_region_max_groups<K: GroupKey>(stride: usize, region_bytes: usize) -> usize {
-    let hash_bytes = if K::CHEAP_REHASH { 0 } else { size_of::<u64>() };
-    let per_group = size_of::<K>()
-        .saturating_add(hash_bytes)
-        .saturating_add(stride.saturating_mul(size_of::<u64>()))
-        .saturating_add(8);
-    (region_bytes / per_group.max(1)).max(MERGE_OWNER_REGION_MIN_GROUPS)
+fn owner_region_max_groups<K: GroupKey>(aggs: &[AggKind], region_bytes: usize) -> Option<usize> {
+    if MergeTable::<K>::estimate_capacity_bytes(1, aggs) > region_bytes {
+        return None;
+    }
+    let mut lo = 1usize;
+    let min_entry_bytes = size_of::<K>().max(1);
+    let mut hi = (region_bytes / min_entry_bytes).max(1);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if MergeTable::<K>::estimate_capacity_bytes(mid, aggs) <= region_bytes {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(lo)
 }
 
 /// Shared immutable parameters for merge partition execution.
@@ -172,6 +175,7 @@ pub(crate) fn aggregate_output_partition_with_cancel(
         ingest_res: &ingest.ingest_reservations,
     };
 
+    let owner_region_bytes = pool_owner_region_bytes(memory_pool, num_out_parts);
     let part_indices: Vec<usize> = (0..NUM_PARTITIONS)
         .filter(|p| p % num_out_parts == out_part)
         .collect();
@@ -202,7 +206,7 @@ pub(crate) fn aggregate_output_partition_with_cancel(
         }
         IngestPartitions::FixedU32 { schema, parts } => run_merge_parts(
             parts,
-            &part_indices,
+            (&part_indices, owner_region_bytes),
             &ctx,
             &mut tracked,
             cancel,
@@ -214,7 +218,7 @@ pub(crate) fn aggregate_output_partition_with_cancel(
         ),
         IngestPartitions::FixedU64 { schema, parts } => run_merge_parts(
             parts,
-            &part_indices,
+            (&part_indices, owner_region_bytes),
             &ctx,
             &mut tracked,
             cancel,
@@ -226,7 +230,7 @@ pub(crate) fn aggregate_output_partition_with_cancel(
         ),
         IngestPartitions::FixedU128 { schema, parts } => run_merge_parts(
             parts,
-            &part_indices,
+            (&part_indices, owner_region_bytes),
             &ctx,
             &mut tracked,
             cancel,
@@ -238,7 +242,7 @@ pub(crate) fn aggregate_output_partition_with_cancel(
         ),
         IngestPartitions::GermanStr { schema, parts } => run_merge_parts(
             parts,
-            &part_indices,
+            (&part_indices, owner_region_bytes),
             &ctx,
             &mut tracked,
             cancel,
@@ -253,7 +257,7 @@ pub(crate) fn aggregate_output_partition_with_cancel(
         ),
         IngestPartitions::RowBytes { schema, parts } => run_merge_parts(
             parts,
-            &part_indices,
+            (&part_indices, owner_region_bytes),
             &ctx,
             &mut tracked,
             cancel,
@@ -270,7 +274,7 @@ pub(crate) fn aggregate_output_partition_with_cancel(
             FixedPlusStrPartitions::U64 { main, empty_str } => {
                 let mut all_batches = run_merge_parts(
                     main,
-                    &part_indices,
+                    (&part_indices, owner_region_bytes),
                     &ctx,
                     &mut tracked,
                     cancel,
@@ -295,7 +299,7 @@ pub(crate) fn aggregate_output_partition_with_cancel(
                 )?;
                 let mut empty_batches = run_merge_parts(
                     empty_str,
-                    &part_indices,
+                    (&part_indices, owner_region_bytes),
                     &ctx,
                     &mut tracked,
                     cancel,
@@ -324,7 +328,7 @@ pub(crate) fn aggregate_output_partition_with_cancel(
             FixedPlusStrPartitions::U128 { main, empty_str } => {
                 let mut all_batches = run_merge_parts(
                     main,
-                    &part_indices,
+                    (&part_indices, owner_region_bytes),
                     &ctx,
                     &mut tracked,
                     cancel,
@@ -346,7 +350,7 @@ pub(crate) fn aggregate_output_partition_with_cancel(
                 )?;
                 let mut empty_batches = run_merge_parts(
                     empty_str,
-                    &part_indices,
+                    (&part_indices, owner_region_bytes),
                     &ctx,
                     &mut tracked,
                     cancel,
@@ -397,20 +401,22 @@ fn null_fixed_borrowed_sort_val(dt: &arrow::datatypes::DataType) -> BorrowedSort
 /// across partitions to eliminate allocator churn.
 fn run_merge_parts<K: GroupKey>(
     parts: &[PartitionSlot<K>; NUM_PARTITIONS],
-    part_indices: &[usize],
+    part_slice: (&[usize], usize),
     ctx: &MergeContext<'_>,
     tracked: &mut TrackedReservation,
     cancel: Option<&CancellationToken>,
     key_sort_val: impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
     decode_keys: impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
+    let (part_indices, owner_region_bytes) = part_slice;
     let mut out = Vec::new();
     let mut scratch = MergeScratch::new(ctx.aggs.len());
     let mut reusable_table = MergeTable::<K>::new(ctx.aggs);
-    let max_groups = owner_region_max_groups::<K>(
-        reusable_table.word_layout.stride,
-        MERGE_OWNER_REGION_DEFAULT_BYTES,
-    );
+    let max_groups = owner_region_max_groups::<K>(ctx.aggs, owner_region_bytes).ok_or_else(|| {
+        DataFusionError::ResourcesExhausted(format!(
+            "partition merge owner region ({owner_region_bytes} bytes) cannot fit a single group"
+        ))
+    })?;
     tracked.sync_exact(scratch.allocated_bytes())?;
     for &p in part_indices {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -779,7 +785,7 @@ fn fold_source_runs_subsplit<K: GroupKey>(
     if executor.table.table.allocation_size() == 0 {
         let total_source_rows: usize = inp_flushed.iter().map(|f| f.keys.len()).sum::<usize>()
             + inp_scattered.iter().map(|s| s.keys.len()).sum::<usize>();
-        let init_cap = total_source_rows.min(max_groups).clamp(64, 16_384);
+        let init_cap = total_source_rows.min(max_groups).max(1);
         let _ = executor
             .table
             .try_reserve_initial(init_cap, aggs, tracked, merge_base);
@@ -2133,9 +2139,10 @@ mod tests {
                 &ctx,
                 &mut tracked,
                 owner_region_max_groups::<CompactFixed64StrKey>(
-                    1,
-                    MERGE_OWNER_REGION_DEFAULT_BYTES,
-                ),
+                    ctx.aggs,
+                    pool_owner_region_bytes(&pool, 1),
+                )
+                .expect("pool fits"),
                 &|k_opt, ci| {
                     let k = k_opt.expect("non-null");
                     match fps_schema.output_order[ci] {
@@ -2550,9 +2557,10 @@ mod tests {
                                 &pool,
                             );
                             let max_groups = owner_region_max_groups::<CompactFixed64StrKey>(
-                                table.word_layout.stride,
-                                MERGE_OWNER_REGION_DEFAULT_BYTES,
-                            );
+                                ctx.aggs,
+                                pool_owner_region_bytes(&pool, 1),
+                            )
+                            .expect("pool fits");
                             let mut local_rows = 0i64;
                             for lp in 0..parts_per_worker {
                                 let p = w * parts_per_worker + lp;
@@ -2823,9 +2831,10 @@ mod tests {
                                 &pool,
                             );
                             let max_groups = owner_region_max_groups::<(u128, HashedGermanStr)>(
-                                table.word_layout.stride,
-                                MERGE_OWNER_REGION_DEFAULT_BYTES,
-                            );
+                                ctx.aggs,
+                                pool_owner_region_bytes(&pool, 1),
+                            )
+                            .expect("pool fits");
                             let mut local_rows = 0i64;
                             for lp in 0..parts_per_worker {
                                 let p = w * parts_per_worker + lp;
@@ -3247,9 +3256,10 @@ mod tests {
                         let mut tracked =
                             TrackedReservation::new(format!("wave_s4_{label}_m{w}"), &pool);
                         let max_groups = owner_region_max_groups::<CompactFixed64StrKey>(
-                            table.word_layout.stride,
-                            MERGE_OWNER_REGION_DEFAULT_BYTES,
-                        );
+                            ctx.aggs,
+                            pool_owner_region_bytes(&pool, 1),
+                        )
+                        .expect("pool fits");
                         let mut local_groups = 0usize;
                         let mut local_rows = 0i64;
                         let mut local_top_k: Vec<(i64, String, i64)> = Vec::new();
@@ -3615,9 +3625,10 @@ mod tests {
                         let mut tracked =
                             TrackedReservation::new(format!("wave_s4_{label}_m{w}"), &pool);
                         let max_groups = owner_region_max_groups::<(u128, HashedGermanStr)>(
-                            table.word_layout.stride,
-                            MERGE_OWNER_REGION_DEFAULT_BYTES,
-                        );
+                            ctx.aggs,
+                            pool_owner_region_bytes(&pool, 1),
+                        )
+                        .expect("pool fits");
                         let mut local_groups = 0usize;
                         let mut local_rows = 0i64;
                         for lp in 0..parts_per_worker {
@@ -3849,9 +3860,10 @@ mod tests {
                 &ctx,
                 &mut tracked,
                 owner_region_max_groups::<CompactFixed64StrKey>(
-                    1,
-                    MERGE_OWNER_REGION_DEFAULT_BYTES,
-                ),
+                    ctx.aggs,
+                    pool_owner_region_bytes(&pool, 1),
+                )
+                .expect("pool fits"),
                 &|k_opt, ci| {
                     let k = k_opt.expect("non-null");
                     match u64_fps_schema.output_order[ci] {
@@ -4189,9 +4201,10 @@ mod tests {
                 &mix_ctx,
                 &mut mix_tracked,
                 owner_region_max_groups::<CompactFixed64StrKey>(
-                    1,
-                    MERGE_OWNER_REGION_DEFAULT_BYTES,
-                ),
+                    mix_ctx.aggs,
+                    pool_owner_region_bytes(&mix_pool, 1),
+                )
+                .expect("pool fits"),
                 &|k_opt, ci| {
                     let k = k_opt.expect("non-null");
                     match u64_fps_schema.output_order[ci] {
@@ -4215,7 +4228,8 @@ mod tests {
                 empty_inputs,
                 &mix_ctx,
                 &mut mix_tracked,
-                owner_region_max_groups::<u64>(1, MERGE_OWNER_REGION_DEFAULT_BYTES),
+                owner_region_max_groups::<u64>(mix_ctx.aggs, pool_owner_region_bytes(&mix_pool, 1))
+                    .expect("pool fits"),
                 &|k_opt, ci| {
                     let fixed = u128::from(k_opt.expect("non-null"));
                     match u64_fps_schema.output_order[ci] {

@@ -67,6 +67,7 @@ impl Uploads {
             user(self.server.data_tenant_id(), []),
             HostedLimits::default(),
             wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
         )
     }
 }
@@ -177,6 +178,7 @@ async fn evidence_binds_native_media_only() {
         user(uploads.server.data_tenant_id(), []),
         HostedLimits::default(),
         memory.clone(),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     );
     let (media, charge) = evidence
         .media(&file(pdf, 8, MediaFormat::Pdf))
@@ -202,6 +204,7 @@ async fn evidence_binds_native_media_only() {
         user(uploads.server.data_tenant_id(), []),
         HostedLimits::default(),
         short.clone(),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     );
     assert!(
         matches!(
@@ -269,7 +272,7 @@ async fn extract_action_returns_locked_shape() {
     assert_eq!(
         output.provenance,
         Some(CallProvenance::Extract {
-            version: wyrd_loader::EXTRACT_VERSION.to_owned()
+            version: wyrd_extract::EXTRACT_VERSION.to_owned()
         })
     );
     assert!(

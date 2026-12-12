@@ -321,12 +321,7 @@ impl Cards {
                 let mut published = None;
                 while let Some(artifact) = declaration.artifacts.first().cloned() {
                     let receipt = self
-                        .publish_artifact(
-                            artifact.source,
-                            artifact.metadata,
-                            artifact.spec,
-                            artifact.extract,
-                        )
+                        .publish_artifact(artifact.source, artifact.metadata, artifact.spec)
                         .await?;
                     declaration.bind_published(&receipt.root)?;
                     published = Some(receipt);
@@ -364,17 +359,13 @@ impl Cards {
     /// exact Active reference, UID included.
     ///
     /// A file keeps its basename; a directory keeps every regular file at its
-    /// relative path. With `extract`, each supported document `P` is
-    /// extracted locally first and published beside its original as
-    /// `extracted/P.json`, and `spec.metadata.extraction` records the report;
-    /// [`wyrd_loader::ArtifactUpload`] owns that preparation. Versioning,
+    /// relative path, byte for byte; nothing is parsed or added. Versioning,
     /// transfer, integrity, and activation are the ordinary declaration's.
     ///
     /// # Arguments
     /// * `source` - The regular file or directory to publish.
     /// * `metadata` - The Artifact's name and version or bump.
     /// * `spec` - The Artifact spec; `artifact_kind` must not be blank.
-    /// * `extract` - Prepare extraction outputs before declaring.
     ///
     /// # Errors
     /// Returns [`wyrd_loader::ArtifactUpload::prepare`]'s refusals and the
@@ -395,10 +386,9 @@ impl Cards {
         source: impl AsRef<Path>,
         metadata: crate::cards::Metadata,
         spec: crate::cards::ArtifactSpec,
-        extract: bool,
     ) -> Result<CardRef, WyrdError> {
         let receipt = self
-            .publish_artifact(source.as_ref().to_path_buf(), metadata, spec, extract)
+            .publish_artifact(source.as_ref().to_path_buf(), metadata, spec)
             .await?;
         Ok(receipt.root)
     }
@@ -413,7 +403,6 @@ impl Cards {
         source: impl AsRef<Path>,
         metadata: crate::cards::Metadata,
         spec: crate::cards::ArtifactSpec,
-        extract: bool,
     ) -> Result<
         (
             CardRef,
@@ -426,7 +415,7 @@ impl Cards {
     > {
         let source = source.as_ref().to_path_buf();
         let upload = tokio::task::spawn_blocking(move || {
-            wyrd_loader::ArtifactUpload::prepare(&source, metadata, spec, extract)
+            wyrd_loader::ArtifactUpload::prepare(&source, metadata, spec)
         })
         .await
         .map_err(|error| WyrdError::internal(format!("artifact preparation stopped: {error}")))??;
@@ -440,9 +429,6 @@ impl Cards {
     /// Prepare and declare one Artifact upload, returning the ordinary
     /// declaration receipt; the work of [`Self::upload_artifact`].
     ///
-    /// The prepared upload, and with it any extraction scratch directory,
-    /// lives until the declaration has transferred every file.
-    ///
     /// # Errors
     /// As [`Self::upload_artifact`].
     ///
@@ -453,10 +439,9 @@ impl Cards {
         source: std::path::PathBuf,
         metadata: crate::cards::Metadata,
         spec: crate::cards::ArtifactSpec,
-        extract: bool,
     ) -> Result<DeclarationReceipt, WyrdError> {
         let upload = tokio::task::spawn_blocking(move || {
-            wyrd_loader::ArtifactUpload::prepare(&source, metadata, spec, extract)
+            wyrd_loader::ArtifactUpload::prepare(&source, metadata, spec)
         })
         .await
         .map_err(|error| WyrdError::internal(format!("artifact preparation stopped: {error}")))??;

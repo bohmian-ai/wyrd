@@ -19,9 +19,9 @@ program per Agent. Scripted answer texts also fail the reader's provider, schema
 deadline and the code step and check; scoped and delegated principals
 exercise every tool grant.
 
-Uploaded Artifacts are published as exact files, optionally extracted before
-registration, and mounted by selection: ``handbook-desk``'s two judges read
-the prepared handbook with ``fs.read`` and cite the line holding a fresh
+Uploaded Artifacts are published as exact files and mounted by selection:
+``handbook-desk``'s two judges read the original handbook with ``fs.read``
+and cite the line holding a fresh
 marker, and the file probe's scripted Agent plays real ``fs.*`` calls over
 selected mounts so each journey asserts exactly what the tools returned.
 """
@@ -1441,78 +1441,31 @@ def test_artifact_upload_preserves_files_and_versions(cards: Cards, tmp_path: Pa
         ), "a caller mistake is refused before any request"
 
 
-def test_artifact_upload_extracts_before_registration(cards: Cards, tmp_path: Path) -> None:
+def test_artifact_upload_publishes_documents_unparsed(cards: Cards, tmp_path: Path) -> None:
     files: dict[str, str | bytes] = {
         "handbook.md": "# Handbook\nEscalate to the duty lead.\n",
         "nested/rates.csv": "tier,days\nstandard,30\n",
         "logo.bin": b"\x00\x01opaque",
+        "extracted/notes.md.json": '{"authored": "by hand"}',
     }
     source = tree(tmp_path / "source", files)
     before = snapshot(source)
     spec = {"artifact_kind": "file", "metadata": {"source": HANDBOOK}}
 
-    ref = cards.upload_artifact(
-        source, pinned_upload("extracted-handbook"), spec=spec, extract=True
-    )
+    ref = cards.upload_artifact(source, pinned_upload("document-handbook"), spec=spec)
 
     assert snapshot(source) == before, "the source tree is never written"
-    held = inventory(cards, ref)
-    assert set(held) == {
-        "handbook.md",
-        "nested/rates.csv",
-        "logo.bin",
-        "extracted/handbook.md.json",
-        "extracted/nested/rates.csv.json",
-    }
-    metadata = cards.get(ref).spec["metadata"]
-    assert metadata["source"] == HANDBOOK, "authored spec metadata survives extraction"
-    report = metadata["extraction"]
-    assert "extracted/handbook.md.json" in json.dumps(report), report
-    assert "logo.bin" in json.dumps(report), "the unsupported file is reported skipped"
-    pulled = cards.pull(ref, tmp_path / "pulled").destination
-    [markdown] = list(pulled.rglob("handbook.md.json"))
-    assert json.loads(markdown.read_text()) == {
-        "format": "markdown",
-        "text": "# Handbook\nEscalate to the duty lead.\n",
-    }
-    plain = cards.upload_artifact(source, pinned_upload("raw-handbook"))
-    assert not any(path.startswith("extracted/") for path in inventory(cards, plain))
+    exact = {path: len(content) for path, content in files.items()}
+    assert inventory(cards, ref) == exact, "only the originals, hand-made JSON included"
+    assert cards.get(ref).spec["metadata"] == {"source": HANDBOOK}, "no report is added"
 
-    authored_report = {
-        "artifact_kind": "file",
-        "metadata": {"extraction": {"type": "object", "value": {}}},
-    }
-    (source / "policy.pdf").write_bytes(CORRUPT_PDF)
-    corrupt = refused_upload(
-        lambda: cards.upload_artifact(source, pinned_upload("corrupt-handbook"), extract=True)
-    )
-    (source / "policy.pdf").unlink()
-    reported = refused_upload(
-        lambda: cards.upload_artifact(
-            source, pinned_upload("reported-handbook"), spec=authored_report, extract=True
-        )
-    )
-    (source / "extracted").mkdir()
-    (source / "extracted/handbook.md.json").write_text("{}")
-    colliding = refused_upload(
-        lambda: cards.upload_artifact(source, pinned_upload("colliding-handbook"), extract=True)
-    )
-    (source / "extracted/handbook.md.json").unlink()
-    (source / "extracted").rmdir()
-    assert (corrupt, reported, colliding) == (
-        (VALIDATION, "extraction_refused"),
-        (VALIDATION, "extraction_report"),
-        (VALIDATION, "extraction_output_collision"),
-    )
-    for name in ("corrupt-handbook", "reported-handbook", "colliding-handbook"):
-        assert not cards.list(kind="Artifact", name=name).refs, name
-
-    uploaded = cli.artifact_upload(source, name="cli-handbook", version="1.0.0", extract=True)
+    uploaded = cli.artifact_upload(source, name="cli-handbook", version="1.0.0")
     assert uploaded.version == "1.0.0"
     listed = cli.artifact_files(name="cli-handbook", version="1.0.0")
-    assert {each["relative_path"] for each in listed["artifacts"]} == set(held)
-    raw = refusal(lambda: cli.artifact_upload(source, name="cli-handbook", version="1.0.0"))
-    assert raw[0] == "WYRD_REGISTRY_409_SPEC_DRIFT", "the raw collection is not the extracted 1.0.0"
+    assert {each["relative_path"]: each["size_bytes"] for each in listed["artifacts"]} == exact
+    (source / "handbook.md").write_text("# Handbook\nEscalate to the director.\n")
+    changed = refusal(lambda: cli.artifact_upload(source, name="cli-handbook", version="1.0.0"))
+    assert changed[0] == "WYRD_REGISTRY_409_SPEC_DRIFT", "changed bytes are a new version"
 
 
 def test_uploaded_artifacts_are_reused_by_service_judges(
@@ -1526,8 +1479,8 @@ def test_uploaded_artifacts_are_reused_by_service_judges(
             "rota.txt": "never mounted\n",
         },
     )
-    handbook = cards.upload_artifact(source, pinned_upload("staff-handbook"), extract=True)
-    assert "extracted/handbook.md.json" in inventory(cards, handbook)
+    handbook = cards.upload_artifact(source, pinned_upload("staff-handbook"))
+    assert set(inventory(cards, handbook)) == {"handbook.md", "rota.txt"}
     configure_gateway(WyrdClient())
     declare(cards, "cards/uploaded_artifacts/handbook-desk.yaml")
     bundle = pull(cards, "handbook-desk", tmp_path / "desk")

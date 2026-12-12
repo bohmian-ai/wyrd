@@ -103,7 +103,7 @@ node finance_release.ts
 </LangTab>
 </LangTabs>
 
-The program uploads the policy with its extracted text and declares the Service, the Verifier, and the judge Agent. Then it verifies each release with one call and prints the verdict, with the reason for each requirement that did not pass:
+The program uploads the policy PDF and declares the Service, the Verifier, and the judge Agent. Then it verifies each release with one call and prints the verdict, with the reason for each requirement that did not pass:
 
 <CodeFromFile file="examples/finance-release/output.txt" lang="text" title="output" />
 
@@ -111,7 +111,7 @@ The judge's wording varies. The failed releases pass both assertions and fail `f
 
 <Aside type="note" title="Declare the same Cards from YAML">
 
-In production, Cards usually live in YAML files instead of code; [Code or YAML](/understand/how-verification-works/#code-or-yaml) explains why. These three files declare the same Service, Verifier, and judge Agent. Upload the policy with `wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0 --extract`, then pass the Service file to `WyrdState.declare` instead of the Service built in code.
+In production, Cards usually live in YAML files instead of code; [Code or YAML](/understand/how-verification-works/#code-or-yaml) explains why. These three files declare the same Service, Verifier, and judge Agent. Upload the policy with `wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0`, then pass the Service file to `WyrdState.declare` instead of the Service built in code.
 
 <Tabs>
 <Tab label="finance-release.yaml">

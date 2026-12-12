@@ -200,8 +200,7 @@ pub struct DeleteArgs {
 #[derive(Debug, Subcommand)]
 pub enum ArtifactCommand {
     /// Publish one file or directory as an Artifact Card and print its exact
-    /// reference; --extract also publishes `extracted/P.json` for each
-    /// supported document `P`.
+    /// reference.
     Upload(UploadArgs),
     /// List the files a Card holds, with their sizes and digests.
     Files(FilesArgs),
@@ -226,9 +225,6 @@ pub struct UploadArgs {
     /// Artifact kind, an open vocabulary.
     #[arg(long, value_name = "KIND", default_value = "file")]
     pub artifact_kind: String,
-    /// Extract supported documents locally and publish the outputs too.
-    #[arg(long)]
-    pub extract: bool,
     /// Wyrd server and credential options.
     #[command(flatten)]
     pub connection: ConnectionArgs,
@@ -273,26 +269,17 @@ pub async fn dispatch_artifact(command: ArtifactCommand) -> Result<ExitCode, Wyr
     match command {
         ArtifactCommand::Upload(args) => {
             let server = args.connection.server.as_deref();
-            let (root, upload) = upload_artifact(
+            let root = upload_artifact(
                 &args.source,
                 &args.name,
                 args.version.as_deref(),
                 args.bump,
                 &args.artifact_kind,
-                args.extract,
                 || crate::client::from_global(server),
             )
             .await?;
             match args.format {
-                OutputFormat::Text => {
-                    println!("uploaded: {root}");
-                    for (source, output) in &upload.extracted {
-                        println!("  extracted {source} -> {output}");
-                    }
-                    for source in &upload.skipped {
-                        println!("  skipped {source}");
-                    }
-                }
+                OutputFormat::Text => println!("uploaded: {root}"),
                 OutputFormat::Json => print_json(&root)?,
             }
         }
@@ -316,8 +303,7 @@ pub async fn dispatch_artifact(command: ArtifactCommand) -> Result<ExitCode, Wyr
 /// Publish one file or directory as an Artifact Card.
 ///
 /// The in-process form of `wyrd artifact upload`; the returned reference is
-/// exactly what `wyrd artifact upload --format json` prints. `extract` also
-/// publishes `extracted/P.json` for each supported document `P`. Runs as
+/// exactly what `wyrd artifact upload --format json` prints. Runs as
 /// `client`, or, when it is omitted, as a client built from the ambient
 /// credential chain.
 ///
@@ -328,7 +314,6 @@ pub async fn dispatch_artifact(command: ArtifactCommand) -> Result<ExitCode, Wyr
 ///   assign one.
 /// - `bump`: the version bump the server applies to the latest version.
 /// - `artifact_kind`: the Artifact kind, an open vocabulary.
-/// - `extract`: extract supported documents locally and publish the outputs.
 /// - `client`: the principal to declare as; `None` resolves the ambient chain.
 ///
 /// # Errors
@@ -341,22 +326,19 @@ pub async fn artifact_upload(
     version: Option<&str>,
     bump: Option<BumpLevel>,
     artifact_kind: &str,
-    extract: bool,
     client: Option<WyrdClient>,
 ) -> Result<CardRef, WyrdError> {
-    upload_artifact(source, name, version, bump, artifact_kind, extract, || {
+    upload_artifact(source, name, version, bump, artifact_kind, || {
         crate::client::explicit_or_ambient(client)
     })
     .await
-    .map(|(root, _)| root)
     .map_err(WyrdError::from)
 }
 
 /// Validate and prepare an upload, then declare it.
 ///
 /// Arguments and the source are checked before the client is built, so an
-/// invalid request never resolves credentials. The prepared upload is
-/// returned beside the root so its extraction report outlives declaration.
+/// invalid request never resolves credentials.
 ///
 /// # Errors
 /// Returns a CLI argument error for an invalid name or version, the
@@ -367,9 +349,8 @@ async fn upload_artifact(
     version: Option<&str>,
     bump: Option<BumpLevel>,
     artifact_kind: &str,
-    extract: bool,
     connect: impl FnOnce() -> Result<WyrdClient, WyrdCliError>,
-) -> Result<(CardRef, wyrd_loader::ArtifactUpload), WyrdCliError> {
+) -> Result<CardRef, WyrdCliError> {
     let version = version
         .map(|value| {
             value
@@ -392,12 +373,12 @@ async fn upload_artifact(
         artifact_kind: artifact_kind.to_owned(),
         ..wyrd_spec::card::artifact::ArtifactSpec::default()
     };
-    let upload = wyrd_loader::ArtifactUpload::prepare(source, metadata, spec, extract)?;
+    let upload = wyrd_loader::ArtifactUpload::prepare(source, metadata, spec)?;
     let receipt = Cards::connect_with(&connect()?)
         .await?
         .declare(&upload.input)
         .await?;
-    Ok((receipt.root, upload))
+    Ok(receipt.root)
 }
 
 /// List the files one Card holds, from the server inventory.

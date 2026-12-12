@@ -402,8 +402,8 @@ def test_every_native_family_constructs_canonical_specs() -> None:
     assert singles[6][0].spec() == pager, "an Operator's action is flattened into its spec"
     assert singles[2][0].spec()["target_refs"] == [ref("Model", "ranker")]
 
-    policy = CardRef.artifact("company-sharing-policy", "1.0.0").file("extracted/policy.json")
-    local = Artifact.from_path("company-sharing-policy", "2.0.0", SHARING_POLICY).extract(True)
+    policy = CardRef.artifact("company-sharing-policy", "1.0.0").file("policy.pdf")
+    local = Artifact.from_path("company-sharing-policy", "2.0.0", SHARING_POLICY)
     assert isinstance(policy, ArtifactFile)
     local.validate()
 
@@ -463,7 +463,7 @@ def test_every_native_family_constructs_canonical_specs() -> None:
     assert spec["steps"][1]["action"]["workspace"]["/inputs/policy.json"] == {
         "artifact": {
             "card": ref("Artifact", "company-sharing-policy"),
-            "path": "extracted/policy.json",
+            "path": "policy.pdf",
         }
     }
     assert (
@@ -669,7 +669,7 @@ def test_canonical_mappings_carry_native_values() -> None:
     nested = Step(
         "summarize",
         Action.code(CodeSource.inline("def f(**_):\n    return {}\n"), "f").add_workspace(
-            "/inputs/policy.json", local.file("extracted/policy.json")
+            "/inputs/policy.json", local.file("policy.pdf")
         ),
     )
     nested_verifier = Verifier("nested", "1.0.0", inputs={"report": str})
@@ -683,7 +683,7 @@ def test_canonical_mappings_carry_native_values() -> None:
                     "kind": "code",
                     "source": CodeSource.inline("def f(**_):\n    return {}\n"),
                     "entrypoint": "f",
-                    "workspace": {"/inputs/policy.json": local.file("extracted/policy.json")},
+                    "workspace": {"/inputs/policy.json": local.file("policy.pdf")},
                 },
             }
         ]

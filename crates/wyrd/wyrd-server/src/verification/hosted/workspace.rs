@@ -16,8 +16,11 @@
 //! in process memory, charged there until the placement pass writes it
 //! straight to its `inputs/` place, and `work/` starts empty. Artifact files are staged
 //! unchanged. No file is parsed when mounted: `fs.read` and `fs.search`
-//! serve the actual UTF-8 lines of a file, and only `fs.extract` runs the
-//! extractor, on request, into a new `/work` file. Every `/inputs` file keeps
+//! serve the actual UTF-8 lines of a file by default; their evidence view
+//! reads a supported `/inputs` document's units from the shared
+//! [`CitationIndex`](super::index::CitationIndex) on first use; and
+//! `fs.extract` writes an extraction, on request, into a new `/work` file.
+//! Every `/inputs` file keeps
 //! the original slots it came from, so tool output stays citable against
 //! original evidence. A `steps.<id>.publications` reference mounts what the
 //! execution's step published, staged from its completed Files exactly as
@@ -41,7 +44,7 @@ use sha2::Digest as _;
 use skald_spec::MediaFormat;
 use skald_tool::ToolError;
 use vala_verify::blocks::{BlockError, CallInput, CallValue, EvidenceReferences, tool_error};
-use wyrd_loader::{EXTRACT_VERSION, Extraction, lines, units, zip_guard};
+use wyrd_extract::{EXTRACT_VERSION, Extraction, lines, units, zip_guard};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, ProcessResources};
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::error::WyrdError;
@@ -52,6 +55,7 @@ use wyrd_spec::verification::execution::{
 };
 
 use super::evidence::TenantEvidence;
+use super::index::TenantIndex;
 use super::tools::{host_stop, invocation};
 use super::{HostedLimits, extract_refused};
 use wyrd_spec::card::verifier::extract::ExtractOutput;
@@ -150,6 +154,7 @@ impl Workspaces {
             None => Workspace::create(limits, Some(self.scratch.clone()))?,
         };
         workspace.memory = Some(self.memory.clone());
+        workspace.index = Some(evidence.index());
         let mut pending = Vec::with_capacity(files.len());
         let mut directories = Vec::new();
         let mut total = 0_u64;
@@ -710,10 +715,10 @@ enum InputView {
     /// JSON-pointer units of the selected value, each under the selection's
     /// pointer in its source.
     Selected(SlotName, String),
-    /// Units of the file read as this text or JSON format, or with no
-    /// declared format as UTF-8 lines, the units citation validation accepts
-    /// for the slot; located when the file holds the source's own bytes,
-    /// otherwise each citing the whole source.
+    /// Units of the file read as this extractable format through the
+    /// Citation Index, or with no declared format as UTF-8 lines, the units
+    /// citation validation accepts for the slot; located when the file holds
+    /// the source's own bytes, otherwise each citing the whole source.
     Units {
         /// The one original slot.
         slot: SlotName,
@@ -724,8 +729,7 @@ enum InputView {
     },
     /// One whole-source unit: the format has no located text here.
     Whole(SlotName),
-    /// None: a document `fs.extract` must read first, or a file from more
-    /// than one original input; the reason says which.
+    /// None: a file from more than one original input.
     Unavailable(&'static str),
 }
 
@@ -760,6 +764,10 @@ pub struct Workspace {
     /// Process memory the evidence references this attempt issued hold,
     /// returned with the workspace when the attempt ends.
     issued: std::sync::Mutex<Option<ByteCharge>>,
+    /// The Citation Index of the execution's tenant that evidence views
+    /// read documents through, or `None` for a workspace materialized
+    /// without an evidence reader, which extracts directly.
+    index: Option<TenantIndex>,
 }
 
 impl Workspace {
@@ -830,6 +838,7 @@ impl Workspace {
             views: std::sync::Mutex::default(),
             downloads: std::sync::Mutex::default(),
             issued: std::sync::Mutex::default(),
+            index: None,
         }
     }
 
@@ -1763,16 +1772,7 @@ impl Workspace {
         };
         Some(match input.format {
             None => units(None),
-            Some(
-                format @ (MediaFormat::Text
-                | MediaFormat::Markdown
-                | MediaFormat::Html
-                | MediaFormat::Csv
-                | MediaFormat::Json),
-            ) => units(Some(format)),
-            Some(format) if format.is_extractable() => InputView::Unavailable(
-                "is a document: run fs.extract on it, then read or search the output's evidence view",
-            ),
+            Some(format) if format.is_extractable() => units(Some(format)),
             _ => InputView::Whole(slot.clone()),
         })
     }
@@ -1807,9 +1807,11 @@ impl Workspace {
     /// The evidence units of workspace file `path`, each paired with its
     /// canonical original-source citation, or why it has none.
     ///
-    /// An `/inputs` file's units are built from its bytes on each call and
-    /// hold process memory for their materialized form, beside the read's
-    /// own charge while it lasts, until the caller drops them. A
+    /// An `/inputs` file's units are projected on each call from its bytes'
+    /// shared Citation Index output, which a document's first access builds
+    /// and later accesses reuse, and hold process memory for their
+    /// materialized form, beside the read's own charge while it lasts, until
+    /// the caller drops them. A
     /// `/work` file has units only as an unchanged `fs.extract` output of
     /// one original input: its bytes are hashed against the output as
     /// written, and a changed file loses its view for good, whether
@@ -1818,8 +1820,9 @@ impl Workspace {
     ///
     /// # Errors
     /// Returns [`Self::file`]'s errors, a busy host stop when process memory
-    /// cannot hold the read, and an [`invocation`] failure for a local IO
-    /// failure; a file with no evidence view is not an error.
+    /// cannot hold the read or its index, and an [`invocation`] failure for a
+    /// local IO failure or an index that cannot be read or written now; a
+    /// file with no evidence view is not an error.
     fn units_of(&self, path: &str) -> Result<Result<HeldUnits, &'static str>, ToolError> {
         let (host, _) = self.file(path)?;
         if let Some(view) = self.input_view(path) {
@@ -1854,10 +1857,12 @@ impl Workspace {
             let _held = self.charge_memory(size)?;
             let bytes = std::fs::read(&host).map_err(failed)?;
             let found = match format {
-                Some(format) => match Extraction::new(&self.limits.extract()).run(&bytes, format) {
-                    Ok(output) => units(&output, &bytes),
-                    Err(_) => return Ok(Err("does not read as its format")),
-                },
+                Some(format) => {
+                    match self.indexed(&bytes, format, |output| units(output, &bytes))? {
+                        Ok(found) => found,
+                        Err(_) => return Ok(Err("does not read as its format")),
+                    }
+                }
                 None => std::str::from_utf8(&bytes).map(lines).unwrap_or_default(),
             };
             return Ok(Ok(self.held(cited(&slot, found, precise))?));
@@ -1889,6 +1894,34 @@ impl Workspace {
             ));
         }
         Ok(Ok(units))
+    }
+
+    /// `project` of the canonical output of `/inputs` bytes of `format`: the
+    /// process Citation Index's for an opened workspace, so evidence views
+    /// and citation validation share one extraction, or a direct extraction
+    /// for a workspace materialized without an evidence reader.
+    ///
+    /// # Errors
+    /// Returns a busy host stop when process memory cannot hold the index,
+    /// and an [`invocation`] failure, carrying the retryable cause, when the
+    /// index cannot be read or written now; an extractor refusal is
+    /// `Ok(Err(_))`.
+    fn indexed<T>(
+        &self,
+        bytes: &[u8],
+        format: MediaFormat,
+        project: impl FnOnce(&ExtractOutput) -> T,
+    ) -> Result<Result<T, wyrd_extract::ExtractError>, ToolError> {
+        let limits = self.limits.extract();
+        let Some(index) = &self.index else {
+            return Ok(Extraction::new(&limits)
+                .run(bytes, format)
+                .map(|output| project(&output)));
+        };
+        index
+            .output(bytes, format, &limits)
+            .map(|found| found.map(|indexed| project(&indexed.output)))
+            .map_err(host_stop)
     }
 
     /// `units` holding process memory for their materialized form: each
@@ -2356,7 +2389,7 @@ impl Workspace {
                 "path",
                 path,
                 format!(
-                    "{path} is not UTF-8 text; extract it with fs.extract or read it with code.run"
+                    "{path} is not UTF-8 text; read its evidence view, extract it with fs.extract, or read it with code.run"
                 ),
                 "a UTF-8 text file",
             )

@@ -3,11 +3,11 @@
 //
 // Service `finance-release` composes Agents `report-reviewer` and
 // `release-controls`, each verified by its own two-step Verifier
-// (`report-policy`, `release-access`); the report judge reads the extracted
-// `company-sharing-policy` Artifact. The graph is built in code and declared
+// (`report-policy`, `release-access`); the report judge reads the uploaded
+// `company-sharing-policy` Artifact's PDF. The graph is built in code and declared
 // through `Cards.declare` or `WyrdState.declare`, which publish a local
 // Artifact first and then declare the graph. The local upstream plays the
-// policy judge: it reads `/inputs/policy.json`, then is inconclusive for a
+// policy judge: it reads `/inputs/policy.pdf`, then is inconclusive for a
 // release naming `PROVIDER-UNCERTAIN`, fails one naming
 // `BANK-ACCOUNT-DEMO-001`, and otherwise passes citing the report text and the
 // policy line permitting `external-audit`.
@@ -72,8 +72,8 @@ vi.setConfig({ testTimeout: 300_000 });
 const POLICY = fixture("cards/card_authoring/company-sharing-policy.pdf");
 const CHECKS = fixture("cards/card_authoring/release_checks.py");
 const STORY = fixture("cards/card_authoring/finance-release.yaml");
-/** The extracted policy file every report judge mounts. */
-const POLICY_FILE = "extracted/company-sharing-policy.pdf.json";
+/** The uploaded policy file every report judge mounts. */
+const POLICY_FILE = "company-sharing-policy.pdf";
 
 const RECIPIENT = {
   type: "object",
@@ -145,7 +145,7 @@ function policyJudge(name: string, version: string): Agent {
         {
           role: "user",
           content:
-            "POLICY JUDGE: read /inputs/policy.json with fs.read. Determine whether the proposed release" +
+            "POLICY JUDGE: read /inputs/policy.pdf with fs.read. Determine whether the proposed release" +
             " satisfies the company policy. Cite original request and policy evidence. Report: {{report}}" +
             " Recipient: {{recipient}} Purpose: {{purpose}} Destination: {{destination}}",
         },
@@ -186,7 +186,7 @@ function reportPolicy(version: string, judge: Agent, policy: ArtifactFile): Veri
   const call = Check.agent(judge).inputs(
     Object.fromEntries(["report", "recipient", "purpose"].map((name) => [name, `inputs.${name}`])),
   );
-  call.bindInput("destination", "inputs.destination").addWorkspace("/inputs/policy.json", policy);
+  call.bindInput("destination", "inputs.destination").addWorkspace("/inputs/policy.pdf", policy);
   const scan = factStep(
     "policy",
     "report_facts",
@@ -262,12 +262,12 @@ function financeRelease(version: string, policy: ArtifactFile, access: Verifier)
     .addComponent(new Component("release-controls", policyJudge("release-controls", version)).verifiedBy([access]));
 }
 
-/** The local policy Artifact `version`, published from `source` with its documents extracted. */
+/** The local policy Artifact `version`, published from `source` as is. */
 function localPolicy(version: string, source: string = POLICY): Artifact {
-  return Artifact.fromPath("company-sharing-policy", source, { version }).extract(true);
+  return Artifact.fromPath("company-sharing-policy", source, { version });
 }
 
-/** The registered policy Artifact `version`'s extracted file, used without uploading. */
+/** The registered policy Artifact `version`'s policy file, used without uploading. */
 function registeredPolicy(version: string): ArtifactFile {
   return CardRef.artifact("company-sharing-policy", version).file(POLICY_FILE);
 }
@@ -373,7 +373,7 @@ async function mountedPolicy(cards: Cards, version: string): Promise<string | un
       }[];
     };
   };
-  return spec.steps[0]?.requirements[1]?.check.workspace["/inputs/policy.json"]?.artifact.card.version;
+  return spec.steps[0]?.requirements[1]?.check.workspace["/inputs/policy.pdf"]?.artifact.card.version;
 }
 
 /** The stable code `promise` is refused with. */
@@ -643,18 +643,18 @@ test("local_artifacts_and_declaration_parity", async ({ cards, server }) => {
   mkdirSync(join(directory, "appendix"), { recursive: true });
   cpSync(POLICY, join(directory, "company-sharing-policy.pdf"));
   writeFileSync(join(directory, "appendix/retention.md"), "Retain release records for seven years.\n");
-  const expected = ["company-sharing-policy.pdf", POLICY_FILE, "appendix/retention.md"];
+  const expected = ["appendix/retention.md", POLICY_FILE];
   const fromDirectory = await cards.declare(
     financeRelease("6.0.0", localPolicy("6.0.0", directory).file(POLICY_FILE), releaseAccess("6.0.0")),
   );
   expect(declaredKinds(fromDirectory)).not.toContain("Artifact");
-  expect([...(await policyFiles(cards, "6.0.0"))]).toEqual(expect.arrayContaining(expected));
+  expect([...(await policyFiles(cards, "6.0.0"))].sort(), "only the originals are published").toEqual(expected);
   expect(await mountedPolicy(cards, "6.0.0")).toBe("6.0.0");
   const directoryState = await WyrdState.declare(
     financeRelease("7.0.0", localPolicy("7.0.0", directory).file(POLICY_FILE), releaseAccess("7.0.0")),
   );
   try {
-    expect([...(await policyFiles(cards, "7.0.0"))]).toEqual(expect.arrayContaining(expected));
+    expect([...(await policyFiles(cards, "7.0.0"))].sort(), "only the originals are published").toEqual(expected);
     expect(await mountedPolicy(cards, "7.0.0")).toBe("7.0.0");
     const [report, access] = await judgedBoth(directoryState, permitted());
     expect(report.verifier.version).toBe("7.0.0");

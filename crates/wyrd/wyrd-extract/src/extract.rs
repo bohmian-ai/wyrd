@@ -1,5 +1,5 @@
 //! The one format extraction path behind `extract` actions, `fs.extract`,
-//! citation validation, and client-side Artifact extraction.
+//! workspace evidence views, and citation validation.
 //!
 //! [`Extraction::run`] turns pinned original bytes into the locked
 //! [`ExtractOutput`] shape. PDF text comes from `lopdf`, XLSX cells from

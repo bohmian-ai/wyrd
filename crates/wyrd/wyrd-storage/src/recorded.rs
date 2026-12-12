@@ -959,6 +959,10 @@ pub(crate) mod tests {
             ))
         );
         assert_eq!(standalone(format!("{tenant}/code-review/x")), None);
+        assert_eq!(
+            standalone(format!("{tenant}/citation-index/wyrd-extract/1/x.json")),
+            None
+        );
         assert_eq!(standalone("not-a-tenant/rum/a/b".to_owned()), None);
 
         let bifrost = |path: String| {

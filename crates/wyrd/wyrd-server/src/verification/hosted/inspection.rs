@@ -18,7 +18,7 @@ use serde_json::json;
 use skald_spec::{MediaFormat, MediaKind, MediaRef, MediaSource};
 use skald_tool::ToolError;
 use vala_verify::blocks::{BlockError, tool_error};
-use wyrd_loader::{ExtractError, ExtractLimits, Extraction, Image, TableSlice, units};
+use wyrd_extract::{ExtractError, ExtractLimits, Extraction, Image, TableSlice, units};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::error::WyrdError;

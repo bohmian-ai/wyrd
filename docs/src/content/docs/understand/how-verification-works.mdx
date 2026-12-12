@@ -82,11 +82,11 @@ The Monty pool is sandboxed Python: a fresh worker per call that the server star
 
 ### Workspaces and fixed policy files
 
-An Agent that reads files works in a workspace. The Verifier maps paths under `/inputs` to evidence: an input slot such as `inputs.policy`, or files of an uploaded Artifact Card. `release-check` mounts the extracted text of `company-sharing-policy@0.1.0`. The Agent explores its files with `fs.list`, `fs.read`, and `fs.search`, and can run `code.run` over them.
+An Agent that reads files works in a workspace. The Verifier maps paths under `/inputs` to evidence: an input slot such as `inputs.policy`, or files of an uploaded Artifact Card. `release-check` mounts the policy PDF of `company-sharing-policy@0.1.0`. The Agent explores its files with `fs.list`, `fs.read`, and `fs.search`, and can run `code.run` over them.
 
 An Artifact selection is part of the Verifier version. Uploading a newer version of that Artifact does not change what the Verifier reads, and a caller cannot replace the files at run time. To judge against a new policy, declare the Verifier again with the new file, which registers a new Verifier version; the Quickstart's [policy update](/get-started/quickstart/#5-update-the-policy) creates `release-check@0.1.1`. A selection that matches no file fails before any model call.
 
-Files are mounted unchanged and unparsed. `fs.read` and `fs.search` serve raw text, so they refuse or skip a PDF until the Agent calls `fs.extract`, which writes its extraction JSON under `/work`. `/work` is scratch for one call and is never evidence: a citation names the `/inputs` file's `attachment_<n>` slot, not a `/work` path. [Uploaded files](/build-and-verify/verify/verifier-recipes/#uploaded-files) shows the upload and the mount.
+Files are mounted unchanged and unparsed. `fs.read` and `fs.search` serve raw text by default and refuse or skip a PDF; with `view: evidence` they read its pages, which the server extracts on first use and reuses for later reads and citation checks. `fs.extract` writes extraction JSON under `/work` when the Agent wants the whole structure. `/work` is scratch for one call and is never evidence: a citation names the `/inputs` file's `attachment_<n>` slot, not a `/work` path. [Uploaded files](/build-and-verify/verify/verifier-recipes/#uploaded-files) shows the upload and the mount.
 
 ### Bindings
 

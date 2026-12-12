@@ -12829,6 +12829,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "wyrd-extract"
+version = "0.4.2"
+dependencies = [
+ "calamine",
+ "csv",
+ "gif",
+ "hayro",
+ "jpeg-decoder",
+ "lopdf",
+ "png",
+ "quick-xml",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tiff",
+ "workspace-hack",
+ "wyrd-spec",
+ "zip",
+]
+
+[[package]]
 name = "wyrd-gateway"
 version = "0.4.2"
 dependencies = [
@@ -12918,14 +12938,6 @@ name = "wyrd-loader"
 version = "0.4.2"
 dependencies = [
  "base64 0.22.1",
- "calamine",
- "csv",
- "gif",
- "hayro",
- "jpeg-decoder",
- "lopdf",
- "png",
- "quick-xml",
  "schemars 1.2.1",
  "serde",
  "serde_json",
@@ -12933,12 +12945,10 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
- "tiff",
  "workspace-hack",
  "wyrd-config",
  "wyrd-semver",
  "wyrd-spec",
- "zip",
 ]
 
 [[package]]
@@ -13216,6 +13226,7 @@ dependencies = [
  "wyrd-client",
  "wyrd-crypt",
  "wyrd-dev-fixtures",
+ "wyrd-extract",
  "wyrd-gateway",
  "wyrd-kms",
  "wyrd-loader",

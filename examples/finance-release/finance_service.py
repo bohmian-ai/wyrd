@@ -36,9 +36,9 @@ class Release(BaseModel):
     destination: Destination
 
 
-# The company sharing policy, uploaded from this directory with its text
-# extracted so the judge can read it.
-policy = Artifact.from_path("company-sharing-policy", "company-sharing-policy.pdf").extract(True)
+# The company sharing policy, uploaded from this directory as is; the server
+# reads the PDF's pages for the judge.
+policy = Artifact.from_path("company-sharing-policy", "company-sharing-policy.pdf")
 
 # ANCHOR: run-config
 # `policy-judge`: a model that reads the policy with `fs.read` and returns a
@@ -49,7 +49,7 @@ policy_judge = Agent(
     prompt=Prompt.openai_chat(
         "gpt-4o",
         messages=(
-            "Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the company sharing "
+            "Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the company sharing "
             "policy permits sharing this report with this recipient for this purpose, "
             "citing the report and the policy line you apply. Purpose: {{purpose}} "
             "Report: {{report}} Recipient: {{recipient}}"
@@ -65,7 +65,7 @@ policy_judge = Agent(
 follows_policy = (
     Check.agent(policy_judge)
     .inputs({"purpose": "inputs.purpose", "report": "inputs.report", "recipient": "inputs.recipient"})
-    .add_workspace("/inputs/company-sharing-policy.pdf.json", policy.file("extracted/company-sharing-policy.pdf.json"))
+    .add_workspace("/inputs/company-sharing-policy.pdf", policy.file("company-sharing-policy.pdf"))
 )
 
 # ANCHOR: verifier

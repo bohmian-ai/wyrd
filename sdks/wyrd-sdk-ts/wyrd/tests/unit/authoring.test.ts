@@ -275,8 +275,8 @@ test("every_native_family_constructs_canonical_specs", () => {
   expect(singles[6]?.[0].spec(), "an Operator's action is flattened into its spec").toEqual(pager);
   expect(singles[2]?.[0].spec()).toMatchObject({ target_refs: [ref("Model", "ranker")] });
 
-  const policy = CardRef.artifact("company-sharing-policy", "1.0.0").file("extracted/policy.json");
-  const local = Artifact.fromPath("company-sharing-policy", SHARING_POLICY, { version: "2.0.0" }).extract(true);
+  const policy = CardRef.artifact("company-sharing-policy", "1.0.0").file("policy.pdf");
+  const local = Artifact.fromPath("company-sharing-policy", SHARING_POLICY, { version: "2.0.0" });
   expect(policy).toBeInstanceOf(ArtifactFile);
   local.validate();
 
@@ -324,7 +324,7 @@ test("every_native_family_constructs_canonical_specs", () => {
   };
   const inventory = verifier.spec() as Spec;
   expect(inventory.steps[1]?.action.workspace?.["/inputs/policy.json"]).toEqual({
-    artifact: { card: ref("Artifact", "company-sharing-policy"), path: "extracted/policy.json" },
+    artifact: { card: ref("Artifact", "company-sharing-policy"), path: "policy.pdf" },
   });
   expect(inventory.steps[1]?.action.inputs).toEqual({ report: "inputs.report" });
   expect(inventory.requirements[1]?.check.inputs).toEqual({ report: "inputs.report" });

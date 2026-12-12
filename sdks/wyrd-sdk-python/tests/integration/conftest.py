@@ -314,7 +314,7 @@ READ_HANDBOOK = {
         {
             "id": "call-handbook",
             "type": "function",
-            "function": routed("fs.read", {"path": "/inputs/handbook.json", "view": "evidence"}),
+            "function": routed("fs.read", {"path": "/inputs/handbook.md", "view": "evidence"}),
         }
     ],
 }
@@ -333,7 +333,7 @@ def handbook_verdict(messages: list[dict]) -> str:
         output = json.loads(read["content"])
     except ValueError:
         return "not a verdict"
-    if read.get("tool_call_id") != "call-handbook" or output.get("path") != "/inputs/handbook.json":
+    if read.get("tool_call_id") != "call-handbook" or output.get("path") != "/inputs/handbook.md":
         return "not a verdict"
     hits = [
         (unit, found)

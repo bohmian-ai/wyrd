@@ -368,6 +368,7 @@ impl Leased {
             caller.clone(),
             limits,
             wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
         );
         let read = async {
             loop {
@@ -1489,6 +1490,7 @@ async fn publication_limits_survive_reclaim() {
         blind,
         limits,
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     )
     .with_execution(Arc::clone(&leased.run));
     evidence
@@ -1603,6 +1605,7 @@ async fn publication_mounts_preserve_status_and_lineage() {
         caller.clone(),
         limits,
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     )
     .with_execution(Arc::clone(&leased.run));
     let answer = BTreeSet::from([SlotName::new("answer").expect("slot")]);
@@ -1782,6 +1785,7 @@ async fn publication_mounts_preserve_status_and_lineage() {
         caller,
         limits,
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     );
     let unbound = workspaces
         .open(
@@ -1943,6 +1947,7 @@ fn agent_engine(
             caller.clone(),
             limits,
             wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
         )
         .with_execution(Arc::clone(run)),
     );
@@ -2282,6 +2287,7 @@ async fn agent_publications_reach_a_recovered_consumer() {
         blind.clone(),
         limits,
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     )
     .with_execution(Arc::clone(&current));
     let unread = evidence
@@ -2851,6 +2857,7 @@ async fn publications_recover_exact_descriptors_from_run_state() {
         caller,
         limits,
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     )
     .with_execution(Arc::clone(&current));
     let recovered = evidence.publications(&task);

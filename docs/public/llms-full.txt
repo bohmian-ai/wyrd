@@ -42,10 +42,10 @@ requirements:
       agent: ./policy-judge.yaml
       inputs: {purpose: inputs.purpose, report: inputs.report, recipient: inputs.recipient}
       workspace:
-        /inputs/company-sharing-policy.pdf.json:
+        /inputs/company-sharing-policy.pdf:
           artifact:
             card: {kind: Artifact, name: company-sharing-policy, version: 0.1.0}
-            path: extracted/company-sharing-policy.pdf.json
+            path: company-sharing-policy.pdf
   - id: destination-restricted
     statement: The destination restricts access to the report.
     check: {kind: assert, path: inputs.destination.restricted, operator: equals, expected: true}
@@ -474,9 +474,9 @@ class Release(BaseModel):
     recipient: Recipient
     destination: Destination
 
-# The company sharing policy, uploaded from this directory with its text
-# extracted so the judge can read it.
-policy = Artifact.from_path("company-sharing-policy", "company-sharing-policy.pdf").extract(True)
+# The company sharing policy, uploaded from this directory as is; the server
+# reads the PDF's pages for the judge.
+policy = Artifact.from_path("company-sharing-policy", "company-sharing-policy.pdf")
 
 # `policy-judge`: a model that reads the policy with `fs.read` and returns a
 # verdict on the report. Its model calls go through the `openai` gateway
@@ -486,7 +486,7 @@ policy_judge = Agent(
     prompt=Prompt.openai_chat(
         "gpt-4o",
         messages=(
-            "Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the company sharing "
+            "Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the company sharing "
             "policy permits sharing this report with this recipient for this purpose, "
             "citing the report and the policy line you apply. Purpose: {{purpose}} "
             "Report: {{report}} Recipient: {{recipient}}"
@@ -501,7 +501,7 @@ policy_judge = Agent(
 follows_policy = (
     Check.agent(policy_judge)
     .inputs({"purpose": "inputs.purpose", "report": "inputs.report", "recipient": "inputs.recipient"})
-    .add_workspace("/inputs/company-sharing-policy.pdf.json", policy.file("extracted/company-sharing-policy.pdf.json"))
+    .add_workspace("/inputs/company-sharing-policy.pdf", policy.file("company-sharing-policy.pdf"))
 )
 
 release_check = Verifier(
@@ -629,10 +629,9 @@ pub struct Release {
 /// # Errors
 /// Returns the policy judge's Prompt or route refusal.
 pub fn service() -> Result<Service, Box<dyn Error>> {
-    // The company sharing policy, uploaded from this directory with its
-    // text extracted so the judge can read it.
-    let policy = Artifact::from_path("company-sharing-policy", None, "company-sharing-policy.pdf")
-        .extract(true);
+    // The company sharing policy, uploaded from this directory as is; the
+    // server reads the PDF's pages for the judge.
+    let policy = Artifact::from_path("company-sharing-policy", None, "company-sharing-policy.pdf");
     Ok(Service::new("finance-release", None).verified_by([release_check(&policy)?]))
 }
 
@@ -648,8 +647,8 @@ fn release_check(policy: &Artifact) -> Result<Verifier, Box<dyn Error>> {
         ("recipient", "inputs.recipient"),
     ]);
     follows_policy.add_workspace(
-        "/inputs/company-sharing-policy.pdf.json",
-        policy.file("extracted/company-sharing-policy.pdf.json"),
+        "/inputs/company-sharing-policy.pdf",
+        policy.file("company-sharing-policy.pdf"),
     );
 
     Ok(Verifier::new("release-check", None)
@@ -692,7 +691,7 @@ fn policy_judge() -> Result<Agent, Box<dyn Error>> {
         "gpt-4o",
         OpenAiChatOptions {
             messages: vec![
-                "Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the company sharing \
+                "Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the company sharing \
                  policy permits sharing this report with this recipient for this purpose, \
                  citing the report and the policy line you apply. Purpose: {{purpose}} \
                  Report: {{report}} Recipient: {{recipient}}"
@@ -822,9 +821,9 @@ export const Release = z.object({
 });
 export type Release = z.infer<typeof Release>;
 
-// The company sharing policy, uploaded from this directory with its text
-// extracted so the judge can read it.
-const policy = Artifact.fromPath("company-sharing-policy", "company-sharing-policy.pdf").extract(true);
+// The company sharing policy, uploaded from this directory as is; the server
+// reads the PDF's pages for the judge.
+const policy = Artifact.fromPath("company-sharing-policy", "company-sharing-policy.pdf");
 
 // `policy-judge`: a model that reads the policy with `fs.read` and returns a
 // verdict on the report. Its model calls go through the `openai` gateway
@@ -832,7 +831,7 @@ const policy = Artifact.fromPath("company-sharing-policy", "company-sharing-poli
 const policyJudge = new Agent("policy-judge", {
   prompt: Prompt.openaiChat("gpt-4o", {
     messages:
-      "Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the company sharing " +
+      "Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the company sharing " +
       "policy permits sharing this report with this recipient for this purpose, " +
       "citing the report and the policy line you apply. Purpose: {{purpose}} " +
       "Report: {{report}} Recipient: {{recipient}}",
@@ -845,7 +844,7 @@ const policyJudge = new Agent("policy-judge", {
 
 const followsPolicy = Check.agent(policyJudge)
   .inputs({ purpose: "inputs.purpose", report: "inputs.report", recipient: "inputs.recipient" })
-  .addWorkspace("/inputs/company-sharing-policy.pdf.json", policy.file("extracted/company-sharing-policy.pdf.json"));
+  .addWorkspace("/inputs/company-sharing-policy.pdf", policy.file("company-sharing-policy.pdf"));
 
 const releaseCheck = new Verifier("release-check", {
   inputs: Release,
@@ -905,7 +904,7 @@ await state.shutdown();
 node finance_release.ts
 ```
 
-The program uploads the policy with its extracted text and declares the Service, the Verifier, and the judge Agent. Then it verifies each release with one call and prints the verdict, with the reason for each requirement that did not pass:
+The program uploads the policy PDF and declares the Service, the Verifier, and the judge Agent. Then it verifies each release with one call and prints the verdict, with the reason for each requirement that did not pass:
 
 ```text title="output"
 external audit · Synthetic customer report: quarterly total $120. → passed
@@ -922,7 +921,7 @@ The judge's wording varies. The failed releases pass both assertions and fail `f
 
 **Declare the same Cards from YAML:**
 
-In production, Cards usually live in YAML files instead of code; [Code or YAML](/wyrd/understand/how-verification-works/#code-or-yaml) explains why. These three files declare the same Service, Verifier, and judge Agent. Upload the policy with `wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0 --extract`, then pass the Service file to `WyrdState.declare` instead of the Service built in code.
+In production, Cards usually live in YAML files instead of code; [Code or YAML](/wyrd/understand/how-verification-works/#code-or-yaml) explains why. These three files declare the same Service, Verifier, and judge Agent. Upload the policy with `wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0`, then pass the Service file to `WyrdState.declare` instead of the Service built in code.
 
 **finance-release.yaml**
 
@@ -942,8 +941,8 @@ spec:
 
 ```yaml title="release-check.yaml"
 # The release-check Verifier that finance_service.py declares in code. Upload
-# the policy with its extracted text first:
-#   wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0 --extract
+# the policy first:
+#   wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0
 apiVersion: wyrd/v1
 kind: Verifier
 metadata:
@@ -965,10 +964,10 @@ spec:
         agent: ./policy-judge.yaml
         inputs: {purpose: inputs.purpose, report: inputs.report, recipient: inputs.recipient}
         workspace:
-          /inputs/company-sharing-policy.pdf.json:
+          /inputs/company-sharing-policy.pdf:
             artifact:
               card: {kind: Artifact, name: company-sharing-policy, version: 0.1.0}
-              path: extracted/company-sharing-policy.pdf.json
+              path: company-sharing-policy.pdf
     - id: destination-restricted
       statement: The destination restricts access to the report.
       check: {kind: assert, path: inputs.destination.restricted, operator: equals, expected: true}
@@ -994,7 +993,7 @@ spec:
     messages:
       - role: user
         content: >-
-          Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the
+          Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the
           company sharing policy permits sharing this report with this recipient for this
           purpose, citing the report and the policy line you apply. Purpose: {{purpose}}
           Report: {{report}} Recipient: {{recipient}}
@@ -1236,10 +1235,10 @@ requirements:
       agent: ./policy-judge.yaml
       inputs: {purpose: inputs.purpose, report: inputs.report, recipient: inputs.recipient}
       workspace:
-        /inputs/company-sharing-policy.pdf.json:
+        /inputs/company-sharing-policy.pdf:
           artifact:
             card: {kind: Artifact, name: company-sharing-policy, version: 0.1.0}
-            path: extracted/company-sharing-policy.pdf.json
+            path: company-sharing-policy.pdf
   - id: destination-restricted
     statement: The destination restricts access to the report.
     check: {kind: assert, path: inputs.destination.restricted, operator: equals, expected: true}
@@ -2241,7 +2240,7 @@ Report quality: passed
 Release controls: passed
 ```
 
-`ComparisonOperator` and `ExecutionRoute` are typed forms of the YAML values, and `AgentRunConfig`, also from `wyrd.verify`, sets an Agent's run limits through `run_config`:
+`ComparisonOperator` and `ExecutionRoute` are typed forms of the YAML values, and `AgentRunConfig`, also from `wyrd.verify`, sets an Agent's run limits through `run_config` (including active context budget defaults of `max_context_tokens: 300000`, `context_overflow: "compact"` or `"stop"`, and `compact_at_percent: 90`):
 
 ```python title="finance_service.py"
 # `policy-judge`: a model that reads the policy with `fs.read` and returns a
@@ -2252,7 +2251,7 @@ policy_judge = Agent(
     prompt=Prompt.openai_chat(
         "gpt-4o",
         messages=(
-            "Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the company sharing "
+            "Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the company sharing "
             "policy permits sharing this report with this recipient for this purpose, "
             "citing the report and the policy line you apply. Purpose: {{purpose}} "
             "Report: {{report}} Recipient: {{recipient}}"
@@ -3355,10 +3354,10 @@ Steps can also be `agent` actions, which read files with built-in tools. [Action
 Upload a file or directory once as an Artifact Card, then mount the exact files a judge needs into its workspace.
 
 ```bash
-wyrd artifact upload ./handbook --name staff-handbook --version 1.0.0 --extract
+wyrd artifact upload ./handbook --name staff-handbook --version 1.0.0
 ```
 
-The command prints the exact Active reference, UID included. Each file keeps its path relative to `./handbook`, byte for byte. Nothing is parsed unless you pass `--extract`; then each supported document `P` is also published as `extracted/P.json` before the Card is declared, and `spec.metadata.extraction` records the report.
+The command prints the exact Active reference, UID included. Each file keeps its path relative to `./handbook`, byte for byte. Nothing is parsed or added; the server reads each mounted document when a judge needs it.
 
 The version follows the ordinary rules: uploading the same bytes to a pinned version returns the same Card, changed bytes under it are refused with `WYRD_REGISTRY_409_SPEC_DRIFT`, and `--bump patch` without `--version` publishes the next version. List what a version holds from the server:
 
@@ -3370,9 +3369,9 @@ The SDKs run the same upload:
 
 | Language | Upload | Inventory |
 | --- | --- | --- |
-| Python | `Cards().upload_artifact(source, {"name": ..., "version": ...}, version_bump=None, spec=None, extract=False)` | `Cards().list_artifacts(card_ref)` |
-| Rust | `Cards::upload_artifact(source, metadata, spec, extract)` | `Cards::list_artifacts(selector)` |
-| TypeScript | `cards.uploadArtifact(source, { metadata, spec, extract })` | `cards.listArtifacts(ref)` |
+| Python | `Cards().upload_artifact(source, {"name": ..., "version": ...}, version_bump=None, spec=None)` | `Cards().list_artifacts(card_ref)` |
+| Rust | `Cards::upload_artifact(source, metadata, spec)` | `Cards::list_artifacts(selector)` |
+| TypeScript | `cards.uploadArtifact(source, { metadata, spec })` | `cards.listArtifacts(ref)` |
 
 `metadata` takes `labels` and `annotations` too, and `spec` defaults to `{artifact_kind: file}`.
 
@@ -3382,14 +3381,11 @@ A refused upload declares no Card. A `WYRD_SPEC_400_VALIDATION` refusal names it
 | --- | --- |
 | Rule `artifact_source_regular` | The source, or an entry under it, is a symbolic link or another non-regular file. Replace or remove the entry `details.source` names |
 | Rule `artifact_source_empty` | The directory holds no regular files. Upload a directory with at least one file |
-| Rule `extraction_refused` | With `--extract`, a supported document is malformed or over the extraction limits; `details.reason` says which. Fix or remove it, or upload without `--extract` |
-| Rule `extraction_output_collision` | With `--extract`, an uploaded file sits at or around `extracted/P.json`. Rename or remove the file `details.collides_with` names |
-| Rule `extraction_report` | With `--extract`, `spec` already sets `metadata.extraction`. Remove it; the upload writes the report |
 | `WYRD_LOADER_400_INVALID_ENVELOPE` | The source is missing or unreadable, or a file changed during the upload. Check the path and run the upload again |
 
 Upload is not atomic. Interrupted after it starts sending, it can leave the version declared but not yet Active; run the same upload again, which follows the version rules above.
 
-Mount the uploaded files by exact reference in an Agent's `workspace`, here the extraction of one handbook:
+Mount the uploaded files by exact reference in an Agent's `workspace`, here one handbook:
 
 **handbook-review.yaml**
 
@@ -3413,17 +3409,17 @@ spec:
         agent: ./handbook-judge.yaml
         inputs: {question: inputs.question}
         workspace:
-          /inputs/handbook.json:
+          /inputs/handbook.md:
             artifact:
               card: {kind: Artifact, name: staff-handbook, version: 1.0.0}
-              path: extracted/handbook.md.json
+              path: handbook.md
 
 ```
 
 **handbook-judge.yaml**
 
 ```yaml title="handbook-judge.yaml"
-# Reads the mounted handbook extraction and cites the line answering the question.
+# Reads the mounted handbook and cites the line answering the question.
 apiVersion: wyrd/v1
 kind: Agent
 metadata:
@@ -3438,7 +3434,7 @@ spec:
     model: gpt-4o
     messages:
       - role: user
-        content: "HANDBOOK JUDGE: read /inputs/handbook.json with fs.read and cite the line that answers: {{question}}"
+        content: "HANDBOOK JUDGE: read /inputs/handbook.md with fs.read and cite the line that answers: {{question}}"
     response_format: verdict
 
 ```
@@ -7403,8 +7399,8 @@ Because the verdict arrives before step 6, nothing has left when the application
 
 ```yaml title="release-check.yaml"
 # The release-check Verifier that finance_service.py declares in code. Upload
-# the policy with its extracted text first:
-#   wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0 --extract
+# the policy first:
+#   wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0
 apiVersion: wyrd/v1
 kind: Verifier
 metadata:
@@ -7426,10 +7422,10 @@ spec:
         agent: ./policy-judge.yaml
         inputs: {purpose: inputs.purpose, report: inputs.report, recipient: inputs.recipient}
         workspace:
-          /inputs/company-sharing-policy.pdf.json:
+          /inputs/company-sharing-policy.pdf:
             artifact:
               card: {kind: Artifact, name: company-sharing-policy, version: 0.1.0}
-              path: extracted/company-sharing-policy.pdf.json
+              path: company-sharing-policy.pdf
     - id: destination-restricted
       statement: The destination restricts access to the report.
       check: {kind: assert, path: inputs.destination.restricted, operator: equals, expected: true}
@@ -7476,11 +7472,11 @@ The Monty pool is sandboxed Python: a fresh worker per call that the server star
 
 ### Workspaces and fixed policy files
 
-An Agent that reads files works in a workspace. The Verifier maps paths under `/inputs` to evidence: an input slot such as `inputs.policy`, or files of an uploaded Artifact Card. `release-check` mounts the extracted text of `company-sharing-policy@0.1.0`. The Agent explores its files with `fs.list`, `fs.read`, and `fs.search`, and can run `code.run` over them.
+An Agent that reads files works in a workspace. The Verifier maps paths under `/inputs` to evidence: an input slot such as `inputs.policy`, or files of an uploaded Artifact Card. `release-check` mounts the policy PDF of `company-sharing-policy@0.1.0`. The Agent explores its files with `fs.list`, `fs.read`, and `fs.search`, and can run `code.run` over them.
 
 An Artifact selection is part of the Verifier version. Uploading a newer version of that Artifact does not change what the Verifier reads, and a caller cannot replace the files at run time. To judge against a new policy, declare the Verifier again with the new file, which registers a new Verifier version; the Quickstart's [policy update](/wyrd/get-started/quickstart/#5-update-the-policy) creates `release-check@0.1.1`. A selection that matches no file fails before any model call.
 
-Files are mounted unchanged and unparsed. `fs.read` and `fs.search` serve raw text, so they refuse or skip a PDF until the Agent calls `fs.extract`, which writes its extraction JSON under `/work`. `/work` is scratch for one call and is never evidence: a citation names the `/inputs` file's `attachment_<n>` slot, not a `/work` path. [Uploaded files](/wyrd/build-and-verify/verify/verifier-recipes/#uploaded-files) shows the upload and the mount.
+Files are mounted unchanged and unparsed. `fs.read` and `fs.search` serve raw text by default and refuse or skip a PDF; with `view: evidence` they read its pages, which the server extracts on first use and reuses for later reads and citation checks. `fs.extract` writes extraction JSON under `/work` when the Agent wants the whole structure. `/work` is scratch for one call and is never evidence: a citation names the `/inputs` file's `attachment_<n>` slot, not a `/work` path. [Uploaded files](/wyrd/build-and-verify/verify/verifier-recipes/#uploaded-files) shows the upload and the mount.
 
 ### Bindings
 
@@ -8379,7 +8375,7 @@ Each call is recorded in `tool_calls` in the execution's details (`Execution.det
 | An `/inputs` text, Markdown, HTML, CSV, or JSON file, or one with no declared format, from exactly one original input | Its lines, or its JSON values by `json_pointer`; a value selected from a larger input keeps its pointer in that input |
 | An `/inputs` file derived from one input at no known coordinate | The same units, each citing the whole source |
 | An `/inputs` image, archive, or other file with no located text | One whole-source unit |
-| An `/inputs` PDF, DOCX, XLSX, or PPTX | None until `fs.extract` writes an output |
+| An `/inputs` PDF, DOCX, XLSX, or PPTX from exactly one original input | Its pages, slides, or values by `json_pointer`, read on first use; no `fs.extract` is needed |
 | An unchanged `fs.extract` output of one input | The original document's pages, slides, lines, or values, cited where they sit in the original when that input is original and declared its format, otherwise citing the whole source |
 | Any other file, including scratch, a file from several inputs, and an extraction output changed after it was written | None: `fs.read` refuses it with rule `evidence_view`, and `fs.search` counts it in `unavailable` |
 
@@ -8431,7 +8427,7 @@ Fewer model turns are not guaranteed to cost fewer tokens or less time: the prog
 - The model is offered three fixed tools whatever the Agent selects: `wyrd_search_tools` finds selected tools by words, exact ID, or `source` (`wyrd` or an `Mcp` Card name), `wyrd_describe_tool` returns one tool's exact argument schema, and `wyrd_tool` invokes one with `{"tool": <ID>, "arguments": {...}}`. An Agent that selects no tools is offered none. A registered MCP tool's ID is `<Mcp Card name>.<tool>`.
 - Each of the three requests spends one call of the step's limit, success or failure; an invocation through `wyrd_tool` is not charged again. The execution records the invoked tool, never the control, and only tools the Agent selected can be found or invoked. Code in `code.run` cannot call the controls.
 - Step and check Agents follow the same rules, except that only a step Agent may declare `publish`. Each call still needs its grants.
-- In `file` view nothing is parsed: `fs.read` and `fs.search` serve raw text and refuse or skip binary files, so a document needs `fs.extract` first. `evidence` view reads `/inputs` lines and JSON values, and an extracted document's original passages.
+- In `file` view nothing is parsed: `fs.read` and `fs.search` serve raw text and refuse or skip binary files. `evidence` view reads `/inputs` lines, JSON values, and a document's original pages, slides, or values. The server extracts each document once and reuses that extraction for later reads and citation checks, including in later executions.
 
 ## Permissions
 

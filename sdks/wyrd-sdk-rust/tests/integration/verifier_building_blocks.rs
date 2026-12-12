@@ -13,7 +13,7 @@
 //! calls the Card, Bifrost, and code tools at once and then finishes. Scripted
 //! answer texts also fail the reader's provider, schema, and deadline and the
 //! code step and check; scoped and delegated principals exercise every tool
-//! grant. `handbook-desk`'s judges mount an uploaded, extracted Artifact
+//! grant. `handbook-desk`'s judges mount an uploaded Artifact
 //! and cite the line `fs.read` returned. `quote-desk`'s judge quotes a text
 //! file sent as a File and as a registered Artifact's file.
 
@@ -2903,7 +2903,7 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
         let call = tool_call(
             "call-handbook",
             "fs.read",
-            &json!({ "path": "/inputs/handbook.json", "view": "evidence" }),
+            &json!({ "path": "/inputs/handbook.md", "view": "evidence" }),
         );
         return completion(json!({ "role": "assistant", "content": null, "tool_calls": [call] }));
     };
@@ -2925,7 +2925,7 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
         output["path"].as_str(),
         &marked[..],
     ) {
-        (Some("call-handbook"), Some("/inputs/handbook.json"), [unit]) => {
+        (Some("call-handbook"), Some("/inputs/handbook.md"), [unit]) => {
             let text = unit["text"].as_str().unwrap_or_default();
             let marker = text[text.find("MARKER-").unwrap_or_default()..]
                 .trim_end_matches('.')
@@ -2942,10 +2942,10 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
     completion(json!({ "role": "assistant", "content": content }))
 }
 
-/// Python's uploaded-Artifact Service journey, from Rust: an extracted
-/// `staff-handbook` upload holds a fresh marker only in its file; both
-/// `handbook-desk` judges mount the prepared extraction, read it with
-/// `fs.read`, and pass citing the marked line on its attachment slot, with no
+/// Python's uploaded-Artifact Service journey, from Rust: a `staff-handbook`
+/// upload holds a fresh marker only in its file and gains no generated
+/// files; both `handbook-desk` judges mount the original Markdown, read it
+/// with `fs.read`, and pass citing the marked line on its attachment slot, with no
 /// tool offered beyond the three controls and the unselected file never
 /// reaching the model.
 ///
@@ -2991,19 +2991,22 @@ async fn uploaded_artifacts_are_reused_by_service_judges() {
         ..ArtifactSpec::default()
     };
     let handbook = cards
-        .upload_artifact(source.path(), metadata, spec, true)
+        .upload_artifact(source.path(), metadata, spec)
         .await
         .expect("the handbook uploads");
     let files = cards
         .list_artifacts(wyrd_ai::cards::CardSelector::exact(handbook))
         .await
         .expect("the inventory reads");
-    assert!(
-        files
-            .artifacts
-            .iter()
-            .any(|file| file.relative_path.as_str() == "extracted/handbook.md.json"),
-        "{files:?}"
+    let paths: Vec<&str> = files
+        .artifacts
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        ["handbook.md", "rota.txt"],
+        "only the originals are published"
     );
     let desk = declare(&cards, "cards/uploaded_artifacts/handbook-desk.yaml").await;
     let bundle = pull(&cards, &desk.root).await;

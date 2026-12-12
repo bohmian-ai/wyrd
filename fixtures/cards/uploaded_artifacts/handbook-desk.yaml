@@ -1,5 +1,5 @@
 # A Service judged twice against one uploaded Artifact: each Verifier's judge
-# mounts the prepared extraction of the staff handbook, reads it with fs.read,
+# mounts the staff handbook as uploaded, reads it with fs.read,
 # and cites the line it found.
 apiVersion: wyrd/v1
 kind: Service

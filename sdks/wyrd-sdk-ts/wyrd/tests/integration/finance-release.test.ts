@@ -1,6 +1,6 @@
 // The docs Quickstart's TypeScript program, `examples/finance-release`, run
 // as a reader runs it: from a directory holding only the downloaded policy PDF, against a server whose `openai`
-// gateway deployment forwards the policy judge to a local model that reads the policy extraction first.
+// gateway deployment forwards the policy judge to a local model that reads the policy PDF first.
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, mkdtempSync, readFileSync } from "node:fs";
@@ -77,7 +77,7 @@ type PolicyRequirement = {
 function policyFile(owner: object): unknown {
   const { requirements } = owner as { readonly requirements: readonly PolicyRequirement[] };
   const followsPolicy = requirements.find(({ id }) => id === "follows-policy");
-  return followsPolicy?.check.workspace["/inputs/company-sharing-policy.pdf.json"]?.artifact;
+  return followsPolicy?.check.workspace["/inputs/company-sharing-policy.pdf"]?.artifact;
 }
 
 test("runs the finance release Quickstart from a reader's directory", async ({ reader, provider }) => {
@@ -87,10 +87,8 @@ test("runs the finance release Quickstart from a reader's directory", async ({ r
   const verdicts = verdictRequests(provider);
   expect(verdicts).toHaveLength(8);
   expect(
-    verdicts.every(
-      (body) => body.includes("external-audit") && body.includes("/inputs/company-sharing-policy.pdf.json"),
-    ),
-    "each verdict follows a read of the policy extraction",
+    verdicts.every((body) => body.includes("external-audit") && body.includes("/inputs/company-sharing-policy.pdf")),
+    "each verdict follows a read of the policy PDF",
   ).toBe(true);
   expect(
     verdicts.some((body) => body.includes("marketing partnership")),

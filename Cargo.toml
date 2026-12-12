@@ -34,6 +34,7 @@ wyrd-client = { path = "crates/shared/wyrd-client", version = "0.4.2" }
 wyrd-cli = { path = "crates/wyrd/wyrd-cli", version = "0.4.2" }
 wyrd-mcp = { path = "crates/wyrd/wyrd-mcp", version = "0.4.2" }
 wyrd-loader = { path = "crates/shared/wyrd-loader", version = "0.4.2" }
+wyrd-extract = { path = "crates/wyrd/wyrd-extract" }
 skald-spec = { package = "wyrd-skald-spec", path = "crates/skald/skald-spec", version = "0.4.2" }
 skald-cache = { package = "wyrd-skald-cache", path = "crates/skald/skald-cache", version = "0.4.2" }
 skald-tool = { package = "wyrd-skald-tool", path = "crates/skald/skald-tool", version = "0.4.2" }

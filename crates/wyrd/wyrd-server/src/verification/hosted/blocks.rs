@@ -43,6 +43,7 @@ use wyrd_spec::verification::execution::{CallProvenance, Producer};
 
 use super::HostedLimits;
 use super::evidence::TenantEvidence;
+use super::index::{CitationIndex, RETAINED_MAX_BYTES};
 use super::registry::TenantRegistry;
 use super::sandbox::{CodeExecutor, Sandbox};
 use super::session::{HostedJournal, HostedSessionStore};
@@ -71,6 +72,9 @@ pub struct HostedBlocks {
     sandbox: Arc<Sandbox>,
     /// The process workspaces, charged to `resources`.
     workspaces: Arc<Workspaces>,
+    /// The process Citation Index every execution's evidence views and
+    /// citation validation share, charged to `resources`.
+    index: Arc<CitationIndex>,
     /// Model-call permits every direct and queued execution shares.
     model_calls: Arc<Semaphore>,
     /// One permit per running direct execution.
@@ -134,6 +138,10 @@ impl HostedBlocks {
         Ok(Self {
             sandbox: Arc::new(Sandbox::start(worker, limits, process).await?),
             workspaces: Arc::new(Workspaces::new(limits, process, scratch)),
+            index: Arc::new(CitationIndex::new(
+                process.memory().clone(),
+                RETAINED_MAX_BYTES,
+            )),
             model_calls: Arc::new(Semaphore::new(limits.model_calls)),
             direct_executions: Arc::new(Semaphore::new(limits.direct_executions)),
             resources: process.clone(),
@@ -163,6 +171,12 @@ impl HostedBlocks {
     #[must_use]
     pub const fn sandbox(&self) -> &Arc<Sandbox> {
         &self.sandbox
+    }
+
+    /// The process Citation Index.
+    #[must_use]
+    pub const fn index(&self) -> &Arc<CitationIndex> {
+        &self.index
     }
 
     /// The process resources the pool and workspaces charge.
@@ -219,6 +233,7 @@ impl HostedBlocks {
             caller.clone(),
             self.limits,
             self.resources.memory().clone(),
+            Arc::clone(&self.index),
         );
         let evidence = Arc::new(match &execution.execution {
             Some(state) => evidence.with_execution(Arc::clone(state)),
@@ -983,6 +998,7 @@ mod pg_tests {
                     caller.clone(),
                     limits,
                     wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+                    crate::verification::hosted::index::CitationIndex::unbounded(),
                 )));
                 runtime.block_on(engine.run(Arc::clone(&dependent), BTreeMap::new(), deadline()))
             });

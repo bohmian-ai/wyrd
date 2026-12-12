@@ -1579,18 +1579,6 @@ export class Artifact extends AuthoredCard {
   }
 
   /**
-   * Set whether supported documents are extracted beside their originals when
-   * the local source is published.
-   *
-   * @param extract - Whether to extract.
-   * @returns This Artifact.
-   */
-  extract(extract: boolean): this {
-    authoredOf(this).extract(extract);
-    return this;
-  }
-
-  /**
    * Select the fixed file or directory prefix `path` of this exact Artifact
    * version; a local Artifact is published first.
    *

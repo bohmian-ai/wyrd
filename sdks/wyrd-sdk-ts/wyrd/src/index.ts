@@ -2159,35 +2159,25 @@ export class Cards {
    * Publish one file or directory as an Artifact Card.
    *
    * A file keeps its basename; a directory keeps every regular file at its
-   * relative path. Nothing is parsed unless `extract` is set: then each
-   * supported document `P` is extracted locally and published beside its
-   * original as `extracted/P.json`, and `spec.metadata.extraction` records
-   * the extractor version, the source/output pairs, and the skipped paths.
+   * relative path, byte for byte; nothing is parsed or added.
    *
    * @param source - The regular file or directory to publish.
    * @param options - The Card `metadata` (name, version, bump), the
-   * Artifact `spec` (defaults to `{ artifact_kind: "file" }`), and `extract`.
+   * Artifact `spec` (defaults to `{ artifact_kind: "file" }`).
    * @returns The exact Active reference, carrying its `uid`.
    * @throws {@link WyrdError} for a blank kind, an invalid source, a symlink,
-   * an output path that collides with a source, a document the extractor
-   * refuses, or the registry's refusal.
+   * or the registry's refusal.
    */
   async uploadArtifact(
     source: string,
     options: {
       readonly metadata: Metadata;
       readonly spec?: ArtifactSpec;
-      readonly extract?: boolean;
     },
   ): Promise<CardRef> {
     const spec: ArtifactSpec = options.spec ?? { artifact_kind: "file" };
     return lifecycleValue<CardRef>(
-      await this.#native.uploadArtifact(
-        source,
-        JSON.stringify(options.metadata),
-        JSON.stringify(spec),
-        options.extract ?? false,
-      ),
+      await this.#native.uploadArtifact(source, JSON.stringify(options.metadata), JSON.stringify(spec)),
     );
   }
 

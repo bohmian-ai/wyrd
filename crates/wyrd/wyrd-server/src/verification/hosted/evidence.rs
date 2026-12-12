@@ -38,7 +38,7 @@ use tokio::io::AsyncWriteExt as _;
 use vala_verify::blocks::{
     ActionExecutor, ActionOutput, BlockCall, BlockError, CallValue, EngineError, EvidenceReader,
 };
-use wyrd_loader::{EXTRACT_VERSION, Extraction, Image, lines, locates, quoted, units};
+use wyrd_extract::{EXTRACT_VERSION, Extraction, Image, lines, locates, quoted, units};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, Workload};
 use wyrd_spec::auth::{CardPermissionScope, Sha256Hex};
 use wyrd_spec::card::verifier::{Action, InputSlot};
@@ -55,6 +55,7 @@ use wyrd_spec::verification::state::AcceptedPublication;
 use wyrd_storage::error::StorageError;
 use wyrd_storage::tenant_path::{self, ValidatedPath};
 
+use super::index::{CitationIndex, TenantIndex};
 use super::publications::published_object;
 use super::registry::refusal;
 use super::{HostedLimits, extract_refused};
@@ -98,6 +99,9 @@ pub struct TenantEvidence {
     execution: Option<Arc<RunState>>,
     /// The process memory ledger every read is charged to before it runs.
     memory: ByteLedger,
+    /// The process Citation Index, which workspaces and citation validation
+    /// share for every extractable document this reader verified.
+    index: Arc<CitationIndex>,
 }
 
 /// Verified evidence bytes and the process memory charge covering them.
@@ -117,6 +121,20 @@ pub struct Loaded {
 type ArtifactKey = (CardRefIdentity, Option<CardUid>);
 
 impl TenantEvidence {
+    /// The Citation Index bound to this reader's tenant and storage, driving
+    /// its storage IO on the current runtime.
+    ///
+    /// # Panics
+    /// Panics when called outside a Tokio runtime.
+    pub(super) fn index(&self) -> TenantIndex {
+        TenantIndex {
+            index: Arc::clone(&self.index),
+            storage: Arc::clone(&self.state.storage),
+            runtime: tokio::runtime::Handle::current(),
+            tenant: self.caller.data_tenant_id,
+        }
+    }
+
     /// The process memory ledger this reader charges, which inspection of
     /// the bytes it returns charges its working buffers to as well.
     pub(super) fn memory(&self) -> &ByteLedger {
@@ -124,9 +142,16 @@ impl TenantEvidence {
     }
 
     /// A reader of `caller`'s tenant evidence under `limits`, whose citable
-    /// sources are the evidence [`EvidenceReader::admit`] pins.
+    /// sources are the evidence [`EvidenceReader::admit`] pins, charging
+    /// `memory` and indexing documents through the process `index`.
     #[must_use]
-    pub fn new(state: AppState, caller: Caller, limits: HostedLimits, memory: ByteLedger) -> Self {
+    pub fn new(
+        state: AppState,
+        caller: Caller,
+        limits: HostedLimits,
+        memory: ByteLedger,
+        index: Arc<CitationIndex>,
+    ) -> Self {
         Self {
             state,
             caller,
@@ -138,6 +163,7 @@ impl TenantEvidence {
             limits,
             execution: None,
             memory,
+            index,
         }
     }
 
@@ -200,9 +226,14 @@ impl TenantEvidence {
     /// stored content type or else path extension, so a file with neither
     /// is still citable by line.
     ///
+    /// An extractable document's units come from the process Citation
+    /// Index, the same canonical output its workspace evidence view serves.
+    ///
     /// # Errors
-    /// Returns [`BlockError::Retryable`] when the evidence cannot be read
-    /// now; a terminal read or extraction failure yields `None`.
+    /// Returns [`BlockError::Retryable`] when the evidence or its index
+    /// cannot be read now and [`BlockError::Busy`] when process memory
+    /// cannot hold the index; a terminal read or extraction failure yields
+    /// `None`.
     async fn located(
         &self,
         declaration: &InputDeclaration,
@@ -249,32 +280,35 @@ impl TenantEvidence {
             return Ok(Some(vec![(Locator::Page(1), String::new())]));
         }
         let limits = self.limits.extract();
+        let index = self.index();
         let found = tokio::task::spawn_blocking(move || {
             let _charge = charge;
             if let Some(format) = format.filter(|_| raster) {
                 // Every image has its first page, even when its frames cannot be counted.
                 let pages = Image::pages(&bytes, format).unwrap_or(1).max(1);
-                return (1..=pages)
+                return Ok((1..=pages)
                     .map(|page| (Locator::Page(page), String::new()))
-                    .collect();
+                    .collect());
             }
-            let mut found = format
-                .filter(|format| format.is_extractable())
-                .and_then(|format| Extraction::new(&limits).run(&bytes, format).ok())
-                .map(|output| units(&output, &bytes))
-                .unwrap_or_default();
+            let mut found = match format.filter(|format| format.is_extractable()) {
+                Some(format) => match index.output(&bytes, format, &limits)? {
+                    Ok(indexed) => units(&indexed.output, &bytes),
+                    Err(_) => Vec::new(),
+                },
+                None => Vec::new(),
+            };
             // A text format already extracts to its lines.
             if !matches!(found.first(), Some((Locator::Lines { .. }, _)))
                 && let Ok(text) = std::str::from_utf8(&bytes)
             {
                 found.extend(lines(text));
             }
-            found
+            Ok::<_, BlockError>(found)
         })
         .await
         .map_err(|error| BlockError::Retryable {
             reason: format!("citation extraction stopped: {error}"),
-        })?;
+        })??;
         Ok((!found.is_empty()).then_some(found))
     }
 

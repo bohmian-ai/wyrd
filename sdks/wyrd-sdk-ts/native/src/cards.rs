@@ -299,7 +299,6 @@ impl NativeCards {
     /// * `source` - The regular file or directory to publish.
     /// * `metadata_json` - The serialized Card `Metadata`.
     /// * `spec_json` - The serialized `ArtifactSpec`.
-    /// * `extract` - Prepare extraction outputs before declaring.
     ///
     /// # Errors
     ///
@@ -313,7 +312,6 @@ impl NativeCards {
         source: String,
         metadata_json: String,
         spec_json: String,
-        extract: bool,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let cards = self.cards.clone();
         crate::trace::spawn(env, async move {
@@ -327,7 +325,7 @@ impl NativeCards {
             );
             let result = match parsed {
                 (Ok(metadata), Ok(spec)) => {
-                    Box::pin(cards.upload_artifact(&source, metadata, spec, extract)).await
+                    Box::pin(cards.upload_artifact(&source, metadata, spec)).await
                 }
                 (Err(error), _) | (_, Err(error)) => Err(error),
             };

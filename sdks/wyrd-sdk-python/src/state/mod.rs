@@ -2205,10 +2205,8 @@ impl PyCards {
     ///
     /// Thin projection of the shared Rust `Cards::upload_artifact`, run with
     /// the GIL released: a file keeps its basename, a directory keeps every
-    /// regular file at its relative path, and `extract=True` also publishes
-    /// `extracted/P.json` for each supported document `P` and records
-    /// `spec.metadata.extraction`. Every argument is validated before any
-    /// request is sent.
+    /// regular file at its relative path, byte for byte. Every argument is
+    /// validated before any request is sent.
     ///
     /// # Arguments
     /// * `source` - The regular file or directory to publish.
@@ -2218,7 +2216,6 @@ impl PyCards {
     ///   bump is never read from `metadata`.
     /// * `spec` - The `ArtifactSpec` mapping; defaults to
     ///   `{"artifact_kind": "file"}`.
-    /// * `extract` - Prepare extraction outputs before declaring.
     ///
     /// # Returns
     /// The exact Active `CardRef`, UID included.
@@ -2226,15 +2223,14 @@ impl PyCards {
     /// # Errors
     /// Returns `WYRD_SPEC_400_VALIDATION` naming the field for an invalid
     /// metadata, name, bump, or spec, and a Wyrd error for an invalid
-    /// source, a refused extraction, or a failed declaration.
-    #[pyo3(signature = (source, metadata, *, version_bump=None, spec=None, extract=false))]
+    /// source or a failed declaration.
+    #[pyo3(signature = (source, metadata, *, version_bump=None, spec=None))]
     fn upload_artifact(
         slf: &Bound<'_, Self>,
         source: PathBuf,
         metadata: &Bound<'_, PyAny>,
         version_bump: Option<&Bound<'_, PyAny>>,
         spec: Option<&Bound<'_, PyAny>>,
-        extract: bool,
     ) -> CardPyResult<CardRefPy> {
         let py = slf.py();
         let authored = json_value(py, "metadata", metadata)?;
@@ -2259,7 +2255,7 @@ impl PyCards {
         };
         let this = slf.borrow();
         let cards = this.cards(py)?;
-        crate::trace::block_on(py, cards.upload_artifact(&source, metadata, spec, extract))
+        crate::trace::block_on(py, cards.upload_artifact(&source, metadata, spec))
             .map(CardRefPy)
             .map_err(WyrdPyError::from)
     }

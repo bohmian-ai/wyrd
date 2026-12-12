@@ -321,13 +321,12 @@ type UploadFields = (String, Option<String>, Option<String>);
 /// preparation's refusals, a missing credential or bad endpoint, or the
 /// server's refusal.
 #[pyfunction]
-#[pyo3(signature = (source, fields, artifact_kind, extract, client))]
+#[pyo3(signature = (source, fields, artifact_kind, client))]
 fn artifact_upload(
     py: Python<'_>,
     source: PathBuf,
     fields: UploadFields,
     artifact_kind: String,
-    extract: bool,
     client: Option<&Bound<'_, PyWyrdClient>>,
 ) -> WyrdPyResult<CardRefPy> {
     let (name, version, bump) = fields;
@@ -351,7 +350,6 @@ fn artifact_upload(
             version.as_deref(),
             bump,
             &artifact_kind,
-            extract,
             client,
         ),
     )?;

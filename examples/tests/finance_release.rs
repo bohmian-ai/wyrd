@@ -2,8 +2,8 @@
 //!
 //! Each journey runs the built `finance_release` binary in a directory that
 //! holds only the downloaded policy PDF, against a real server. A local
-//! model stands in for the policy judge: it reads the policy extraction at
-//! `/inputs/company-sharing-policy.pdf.json` with `fs.read`, is inconclusive for a report naming
+//! model stands in for the policy judge: it reads the uploaded policy at
+//! `/inputs/company-sharing-policy.pdf` with `fs.read`, is inconclusive for a report naming
 //! `PROVIDER-UNCERTAIN`, fails one naming `BANK-ACCOUNT-DEMO-001`, and passes
 //! only an `external audit` purpose, or a `regulator request` when the
 //! policy it read permits regulators, citing the policy line it read.
@@ -67,7 +67,7 @@ fn judge_policy(request: &Request) -> ResponseTemplate {
                 "name": "wyrd_tool",
                 "arguments": json!({
                     "tool": "fs.read",
-                    "arguments": {"path": "/inputs/company-sharing-policy.pdf.json", "view": "evidence"},
+                    "arguments": {"path": "/inputs/company-sharing-policy.pdf", "view": "evidence"},
                 })
                 .to_string(),
             },
@@ -326,7 +326,7 @@ fn download_policy(dir: &Path, file: &str) {
 /// The policy file `check` mounts for its judge: the Artifact reference and
 /// the path inside it.
 fn mounted_policy(check: &Value) -> Value {
-    check["workspace"]["/inputs/company-sharing-policy.pdf.json"]["artifact"].clone()
+    check["workspace"]["/inputs/company-sharing-policy.pdf"]["artifact"].clone()
 }
 
 /// The policy file `release-check` `version` mounts for its judge.
@@ -341,7 +341,7 @@ async fn declared_policy(cards: &Cards, version: &str) -> Value {
 /// The program releases the external-audit report and holds the one naming
 /// a bank account and the ones shared for purposes the policy does not
 /// name, printing each failed requirement's reason; a release breaking
-/// either assertion fails on its own; the judge reads the policy extraction
+/// either assertion fails on its own; the judge reads the uploaded policy
 /// and the release's purpose through the gateway before every verdict;
 /// one Service binds one Verifier with exactly the three requirements; and
 /// an unchanged rerun prints the same exact versions.
@@ -385,8 +385,8 @@ async fn finance_release_passes_and_fails() {
     assert_eq!(verdicts.len(), 10, "one policy judgment per release");
     assert!(
         verdicts.iter().all(|body| body.contains(POLICY_LINE)
-            && body.contains("/inputs/company-sharing-policy.pdf.json")),
-        "each verdict follows a read of the policy extraction"
+            && body.contains("/inputs/company-sharing-policy.pdf")),
+        "each verdict follows a read of the uploaded policy"
     );
     assert!(
         verdicts
@@ -422,8 +422,8 @@ async fn finance_release_passes_and_fails() {
     );
     assert_eq!(
         declared_policy(&cards, "0.1.0").await["path"],
-        "extracted/company-sharing-policy.pdf.json",
-        "the judge reads the PDF's stored extraction: {verifier}"
+        "company-sharing-policy.pdf",
+        "the judge reads the uploaded PDF itself: {verifier}"
     );
     story
         .server

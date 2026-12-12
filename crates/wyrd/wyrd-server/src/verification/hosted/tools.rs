@@ -1742,7 +1742,7 @@ pub(super) fn host_stop(error: BlockError) -> ToolError {
 fn remote_output(
     result: rmcp::model::CallToolResult,
     result_max_bytes: usize,
-    limits: wyrd_loader::ExtractLimits,
+    limits: wyrd_extract::ExtractLimits,
     memory: &wyrd_runtime::resources::ByteLedger,
     delivered: &Delivered,
     mut admit: impl FnMut(String, Option<String>, Vec<u8>) -> Result<ExternalFile, ToolError>,

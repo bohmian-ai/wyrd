@@ -2209,14 +2209,6 @@ class Artifact:
         """
         ...
 
-    def extract(self, extract: bool) -> Self:
-        """Set whether publication extracts supported documents; returns this Artifact.
-
-        Args:
-            extract: Whether publication extracts supported documents.
-        """
-        ...
-
     def file(self, path: str) -> ArtifactFile:
         """Select the fixed file or directory prefix ``path`` of this Artifact.
 

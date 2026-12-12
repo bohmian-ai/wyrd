@@ -1388,7 +1388,8 @@ fn following(reference: &str) -> String {
 /// each passage with a reference that resolves to that canonical citation;
 /// a read longer than the result limit continues through `next` with every
 /// line exactly once, a search past it says so, and only the passages a
-/// result shows are issued. A document awaiting `fs.extract` is counted
+/// result shows are issued. A raw PDF cites its pages without
+/// `fs.extract`; a document that does not read as its format is counted
 /// `unavailable` by search and refused by read, which a search with no
 /// match is not.
 ///
@@ -1410,6 +1411,7 @@ fn evidence_views_cite_original_units_within_the_result_limit() {
             ),
             staged("/inputs/policy.txt", policy.into_bytes(), MediaFormat::Text),
             staged("/inputs/deck.pdf", sample("sample.pdf"), MediaFormat::Pdf),
+            staged("/inputs/broken.pdf", b"not a pdf".to_vec(), MediaFormat::Pdf),
         ],
         HostedLimits {
             tool_result_max_bytes: max,
@@ -1532,9 +1534,29 @@ fn evidence_views_cite_original_units_within_the_result_limit() {
         missed,
         json!({"matches": [], "truncated": false, "unavailable": 0})
     );
-    let skipped = workspace
+    let raw = workspace
         .search(
             &evidence_search("no such text", "/inputs/deck.pdf"),
+            &references,
+        )
+        .expect("search");
+    assert_eq!(
+        raw,
+        json!({"matches": [], "truncated": false, "unavailable": 0}),
+        "a raw PDF is searched without fs.extract"
+    );
+    let deck = workspace
+        .read_evidence("/inputs/deck.pdf", 0, &references)
+        .expect("deck read");
+    let page = &deck["units"][0];
+    assert_eq!(page["source"]["locator"], loc(Locator::Page(1)));
+    assert_eq!(
+        references.resolve(page["reference"].as_str().expect("reference")),
+        Some(cited(Locator::Page(1)))
+    );
+    let skipped = workspace
+        .search(
+            &evidence_search("no such text", "/inputs/broken.pdf"),
             &references,
         )
         .expect("search");
@@ -1543,7 +1565,7 @@ fn evidence_views_cite_original_units_within_the_result_limit() {
         json!({"matches": [], "truncated": false, "unavailable": 1})
     );
     assert_eq!(
-        refusal(workspace.read_evidence("/inputs/deck.pdf", 0, &references)),
+        refusal(workspace.read_evidence("/inputs/broken.pdf", 0, &references)),
         invalid("evidence_view")
     );
 }

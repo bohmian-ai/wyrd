@@ -406,15 +406,6 @@ export declare class NativeAuthored {
    */
   insert(field: string, key: string, value: NativeValue): void
   /**
-   * Set whether supported documents are extracted beside their originals
-   * when this local Artifact is published.
-   *
-   * # Errors
-   *
-   * Returns `InvalidArg` when this value is not an Artifact.
-   */
-  extract(extract: boolean): void
-  /**
    * Select the fixed file or directory prefix `path` of this exact
    * Artifact version; a local Artifact is published first.
    *
@@ -869,7 +860,6 @@ export declare class NativeCards {
    * * `source` - The regular file or directory to publish.
    * * `metadata_json` - The serialized Card `Metadata`.
    * * `spec_json` - The serialized `ArtifactSpec`.
-   * * `extract` - Prepare extraction outputs before declaring.
    *
    * # Errors
    *
@@ -877,7 +867,7 @@ export declare class NativeCards {
    * malformed metadata or spec (`WYRD_SPEC_400_VALIDATION`), preparation,
    * and registry failures are returned in the result.
    */
-  uploadArtifact(source: string, metadataJson: string, specJson: string, extract: boolean): Promise<NativeLifecycleResult>
+  uploadArtifact(source: string, metadataJson: string, specJson: string): Promise<NativeLifecycleResult>
   /**
    * Counts the caller's readable Card versions per kind and returns the
    * newest registrations.

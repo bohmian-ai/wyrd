@@ -232,14 +232,6 @@ impl Artifact {
         artifact
     }
 
-    /// Set whether supported documents are extracted beside their originals
-    /// when the local source is published.
-    #[must_use]
-    pub fn extract(mut self, extract: bool) -> Self {
-        self.card.extract = extract;
-        self
-    }
-
     /// Select the fixed file or directory prefix `path` of this Artifact,
     /// referenced as the Artifact itself is at any reference position: a
     /// sibling, which a local source's published reference replaces.

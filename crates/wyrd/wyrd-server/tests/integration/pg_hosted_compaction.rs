@@ -771,6 +771,7 @@ async fn build_hosted_tools(server: &WyrdTestServer, caller: Caller) -> Arc<Host
         caller.clone(),
         limits,
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     ));
     Arc::new(HostedTools::new(
         server.state().clone(),

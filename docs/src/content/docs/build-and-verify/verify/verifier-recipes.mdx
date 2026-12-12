@@ -380,10 +380,10 @@ Steps can also be `agent` actions, which read files with built-in tools. [Action
 Upload a file or directory once as an Artifact Card, then mount the exact files a judge needs into its workspace.
 
 ```bash
-wyrd artifact upload ./handbook --name staff-handbook --version 1.0.0 --extract
+wyrd artifact upload ./handbook --name staff-handbook --version 1.0.0
 ```
 
-The command prints the exact Active reference, UID included. Each file keeps its path relative to `./handbook`, byte for byte. Nothing is parsed unless you pass `--extract`; then each supported document `P` is also published as `extracted/P.json` before the Card is declared, and `spec.metadata.extraction` records the report.
+The command prints the exact Active reference, UID included. Each file keeps its path relative to `./handbook`, byte for byte. Nothing is parsed or added; the server reads each mounted document when a judge needs it.
 
 The version follows the ordinary rules: uploading the same bytes to a pinned version returns the same Card, changed bytes under it are refused with `WYRD_REGISTRY_409_SPEC_DRIFT`, and `--bump patch` without `--version` publishes the next version. List what a version holds from the server:
 
@@ -395,9 +395,9 @@ The SDKs run the same upload:
 
 | Language | Upload | Inventory |
 | --- | --- | --- |
-| Python | `Cards().upload_artifact(source, {"name": ..., "version": ...}, version_bump=None, spec=None, extract=False)` | `Cards().list_artifacts(card_ref)` |
-| Rust | `Cards::upload_artifact(source, metadata, spec, extract)` | `Cards::list_artifacts(selector)` |
-| TypeScript | `cards.uploadArtifact(source, { metadata, spec, extract })` | `cards.listArtifacts(ref)` |
+| Python | `Cards().upload_artifact(source, {"name": ..., "version": ...}, version_bump=None, spec=None)` | `Cards().list_artifacts(card_ref)` |
+| Rust | `Cards::upload_artifact(source, metadata, spec)` | `Cards::list_artifacts(selector)` |
+| TypeScript | `cards.uploadArtifact(source, { metadata, spec })` | `cards.listArtifacts(ref)` |
 
 `metadata` takes `labels` and `annotations` too, and `spec` defaults to `{artifact_kind: file}`.
 
@@ -407,14 +407,11 @@ A refused upload declares no Card. A `WYRD_SPEC_400_VALIDATION` refusal names it
 | --- | --- |
 | Rule `artifact_source_regular` | The source, or an entry under it, is a symbolic link or another non-regular file. Replace or remove the entry `details.source` names |
 | Rule `artifact_source_empty` | The directory holds no regular files. Upload a directory with at least one file |
-| Rule `extraction_refused` | With `--extract`, a supported document is malformed or over the extraction limits; `details.reason` says which. Fix or remove it, or upload without `--extract` |
-| Rule `extraction_output_collision` | With `--extract`, an uploaded file sits at or around `extracted/P.json`. Rename or remove the file `details.collides_with` names |
-| Rule `extraction_report` | With `--extract`, `spec` already sets `metadata.extraction`. Remove it; the upload writes the report |
 | `WYRD_LOADER_400_INVALID_ENVELOPE` | The source is missing or unreadable, or a file changed during the upload. Check the path and run the upload again |
 
 Upload is not atomic. Interrupted after it starts sending, it can leave the version declared but not yet Active; run the same upload again, which follows the version rules above.
 
-Mount the uploaded files by exact reference in an Agent's `workspace`, here the extraction of one handbook:
+Mount the uploaded files by exact reference in an Agent's `workspace`, here one handbook:
 
 <Tabs>
 <Tab label="handbook-review.yaml">

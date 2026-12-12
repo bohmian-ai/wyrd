@@ -516,19 +516,17 @@ spec:
 ```
 
 `wyrd artifact upload SOURCE --name N [--version V | --bump LEVEL]
-[--artifact-kind K] [--extract]`, `Cards.upload_artifact`, and TypeScript
+[--artifact-kind K]`, `Cards.upload_artifact`, and TypeScript
 `uploadArtifact` publish one regular file (at its basename) or every regular
 file of a directory (at its relative path) unchanged through the ordinary
 declaration lifecycle; symlinks, other non-regular sources, empty directories,
 and a blank `artifact_kind` are refused, and version decisions stay with the
-registry. Nothing is parsed by default. With extraction, the client runs the
-shared `wyrd-loader` extractor on each supported document `P`, publishes its
-output beside the original as `extracted/P.json`, and records
-`metadata.extraction = {version, files: [{source, output}], skipped}`; a
-caller-supplied report, an output colliding with an original, a refused
-document, or a source changing during preparation fails before anything is
-declared. `wyrd artifact files`, `list_artifacts`, and `listArtifacts` read
-the stored inventory.
+registry. Clients never parse or add files: upload publishes the originals
+only, and a source changing during the upload fails it. Document extraction
+is server-owned (`wyrd-extract`): verification reads uploaded originals
+through the Citation Index described under Agents, tools, and workspaces.
+`wyrd artifact files`, `list_artifacts`, and `listArtifacts` read the stored
+inventory.
 
 ### Experiment
 Run grouping for comparison and lineage.
@@ -2308,7 +2306,10 @@ Accepted references appear in `RequirementResult.citations`; structurally valid
 references with an invalid source or location appear separately in host-derived
 `rejected_citations`, each with its original `citation` and bounded `reason`,
 under the existing sensitive-result capture and access rules. Omit that list
-when empty. A whole-source reference needs no location extraction. Never
+when empty. A whole-source reference needs no location extraction; a
+document location and its quote are validated against the same Citation
+Index output the workspace evidence view reads, so validation never parses a
+document the index already holds. Never
 silently discard a rejected reference or downgrade its invalid locator to a
 whole-source reference. A reference establishes source/location existence, not
 semantic support for a judgment.
@@ -2922,6 +2923,7 @@ selections are part of the Verifier version, so execution input cannot
 replace them and a newer Artifact version never retargets them; overlapping
 destinations are refused at declaration, and a selection matching no file is
 refused before any model call. Only selected files are staged, unparsed;
+mounting and listing never extract a document;
 each is a citable attachment slot counted with the other inputs. `/work` is
 bounded scratch for that invocation only.
 
@@ -2962,7 +2964,7 @@ case-insensitive literal by default, with `regex`, `case_sensitive`, a `path`
 file or directory scope, and a filename `glob` (the basename, or the path
 relative to the scope when it contains `/`); an invalid pattern or scope is
 refused and a cut result says `truncated`. `fs.extract` takes one input
-`path` and a new `/work` `output_path`, writes the shared extractor's JSON
+`path` and a new `/work` `output_path`, writes the server extractor's JSON
 without overwriting, and returns `{output_path, sources, extractor_version}`.
 `fs.write` creates or replaces one UTF-8 file under `/work`, creating safe
 parents within the `/work` budget, and returns `{path, bytes}`; `/inputs`,
@@ -3006,7 +3008,11 @@ decision is audited non-blocking.
 fs.search and fs.read additionally accept `view: file | evidence`, default
 file. The file behavior above remains unchanged. Evidence view matches/reads
 canonical source-unit text with bounded results, server-issued references and
-original-source metadata. fs.list indicates view availability. fs.extract keeps
+original-source metadata. fs.list indicates view availability. A supported
+`/inputs` document (PDF, PPTX, DOCX, XLSX, CSV, JSON, Markdown, text, HTML)
+has an evidence view directly, with native Page, Slide, Lines or JsonPointer
+locators, so an Agent searches, reads and cites it on its first tool turn with
+no `fs.extract` preparation, from the model or from `code.run`. fs.extract keeps
 its locked JSON output and registers an evidence view for that output path from
 the canonical extractor units: PDF pages, PPTX slides and canonical JSON pointers
 are not physical lines of the extracted JSON. Unsupported/unavailable views and
@@ -3019,9 +3025,26 @@ lineage without exact reverse mapping permits only whole-source references;
 ordinary scratch has no original-evidence authority. A selected value's view
 cannot reveal unmounted content. Apply the same source/tool permissions, capture,
 resource and deadline budgets. Reuse the workspace, extractor and original
-location validator; no extra search-agent loop, index service, OCR, archive-member
-locator or input capability is implied. Reads/extraction stay lazy under the
-existing admitted resources; new storage waits require separate approval.
+location validator; no extra search-agent loop, search service, OCR, archive-member
+locator or input capability is implied.
+
+The process Citation Index owns document extraction for evidence views and
+citation validation. It holds the canonical `ExtractOutput`, never a flattened
+text copy, keyed by tenant, the SHA-256 the server computes over the acquired
+bytes (never a client-declared upload digest), and the extractor version.
+Lookup is per document, never per unit, match or citation: bounded process
+memory, then one internal `wyrd-storage` object, then one extraction whose
+output is written back. That storage lookup and write are the only storage
+waits evidence views add; they add no public HTTP call or SQL/Bifrost
+statement. Concurrent builds of one key coalesce. Extraction stays within
+`HostedLimits`, and retained entries are charged to process memory and evicted
+least recently used; a document too large to retain is still served within
+those limits. A memory or storage failure is a busy or retryable
+infrastructure outcome, never an invalid citation, and neither a refusal nor
+a partial build is persisted. A hit grants nothing: source, tool and
+selected-content authorization apply as on a miss, and equal bytes in another
+tenant select another entry. Index objects are internal, never Artifact files,
+inventory or an API.
 
 Inside an Agent's `code.run`, and nowhere else, Python may
 `await call_tool(name, arguments)`: `name` is a declared dotted built-in

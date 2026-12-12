@@ -538,17 +538,12 @@ class Cards:
         *,
         version_bump: VersionBump | None = None,
         spec: Mapping[str, object] | None = None,
-        extract: bool = False,
     ) -> CardRef:
         """Publish one file or directory as an Artifact Card.
 
         A file keeps its basename; a directory keeps every regular file at
-        its relative path. Nothing is parsed unless ``extract`` is set: then
-        each supported document ``P`` (PDF, DOCX, XLSX, PPTX, CSV, JSON, text,
-        Markdown, HTML) is extracted locally and published beside its
-        original as ``extracted/P.json``, and ``spec.metadata.extraction``
-        records the extractor version, the source/output pairs, and the
-        skipped paths. The source tree is never written.
+        its relative path, byte for byte. Nothing is parsed, added, or
+        written to the source tree.
 
         Example:
             ```python
@@ -556,7 +551,6 @@ class Cards:
                 "policies/",
                 {"name": "refund-policies", "version": "1.0.0"},
                 spec={"artifact_kind": "policies"},
-                extract=True,
             )
             ```
 
@@ -568,7 +562,6 @@ class Cards:
             version_bump: How the server bumps the latest version; never
                 read from ``metadata``.
             spec: The Artifact spec; defaults to ``{"artifact_kind": "file"}``.
-            extract: Prepare extraction outputs before declaring.
 
         Returns:
             The exact Active reference, UID included.
@@ -576,10 +569,8 @@ class Cards:
         Raises:
             WyrdError: ``WYRD_SPEC_400_VALIDATION`` naming the field for
                 invalid metadata, name, or spec, before anything is sent;
-                otherwise for a blank kind, an invalid source, a symlink, an
-                output path that collides with a source, an authored
-                extraction report, a document the extractor refuses, or a
-                failed declaration.
+                otherwise for a blank kind, an invalid source, a symlink, or
+                a failed declaration.
         """
         ...
 

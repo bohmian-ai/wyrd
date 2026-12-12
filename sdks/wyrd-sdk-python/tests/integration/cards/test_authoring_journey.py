@@ -2,8 +2,8 @@
 
 Service ``finance-release`` composes Agents ``report-reviewer`` and
 ``release-controls``, each verified by its own two-step Verifier
-(``report-policy``, ``release-access``); the report judge reads the extracted
-``company-sharing-policy`` Artifact. The graph is built in code and declared
+(``report-policy``, ``release-access``); the report judge reads the uploaded
+``company-sharing-policy`` Artifact's PDF. The graph is built in code and declared
 through ``Cards.declare`` or ``WyrdState.declare``, which publish a local
 Artifact first and then declare the graph. The session's local provider plays
 the policy judge (``conftest.sharing_verdict``).
@@ -73,8 +73,8 @@ STORY = FIXTURES / "cards/card_authoring"
 OMITTED = STORY / "omitted"
 """A Service graph whose files name no version."""
 POLICY = STORY / "company-sharing-policy.pdf"
-POLICY_FILE = "extracted/company-sharing-policy.pdf.json"
-"""The extracted policy file every report judge mounts."""
+POLICY_FILE = "company-sharing-policy.pdf"
+"""The uploaded policy file every report judge mounts."""
 
 RECIPIENT = {
     "type": "object",
@@ -162,7 +162,7 @@ def policy_judge(name: str, version: str) -> Agent:
                 {
                     "role": "user",
                     "content": (
-                        "POLICY JUDGE: read /inputs/policy.json with fs.read. Determine whether"
+                        "POLICY JUDGE: read /inputs/policy.pdf with fs.read. Determine whether"
                         " the proposed release satisfies the company policy. Cite original"
                         " request and policy evidence. Report: {{report}} Recipient:"
                         " {{recipient}} Purpose: {{purpose}} Destination: {{destination}}"
@@ -206,9 +206,7 @@ def report_policy(version: str, judge: Agent, policy: ArtifactFile) -> Verifier:
     call = Check.agent(judge).inputs(
         {name: f"inputs.{name}" for name in ("report", "recipient", "purpose")}
     )
-    call.bind_input("destination", "inputs.destination").add_workspace(
-        "/inputs/policy.json", policy
-    )
+    call.bind_input("destination", "inputs.destination").add_workspace("/inputs/policy.pdf", policy)
     scan = fact_step(
         "policy",
         "report_facts",
@@ -335,12 +333,12 @@ def canonical_release(
 
 
 def local_policy(version: str, source: Path = POLICY) -> Artifact:
-    """The local policy Artifact ``version``, published from ``source`` with its documents extracted."""
-    return Artifact.from_path("company-sharing-policy", version, source).extract(True)
+    """The local policy Artifact ``version``, published from ``source`` as is."""
+    return Artifact.from_path("company-sharing-policy", version, source)
 
 
 def registered_policy(version: str) -> ArtifactFile:
-    """The registered policy Artifact ``version``'s extracted file, used without uploading."""
+    """The registered policy Artifact ``version``'s policy file, used without uploading."""
     return CardRef.artifact("company-sharing-policy", version).file(POLICY_FILE)
 
 
@@ -417,7 +415,7 @@ def policy_files(cards: Cards, version: str) -> set[str]:
 
 
 def policy_published(cards: Cards, version: str) -> bool:
-    """Whether policy ``version`` is registered and holds its extracted policy file."""
+    """Whether policy ``version`` is registered and holds its policy file."""
     return POLICY_FILE in policy_files(cards, version)
 
 
@@ -434,7 +432,7 @@ def mounted_policy(cards: Cards, version: str) -> str:
     """The policy version the registered ``report-policy`` ``version`` mounts."""
     spec = cards.get(RegisteredRef("Verifier", "report-policy", version)).spec
     check = spec["steps"][0]["requirements"][1]["check"]
-    return check["workspace"]["/inputs/policy.json"]["artifact"]["card"]["version"]
+    return check["workspace"]["/inputs/policy.pdf"]["artifact"]["card"]["version"]
 
 
 def code(raised: pytest.ExceptionInfo[WyrdError]) -> str:
@@ -1044,10 +1042,10 @@ def test_local_artifacts_and_declaration_parity(
     assert CardKind.Artifact not in declared_kinds(recovered), recovered.outcomes
     assert mounted_policy(cards, "3.0.0") == "3.0.0"
 
-    unversioned = Artifact.from_path("unversioned-sharing-policy", POLICY).extract(True)
+    unversioned = Artifact.from_path("unversioned-sharing-policy", POLICY)
     cards.declare(finance_release("5.0.0", unversioned.file(POLICY_FILE), release_access("5.0.0")))
     spec = cards.get(RegisteredRef("Verifier", "report-policy", "5.0.0")).spec
-    link = spec["steps"][0]["requirements"][1]["check"]["workspace"]["/inputs/policy.json"]
+    link = spec["steps"][0]["requirements"][1]["check"]["workspace"]["/inputs/policy.pdf"]
     publication = cards.get(cards.resolve_latest(CardKind.Artifact, "unversioned-sharing-policy"))
     assert link["artifact"]["card"] == publication.card_ref.to_dict(), (
         "the omitted-version policy is linked by its published reference"
@@ -1079,7 +1077,7 @@ def test_local_artifacts_and_declaration_parity(
         )
     )
     assert CardKind.Artifact not in declared_kinds(from_directory), from_directory.outcomes
-    assert {POLICY.name, POLICY_FILE, "appendix/retention.md"} <= policy_files(cards, "6.0.0")
+    assert {POLICY_FILE, "appendix/retention.md"} == policy_files(cards, "6.0.0")
     assert mounted_policy(cards, "6.0.0") == "6.0.0"
     directory_state = WyrdState.declare(
         finance_release(
@@ -1087,7 +1085,7 @@ def test_local_artifacts_and_declaration_parity(
         )
     )
     try:
-        assert {POLICY.name, POLICY_FILE, "appendix/retention.md"} <= policy_files(cards, "7.0.0")
+        assert {POLICY_FILE, "appendix/retention.md"} == policy_files(cards, "7.0.0")
         assert mounted_policy(cards, "7.0.0") == "7.0.0"
         report, access = map(judged, verify_both(directory_state, permitted()))
         assert report.verifier.version == "7.0.0"

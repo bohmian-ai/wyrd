@@ -15,7 +15,7 @@
 // reads twenty notes from one program per Agent. Scripted answer
 // texts also fail the reader's provider, schema, and deadline and the code step
 // and check; scoped and delegated principals exercise every tool grant.
-// `handbook-desk`'s judges mount an uploaded, extracted Artifact and cite the
+// `handbook-desk`'s judges mount an uploaded Artifact's original and cite the
 // line `fs.read` returned.
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -295,7 +295,7 @@ function mlflow(request: ReceivedRequest): Reply {
 }
 
 /** The handbook judge's first turn: read its mounted handbook's evidence view. */
-const READ_HANDBOOK = [toolCall("call-handbook", "fs.read", { path: "/inputs/handbook.json", view: "evidence" })];
+const READ_HANDBOOK = [toolCall("call-handbook", "fs.read", { path: "/inputs/handbook.md", view: "evidence" })];
 
 /**
  * The handbook judge's Verdict once `body` carries its `fs.read` result: a
@@ -316,7 +316,7 @@ function handbookVerdict(body: string): string {
   const [unit] = marked;
   if (
     read?.tool_call_id !== "call-handbook" ||
-    output.path !== "/inputs/handbook.json" ||
+    output.path !== "/inputs/handbook.md" ||
     marked.length !== 1 ||
     unit === undefined
   ) {
@@ -1492,10 +1492,12 @@ test("uploaded artifacts are reused by service judges", async ({ server, provide
   const cards = await Cards.connect();
   const handbook = await cards.uploadArtifact(source, {
     metadata: { name: "staff-handbook", version: "1.0.0" },
-    extract: true,
   });
   const files = await cards.listArtifacts(handbook);
-  expect(files.artifacts.map((file) => file.relative_path)).toContain("extracted/handbook.md.json");
+  expect(
+    files.artifacts.map((file) => file.relative_path),
+    "only the originals are published",
+  ).toEqual(["handbook.md", "rota.txt"]);
   const receipt = await cards.declareFromPath(fixture("cards/uploaded_artifacts/handbook-desk.yaml"));
   const bundle = mkdtempSync(join(tmpdir(), "wyrd-ts-handbook-desk-"));
   await cards.pull(receipt.root, bundle);

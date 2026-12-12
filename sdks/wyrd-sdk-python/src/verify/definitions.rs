@@ -770,16 +770,6 @@ card_class! {
         })
     }
 
-    /// Set whether supported documents are extracted beside their originals
-    /// when the local source is published; returns this Artifact.
-    fn extract(slf: Bound<'_, Self>, extract: bool) -> Bound<'_, Self> {
-        {
-            let mut this = slf.borrow_mut();
-            this.inner = this.inner.clone().extract(extract);
-        }
-        slf
-    }
-
     /// Select the fixed file or directory prefix `path` of this exact
     /// Artifact version; a local Artifact is published first.
     fn file(&self, path: String) -> PyArtifactFile {

@@ -45,7 +45,7 @@ Each call is recorded in `tool_calls` in the execution's details (`Execution.det
 | An `/inputs` text, Markdown, HTML, CSV, or JSON file, or one with no declared format, from exactly one original input | Its lines, or its JSON values by `json_pointer`; a value selected from a larger input keeps its pointer in that input |
 | An `/inputs` file derived from one input at no known coordinate | The same units, each citing the whole source |
 | An `/inputs` image, archive, or other file with no located text | One whole-source unit |
-| An `/inputs` PDF, DOCX, XLSX, or PPTX | None until `fs.extract` writes an output |
+| An `/inputs` PDF, DOCX, XLSX, or PPTX from exactly one original input | Its pages, slides, or values by `json_pointer`, read on first use; no `fs.extract` is needed |
 | An unchanged `fs.extract` output of one input | The original document's pages, slides, lines, or values, cited where they sit in the original when that input is original and declared its format, otherwise citing the whole source |
 | Any other file, including scratch, a file from several inputs, and an extraction output changed after it was written | None: `fs.read` refuses it with rule `evidence_view`, and `fs.search` counts it in `unavailable` |
 
@@ -79,7 +79,7 @@ Fewer model turns are not guaranteed to cost fewer tokens or less time: the prog
 - The model is offered three fixed tools whatever the Agent selects: `wyrd_search_tools` finds selected tools by words, exact ID, or `source` (`wyrd` or an `Mcp` Card name), `wyrd_describe_tool` returns one tool's exact argument schema, and `wyrd_tool` invokes one with `{"tool": <ID>, "arguments": {...}}`. An Agent that selects no tools is offered none. A registered MCP tool's ID is `<Mcp Card name>.<tool>`.
 - Each of the three requests spends one call of the step's limit, success or failure; an invocation through `wyrd_tool` is not charged again. The execution records the invoked tool, never the control, and only tools the Agent selected can be found or invoked. Code in `code.run` cannot call the controls.
 - Step and check Agents follow the same rules, except that only a step Agent may declare `publish`. Each call still needs its grants.
-- In `file` view nothing is parsed: `fs.read` and `fs.search` serve raw text and refuse or skip binary files, so a document needs `fs.extract` first. `evidence` view reads `/inputs` lines and JSON values, and an extracted document's original passages.
+- In `file` view nothing is parsed: `fs.read` and `fs.search` serve raw text and refuse or skip binary files. `evidence` view reads `/inputs` lines, JSON values, and a document's original pages, slides, or values. The server extracts each document once and reuses that extraction for later reads and citation checks, including in later executions.
 
 ## Permissions
 

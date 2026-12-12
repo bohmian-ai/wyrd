@@ -14,7 +14,7 @@ use calamine::{Data, Reader as _, Xlsx};
 use wyrd_spec::MediaFormat;
 use wyrd_spec::verification::execution::Locator;
 
-use crate::{ExtractError, ExtractLimits, zip_guard};
+use crate::extract::{ExtractError, ExtractLimits, zip_guard};
 
 /// Decoded 8-bit pixels: RGB, or RGBA when the source has alpha.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -825,9 +825,9 @@ mod tests {
             vec![(4, lines(5), vec!["0.77".to_owned(), "3".to_owned()])]
         );
         assert_eq!(rest.next_row, None);
-        let located = crate::lines(std::str::from_utf8(table).expect("utf-8"));
+        let located = crate::extract::lines(std::str::from_utf8(table).expect("utf-8"));
         for (_, locator, _) in first.rows.iter().chain(&rest.rows) {
-            assert!(crate::locates(&located, locator), "{locator:?}");
+            assert!(crate::extract::locates(&located, locator), "{locator:?}");
         }
         assert!(TableSlice::csv(table, Some(&["missing".to_owned()]), 2, 1).is_err());
         assert!(TableSlice::csv(b"", None, 2, 1).is_err());
@@ -1024,7 +1024,7 @@ mod tests {
         .expect("fixture");
         let limits = ExtractLimits::default();
         let sheet = TableSlice::xlsx(&book, &limits, Some("Refunds"), None, 2, 2).expect("reads");
-        let output = crate::Extraction::new(&limits)
+        let output = crate::extract::Extraction::new(&limits)
             .run(&book, MediaFormat::Xlsx)
             .expect("extracts");
         let wyrd_spec::card::verifier::extract::ExtractOutput::Xlsx { sheets } = &output else {
@@ -1035,7 +1035,10 @@ mod tests {
             .position(|sheet| sheet.name == "Refunds")
             .expect("the sheet extracts");
         let located = Locator::JsonPointer(format!("/sheets/{index}"));
-        assert!(crate::locates(&crate::units(&output, &book), &located));
+        assert!(crate::extract::locates(
+            &crate::extract::units(&output, &book),
+            &located
+        ));
         assert_eq!(sheet.columns, ["Days", "B", "C", "D"]);
         assert_eq!(
             sheet.rows,

@@ -1,6 +1,6 @@
-//! Server-hosted Verifier block capabilities: format extraction, bounded
-//! per-call workspaces, citation validation, the Python sandbox, and the
-//! built-in Agent tools.
+//! Server-hosted Verifier block capabilities: format extraction, the shared
+//! Citation Index, bounded per-call workspaces, citation validation, the
+//! Python sandbox, and the built-in Agent tools.
 //!
 //! These are the concrete implementations behind the
 //! [`vala_verify::blocks`] executor seams. They hold no request state of their
@@ -11,6 +11,7 @@ use std::time::Duration;
 
 pub mod blocks;
 pub mod evidence;
+pub mod index;
 pub(crate) mod inspection;
 pub mod publications;
 pub mod registry;
@@ -54,7 +55,9 @@ pub(crate) fn hold_all(
 }
 
 /// An extractor refusal as the terminal block error it always is.
-pub(crate) fn extract_refused(error: wyrd_loader::ExtractError) -> vala_verify::blocks::BlockError {
+pub(crate) fn extract_refused(
+    error: wyrd_extract::ExtractError,
+) -> vala_verify::blocks::BlockError {
     vala_verify::blocks::BlockError::Terminal { reason: error.0 }
 }
 
@@ -116,10 +119,10 @@ pub struct HostedLimits {
 }
 
 impl HostedLimits {
-    /// The archive and extraction limits shared with client-side extraction.
+    /// The archive and extraction limits every hosted extraction enforces.
     #[must_use]
-    pub const fn extract(&self) -> wyrd_loader::ExtractLimits {
-        wyrd_loader::ExtractLimits {
+    pub const fn extract(&self) -> wyrd_extract::ExtractLimits {
+        wyrd_extract::ExtractLimits {
             archive_max_bytes: self.archive_max_bytes,
             archive_max_entries: self.archive_max_entries,
             archive_max_ratio: self.archive_max_ratio,

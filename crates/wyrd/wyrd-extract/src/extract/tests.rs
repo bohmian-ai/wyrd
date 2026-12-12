@@ -533,3 +533,97 @@ fn quoted_counts_exact_occurrences_at_the_location() {
     assert_eq!(quoted(&repeats, Some(&accent), "éé"), 2, "character starts");
     assert_eq!(quoted(&repeats, Some(&accent), "e"), 0, "no normalization");
 }
+
+/// Every supported format's output survives the Citation Index's persisted
+/// JSON form exactly, and the reloaded output locates and quotes the same
+/// original coordinates: PDF pages, PPTX slides, DOCX paragraph and table
+/// pointers, XLSX sheet and cell pointers, JSON scalar and container
+/// pointers, and inclusive text line ranges.
+///
+/// # Panics
+/// Panics when a reloaded output or one of its units differs.
+#[test]
+fn outputs_round_trip_through_their_persisted_form() {
+    let text = b"first line\nsecond line\n";
+    let json = br#"{"plan":{"tiers":[{"days":30}]},"active":true}"#;
+    let cases: [(Vec<u8>, MediaFormat, Locator, &str); 9] = [
+        (
+            pdf(&["Refunds within 30 days", "Page two"]),
+            MediaFormat::Pdf,
+            Locator::Page(2),
+            "two",
+        ),
+        (pptx(), MediaFormat::Pptx, Locator::Slide(1), "Say 30 days"),
+        (
+            docx(),
+            MediaFormat::Docx,
+            Locator::JsonPointer("/blocks/1/rows/1/1".to_owned()),
+            "EU",
+        ),
+        (
+            xlsx(),
+            MediaFormat::Xlsx,
+            Locator::JsonPointer("/sheets/0/cells/1/value".to_owned()),
+            "30",
+        ),
+        (
+            json.to_vec(),
+            MediaFormat::Json,
+            Locator::JsonPointer("/plan/tiers/0/days".to_owned()),
+            "30",
+        ),
+        (
+            b"a,b\n1,\"x,y\"\n".to_vec(),
+            MediaFormat::Csv,
+            Locator::Lines { start: 2, end: 2 },
+            "x,y",
+        ),
+        (
+            text.to_vec(),
+            MediaFormat::Text,
+            Locator::Lines { start: 1, end: 2 },
+            "second",
+        ),
+        (
+            b"# Title\nbody".to_vec(),
+            MediaFormat::Markdown,
+            Locator::Lines { start: 1, end: 1 },
+            "Title",
+        ),
+        (
+            b"<p>x</p>".to_vec(),
+            MediaFormat::Html,
+            Locator::Lines { start: 1, end: 1 },
+            "<p>x</p>",
+        ),
+    ];
+    for (bytes, format, locator, quote) in cases {
+        let output = extract(&bytes, format).expect("extracts");
+        let stored = serde_json::to_vec(&output).expect("serializes");
+        let reloaded: ExtractOutput = serde_json::from_slice(&stored).expect("reloads");
+        assert_eq!(reloaded, output, "{format}");
+        let located = units(&reloaded, &bytes);
+        assert_eq!(located, units(&output, &bytes), "{format}");
+        assert!(locates(&located, &locator), "{format}: {locator:?}");
+        assert_eq!(
+            quoted(&located, Some(&locator), quote),
+            1,
+            "{format}: {quote}"
+        );
+    }
+    let json_units = units(&extract(json, MediaFormat::Json).expect("json"), json);
+    for container in ["", "/plan", "/plan/tiers", "/plan/tiers/0"] {
+        assert!(
+            locates(&json_units, &Locator::JsonPointer(container.to_owned())),
+            "{container:?}"
+        );
+    }
+    let docx_units = units(&extract(&docx(), MediaFormat::Docx).expect("docx"), b"");
+    assert!(locates(
+        &docx_units,
+        &Locator::JsonPointer("/blocks/0/text".to_owned())
+    ));
+    assert!(!locates(&docx_units, &Locator::Lines { start: 1, end: 1 }));
+    let text_units = units(&extract(text, MediaFormat::Text).expect("text"), text);
+    assert!(!locates(&text_units, &Locator::Lines { start: 2, end: 3 }));
+}

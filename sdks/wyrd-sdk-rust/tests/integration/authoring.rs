@@ -1,13 +1,13 @@
 //! The `card_authoring` story, authored in Rust: Service `finance-release`
 //! composes Agents `report-reviewer` and `release-controls`, each verified by
 //! its own two-step Verifier (`report-policy`, `release-access`), and the
-//! report judge reads the extracted `company-sharing-policy` Artifact. The
+//! report judge reads the uploaded `company-sharing-policy` PDF. The
 //! graph is built in code through `wyrd_ai::verify` and declared through
 //! `Cards::declare` or `WyrdState::declare_with`, which publish a local
 //! Artifact first and then declare the graph.
 //!
 //! The local upstream stands in for the model provider: the policy judge
-//! reads `/inputs/policy.json` with `fs.read`, then passes citing the report
+//! reads `/inputs/policy.pdf` with `fs.read`, then passes citing the report
 //! text and the policy line it read, fails a report naming
 //! `BANK-ACCOUNT-DEMO-001`, and returns an inconclusive verdict for a report
 //! naming `PROVIDER-UNCERTAIN`.
@@ -37,8 +37,8 @@ use crate::local_development::configure_gateway;
 use crate::support::{Deployment, declare, fixture};
 use crate::verifier_building_blocks::{completion, requirement, tool_call};
 
-/// The extracted policy file every report judge mounts.
-const POLICY_FILE: &str = "extracted/company-sharing-policy.pdf.json";
+/// The uploaded policy file every report judge mounts.
+const POLICY_FILE: &str = "company-sharing-policy.pdf";
 
 /// The story's checked-in file at `relative`.
 fn story(relative: &str) -> PathBuf {
@@ -62,7 +62,7 @@ fn judge_policy(request: &wiremock::Request) -> ResponseTemplate {
         let call = tool_call(
             "call-policy",
             "fs.read",
-            &json!({ "path": "/inputs/policy.json", "view": "evidence" }),
+            &json!({ "path": "/inputs/policy.pdf", "view": "evidence" }),
         );
         return completion(json!({ "role": "assistant", "content": null, "tool_calls": [call] }));
     };
@@ -182,7 +182,7 @@ fn policy_judge(name: &str, version: &str) -> Agent {
             "model": "gpt-4o",
             "messages": [{
                 "role": "user",
-                "content": "POLICY JUDGE: read /inputs/policy.json with fs.read. Determine whether the proposed release satisfies the company policy. Cite original request and policy evidence. Report: {{report}} Recipient: {{recipient}} Purpose: {{purpose}} Destination: {{destination}}",
+                "content": "POLICY JUDGE: read /inputs/policy.pdf with fs.read. Determine whether the proposed release satisfies the company policy. Cite original request and policy evidence. Report: {{report}} Recipient: {{recipient}} Purpose: {{purpose}} Destination: {{destination}}",
             }],
             "response_format": "verdict",
         }))
@@ -260,7 +260,7 @@ fn report_policy(version: &str, judge: &Agent, policy: ArtifactFile) -> Verifier
     let mut call = Check::agent(judge.clone())
         .inputs(["report", "recipient", "purpose"].map(|name| (name, format!("inputs.{name}"))));
     call.bind_input("destination", "inputs.destination")
-        .add_workspace("/inputs/policy.json", policy);
+        .add_workspace("/inputs/policy.pdf", policy);
     let mut scan = fact_step(
         "policy",
         "report_facts",
@@ -375,13 +375,12 @@ fn finance_release(version: &str, policy: ArtifactFile, access: Verifier) -> Ser
         ])
 }
 
-/// The local policy Artifact `version`, published from `source` with its
-/// documents extracted.
+/// The local policy Artifact `version`, published from `source` as is.
 fn local_policy(version: &str, source: &Path) -> Artifact {
-    Artifact::from_path("company-sharing-policy", version, source).extract(true)
+    Artifact::from_path("company-sharing-policy", version, source)
 }
 
-/// The registered policy Artifact `version`'s extracted file, used without
+/// The registered policy Artifact `version`'s policy file, used without
 /// uploading.
 fn registered_policy(version: &str) -> ArtifactFile {
     CardRef::artifact("company-sharing-policy", version).file(POLICY_FILE)
@@ -764,7 +763,7 @@ fn declared_kinds(receipt: &wyrd_ai::cards::DeclarationReceipt) -> Vec<CardKind>
 }
 
 /// Whether Artifact `version` of the policy is registered and holds its
-/// extracted policy file.
+/// policy file.
 ///
 /// # Panics
 /// Panics when `version` is not an exact version, as `card_ref` does,
@@ -799,7 +798,7 @@ async fn mounted_policy(cards: &Cards, version: &str) -> Value {
         .await
         .expect("report-policy reads");
     let spec = serde_json::to_value(&card.spec).expect("spec serializes");
-    spec["steps"][0]["requirements"][1]["check"]["workspace"]["/inputs/policy.json"]["artifact"]
+    spec["steps"][0]["requirements"][1]["check"]["workspace"]["/inputs/policy.pdf"]["artifact"]
         ["card"]["version"]
         .clone()
 }
@@ -832,7 +831,6 @@ async fn local_artifacts_reuse_and_keep_versions() {
         panic!("one local Artifact publishes first: {declaration:#?}");
     };
     assert_eq!(published.source, source);
-    assert!(published.extract);
     assert_eq!(
         published.metadata.name.as_str(),
         local.card_ref().expect("a versioned Artifact").name()
@@ -1099,12 +1097,7 @@ async fn declarations_match_files_and_keep_refusals() {
     let authored = baseline(local.file(POLICY_FILE));
     let parts = published_artifact(&authored);
     let published = cards
-        .upload_artifact(
-            &parts.source,
-            parts.metadata.clone(),
-            parts.spec.clone(),
-            parts.extract,
-        )
+        .upload_artifact(&parts.source, parts.metadata.clone(), parts.spec.clone())
         .await
         .expect("the policy file publishes");
     let files = declare(&cards, "cards/card_authoring/finance-release.yaml").await;
@@ -1133,12 +1126,7 @@ async fn declarations_match_files_and_keep_refusals() {
     assert_eq!(resolved(&reused), resolved(&files));
     assert_eq!(
         cards
-            .upload_artifact(
-                &parts.source,
-                parts.metadata.clone(),
-                parts.spec.clone(),
-                parts.extract
-            )
+            .upload_artifact(&parts.source, parts.metadata.clone(), parts.spec.clone())
             .await
             .expect("the unchanged policy republishes"),
         published,
@@ -1524,7 +1512,7 @@ fn public_paths_author_every_native_family() {
         .artifacts
         .try_into()
         .expect("the root is its own publication");
-    assert_eq!((local.source, local.extract), (source, true));
+    assert_eq!(local.source, source);
     assert!(matches!(
         wyrd_ai::cards::Declarable::from(&artifact),
         wyrd_ai::cards::Declarable::Card(_)
@@ -1560,12 +1548,12 @@ fn public_paths_author_every_native_family() {
     let mut call: Action = Action::agent(CardRef::agent("judge", "1.0.0"));
     call.bind_input("report", "inputs.report")
         .add_workspace("/inputs/report.json", "inputs.report")
-        .add_workspace("/inputs/policy.json", registered_policy("1.0.0"));
+        .add_workspace("/inputs/policy.pdf", registered_policy("1.0.0"));
     let mut check_call: Check = Check::agent(CardRef::agent("judge", "1.0.0"));
     check_call
         .bind_input("report", "inputs.report")
         .add_workspace("/inputs/report.json", "inputs.report")
-        .add_workspace("/inputs/policy.json", registered_policy("1.0.0"));
+        .add_workspace("/inputs/policy.pdf", registered_policy("1.0.0"));
     verifier = verifier.steps([
         Step::new("extract", Action::extract("inputs.document")),
         Step::new("judge", call).when(
@@ -1593,7 +1581,7 @@ fn public_paths_author_every_native_family() {
     let mut canonical_requirements = vec![
         json!({"id": "judged", "statement": "Judged", "check": {"kind": "agent", "agent": {"kind": "Agent", "name": "judge", "version": "1.0.0"},
             "inputs": {"report": "inputs.report"},
-            "workspace": {"/inputs/report.json": "inputs.report", "/inputs/policy.json": {"artifact": {"card": {"kind": "Artifact", "name": "company-sharing-policy", "version": "1.0.0"}, "path": POLICY_FILE}}}}}),
+            "workspace": {"/inputs/report.json": "inputs.report", "/inputs/policy.pdf": {"artifact": {"card": {"kind": "Artifact", "name": "company-sharing-policy", "version": "1.0.0"}, "path": POLICY_FILE}}}}}),
         json!({"id": "coded", "statement": "Coded", "check": {"kind": "code", "source": {"inline": "def f():\n    return {}\n"}, "entrypoint": "f"}}),
         json!({"id": "formatted", "statement": "Formatted", "check": {"kind": "code", "source": {"inline": "def f():\n    return {}\n"}, "entrypoint": "f", "response_format": "verdict"}}),
     ];
@@ -1643,7 +1631,7 @@ fn public_paths_author_every_native_family() {
                 {"id": "judge", "when": {"path": "steps.extract.status", "operator": "equals", "expected": "succeeded"},
                  "action": {"kind": "agent", "agent": {"kind": "Agent", "name": "judge", "version": "1.0.0"},
                     "inputs": {"report": "inputs.report"},
-                    "workspace": {"/inputs/report.json": "inputs.report", "/inputs/policy.json": {"artifact": {"card": {"kind": "Artifact", "name": "company-sharing-policy", "version": "1.0.0"}, "path": POLICY_FILE}}}}},
+                    "workspace": {"/inputs/report.json": "inputs.report", "/inputs/policy.pdf": {"artifact": {"card": {"kind": "Artifact", "name": "company-sharing-policy", "version": "1.0.0"}, "path": POLICY_FILE}}}}},
                 {"id": "summarize", "action": {"kind": "code", "runtime": "python", "source": {"artifact": {"card": {"kind": "Artifact", "name": "company-sharing-policy", "version": "1.0.0"}, "path": POLICY_FILE}}, "entrypoint": "summarize"}},
             ],
             "requirements": canonical_requirements,
@@ -1801,10 +1789,10 @@ fn public_paths_author_every_native_family() {
     let mounted = local_policy("1.0.0", &story("company-sharing-policy.pdf"));
     let mut call =
         Action::agent(policy_judge("judge", "1.0.0")).inputs([("report", "inputs.report")]);
-    call.add_workspace("/inputs/policy.json", mounted.file(POLICY_FILE));
+    call.add_workspace("/inputs/policy.pdf", mounted.file(POLICY_FILE));
     let mut check =
         Check::agent(policy_judge("judge", "1.0.0")).inputs([("report", "inputs.report")]);
-    check.add_workspace("/inputs/policy.json", mounted.file(POLICY_FILE));
+    check.add_workspace("/inputs/policy.pdf", mounted.file(POLICY_FILE));
     let composed = Verifier::new("composed", "1.0.0")
         .inputs([
             ("report", InputSlot::json(json!({"type": "object"}))),

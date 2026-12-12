@@ -1461,23 +1461,6 @@ impl NativeAuthored {
         self.inner.insert(&field, key, value.clone())
     }
 
-    /// Set whether supported documents are extracted beside their originals
-    /// when this local Artifact is published.
-    ///
-    /// # Errors
-    ///
-    /// Returns `InvalidArg` when this value is not an Artifact.
-    #[napi]
-    pub fn extract(&mut self, extract: bool) -> Result<()> {
-        match &mut self.inner {
-            Authored::Artifact(artifact) => {
-                *artifact = artifact.clone().extract(extract);
-                Ok(())
-            }
-            other => Err(invalid(format!("a {} has no extract", other.name()))),
-        }
-    }
-
     /// Select the fixed file or directory prefix `path` of this exact
     /// Artifact version; a local Artifact is published first.
     ///

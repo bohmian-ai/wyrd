@@ -13,27 +13,17 @@ path = "src/lib.rs"
 
 [dependencies]
 base64 = { workspace = true }
-calamine = { workspace = true }
-csv = { workspace = true }
-gif = { workspace = true }
-hayro = { workspace = true }
-jpeg-decoder = { workspace = true }
-lopdf = { workspace = true }
-png = { workspace = true }
-quick-xml = { workspace = true }
 schemars = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
-tempfile = { workspace = true }
 thiserror = { workspace = true }
-tiff = { workspace = true }
 wyrd-config = { workspace = true }
 wyrd-spec = { workspace = true }
-zip = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 workspace-hack.workspace = true
 wyrd-semver = { path = "../wyrd-semver" }
 

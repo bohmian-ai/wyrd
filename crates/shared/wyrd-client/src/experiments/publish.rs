@@ -370,7 +370,7 @@ impl ExperimentRun {
         let (card, objects) = self
             .cards()
             .await?
-            .upload_artifact_with_objects(source, metadata, spec, false)
+            .upload_artifact_with_objects(source, metadata, spec)
             .await?;
         let (storage_path, card_inventory) = if let Some((rel, stored)) = objects.into_iter().next()
         {
@@ -440,7 +440,7 @@ impl ExperimentRun {
         let (card, objects) = self
             .cards()
             .await?
-            .upload_artifact_with_objects(source, metadata, spec, false)
+            .upload_artifact_with_objects(source, metadata, spec)
             .await?;
         let artifacts: Vec<RecordArtifact> = if objects.is_empty() {
             self.resolve_card_storage_paths(&card, path).await?

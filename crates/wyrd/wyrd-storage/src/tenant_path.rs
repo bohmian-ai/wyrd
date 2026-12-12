@@ -194,6 +194,45 @@ pub fn code_review(
     })
 }
 
+/// The tenant-qualified internal object holding the server Citation Index
+/// of document bytes `sha256` under extractor `version`.
+///
+/// Indexes live at `<tenant>/citation-index/<version>/<sha256>.json`,
+/// outside any Card and the object inventory, like [`code_review`]: they
+/// are a parse cache, never an uploaded Artifact file. `sha256` is the digest
+/// the server computed over the bytes it read, and `version` is a
+/// server-owned extractor identity, so equal bytes of two tenants or two
+/// extractor versions never share an object.
+///
+/// # Errors
+/// Returns [`TenantPathError::ForbiddenSegment`] or
+/// [`TenantPathError::ShapeMismatch`] for a `version` that is not a valid
+/// relative path of ASCII letters, digits, `.`, `_`, `-` and `/`.
+pub fn citation_index(
+    data_tenant_id: DataTenantId,
+    sha256: &wyrd_spec::auth::Sha256Hex,
+    version: &str,
+) -> Result<ValidatedPath, TenantPathError> {
+    for segment in version.split('/') {
+        if matches!(segment, "" | "." | "..") {
+            return Err(TenantPathError::ForbiddenSegment(segment.to_owned()));
+        }
+        if !segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(TenantPathError::ShapeMismatch(version.to_owned()));
+        }
+    }
+    let relative_path = format!("citation-index/{version}/{sha256}.json");
+    Ok(ValidatedPath {
+        full: format!("{data_tenant_id}/{relative_path}"),
+        data_tenant_id,
+        card_uid: String::new(),
+        relative_path,
+    })
+}
+
 /// Validate a stored verification File object path.
 ///
 /// Accepts exactly `<tenant>/evidence/sha256/<digest>/<upload_id>` for
@@ -321,6 +360,42 @@ mod tests {
         assert!(path.card_uid.is_empty());
         for refused in ["", "a//b", "a/../b", "./a", "a/b c", "a\\b", "a/%2e"] {
             assert!(super::code_review(tenant, refused).is_err(), "{refused:?}");
+        }
+    }
+
+    /// A Citation Index path is keyed by tenant, digest and extractor
+    /// version, so none of them can be shared, and an invalid version is
+    /// refused.
+    ///
+    /// # Panics
+    /// Panics when two keys share a path or a refused version builds.
+    #[test]
+    fn citation_index_paths_separate_tenant_digest_and_version() {
+        let tenant = DataTenantId::new_v7();
+        let digest = wyrd_spec::auth::Sha256Hex::digest(b"policy");
+        let path = super::citation_index(tenant, &digest, "wyrd-extract/1").expect("valid");
+        assert_eq!(
+            path.full,
+            format!("{tenant}/citation-index/wyrd-extract/1/{digest}.json")
+        );
+        assert!(path.card_uid.is_empty());
+        let other = [
+            super::citation_index(DataTenantId::new_v7(), &digest, "wyrd-extract/1"),
+            super::citation_index(
+                tenant,
+                &wyrd_spec::auth::Sha256Hex::digest(b"x"),
+                "wyrd-extract/1",
+            ),
+            super::citation_index(tenant, &digest, "wyrd-extract/2"),
+        ];
+        for other in other {
+            assert_ne!(other.expect("valid").full, path.full);
+        }
+        for refused in ["", "a//b", "../a", "a b"] {
+            assert!(
+                super::citation_index(tenant, &digest, refused).is_err(),
+                "{refused:?}"
+            );
         }
     }
 

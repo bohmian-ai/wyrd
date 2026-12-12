@@ -46,6 +46,7 @@ fn workspace_cleans_up_on_drop() {
             test_caller([]),
             limits,
             process.memory().clone(),
+            crate::verification::hosted::index::CitationIndex::unbounded(),
         );
         let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
         let files = BTreeMap::from([(
@@ -116,7 +117,13 @@ fn cancelled_open_returns_its_charges() {
     let process = process(1 << 30, 1 << 30);
     let root = tempfile::tempdir().expect("scratch root");
     let state = wyrd_runtime::runtime().block_on(test_state());
-    let evidence = TenantEvidence::new(state, test_caller([]), limits, process.memory().clone());
+    let evidence = TenantEvidence::new(
+        state,
+        test_caller([]),
+        limits,
+        process.memory().clone(),
+        crate::verification::hosted::index::CitationIndex::unbounded(),
+    );
     let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
     let files = large_input();
 
@@ -182,6 +189,7 @@ fn workspace_inputs_beyond_process_memory_are_busy() {
             test_caller([]),
             limits,
             process.memory().clone(),
+            crate::verification::hosted::index::CitationIndex::unbounded(),
         );
         let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
 
@@ -215,6 +223,7 @@ fn workspace_inputs_beyond_process_scratch_are_busy() {
             test_caller([]),
             limits,
             process.memory().clone(),
+            crate::verification::hosted::index::CitationIndex::unbounded(),
         );
         let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
 
@@ -272,6 +281,7 @@ fn workspace_open_is_profiled_as_its_own_spans() {
                 test_caller([]),
                 limits,
                 process.memory().clone(),
+                crate::verification::hosted::index::CitationIndex::unbounded(),
             );
             let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
             workspaces

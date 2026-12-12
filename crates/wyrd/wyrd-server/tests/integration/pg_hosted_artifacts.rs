@@ -230,6 +230,7 @@ impl Registered {
             user(tenant, permissions),
             limits,
             wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
         )
     }
 
@@ -326,6 +327,7 @@ async fn native_media_holds_raw_and_encoded_bytes_only_while_they_live() {
             ),
             HostedLimits::default(),
             memory.clone(),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
         );
         evidence
             .admit(&BTreeMap::new(), &pinned)
@@ -609,6 +611,7 @@ async fn evidence_reads_charge_process_memory_before_reading() {
             ),
             HostedLimits::default(),
             memory.clone(),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
         )
     };
     let size = NOTES.len() as u64;
@@ -670,6 +673,7 @@ async fn workspaces_stream_evidence_to_disk() {
         },
         HostedLimits::default(),
         process.memory().clone(),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     );
     let root = tempfile::tempdir().expect("scratch root");
     let workspaces = Workspaces::new(HostedLimits::default(), &process, root.path().to_owned());
@@ -788,6 +792,7 @@ async fn evidence_metadata_is_resolved_once() {
         caller,
         HostedLimits::default(),
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     );
     let before = server
         .bifrost_read_decision_count()
@@ -1103,6 +1108,7 @@ async fn recovered_authority_bounds_every_agent_tool() {
         caller.clone(),
         limits,
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     ));
     let pinned = Arc::new(BTreeMap::from([(notes(), declaration.clone())]));
     evidence
@@ -1702,6 +1708,7 @@ async fn artifacts_open_refused_capacity_sends_no_image() {
             user(tenant, permissions.clone()),
             limits,
             memory.clone(),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
         ));
         let model = Scripted::new([
             answer(None, &[("artifacts.open", open.clone())]),

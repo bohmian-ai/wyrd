@@ -19666,6 +19666,10 @@ pub(crate) mod tests {
         tbl.ingest_partition(&chunks, &mut tbl_res, 0, None)
             .expect("ingest multi-dict partition");
 
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("cnt", DataType::Int64, false),
+        ]));
         for (limit, key_desc) in [
             (10_usize, false),
             (10_usize, true),
@@ -19675,20 +19679,48 @@ pub(crate) mod tests {
             dict_a_entry.reset_resolve_block_calls();
             dict_b_entry.reset_resolve_block_calls();
             let mut resolve_ctx = build_session.create_execution_ctx();
-            let (winners, winners_res) = tbl
-                .resolve_exact_top_k_with_ctx(
-                    &chunks,
-                    &regs,
-                    DictTopKSpec {
-                        limit,
-                        count_agg_idx: 0,
-                        key_tie_break: Some((key_desc, false)),
+            let top_k_spec = DictTopKSpec {
+                limit,
+                count_agg_idx: 0,
+                key_tie_break: Some((key_desc, false)),
+            };
+            let (cands, cands_res) = tbl
+                .extract_top_k_candidates_with_ctx(
+                    crate::oracle::fused::dictionary::countwalk::CompactCandidateExtractCtx {
+                        part_chunks: &chunks,
+                        workers: &regs,
+                        spec: top_k_spec,
+                        global_floor: None,
+                        cancel: None,
+                        pool: &topk_pool_dyn,
+                        exec_ctx: Some(&mut resolve_ctx),
+                        render_metrics: None,
                     },
-                    None,
-                    &topk_pool_dyn,
-                    Some(&mut resolve_ctx),
                 )
-                .expect("resolve exact top-k ties");
+                .expect("extract exact top-k candidates");
+            let mut out_res = TrackedReservation::new("fc_restart_topk_out", &topk_pool_dyn);
+            let batch =
+                crate::oracle::fused::dictionary::countwalk::reduce_and_emit_compact_top_k_candidates(
+                    cands,
+                    cands_res,
+                    crate::oracle::fused::dictionary::countwalk::CompactLateReduceCtx {
+                        workers: &regs,
+                        opts: &crate::oracle::fused::dictionary::countwalk::CompactEmitOpts {
+                            total_null_count: 0,
+                            has_null_group: false,
+                            aggs: &aggs,
+                            top_k: top_k_spec,
+                            output_schema: &out_schema,
+                            key_output_type: &DataType::Utf8,
+                        },
+                        exec_ctx: Some(&mut resolve_ctx),
+                        cancel: None,
+                        pool: &topk_pool_dyn,
+                        render_metrics: None,
+                    },
+                    &mut out_res,
+                )
+                .expect("reduce exact top-k ties");
 
             let mut expected: Vec<(Vec<u8>, u64)> = expected_counts
                 .iter()
@@ -19705,9 +19737,23 @@ pub(crate) mod tests {
             });
             expected.truncate(limit);
 
-            let mut actual: Vec<(Vec<u8>, u64)> = winners
-                .iter()
-                .map(|w| (w.key_bytes.clone(), w.count))
+            let key_col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+            let cnt_col = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            let mut actual: Vec<(Vec<u8>, u64)> = (0..batch.num_rows())
+                .map(|i| {
+                    (
+                        key_col.value(i).as_bytes().to_vec(),
+                        u64::try_from(cnt_col.value(i)).expect("non-negative count"),
+                    )
+                })
                 .collect();
             actual.sort_by(|a, b| {
                 b.1.cmp(&a.1).then_with(|| {
@@ -19730,8 +19776,8 @@ pub(crate) mod tests {
                 dict_b_entry.max_decoded_compressed_views_per_call() <= FRONT_CODE_BLOCK_SIZE,
                 "dict_b top-K resolution must decode <= {FRONT_CODE_BLOCK_SIZE} views per call"
             );
-            drop(winners);
-            drop(winners_res);
+            drop(batch);
+            drop(out_res);
         }
         drop(tbl);
         drop(tbl_res);

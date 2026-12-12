@@ -3946,7 +3946,7 @@ mod tests {
         use super::super::key_layout::{CompactFixed64StrKey, FixedPlusStrOutputSlot, KeyLayout};
         use super::super::memory::{IngestReservationPool, TrackedReservation};
         use super::super::merge::{
-            MergeContext, MergeTable, execute_merge_partitions_reusing_flat_slab,
+            MergeContext, MergeTable, execute_merge_partition_with_max_groups,
         };
         use super::super::partitions::PartitionInput;
         use super::super::top_k::BorrowedSortVal;
@@ -4213,87 +4213,60 @@ mod tests {
             );
             drop(merge_table);
 
-            // Also exercise ONE retained FlatSlabScratch<CompactFixed64StrKey> reused
-            // across all 32 partitions on the compact 24-byte count-only merge path
-            // (direct_threshold = 0 forces 1-pass FlatSlabScratch for <= 24 B keys).
-            // Ordering largest-scattered-partition first warms `flat_slab.keys` once
-            // so all 31 subsequent partitions reuse the exact same buffer pointer with
-            // 0 slab reallocations.
+            // Also exercise the single bounded source-run fold merge engine across
+            // all 32 partitions on the compact 32-byte count-only path with tight
+            // `max_groups = 128` to exercise 8-way subdivision and verify exact row
+            // conservation plus zero residual memory reservations.
             let KeyLayout::FixedPlusStr(fps_schema) = &layout else {
                 unreachable!("verified FixedPlusStr above")
             };
-            let mut part_inputs: Vec<PartitionInput<CompactFixed64StrKey>> = (0
-                ..super::super::partitions::NUM_PARTITIONS)
-                .map(|p| PartitionInput::<CompactFixed64StrKey> {
+            let mut merged_total_rows = 0u64;
+            for p in 0..super::super::partitions::NUM_PARTITIONS {
+                let inp = PartitionInput::<CompactFixed64StrKey> {
                     flushed: std::mem::take(&mut finished_main.flushed[p]),
                     scattered: std::mem::take(&mut finished_main.scattered[p]),
                     ..Default::default()
-                })
-                .collect();
-            part_inputs.sort_by_key(|inp| {
-                std::cmp::Reverse(inp.scattered.iter().map(|sp| sp.keys.len()).sum::<usize>())
-            });
-            let super::super::merge::FlatSlabReuseResult {
-                batches,
-                keys_snapshots: slab_snapshots,
-            } = execute_merge_partitions_reusing_flat_slab(
-                part_inputs,
-                &merge_ctx,
-                &mut tracked,
-                (0, super::super::merge::MERGE_LEAF_128_THRESHOLD, usize::MAX),
-                &|k_opt, ci| {
-                    let k = k_opt.expect("non-null");
-                    match fps_schema.output_order[ci] {
-                        FixedPlusStrOutputSlot::Fixed(fi) => fps_schema
-                            .fixed_schema
-                            .borrowed_sort_val(u128::from(k.fixed), fi),
-                        FixedPlusStrOutputSlot::Str => BorrowedSortVal::German(k.str),
+                };
+                let batches = execute_merge_partition_with_max_groups(
+                    inp,
+                    &merge_ctx,
+                    &mut tracked,
+                    128,
+                    &|k_opt, ci| {
+                        let k = k_opt.expect("non-null");
+                        match fps_schema.output_order[ci] {
+                            FixedPlusStrOutputSlot::Fixed(fi) => fps_schema
+                                .fixed_schema
+                                .borrowed_sort_val(u128::from(k.fixed), fi),
+                            FixedPlusStrOutputSlot::Str => BorrowedSortVal::German(k.str),
+                        }
+                    },
+                    &|ks| {
+                        let fk: Vec<u128> = ks
+                            .iter()
+                            .map(|k| u128::from(k.expect("non-null").fixed))
+                            .collect();
+                        let sk: Vec<GermanStr> =
+                            ks.iter().map(|k| k.expect("non-null").str).collect();
+                        fps_schema.decode_keys(&fk, &sk, &store)
+                    },
+                )
+                .expect("bounded source-run fold compact 32B multi-partition merge");
+                for batch in &batches {
+                    let counts = batch
+                        .column(2)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("count col");
+                    for i in 0..counts.len() {
+                        merged_total_rows +=
+                            u64::try_from(counts.value(i)).expect("non-negative count");
                     }
-                },
-                &|ks| {
-                    let fk: Vec<u128> = ks
-                        .iter()
-                        .map(|k| u128::from(k.expect("non-null").fixed))
-                        .collect();
-                    let sk: Vec<GermanStr> = ks.iter().map(|k| k.expect("non-null").str).collect();
-                    fps_schema.decode_keys(&fk, &sk, &store)
-                },
-            )
-            .expect("FlatSlabScratch compact 24B multi-partition merge");
-            assert_eq!(
-                slab_snapshots.len(),
-                super::super::partitions::NUM_PARTITIONS
-            );
-            let (first_ptr, first_cap) = slab_snapshots[0];
-            assert!(
-                first_cap > 0,
-                "FlatSlabScratch<CompactFixed64StrKey> must allocate slab for scattered partition"
-            );
-            for (idx, &(ptr, cap)) in slab_snapshots.iter().enumerate().skip(1) {
-                assert_eq!(
-                    ptr, first_ptr,
-                    "FlatSlabScratch<CompactFixed64StrKey> must reuse the same keys buffer pointer on partition {idx}"
-                );
-                assert_eq!(
-                    cap, first_cap,
-                    "FlatSlabScratch<CompactFixed64StrKey> must not reallocate keys slab on partition {idx}"
-                );
-            }
-            let mut flat_slab_total_rows = 0u64;
-            for batch in &batches {
-                let counts = batch
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("count col");
-                for i in 0..counts.len() {
-                    flat_slab_total_rows +=
-                        u64::try_from(counts.value(i)).expect("non-negative count");
                 }
             }
             assert_eq!(
-                flat_slab_total_rows, expected_main_rows,
-                "FlatSlabScratch compact 24B merge must conserve exact main row count"
+                merged_total_rows, expected_main_rows,
+                "bounded source-run fold compact 32B merge must conserve exact main row count"
             );
             drop(tracked);
             drop(finished_main);
@@ -4302,7 +4275,7 @@ mod tests {
             assert_eq!(
                 pool.reserved(),
                 0,
-                "pool.reserved() must return to 0 after compact count-only ingest & FlatSlabScratch merge"
+                "pool.reserved() must return to 0 after compact count-only ingest & source-run fold merge"
             );
         }
 

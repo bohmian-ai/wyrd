@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::oracle::memory::{RegionDepot, oracle_region_depot, vec_growth_bytes_for};
+use crate::oracle::memory::{RegionDepot, oracle_region_depot};
 
 use super::agg_state::{AccSlot, ScatterSpec, TypedScatterCol};
 use super::german_str::{HashedGermanStr, SharedBorrowedDicts};
@@ -54,6 +54,72 @@ impl RadixSplitSpec {
         debug_assert!(self.num_buckets.is_power_of_two());
         let mask = (self.num_buckets - 1) as u64;
         usize::try_from((hash >> self.shift) & mask).expect("bucket index fits in usize")
+    }
+}
+
+/// Hash-prefix split filter selecting a disjoint subset of records directly
+/// from source partition runs without allocating or scattering destination key
+/// slabs.
+///
+/// Starts at `bits == 0` (matching every record in the partition) and refines
+/// 8-way (`+3` hash bits per level) whenever the bounded owner merge table
+/// reaches its group capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SubSplitFilter {
+    /// Right-shift past the ingest partition routing bits.
+    pub(crate) base_shift: u32,
+    /// Number of active sub-split bits (`0` at root matches all keys).
+    pub(crate) bits: u32,
+    /// Active bitmask `(1u64 << bits) - 1` (`0` when `bits == 0`).
+    pub(crate) mask: u64,
+    /// Target bit pattern `(hash >> base_shift) & mask == target`.
+    pub(crate) target: u64,
+}
+
+impl SubSplitFilter {
+    /// Constructs the root filter matching all keys in a partition.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn root(base_shift: u32) -> Self {
+        Self {
+            base_shift,
+            bits: 0,
+            mask: 0,
+            target: 0,
+        }
+    }
+
+    /// Returns `true` when `hash` belongs to this split slice.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn matches(self, hash: u64) -> bool {
+        self.mask == 0 || ((hash >> self.base_shift) & self.mask) == self.target
+    }
+
+    /// Returns `true` when at least 3 unconsumed hash bits remain for 8-way
+    /// subdivision on bounded merge-table overflow.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn can_refine(self) -> bool {
+        self.base_shift + self.bits + 3 <= 64
+    }
+
+    /// Returns child sub-split `sub ∈ 0..8` adding 3 finer hash bits.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn refine_child(self, sub: u64) -> Self {
+        let next_bits = self.bits + 3;
+        let next_mask = if next_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << next_bits) - 1
+        };
+        Self {
+            base_shift: self.base_shift,
+            bits: next_bits,
+            mask: next_mask,
+            target: self.target | ((sub & 7) << self.bits),
+        }
     }
 }
 
@@ -155,13 +221,6 @@ pub(crate) struct FlushedPart<K: GroupKey> {
 }
 
 impl<K: GroupKey> FlushedPart<K> {
-    /// Clears buffered keys and accumulators while retaining vector capacities.
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.keys.clear();
-        self.accs.clear();
-    }
-
     /// Estimates heap bytes retained by this flushed chunk.
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.keys.capacity() * size_of::<K>() + self.accs.capacity() * size_of::<AccSlot>()
@@ -175,43 +234,6 @@ impl<K: GroupKey> Drop for FlushedPart<K> {
         let depot = oracle_region_depot();
         depot.put_vec(std::mem::take(&mut self.keys));
         depot.put_vec(std::mem::take(&mut self.accs));
-    }
-}
-
-/// Estimates additional heap bytes needed by [`reserve_empty_vec_pooled`] to
-/// grow `vec` to at least `min_elems` elements, accounting for
-/// [`RegionDepot`] size-class rounding at or above `4 KiB` so callers can
-/// pre-admit the full post-checkout capacity with zero gap.
-#[inline]
-#[must_use]
-pub(crate) fn pooled_empty_vec_growth_bytes<T>(vec: &Vec<T>, min_elems: usize) -> usize {
-    if vec.capacity() >= min_elems {
-        return 0;
-    }
-    if vec.is_empty() {
-        let target_bytes = RegionDepot::pooled_vec_capacity_bytes::<T>(min_elems);
-        let cur_bytes = vec.capacity().saturating_mul(size_of::<T>());
-        target_bytes.saturating_sub(cur_bytes)
-    } else {
-        vec_growth_bytes_for(vec, min_elems)
-    }
-}
-
-/// Ensures `vec` has capacity for at least `min_elems` elements, leasing from
-/// [`oracle_region_depot`] when `vec` is empty (returning any smaller previous
-/// backing allocation before checkout so old and new buffers never overlap).
-#[inline]
-pub(crate) fn reserve_empty_vec_pooled<T: Send + 'static>(vec: &mut Vec<T>, min_elems: usize) {
-    if vec.capacity() >= min_elems {
-        return;
-    }
-    if vec.is_empty() {
-        let depot = oracle_region_depot();
-        let old = std::mem::take(vec);
-        depot.put_vec(old);
-        *vec = depot.take_vec(min_elems);
-    } else {
-        vec.reserve(min_elems);
     }
 }
 
@@ -288,17 +310,6 @@ impl<K: GroupKey> PartitionScatter<K> {
         }
     }
 
-    /// Clears buffered keys, run lengths, and columns while retaining capacities
-    /// for cross-partition reuse during merge.
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.keys.clear();
-        self.run_lens.clear();
-        for c in &mut self.cols {
-            c.clear();
-        }
-    }
-
     /// Estimates heap bytes retained by this scatter buffer.
     pub(crate) fn allocated_bytes(&self) -> usize {
         let col_bytes: usize = self.cols.iter().map(TypedScatterCol::allocated_bytes).sum();
@@ -350,32 +361,26 @@ impl<K: GroupKey> Default for PartitionInput<K> {
     }
 }
 
-/// Snapshot of resettable per-phase merge/scatter work counters covering
+/// Snapshot of resettable per-phase merge work counters covering
 /// worker threads without per-row atomic contention.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MergeScatterMetricsSnapshot {
-    /// Total string bytes rehashed during merge scatter or merge-table probing/rehashing.
+    /// Total string bytes rehashed during merge-table probing/rehashing.
     pub(crate) merge_string_bytes_hashed: u64,
-    /// Total logical source-hash scratch bytes staged during Pass 1 of flat-slab scatter.
-    pub(crate) source_hash_scratch_bytes: u64,
     /// Total calls to [`super::german_str::StrStore::eq`].
     pub(crate) str_store_eq_calls: u64,
     /// Total bytes copied into [`super::german_str::StrArena`].
     pub(crate) string_arena_bytes_copied: u64,
-    /// Total input records visited during Pass 1 (histogram) of flat-slab scatter.
-    pub(crate) scatter_histogram_record_visits: u64,
-    /// Total input records visited during Pass 2 (copy/SWWC) of flat-slab scatter.
-    pub(crate) scatter_copy_record_visits: u64,
-    /// Total output records emitted into destination flat-slab / flushed buckets.
-    pub(crate) scatter_output_records: u64,
-    /// Total logical destination key + carried side-hash bytes written during flat-slab scatter.
-    pub(crate) destination_key_and_hash_bytes: u64,
+    /// Total completed direct source-run fold passes without destination slabs.
+    pub(crate) direct_source_fold_passes: u64,
+    /// Total 8-way split subdivisions triggered during direct source-run folding.
+    pub(crate) direct_source_fold_subdivisions: u64,
 }
 
-/// Process-wide resettable atomic counters for merge/scatter phase telemetry.
+/// Process-wide resettable atomic counters for merge phase telemetry.
 struct MergeScatterCounters {
-    /// String bytes rehashed during merge scatter or merge-table probing/rehashing.
+    /// String bytes rehashed during merge-table probing/rehashing.
     #[cfg(test)]
     merge_string_bytes_hashed: AtomicU64,
     /// Calls to [`super::german_str::StrStore::eq`].
@@ -384,20 +389,14 @@ struct MergeScatterCounters {
     /// Bytes copied into [`super::german_str::StrArena`].
     #[cfg(test)]
     string_arena_bytes_copied: AtomicU64,
-    /// Logical source-hash scratch bytes staged during Pass 1 of flat-slab scatter.
-    source_hash_scratch_bytes: AtomicU64,
-    /// Input records visited during Pass 1 (histogram) of flat-slab scatter.
-    scatter_histogram_record_visits: AtomicU64,
-    /// Input records visited during Pass 2 (copy/SWWC) of flat-slab scatter.
-    scatter_copy_record_visits: AtomicU64,
-    /// Output records emitted into destination flat-slab / flushed buckets.
-    scatter_output_records: AtomicU64,
-    /// Logical destination key + carried side-hash bytes written during flat-slab scatter.
-    destination_key_and_hash_bytes: AtomicU64,
+    /// Completed direct source-run fold passes without destination slabs.
+    direct_source_fold_passes: AtomicU64,
+    /// 8-way split subdivisions triggered during direct source-run folding.
+    direct_source_fold_subdivisions: AtomicU64,
 }
 
 impl MergeScatterCounters {
-    /// Creates zero-initialized atomic merge/scatter counters.
+    /// Creates zero-initialized atomic merge counters.
     const fn new() -> Self {
         Self {
             #[cfg(test)]
@@ -406,19 +405,16 @@ impl MergeScatterCounters {
             str_store_eq_calls: AtomicU64::new(0),
             #[cfg(test)]
             string_arena_bytes_copied: AtomicU64::new(0),
-            source_hash_scratch_bytes: AtomicU64::new(0),
-            scatter_histogram_record_visits: AtomicU64::new(0),
-            scatter_copy_record_visits: AtomicU64::new(0),
-            scatter_output_records: AtomicU64::new(0),
-            destination_key_and_hash_bytes: AtomicU64::new(0),
+            direct_source_fold_passes: AtomicU64::new(0),
+            direct_source_fold_subdivisions: AtomicU64::new(0),
         }
     }
 }
 
-/// Shared atomic merge/scatter counters updated once per pass/chunk.
+/// Shared atomic merge counters updated once per pass/chunk.
 static MERGE_SCATTER_COUNTERS: MergeScatterCounters = MergeScatterCounters::new();
 
-/// Resets all merge/scatter phase counters to zero.
+/// Resets all merge phase counters to zero.
 #[cfg(test)]
 pub(crate) fn reset_merge_scatter_metrics() {
     MERGE_SCATTER_COUNTERS
@@ -431,23 +427,14 @@ pub(crate) fn reset_merge_scatter_metrics() {
         .string_arena_bytes_copied
         .store(0, Ordering::Relaxed);
     MERGE_SCATTER_COUNTERS
-        .source_hash_scratch_bytes
+        .direct_source_fold_passes
         .store(0, Ordering::Relaxed);
     MERGE_SCATTER_COUNTERS
-        .scatter_histogram_record_visits
-        .store(0, Ordering::Relaxed);
-    MERGE_SCATTER_COUNTERS
-        .scatter_copy_record_visits
-        .store(0, Ordering::Relaxed);
-    MERGE_SCATTER_COUNTERS
-        .scatter_output_records
-        .store(0, Ordering::Relaxed);
-    MERGE_SCATTER_COUNTERS
-        .destination_key_and_hash_bytes
+        .direct_source_fold_subdivisions
         .store(0, Ordering::Relaxed);
 }
 
-/// Returns a point-in-time snapshot of all merge/scatter phase counters.
+/// Returns a point-in-time snapshot of all merge phase counters.
 #[cfg(test)]
 #[must_use]
 pub(crate) fn merge_scatter_metrics_snapshot() -> MergeScatterMetricsSnapshot {
@@ -455,27 +442,33 @@ pub(crate) fn merge_scatter_metrics_snapshot() -> MergeScatterMetricsSnapshot {
         merge_string_bytes_hashed: MERGE_SCATTER_COUNTERS
             .merge_string_bytes_hashed
             .load(Ordering::Relaxed),
-        source_hash_scratch_bytes: MERGE_SCATTER_COUNTERS
-            .source_hash_scratch_bytes
-            .load(Ordering::Relaxed),
         str_store_eq_calls: MERGE_SCATTER_COUNTERS
             .str_store_eq_calls
             .load(Ordering::Relaxed),
         string_arena_bytes_copied: MERGE_SCATTER_COUNTERS
             .string_arena_bytes_copied
             .load(Ordering::Relaxed),
-        scatter_histogram_record_visits: MERGE_SCATTER_COUNTERS
-            .scatter_histogram_record_visits
+        direct_source_fold_passes: MERGE_SCATTER_COUNTERS
+            .direct_source_fold_passes
             .load(Ordering::Relaxed),
-        scatter_copy_record_visits: MERGE_SCATTER_COUNTERS
-            .scatter_copy_record_visits
+        direct_source_fold_subdivisions: MERGE_SCATTER_COUNTERS
+            .direct_source_fold_subdivisions
             .load(Ordering::Relaxed),
-        scatter_output_records: MERGE_SCATTER_COUNTERS
-            .scatter_output_records
-            .load(Ordering::Relaxed),
-        destination_key_and_hash_bytes: MERGE_SCATTER_COUNTERS
-            .destination_key_and_hash_bytes
-            .load(Ordering::Relaxed),
+    }
+}
+
+/// Records one direct source-run fold pass or 8-way overflow subdivision
+/// without per-row atomic traffic.
+#[inline]
+pub(crate) fn record_direct_source_fold_pass(subdivided: bool) {
+    if subdivided {
+        MERGE_SCATTER_COUNTERS
+            .direct_source_fold_subdivisions
+            .fetch_add(1, Ordering::Relaxed);
+    } else {
+        MERGE_SCATTER_COUNTERS
+            .direct_source_fold_passes
+            .fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -507,42 +500,6 @@ pub(crate) fn record_string_arena_bytes_copied(bytes: usize) {
         MERGE_SCATTER_COUNTERS
             .string_arena_bytes_copied
             .fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-}
-
-/// Records one flat-slab scatter pass's batch telemetry without per-row atomic traffic.
-#[inline]
-pub(crate) fn record_flat_slab_scatter_pass(
-    source_hash_scratch_bytes: usize,
-    histogram_visits: usize,
-    copy_visits: usize,
-    output_records: usize,
-    destination_key_and_hash_bytes: usize,
-) {
-    if source_hash_scratch_bytes > 0 {
-        MERGE_SCATTER_COUNTERS
-            .source_hash_scratch_bytes
-            .fetch_add(source_hash_scratch_bytes as u64, Ordering::Relaxed);
-    }
-    if histogram_visits > 0 {
-        MERGE_SCATTER_COUNTERS
-            .scatter_histogram_record_visits
-            .fetch_add(histogram_visits as u64, Ordering::Relaxed);
-    }
-    if copy_visits > 0 {
-        MERGE_SCATTER_COUNTERS
-            .scatter_copy_record_visits
-            .fetch_add(copy_visits as u64, Ordering::Relaxed);
-    }
-    if output_records > 0 {
-        MERGE_SCATTER_COUNTERS
-            .scatter_output_records
-            .fetch_add(output_records as u64, Ordering::Relaxed);
-    }
-    if destination_key_and_hash_bytes > 0 {
-        MERGE_SCATTER_COUNTERS
-            .destination_key_and_hash_bytes
-            .fetch_add(destination_key_and_hash_bytes as u64, Ordering::Relaxed);
     }
 }
 

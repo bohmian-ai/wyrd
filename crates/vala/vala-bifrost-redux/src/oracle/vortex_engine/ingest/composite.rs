@@ -2055,9 +2055,18 @@ mod tests {
             "admitted fixed-layout merge must perform 0 generic raw aggregate-column replay rows"
         );
 
-        let unpacked = table
-            .word_layout
-            .unpack_all(&table.acc_words, table.keys.len(), &aggs);
+        let mut unpacked = Vec::with_capacity(table.keys.len() * aggs.len());
+        let mut row_scratch = Vec::with_capacity(aggs.len());
+        let stride = table.word_layout.stride;
+        for gi in 0..table.keys.len() {
+            let gw = if stride > 0 {
+                &table.acc_words[gi * stride..(gi + 1) * stride]
+            } else {
+                &[]
+            };
+            table.word_layout.unpack_group(gw, &aggs, &mut row_scratch);
+            unpacked.extend_from_slice(&row_scratch);
+        }
         let mut got_count = vec![0u64; CANON_SLOTS];
         let mut got_sum = vec![0i64; CANON_SLOTS];
         for (si, key) in table.keys.iter().enumerate() {

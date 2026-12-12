@@ -1,147 +1,69 @@
 //! Retained merge hash table, unified prefetch-ring probe/insert, and reusable
 //! per-worker merge scratch buffers.
 
+#[cfg(test)]
 use std::sync::Arc;
 
-use arrow::array::ArrayRef;
+#[cfg(test)]
 use arrow::datatypes::DataType;
-use arrow::record_batch::RecordBatch;
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::Result as DataFusionResult;
-use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
+use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+#[cfg(test)]
+use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
+#[cfg(test)]
 use num_traits::ToPrimitive as _;
 
 use crate::oracle::memory::{
-    estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak, oracle_region_depot,
-    vec_growth_bytes_for,
+    estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak, vec_growth_bytes_for,
 };
 
-use super::super::agg_state::{
-    AccSlot, AccWordLayout, AggKind, InlineFastPlan, InlinePayloadSpec, ScatterSpec,
-    TypedScatterCol,
-};
+use super::super::agg_state::{AccSlot, AccWordLayout, AggKind};
+#[cfg(test)]
+use super::super::agg_state::{InlineFastPlan, InlinePayloadSpec, TypedScatterCol};
 use super::super::german_str::{StrStore, table_hash};
-use super::super::having::matches_all_having;
 use super::super::key_layout::GroupKey;
 use super::super::memory::TrackedReservation;
-use super::super::output::build_output_batches;
+#[cfg(test)]
 use super::super::partitions::{FlushedPart, PartitionScatter};
-use super::super::top_k::{BorrowedSortVal, StreamingTopK};
+#[cfg(test)]
 use super::MergeContext;
-use super::radix::{ScatteredSlice, estimate_sb_bytes};
+#[cfg(test)]
+use super::radix::ScatteredSlice;
 
 /// Software prefetch lookahead distance for merge hash probes.
+#[cfg(test)]
 const PREFETCH_DIST: usize = 8;
 
-/// Reusable scratch vectors owned by one output-partition worker and shared
-/// across all radix partitions it processes to avoid repeated allocator churn.
-pub(crate) struct MergeScratch<K: GroupKey> {
-    /// Sub-bucket index buffer for columnar scatter (`0..num_buckets`).
-    pub(crate) sb_indices: Vec<u8>,
+/// Reusable row-unpacking scratch owned by one output-partition worker and
+/// shared across all radix partitions it processes to avoid repeated allocator
+/// churn.
+pub(crate) struct MergeScratch {
     /// Single-row unpacked [`AccSlot`] scratch for `HAVING` / [`StreamingTopK`].
     pub(crate) row_scratch: Vec<AccSlot>,
-    /// Reusable 1-pass radix sub-bucket flushed buffers (`clear()`ed per partition).
-    pub(crate) sb_flushed: Vec<FlushedPart<K>>,
-    /// Reusable 1-pass radix sub-bucket flushed key hashes aligned with [`Self::sb_flushed`].
-    pub(crate) sb_flushed_hashes: Vec<Vec<u64>>,
-    /// Reusable 1-pass radix sub-bucket scatter buffers (`clear()`ed per partition).
-    pub(crate) sb_scattered: Vec<PartitionScatter<K>>,
-    /// Reusable 1-pass radix sub-bucket scatter key hashes aligned with [`Self::sb_scattered`].
-    pub(crate) sb_scattered_hashes: Vec<Vec<u64>>,
 }
 
-impl<K: GroupKey> MergeScratch<K> {
-    /// Creates empty reusable merge scratch buffers.
+impl MergeScratch {
+    /// Creates reusable per-worker merge scratch sized for `num_aggs` slots.
     pub(crate) fn new(num_aggs: usize) -> Self {
         Self {
-            sb_indices: Vec::new(),
             row_scratch: Vec::with_capacity(num_aggs),
-            sb_flushed: Vec::new(),
-            sb_flushed_hashes: Vec::new(),
-            sb_scattered: Vec::new(),
-            sb_scattered_hashes: Vec::new(),
         }
     }
 
-    /// Clears and sizes `sb_flushed` and `sb_scattered` (plus `sb_flushed_hashes`
-    /// and `sb_scattered_hashes` when `!K::CHEAP_REHASH`) to `num_buckets` while
-    /// preserving all inner vector capacities across partitions.
-    pub(crate) fn prepare_sb_buffers(&mut self, num_buckets: usize, scatter_spec: &ScatterSpec) {
-        for fl in &mut self.sb_flushed {
-            fl.clear();
-        }
-        for sp in &mut self.sb_scattered {
-            sp.clear();
-        }
-        self.sb_flushed.truncate(num_buckets);
-        self.sb_scattered.truncate(num_buckets);
-        while self.sb_flushed.len() < num_buckets {
-            self.sb_flushed.push(FlushedPart {
-                keys: Vec::new(),
-                accs: Vec::new(),
-            });
-        }
-        while self.sb_scattered.len() < num_buckets {
-            self.sb_scattered.push(PartitionScatter::new(scatter_spec));
-        }
-        if !K::CHEAP_REHASH {
-            for fh in &mut self.sb_flushed_hashes {
-                fh.clear();
-            }
-            for sh in &mut self.sb_scattered_hashes {
-                sh.clear();
-            }
-            self.sb_flushed_hashes.truncate(num_buckets);
-            self.sb_scattered_hashes.truncate(num_buckets);
-            while self.sb_flushed_hashes.len() < num_buckets {
-                self.sb_flushed_hashes.push(Vec::new());
-            }
-            while self.sb_scattered_hashes.len() < num_buckets {
-                self.sb_scattered_hashes.push(Vec::new());
-            }
-        }
-    }
-
-    /// Returns heap bytes retained by all reusable scratch vectors (including
-    /// retained 1-pass sub-bucket capacities and carried hash vectors).
+    /// Returns heap bytes retained by reusable row scratch.
     #[inline]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let hash_bytes: usize = self
-            .sb_flushed_hashes
-            .iter()
-            .chain(self.sb_scattered_hashes.iter())
-            .map(|v| v.capacity().saturating_mul(size_of::<u64>()))
-            .sum();
-        self.sb_indices
+        self.row_scratch
             .capacity()
-            .saturating_add(
-                self.row_scratch
-                    .capacity()
-                    .saturating_mul(size_of::<AccSlot>()),
-            )
-            .saturating_add(estimate_sb_bytes(&self.sb_flushed, &self.sb_scattered))
-            .saturating_add(hash_bytes)
-    }
-}
-
-impl<K: GroupKey> Drop for MergeScratch<K> {
-    /// Returns reusable radix index and hash staging vectors to
-    /// [`oracle_region_depot`] for cross-query reuse.
-    fn drop(&mut self) {
-        let depot = oracle_region_depot();
-        depot.put(std::mem::take(&mut self.sb_indices));
-        for fh in std::mem::take(&mut self.sb_flushed_hashes) {
-            depot.put_vec(fh);
-        }
-        for sh in std::mem::take(&mut self.sb_scattered_hashes) {
-            depot.put_vec(sh);
-        }
+            .saturating_mul(size_of::<AccSlot>())
     }
 }
 
 /// Compiled fixed-layout aggregate state operation for direct word-packed
 /// merging without per-row [`AggKind`] / [`DataType`] branching or generic
 /// [`AccSlot`] reconstruction.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 enum FixedMergeOp {
     /// `COUNT(*)` stored in 1 word at `off`.
@@ -237,6 +159,7 @@ enum FixedMergeOp {
     },
 }
 
+#[cfg(test)]
 impl FixedMergeOp {
     /// Returns the source aggregate index `0..aggs.len()` for this operation.
     #[inline]
@@ -485,6 +408,7 @@ impl FixedMergeOp {
 /// Fixed-layout merge plan selected once per [`MergeTable`] from the query's
 /// aggregate list and [`AccWordLayout`], avoiding per-row [`AggKind`] dispatch
 /// and generic raw aggregate-column replay on all admitted layouts.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 enum FixedMergePlan {
     /// Zero aggregates (`GROUP BY` / `DISTINCT` only).
@@ -498,6 +422,7 @@ enum FixedMergePlan {
     Generic,
 }
 
+#[cfg(test)]
 impl FixedMergePlan {
     /// Compiles a [`FixedMergePlan`] once for `(aggs, word_layout)`.
     fn compile(aggs: &[AggKind], word_layout: &AccWordLayout) -> Self {
@@ -568,12 +493,14 @@ pub(crate) struct MergeTable<K: GroupKey> {
     /// Word layout mapping each aggregate to its 1-word (8 B) or 2-word (16 B) offset.
     pub(crate) word_layout: AccWordLayout,
     /// Fixed-layout merge plan compiled once from `(aggs, word_layout)`.
+    #[cfg(test)]
     fixed_plan: FixedMergePlan,
     /// Cached maximum `keys.len()` before any of `table`, `keys`, `hashes`, or
     /// `acc_words` requires growth, avoiding per-row division and capacity checks.
     fast_insert_limit: usize,
     /// Count of scattered rows merged through the generic fallback replay path
     /// (always `0` for admitted fixed-layout plans).
+    #[cfg(test)]
     generic_replay_rows: usize,
 }
 
@@ -581,6 +508,7 @@ impl<K: GroupKey> MergeTable<K> {
     /// Creates an empty reusable [`MergeTable`].
     pub(crate) fn new(aggs: &[AggKind]) -> Self {
         let word_layout = AccWordLayout::new(aggs);
+        #[cfg(test)]
         let fixed_plan = FixedMergePlan::compile(aggs, &word_layout);
         Self {
             table: FlatTagTable::new(),
@@ -588,8 +516,10 @@ impl<K: GroupKey> MergeTable<K> {
             hashes: Vec::new(),
             acc_words: Vec::new(),
             word_layout,
+            #[cfg(test)]
             fixed_plan,
             fast_insert_limit: 0,
+            #[cfg(test)]
             generic_replay_rows: 0,
         }
     }
@@ -656,6 +586,7 @@ impl<K: GroupKey> MergeTable<K> {
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
     /// the query memory pool cannot admit the initial table capacity.
+    #[cfg(test)]
     pub(crate) fn try_with_capacity(
         cap: usize,
         aggs: &[AggKind],
@@ -729,7 +660,10 @@ impl<K: GroupKey> MergeTable<K> {
         self.keys.clear();
         self.hashes.clear();
         self.acc_words.clear();
-        self.generic_replay_rows = 0;
+        #[cfg(test)]
+        {
+            self.generic_replay_rows = 0;
+        }
     }
 
     /// Estimates heap bytes retained by this table and its key/hash/accumulator vectors.
@@ -779,10 +713,6 @@ impl<K: GroupKey> MergeTable<K> {
     /// Panics if the number of distinct groups in a single partition exceeds
     /// `u32::MAX`.
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal merge-table probe/insert passing key, hash, aggs, store, hasher, reservation, and base bytes"
-    )]
     pub(crate) fn try_probe_or_insert(
         &mut self,
         key: K,
@@ -790,9 +720,9 @@ impl<K: GroupKey> MergeTable<K> {
         aggs: &[AggKind],
         store: &StrStore<'_>,
         hasher: &LocalByteHasher,
-        tracked: &mut TrackedReservation,
-        base_bytes: usize,
+        accounting: (&mut TrackedReservation, usize),
     ) -> DataFusionResult<(usize, bool)> {
+        let (tracked, base_bytes) = accounting;
         let th = table_hash(hash);
         let at_growth_boundary = self.keys.len() >= self.fast_insert_limit;
         let mut table_peak = 0usize;
@@ -882,6 +812,7 @@ impl<K: GroupKey> MergeTable<K> {
     /// Returns a [`datafusion::error::DataFusionError`] if incremental memory
     /// reservation hits the task pool limit.
     #[inline]
+    #[cfg(test)]
     fn probe_and_update_stream(
         &mut self,
         keys_and_mask: (&[K], &[u64], u128),
@@ -917,8 +848,14 @@ impl<K: GroupKey> MergeTable<K> {
                     prefetch_slice_element(keys, ahead);
                 }
                 let pure_k = keys[i].mask_key(key_mask);
-                let (slot, _inserted) =
-                    self.try_probe_or_insert(pure_k, h, aggs, store, hasher, tracked, base_bytes)?;
+                let (slot, _inserted) = self.try_probe_or_insert(
+                    pure_k,
+                    h,
+                    aggs,
+                    store,
+                    hasher,
+                    (tracked, base_bytes),
+                )?;
                 on_slot(&mut self.acc_words, &self.word_layout, slot, i);
             }
         } else {
@@ -934,8 +871,14 @@ impl<K: GroupKey> MergeTable<K> {
                     prefetch_slice_element(keys, ahead);
                 }
                 let pure_k = keys[i].mask_key(key_mask);
-                let (slot, _inserted) =
-                    self.try_probe_or_insert(pure_k, h, aggs, store, hasher, tracked, base_bytes)?;
+                let (slot, _inserted) = self.try_probe_or_insert(
+                    pure_k,
+                    h,
+                    aggs,
+                    store,
+                    hasher,
+                    (tracked, base_bytes),
+                )?;
                 on_slot(&mut self.acc_words, &self.word_layout, slot, i);
             }
         }
@@ -954,6 +897,7 @@ impl<K: GroupKey> MergeTable<K> {
     ///
     /// Returns a [`datafusion::error::DataFusionError`] if incremental memory
     /// reservation hits the task memory pool limit.
+    #[cfg(test)]
     pub(crate) fn merge_flushed_chunk(
         &mut self,
         chunk: &FlushedPart<K>,
@@ -972,6 +916,7 @@ impl<K: GroupKey> MergeTable<K> {
     ///
     /// Returns a [`datafusion::error::DataFusionError`] if incremental memory
     /// reservation hits the task memory pool limit.
+    #[cfg(test)]
     pub(crate) fn merge_flushed_chunk_with_hashes(
         &mut self,
         chunk: &FlushedPart<K>,
@@ -1046,6 +991,7 @@ impl<K: GroupKey> MergeTable<K> {
     ///
     /// Returns a [`datafusion::error::DataFusionError`] if incremental memory
     /// reservation hits the task memory pool limit.
+    #[cfg(test)]
     pub(crate) fn merge_scattered_chunk(
         &mut self,
         sp: &PartitionScatter<K>,
@@ -1072,6 +1018,7 @@ impl<K: GroupKey> MergeTable<K> {
     ///
     /// Returns a [`datafusion::error::DataFusionError`] if incremental memory
     /// reservation hits the task memory pool limit.
+    #[cfg(test)]
     fn merge_scattered_inline(
         &mut self,
         keys_and_hashes: (&[K], &[u64]),
@@ -1203,6 +1150,7 @@ impl<K: GroupKey> MergeTable<K> {
     ///
     /// Returns a [`datafusion::error::DataFusionError`] if incremental memory
     /// reservation hits the task memory pool limit.
+    #[cfg(test)]
     pub(crate) fn merge_scattered_slice(
         &mut self,
         sp: ScatteredSlice<'_, K>,
@@ -1306,6 +1254,7 @@ impl<K: GroupKey> MergeTable<K> {
     ///
     /// Returns a [`datafusion::error::DataFusionError`] if incremental memory
     /// reservation hits the task memory pool limit.
+    #[cfg(test)]
     pub(crate) fn merge_chunks(
         &mut self,
         mut flushed: Vec<FlushedPart<K>>,
@@ -1333,147 +1282,6 @@ impl<K: GroupKey> MergeTable<K> {
             }
         }
         Ok(())
-    }
-
-    /// Emits finalized groups for a direct-path partition (with optional `HAVING`
-    /// filtering, `NULL` side group, and zero-alloc Top-K).
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`datafusion::error::DataFusionError`] if memory reservation,
-    /// key decoding, or `RecordBatch` construction fails.
-    pub(crate) fn emit_results(
-        self,
-        null_group: Option<Vec<AccSlot>>,
-        ctx: &MergeContext<'_>,
-        tracked: &mut TrackedReservation,
-        base_bytes: usize,
-        key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
-        decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
-    ) -> DataFusionResult<Vec<RecordBatch>> {
-        let MergeContext {
-            aggs,
-            mode,
-            having,
-            top_k,
-            num_key_cols,
-            store,
-            output_schema,
-            ..
-        } = *ctx;
-        let num_aggs = aggs.len();
-        let stride = self.word_layout.stride;
-        let mut row_scratch = Vec::with_capacity(num_aggs);
-        if let Some(spec) = top_k {
-            let mut heap: StreamingTopK<Option<K>> =
-                StreamingTopK::try_new(spec, num_key_cols, aggs, tracked, base_bytes)?;
-            if let Some(null_accs) = null_group {
-                heap.push_candidate(
-                    None,
-                    &null_accs,
-                    |ci| key_sort_val(None, ci),
-                    store,
-                    tracked,
-                    base_bytes,
-                )?;
-            }
-            let mut primary_gate = heap.primary_word_threshold();
-            for (gi, &k) in self.keys.iter().enumerate() {
-                let gw = if stride > 0 {
-                    &self.acc_words[gi * stride..(gi + 1) * stride]
-                } else {
-                    &[]
-                };
-                if let Some(gate) = primary_gate
-                    && gate.rejects_words(gw, &self.word_layout)
-                {
-                    continue;
-                }
-                self.word_layout.unpack_group(gw, aggs, &mut row_scratch);
-                if !having.is_empty() && !matches_all_having(having, &row_scratch, aggs) {
-                    continue;
-                }
-                heap.push_candidate(
-                    Some(k),
-                    &row_scratch,
-                    |ci| key_sort_val(Some(k), ci),
-                    store,
-                    tracked,
-                    base_bytes,
-                )?;
-                primary_gate = heap.primary_word_threshold();
-            }
-            let (top_keys, top_accs) = heap.finish(tracked, base_bytes)?;
-            if top_keys.is_empty() {
-                return Ok(Vec::new());
-            }
-            let num_groups = top_keys.len();
-            let key_arrays = decode_keys(&top_keys)?;
-            return build_output_batches(
-                output_schema,
-                key_arrays,
-                aggs,
-                mode,
-                &top_accs,
-                num_groups,
-                store,
-            );
-        }
-        let out_len = self.keys.len() + usize::from(null_group.is_some());
-        let out_buf_bytes = out_len
-            .saturating_mul(size_of::<Option<K>>())
-            .saturating_add(
-                out_len
-                    .saturating_mul(num_aggs)
-                    .saturating_mul(size_of::<AccSlot>()),
-            );
-        tracked.try_grow_to(base_bytes.saturating_add(out_buf_bytes))?;
-        let mut out_keys: Vec<Option<K>> = Vec::with_capacity(out_len);
-        let mut out_accs: Vec<AccSlot> = Vec::with_capacity(out_len.saturating_mul(num_aggs));
-        if let Some(null_accs) = null_group {
-            out_keys.push(None);
-            out_accs.extend_from_slice(&null_accs);
-        }
-        if having.is_empty() {
-            for (gi, &k) in self.keys.iter().enumerate() {
-                out_keys.push(Some(k));
-                let gw = if stride > 0 {
-                    &self.acc_words[gi * stride..(gi + 1) * stride]
-                } else {
-                    &[]
-                };
-                for (ai, kind) in aggs.iter().enumerate() {
-                    out_accs.push(self.word_layout.read_slot(gw, ai, kind));
-                }
-            }
-        } else {
-            for (gi, &k) in self.keys.iter().enumerate() {
-                let gw = if stride > 0 {
-                    &self.acc_words[gi * stride..(gi + 1) * stride]
-                } else {
-                    &[]
-                };
-                self.word_layout.unpack_group(gw, aggs, &mut row_scratch);
-                if matches_all_having(having, &row_scratch, aggs) {
-                    out_keys.push(Some(k));
-                    out_accs.extend_from_slice(&row_scratch);
-                }
-            }
-        }
-        if out_keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        let num_groups = out_keys.len();
-        let key_arrays = decode_keys(&out_keys)?;
-        build_output_batches(
-            output_schema,
-            key_arrays,
-            aggs,
-            mode,
-            &out_accs,
-            num_groups,
-            store,
-        )
     }
 }
 
@@ -1522,7 +1330,7 @@ mod tests {
         for k in 0_u64..12 {
             let h = k.hash_key(&store, &hasher);
             let (slot, inserted) = table
-                .try_probe_or_insert(k, h, &aggs, &store, &hasher, &mut tight_res, 0)
+                .try_probe_or_insert(k, h, &aggs, &store, &hasher, (&mut tight_res, 0))
                 .expect("12 initial groups fit without rehash");
             assert!(inserted);
             assert_eq!(slot, usize::try_from(k).expect("k fits usize"));
@@ -1531,7 +1339,7 @@ mod tests {
         // Duplicate key at the 75% capacity boundary must NOT trigger false OOM.
         let dup_h = 5_u64.hash_key(&store, &hasher);
         let (dup_slot, dup_inserted) = table
-            .try_probe_or_insert(5_u64, dup_h, &aggs, &store, &hasher, &mut tight_res, 0)
+            .try_probe_or_insert(5_u64, dup_h, &aggs, &store, &hasher, (&mut tight_res, 0))
             .expect("duplicate probe at boundary must succeed");
         assert!(!dup_inserted);
         assert_eq!(dup_slot, 5);
@@ -1549,8 +1357,7 @@ mod tests {
                 &aggs,
                 &store,
                 &hasher,
-                &mut tight_res,
-                0,
+                (&mut tight_res, 0),
             )
             .expect_err("rehash beyond tight pool must fail pre-admission");
         assert!(matches!(rehash_err, DataFusionError::ResourcesExhausted(_)));
@@ -1587,7 +1394,7 @@ mod tests {
 
         let h = 42_u64.hash_key(&store, &hasher);
         let (slot, inserted) = table
-            .try_probe_or_insert(42_u64, h, &aggs, &store, &hasher, &mut tracked, 0)
+            .try_probe_or_insert(42_u64, h, &aggs, &store, &hasher, (&mut tracked, 0))
             .expect("stride-5 first insert must fit exact pre-admitted budget");
         assert!(inserted);
         assert_eq!(slot, 0);
@@ -1642,7 +1449,7 @@ mod tests {
         for k in 0_u128..512 {
             let h = k.hash_key(&store, &hasher);
             let (slot, inserted) = table
-                .try_probe_or_insert(k, h, &aggs, &store, &hasher, &mut tracked, 0)
+                .try_probe_or_insert(k, h, &aggs, &store, &hasher, (&mut tracked, 0))
                 .expect("insert u128");
             assert!(inserted);
             assert_eq!(slot, usize::try_from(k).expect("fits usize"));
@@ -1654,7 +1461,7 @@ mod tests {
             let k = table.keys[i];
             let expected_h = k.hash_key(&store, &hasher);
             let (slot, inserted) = table
-                .try_probe_or_insert(k, expected_h, &aggs, &store, &hasher, &mut tracked, 0)
+                .try_probe_or_insert(k, expected_h, &aggs, &store, &hasher, (&mut tracked, 0))
                 .expect("duplicate probe u128");
             assert!(!inserted);
             assert_eq!(slot, i);
@@ -1671,7 +1478,7 @@ mod tests {
             let key = NonCheapTestKey(k);
             let h = key.hash_key(&store, &hasher);
             let (slot, inserted) = nc_table
-                .try_probe_or_insert(key, h, &aggs, &store, &hasher, &mut nc_tracked, 0)
+                .try_probe_or_insert(key, h, &aggs, &store, &hasher, (&mut nc_tracked, 0))
                 .expect("insert non-cheap");
             assert!(inserted);
             assert_eq!(slot, usize::try_from(k).expect("fits usize"));
@@ -1688,8 +1495,7 @@ mod tests {
                     &aggs,
                     &store,
                     &hasher,
-                    &mut nc_tracked,
-                    0,
+                    (&mut nc_tracked, 0),
                 )
                 .expect("duplicate probe non-cheap");
             assert!(!inserted);
@@ -1721,7 +1527,7 @@ mod tests {
         for k in 0_u128..256 {
             let h = k.hash_key(&store, &hasher);
             let (_, inserted) = pre_table
-                .try_probe_or_insert(k, h, &aggs, &store, &hasher, &mut ok_res, 0)
+                .try_probe_or_insert(k, h, &aggs, &store, &hasher, (&mut ok_res, 0))
                 .expect("pre-sized insert");
             assert!(inserted);
         }

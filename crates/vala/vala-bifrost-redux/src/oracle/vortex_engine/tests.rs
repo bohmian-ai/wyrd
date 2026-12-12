@@ -790,7 +790,7 @@ fn typed_scatter_col_lazy_nulls_and_native_widths() {
         },
     ]);
     // COUNT(*) scatters 0 cols; SUM(col0) + AVG(col0) deduplicate to 1 I16 col!
-    assert_eq!(spec.num_cols(), 1);
+    assert_eq!(spec.cols.len(), 1);
     assert_eq!(spec.agg_to_col, vec![None, Some(0), Some(0)]);
     let _ = (
         &mut i16_col,
@@ -2829,152 +2829,6 @@ async fn skewed_and_uniform_group_hash_count_distinct_parity() {
         "layout=Empty",
     )
     .await;
-}
-
-/// Verifies adaptive 2-pass `16 -> 16` merge radix split parity
-/// against the direct path across `FlushedPart`, `PartitionScatter`, grouped
-/// `DistinctPartitionChunks`, `HAVING`, and `StreamingTopK`, with zero leaked
-/// memory reservation.
-#[test]
-fn two_pass_16x16_merge_radix_parity() {
-    use datafusion::common::hash_utils::LocalByteHasher;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-
-    use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec, TypedScatterCol};
-    use super::german_str::{BYTE_HASHER_SEED, StrStore};
-    use super::having::{HavingOp, HavingPredicate, HavingThreshold};
-    use super::memory::{IngestReservationPool, TrackedReservation};
-    use super::merge::{MergeContext, execute_merge_partition_with_thresholds};
-    use super::partitions::{FlushedPart, PartitionInput, PartitionScatter};
-    use super::top_k::{BorrowedSortVal, TopKSortCol, TopKSpec};
-
-    let aggs = vec![
-        AggKind::CountStar,
-        AggKind::Sum {
-            proj_col: 1,
-            input_type: DataType::Int64,
-            output_type: DataType::Int64,
-            input_nullable: true,
-        },
-    ];
-    let scatter_spec = ScatterSpec::build(&aggs);
-    let output_schema = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int32, false),
-        Field::new("cnt", DataType::Int64, false),
-        Field::new("sum_v", DataType::Int64, true),
-    ]));
-    let having = vec![HavingPredicate {
-        agg_idx: 0,
-        op: HavingOp::Gt,
-        threshold: HavingThreshold::I64(2),
-    }];
-    let top_k = TopKSpec {
-        limit: 15,
-        sort_cols: vec![
-            TopKSortCol {
-                output_col: 1,
-                descending: true,
-                nulls_first: false,
-            },
-            TopKSortCol {
-                output_col: 0,
-                descending: false,
-                nulls_first: false,
-            },
-        ],
-    };
-
-    let build_input = || {
-        let mut fl = FlushedPart {
-            keys: Vec::new(),
-            accs: Vec::new(),
-        };
-        for k in 0u32..120 {
-            fl.keys.push(k);
-            let mut c = AccSlot::init(&aggs[0]);
-            c.add_count(u64::from(k % 4) + 1);
-            let mut s = AccSlot::init(&aggs[1]);
-            s.lo = i64::from(k * 10).cast_unsigned();
-            s.hi = 1;
-            fl.accs.push(c);
-            fl.accs.push(s);
-        }
-        let mut sp = PartitionScatter::new(&scatter_spec);
-        for i in 0u32..600 {
-            let k = i % 150;
-            sp.keys.push(k);
-            if let TypedScatterCol::I64(nv) = &mut sp.cols[0] {
-                nv.push_opt(Some(i64::from((i % 7) + 1)));
-            }
-        }
-        PartitionInput {
-            flushed: vec![fl],
-            scattered: vec![sp],
-            null_acc: None,
-        }
-    };
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let store = StrStore::new(&[], &[]);
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let p1_res = IngestReservationPool::new(Vec::new());
-    let p2 = MergeContext {
-        aggs: &aggs,
-        scatter_spec: &scatter_spec,
-        mode: AggregateOutputMode::Final,
-        having: &having,
-        top_k: Some(&top_k),
-        num_key_cols: 1,
-        store: &store,
-        hasher: &hasher,
-        output_schema: &output_schema,
-        ingest_res: &p1_res,
-    };
-
-    let key_sort_val = |k: Option<u32>, _: usize| BorrowedSortVal::I64(k.map(i64::from));
-    let decode_keys =
-        |ks: &[Option<u32>]| -> datafusion::error::Result<Vec<arrow::array::ArrayRef>> {
-            let arr: Int32Array = ks
-                .iter()
-                .map(|k| k.map(|v| i32::try_from(v).expect("fits")))
-                .collect();
-            Ok(vec![Arc::new(arr)])
-        };
-
-    let mut tracked_direct = TrackedReservation::new("direct".to_owned(), &pool);
-    let direct_batches = execute_merge_partition_with_thresholds(
-        build_input(),
-        &p2,
-        &mut tracked_direct,
-        usize::MAX,
-        usize::MAX,
-        &key_sort_val,
-        &decode_keys,
-    )
-    .expect("direct merge");
-
-    let mut tracked_two_level = TrackedReservation::new("two_level".to_owned(), &pool);
-    let two_level_batches = execute_merge_partition_with_thresholds(
-        build_input(),
-        &p2,
-        &mut tracked_two_level,
-        4,
-        16,
-        &key_sort_val,
-        &decode_keys,
-    )
-    .expect("2-pass 16x16 merge");
-
-    assert_eq!(pool.reserved(), 0, "all Phase 2 reservations must be freed");
-    let direct_txt =
-        arrow::util::pretty::pretty_format_batches(&direct_batches).expect("format direct");
-    let two_level_txt =
-        arrow::util::pretty::pretty_format_batches(&two_level_batches).expect("format 2-level");
-    assert_eq!(
-        direct_txt.to_string(),
-        two_level_txt.to_string(),
-        "2-pass 16x16 Phase 2 output must match direct path identically"
-    );
 }
 
 /// Verifies compact word-packed `AccWordLayout` (`1 word = 8 B` for
@@ -6475,11 +6329,11 @@ async fn shared_non_null_avg_count_word_final_and_partial_parity() {
     }
 }
 
-/// Verifies the adaptive 128-leaf merge path (`cols.is_empty()` and
-/// `total_rows > MERGE_LEAF_128_THRESHOLD`) for both exact parity and memory
+/// Verifies the bounded source-run fold merge engine on inline-payload `u128`
+/// partitions with forced 8-way subdivision for both exact parity and memory
 /// accounting (`pool.reserved() == 0` on normal drop and on OOM).
 #[test]
-fn merge_128_leaf_path_parity_and_memory_accounting() {
+fn source_fold_inline_payload_parity_and_memory_accounting() {
     use datafusion::common::hash_utils::LocalByteHasher;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
@@ -6487,7 +6341,7 @@ fn merge_128_leaf_path_parity_and_memory_accounting() {
     use super::german_str::{BYTE_HASHER_SEED, StrStore};
     use super::key_layout::KeyLayout;
     use super::memory::{IngestReservationPool, TrackedReservation};
-    use super::merge::{MergeContext, execute_merge_partition_with_all_thresholds};
+    use super::merge::{MergeContext, execute_merge_partition_with_max_groups};
     use super::partitions::{FlushedPart, PartitionInput, PartitionScatter};
     use super::top_k::BorrowedSortVal;
 
@@ -6579,7 +6433,8 @@ fn merge_128_leaf_path_parity_and_memory_accounting() {
         )
     };
 
-    // 1. Parity + zero reservation leak on normal drop.
+    // 1. Parity with forced 8-way subdivision (`max_groups = 64` for 500 keys)
+    //    and zero reservation leak on normal drop.
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let store = StrStore::new(&[], &[]);
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
@@ -6597,24 +6452,24 @@ fn merge_128_leaf_path_parity_and_memory_accounting() {
         ingest_res: &ingest_res,
     };
     let (inp, expected) = build_input();
-    let mut tracked = TrackedReservation::new("test_128_leaf".to_owned(), &pool);
-    let batches = execute_merge_partition_with_all_thresholds(
+    let mut tracked = TrackedReservation::new("test_source_fold".to_owned(), &pool);
+    let batches = execute_merge_partition_with_max_groups(
         inp,
         &ctx,
         &mut tracked,
-        (32, 100, usize::MAX),
+        64,
         &|k_opt, ci| match k_opt {
             Some(k) => fixed_schema.borrowed_sort_val(k, ci),
             None => BorrowedSortVal::I64(None),
         },
         &|ks| Ok(fixed_schema.decode_u128_keys_opt(ks)),
     )
-    .expect("128-leaf merge succeeds");
+    .expect("source-run fold merge succeeds");
     drop(tracked);
     assert_eq!(
         pool.reserved(),
         0,
-        "pool reservation must return to 0 after 128-leaf merge"
+        "pool reservation must return to 0 after source-run fold merge"
     );
 
     let mut actual: std::collections::HashMap<(i64, i32), (i64, f64, i64)> =
@@ -6662,21 +6517,21 @@ fn merge_128_leaf_path_parity_and_memory_accounting() {
     }
 
     // 2. OOM on tiny pool must return Err(ResourcesExhausted) and leave pool.reserved() == 0.
-    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4_096));
+    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512));
     let (inp_oom, _) = build_input();
-    let mut tracked_oom = TrackedReservation::new("test_128_leaf_oom".to_owned(), &tiny_pool);
-    let err = execute_merge_partition_with_all_thresholds(
+    let mut tracked_oom = TrackedReservation::new("test_source_fold_oom".to_owned(), &tiny_pool);
+    let err = execute_merge_partition_with_max_groups(
         inp_oom,
         &ctx,
         &mut tracked_oom,
-        (32, 100, usize::MAX),
+        64,
         &|k_opt, ci| match k_opt {
             Some(k) => fixed_schema.borrowed_sort_val(k, ci),
             None => BorrowedSortVal::I64(None),
         },
         &|ks| Ok(fixed_schema.decode_u128_keys_opt(ks)),
     )
-    .expect_err("tiny pool must OOM on 128-leaf merge");
+    .expect_err("tiny pool must OOM on source-run fold merge");
     assert!(
         matches!(
             err,
@@ -6688,7 +6543,7 @@ fn merge_128_leaf_path_parity_and_memory_accounting() {
     assert_eq!(
         tiny_pool.reserved(),
         0,
-        "pool reservation must return to 0 after 128-leaf OOM"
+        "pool reservation must return to 0 after source-run fold OOM"
     );
 }
 

@@ -5969,8 +5969,9 @@ mod tests {
         //     deliberate fingerprint collision separation, and unified mixed-route Top-K ---
         {
             use super::super::dictionary::countwalk::{
-                CompactEmitOpts, CompactFingerprintCollector, CompactHashBucketTable,
-                DictGroupAggKind, DictValuesSlice, merge_and_emit_compact_top_k,
+                CompactCandidateExtractCtx, CompactEmitOpts, CompactFingerprintCollector,
+                CompactHashBucketTable, CompactLateReduceCtx, DictGroupAggKind, DictValuesSlice,
+                compact_candidates_allocated_bytes, reduce_and_emit_compact_top_k_candidates,
             };
             use super::super::dictionary::front_light::SliceCodeCounter;
             use super::SharedFileScanPool;
@@ -6100,33 +6101,76 @@ mod tests {
             coll_tbl
                 .ingest_partition(&coll_chunks, &mut coll_tbl_res, 0, None)
                 .expect("ingest colliding partition");
-            let (coll_winners, coll_winners_res) = coll_tbl
-                .resolve_exact_top_k_with_ctx(
-                    &coll_chunks,
-                    &coll_regs,
-                    DictTopKSpec {
-                        limit: 10,
-                        count_agg_idx: 0,
-                        key_tie_break: Some((false, false)),
+            let coll_spec = DictTopKSpec {
+                limit: 10,
+                count_agg_idx: 0,
+                key_tie_break: Some((false, false)),
+            };
+            let (coll_cands, coll_cands_res) = coll_tbl
+                .extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
+                    part_chunks: &coll_chunks,
+                    workers: &coll_regs,
+                    spec: coll_spec,
+                    global_floor: None,
+                    cancel: None,
+                    pool: &pool,
+                    exec_ctx: Some(&mut exec_ctx),
+                    render_metrics: None,
+                })
+                .expect("extract colliding fingerprints");
+            let coll_schema = Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Utf8, true),
+                Field::new("cnt", DataType::Int64, false),
+            ]));
+            let mut coll_out_res = FusedReservation::new("fp_coll_out", &pool);
+            let coll_batch = reduce_and_emit_compact_top_k_candidates(
+                coll_cands,
+                coll_cands_res,
+                CompactLateReduceCtx {
+                    workers: &coll_regs,
+                    opts: &CompactEmitOpts {
+                        total_null_count: 0,
+                        has_null_group: false,
+                        aggs: &aggs,
+                        top_k: coll_spec,
+                        output_schema: &coll_schema,
+                        key_output_type: &DataType::Utf8,
                     },
-                    None,
-                    &pool,
-                    Some(&mut exec_ctx),
-                )
-                .expect("resolve colliding fingerprints");
+                    exec_ctx: Some(&mut exec_ctx),
+                    cancel: None,
+                    pool: &pool,
+                    render_metrics: None,
+                },
+                &mut coll_out_res,
+            )
+            .expect("reduce colliding fingerprints");
             assert_eq!(
-                coll_winners.len(),
+                coll_batch.num_rows(),
                 2,
                 "deliberate 128-bit fingerprint collision must keep distinct keys strictly separate"
             );
-            let coll_map: HashMap<Vec<u8>, u64> = coll_winners
-                .iter()
-                .map(|w| (w.key_bytes.clone(), w.count))
+            let coll_k = coll_batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+            let coll_c = coll_batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            let coll_map: HashMap<Vec<u8>, u64> = (0..coll_batch.num_rows())
+                .map(|i| {
+                    (
+                        coll_k.value(i).as_bytes().to_vec(),
+                        u64::try_from(coll_c.value(i)).expect("non-negative count"),
+                    )
+                })
                 .collect();
             assert_eq!(coll_map.get(fixtures[0].1[0].as_bytes()), Some(&7));
             assert_eq!(coll_map.get(fixtures[0].1[1].as_bytes()), Some(&5));
-            drop(coll_winners_res);
-            drop(coll_winners);
+            drop(coll_batch);
+            drop(coll_out_res);
             drop(coll_tbl);
             drop(coll_tbl_res);
             drop(coll_col_res);
@@ -6187,8 +6231,8 @@ mod tests {
             };
             let mut bucket_table = CompactHashBucketTable::new();
             let mut tbl_res = FusedReservation::new("tbl_mixed_test", &pool);
-            let mut combined_winners = Vec::new();
-            let mut winner_res_list = Vec::new();
+            let mut combined_cands = Vec::new();
+            let mut combined_cands_res = FusedReservation::new("cands_mixed_test", &pool);
             for part_blocks in mixed_parts {
                 if part_blocks.is_empty() {
                     continue;
@@ -6197,18 +6241,23 @@ mod tests {
                 bucket_table
                     .ingest_partition(&chunks, &mut tbl_res, 0, None)
                     .expect("ingest mixed partition");
-                let (mut w, w_res) = bucket_table
-                    .resolve_exact_top_k_with_ctx(
-                        &chunks,
-                        &mixed_regs,
-                        mixed_top_k,
-                        None,
-                        &pool,
-                        Some(&mut exec_ctx),
-                    )
-                    .expect("resolve mixed partition");
-                combined_winners.append(&mut w);
-                winner_res_list.push(w_res);
+                let (mut c, c_res) = bucket_table
+                    .extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
+                        part_chunks: &chunks,
+                        workers: &mixed_regs,
+                        spec: mixed_top_k,
+                        global_floor: None,
+                        cancel: None,
+                        pool: &pool,
+                        exec_ctx: Some(&mut exec_ctx),
+                        render_metrics: None,
+                    })
+                    .expect("extract mixed partition");
+                combined_cands.append(&mut c);
+                combined_cands_res
+                    .sync_exact(compact_candidates_allocated_bytes(&combined_cands))
+                    .expect("sync mixed cands");
+                drop(c_res);
                 drop(chunks);
             }
             let out_schema = Arc::new(Schema::new(vec![
@@ -6216,15 +6265,23 @@ mod tests {
                 Field::new("cnt", DataType::Int64, false),
             ]));
             let mut emit_res = FusedReservation::new("emit_mixed_test", &pool);
-            let mixed_batch = merge_and_emit_compact_top_k(
-                combined_winners,
-                &CompactEmitOpts {
-                    total_null_count: 0,
-                    has_null_group: false,
-                    aggs: &aggs,
-                    top_k: mixed_top_k,
-                    output_schema: &out_schema,
-                    key_output_type: &DataType::Utf8,
+            let mixed_batch = reduce_and_emit_compact_top_k_candidates(
+                combined_cands,
+                combined_cands_res,
+                CompactLateReduceCtx {
+                    workers: &mixed_regs,
+                    opts: &CompactEmitOpts {
+                        total_null_count: 0,
+                        has_null_group: false,
+                        aggs: &aggs,
+                        top_k: mixed_top_k,
+                        output_schema: &out_schema,
+                        key_output_type: &DataType::Utf8,
+                    },
+                    exec_ctx: Some(&mut exec_ctx),
+                    cancel: None,
+                    pool: &pool,
+                    render_metrics: None,
                 },
                 &mut emit_res,
             )
@@ -6243,7 +6300,6 @@ mod tests {
             );
 
             drop(emit_res);
-            drop(winner_res_list);
             drop(bucket_table);
             drop(tbl_res);
             drop(mixed_res);
@@ -6311,8 +6367,10 @@ mod tests {
 
         use super::super::dictionary::RetainedDictState;
         use super::super::dictionary::countwalk::{
-            CompactEmitOpts, CompactFingerprintCollector, CompactHashBucketTable, DictGroupAggKind,
-            DictTopKSpec, DictValuesSlice, merge_and_emit_compact_top_k,
+            CompactCandidateExtractCtx, CompactEmitOpts, CompactFingerprintCollector,
+            CompactHashBucketTable, CompactLateReduceCtx, DictGroupAggKind, DictTopKSpec,
+            DictValuesSlice, compact_candidates_allocated_bytes,
+            reduce_and_emit_compact_top_k_candidates,
         };
         use super::super::dictionary::front_light::{CodeTileScratch, SliceCodeCounter};
         use super::{
@@ -7133,8 +7191,13 @@ mod tests {
             let regs = vec![reg];
             let mut tbl = CompactHashBucketTable::new();
             let mut tbl_res = FusedReservation::new("wave_s3_mixed_tbl", &pool);
-            let mut winners = Vec::new();
-            let mut w_res_list = Vec::new();
+            let mixed_spec = DictTopKSpec {
+                limit: 10,
+                count_agg_idx: 0,
+                key_tie_break: Some((false, false)),
+            };
+            let mut cands = Vec::new();
+            let mut cands_res = FusedReservation::new("wave_s3_mixed_cands", &pool);
             for p in parts {
                 if p.is_empty() {
                     continue;
@@ -7142,32 +7205,69 @@ mod tests {
                 let chunks = vec![(0_u32, p)];
                 tbl.ingest_partition(&chunks, &mut tbl_res, 0, None)
                     .expect("ingest mixed");
-                let (mut w, wr) = tbl
-                    .resolve_exact_top_k_with_ctx(
-                        &chunks,
-                        &regs,
-                        DictTopKSpec {
-                            limit: 10,
-                            count_agg_idx: 0,
-                            key_tie_break: Some((false, false)),
-                        },
-                        None,
-                        &pool,
-                        Some(&mut exec_ctx),
-                    )
-                    .expect("resolve mixed");
+                let (mut c, cr) = tbl
+                    .extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
+                        part_chunks: &chunks,
+                        workers: &regs,
+                        spec: mixed_spec,
+                        global_floor: None,
+                        cancel: None,
+                        pool: &pool,
+                        exec_ctx: Some(&mut exec_ctx),
+                        render_metrics: None,
+                    })
+                    .expect("extract mixed");
                 assert_eq!(
                     tbl.mid_merge_byte_eq_comparisons(),
                     0,
                     "Case 4: unified 128-bit Fp128 merge must perform 0 mid-merge byte-equality comparisons"
                 );
-                winners.append(&mut w);
-                w_res_list.push(wr);
+                cands.append(&mut c);
+                cands_res
+                    .sync_exact(compact_candidates_allocated_bytes(&cands))
+                    .expect("sync mixed cands");
+                drop(cr);
                 drop(chunks);
             }
-            let by_key: HashMap<Vec<u8>, u64> = winners
-                .iter()
-                .map(|w| (w.key_bytes.clone(), w.count))
+            let mut mixed_out_res = FusedReservation::new("wave_s3_mixed_out", &pool);
+            let mixed_batch = reduce_and_emit_compact_top_k_candidates(
+                cands,
+                cands_res,
+                CompactLateReduceCtx {
+                    workers: &regs,
+                    opts: &CompactEmitOpts {
+                        total_null_count: 0,
+                        has_null_group: false,
+                        aggs: &aggs,
+                        top_k: mixed_spec,
+                        output_schema: &out_schema,
+                        key_output_type: &DataType::Utf8,
+                    },
+                    exec_ctx: Some(&mut exec_ctx),
+                    cancel: None,
+                    pool: &pool,
+                    render_metrics: None,
+                },
+                &mut mixed_out_res,
+            )
+            .expect("reduce mixed");
+            let mk = mixed_batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+            let mc = mixed_batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            let by_key: HashMap<Vec<u8>, u64> = (0..mixed_batch.num_rows())
+                .map(|i| {
+                    (
+                        mk.value(i).as_bytes().to_vec(),
+                        u64::try_from(mc.value(i)).expect("non-negative count"),
+                    )
+                })
                 .collect();
             assert_eq!(
                 by_key.get(strings[0].as_bytes()),
@@ -7177,8 +7277,8 @@ mod tests {
             assert_eq!(by_key.get(strings[1].as_bytes()), Some(&5));
             assert_eq!(by_key.get(strings[2].as_bytes()), Some(&6));
             assert_eq!(by_key.get(strings[3].as_bytes()), Some(&4));
-            drop(w_res_list);
-            drop(winners);
+            drop(mixed_batch);
+            drop(mixed_out_res);
             drop(tbl);
             drop(tbl_res);
             drop(col_res);
@@ -7218,29 +7318,59 @@ mod tests {
                 tbl16
                     .ingest_partition(&chunks16, &mut tbl16_res, 0, None)
                     .expect("ingest 16");
-                let (w16, w16_res) = tbl16
-                    .resolve_exact_top_k_with_ctx(
-                        &chunks16,
-                        &regs16,
-                        DictTopKSpec {
-                            limit: 2,
-                            count_agg_idx: 0,
-                            key_tie_break: Some((false, false)),
-                        },
-                        None,
-                        &pool,
-                        Some(&mut exec_ctx),
-                    )
-                    .expect("resolve top-2");
-                assert_eq!(w16.len(), 2);
+                let spec16 = DictTopKSpec {
+                    limit: 2,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((false, false)),
+                };
+                let (c16, c16_res) = tbl16
+                    .extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
+                        part_chunks: &chunks16,
+                        workers: &regs16,
+                        spec: spec16,
+                        global_floor: None,
+                        cancel: None,
+                        pool: &pool,
+                        exec_ctx: Some(&mut exec_ctx),
+                        render_metrics: None,
+                    })
+                    .expect("extract top-2");
                 assert_eq!(tbl16.mid_merge_byte_eq_comparisons(), 0);
+                assert_eq!(
+                    fp_entry.resolve_block_calls(),
+                    0,
+                    "Case 4b: candidate extraction must perform 0 restart-block decodes"
+                );
+                let mut out16_res = FusedReservation::new("wave_s3_deferred_out", &pool);
+                let batch16 = reduce_and_emit_compact_top_k_candidates(
+                    c16,
+                    c16_res,
+                    CompactLateReduceCtx {
+                        workers: &regs16,
+                        opts: &CompactEmitOpts {
+                            total_null_count: 0,
+                            has_null_group: false,
+                            aggs: &aggs,
+                            top_k: spec16,
+                            output_schema: &out_schema,
+                            key_output_type: &DataType::Utf8,
+                        },
+                        exec_ctx: Some(&mut exec_ctx),
+                        cancel: None,
+                        pool: &pool,
+                        render_metrics: None,
+                    },
+                    &mut out16_res,
+                )
+                .expect("reduce top-2");
+                assert_eq!(batch16.num_rows(), 2);
                 assert_eq!(
                     fp_entry.resolve_block_calls(),
                     2,
                     "Case 4b: deferred restart-block decodes must match ONLY the 2 Top-K winners (not the 14 losers)"
                 );
-                drop(w16_res);
-                drop(w16);
+                drop(batch16);
+                drop(out16_res);
                 drop(tbl16);
                 drop(tbl16_res);
                 drop(r16);
@@ -7298,26 +7428,36 @@ mod tests {
                     count_agg_idx: 0,
                     key_tie_break: Some((desc, false)),
                 };
-                let (tw, tw_res) = ttbl
-                    .resolve_exact_top_k_with_ctx(
-                        &tchunks,
-                        &tregs,
-                        tie_spec,
-                        None,
-                        &pool,
-                        Some(&mut exec_ctx),
-                    )
-                    .expect("resolve ties");
+                let (tc_cands, tc_cands_res) = ttbl
+                    .extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
+                        part_chunks: &tchunks,
+                        workers: &tregs,
+                        spec: tie_spec,
+                        global_floor: None,
+                        cancel: None,
+                        pool: &pool,
+                        exec_ctx: Some(&mut exec_ctx),
+                        render_metrics: None,
+                    })
+                    .expect("extract ties");
                 let mut emit_res = FusedReservation::new("wave_s3_tie_emit", &pool);
-                let batch = merge_and_emit_compact_top_k(
-                    tw,
-                    &CompactEmitOpts {
-                        total_null_count: 0,
-                        has_null_group: false,
-                        aggs: &aggs,
-                        top_k: tie_spec,
-                        output_schema: &out_schema,
-                        key_output_type: &DataType::Utf8,
+                let batch = reduce_and_emit_compact_top_k_candidates(
+                    tc_cands,
+                    tc_cands_res,
+                    CompactLateReduceCtx {
+                        workers: &tregs,
+                        opts: &CompactEmitOpts {
+                            total_null_count: 0,
+                            has_null_group: false,
+                            aggs: &aggs,
+                            top_k: tie_spec,
+                            output_schema: &out_schema,
+                            key_output_type: &DataType::Utf8,
+                        },
+                        exec_ctx: Some(&mut exec_ctx),
+                        cancel: None,
+                        pool: &pool,
+                        render_metrics: None,
                     },
                     &mut emit_res,
                 )
@@ -7335,7 +7475,6 @@ mod tests {
                     "Case 5: lexical tie-break (desc={desc}) must preserve exact ordering under forced hash collision"
                 );
                 drop(emit_res);
-                drop(tw_res);
                 drop(ttbl);
                 drop(ttbl_res);
                 drop(tr);
@@ -7480,7 +7619,7 @@ mod tests {
                 );
 
                 // Case 9b: Tight-pool refusal specifically on deferred `block_buf` growth during
-                //          `CompactHashBucketTable::resolve_exact_top_k_with_ctx`.
+                //          live late-survivor rendering in `reduce_and_emit_compact_top_k_candidates`.
                 let long_str = "x".repeat(4_096);
                 let long_varbin = VarBinArray::new(
                     PrimitiveArray::from_iter([0_u32, 4_096_u32]).into_array(),
@@ -7521,23 +7660,51 @@ mod tests {
                 let mut ltbl_res = FusedReservation::new("wave_s3_long_tbl", &pool);
                 ltbl.ingest_partition(&lchunks, &mut ltbl_res, 0, None)
                     .expect("ingest long tbl");
-                // Pool admits the tiny confirmed heap + 1-candidate scratch (< 1 KiB)
-                // but refuses the 4 KiB deferred `block_buf` growth.
+                // Pool admits the tiny candidate extraction (< 1 KiB)
+                // but refuses the 4 KiB deferred `block_buf` growth during rendering.
                 let tight_block_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2_048));
-                let Err(block_err) = ltbl.resolve_exact_top_k_with_ctx(
-                    &lchunks,
-                    &lregs,
-                    DictTopKSpec {
-                        limit: 1,
-                        count_agg_idx: 0,
-                        key_tie_break: Some((false, false)),
+                let long_spec = DictTopKSpec {
+                    limit: 1,
+                    count_agg_idx: 0,
+                    key_tie_break: Some((false, false)),
+                };
+                let (l_cands, l_cands_res) = ltbl
+                    .extract_top_k_candidates_with_ctx(CompactCandidateExtractCtx {
+                        part_chunks: &lchunks,
+                        workers: &lregs,
+                        spec: long_spec,
+                        global_floor: None,
+                        cancel: None,
+                        pool: &tight_block_pool,
+                        exec_ctx: Some(&mut exec_ctx),
+                        render_metrics: None,
+                    })
+                    .expect("Case 9b: tiny candidate extraction must fit in 2 KiB pool");
+                let mut l_out_res = FusedReservation::new("wave_s3_long_out", &tight_block_pool);
+                let Err(block_err) = reduce_and_emit_compact_top_k_candidates(
+                    l_cands,
+                    l_cands_res,
+                    CompactLateReduceCtx {
+                        workers: &lregs,
+                        opts: &CompactEmitOpts {
+                            total_null_count: 0,
+                            has_null_group: false,
+                            aggs: &aggs,
+                            top_k: long_spec,
+                            output_schema: &out_schema,
+                            key_output_type: &DataType::Utf8,
+                        },
+                        exec_ctx: Some(&mut exec_ctx),
+                        cancel: None,
+                        pool: &tight_block_pool,
+                        render_metrics: None,
                     },
-                    None,
-                    &tight_block_pool,
-                    Some(&mut exec_ctx),
+                    &mut l_out_res,
                 ) else {
                     panic!("Case 9b: tight pool must refuse deferred block_buf growth");
                 };
+                drop(l_out_res);
+                drop(ltbl);
                 assert!(
                     matches!(block_err, DataFusionError::ResourcesExhausted(_)),
                     "Case 9b: expected ResourcesExhausted on block_buf refusal, got {block_err:?}"
@@ -7547,7 +7714,6 @@ mod tests {
                     0,
                     "Case 9b: deferred block_buf refusal must release all scratch reservations"
                 );
-                drop(ltbl);
                 drop(ltbl_res);
                 drop(lr);
                 drop(lchunks);

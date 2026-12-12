@@ -73,9 +73,8 @@ disconnected cache fixtures do not establish that connection.
 
 Add evidence in these entries: actual assertion locations, exact focused
 selectors/commands, result, tested revision, available pre-fix observations and
-material limitations. No proof has been executed for this proposed task. New
-test names/selectors are chosen and recorded during implementation; the harness
-and required distinguishing assertions are fixed below.
+material limitations. Results below refer to the working tree over `2c78f0604`.
+Recorded commands run at the repository root unless otherwise stated.
 
 1. **Raw document to required-citation verdict (REQ-001, REQ-002).** Begin with
    an ordinary SDK-uploaded PDF carrying a fresh marker absent from prompts and
@@ -94,6 +93,29 @@ and required distinguishing assertions are fixed below.
    in Python's `tests/integration/test_verifier_building_blocks.py` and the
    existing Rust/TypeScript building-block journey harnesses. Test denied/missing
    source/tool paths through those journeys, asserting no protected marker leaks.
+   **Evidence.** Server assertions in `pg_citation_index.rs:577–662` tie the first
+   search and read to the returned Page quote. The server harness observes
+   the extraction counter because SDK WyrdTestServer does not expose it.
+   SDK checks live in `test_verifier_building_blocks.py:2087–2198`,
+   `verifier_building_blocks.rs:3350–3606` and
+   `verifier-building-blocks.test.ts:1603–1725`.
+   Offline rerun on the working tree above passed all four Rust, eleven
+   Python and three TypeScript selections across entries 1, 4, 5 and 7.
+   The default Rust profile initially selected zero tests. The journey
+   profile below includes the Postgres cases and ran all four. Each SDK
+   used its real test server. Only provider responses were mocked.
+   The selector audit found an added ignore on the Rust PDF case. It now
+   runs under `pg_tests` without the attribute. The fast SDK lane selects
+   the library only. The four-test rerun included that renamed case.
+
+   ```sh
+   mise run build:server
+   mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all --test-threads=1 --no-fail-fast -E "test(=authoring::declarations_match_files_and_keep_refusals) | test(=verifier_building_blocks::pg_tests::raw_pdf_is_searched_read_and_cited_without_extraction) | test(=verifier_building_blocks::every_format_extracts_its_locked_output) | test(=verifier_building_blocks::uploaded_artifacts_are_reused_by_service_judges)"'
+   mise run py:setup
+   mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cd sdks/wyrd-sdk-python && uv run python -m pytest -q tests/integration/test_verifier_building_blocks.py::test_every_format_extracts_its_locked_output tests/integration/test_verifier_building_blocks.py::test_artifact_upload_preserves_files_and_versions tests/integration/test_verifier_building_blocks.py::test_artifact_upload_publishes_documents_unparsed tests/integration/test_verifier_building_blocks.py::test_uploaded_artifacts_are_reused_by_service_judges tests/integration/test_verifier_building_blocks.py::test_agent_file_tools_read_without_extraction tests/integration/test_verifier_building_blocks.py::test_agent_extract_tool_writes_explicit_output tests/integration/test_verifier_building_blocks.py::test_a_judge_cites_the_evidence_its_tools_returned tests/integration/test_verifier_building_blocks.py::test_an_extracted_page_is_cited_as_the_original_page tests/integration/test_verifier_building_blocks.py::test_a_raw_pdf_is_searched_read_and_cited_without_extraction tests/integration/test_verifier_building_blocks.py::test_raw_pdf_refusals_never_leak_its_marker tests/integration/test_policy_citations_benchmark.py'
+   mise run -j 1 ts:typecheck
+   mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/verifier-building-blocks.test.ts -t "raw pdf is searched read and cited without extraction|every format extracts its locked output|uploaded artifacts are reused by service judges"'
+   ```
 
 2. **Persistent reuse, identity and restart (REQ-004).** In the hosted server
    harness, upload once and run two real verifications through scenario 1's path.
@@ -107,6 +129,10 @@ and required distinguishing assertions are fixed below.
    beside `tests/integration/pg_hosted_artifacts.rs` and `pg_hosted_files.rs`,
    using actual persistent storage and repository Postgres. Do not fake a
    storage hit by seeding a precomputed cache without the initial build.
+   **Evidence.** `pg_citation_index.rs:360,577–662` restarts the server against
+   the same storage. The turn snapshots isolate the first storage hit.
+   Review and classification each validate the answer, adding two memory
+   hits after the read.
 
 3. **Build safety and bounded reads (REQ-003; REQ-001 identity variants).**
    Using real acquired bytes and the hosted/storage integration harness, arrange
@@ -134,6 +160,127 @@ and required distinguishing assertions are fixed below.
    proof of its intended index without a sort/full scan; unchanged SQL needs no
    invented query or index test. Check source code for newly introduced storage
    waits against the spec's explicit authorization.
+   **Evidence.** `hosted/index.rs::output` uses the extractor profile (format and
+   limits alongside version) to avoid reuse across different interpretations
+   of identical bytes. The only new waits are one internal GET on a miss
+   and one create on a successful cold build, authorized by revision 1,
+   Boundaries and acceptance. `StorageHandle::get_object_stream` supplies
+   the size and body in the same GET. No source SQL, Bifrost, Vault or public
+   HTTP read was added or moved. `pg_citation_index.rs:1161,1328,1485,1607,1724`
+   covers statement counts, failures, isolation, concurrent builds and cancellation.
+   `storage_e2e.rs:1062–1146` checks refusal of substituted bytes before lookup
+   and the honest digest on both backends.
+
+   `wyrd-extract/src/extract/tests.rs:440,679` passed under `extract`.
+   The existing ByteCharge grows before output reservation and rolls back
+   failed builds. The serde visitor admits nested container capacity because
+   derived decoding can allocate before the caller regains control.
+   `wyrd-spec` enables ordered JSON objects. Their accounting uses the locked
+   IndexMap entry and hashbrown bucket layout. Third-party parser scratch
+   and the XML part tree remain outside the output charge. The initial
+   510 KB test also passed with the old estimator. The revised test uses
+   the size of the required array slots. Its attempted baseline encountered
+   E0061 when the caller changed during compilation of the two-argument
+   decoder. No behavioral RED is claimed.
+
+   **Verified source reuse (REQ-001–003, working tree on 2c78f0604).**
+   Before this follow-up, validation after workspace search recorded one
+   index memory hit and one redundant source GET. The execution's
+   `TenantEvidence` already resolves and authorizes objects. It now shares
+   their verified bytes by resolved path, digest and size across mounts and
+   citation checks. The process Citation Index retains the canonical
+   extraction across runs and cannot supply original bytes for line checks.
+   The shared downloader checks the length from the GET, removing the
+   separate metadata HEAD. No SQL, Bifrost, Scribe or Vault wait changed.
+
+   `pg_citation_index::index_work_is_per_document_at_one_and_fifty_citations`
+   observed one source GET across two concurrent workspace mounts and
+   zero GETs during subsequent search and validation after workspace close.
+   With output retention disabled, one and 50 aliases each took two GETs
+   on first validation (original plus index), then only the index GET.
+   `only_verified_tenant_bytes_reach_the_index` now retries the same object
+   after restoring the valid bytes. `expanded_json_locations_are_busy_until_process_memory_recovers`
+   checks the source charge survives a busy projection and ends with the
+   execution. Source retention is bounded by the lower of the combined
+   workspace file limit and one eighth of the process ledger. A file that
+   cannot be retained still streams to scratch and may be fetched again.
+
+   Focused verification ran with `WYRD_LOG=info,wyrd_server=debug`.
+   The hosted unit selection passed 47 tests. The PostgreSQL selection
+   passed 41 tests, including the image fixture and its durable callers.
+
+   ```bash
+   mise exec -- cargo nextest run --locked -p wyrd-server --lib --features test-support -E 'test(/hosted::(evidence|workspace|index|inspection|blocks)::tests::/)'
+   mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration --no-fail-fast --test-threads=2 -E "test(/^pg_(citation_index|hosted_files|hosted_artifacts)::/) | test(/^pg_durable_verifier_work::(retained_publications_keep_their_busy_attempt|agent_publications_reach_a_recovered_consumer|dropped_agent_work_makes_no_later_call)$/)"'
+   ```
+
+   The source-sharing follow-up passed `mise run fmt:check`,
+   `mise run check:tenant-isolation` and `git diff --check`.
+   `mise exec -- cargo clippy --locked -p wyrd-server --tests --features test-support -- -D warnings`
+   reported a redundant closure and missing statement terminator in
+   `TenantEvidence`. The direct method reference and terminator cleared both
+   diagnostics on rerun.
+
+   **Fixture diagnosis.** The traced rerun of
+   `pg_hosted_artifacts::artifacts_open_refused_capacity_sends_no_image`
+   failed at the roomy open with `SKALD_AGENT_422_CONTEXT_ACCOUNTING_UNSUPPORTED`.
+   The independent diagnosis confirmed that `skald-spec/src/context.rs`
+   cannot bound image tokens for `gpt-test`. The small-budget refusal passed.
+   The shared `reviewer` and `answer` fixtures in `pg_hosted_artifacts.rs`,
+   also used in `pg_durable_verifier_work.rs`, need a supported vision model.
+   Use the citation tests' offline `gpt-4o` mock identity in both. The real
+   accounting path and all image and memory assertions remain in place.
+
+   **Extract action memory (REQ-003, working tree on 2c78f0604).**
+   `Loaded::action` gives the output its own sibling charge. The old
+   `serde_json::to_value` allocated outside that charge and dropped the
+   source charge when the worker returned. `wyrd_extract::action_value`
+   now moves strings and JSON, admits new containers and returns typed
+   slots as they are consumed. The nine-format round trip checks the
+   serialized result against the existing contract. No wire format changed.
+
+   `Retained` keeps the charge with action bindings and the engine report.
+   `extraction_charge_follows_the_action_output` covers conversion pressure,
+   retry and drop. The engine tests `action_memory_survives_settlement_and_returns_on_cancellation_or_refusal`
+   and `fanout_transfers_member_charges_and_admits_array_slots` cover a
+   deadline, refused checkpoint without spending an attempt, and fanout peak
+   and retained capacity. `queued_outputs_keep_their_charges_through_settlement`
+   checks checkpoint, terminal and delivery lifetimes. New work uses fallible
+   admission. Copies for mandatory settlement after acceptance use the
+   ledger's infallible accounting so pressure cannot interrupt delivery.
+   No new IO waits were introduced. This covers newly produced extraction
+   outputs, not general accounting for recovered execution state.
+
+   All 117 focused tests passed (22 extractor, 59 engine, 26 hosted and
+   state, 10 PostgreSQL). The hosted File test checks the CSV action's
+   output and provenance. The durable verifier test checks terminal selection
+   after reclaim. The server test harness compiled. Clippy, dependency,
+   tenant isolation, formatting and diff checks passed. No live tests ran.
+
+   Focused local commands for this fix, run from the repository root:
+
+   ```sh
+   mise exec -- cargo nextest run --locked -p wyrd-extract --lib
+   mise exec -- cargo nextest run --locked -p vala-verify --lib -E 'test(/^blocks::engine::tests::/)'
+   mise exec -- cargo nextest run --locked -p wyrd-server --lib --features test-support -E 'test(/hosted::evidence::tests::/) | test(/hosted::index::tests::/) | test(/^verification::state::tests::/) | test(/hosted::blocks::tests::/)'
+   mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration --no-fail-fast --test-threads=1 -E "test(=pg_hosted_files::extract_action_returns_locked_shape) | test(/^pg_citation_index::/) | test(=pg_durable_verifier_work::terminal_selection_and_inspection_use_run_state)"'
+   mise exec -- cargo clippy --locked -p wyrd-extract -p vala-verify -p wyrd-server --tests --features wyrd-server/test-support -- -D warnings
+   mise exec -- cargo check --locked -p wyrd-testing --test server
+   mise run check:deps
+   mise run check:tenant-isolation
+   git diff --check
+   ```
+
+   **Storage verification.** `storage_e2e::validate_line` now retains the
+   input map through validation because TenantEvidence holds a weak reference.
+   The previous GCS emulator returned HTTP 405 when Scribe initiated an XML
+   multipart upload. With Floci GCP 0.14.0, `mise run test:storage:matrix`
+   passed both GCS upload journeys, including inventory publication, and
+   the GCS and Azure misleading-client-hash checks. No live cloud tests ran.
+   The rerun passed all 26 storage tests. GCS create-only overwrite
+   refusal remains a cloud-only check (`handle_crud::gcs_create_only`).
+   Floci ignores the generation precondition. Its multipart and byte
+   verification results do not establish that precondition.
 
 4. **Canonical round trips and truthful views (REQ-005).** At the relocated
    extractor owner, extend its existing fixture/unit harness to round-trip every
@@ -150,6 +297,16 @@ and required distinguishing assertions are fixed below.
    explicit unsupported/truncated results. Owner: extractor pure tests and
    hosted workspace/evidence tests; real consumer journeys cover format mapping
    rather than duplicating every pure parser case in each SDK.
+   **Evidence.** `extract` passed canonical equality, reference coordinates and quotes
+   for nine formats in `extract/tests.rs:585`. `pg_citation_index.rs:743,1804`
+   checks selection confinement and original locations through both consumers.
+   All 31 workspace and inspection tests passed, including original Page
+   and Office coordinates, scratch charges and selection lifetimes
+   (`hosted/workspace/tests.rs:1672,1786`, `hosted/inspection.rs:985`).
+
+   ```sh
+   mise exec -- cargo nextest run --locked -p wyrd-server --lib --features test-support -E 'test(/hosted::inspection::tests::/) | test(/hosted::workspace::tests::/)'
+   ```
 
 5. **Thin clients and server-only parsers (REQ-006, REQ-007).** From real files,
    upload through Rust, Python, TypeScript and CLI, then inspect/pull inventory:
@@ -166,6 +323,30 @@ and required distinguishing assertions are fixed below.
    declarative extraction, fs.extract and Artifact inspection harnesses to catch
    broken consumers. This is relocation proof, not authorization to remove those
    server capabilities or all manually uploaded JSON fixtures.
+   **Evidence.** Inventory, report and version assertions are in the SDK files from
+   entry 1 at Python 1358–1473, Rust 3386–3411 and TypeScript 1603–1616.
+   `authoring.test-d.ts` checks the removed option at compile time.
+   `card_lifecycle.rs:328,358` checks local authoring and CLI flag refusal.
+   The CLI upload uses the
+   in-process CLI in the Python journey.
+   Rerun passed 18 Python and 10 TypeScript authoring tests and two CLI
+   checks. Entry 1 includes the Rust declaration check, all three SDK
+   upload journeys, explicit extraction and Artifact reuse.
+   The manifests and normal direct dependency trees place calamine, csv,
+   gif, hayro, jpeg-decoder, lopdf, png, quick-xml, tiff and zip in
+   wyrd-extract. None is a direct dependency of wyrd-loader. The loader
+   has no extractor dependency. The repository dependency gate passed.
+
+   ```sh
+   mise exec -- cargo tree --locked -p wyrd-loader --depth 1 -e normal
+   mise exec -- cargo tree --locked -p wyrd-extract --depth 1 -e normal
+   ```
+
+   ```sh
+   mise exec -- bash -c 'cd sdks/wyrd-sdk-python && uv run python -m pytest -q tests/unit/cards/test_authoring.py'
+   mise exec -- bash -c 'cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/unit/authoring.test.ts'
+   mise exec -- cargo nextest run --locked -p wyrd-cli --test cli -E 'test(=card_lifecycle::artifact_upload_offers_no_extraction) | test(=card_lifecycle::declare_check_is_local_and_returns_machine_readable_card_projection)'
+   ```
 
 6. **One current authority and no stale workarounds (REQ-008).** Inspect the
    implementation diff and affected docs/examples/tests for obsolete client
@@ -179,6 +360,53 @@ and required distinguishing assertions are fixed below.
    selection/lifecycle/security promises. Do not leave both client-prepared and
    server-indexed workflows normative. Owner: changed authority and consumer
    documents; source inspection and affected docs checks are sufficient proof.
+   **Evidence.** Inspected `architecture/wyrd-design.md` at Artifact upload,
+   citation validation and Agents, tools and workspaces, plus
+   `verifier-artifact-workspaces/spec.md` revision 4 (AC-008 and supersession).
+   The server-only ownership, lazy evidence view, explicit scratch extraction
+   and permitted storage waits agree. See `how-verification-works.mdx:89`,
+   `agent-tools-and-authorization.mdx:82` and the uploaded-files recipe.
+
+   **Offline gate diagnosis.** The docs build first lacked `tslib` despite
+   the frozen lockfile. A clean `mise run docs:install` restored it. The
+   next build rejected language tabs in `track-an-experiment.md`. The same
+   page now uses MDX and explains eventual visibility without the removed
+   recording field. After `mise run docs:generate`, a repeat `mise run docs:check`
+   against the generated candidate in a temporary Git index passed,
+   including accessibility checks for 51 pages.
+
+   The lint failures in `examples/tests/track_an_experiment.rs` and
+   `wyrd-testing/tests/bifrost/oracle/tracking.rs` referenced the retired
+   Recording, association and hardware fields. The independent diagnoses
+   matched the Experiment contract in wyrd-design.md. The tests now read
+   actual visible values after flushing, use linked Cards and named table
+   artifacts, and page tied hardware samples by sequence and ordinal.
+   Oracle then measured 520 filtered bytes versus 440 broad bytes because
+   only the filtered query read run_id. Both now read label and run_id,
+   assert exact pairs, and keep the same scan and byte limits. Both
+   focused Postgres journeys passed.
+
+   Passed the following repository checks. The scope audit included
+   untracked json.rs and the renamed MDX guide, excluded the unrelated
+   local harness, and found no migration or new allow or ignore attributes.
+
+   ```sh
+   mise run fmt:check
+   mise run lints
+   mise run check:tenant-isolation
+   mise run check:deps
+   mise run codegen:check
+   mise run py:format:check
+   mise run py:lints
+   mise run py:typecheck
+   mise run ts:format:check
+   mise run ts:lints
+   mise run ts:napi:check
+   ```
+
+   ```sh
+   mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-rust-examples --test track_an_experiment -P journey --run-ignored=all -E "test(=track_an_experiment_records_a_run)" && cargo nextest run --locked -p wyrd-testing --test oracle -P journey --test-threads=1 --run-ignored=all -E "test(=tracking::tracking_reads_scan_only_their_experiment_and_runs)"'
+   ```
 
 7. **Fair corpus-v2 benchmark and live proof (REQ-009, REQ-010).** From the
    benchmark's generated PDF/CSV bytes, offline tests assert all new trap,
@@ -203,6 +431,14 @@ and required distinguishing assertions are fixed below.
    Use the existing managed Postgres/setup dependencies. If live credentials are
    unavailable, leave live proof explicitly open with the exact missing access;
    offline success does not close it. No new performance benchmark is requested.
+   **Evidence.** **FAIL — live proof open.** OPENAI_API_KEY is unavailable.
+   No live metrics, cost or transcripts were produced. The offline command
+   above passed 14 tests including corpus ground truth, distractors and
+   provider prompts in `tests/unit/test_policy_citations_benchmark.py:98–228,534–620`.
+   The mock journey checks registered input slots, exact outbound text,
+   tool calls and the cited passage at `tests/integration/test_policy_citations_benchmark.py:161–209`.
+   It passed with the eleven Python selections in entry 1. The live pilot
+   remains deferred at the maintainer’s request.
 
 ## Focused verification and handoff
 

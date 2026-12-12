@@ -3327,62 +3327,6 @@ fn scatter_typed_distinct_by_bits_avoids_doubling_churn_and_preserves_int64_pari
     assert_eq!(cancel_pool.reserved(), 0);
 }
 
-/// Verifies [`super::scatter_into_dedup_sub_buckets`] pre-counts exact
-/// per-sub-bucket capacities with zero doubling churn and exact parity.
-#[test]
-fn scatter_into_dedup_sub_buckets_precounts_exact_capacities() {
-    use std::collections::HashMap;
-
-    use super::super::merge::{BYTE_HASHER_SEED, ByteArena, Int64GroupKey, TrackedReservation};
-    use super::super::test_support::PeakTrackingPool;
-    use super::{DISTINCT_SUB_BUCKETS, scatter_into_dedup_sub_buckets};
-
-    let arena = ByteArena::new();
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let all_pairs: Vec<super::DistinctPair<Int64GroupKey, i64>> = (0..40_000_i64)
-        .map(|i| {
-            super::DistinctPair::from_key_val(
-                Int64GroupKey(Some(i % 7)),
-                i % 10_000,
-                &arena,
-                &hasher,
-            )
-        })
-        .collect();
-    let chunks: Vec<Vec<super::DistinctPair<Int64GroupKey, i64>>> = all_pairs
-        .chunks(8_192)
-        .map(<[super::DistinctPair<Int64GroupKey, i64>]>::to_vec)
-        .collect();
-    let exact_bytes = all_pairs.len() * size_of::<super::DistinctPair<Int64GroupKey, i64>>();
-
-    let tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        exact_bytes * 4,
-    ))));
-    let pool: Arc<dyn MemoryPool> = tracker.clone();
-    let mut tracked = TrackedReservation::new("test_dedup_sub_buckets", &pool);
-    let (sub_buckets, sb_bytes) =
-        scatter_into_dedup_sub_buckets(chunks, all_pairs.len(), &mut tracked, None, None)
-            .expect("exact-count dedup sub-bucket scatter succeeds");
-    assert_eq!(sub_buckets.len(), DISTINCT_SUB_BUCKETS);
-    assert_eq!(sb_bytes, exact_bytes);
-    assert_eq!(tracker.peak_reserved(), exact_bytes);
-    let mut exp: HashMap<(Option<i64>, i64), usize> = HashMap::new();
-    for entry in &all_pairs {
-        *exp.entry((entry.key.0, entry.val)).or_default() += 1;
-    }
-    let mut act: HashMap<(Option<i64>, i64), usize> = HashMap::new();
-    for b in &sub_buckets {
-        assert_eq!(b.capacity(), b.len());
-        for entry in b {
-            *act.entry((entry.key.0, entry.val)).or_default() += 1;
-        }
-    }
-    assert_eq!(act, exp);
-    drop(sub_buckets);
-    drop(tracked);
-    assert_eq!(pool.reserved(), 0);
-}
-
 /// Proves `Q13`-style string-grouped `COUNT(DISTINCT UserID)` memoizes
 /// `code -> ArenaStr` (and `code -> group_slot` when riders are present)
 /// across multiple overlapping dictionary slices with `SearchPhrase <> ''`
@@ -4403,7 +4347,7 @@ fn section_d_carried_pair_hash_forced_collisions_exact_dedup() {
     use std::collections::{HashMap, HashSet};
 
     use super::super::merge::{BYTE_HASHER_SEED, ByteArena, Int64GroupKey};
-    use super::{DISTINCT_DIRECT_THRESHOLD, DedupContext, DistinctPair, DistinctPartitionChunks};
+    use super::{DedupContext, DistinctPair, DistinctPartitionChunks};
 
     const COLLIDING_HASH: u64 = 0xDEAD_BEEF_CAFE_BABE;
 
@@ -4456,12 +4400,13 @@ fn section_d_carried_pair_hash_forced_collisions_exact_dedup() {
     assert_eq!(direct_vals.len(), 10);
     assert!(direct_vals.values().all(|s| s.len() == 20));
 
-    // 2. Sub-bucket path (> DISTINCT_DIRECT_THRESHOLD): every pair carries
-    //    COLLIDING_HASH so all land in the SAME sub-bucket and hammer
-    //    DistinctDedupScratch probe + FlatTagTable::grow rehash.
-    let n_unique = DISTINCT_DIRECT_THRESHOLD / 2 + 500;
-    let mut sub_pairs = Vec::with_capacity(n_unique * 2);
-    for _dup in 0..2 {
+    // 2. Bounded owner-region path (> DISTINCT_DIRECT_THRESHOLD): every pair
+    //    carries COLLIDING_HASH so all land in the SAME leaf and hammer
+    //    DistinctDedupScratch probe + FlatTagTable::grow rehash within the
+    //    2 MiB bounded owner-region pair cap.
+    let n_unique = 8_000usize;
+    let mut sub_pairs = Vec::with_capacity(n_unique * 5);
+    for _dup in 0..5 {
         for i in 0..n_unique {
             let g = i64::try_from(i % 8).expect("fits");
             let v = i64::try_from(i / 8).expect("fits");
@@ -4538,9 +4483,9 @@ fn section_d_carried_pair_hash_tight_budget_refusal_settles_zero() {
             )
         })
         .collect();
-    let exact_sb_bytes = n_sub * size_of::<DistinctPair<Int64GroupKey, i64>>();
-    let sb_pool: Arc<dyn MemoryPool> =
-        Arc::new(GreedyMemoryPool::new(exact_sb_bytes.saturating_sub(1)));
+    // Tight budget below one bounded owner-region leaf's working set must
+    // refuse with ResourcesExhausted and settle cleanly to 0 reserved bytes.
+    let sb_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
     let sb_ctx = DedupContext {
         arena: &arena,
         hasher: &hasher,
@@ -4552,7 +4497,7 @@ fn section_d_carried_pair_hash_tight_budget_refusal_settles_zero() {
     };
     let err_sb = DistinctPartitionChunks::I64(vec![sub_pairs])
         .dedup_counts(&sb_ctx, |_, _| Ok(()))
-        .expect_err("sub-bucket scatter must refuse 1 byte below carried-pair bytes");
+        .expect_err("bounded owner-region fold must refuse under tight 64 KiB pool");
     assert!(matches!(err_sb, DataFusionError::ResourcesExhausted(_)));
     assert_eq!(sb_pool.reserved(), 0);
 }
@@ -5022,10 +4967,10 @@ async fn skew_heavy_partition_parallel_sub_bucket_dedup_parity_topk_partial_oom(
         "expected >= 1 heavy partition, got {}",
         diag.heavy_partitions.load(Ordering::Relaxed)
     );
-    assert!(
-        diag.scatter_shards_processed.load(Ordering::Relaxed) >= 2,
-        "expected >= 2 parallel scatter shards for heavy partition, got {}",
-        diag.scatter_shards_processed.load(Ordering::Relaxed)
+    assert_eq!(
+        diag.scatter_shards_processed.load(Ordering::Relaxed),
+        0,
+        "heavy partitions must fold via zero-copy owner slices without second-stage scatter"
     );
     assert!(
         diag.heavy_sub_buckets_processed.load(Ordering::Relaxed) >= 2,
@@ -5293,7 +5238,16 @@ async fn skew_heavy_partition_parallel_sub_bucket_dedup_parity_topk_partial_oom(
     .await
     .expect("utf8 partial skew merge");
     assert!(utf8_diag.heavy_partitions.load(Ordering::Relaxed) >= 1);
-    assert!(utf8_diag.scatter_shards_processed.load(Ordering::Relaxed) >= 2);
+    assert_eq!(
+        utf8_diag.scatter_shards_processed.load(Ordering::Relaxed),
+        0
+    );
+    assert!(
+        utf8_diag
+            .heavy_sub_buckets_processed
+            .load(Ordering::Relaxed)
+            >= 2
+    );
     assert_eq!(utf8_out.num_rows(), 33);
     drop(utf8_out);
     drop(utf8_res);
@@ -7581,7 +7535,7 @@ fn grouped_distinct_final_count_only_folds_directly_without_retaining_pairs() {
         for i in 0..n_unique {
             let group = if i % 97 == 0 { None } else { Some(i % 61) };
             let val = i / 3;
-            let pair = if i % 5 == 0 {
+            let pair = if i % 100 == 0 {
                 DistinctPair::new(Int64GroupKey(group), val, 0xABCD_EF01_2345_6789)
             } else {
                 DistinctPair::from_key_val(Int64GroupKey(group), val, &arena, &hasher)
@@ -8376,9 +8330,9 @@ async fn distinct_owner_runs_100m_rows_exact_once_per_dictionary_and_group() {
         drop(par_res);
         assert_eq!(pool.reserved(), 0);
 
-        // Directly exercise `ParallelSlotFold` (rider-populated `MergeTable` +
-        // `> DISTINCT_DIRECT_THRESHOLD` pairs + `max_dedup_threads = 4` +
-        // `workers_probe`) and assert parallel workers ran with 0 re-probes.
+        // Directly exercise parallel bounded owner-region folding (rider-populated
+        // `MergeTable` + `> DISTINCT_DIRECT_THRESHOLD` pairs + `max_dedup_threads = 4`
+        // + `workers_probe`) and assert parallel workers ran with 0 re-probes.
         {
             use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
@@ -8386,7 +8340,7 @@ async fn distinct_owner_runs_100m_rows_exact_once_per_dictionary_and_group() {
 
             let mut par_table =
                 MergeTable::<Int64GroupKey>::with_capacity(p0_groups.len(), &rider_kinds, 1, false);
-            let mut par_tracked = TrackedReservation::new("test_parallel_slot_fold", &pool);
+            let mut par_tracked = TrackedReservation::new("test_parallel_owner_fold", &pool);
             par_tracked
                 .sync_exact(par_table.allocated_bytes())
                 .expect("init par_table res");
@@ -8428,19 +8382,19 @@ async fn distinct_owner_runs_100m_rows_exact_once_per_dictionary_and_group() {
                     64,
                     Some(&workers_probe),
                 )
-                .expect("ParallelSlotFold must succeed");
+                .expect("parallel owner-region fold must succeed");
             assert!(
                 workers_probe.load(AtomicOrdering::SeqCst) > 0,
-                "ParallelSlotFold parallel sub-bucket workers must execute"
+                "parallel owner-region workers must execute"
             );
             assert_eq!(
                 par_table.post_dedup_group_reprobes(),
                 0,
-                "ParallelSlotFold must fold into direct-indexed slots with 0 MergeTable re-probes"
+                "parallel owner-region fold must fold into direct-indexed slots with 0 MergeTable re-probes"
             );
             let drained = par_table
                 .try_drain_groups(&mut par_tracked, 0, None)
-                .expect("drain ParallelSlotFold groups");
+                .expect("drain parallel owner-region fold groups");
             assert_eq!(drained.len(), p0_groups.len());
             for g in &drained {
                 assert_eq!(

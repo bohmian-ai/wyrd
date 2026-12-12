@@ -2,6 +2,4 @@
 //! Vortex aggregation engine, delegated to the single canonical owner in
 //! [`crate::oracle::memory`].
 
-pub(crate) use crate::oracle::memory::{
-    IngestReservationPool, ScatterAccounting, TrackedReservation,
-};
+pub(crate) use crate::oracle::memory::{IngestReservationPool, TrackedReservation};

@@ -10219,96 +10219,21 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
         return Ok(((0..spec.num_buckets).map(|_| Vec::new()).collect(), 0));
     }
 
-    if spec.num_buckets <= DISTINCT_SCATTER_STACK_HIST_MAX {
-        return scatter_typed_distinct_by_bits_in_place_runs(
-            chunks,
-            total_pairs,
-            spec,
-            arena,
-            hasher,
-            accounting,
-            cancel,
-        );
-    }
-
-    // Wide fanout fallback (`spec.num_buckets > 64`): store resolved bucket
-    // indices in a pre-admitted `Vec<usize>` so Pass 2 still performs 0 hashes.
-    let est_routing_bytes = total_pairs.saturating_mul(size_of::<usize>());
-    accounting.try_grow_with(est_routing_bytes)?;
-    let mut routing: Vec<usize> = Vec::with_capacity(total_pairs);
-    let routing_bytes = routing.capacity().saturating_mul(size_of::<usize>());
-    accounting.try_grow_with(routing_bytes)?;
-
-    let mut counts = vec![0usize; spec.num_buckets];
-    #[cfg(test)]
-    let mut hash_evals = 0usize;
-    for chunk in &chunks {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        for (i, entry) in chunk.iter().enumerate() {
-            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            let h = entry.key.hash_key(arena, hasher);
-            #[cfg(test)]
-            {
-                hash_evals += 1;
-            }
-            let b = spec.bucket_for_hash(h);
-            counts[b] += 1;
-            routing.push(b);
-        }
-    }
-    #[cfg(test)]
-    {
-        SCATTER_HISTOGRAM_GROUP_HASH_EVALS.fetch_add(hash_evals, Ordering::Relaxed);
-        SECOND_SCATTER_INPUT_RECORDS.fetch_add(hash_evals, Ordering::Relaxed);
-    }
-
-    let est_bucket_bytes = total_pairs.saturating_mul(size_of::<DistinctPair<K, V>>());
-    accounting.sync_with(routing_bytes.saturating_add(est_bucket_bytes))?;
-    let mut buckets: DistinctPairBuckets<K, V> = counts
-        .iter()
-        .map(|&cnt| {
-            if cnt > 0 {
-                Vec::with_capacity(cnt)
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-    let bucket_bytes: usize = buckets
-        .iter()
-        .map(|b| b.capacity().saturating_mul(size_of::<DistinctPair<K, V>>()))
-        .sum();
-    accounting.sync_with(routing_bytes.saturating_add(bucket_bytes))?;
-
-    let mut route_idx = 0usize;
-    for chunk in chunks.drain(..) {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        let freed = chunk
-            .capacity()
-            .saturating_mul(size_of::<DistinctPair<K, V>>());
-        for (i, entry) in chunk.into_iter().enumerate() {
-            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            let b = routing[route_idx];
-            route_idx += 1;
-            debug_assert!(buckets[b].len() < buckets[b].capacity());
-            buckets[b].push(entry);
-        }
-        accounting.release_drained(freed);
-        accounting.sync_with(routing_bytes.saturating_add(bucket_bytes))?;
-    }
-    #[cfg(test)]
-    SCATTER_ROUTED_RECORDS.fetch_add(route_idx, Ordering::Relaxed);
-    drop(routing);
-    accounting.sync_with(bucket_bytes)?;
-    Ok((buckets, bucket_bytes))
+    assert!(
+        spec.num_buckets <= DISTINCT_SCATTER_STACK_HIST_MAX,
+        "scatter_typed_distinct_by_bits fanout {} exceeds supported maximum {}",
+        spec.num_buckets,
+        DISTINCT_SCATTER_STACK_HIST_MAX,
+    );
+    scatter_typed_distinct_by_bits_in_place_runs(
+        chunks,
+        total_pairs,
+        spec,
+        arena,
+        hasher,
+        accounting,
+        cancel,
+    )
 }
 
 /// Standard `<= 64`-bucket single-hash 2-pass exact scatter: Pass 1 hashes

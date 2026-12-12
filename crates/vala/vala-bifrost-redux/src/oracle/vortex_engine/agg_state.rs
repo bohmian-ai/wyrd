@@ -592,27 +592,6 @@ impl AccWordLayout {
             dst.push(self.read_slot(group_words, ai, kind));
         }
     }
-
-    /// Unpacks all `num_groups` groups from `acc_words` into a flat `Vec<AccSlot>`
-    /// for batch emission.
-    pub(crate) fn unpack_all(
-        &self,
-        acc_words: &[u64],
-        num_groups: usize,
-        aggs: &[AggKind],
-    ) -> Vec<AccSlot> {
-        let mut out = Vec::with_capacity(num_groups * aggs.len());
-        if self.stride == 0 {
-            return out;
-        }
-        for gi in 0..num_groups {
-            let gw = &acc_words[gi * self.stride..(gi + 1) * self.stride];
-            for (ai, kind) in aggs.iter().enumerate() {
-                out.push(self.read_slot(gw, ai, kind));
-            }
-        }
-        out
-    }
 }
 
 /// Compact 16-byte accumulator state slot for one `(group, aggregate)` pair.
@@ -2880,13 +2859,6 @@ impl ScatterSpec {
         }
     }
 
-    /// Returns the number of scattered input columns (`0` for `COUNT(*)` /
-    /// `DISTINCT` or when all inputs are packed inline into `u128`).
-    #[inline]
-    pub(crate) fn num_cols(&self) -> usize {
-        self.cols.len()
-    }
-
     /// Returns the bitmask isolating pure group-key bits (`u128::MAX` when
     /// inline payload packing is inactive).
     #[inline]
@@ -2938,13 +2910,6 @@ impl<T: Copy + Default> NullableVec<T> {
     fn allocated_bytes(&self) -> usize {
         self.values.capacity() * size_of::<T>()
             + self.nulls.as_ref().map_or(0, |n| n.len().div_ceil(8))
-    }
-
-    /// Clears all buffered values while retaining the backing `values` capacity.
-    #[inline]
-    fn clear(&mut self) {
-        self.values.clear();
-        self.nulls = None;
     }
 
     /// Reserves capacity for at least `additional` more elements.
@@ -3038,20 +3003,6 @@ impl TypedScatterCol {
         }
     }
 
-    /// Clears buffered values while retaining inner vector capacities for reuse.
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        match self {
-            Self::Bool(v) => v.clear(),
-            Self::I16(v) => v.clear(),
-            Self::I32(v) => v.clear(),
-            Self::I64(v) => v.clear(),
-            Self::U64(v) => v.clear(),
-            Self::F64(v) => v.clear(),
-            Self::Str(v) => v.clear(),
-        }
-    }
-
     /// Creates an empty [`TypedScatterCol`] matching the variant of `self`.
     #[must_use]
     pub(crate) fn new_empty_like(&self) -> Self {
@@ -3098,65 +3049,6 @@ impl TypedScatterCol {
             (Self::F64(dst), Self::F64(s)) => dst.push_from(s, row),
             (Self::Str(dst), Self::Str(s)) => dst.push(s[row]),
             _ => unreachable!("mismatched TypedScatterCol variants"),
-        }
-    }
-
-    /// Scatters all rows of `self` into `dsts[indices[i]].cols[col_idx]` using
-    /// a single hoisted variant + nullability check outside the row loop.
-    pub(crate) fn scatter_by_indices<K: super::key_layout::GroupKey>(
-        &self,
-        indices: &[u8],
-        dsts: &mut [super::partitions::PartitionScatter<K>],
-        col_idx: usize,
-    ) {
-        if indices.is_empty() {
-            return;
-        }
-        macro_rules! scatter_nullable {
-            ($src:expr, $variant:ident) => {{
-                if let Some(src_nulls) = &$src.nulls {
-                    for (i, &sb) in indices.iter().enumerate() {
-                        let Self::$variant(dst) = &mut dsts[usize::from(sb)].cols[col_idx] else {
-                            unreachable!();
-                        };
-                        if src_nulls.is_valid(i) {
-                            dst.push_non_null($src.values[i]);
-                        } else {
-                            dst.push_opt(None);
-                        }
-                    }
-                } else {
-                    for (i, &sb) in indices.iter().enumerate() {
-                        let Self::$variant(dst) = &mut dsts[usize::from(sb)].cols[col_idx] else {
-                            unreachable!();
-                        };
-                        dst.push_non_null($src.values[i]);
-                    }
-                }
-            }};
-        }
-        match self {
-            Self::Bool(src) => {
-                for (i, &sb) in indices.iter().enumerate() {
-                    let Self::Bool(dst) = &mut dsts[usize::from(sb)].cols[col_idx] else {
-                        unreachable!();
-                    };
-                    dst.push(src[i]);
-                }
-            }
-            Self::I16(src) => scatter_nullable!(src, I16),
-            Self::I32(src) => scatter_nullable!(src, I32),
-            Self::I64(src) => scatter_nullable!(src, I64),
-            Self::U64(src) => scatter_nullable!(src, U64),
-            Self::F64(src) => scatter_nullable!(src, F64),
-            Self::Str(src) => {
-                for (i, &sb) in indices.iter().enumerate() {
-                    let Self::Str(dst) = &mut dsts[usize::from(sb)].cols[col_idx] else {
-                        unreachable!();
-                    };
-                    dst.push(src[i]);
-                }
-            }
         }
     }
 

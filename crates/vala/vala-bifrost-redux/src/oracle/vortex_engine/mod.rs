@@ -74,7 +74,7 @@ use self::having::HavingPredicate;
 use self::ingest::{FixedPlusStrLane, SegmentScratchBufs, WorkerKeyState, WorkerState};
 use self::key_layout::{CompactFixed64StrKey, GroupKey, KeyLayout};
 use self::memory::{IngestReservationPool, TrackedReservation};
-use self::merge::{MergeRunRequest, aggregate_output_partition};
+use self::merge::{MergeRunRequest, aggregate_output_partition_with_cancel};
 use self::morsel::{MorselScheduler, file_scanned_bytes};
 use self::partitions::{
     FixedPlusStrPartitions, IngestOutput, IngestPartitions, NUM_PARTITIONS, PartitionInput,
@@ -1097,18 +1097,24 @@ impl ExecutionPlan for VortexAggregateExec {
 
             let timer = baseline.elapsed_compute().timer();
             let merge_start = merge_ns_metric.as_ref().map(|_| Instant::now());
-            let batches = aggregate_output_partition(MergeRunRequest {
-                out_part: partition,
-                num_out_parts: spec.output_partitions,
-                ingest: &ingest,
-                aggs: &spec.aggs,
-                scatter_spec: &spec.scatter_spec,
-                mode: spec.output_mode,
-                having: &spec.having,
-                top_k: spec.top_k.as_ref(),
-                output_schema: &spec.output_schema,
-                memory_pool: context.memory_pool(),
-            })?;
+            let merge_cancel = super::bindings::bindings_for_task(&context)
+                .ok()
+                .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()));
+            let batches = aggregate_output_partition_with_cancel(
+                MergeRunRequest {
+                    out_part: partition,
+                    num_out_parts: spec.output_partitions,
+                    ingest: &ingest,
+                    aggs: &spec.aggs,
+                    scatter_spec: &spec.scatter_spec,
+                    mode: spec.output_mode,
+                    having: &spec.having,
+                    top_k: spec.top_k.as_ref(),
+                    output_schema: &spec.output_schema,
+                    memory_pool: context.memory_pool(),
+                },
+                merge_cancel.as_ref(),
+            )?;
             if let (Some(start), Some(counter)) = (merge_start, merge_ns_metric) {
                 counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
             }

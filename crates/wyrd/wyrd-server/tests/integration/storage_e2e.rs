@@ -212,10 +212,6 @@ fn configured_settings(kind: StorageBackendKind) -> StorageSettings {
 /// bucket across runs, so each run removes exactly the prefixes it can produce
 /// instead of accumulating 20 MiB artifacts and metadata forever.
 ///
-/// Objects are listed and deleted one at a time through the backend's own
-/// store, because `fake-gcs-server` refuses a batch delete request with HTTP
-/// 400 while real GCS accepts it.
-///
 /// # Panics
 /// Panics when the cleanup store cannot be built, a prefix cannot be listed,
 /// or an object cannot be deleted, so a lane that silently stops cleaning fails
@@ -905,8 +901,7 @@ async fn gcs_single_put_e2e() {
 
 /// Multipart client/server round trip against the configured GCS bucket.
 ///
-/// Selected by the real-GCS mise task only: `fake-gcs-server` does not
-/// implement GCS XML multipart uploads. `WYRD_STORAGE_URL` must select GCS.
+/// Runs against Floci GCP and real GCS. `WYRD_STORAGE_URL` must select GCS.
 ///
 /// # Panics
 /// Panics when the environment selects another backend or the journey fails.
@@ -934,4 +929,212 @@ async fn azure_multipart_e2e() {
         MULTIPART_PAYLOAD_BYTES,
     )
     .await;
+}
+
+/// Plan, transfer, and complete one verification File through the public
+/// evidence route and `WyrdStorageClient`, declaring `claimed`'s digest and
+/// size but storing `stored`, and return the File's declaration.
+///
+/// # Errors
+/// Returns why planning, transfer, or completion failed.
+async fn upload_declared_file(
+    client: &WyrdClient,
+    claimed: &[u8],
+    stored: &[u8],
+) -> Result<wyrd_spec::verification::execution::InputDeclaration, String> {
+    let planned: EvidencePlanResponse = client
+        .request_json(
+            reqwest::Method::POST,
+            "/v1/verification/evidence",
+            Some(&EvidencePlanRequest {
+                files: vec![EvidenceFile {
+                    sha256: Sha256Hex::digest(claimed),
+                    size_bytes: claimed.len() as u64,
+                }],
+            }),
+        )
+        .await
+        .map_err(|error| format!("the File plans: {error}"))?;
+    let [file] = planned.uploads.as_slice() else {
+        return Err(format!("one File upload is planned: {planned:?}"));
+    };
+    WyrdStorageClient::new(client)
+        .upload_artifact(
+            &file.upload_id,
+            &file.plan,
+            stored.to_vec(),
+            &format!("citation-index-file-{}", file.upload_id),
+        )
+        .await
+        .map_err(|error| format!("the File transfers and completes: {error}"))?;
+    Ok(wyrd_spec::verification::execution::InputDeclaration::File {
+        sha256: Sha256Hex::digest(claimed),
+        size_bytes: claimed.len() as u64,
+        format: wyrd_spec::MediaFormat::Text,
+        filename: None,
+    })
+}
+
+/// What a required-citation validation of line 1 quoting `quote` makes of
+/// the `policy` File `declaration`, read through a fresh evidence reader of
+/// `srv`'s tenant over `index`.
+///
+/// # Errors
+/// Returns why the reader refused the File or could not classify.
+async fn validate_line(
+    srv: &WyrdTestServer,
+    index: &Arc<wyrd_server::verification::hosted::index::CitationIndex>,
+    declaration: wyrd_spec::verification::execution::InputDeclaration,
+    quote: &str,
+) -> Result<Vec<Option<String>>, String> {
+    use vala_verify::blocks::EvidenceReader as _;
+    use wyrd_spec::verification::execution::{Citation, Locator};
+
+    let slot = wyrd_spec::ids::SlotName::new("policy").expect("slot");
+    let evidence = wyrd_server::verification::hosted::evidence::TenantEvidence::new(
+        srv.state().clone(),
+        crate::pg_hosted_artifacts::user(srv.data_tenant_id(), []),
+        wyrd_server::verification::hosted::HostedLimits::default(),
+        wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        Arc::clone(index),
+    );
+    // The execution owns the pinned declarations. The reader borrows them weakly.
+    let slots = Arc::new(std::collections::BTreeMap::from([(
+        slot.clone(),
+        declaration,
+    )]));
+    evidence
+        .admit(&std::collections::BTreeMap::new(), &slots)
+        .await
+        .map_err(|error| format!("admission: {error}"))?;
+    evidence
+        .validate(&[&Citation {
+            slot,
+            locator: Some(Locator::Lines { start: 1, end: 1 }),
+            quote: Some(quote.to_owned()),
+        }])
+        .await
+        .map_err(|error| format!("validation: {error:?}"))
+}
+
+/// The index objects `srv` stored for its tenant.
+///
+/// # Errors
+/// Returns why storage could not be listed.
+async fn index_objects(srv: &WyrdTestServer) -> Result<Vec<String>, String> {
+    let tenant = srv.data_tenant_id();
+    srv.state()
+        .storage
+        .list_objects(&wyrd_storage::tenant_path::ValidatedPath {
+            full: format!("{tenant}/citation-index"),
+            data_tenant_id: tenant,
+            card_uid: String::new(),
+            relative_path: "citation-index".to_owned(),
+        })
+        .await
+        .map_err(|error| format!("index objects list: {error}"))
+}
+
+/// A cloud client that stores other bytes than the digest it declared
+/// never keys the Citation Index by its claim.
+///
+/// Against GCS or Azure, whose upload completion verifies only the stored
+/// object's size, a File declared with one digest but transferred as other
+/// bytes of the same size completes through the public evidence route and
+/// `WyrdStorageClient`. Its validation is then refused by the evidence
+/// reader's own digest check of the bytes it reads back, before any index
+/// lookup, so neither the claimed nor the actual digest gets an index
+/// object. An honest File's validation builds the one index object, named
+/// by the digest of the bytes the server read. Every outcome is held until
+/// the server stops and the run's objects are purged from the shared
+/// bucket.
+///
+/// # Panics
+/// Panics when the server cannot start, the misleading File does not
+/// complete, its claim or bytes reach the index, or the honest File is not
+/// indexed by its digest.
+async fn run_misleading_hash_journey(settings: StorageSettings) {
+    let srv = server_from_settings(settings.clone()).await;
+    let tenant = srv.data_tenant_id();
+    let token = bootstrap_service_jwt(&srv, "citation-index-cloud").await;
+    let client = client_for(&srv, &token);
+    let index = Arc::new(
+        wyrd_server::verification::hosted::index::CitationIndex::new(
+            wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+            u64::MAX,
+        ),
+    );
+    let run = format!("{}", uuid::Uuid::now_v7().simple());
+    let claimed = format!("refunds within 30 days {run}");
+    let substituted = format!("refunds within 90 days {run}");
+    let honest = format!("refunds within 14 days {run}");
+
+    let misleading =
+        upload_declared_file(&client, claimed.as_bytes(), substituted.as_bytes()).await;
+    let refused = match &misleading {
+        Ok(declaration) => Some(validate_line(&srv, &index, declaration.clone(), "90 days").await),
+        Err(_) => None,
+    };
+    let after_refusal = (index.counts(), index_objects(&srv).await);
+    let truthful = upload_declared_file(&client, honest.as_bytes(), honest.as_bytes()).await;
+    let accepted = match &truthful {
+        Ok(declaration) => Some(validate_line(&srv, &index, declaration.clone(), "14 days").await),
+        Err(_) => None,
+    };
+    let after_honest = (index.counts(), index_objects(&srv).await);
+    srv.shutdown().await.expect("shutdown server");
+    purge_journey_objects(&settings, tenant).await;
+
+    misleading.expect("a size-only cloud completion accepts the misleading File");
+    assert_eq!(
+        refused.expect("the misleading File was validated"),
+        Ok(vec![Some(
+            "slot policy has no location {\"lines\":{\"start\":1,\"end\":1}}".to_owned()
+        )]),
+        "the reader refuses the substituted bytes, so they have no location"
+    );
+    let (counts, objects) = after_refusal;
+    assert_eq!(
+        counts,
+        wyrd_server::verification::hosted::index::IndexCounts::default(),
+        "no lookup ran for unverified bytes"
+    );
+    assert_eq!(objects, Ok(Vec::new()), "neither digest is indexed");
+    truthful.expect("the honest File completes");
+    assert_eq!(
+        accepted.expect("the honest File was validated"),
+        Ok(vec![None])
+    );
+    let (counts, objects) = after_honest;
+    assert_eq!(counts.extracted, 1);
+    let digest = Sha256Hex::digest(honest.as_bytes()).to_string();
+    let objects = objects.expect("index objects list");
+    assert!(
+        matches!(&objects[..], [only] if only.ends_with(&format!("/{digest}.json"))),
+        "{objects:?}"
+    );
+}
+
+/// [`run_misleading_hash_journey`] against the configured GCS bucket or
+/// emulator.
+///
+/// Selected by the owning mise task; `WYRD_STORAGE_URL` must select GCS.
+///
+/// # Panics
+/// Panics when the environment selects another backend or the journey fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn gcs_misleading_client_hash_never_keys_the_citation_index() {
+    run_misleading_hash_journey(configured_settings(StorageBackendKind::Gcs)).await;
+}
+
+/// [`run_misleading_hash_journey`] against the configured Azure container
+/// or emulator.
+///
+/// Selected by the owning mise task; `WYRD_STORAGE_URL` must select Azure.
+///
+/// # Panics
+/// Panics when the environment selects another backend or the journey fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn azure_misleading_client_hash_never_keys_the_citation_index() {
+    run_misleading_hash_journey(configured_settings(StorageBackendKind::Azure)).await;
 }

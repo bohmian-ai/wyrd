@@ -280,8 +280,10 @@ multi-process fixtures, Forge fixtures, Bifrost telemetry capture, and the
 capability-target Bifrost journeys. Do not replace them with globally
 serialized shared-container fixtures or in-process engine substitutes.
 
-Storage tests use local emulators (RustFS, fake-gcs, Azurite); providers are
-mocked. Unit tests never need credentials.
+Storage tests use RustFS, Floci GCP and Azurite. Run `mise run test:storage:matrix`
+for local coverage, including GCS XML multipart uploads. The GCS create-only
+test runs against real GCS because Floci 0.14.0 ignores the XML
+`x-goog-if-generation-match` header. Unit tests never need credentials.
 
 ## When a test fails
 

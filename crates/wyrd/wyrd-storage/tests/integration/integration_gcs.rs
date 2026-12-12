@@ -1,11 +1,8 @@
 //! GCS signer contract tests.
 //!
-//! `test:storage:gcs-emu` (part of `test:storage:matrix`) runs the typed HEAD
-//! test against the `fake-gcs-server` emulator. The `gcs_multipart_*` tests run
-//! only in `test:storage:gcs:cloud` against real GCS, because the emulator does
-//! not implement GCS XML multipart uploads. The client-to-server transfer
-//! journey owns multipart byte and download coverage; these tests retain GCS
-//! planning, cleanup, head, and part signing.
+//! Floci GCP exercises HEAD, multipart planning, cleanup and part signing.
+//! The real GCS lane repeats the multipart checks. Server journeys verify
+//! uploaded and downloaded bytes on both.
 
 use std::time::Duration;
 

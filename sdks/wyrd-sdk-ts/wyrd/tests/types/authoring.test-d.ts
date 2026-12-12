@@ -112,3 +112,6 @@ export type Removed = typeof import("wyrd-ai/authoring");
 // One declaration name takes a Card file or bundle path and an authored Card.
 expectTypeOf<string>().toMatchTypeOf<Parameters<Cards["declare"]>[0]>();
 expectTypeOf<verify.Service>().toMatchTypeOf<Parameters<Cards["declare"]>[0]>();
+
+// Document extraction belongs to the server.
+expectTypeOf<"extract">().not.toMatchTypeOf<keyof Parameters<Cards["uploadArtifact"]>[1]>();

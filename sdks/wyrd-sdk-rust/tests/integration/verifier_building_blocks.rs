@@ -3249,233 +3249,363 @@ async fn file_inputs_use_shared_uploads() {
     desk.deployment.shutdown().await;
 }
 
-/// The raw-PDF judge's reply to `request`: first an evidence-view `fs.search`
-/// of the raw mounted `/inputs/policy.pdf`, then an evidence-view `fs.read`
-/// of it, then a pass citing by its issued reference, and quoting whole,
-/// each read page that holds a `MARKER-`; a read that returned none cites
-/// nothing.
-fn judge_raw_pdf(request: &wiremock::Request) -> ResponseTemplate {
-    let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
-    let returned: Vec<Value> = body["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|message| message["role"] == "tool")
-        .filter_map(|message| serde_json::from_str(message["content"].as_str()?).ok())
-        .collect();
-    let call = match &returned[..] {
-        [] => tool_call(
-            "call-search",
-            "fs.search",
-            &json!({ "query": "escalate", "path": "/inputs/policy.pdf", "view": "evidence" }),
-        ),
-        [_] => tool_call(
-            "call-read",
-            "fs.read",
-            &json!({ "path": "/inputs/policy.pdf", "view": "evidence" }),
-        ),
-        [_, read, ..] => {
-            let citations: Vec<Value> = read["units"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|unit| {
-                    unit["text"]
-                        .as_str()
-                        .is_some_and(|text| text.contains("MARKER-"))
-                })
-                .map(|unit| json!({ "reference": unit["reference"], "quote": unit["text"] }))
-                .collect();
-            let verdict = json!({ "outcome": "passed", "reason": "the policy says so", "citations": citations });
-            return completion(json!({ "role": "assistant", "content": verdict.to_string() }));
-        }
-    };
-    completion(json!({ "role": "assistant", "content": null, "tool_calls": [call] }))
-}
+/// Raw document journeys against the repository Postgres server.
+mod pg_tests {
+    use super::*;
 
-/// Verify `raw-pdf-desk-check` as `state` with `policy` and an empty
-/// `judge` input.
-///
-/// # Panics
-/// Panics when the verify is refused.
-async fn verify_raw_pdf(state: &WyrdState, policy: Input) -> VerificationResult {
-    let inputs = Inputs::named([("judge", Input::from(json!({}))), ("policy", policy)]);
-    state
-        .run()
-        .observe()
-        .verify("raw-pdf-desk-check", inputs)
-        .await
-        .expect("the judge runs")
-}
-
-/// Python's raw-PDF journey, from Rust: an uploaded PDF holding a fresh
-/// marker gains no generated files, and `raw-pdf-desk-check`'s judge, which
-/// may only search and read, finds the raw `/inputs/policy.pdf` page on its
-/// first tool call, reads it, and passes the required citation naming page 2
-/// with the marked line quoted, whether the PDF arrives as the uploaded
-/// Artifact or as a File. A key denied both tools gets no marker and no
-/// citation, so the required citation is inconclusive.
-///
-/// # Panics
-/// Panics when the upload, registration, or a verification fails, or a
-/// judgment, tool record, or model request differs.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the repository-managed Postgres journey lifecycle"]
-async fn raw_pdf_is_searched_read_and_cited_without_extraction() {
-    use std::hash::{BuildHasher as _, RandomState};
-    use wyrd_ai::cards::{ArtifactSpec, CardSelector, Metadata};
-    use wyrd_ai::verify::ArtifactRef;
-
-    let upstream = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .and(body_string_contains("FS JUDGE"))
-        .respond_with(judge_raw_pdf)
-        .mount(&upstream)
-        .await;
-    let deployment = Deployment::start_with(
-        WyrdTestServer::builder()
-            .with_verification_runtime_for_test()
-            .with_gateway_provider_root_for_test(
-                upstream.uri().parse().expect("upstream URL parses"),
-            ),
-    )
-    .await;
-    configure_gateway(&deployment.admin()).await;
-    let cards = deployment.cards().await;
-    let marker = format!("MARKER-{:016x}", RandomState::new().hash_one(0_u8));
-    let pdf = std::fs::read_to_string(fixture("cards/artifact_workspaces/marked-policy.pdf"))
-        .expect("the marked policy is ASCII")
-        .replace("MARKER-0000000000000000", &marker);
-    let source = TempDir::new().expect("source directory creates");
-    let file = source.path().join("policy.pdf");
-    std::fs::write(&file, &pdf).expect("policy writes");
-    let metadata: Metadata =
-        serde_json::from_value(json!({ "name": "raw-policy", "version": "1.0.0" }))
-            .expect("metadata parses");
-    let spec = ArtifactSpec {
-        artifact_kind: "file".to_owned(),
-        ..ArtifactSpec::default()
-    };
-    let policy = cards
-        .upload_artifact(source.path(), metadata, spec)
-        .await
-        .expect("the policy uploads");
-    let inventory = cards
-        .list_artifacts(CardSelector::exact(policy.clone()))
-        .await
-        .expect("the inventory reads");
-    let files: Vec<(&str, i64)> = inventory
-        .artifacts
-        .iter()
-        .map(|each| (each.relative_path.as_str(), each.size_bytes))
-        .collect();
-    assert_eq!(
-        files,
-        [(
-            "policy.pdf",
-            i64::try_from(pdf.len()).expect("the size fits")
-        )],
-        "only the original"
-    );
-    let desk = declare(&cards, "cards/artifact_workspaces/raw-pdf-desk.yaml").await;
-    let bundle = pull(&cards, &desk.root).await;
-    let state_as = |key: String| {
-        WyrdState::from_path_with(bundle.path().join("bundle"), deployment.client(&key))
-            .expect("bundle loads offline")
-    };
-    let judge = state_as(
-        deployment
-            .granted_key("raw_pdf_judge", &grants(json!("all")))
-            .await,
-    );
-    let denied = state_as(
-        deployment
-            .granted_key("raw_pdf_denied", &grants(json!({ "tool": "fs.list" })))
-            .await,
-    );
-    let bodies = |requests: Vec<wiremock::Request>| -> Vec<Value> {
-        requests
-            .iter()
-            .filter_map(|request| serde_json::from_slice(&request.body).ok())
-            .collect()
-    };
-
-    for input in [
-        Input::from(ArtifactRef::new(policy.clone(), None)),
-        Input::from(File::path(file.clone())),
-    ] {
-        let asked = upstream.received_requests().await.unwrap_or_default().len();
-        let result = verify_raw_pdf(&judge, input).await;
-        let judged = requirement(&result, "supported");
-        assert_eq!(judged.outcome, RequirementOutcome::Passed, "{judged:#?}");
-        assert_eq!(
-            judged.citations,
-            [Citation {
-                slot: "policy".parse().expect("slot name"),
-                locator: Some(Locator::Page(2)),
-                quote: Some(format!("Outages escalate with code {marker}.")),
-            }],
-            "the marked page of the original is cited: {judged:#?}"
-        );
-        assert!(judged.rejected_citations.is_empty(), "{judged:?}");
-        let details = deployment.details(result.execution_id).await;
-        assert_eq!(
-            tools_for(
-                &checked(&details, "supported").tool_calls,
-                ToolRecipient::Model
-            ),
-            [json!("fs.search"), json!("fs.read")]
-        );
-        let requests = bodies(upstream.received_requests().await.unwrap_or_default());
-        let [first, searched, ..] = &requests[asked..] else {
-            panic!("the judge searches, reads, and answers: {requests:#?}");
-        };
-        assert!(
-            !first.to_string().contains(&marker),
-            "only a tool shows the marker"
-        );
-        let found: Value = searched["messages"]
+    /// Decode the tool results the PDF judge actually received, in call order.
+    ///
+    /// # Panics
+    /// Panics when a tool message does not contain structured JSON.
+    fn pdf_tool_results(body: &Value) -> Vec<Value> {
+        body["messages"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .find(|message| message["role"] == "tool")
-            .and_then(|message| serde_json::from_str(message["content"].as_str()?).ok())
-            .expect("the first tool call returned");
-        assert_eq!(
-            found["matches"][0]["source"],
-            json!({ "slot": "policy", "locator": { "page": 2 } }),
-            "the first search finds the raw page: {found}"
-        );
-        assert!(
-            requests[asked..]
-                .iter()
-                .all(|body| !body.to_string().contains("fs.extract")),
-            "no extraction tool is offered or called"
-        );
+            .expect("the judge receives messages")
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| {
+                serde_json::from_str(message["content"].as_str().expect("tool result text"))
+                    .expect("tool result JSON")
+            })
+            .collect()
     }
 
-    let asked = upstream.received_requests().await.unwrap_or_default().len();
-    let result = verify_raw_pdf(&denied, Input::from(File::path(file))).await;
-    let judged = requirement(&result, "supported");
-    assert_eq!(
-        judged.outcome,
-        RequirementOutcome::Inconclusive,
-        "{judged:#?}"
-    );
-    assert!(judged.citations.is_empty(), "{judged:?}");
-    let requests = bodies(upstream.received_requests().await.unwrap_or_default());
-    let last = requests.last().expect("the judge was asked").to_string();
-    assert_eq!(
-        last.matches(DENIED).count(),
-        2,
-        "both tools are refused: {last}"
-    );
-    assert!(
-        requests[asked..]
+    /// Request one call per turn, then cite the read unit matching the search hit.
+    /// A nested program prints that unit itself. Refusals yield no citation.
+    ///
+    /// # Panics
+    /// Panics when a judge request or a printed unit is malformed.
+    fn judge_raw_pdf(request: &wiremock::Request, calls: &[Value]) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).expect("judge request");
+        let returned = pdf_tool_results(&body);
+        if let Some(call) = calls.get(returned.len()) {
+            return completion(
+                json!({ "role": "assistant", "content": null, "tool_calls": [call] }),
+            );
+        }
+        let cite = |unit: &Value| json!({ "reference": unit["reference"], "quote": unit["text"] });
+        let citation = match &returned[..] {
+            [found, read] => read["units"].as_array().and_then(|units| {
+                units
+                    .iter()
+                    .find(|unit| unit["source"] == found["matches"][0]["source"])
+                    .map(cite)
+            }),
+            [code] => code["output"].as_str().map(|printed| {
+                cite(&serde_json::from_str(printed).expect("the program prints the matching unit"))
+            }),
+            _ => None,
+        };
+        let citations: Vec<Value> = citation.into_iter().collect();
+        let verdict =
+            json!({ "outcome": "passed", "reason": "the policy says so", "citations": citations });
+        completion(json!({ "role": "assistant", "content": verdict.to_string() }))
+    }
+
+    /// Run one raw-PDF verification and return just that judge's upstream requests.
+    ///
+    /// # Panics
+    /// Panics when the verify is refused or a request is malformed.
+    async fn verify_raw_pdf(
+        upstream: &MockServer,
+        state: &WyrdState,
+        verifier: &str,
+        policy: Input,
+        calls: Vec<Value>,
+    ) -> (VerificationResult, Vec<Value>) {
+        let judge = Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("FS JUDGE"))
+            .respond_with(move |request: &wiremock::Request| judge_raw_pdf(request, &calls))
+            .mount_as_scoped(upstream)
+            .await;
+        let inputs = Inputs::named([("judge", Input::from(json!({}))), ("policy", policy)]);
+        let result = state
+            .run()
+            .observe()
+            .verify(verifier, inputs)
+            .await
+            .expect("the judge runs");
+        let requests = judge
+            .received_requests()
+            .await
             .iter()
-            .all(|body| !body.to_string().contains(&marker)),
-        "no refused path hands the marker to the model"
-    );
-    deployment.shutdown().await;
+            .map(|request| serde_json::from_slice(&request.body).expect("judge request"))
+            .collect();
+        (result, requests)
+    }
+
+    /// Python's raw-PDF journey, from Rust: an uploaded PDF holding a fresh
+    /// marker gains no generated files, and `raw-pdf-desk-check`'s judge, which
+    /// may only search and read, finds the raw `/inputs/policy.pdf` page on its
+    /// first tool call, reads it, and passes the required citation naming page 2
+    /// with the marked line quoted, whether the PDF arrives as the uploaded
+    /// Artifact or as a File. Nested calls cite the same page. Denied tools,
+    /// missing paths and undeclared tools disclose no marker or citation.
+    ///
+    /// # Panics
+    /// Panics when the upload, registration, or a verification fails, or a
+    /// judgment, tool record, or model request differs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn raw_pdf_is_searched_read_and_cited_without_extraction() {
+        use std::hash::{BuildHasher as _, RandomState};
+        use wyrd_ai::cards::{ArtifactSpec, CardSelector, Metadata};
+        use wyrd_ai::verify::ArtifactRef;
+
+        let upstream = MockServer::start().await;
+        let deployment = Deployment::start_with(
+            WyrdTestServer::builder()
+                .with_verification_runtime_for_test()
+                .with_gateway_provider_root_for_test(
+                    upstream.uri().parse().expect("upstream URL parses"),
+                ),
+        )
+        .await;
+        configure_gateway(&deployment.admin()).await;
+        let cards = deployment.cards().await;
+        let marker = format!("MARKER-{:016x}", RandomState::new().hash_one(0_u8));
+        let pdf = std::fs::read_to_string(fixture("cards/artifact_workspaces/marked-policy.pdf"))
+            .expect("the marked policy is ASCII")
+            .replace("MARKER-0000000000000000", &marker);
+        let source = TempDir::new().expect("source directory creates");
+        let file = source.path().join("policy.pdf");
+        std::fs::write(&file, &pdf).expect("policy writes");
+        let metadata: Metadata =
+            serde_json::from_value(json!({ "name": "raw-policy", "version": "1.0.0" }))
+                .expect("metadata parses");
+        let spec = ArtifactSpec {
+            artifact_kind: "file".to_owned(),
+            ..ArtifactSpec::default()
+        };
+        let policy = cards
+            .upload_artifact(source.path(), metadata, spec)
+            .await
+            .expect("the policy uploads");
+        let inventory = cards
+            .list_artifacts(CardSelector::exact(policy.clone()))
+            .await
+            .expect("the inventory reads");
+        let files: Vec<(&str, i64)> = inventory
+            .artifacts
+            .iter()
+            .map(|each| (each.relative_path.as_str(), each.size_bytes))
+            .collect();
+        assert_eq!(
+            files,
+            [(
+                "policy.pdf",
+                i64::try_from(pdf.len()).expect("the size fits")
+            )],
+            "only the original"
+        );
+        let registered = cards
+            .get(CardSelector::exact(policy.clone()))
+            .await
+            .expect("the policy reads");
+        let wyrd_ai::Spec::Artifact(artifact) = registered.spec else {
+            panic!("the uploaded policy is an Artifact");
+        };
+        assert!(
+            artifact.metadata.is_empty(),
+            "no extraction report: {artifact:?}"
+        );
+        let desk = declare(&cards, "cards/artifact_workspaces/raw-pdf-desk.yaml").await;
+        let bundle = pull(&cards, &desk.root).await;
+        let state_as = |key: String| {
+            WyrdState::from_path_with(bundle.path().join("bundle"), deployment.client(&key))
+                .expect("bundle loads offline")
+        };
+        let judge = state_as(
+            deployment
+                .granted_key("raw_pdf_judge", &grants(json!("all")))
+                .await,
+        );
+        let denied = state_as(
+            deployment
+                .granted_key("raw_pdf_denied", &grants(json!({ "tool": "fs.list" })))
+                .await,
+        );
+        let search_read = |path: &str| {
+            vec![
+                tool_call(
+                    "call-search",
+                    "fs.search",
+                    &json!({ "query": "escalate", "path": path, "view": "evidence" }),
+                ),
+                tool_call(
+                    "call-read",
+                    "fs.read",
+                    &json!({ "path": path, "view": "evidence" }),
+                ),
+            ]
+        };
+        let mounted = "/inputs/policy.pdf";
+        let cited = Citation {
+            slot: "policy".parse().expect("slot name"),
+            locator: Some(Locator::Page(2)),
+            quote: Some(format!("Outages escalate with code {marker}.")),
+        };
+        let check = "raw-pdf-desk-check";
+        for input in [
+            Input::from(ArtifactRef::new(policy.clone(), None)),
+            Input::from(ArtifactRef::new(policy.clone(), None)),
+            Input::from(File::path(file.clone())),
+        ] {
+            let (result, requests) =
+                verify_raw_pdf(&upstream, &judge, check, input, search_read(mounted)).await;
+            let judged = requirement(&result, "supported");
+            assert_eq!(result.outcome.verdict, VerificationVerdict::Passed);
+            assert_eq!(judged.outcome, RequirementOutcome::Passed, "{judged:#?}");
+            assert_eq!(
+                judged.citations,
+                std::slice::from_ref(&cited),
+                "{judged:#?}"
+            );
+            assert!(judged.rejected_citations.is_empty(), "{judged:?}");
+            let details = deployment.details(result.execution_id).await;
+            assert_eq!(
+                tools_for(
+                    &checked(&details, "supported").tool_calls,
+                    ToolRecipient::Model
+                ),
+                [json!("fs.search"), json!("fs.read")]
+            );
+            let [first, searched, answered] = &requests[..] else {
+                panic!("the judge searches, reads, and answers: {requests:#?}");
+            };
+            assert!(
+                !first.to_string().contains(&marker),
+                "only a tool shows the marker"
+            );
+            let [found] = &pdf_tool_results(searched)[..] else {
+                panic!("the first tool call returned: {searched}");
+            };
+            let [hit] = &found["matches"].as_array().expect("search matches")[..] else {
+                panic!("one page matches: {found}");
+            };
+            assert_eq!(hit["path"], mounted);
+            assert_eq!(
+                hit["source"],
+                json!({ "slot": "policy", "locator": { "page": 2 } })
+            );
+            assert!(
+                hit["text"].as_str().expect("passage").contains(&marker),
+                "{hit}"
+            );
+            let [_, read] = &pdf_tool_results(answered)[..] else {
+                panic!("the second tool call returned: {answered}");
+            };
+            assert_eq!(read["units"][1]["source"], hit["source"]);
+            assert!(
+                requests
+                    .iter()
+                    .all(|body| !body.to_string().contains("fs.extract")),
+                "no extraction tool is offered or called"
+            );
+        }
+
+        let source = "import json
+path = '/inputs/policy.pdf'
+found = await call_tool('fs.search', {'query': 'escalate', 'path': path, 'view': 'evidence'})
+read = await call_tool('fs.read', {'path': path, 'view': 'evidence'})
+page = found['matches'][0]['source']
+[unit] = [unit for unit in read['units'] if unit['source'] == page]
+print(json.dumps(unit))";
+        let (result, requests) = verify_raw_pdf(
+            &upstream,
+            &judge,
+            "raw-pdf-desk-code",
+            Input::from(ArtifactRef::new(policy, None)),
+            vec![tool_call(
+                "call-code",
+                "code.run",
+                &json!({"source": source}),
+            )],
+        )
+        .await;
+        let judged = requirement(&result, "supported");
+        assert_eq!(
+            result.outcome.verdict,
+            VerificationVerdict::Passed,
+            "{judged:#?}"
+        );
+        assert_eq!(judged.citations, [cited]);
+        assert!(judged.rejected_citations.is_empty());
+        let details = deployment.details(result.execution_id).await;
+        let records = &checked(&details, "supported").tool_calls;
+        assert_eq!(
+            tools_for(records, ToolRecipient::Model),
+            [json!("code.run")]
+        );
+        assert_eq!(
+            tools_for(records, ToolRecipient::Code),
+            [json!("fs.search"), json!("fs.read")]
+        );
+        assert!(
+            records.iter().all(|call| call.error.is_none()),
+            "{records:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|body| !body.to_string().contains("fs.extract"))
+        );
+
+        for (state, calls, code, rule) in [
+            (&denied, search_read(mounted), DENIED, None),
+            (
+                &judge,
+                search_read("/inputs/missing.pdf"),
+                "WYRD_SPEC_400_VALIDATION",
+                Some("workspace_missing"),
+            ),
+            (
+                &judge,
+                vec![tool_call(
+                    "call-extract",
+                    "fs.extract",
+                    &json!({"path": mounted, "output_path": "/work/policy.json"}),
+                )],
+                "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
+                None,
+            ),
+        ] {
+            let expected = calls.len();
+            let (result, requests) = verify_raw_pdf(
+                &upstream,
+                state,
+                check,
+                Input::from(File::path(file.clone())),
+                calls,
+            )
+            .await;
+            let judged = requirement(&result, "supported");
+            assert_eq!(result.outcome.verdict, VerificationVerdict::Inconclusive);
+            assert_eq!(
+                judged.outcome,
+                RequirementOutcome::Inconclusive,
+                "{judged:#?}"
+            );
+            assert!(judged.citations.is_empty(), "{judged:?}");
+            let returned = pdf_tool_results(requests.last().expect("the judge was asked"));
+            assert_eq!(returned.len(), expected, "{returned:?}");
+            for refusal in returned {
+                assert_eq!(refusal["code"], code, "{refusal}");
+                assert_eq!(refusal["details"]["rule"].as_str(), rule, "{refusal}");
+            }
+            assert!(
+                requests
+                    .iter()
+                    .all(|body| !body.to_string().contains(&marker)),
+                "no refused path hands the marker to the model"
+            );
+            assert!(
+                !serde_json::to_string(judged)
+                    .expect("requirement serializes")
+                    .contains(&marker),
+                "no refused path hands the marker to the caller"
+            );
+        }
+        deployment.shutdown().await;
+    }
 }

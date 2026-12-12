@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import json
@@ -417,19 +418,66 @@ def _install_fake_providers(monkeypatch: pytest.MonkeyPatch, sent: list[dict[str
     monkeypatch.setattr(control_raw.genai, "Client", FakeGemini)
 
 
-def _control_outbound(request: dict[str, Any]) -> tuple[str, str]:
-    """(system text, question text) exactly as a Control request carried them."""
+def _control_outbound(request: dict[str, Any], documents: PolicyCorpus | None) -> tuple[str, str]:
+    """Separate the authored question from the exact document parts sent to the provider."""
     provider = request["provider"]
+    text_type: dict[str, str]
     if provider == "openai":
-        system, user = request["instructions"], request["input"][0]["content"]
+        system, messages = request["instructions"], request["input"]
+        text_type = {"type": "input_text"}
     elif provider == "anthropic":
-        system, user = request["system"], request["messages"][0]["content"]
+        system, messages = request["system"], request["messages"]
+        text_type = {"type": "text"}
     else:
         system = request["config"].system_instruction
-        user = request["contents"][0].parts[-1].text
-    if isinstance(user, list):  # Control A: document parts, then the question as the last part.
-        user = user[-1]["text"]
-    return system, user
+        messages = [m.model_dump(exclude_none=True) for m in request["contents"]]
+        text_type = {}
+
+    assert len(messages) == 1
+    message = messages[0]
+    assert message["role"] == "user"
+    content = message["parts" if provider == "gemini" else "content"]
+    if documents is None and provider != "gemini":
+        assert isinstance(content, str)
+        return system, content
+
+    expected: list[dict[str, Any]] = []
+    if documents is not None:
+        for name, data in (
+            (ACTIVE_POLICY_FILE, documents.active_pdf_bytes),
+            (SUPERSEDED_POLICY_FILE, documents.superseded_pdf_bytes),
+        ):
+            if provider == "gemini":
+                expected.append({"text": f"File: {name}"})
+                expected.append({"inline_data": {"mime_type": "application/pdf", "data": data}})
+            elif provider == "openai":
+                expected.append(
+                    {
+                        "type": "input_file",
+                        "filename": name,
+                        "file_data": f"data:application/pdf;base64,{base64.b64encode(data).decode('ascii')}",
+                    }
+                )
+            else:
+                expected.append(
+                    {
+                        "type": "document",
+                        "title": name,
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": base64.b64encode(data).decode("ascii"),
+                        },
+                    }
+                )
+        csv_text = (
+            f"File: {FEE_SCHEDULE_FILE}\n```csv\n{documents.fee_csv_bytes.decode('utf-8')}```"
+        )
+        expected.append({**text_type, "text": csv_text})
+
+    question = content[-1]["text"]
+    assert content == [*expected, {**text_type, "text": question}]
+    return system, question
 
 
 class _FakeWyrd:
@@ -552,16 +600,19 @@ def test_authored_prompt_is_identical_at_every_arm_and_provider_boundary(
                 assert arm.ask(q).error is None
                 [request] = sent[before:]
                 assert request["provider"] == provider
-                observed[(arm_name, provider, q.id)] = _control_outbound(request)
+                observed[(arm_name, provider, q.id)] = _control_outbound(
+                    request, corpus if arm_name == "control_raw" else None
+                )
         with WyrdCitedArm.open(model, corpus) as arm:
             prompt = fake_wyrd.agents[-1]["prompt"]
             for q in questions:
                 assert arm.ask(q).error is None
                 # The declared prompt, rendered with the question exactly as the arm sent it.
                 rendered = prompt.render(question=fake_wyrd.verify_calls[-1]["question"])
+                assert len(rendered.messages) == 1
                 observed[("wyrd_cited", provider, q.id)] = (
                     _text_of(rendered.system),
-                    _text_of(rendered.messages[-1]),
+                    _text_of(rendered.messages[0]),
                 )
 
     assert len(observed) == 3 * len(MODELS) * len(questions)

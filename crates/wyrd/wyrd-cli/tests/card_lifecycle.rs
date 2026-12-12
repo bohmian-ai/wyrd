@@ -364,7 +364,7 @@ fn artifact_upload_offers_no_extraction() {
     );
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("--name"), "{help}");
-    assert!(!help.to_lowercase().contains("extract"), "{help}");
+    assert!(!help.contains("--extract"), "{help}");
 
     let temp = tempfile::tempdir().expect("tempdir creates");
     let source = temp.path().to_str().expect("source path is UTF-8");

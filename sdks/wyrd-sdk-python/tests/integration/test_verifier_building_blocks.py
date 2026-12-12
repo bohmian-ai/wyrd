@@ -1465,6 +1465,7 @@ def test_artifact_upload_publishes_documents_unparsed(cards: Cards, tmp_path: Pa
 
     uploaded = cli.artifact_upload(source, name="cli-handbook", version="1.0.0")
     assert uploaded.version == "1.0.0"
+    assert cards.get(uploaded).spec == {"artifact_kind": "file"}, "no report is added"
     listed = cli.artifact_files(name="cli-handbook", version="1.0.0")
     assert {each["relative_path"]: each["size_bytes"] for each in listed["artifacts"]} == exact
     (source / "handbook.md").write_text("# Handbook\nEscalate to the director.\n")

@@ -22,7 +22,12 @@ from wyrd.client import WyrdClient
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer
 
-from benchmarks.policy_citations.corpus import ACTIVE_POLICY_FILE, generate_policy_corpus
+from benchmarks.policy_citations.corpus import (
+    ACTIVE_POLICY_FILE,
+    FEE_SCHEDULE_FILE,
+    SUPERSEDED_POLICY_FILE,
+    generate_policy_corpus,
+)
 from benchmarks.policy_citations.grader import ObservedCitation, grade_answer
 from benchmarks.policy_citations.task import SYSTEM_INSTRUCTION, question_text
 from benchmarks.policy_citations.wyrd_cited import (
@@ -155,17 +160,31 @@ def test_wyrd_arm_cites_the_raw_policy_its_first_search_returned(tmp_path: Path)
         }
         [declared] = cards.list(kind="Agent", name="policy-citation-analyst").refs
         analyst_card = cards.get(declared)
+        [checked] = cards.list(kind="Verifier", name="policy-qa").refs
+        verifier = cards.get(checked).spec
 
     # The arm uploads the raw files only and declares search, read and code.run alone.
     assert inventories == {slot: [file] for slot, (file, _) in DOCUMENTS.items()}
     assert analyst_card.spec["tool_names"] == TOOL_NAMES == ["fs.search", "fs.read", "code.run"]
+    # Every corpus file is mounted at its own path from its own input slot.
+    [requirement] = verifier["requirements"]
+    assert requirement["check"]["workspace"] == {
+        f"/inputs/{ACTIVE_POLICY_FILE}": "inputs.policy_v2",
+        f"/inputs/{SUPERSEDED_POLICY_FILE}": "inputs.policy_v1",
+        f"/inputs/{FEE_SCHEDULE_FILE}": "inputs.fee_schedule",
+    }, requirement
+    assert {slot: verifier["inputs"][slot]["formats"] for slot in DOCUMENTS} == {
+        "policy_v2": ["pdf"],
+        "policy_v1": ["pdf"],
+        "fee_schedule": ["csv"],
+    }, verifier["inputs"]
 
     # Turn 1 carries the shared instruction and question, and offers no extraction.
     requests = [each.body for each in upstream.to("/v1/responses")]
     [first, answered] = requests
     assert first["instructions"] == SYSTEM_INSTRUCTION, first
     [asked] = [item for item in first["input"] if item.get("role") == "user"]
-    assert json.dumps(question_text(QUESTION))[1:-1] in json.dumps(asked), asked
+    assert asked["content"] == [{"type": "input_text", "text": question_text(QUESTION)}], asked
     assert all("fs.extract" not in json.dumps(each) for each in requests)
 
     # The first search reads the raw mounted PDF's page; the server validates the citation.

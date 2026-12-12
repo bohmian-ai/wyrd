@@ -44,6 +44,7 @@ use tokio_util::sync::CancellationToken;
 use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
 use vortex::mask::Mask;
 
+use crate::oracle::memory::pool_owner_region_bytes;
 use crate::oracle::vortex_engine::vector::resolve_arrow_dict_entry;
 use crate::storage::CachedDecodedVarBinView;
 use crate::storage::file_cache::{FlatDict, RetainedFlatDict};
@@ -3801,7 +3802,13 @@ fn dedup_dict_partition_counts<V: DistinctValue>(
     }
 
     let mut on_unique_count = on_unique_count;
-    let max_pair_slots = split_dict_owner_region_pair_cap::<V>(DISTINCT_OWNER_REGION_DEFAULT_BYTES);
+    let owner_region_bytes = pool_owner_region_bytes(ctx.memory_pool, 1);
+    let max_pair_slots =
+        split_dict_owner_region_pair_cap::<V>(owner_region_bytes).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted(format!(
+                "distinct dict owner region ({owner_region_bytes} bytes) cannot fit a single pair"
+            ))
+        })?;
     let fold_cfg = OwnerFoldConfig {
         arena: ctx.arena,
         hasher: ctx.hasher,
@@ -5411,15 +5418,20 @@ fn fold_dict_partition_into_table<V: DistinctValue>(
         }
         drop(dedup);
     } else {
-        let max_pair_slots =
-            split_dict_owner_region_partial_pair_cap::<V>(DISTINCT_OWNER_REGION_DEFAULT_BYTES);
+        let owner_region_bytes = pool_owner_region_bytes(ctx.memory_pool, 1);
+        let max_pair_slots = split_dict_owner_region_partial_pair_cap::<V>(owner_region_bytes)
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "distinct dict partial owner region ({owner_region_bytes} bytes) cannot fit a single pair"
+                ))
+            })?;
         let fold_cfg = OwnerFoldConfig {
             arena: ctx.arena,
             hasher: ctx.hasher,
             cancel: ctx.cancel,
             max_pair_slots,
             filter_by_group_hash: false,
-            partial_region_bytes: Some(DISTINCT_OWNER_REGION_DEFAULT_BYTES),
+            partial_region_bytes: Some(owner_region_bytes),
         };
         let dict_cfg = DictOwnerFoldConfig {
             cfg: fold_cfg,
@@ -6049,21 +6061,25 @@ fn stream_typed_dict_owner_slice_into_heavy_state<V: DistinctValue>(
     let mut w_tracked =
         TrackedReservation::new("FusedDistinct::heavy_dict_owner_slice", ctx.memory_pool);
     let mut dedup = DictDedupScratch::<V>::new();
+    let concurrent_owners = std::thread::available_parallelism().map_or(1, usize::from);
+    let owner_region_bytes = pool_owner_region_bytes(ctx.memory_pool, concurrent_owners);
     let max_pair_slots = if ctx.mode.is_partial() {
-        split_dict_owner_region_partial_pair_cap::<V>(DISTINCT_OWNER_REGION_DEFAULT_BYTES)
+        split_dict_owner_region_partial_pair_cap::<V>(owner_region_bytes)
     } else {
-        split_dict_owner_region_pair_cap::<V>(DISTINCT_OWNER_REGION_DEFAULT_BYTES)
-    };
+        split_dict_owner_region_pair_cap::<V>(owner_region_bytes)
+    }
+    .ok_or_else(|| {
+        DataFusionError::ResourcesExhausted(format!(
+            "distinct heavy dict owner region ({owner_region_bytes} bytes) cannot fit a single pair"
+        ))
+    })?;
     let fold_cfg = OwnerFoldConfig {
         arena: ctx.arena,
         hasher: ctx.hasher,
         cancel: ctx.cancel,
         max_pair_slots,
         filter_by_group_hash: false,
-        partial_region_bytes: ctx
-            .mode
-            .is_partial()
-            .then_some(DISTINCT_OWNER_REGION_DEFAULT_BYTES),
+        partial_region_bytes: ctx.mode.is_partial().then_some(owner_region_bytes),
     };
     let dict_cfg = DictOwnerFoldConfig {
         cfg: fold_cfg,
@@ -7734,21 +7750,25 @@ fn stream_typed_owner_slice_into_heavy_state<K: MergeGroupKey, V: DistinctValue>
     let mut w_tracked =
         TrackedReservation::new("FusedDistinct::heavy_owner_slice", ctx.memory_pool);
     let mut dedup = DistinctDedupScratch::<K, V>::new();
+    let concurrent_owners = std::thread::available_parallelism().map_or(1, usize::from);
+    let owner_region_bytes = pool_owner_region_bytes(ctx.memory_pool, concurrent_owners);
     let max_pair_slots = if ctx.mode.is_partial() {
-        split_owner_region_partial_pair_cap::<K, V>(DISTINCT_OWNER_REGION_DEFAULT_BYTES)
+        split_owner_region_partial_pair_cap::<K, V>(owner_region_bytes)
     } else {
-        split_owner_region_pair_cap::<K, V>(DISTINCT_OWNER_REGION_DEFAULT_BYTES)
-    };
+        split_owner_region_pair_cap::<K, V>(owner_region_bytes)
+    }
+    .ok_or_else(|| {
+        DataFusionError::ResourcesExhausted(format!(
+            "distinct heavy owner region ({owner_region_bytes} bytes) cannot fit a single pair"
+        ))
+    })?;
     let cfg = OwnerFoldConfig {
         arena: ctx.arena,
         hasher: ctx.hasher,
         cancel: ctx.cancel,
         max_pair_slots,
         filter_by_group_hash: false,
-        partial_region_bytes: ctx
-            .mode
-            .is_partial()
-            .then_some(DISTINCT_OWNER_REGION_DEFAULT_BYTES),
+        partial_region_bytes: ctx.mode.is_partial().then_some(owner_region_bytes),
     };
     let mut acc_bytes = 0usize;
     fold_owner_region_subsplit(
@@ -8146,14 +8166,6 @@ impl<K: MergeGroupKey> LocalGroupCounts<K> {
     }
 }
 
-/// Default bounded owner-region byte budget (`2 MiB`) shared between the
-/// deduplication pair table and the group accumulator during one-round
-/// owner-region distinct folding.
-const DISTINCT_OWNER_REGION_DEFAULT_BYTES: usize = 2 * 1024 * 1024;
-
-/// Minimum bounded pair-table capacity allowed by [`split_owner_region_pair_cap`].
-const DISTINCT_OWNER_REGION_MIN_PAIRS: usize = 64;
-
 /// Test-only counter recording total bounded owner-region distinct folds
 /// completed without destination-bucket repartition copies.
 #[cfg(test)]
@@ -8227,77 +8239,70 @@ fn owner_region_retained_bytes_for_sizes(
     pair_bytes.saturating_add(acc_bytes)
 }
 
-/// Computes the exact largest pair-table capacity `>= DISTINCT_OWNER_REGION_MIN_PAIRS`
-/// whose rounded power-of-two `Vec` + [`FlatTagTable`] + slot-cache retained
-/// bytes for both the pair dedup table and the group accumulator fit strictly
-/// within `region_bytes`.
+/// Binary-searches the largest positive entry count `<= max_hi` whose
+/// `bytes_for_n(n)` stays strictly `<= region_bytes`, returning `None` when
+/// even a single entry cannot fit within `region_bytes`.
 #[inline]
 #[must_use]
-fn split_owner_region_pair_cap<K: MergeGroupKey, V: DistinctValue>(region_bytes: usize) -> usize {
-    let cache_bytes = DENSE_INT_GROUP_LIMIT.saturating_mul(size_of::<u32>());
-    let mut lo = DISTINCT_OWNER_REGION_MIN_PAIRS;
-    let mut hi = (region_bytes / size_of::<DistinctPair<K, V>>().max(1))
-        .max(DISTINCT_OWNER_REGION_MIN_PAIRS);
-    if owner_region_retained_bytes_for_sizes(
-        lo,
-        size_of::<DistinctPair<K, V>>(),
-        size_of::<K>(),
-        cache_bytes,
-    ) > region_bytes
-    {
-        return DISTINCT_OWNER_REGION_MIN_PAIRS;
+fn max_fitting_owner_entries(
+    region_bytes: usize,
+    max_hi: usize,
+    bytes_for_n: impl Fn(usize) -> usize,
+) -> Option<usize> {
+    if bytes_for_n(1) > region_bytes {
+        return None;
     }
+    let mut lo = 1usize;
+    let mut hi = max_hi.max(1);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        if owner_region_retained_bytes_for_sizes(
-            mid,
-            size_of::<DistinctPair<K, V>>(),
-            size_of::<K>(),
-            cache_bytes,
-        ) <= region_bytes
-        {
+        if bytes_for_n(mid) <= region_bytes {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    lo
+    Some(lo)
+}
+
+/// Computes the exact largest pair-table capacity whose rounded power-of-two
+/// `Vec` + [`FlatTagTable`] + slot-cache retained bytes for both the pair dedup
+/// table and the group accumulator fit strictly within `region_bytes`, or
+/// `None` when even a single pair cannot fit.
+#[inline]
+#[must_use]
+fn split_owner_region_pair_cap<K: MergeGroupKey, V: DistinctValue>(
+    region_bytes: usize,
+) -> Option<usize> {
+    let cache_bytes = DENSE_INT_GROUP_LIMIT.saturating_mul(size_of::<u32>());
+    let hi = region_bytes / size_of::<DistinctPair<K, V>>().max(1);
+    max_fitting_owner_entries(region_bytes, hi, |n| {
+        owner_region_retained_bytes_for_sizes(
+            n,
+            size_of::<DistinctPair<K, V>>(),
+            size_of::<K>(),
+            cache_bytes,
+        )
+    })
 }
 
 /// Dictionary-keyed counterpart to [`split_owner_region_pair_cap`], computing
 /// the largest pair-table capacity whose rounded `Vec` + [`FlatTagTable`] +
-/// slot-cache retained bytes fit strictly within `region_bytes`.
+/// slot-cache retained bytes fit strictly within `region_bytes`, or `None` when
+/// even a single pair cannot fit.
 #[inline]
 #[must_use]
-fn split_dict_owner_region_pair_cap<V: DistinctValue>(region_bytes: usize) -> usize {
+fn split_dict_owner_region_pair_cap<V: DistinctValue>(region_bytes: usize) -> Option<usize> {
     let cache_bytes = DICT_LOCAL_SLOT_CACHE_SLOTS.saturating_mul(size_of::<DictCodeSlotEntry>());
-    let mut lo = DISTINCT_OWNER_REGION_MIN_PAIRS;
-    let mut hi = (region_bytes / size_of::<DictDistinctPair<V>>().max(1))
-        .max(DISTINCT_OWNER_REGION_MIN_PAIRS);
-    if owner_region_retained_bytes_for_sizes(
-        lo,
-        size_of::<DictDistinctPair<V>>(),
-        size_of::<DictCodeRef>(),
-        cache_bytes,
-    ) > region_bytes
-    {
-        return DISTINCT_OWNER_REGION_MIN_PAIRS;
-    }
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if owner_region_retained_bytes_for_sizes(
-            mid,
+    let hi = region_bytes / size_of::<DictDistinctPair<V>>().max(1);
+    max_fitting_owner_entries(region_bytes, hi, |n| {
+        owner_region_retained_bytes_for_sizes(
+            n,
             size_of::<DictDistinctPair<V>>(),
             size_of::<DictCodeRef>(),
             cache_bytes,
-        ) <= region_bytes
-        {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
+        )
+    })
 }
 
 /// Computes the exact retained heap bytes of one bounded `Partial`
@@ -8365,78 +8370,45 @@ fn owner_region_partial_retained_bytes_for_sizes(
     owner_region_partial_leaf_retained_bytes_for_sizes(n, pair_size, key_size, cache_bytes, 0)
 }
 
-/// Computes the exact largest pair-table capacity `>= DISTINCT_OWNER_REGION_MIN_PAIRS`
-/// for `Partial` owner-region leaves whose pair dedup table plus nested
-/// [`LocalGroupValues`] retained bytes fit strictly within `region_bytes`.
+/// Computes the exact largest pair-table capacity for `Partial` owner-region
+/// leaves whose pair dedup table plus nested [`LocalGroupValues`] retained
+/// bytes fit strictly within `region_bytes`, or `None` when even a single pair
+/// cannot fit.
 #[inline]
 #[must_use]
 fn split_owner_region_partial_pair_cap<K: MergeGroupKey, V: DistinctValue>(
     region_bytes: usize,
-) -> usize {
-    let mut lo = DISTINCT_OWNER_REGION_MIN_PAIRS;
-    let mut hi = (region_bytes / size_of::<DistinctPair<K, V>>().max(1))
-        .max(DISTINCT_OWNER_REGION_MIN_PAIRS);
-    if owner_region_partial_retained_bytes_for_sizes(
-        lo,
-        size_of::<DistinctPair<K, V>>(),
-        size_of::<K>(),
-        0,
-    ) > region_bytes
-    {
-        return DISTINCT_OWNER_REGION_MIN_PAIRS;
-    }
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if owner_region_partial_retained_bytes_for_sizes(
-            mid,
+) -> Option<usize> {
+    let hi = region_bytes / size_of::<DistinctPair<K, V>>().max(1);
+    max_fitting_owner_entries(region_bytes, hi, |n| {
+        owner_region_partial_retained_bytes_for_sizes(
+            n,
             size_of::<DistinctPair<K, V>>(),
             size_of::<K>(),
             0,
-        ) <= region_bytes
-        {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
+        )
+    })
 }
 
 /// Dictionary-keyed counterpart to [`split_owner_region_partial_pair_cap`],
 /// computing the largest `Partial` pair-table capacity whose pair dedup table
 /// plus nested [`DictLocalGroupValues`] + slot-cache retained bytes fit
-/// strictly within `region_bytes`.
+/// strictly within `region_bytes`, or `None` when even a single pair cannot fit.
 #[inline]
 #[must_use]
-fn split_dict_owner_region_partial_pair_cap<V: DistinctValue>(region_bytes: usize) -> usize {
+fn split_dict_owner_region_partial_pair_cap<V: DistinctValue>(
+    region_bytes: usize,
+) -> Option<usize> {
     let cache_bytes = DICT_LOCAL_SLOT_CACHE_SLOTS.saturating_mul(size_of::<DictCodeSlotEntry>());
-    let mut lo = DISTINCT_OWNER_REGION_MIN_PAIRS;
-    let mut hi = (region_bytes / size_of::<DictDistinctPair<V>>().max(1))
-        .max(DISTINCT_OWNER_REGION_MIN_PAIRS);
-    if owner_region_partial_retained_bytes_for_sizes(
-        lo,
-        size_of::<DictDistinctPair<V>>(),
-        size_of::<DictCodeRef>(),
-        cache_bytes,
-    ) > region_bytes
-    {
-        return DISTINCT_OWNER_REGION_MIN_PAIRS;
-    }
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if owner_region_partial_retained_bytes_for_sizes(
-            mid,
+    let hi = region_bytes / size_of::<DictDistinctPair<V>>().max(1);
+    max_fitting_owner_entries(region_bytes, hi, |n| {
+        owner_region_partial_retained_bytes_for_sizes(
+            n,
             size_of::<DictDistinctPair<V>>(),
             size_of::<DictCodeRef>(),
             cache_bytes,
-        ) <= region_bytes
-        {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
+        )
+    })
 }
 
 /// Hash-bit split filter selecting a disjoint subset of `(group_key, val)`
@@ -9417,11 +9389,18 @@ fn fold_partition_into_merge_table<K: MergeGroupKey, V: DistinctValue>(
         return Ok(());
     }
 
+    let num_workers = max_dedup_threads.max(1);
+    let owner_region_bytes = pool_owner_region_bytes(memory_pool, num_workers);
     let max_pair_slots = if collect_values {
-        split_owner_region_partial_pair_cap::<K, V>(DISTINCT_OWNER_REGION_DEFAULT_BYTES)
+        split_owner_region_partial_pair_cap::<K, V>(owner_region_bytes)
     } else {
-        split_owner_region_pair_cap::<K, V>(DISTINCT_OWNER_REGION_DEFAULT_BYTES)
-    };
+        split_owner_region_pair_cap::<K, V>(owner_region_bytes)
+    }
+    .ok_or_else(|| {
+        DataFusionError::ResourcesExhausted(format!(
+            "distinct owner region ({owner_region_bytes} bytes) cannot fit a single pair"
+        ))
+    })?;
     let filter_by_group_hash =
         table.len() == 0 && total_pairs >= parallel_threshold && max_dedup_threads > 1;
     let fold_cfg = OwnerFoldConfig {
@@ -9430,10 +9409,9 @@ fn fold_partition_into_merge_table<K: MergeGroupKey, V: DistinctValue>(
         cancel,
         max_pair_slots,
         filter_by_group_hash,
-        partial_region_bytes: collect_values.then_some(DISTINCT_OWNER_REGION_DEFAULT_BYTES),
+        partial_region_bytes: collect_values.then_some(owner_region_bytes),
     };
 
-    let num_workers = max_dedup_threads.max(1);
     if total_pairs >= parallel_threshold && num_workers > 1 {
         let dedup_ctx = DedupContext {
             arena,
@@ -9802,7 +9780,14 @@ fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
         return Ok(());
     }
 
-    let max_pair_slots = split_owner_region_pair_cap::<K, V>(DISTINCT_OWNER_REGION_DEFAULT_BYTES);
+    let num_workers = max_dedup_threads.max(1);
+    let owner_region_bytes = pool_owner_region_bytes(memory_pool, num_workers);
+    let max_pair_slots =
+        split_owner_region_pair_cap::<K, V>(owner_region_bytes).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted(format!(
+                "distinct owner region ({owner_region_bytes} bytes) cannot fit a single pair"
+            ))
+        })?;
     let fold_cfg = OwnerFoldConfig {
         arena,
         hasher,
@@ -9811,7 +9796,6 @@ fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
         filter_by_group_hash: false,
         partial_region_bytes: None,
     };
-    let num_workers = max_dedup_threads.max(1);
     if total_pairs >= DISTINCT_PARALLEL_THRESHOLD && num_workers > 1 {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(LocalGroupCounts<K>, TrackedReservation)>(
             num_workers.saturating_mul(2).max(2),
@@ -9992,17 +9976,22 @@ fn dedup_partition_values<K: MergeGroupKey, V: DistinctValue>(
         return Ok(());
     }
 
-    let max_pair_slots =
-        split_owner_region_partial_pair_cap::<K, V>(DISTINCT_OWNER_REGION_DEFAULT_BYTES);
+    let num_workers = max_dedup_threads.max(1);
+    let owner_region_bytes = pool_owner_region_bytes(ctx.memory_pool, num_workers);
+    let max_pair_slots = split_owner_region_partial_pair_cap::<K, V>(owner_region_bytes)
+        .ok_or_else(|| {
+            DataFusionError::ResourcesExhausted(format!(
+                "distinct partial owner region ({owner_region_bytes} bytes) cannot fit a single pair"
+            ))
+        })?;
     let fold_cfg = OwnerFoldConfig {
         arena,
         hasher: ctx.hasher,
         cancel,
         max_pair_slots,
         filter_by_group_hash: false,
-        partial_region_bytes: Some(DISTINCT_OWNER_REGION_DEFAULT_BYTES),
+        partial_region_bytes: Some(owner_region_bytes),
     };
-    let num_workers = max_dedup_threads.max(1);
     if total_pairs >= DISTINCT_PARALLEL_THRESHOLD && num_workers > 1 {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(
             Vec<(K, DistinctScalar)>,
@@ -23748,6 +23737,7 @@ mod wave_r4_tests {
 
 #[cfg(test)]
 mod owner_region_distinct_tests {
+    const TEST_TIGHT_OWNER_REGION_BYTES: usize = 2 * 1024 * 1024;
     use super::*;
 
     /// Verifies that grouped integer `COUNT(DISTINCT)` folds multiple blocks
@@ -24193,15 +24183,15 @@ mod owner_region_distinct_tests {
             "OOM refusal must release all reservations cleanly to 0"
         );
 
-        // 5. Default 2 MiB `DISTINCT_OWNER_REGION_DEFAULT_BYTES` retained-capacity
+        // 5. Tight 2 MiB owner-region retained-capacity
         //    bound: with `split_owner_region_pair_cap` accounting for power-of-two
         //    `Vec` and `FlatTagTable` rounding, retained pair + leaf accumulator
-        //    bytes stay strictly `<= DISTINCT_OWNER_REGION_DEFAULT_BYTES` even
+        //    bytes stay strictly `<= TEST_TIGHT_OWNER_REGION_BYTES` even
         //    when folding > 2x `max_pair_slots` distinct pairs across 8-way splits.
         {
-            let region_cap = split_owner_region_pair_cap::<Int64GroupKey, i64>(
-                DISTINCT_OWNER_REGION_DEFAULT_BYTES,
-            );
+            let region_cap =
+                split_owner_region_pair_cap::<Int64GroupKey, i64>(TEST_TIGHT_OWNER_REGION_BYTES)
+                    .expect("2 MiB fits");
             let total_region_pairs = region_cap * 2 + 1_024;
             let mut region_block = Vec::with_capacity(total_region_pairs);
             let mut region_exp: HashMap<Option<i64>, HashSet<i64>> = HashMap::new();
@@ -24259,8 +24249,8 @@ mod owner_region_distinct_tests {
             )
             .expect("default 2 MiB bounded owner fold succeeds");
             assert!(
-                max_retained_leaf_bytes <= DISTINCT_OWNER_REGION_DEFAULT_BYTES,
-                "retained pair + leaf accumulator bytes ({max_retained_leaf_bytes}) must stay <= DISTINCT_OWNER_REGION_DEFAULT_BYTES ({DISTINCT_OWNER_REGION_DEFAULT_BYTES})"
+                max_retained_leaf_bytes <= TEST_TIGHT_OWNER_REGION_BYTES,
+                "retained pair + leaf accumulator bytes ({max_retained_leaf_bytes}) must stay <= TEST_TIGHT_OWNER_REGION_BYTES ({TEST_TIGHT_OWNER_REGION_BYTES})"
             );
             assert_eq!(region_got.len(), region_exp.len());
             for (k, set) in &region_exp {
@@ -24288,9 +24278,10 @@ mod owner_region_distinct_tests {
                 std::array::from_fn(|_| Vec::new());
             let mut part_distincts: [Vec<Option<DistinctPartitionChunks<Int64GroupKey>>>;
                 NUM_PARTITIONS] = std::array::from_fn(|_| vec![None]);
-            let heavy_pairs_n = split_owner_region_pair_cap::<Int64GroupKey, i64>(
-                DISTINCT_OWNER_REGION_DEFAULT_BYTES,
-            ) + 4_096;
+            let heavy_pairs_n =
+                split_owner_region_pair_cap::<Int64GroupKey, i64>(TEST_TIGHT_OWNER_REGION_BYTES)
+                    .expect("2 MiB fits")
+                    + 4_096;
             let mut heavy_pairs = Vec::with_capacity(heavy_pairs_n);
             let mut heavy_exp: HashMap<Option<i64>, HashSet<i64>> = HashMap::new();
             for i in 0..heavy_pairs_n {
@@ -24344,11 +24335,12 @@ mod owner_region_distinct_tests {
         // 7. Default 2 MiB `Partial` leaf retained-capacity bound: verifies that
         //    `split_owner_region_partial_pair_cap` keeps pair dedup storage plus
         //    worst-case nested `LocalGroupValues` (`Vec<DistinctScalar>` per
-        //    group, 1:1 unique groups) strictly `<= DISTINCT_OWNER_REGION_DEFAULT_BYTES`.
+        //    group, 1:1 unique groups) strictly `<= TEST_TIGHT_OWNER_REGION_BYTES`.
         {
             let partial_cap = split_owner_region_partial_pair_cap::<Int64GroupKey, i64>(
-                DISTINCT_OWNER_REGION_DEFAULT_BYTES,
-            );
+                TEST_TIGHT_OWNER_REGION_BYTES,
+            )
+            .expect("2 MiB fits");
             let total_partial_pairs = partial_cap * 2 + 512;
             let mut partial_block = Vec::with_capacity(total_partial_pairs);
             let mut partial_exp: HashMap<Option<i64>, HashSet<i64>> = HashMap::new();
@@ -24380,7 +24372,7 @@ mod owner_region_distinct_tests {
                 cancel: None,
                 max_pair_slots: partial_cap,
                 filter_by_group_hash: false,
-                partial_region_bytes: Some(DISTINCT_OWNER_REGION_DEFAULT_BYTES),
+                partial_region_bytes: Some(TEST_TIGHT_OWNER_REGION_BYTES),
             };
             fold_owner_region_subsplit(
                 &partial_chunks,
@@ -24419,8 +24411,8 @@ mod owner_region_distinct_tests {
             )
             .expect("default 2 MiB Partial bounded owner fold succeeds");
             assert!(
-                max_retained_partial_bytes <= DISTINCT_OWNER_REGION_DEFAULT_BYTES,
-                "retained Partial pair + LocalGroupValues bytes ({max_retained_partial_bytes}) must stay <= DISTINCT_OWNER_REGION_DEFAULT_BYTES ({DISTINCT_OWNER_REGION_DEFAULT_BYTES})"
+                max_retained_partial_bytes <= TEST_TIGHT_OWNER_REGION_BYTES,
+                "retained Partial pair + LocalGroupValues bytes ({max_retained_partial_bytes}) must stay <= TEST_TIGHT_OWNER_REGION_BYTES ({TEST_TIGHT_OWNER_REGION_BYTES})"
             );
             assert_eq!(partial_got, partial_exp);
             drop(partial_dedup);
@@ -24431,11 +24423,12 @@ mod owner_region_distinct_tests {
             //     1,000 unique 4 KiB values (~4 MiB total payload) must trigger
             //     payload-aware 8-way subdivision so EVERY leaf's retained
             //     `dedup + LocalGroupValues` (including owned `DistinctScalar::Bytes`
-            //     payloads) stays strictly `<= DISTINCT_OWNER_REGION_DEFAULT_BYTES`.
+            //     payloads) stays strictly `<= TEST_TIGHT_OWNER_REGION_BYTES`.
             let mut bytes_arena = ByteArena::new();
             let bytes_partial_cap = split_owner_region_partial_pair_cap::<Int64GroupKey, ArenaStr>(
-                DISTINCT_OWNER_REGION_DEFAULT_BYTES,
-            );
+                TEST_TIGHT_OWNER_REGION_BYTES,
+            )
+            .expect("2 MiB fits");
             let mut bytes_block = Vec::with_capacity(1_000);
             let mut bytes_exp: HashMap<Option<i64>, HashSet<Vec<u8>>> = HashMap::new();
             for i in 0..1_000usize {
@@ -24471,7 +24464,7 @@ mod owner_region_distinct_tests {
                 cancel: None,
                 max_pair_slots: bytes_partial_cap,
                 filter_by_group_hash: false,
-                partial_region_bytes: Some(DISTINCT_OWNER_REGION_DEFAULT_BYTES),
+                partial_region_bytes: Some(TEST_TIGHT_OWNER_REGION_BYTES),
             };
             fold_owner_region_subsplit(
                 &bytes_chunks,
@@ -24515,8 +24508,8 @@ mod owner_region_distinct_tests {
                 "4 MiB of byte payloads must subdivide into multiple <= 2 MiB leaves"
             );
             assert!(
-                max_retained_bytes_partial <= DISTINCT_OWNER_REGION_DEFAULT_BYTES,
-                "retained byte-valued Partial leaf bytes ({max_retained_bytes_partial}) must stay <= DISTINCT_OWNER_REGION_DEFAULT_BYTES ({DISTINCT_OWNER_REGION_DEFAULT_BYTES})"
+                max_retained_bytes_partial <= TEST_TIGHT_OWNER_REGION_BYTES,
+                "retained byte-valued Partial leaf bytes ({max_retained_bytes_partial}) must stay <= TEST_TIGHT_OWNER_REGION_BYTES ({TEST_TIGHT_OWNER_REGION_BYTES})"
             );
             assert_eq!(bytes_got, bytes_exp);
             drop(bytes_dedup);
@@ -24529,7 +24522,7 @@ mod owner_region_distinct_tests {
             //        capacity across children must stay `<= 2 MiB`.
             {
                 let mut oversized_arena = ByteArena::new();
-                let huge_payload = vec![b'x'; DISTINCT_OWNER_REGION_DEFAULT_BYTES + 1];
+                let huge_payload = vec![b'x'; TEST_TIGHT_OWNER_REGION_BYTES + 1];
                 let huge_ref = oversized_arena
                     .push_bytes(&huge_payload, &hasher)
                     .expect("intern huge bytes");
@@ -24555,7 +24548,7 @@ mod owner_region_distinct_tests {
                     cancel: None,
                     max_pair_slots: bytes_partial_cap,
                     filter_by_group_hash: false,
-                    partial_region_bytes: Some(DISTINCT_OWNER_REGION_DEFAULT_BYTES),
+                    partial_region_bytes: Some(TEST_TIGHT_OWNER_REGION_BYTES),
                 };
                 let huge_err = fold_owner_region_subsplit(
                     &huge_chunks,
@@ -24621,7 +24614,7 @@ mod owner_region_distinct_tests {
                     cancel: None,
                     max_pair_slots: bytes_partial_cap,
                     filter_by_group_hash: false,
-                    partial_region_bytes: Some(DISTINCT_OWNER_REGION_DEFAULT_BYTES),
+                    partial_region_bytes: Some(TEST_TIGHT_OWNER_REGION_BYTES),
                 };
                 fold_owner_region_subsplit(
                     &mixed_chunks,
@@ -24652,8 +24645,8 @@ mod owner_region_distinct_tests {
                 )
                 .expect("mixed short+large Partial fold succeeds");
                 assert!(
-                    max_mixed_retained <= DISTINCT_OWNER_REGION_DEFAULT_BYTES,
-                    "capacity-aware mixed child leaf retained bytes ({max_mixed_retained}) must stay <= DISTINCT_OWNER_REGION_DEFAULT_BYTES ({DISTINCT_OWNER_REGION_DEFAULT_BYTES})"
+                    max_mixed_retained <= TEST_TIGHT_OWNER_REGION_BYTES,
+                    "capacity-aware mixed child leaf retained bytes ({max_mixed_retained}) must stay <= TEST_TIGHT_OWNER_REGION_BYTES ({TEST_TIGHT_OWNER_REGION_BYTES})"
                 );
                 drop(mixed_dedup);
                 drop(mixed_tracked);
@@ -24664,8 +24657,7 @@ mod owner_region_distinct_tests {
                 // generic and dictionary Partial folds subdivide before
                 // empty-value group overhead pushes retained bytes past 2 MiB.
                 let mut near_arena = ByteArena::new();
-                let near_limit_payload =
-                    vec![b'N'; DISTINCT_OWNER_REGION_DEFAULT_BYTES - 128 * 1024];
+                let near_limit_payload = vec![b'N'; TEST_TIGHT_OWNER_REGION_BYTES - 128 * 1024];
                 let near_ref = near_arena
                     .push_bytes(&near_limit_payload, &hasher)
                     .expect("intern near-limit bytes");
@@ -24707,7 +24699,7 @@ mod owner_region_distinct_tests {
                     cancel: None,
                     max_pair_slots: bytes_partial_cap,
                     filter_by_group_hash: false,
-                    partial_region_bytes: Some(DISTINCT_OWNER_REGION_DEFAULT_BYTES),
+                    partial_region_bytes: Some(TEST_TIGHT_OWNER_REGION_BYTES),
                 };
                 fold_owner_region_subsplit(
                     &near_chunks,
@@ -24738,7 +24730,7 @@ mod owner_region_distinct_tests {
                 )
                 .expect("near-limit + empty generic Partial fold succeeds");
                 assert!(
-                    max_near_retained <= DISTINCT_OWNER_REGION_DEFAULT_BYTES,
+                    max_near_retained <= TEST_TIGHT_OWNER_REGION_BYTES,
                     "generic near-limit + empty leaf ({max_near_retained}) must stay <= 2 MiB"
                 );
                 drop(near_dedup);
@@ -24807,10 +24799,11 @@ mod owner_region_distinct_tests {
                         hasher: &hasher,
                         cancel: None,
                         max_pair_slots: split_dict_owner_region_partial_pair_cap::<ArenaStr>(
-                            DISTINCT_OWNER_REGION_DEFAULT_BYTES,
-                        ),
+                            TEST_TIGHT_OWNER_REGION_BYTES,
+                        )
+                        .expect("2 MiB fits"),
                         filter_by_group_hash: false,
-                        partial_region_bytes: Some(DISTINCT_OWNER_REGION_DEFAULT_BYTES),
+                        partial_region_bytes: Some(TEST_TIGHT_OWNER_REGION_BYTES),
                     },
                     dicts: &dict_reg,
                 };
@@ -24843,7 +24836,7 @@ mod owner_region_distinct_tests {
                 )
                 .expect("near-limit + empty dict Partial fold succeeds");
                 assert!(
-                    max_dict_near_retained <= DISTINCT_OWNER_REGION_DEFAULT_BYTES,
+                    max_dict_near_retained <= TEST_TIGHT_OWNER_REGION_BYTES,
                     "dict near-limit + empty leaf ({max_dict_near_retained}) must stay <= 2 MiB"
                 );
                 drop(dict_near_dedup);

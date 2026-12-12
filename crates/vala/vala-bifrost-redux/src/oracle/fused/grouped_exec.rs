@@ -1756,7 +1756,7 @@ fn merge_partition_bounded(
                             .allocated_bytes()
                             .saturating_add(winners_acc.worst_case_growth_bytes_for_lengths(
                                 compact.len(),
-                                compact.keys().keys().iter().map(|k| k.out_of_line_bytes()),
+                                compact.out_of_line_key_lengths(),
                             ))
                             .saturating_add(reg_growth)
                             .saturating_add(ext_hint);
@@ -3305,7 +3305,7 @@ async fn execute_dict_group_scan(ctx: DictGroupScanCtx) -> DataFusionResult<Reta
             .allocated_bytes()
             .saturating_add(final_acc.worst_case_growth_bytes_for_lengths(
                 partial.len(),
-                partial.keys().keys().iter().map(|k| k.out_of_line_bytes()),
+                partial.out_of_line_key_lengths(),
             ))
             .saturating_add(reg_growth)
             .saturating_add(ext_hint);

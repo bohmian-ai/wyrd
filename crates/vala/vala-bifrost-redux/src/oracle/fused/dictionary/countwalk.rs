@@ -1377,6 +1377,30 @@ impl PendingDerivedRun {
     };
 }
 
+/// Representative provenance for one group in [`DerivedFpGroupKeys`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DerivedFpRep {
+    /// SQL `NULL` group.
+    Null,
+    /// Representative dictionary entry `(slot, code)` resolved lazily via
+    /// `extract_prefix_delim_bytes` only for surviving rows.
+    DictCode {
+        /// Dictionary slot index in [`DictRegistry`].
+        slot: u32,
+        /// Representative dictionary code within `slot`.
+        code: u32,
+    },
+    /// Already-evaluated derived key bytes stored in
+    /// [`DerivedFpGroupKeys::owned_arena`] for groups first introduced by a
+    /// non-dictionary fallback Arrow batch.
+    Owned {
+        /// Byte offset in [`DerivedFpGroupKeys::owned_arena`].
+        offset: u32,
+        /// Byte length in [`DerivedFpGroupKeys::owned_arena`].
+        len: u32,
+    },
+}
+
 /// Lazy `16 B/code` derived `Fp128` group key table retaining representative
 /// `(dict_slot, rep_code)` provenance so derived grouping performs **zero**
 /// string arena copies during interning and resolves derived bytes lazily ONLY
@@ -1387,9 +1411,11 @@ struct DerivedFpGroupKeys {
     /// Per-group 128-bit derived fingerprints (`[fp_lo, fp_hi]`), or `[0, 0]`
     /// for the SQL `NULL` group.
     fps: Vec<[u64; 2]>,
-    /// Per-group representative provenance `Some((dict_slot, rep_code))` or
-    /// `None` for the SQL `NULL` group.
-    reps: Vec<Option<(u32, u32)>>,
+    /// Per-group representative provenance.
+    reps: Vec<DerivedFpRep>,
+    /// Byte arena backing [`DerivedFpRep::Owned`] fallback keys (remains
+    /// 0 bytes when all groups originate from dictionary batches).
+    owned_arena: Vec<u8>,
     /// Group index of SQL `NULL`, if observed.
     null_group: Option<usize>,
     /// Active prefix-delim extraction pattern for lazy survivor rendering.
@@ -1404,6 +1430,7 @@ impl DerivedFpGroupKeys {
             table: HashMap::new(),
             fps: Vec::new(),
             reps: Vec::new(),
+            owned_arena: Vec::new(),
             null_group: None,
             pattern,
         }
@@ -1421,10 +1448,12 @@ impl DerivedFpGroupKeys {
         self.table.clear();
         self.fps.clear();
         self.reps.clear();
+        self.owned_arena.clear();
         self.null_group = None;
     }
 
-    /// Returns bytes currently allocated by this table's index and provenance lanes.
+    /// Returns bytes currently allocated by this table's index, provenance, and
+    /// fallback arena lanes.
     #[inline]
     #[must_use]
     fn allocated_bytes(&self) -> usize {
@@ -1443,8 +1472,9 @@ impl DerivedFpGroupKeys {
             .saturating_add(
                 self.reps
                     .capacity()
-                    .saturating_mul(size_of::<Option<(u32, u32)>>()),
+                    .saturating_mul(size_of::<DerivedFpRep>()),
             )
+            .saturating_add(self.owned_arena.capacity())
     }
 
     /// Conservative worst-case peak heap bytes (including `old + next`
@@ -1479,7 +1509,7 @@ impl DerivedFpGroupKeys {
             .saturating_add(
                 prev_vec_cap
                     .saturating_add(next_vec_cap)
-                    .saturating_mul(size_of::<Option<(u32, u32)>>()),
+                    .saturating_mul(size_of::<DerivedFpRep>()),
             )
     }
 
@@ -1537,17 +1567,49 @@ impl DerivedFpGroupKeys {
                 .max(4);
             let prev_cap = old_cap.max(if next_cap > 4 { next_cap / 2 } else { 0 });
             let peak_delta = prev_cap.saturating_add(next_cap).saturating_sub(old_cap);
-            growth =
-                growth.saturating_add(peak_delta.saturating_mul(size_of::<Option<(u32, u32)>>()));
+            growth = growth.saturating_add(peak_delta.saturating_mul(size_of::<DerivedFpRep>()));
         }
 
         growth
     }
 
-    /// Prefetches the hash bucket for `fp_lo` into L1 cache.
+    /// Conservative worst-case heap byte growth (including `old + next`
+    /// reallocation overlap for arbitrary non-power-of-two `Vec::extend_from_slice`
+    /// growth) when appending owned fallback keys with byte `lengths` into
+    /// [`Self::owned_arena`].
     #[inline]
-    fn prefetch(&self, fp_lo: u64) {
-        let _ = fp_lo;
+    #[must_use]
+    fn estimate_owned_arena_growth(&self, lengths: impl IntoIterator<Item = usize>) -> usize {
+        let mut add_bytes = 0_usize;
+        for len in lengths {
+            add_bytes = add_bytes.saturating_add(len);
+        }
+        if add_bytes == 0 {
+            return 0;
+        }
+        let new_len = self.owned_arena.len().saturating_add(add_bytes);
+        let old_cap = self.owned_arena.capacity();
+        if new_len <= old_cap {
+            return 0;
+        }
+        // `Vec::extend_from_slice` may grow to an exact non-power-of-two size
+        // `prev_cap < new_len`, then double to `2 * prev_cap` on the next
+        // byte; worst-case live overlap is `prev_cap + 2 * prev_cap = 3 * new_len`.
+        let prev_cap = old_cap.max(new_len);
+        let next_cap = prev_cap.saturating_mul(2).max(8);
+        prev_cap.saturating_add(next_cap).saturating_sub(old_cap)
+    }
+
+    /// Conservative worst-case peak heap bytes (including `old + next`
+    /// reallocation overlap for non-power-of-two `Vec::extend_from_slice`
+    /// growth) for a fresh [`Self::owned_arena`] growing to `total_bytes`.
+    #[inline]
+    #[must_use]
+    fn estimate_fresh_owned_arena_peak_bytes(total_bytes: usize) -> usize {
+        if total_bytes == 0 {
+            return 0;
+        }
+        total_bytes.saturating_mul(3).max(8)
     }
 
     /// Interns a non-null derived `fp` with representative `(dict_slot, rep_code)`
@@ -1564,9 +1626,57 @@ impl DerivedFpGroupKeys {
         }
         let next_gid = u32::try_from(self.fps.len()).expect("derived group count fits in u32");
         self.fps.push(fp);
-        self.reps.push(Some((dict_slot, rep_code)));
+        self.reps.push(DerivedFpRep::DictCode {
+            slot: dict_slot,
+            code: rep_code,
+        });
         self.table.insert(fp, next_gid);
         (next_gid as usize, true)
+    }
+
+    /// Interns an already-evaluated non-null derived key `bytes` with
+    /// fingerprint `fp`, copying `bytes` into [`Self::owned_arena`] only when
+    /// `fp` is not already present in [`Self::table`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if group count or
+    /// accumulated owned fallback arena size would exceed `u32::MAX` bytes.
+    #[inline]
+    fn intern_owned_fp(&mut self, fp: [u64; 2], bytes: &[u8]) -> DataFusionResult<(usize, bool)> {
+        if let Some(&gid) = self.table.get(&fp) {
+            return Ok((gid as usize, false));
+        }
+        let next_gid = u32::try_from(self.fps.len()).map_err(|_| {
+            DataFusionError::ResourcesExhausted(
+                "derived fingerprint group count exceeded u32::MAX".to_owned(),
+            )
+        })?;
+        let end = self
+            .owned_arena
+            .len()
+            .checked_add(bytes.len())
+            .filter(|&e| u32::try_from(e).is_ok())
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(
+                    "derived fallback owned key arena exceeded u32::MAX bytes".to_owned(),
+                )
+            })?;
+        let offset = u32::try_from(self.owned_arena.len()).expect("checked <= u32::MAX");
+        let len = u32::try_from(end - self.owned_arena.len()).expect("checked <= u32::MAX");
+        self.owned_arena.extend_from_slice(bytes);
+        self.fps.push(fp);
+        self.reps.push(DerivedFpRep::Owned { offset, len });
+        self.table.insert(fp, next_gid);
+        Ok((next_gid as usize, true))
+    }
+
+    /// Returns the owned derived key byte slice for `(offset, len)`.
+    #[inline]
+    #[must_use]
+    fn owned_slice(&self, offset: u32, len: u32) -> &[u8] {
+        let start = offset as usize;
+        &self.owned_arena[start..start + len as usize]
     }
 
     /// Interns the SQL `NULL` group, returning `(group_id, is_new)`.
@@ -1577,7 +1687,7 @@ impl DerivedFpGroupKeys {
         }
         let gid = self.fps.len();
         self.fps.push([0, 0]);
-        self.reps.push(None);
+        self.reps.push(DerivedFpRep::Null);
         self.null_group = Some(gid);
         (gid, true)
     }
@@ -2231,7 +2341,10 @@ impl DictGroupAccumulator {
             }
         }
         let (keys_meta_growth, arena_growth) = if let Some(ref dfp) = self.derived_fp_keys {
-            (dfp.worst_case_growth_bytes(max_new), 0_usize)
+            (
+                dfp.worst_case_growth_bytes(max_new),
+                dfp.estimate_owned_arena_growth(string_lengths),
+            )
         } else {
             (
                 self.keys.worst_case_meta_growth_bytes(max_new),
@@ -2453,6 +2566,29 @@ impl DictGroupAccumulator {
     #[must_use]
     pub(crate) const fn walk_mode_counts(&self) -> (usize, usize) {
         (self.dense_walk_flushes, self.sparse_walk_flushes)
+    }
+
+    /// Returns the out-of-line key payload byte length for group `gid`,
+    /// covering both [`Self::derived_fp_keys`] owned fallback representatives
+    /// and standard [`GroupKeyTable`] out-of-line string keys.
+    #[inline]
+    #[must_use]
+    pub(crate) fn out_of_line_key_bytes_at(&self, gid: usize) -> usize {
+        if let Some(ref dfp) = self.derived_fp_keys {
+            match dfp.reps[gid] {
+                DerivedFpRep::Owned { len, .. } => len as usize,
+                DerivedFpRep::DictCode { .. } | DerivedFpRep::Null => 0,
+            }
+        } else {
+            self.keys.keys()[gid].out_of_line_bytes()
+        }
+    }
+
+    /// Iterates per-group out-of-line key payload byte lengths across all
+    /// groups in this accumulator for merge pre-admission accounting.
+    #[inline]
+    pub(crate) fn out_of_line_key_lengths(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.len()).map(move |g| self.out_of_line_key_bytes_at(g))
     }
 
     /// Returns the number of distinct groups currently stored.
@@ -2714,15 +2850,20 @@ impl DictGroupAccumulator {
             let src = &sources[src_idx];
             let g = grp_u32 as usize;
             let key_bytes = if let Some(ref src_dfp) = src.derived_fp_keys {
-                if track_dicts
-                    && let Some((dict_slot, _)) = src_dfp.reps[g]
-                    && remap_scratch.mark_seen(src_idx, dict_slot)
-                {
-                    participating_dicts = participating_dicts.saturating_add(1);
-                    participating_varbinview_bytes = participating_varbinview_bytes
-                        .saturating_add(src.registry.get(dict_slot).owned_heap_bytes());
+                match src_dfp.reps[g] {
+                    DerivedFpRep::DictCode {
+                        slot: dict_slot, ..
+                    } => {
+                        if track_dicts && remap_scratch.mark_seen(src_idx, dict_slot) {
+                            participating_dicts = participating_dicts.saturating_add(1);
+                            participating_varbinview_bytes = participating_varbinview_bytes
+                                .saturating_add(src.registry.get(dict_slot).owned_heap_bytes());
+                        }
+                        0
+                    }
+                    DerivedFpRep::Owned { len, .. } => len as usize,
+                    DerivedFpRep::Null => 0,
                 }
-                0
             } else {
                 let key = src.keys.keys()[g];
                 if track_dicts
@@ -2762,21 +2903,34 @@ impl DictGroupAccumulator {
         }
 
         let exact_payload_bytes = regular_payload_bytes.saturating_add(oversized_bytes);
-        let fresh_arena_bytes = StringArena::estimate_fresh_slab_bytes(
-            regular_payload_bytes,
-            regular_count,
-            max_regular_len,
-            oversized_bytes,
-            oversized_count,
-        );
-        let arena_bytes = self
-            .keys
-            .arena()
-            .chunks_header_bytes()
-            .saturating_add(self.keys.arena().slab_bytes().max(fresh_arena_bytes));
-
         let is_derived_fp =
             self.derived_fp_keys.is_some() || sources.iter().any(|s| s.derived_fp_keys.is_some());
+        let arena_bytes = if is_derived_fp {
+            self.keys
+                .arena()
+                .chunks_header_bytes()
+                .saturating_add(self.keys.arena().slab_bytes())
+                .saturating_add(self.derived_fp_keys.as_ref().map_or_else(
+                    || {
+                        DerivedFpGroupKeys::estimate_fresh_owned_arena_peak_bytes(
+                            exact_payload_bytes,
+                        )
+                    },
+                    |dfp| dfp.estimate_owned_arena_growth(std::iter::once(exact_payload_bytes)),
+                ))
+        } else {
+            let fresh_arena_bytes = StringArena::estimate_fresh_slab_bytes(
+                regular_payload_bytes,
+                regular_count,
+                max_regular_len,
+                oversized_bytes,
+                oversized_count,
+            );
+            self.keys
+                .arena()
+                .chunks_header_bytes()
+                .saturating_add(self.keys.arena().slab_bytes().max(fresh_arena_bytes))
+        };
         let (table_bytes, keys_bytes, hashes_bytes) = if is_derived_fp {
             let derived_peak = self.derived_fp_keys.as_ref().map_or_else(
                 || DerivedFpGroupKeys::estimate_growth_peak_bytes(n),
@@ -3860,10 +4014,6 @@ impl DictGroupAccumulator {
                         }
                     };
 
-                if let Some(ref dfp) = self.derived_fp_keys {
-                    dfp.prefetch(resolved_fp[0]);
-                }
-
                 let first_freq = counter.count_of(first_code);
                 let mut run_count = first_freq;
                 let mut run_min_code = first_code;
@@ -4643,6 +4793,37 @@ impl DictGroupAccumulator {
     /// # Errors
     ///
     /// Propagates any Arrow value decoding or type mismatch error.
+    /// Interns one fallback Arrow key row into [`Self::derived_fp_keys`] when
+    /// derived `Fp128` grouping is active, or into [`Self::keys`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if reading the Arrow cell fails.
+    #[inline]
+    fn intern_fallback_key(
+        &mut self,
+        key_array: &dyn Array,
+        row: usize,
+    ) -> DataFusionResult<(usize, bool)> {
+        if let Some(ref mut dfp) = self.derived_fp_keys {
+            return match read_arrow_opt_bytes(key_array, row)? {
+                Some(bytes) => {
+                    let fp = crate::oracle::vortex_scan::fp128_bytes(bytes);
+                    dfp.intern_owned_fp(fp, bytes)
+                }
+                None => Ok(dfp.intern_null()),
+            };
+        }
+        self.keys.intern_arrow_value(key_array, row, &self.registry)
+    }
+
+    /// Interns fallback rows from `key_array` (already evaluated by `key_expr`
+    /// if present) and updates aggregate lanes from `source_slice`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on unsupported Arrow key types or
+    /// dictionary resolution errors.
     fn intern_fallback_rows(
         &mut self,
         key_array: &dyn Array,
@@ -4655,9 +4836,7 @@ impl DictGroupAccumulator {
         if !needs_src_bytes && !needs_src_valid {
             // Fast path (`COUNT(*)`-only): avoid unneeded second source read.
             for row in 0..len {
-                let (group_id, is_new) =
-                    self.keys
-                        .intern_arrow_value(key_array, row, &self.registry)?;
+                let (group_id, is_new) = self.intern_fallback_key(key_array, row)?;
                 if is_new {
                     self.push_new_group();
                 }
@@ -4669,9 +4848,7 @@ impl DictGroupAccumulator {
         }
 
         for row in 0..len {
-            let (group_id, is_new) =
-                self.keys
-                    .intern_arrow_value(key_array, row, &self.registry)?;
+            let (group_id, is_new) = self.intern_fallback_key(key_array, row)?;
             if is_new {
                 self.push_new_group();
             }
@@ -4810,6 +4987,13 @@ impl DictGroupAccumulator {
         let masked_source = apply_ancestor_mask_if_needed(source_array, ancestor_mask)?;
         if let Some(expr) = key_expr {
             let schema = Arc::new(Schema::new(vec![Arc::clone(source_field)]));
+            if self.derived_fp_keys.is_none()
+                && self.keys.len() == 0
+                && let Some(NativeKernel::PrefixDelimExtract(pattern)) =
+                    detect_native_kernel(expr, &schema)
+            {
+                self.derived_fp_keys = Some(DerivedFpGroupKeys::new(pattern));
+            }
             let masked_bytes = masked_source.get_array_memory_size();
             let has_extremum = self.has_extremum();
             let mut estimator = DerivedExprChunkEstimator::from_expr(expr.as_ref());
@@ -4910,7 +5094,10 @@ impl DictGroupAccumulator {
             }
             for src_gid in 0..other_dfp.len() {
                 let (group_id, is_new) = match other_dfp.reps[src_gid] {
-                    Some((src_slot, rep_code)) => {
+                    DerivedFpRep::DictCode {
+                        slot: src_slot,
+                        code: rep_code,
+                    } => {
                         let dst_slot = *slot_remap[src_slot as usize].get_or_insert_with(|| {
                             self.registry.register(other.registry.get(src_slot).clone())
                         });
@@ -4919,7 +5106,15 @@ impl DictGroupAccumulator {
                             .expect("derived_fp_keys initialized")
                             .intern_fp(other_dfp.fps[src_gid], dst_slot, rep_code)
                     }
-                    None => self
+                    DerivedFpRep::Owned { offset, len } => self
+                        .derived_fp_keys
+                        .as_mut()
+                        .expect("derived_fp_keys initialized")
+                        .intern_owned_fp(
+                            other_dfp.fps[src_gid],
+                            other_dfp.owned_slice(offset, len),
+                        )?,
+                    DerivedFpRep::Null => self
                         .derived_fp_keys
                         .as_mut()
                         .expect("derived_fp_keys initialized")
@@ -5058,7 +5253,10 @@ impl DictGroupAccumulator {
                     )
                 })?;
                 let (group_id, is_new) = match src_dfp.reps[grp_idx] {
-                    Some((src_slot, rep_code)) => {
+                    DerivedFpRep::DictCode {
+                        slot: src_slot,
+                        code: rep_code,
+                    } => {
                         let dst_slot = remap_scratch.get_or_insert(src_idx, src_slot, || {
                             self.registry.register(src.registry.get(src_slot).clone())
                         });
@@ -5067,7 +5265,12 @@ impl DictGroupAccumulator {
                             .expect("derived_fp_keys initialized")
                             .intern_fp(src_dfp.fps[grp_idx], dst_slot, rep_code)
                     }
-                    None => self
+                    DerivedFpRep::Owned { offset, len } => self
+                        .derived_fp_keys
+                        .as_mut()
+                        .expect("derived_fp_keys initialized")
+                        .intern_owned_fp(src_dfp.fps[grp_idx], src_dfp.owned_slice(offset, len))?,
+                    DerivedFpRep::Null => self
                         .derived_fp_keys
                         .as_mut()
                         .expect("derived_fp_keys initialized")
@@ -5286,13 +5489,12 @@ impl DictGroupAccumulator {
         let mut oversized_bytes = 0_usize;
         let mut oversized_count = 0_usize;
         let mut owned_ext_bytes = 0_usize;
+        let mut owned_derived_bytes = 0_usize;
         for &(_, g) in &winners {
-            let key_bytes = if self.derived_fp_keys.is_some() {
-                0
-            } else {
-                self.keys.keys()[g].out_of_line_bytes()
-            };
-            if key_bytes > 0 {
+            let key_bytes = self.out_of_line_key_bytes_at(g);
+            if self.derived_fp_keys.is_some() {
+                owned_derived_bytes = owned_derived_bytes.saturating_add(key_bytes);
+            } else if key_bytes > 0 {
                 if key_bytes > STRING_ARENA_SLAB_BYTES {
                     oversized_bytes = oversized_bytes.saturating_add(key_bytes);
                     oversized_count = oversized_count.saturating_add(1);
@@ -5316,13 +5518,17 @@ impl DictGroupAccumulator {
                 .saturating_add(w.saturating_mul(size_of::<GroupKey>()))
                 .saturating_add(w.saturating_mul(size_of::<u64>()))
         };
-        let arena_est = StringArena::estimate_fresh_slab_bytes(
-            regular_payload_bytes,
-            regular_count,
-            max_regular_len,
-            oversized_bytes,
-            oversized_count,
-        );
+        let arena_est = if self.derived_fp_keys.is_some() {
+            DerivedFpGroupKeys::estimate_fresh_owned_arena_peak_bytes(owned_derived_bytes)
+        } else {
+            StringArena::estimate_fresh_slab_bytes(
+                regular_payload_bytes,
+                regular_count,
+                max_regular_len,
+                oversized_bytes,
+                oversized_count,
+            )
+        };
         let lane_bytes = w
             .saturating_mul(self.count_lanes.len())
             .saturating_mul(size_of::<u64>())
@@ -5373,7 +5579,10 @@ impl DictGroupAccumulator {
         for &(_, src_gid) in &winners {
             let (dst_gid, is_new) = if let Some(ref src_dfp) = self.derived_fp_keys {
                 match src_dfp.reps[src_gid] {
-                    Some((src_slot, rep_code)) => {
+                    DerivedFpRep::DictCode {
+                        slot: src_slot,
+                        code: rep_code,
+                    } => {
                         let dst_slot = *lazy_remap[src_slot as usize].get_or_insert_with(|| {
                             compact
                                 .registry
@@ -5385,7 +5594,12 @@ impl DictGroupAccumulator {
                             .expect("derived_fp_keys initialized")
                             .intern_fp(src_dfp.fps[src_gid], dst_slot, rep_code)
                     }
-                    None => compact
+                    DerivedFpRep::Owned { offset, len } => compact
+                        .derived_fp_keys
+                        .as_mut()
+                        .expect("derived_fp_keys initialized")
+                        .intern_owned_fp(src_dfp.fps[src_gid], src_dfp.owned_slice(offset, len))?,
+                    DerivedFpRep::Null => compact
                         .derived_fp_keys
                         .as_mut()
                         .expect("derived_fp_keys initialized")
@@ -5542,6 +5756,7 @@ impl DictGroupAccumulator {
                     TopKKeyRef::DerivedFp {
                         rep: dfp.reps[group_idx],
                         pattern: dfp.pattern,
+                        owned_arena: &dfp.owned_arena,
                         registry: &part.registry,
                     }
                 } else {
@@ -5628,8 +5843,12 @@ impl DictGroupAccumulator {
                 let part = &parts[p_idx];
                 let row_len = if let Some(ref dfp) = part.derived_fp_keys {
                     match dfp.reps[g_idx] {
-                        None => 0,
-                        Some((slot, rep_code)) => match part.registry.get(slot) {
+                        DerivedFpRep::Null => 0,
+                        DerivedFpRep::Owned { len, .. } => len as usize,
+                        DerivedFpRep::DictCode {
+                            slot,
+                            code: rep_code,
+                        } => match part.registry.get(slot) {
                             DictValuesSlice::FrontCodedFingerprints(fp_entry) => fp_entry
                                 .with_resolved_entry_bytes(rep_code, |opt| {
                                     opt.map_or(0, |b| {
@@ -6136,8 +6355,12 @@ impl DictGroupAccumulator {
                         .to_owned(),
                 ));
             };
-            let Some((dict_slot, rep_code)) = dfp.reps[g_idx] else {
-                return Ok(None);
+            let (dict_slot, rep_code) = match dfp.reps[g_idx] {
+                DerivedFpRep::Null => return Ok(None),
+                DerivedFpRep::Owned { offset, len } => {
+                    return Ok(Some(dfp.owned_slice(offset, len).to_vec()));
+                }
+                DerivedFpRep::DictCode { slot, code } => (slot, code),
             };
             let slice = part.registry.get(dict_slot);
             if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = slice {
@@ -6403,10 +6626,12 @@ enum TopKKeyRef<'a> {
     },
     /// Lazy derived `Fp128` representative resolved only on count tie-breaks.
     DerivedFp {
-        /// Representative `(dict_slot, rep_code)`, or `None` for SQL `NULL`.
-        rep: Option<(u32, u32)>,
+        /// Representative provenance for this derived group.
+        rep: DerivedFpRep,
         /// Prefix-delim extraction pattern for lazy derived byte comparison.
         pattern: PrefixDelimPattern,
+        /// Arena backing [`DerivedFpRep::Owned`] fallback keys.
+        owned_arena: &'a [u8],
         /// Dictionary registry owning `dict_slot`.
         registry: &'a DictRegistry,
     },
@@ -6428,13 +6653,19 @@ impl TopKKeyRef<'_> {
         let Self::DerivedFp {
             rep,
             pattern,
+            owned_arena,
             registry,
         } = self
         else {
             return f(None);
         };
-        let Some((dict_slot, rep_code)) = *rep else {
-            return f(None);
+        let (dict_slot, rep_code) = match *rep {
+            DerivedFpRep::Null => return f(None),
+            DerivedFpRep::Owned { offset, len } => {
+                let start = offset as usize;
+                return f(Some(&owned_arena[start..start + len as usize]));
+            }
+            DerivedFpRep::DictCode { slot, code } => (slot, code),
         };
         let slice = registry.get(dict_slot);
         if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = slice {
@@ -17560,5 +17791,179 @@ mod tests {
         drop(coll_res);
         drop(coll_cache);
         assert_eq!(pool.reserved(), 0, "all reservations must settle to 0");
+    }
+
+    #[test]
+    fn derived_fp_keys_mixed_dict_and_fallback_arrow_preserves_counts_and_avg_length() {
+        use arrow::array::ArrayRef;
+        use datafusion::arrow::array::Float64Array;
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_expr::expressions::{Column, Literal};
+        use datafusion::scalar::ScalarValue;
+
+        use super::LengthMetric;
+        use crate::oracle::fused::dictionary::front_light::SliceCodeCounter;
+        use crate::oracle::vortex_engine::dict_eval::{
+            NativeKernel, PrefixDelimPattern, detect_native_kernel,
+        };
+
+        let pattern = PrefixDelimPattern { strip_www: true };
+        let aggs = [
+            DictGroupAggKind::CountStar,
+            DictGroupAggKind::AvgLengthSameCol {
+                metric: LengthMetric::ByteLength,
+            },
+        ];
+
+        // Build a `regexp_replace(col, '^https?://(?:www\.)?([^/]+)/.*$', '\1')`
+        // PhysicalExpr that matches `NativeKernel::PrefixDelimExtract`.
+        let udf = datafusion::functions::regex::regexp_replace();
+        let key_expr: Arc<dyn PhysicalExpr> =
+            Arc::new(datafusion::physical_expr::ScalarFunctionExpr::new(
+                "regexp_replace",
+                udf,
+                vec![
+                    Arc::new(Column::new("Referer", 0)),
+                    Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                        r"^https?://(?:www\.)?([^/]+)/.*$".to_owned(),
+                    )))),
+                    Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
+                ],
+                Arc::new(Field::new("domain", DataType::Utf8, true)),
+                Arc::new(datafusion::config::ConfigOptions::default()),
+            ));
+        let source_field = Arc::new(Field::new("Referer", DataType::Utf8, true));
+        let input_schema = Arc::new(Schema::new(vec![Arc::clone(&source_field)]));
+        assert_eq!(
+            detect_native_kernel(&key_expr, &input_schema),
+            Some(NativeKernel::PrefixDelimExtract(pattern)),
+            "test regex must map to PrefixDelimExtract(strip_www: true)"
+        );
+
+        let dict_slice = DictValuesSlice::VarBinView {
+            values: vortex::array::arrays::VarBinViewArray::from_iter_str([
+                "http://alpha.example/short",
+                "https://www.beta.example/path/12345",
+            ]),
+            validity: vortex::mask::Mask::new_true(2),
+        };
+        let flush_ctx = super::super::DictFlushCtx {
+            source_field: &source_field,
+            key_expr: Some(&key_expr),
+            work_diag: None,
+            cancel: None,
+        };
+
+        // Accumulator 1: receives dictionary rows FIRST (populates `derived_fp_keys`
+        // with group 0 = "alpha.example", group 1 = "beta.example"), THEN receives
+        // fallback Arrow rows containing BOTH an existing derived key ("beta.example")
+        // AND a brand-new derived key ("gamma.example").
+        let mut acc1 = DictGroupAccumulator::new(&aggs);
+        let mut counter = SliceCodeCounter::default();
+        counter.prepare_for_dict(2);
+        let codes: [u32; 3] = [0, 0, 1];
+        counter
+            .consume_tile(vortex::encodings::fastlanes::PrimitiveTile {
+                values: &codes,
+                validity: vortex::encodings::fastlanes::TileValidity::AllValid,
+            })
+            .expect("consume tile");
+        acc1.consume_live_codes_with_reservation(dict_slice, &counter, &flush_ctx, None)
+            .expect("native prefix delim dict flush");
+
+        let fallback_rows: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("http://gamma.example/long/fallback/url/payload"),
+            Some("https://beta.example/x"),
+            None,
+        ]));
+        acc1.consume_fallback_arrow(&fallback_rows, None, &source_field, Some(&key_expr), None)
+            .expect("mixed fallback arrow flush on derived_fp_keys accumulator");
+
+        // Accumulator 2: receives ONLY fallback Arrow rows (no dict batches).
+        let mut acc2 = DictGroupAccumulator::new(&aggs);
+        let fallback_only: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("http://alpha.example/extra/url"),
+            Some("http://gamma.example/g2"),
+        ]));
+        acc2.consume_fallback_arrow(&fallback_only, None, &source_field, Some(&key_expr), None)
+            .expect("fallback-only arrow flush must initialize derived_fp_keys");
+        assert!(
+            acc2.derived_fp_keys.is_some(),
+            "fallback-only PrefixDelim accumulator must initialize derived_fp_keys"
+        );
+
+        // Merge both via `merge_from` and verify exact counts & AVG(octet_length).
+        acc1.merge_from(acc2)
+            .expect("merge_from across mixed dict+fallback and fallback-only");
+
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("cnt", DataType::Int64, false),
+            Field::new("avg_len", DataType::Float64, true),
+        ]));
+        let batch = acc1
+            .emit_batch(
+                &out_schema,
+                &DataType::Utf8,
+                AggregateOutputMode::Single,
+                None,
+                None,
+            )
+            .expect("emit merged batch");
+        let keys = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("keys");
+        let cnts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnts");
+        let avgs = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("avgs");
+
+        let mut got: std::collections::BTreeMap<Option<String>, (i64, Option<f64>)> =
+            std::collections::BTreeMap::new();
+        for r in 0..batch.num_rows() {
+            let k = (!keys.is_null(r)).then(|| keys.value(r).to_owned());
+            let a = (!avgs.is_null(r)).then(|| avgs.value(r));
+            got.insert(k, (cnts.value(r), a));
+        }
+
+        // alpha.example: 2x "http://alpha.example/short" (26) + 1x "http://alpha.example/extra/url" (30)
+        // => count = 3, avg = (26 + 26 + 30) / 3 = 82 / 3
+        let (a_cnt, a_avg) = got
+            .get(&Some("alpha.example".to_owned()))
+            .copied()
+            .expect("alpha.example present");
+        assert_eq!(a_cnt, 3);
+        assert!((a_avg.expect("avg") - (82.0 / 3.0)).abs() < 1e-12);
+
+        // beta.example: 1x "https://www.beta.example/path/12345" (35) + 1x "https://beta.example/x" (22)
+        // => count = 2, avg = 57 / 2 = 28.5
+        let (b_cnt, b_avg) = got
+            .get(&Some("beta.example".to_owned()))
+            .copied()
+            .expect("beta.example present");
+        assert_eq!(b_cnt, 2);
+        assert!((b_avg.expect("avg") - 28.5).abs() < 1e-12);
+
+        // gamma.example: 1x "http://gamma.example/long/fallback/url/payload" (46) + 1x "http://gamma.example/g2" (23)
+        // => count = 2, avg = 69 / 2 = 34.5
+        let (g_cnt, g_avg) = got
+            .get(&Some("gamma.example".to_owned()))
+            .copied()
+            .expect("gamma.example present");
+        assert_eq!(g_cnt, 2);
+        assert!((g_avg.expect("avg") - 34.5).abs() < 1e-12);
+
+        // NULL: 1 row, avg_len = NULL
+        let (n_cnt, n_avg) = got.get(&None).copied().expect("NULL group present");
+        assert_eq!(n_cnt, 1);
+        assert!(n_avg.is_none());
     }
 }

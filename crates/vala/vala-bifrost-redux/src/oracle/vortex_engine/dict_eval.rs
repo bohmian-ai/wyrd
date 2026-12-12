@@ -3204,7 +3204,6 @@ fn try_compact_str_values(
     }
     if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
         let flat = retained.flat();
-        let all_valid = true;
         let max_unique = n / 2;
         let init_cap = max_unique.min(4096);
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
@@ -3212,7 +3211,6 @@ fn try_compact_str_values(
         let mut unique_src_idx: Vec<usize> = Vec::with_capacity(init_cap);
         let mut unique_hashes: Vec<u64> = Vec::with_capacity(init_cap);
         let mut remap: Vec<u32> = Vec::with_capacity(n);
-        let _ = all_valid;
         for i in 0..n {
             let code = u32::try_from(i).map_err(|_| {
                 DataFusionError::Execution("flat dict index exceeds u32".to_owned())

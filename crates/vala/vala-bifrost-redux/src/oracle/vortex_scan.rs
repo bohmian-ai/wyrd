@@ -19283,7 +19283,14 @@ pub(crate) mod tests {
             .expect("put prod vortex file");
 
         let sql = "SELECT k, url, COUNT(*) AS c, SUM(val) AS s FROM t GROUP BY k, url ORDER BY c DESC, k, url LIMIT 10";
-        let before_prod_q1 = flat_dict_fp128_builds();
+        let prod_file_cache = warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable_file_cache");
+        let before_prod_q1_flat = flat_dict_fp128_builds();
+        let before_prod_q1_fp = prod_file_cache
+            .dict_hot_path_stats()
+            .fingerprint_only_builds;
         let prod_q1_pool = RecordingMemoryPool::new(64 << 20);
         let prod_q1 = run_front_coded_test_sql(
             Arc::clone(&warehouse),
@@ -19294,10 +19301,17 @@ pub(crate) mod tests {
             Arc::clone(&prod_q1_pool),
         )
         .await;
-        let prod_q1_builds = flat_dict_fp128_builds() - before_prod_q1;
+        let prod_q1_flat_builds = flat_dict_fp128_builds() - before_prod_q1_flat;
+        let prod_q1_fp_builds = prod_file_cache
+            .dict_hot_path_stats()
+            .fingerprint_only_builds
+            - before_prod_q1_fp;
         assert_eq!(prod_q1_pool.reserved(), 0);
 
-        let before_prod_q2 = flat_dict_fp128_builds();
+        let before_prod_q2_flat = flat_dict_fp128_builds();
+        let before_prod_q2_fp = prod_file_cache
+            .dict_hot_path_stats()
+            .fingerprint_only_builds;
         let prod_q2_pool = RecordingMemoryPool::new(64 << 20);
         let prod_q2 = run_front_coded_test_sql(
             Arc::clone(&warehouse),
@@ -19308,7 +19322,11 @@ pub(crate) mod tests {
             Arc::clone(&prod_q2_pool),
         )
         .await;
-        let prod_q2_builds = flat_dict_fp128_builds() - before_prod_q2;
+        let prod_q2_flat_builds = flat_dict_fp128_builds() - before_prod_q2_flat;
+        let prod_q2_fp_builds = prod_file_cache
+            .dict_hot_path_stats()
+            .fingerprint_only_builds
+            - before_prod_q2_fp;
         assert_eq!(prod_q2_pool.reserved(), 0);
         assert_eq!(
             arrow::util::pretty::pretty_format_batches(&prod_q1)
@@ -19319,12 +19337,17 @@ pub(crate) mod tests {
                 .to_string(),
             "consecutive production SQL queries must return identical results"
         );
+        assert_eq!(
+            prod_q1_flat_builds, 0,
+            "front-coded composite GROUP BY must not expand FlatDict for Fp128 (got {prod_q1_flat_builds})"
+        );
         assert!(
-            prod_q1_builds >= 1,
-            "cold production composite GROUP BY must build Fp128 at least once (got {prod_q1_builds})"
+            prod_q1_fp_builds >= 1,
+            "cold production composite GROUP BY must build compact Fp128 at least once (got {prod_q1_fp_builds})"
         );
         assert_eq!(
-            prod_q2_builds, 0,
+            prod_q2_flat_builds + prod_q2_fp_builds,
+            0,
             "warm production composite GROUP BY over shared ImmutableFileCache must perform 0 Fp128 builds"
         );
 

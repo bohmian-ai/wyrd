@@ -4,13 +4,12 @@
 //! directory against a real server, then reads the Run it printed back.
 
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use secrecy::{ExposeSecret, SecretString};
 use wyrd_ai::WyrdClient;
 use wyrd_ai::config::ClientConfig;
 use wyrd_ai::experiments::{
-    MetricHistoryQuery, ParameterValue, Recording, RunArtifactsQuery, RunId, RunStatus,
+    MetricHistoryQuery, ParameterValue, RunArtifact, RunArtifactsQuery, RunId, RunStatus,
 };
 use wyrd_ai::transport::{GrpcConfig, HttpConfig};
 use wyrd_testing::server::WyrdTestServer;
@@ -84,15 +83,8 @@ async fn track_an_experiment_records_a_run() {
     let run_id = RunId::from_string(run_id.to_owned());
 
     let experiments = client.experiments();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let record = loop {
-        let record = experiments.get_run(&run_id).await.expect("the Run reads");
-        if record.summary.recording == Recording::Complete {
-            break record;
-        }
-        assert!(Instant::now() < deadline, "the Run never completes");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    };
+    server.flush_bifrost().await.expect("the Run is visible");
+    let record = experiments.get_run(&run_id).await.expect("the Run reads");
     assert_eq!(record.summary.status, RunStatus::Finished);
     assert_eq!(
         record.summary.experiment_ref.name.as_str(),
@@ -124,7 +116,7 @@ async fn track_an_experiment_records_a_run() {
         outputs
             .items
             .iter()
-            .map(|output| output.path.as_str())
+            .map(RunArtifact::path)
             .collect::<Vec<_>>(),
         ["notes/summary.txt"]
     );

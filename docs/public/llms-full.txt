@@ -2754,7 +2754,7 @@ If your training code raises an error inside the block (or the `withRun` callbac
 wyrd experiment get <run-id>
 ```
 
-The answer lists the Run's `parameters`, the latest `loss` under `metrics`, and `"recording": "complete"` once every recorded value has arrived. To see each loss sample in step order, run `wyrd experiment metrics <run-id> loss`.
+Look for `max_depth` and `learning_rate` under `parameters` and the latest `loss` under `metrics`. These values can take a moment to appear after the Run finishes. To see each loss sample in step order, run `wyrd experiment metrics <run-id> loss`.
 
 ## If it fails
 
@@ -2762,7 +2762,7 @@ The answer lists the Run's `parameters`, the latest `loss` under `metrics`, and 
 | --- | --- |
 | `WYRD_CLIENT_401_NO_CREDENTIALS` | Run the program in the terminal where you set up Wyrd, or run `wyrd auth login` |
 | `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` | A parameter name already has a different value in this Run; use a new name or start a new Run |
-| `"recording": "pending"` | Some values are still arriving; read the Run again |
+| A finished Run is missing a parameter or loss sample | Wait a moment and read the Run again |
 
 ## Next
 

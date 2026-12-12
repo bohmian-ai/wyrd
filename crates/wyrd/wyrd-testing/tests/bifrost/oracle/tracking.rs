@@ -4,7 +4,7 @@
 //! own hot Parquet files, and reads them back through every tracking read:
 //! Run discovery and selection, metric search and top-N, Run readback,
 //! metric history and hardware sample pages, populated Card associations,
-//! complete-only search and native table outputs.
+//! filtered search and native table outputs.
 //! Each selective read is paired with a broad control over the same data and
 //! must return its exact answer while scanning less of it.
 
@@ -18,10 +18,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use vala_bifrost_redux::forge::ForgeConfig;
 use wyrd_client::bifrost::{Bifrost, BifrostOptions, QueryParam};
 use wyrd_client::experiments::{
-    CardRole, Comparison, ExperimentRun, ExperimentSelector, Experiments, HardwareMeasurement,
-    HardwareScope, Metric, MetricHistoryQuery, MetricPredicate, Parameter, ParameterValue,
-    RecordRunRequest, Recording, RunId, RunQuery, RunRecord, RunSort, RunStatus, SortDirection,
-    StartRun,
+    Comparison, ExperimentRun, ExperimentSelector, Experiments, HardwareMeasurement, Metric,
+    MetricHistoryQuery, MetricPredicate, Parameter, ParameterValue, RecordRunRequest, RunArtifact,
+    RunArtifactsQuery, RunId, RunQuery, RunSort, RunStatus, SortDirection, StartRun,
 };
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
@@ -32,7 +31,7 @@ use crate::support::{JourneyError, client, run_rows, sum_metric, wait_for_spans}
 /// measurement from a lower bound, continued after the last page's
 /// observation time, sequence and ordinal.
 const HARDWARE_PAGE: &str = "SELECT CAST(observed_at AS BIGINT) AS observed_micros, value, \
-        producer_id, resource_key, run_sequence, record_ordinal \
+        run_sequence, record_ordinal \
    FROM bifrost.experiments.hardware \
   WHERE experiment_card_uid = $1 AND run_id = $2 AND name = $3 \
     AND CAST(observed_at AS BIGINT) >= $4 \
@@ -42,8 +41,7 @@ const HARDWARE_PAGE: &str = "SELECT CAST(observed_at AS BIGINT) AS observed_micr
   ORDER BY observed_at, run_sequence, record_ordinal LIMIT 2";
 
 /// The association readback's projection, as the Run read selects it.
-const ASSOCIATION_COLUMNS: &str = "associated_card_uid, card_kind, card_name, card_version, role, context, \
-        logical_path, run_sequence, record_ordinal, wyrd_ingested_at";
+const ASSOCIATION_COLUMNS: &str = "card_uid, card_kind, card_name, card_version, recorded_at";
 
 /// One hardware sample as the chart query pages it.
 #[derive(Debug, PartialEq, serde::Deserialize)]
@@ -52,10 +50,6 @@ struct Sample {
     observed_micros: i64,
     /// Measured value.
     value: f64,
-    /// Producer that sampled it.
-    producer_id: String,
-    /// Resource it measures, when narrower than the host.
-    resource_key: Option<String>,
     /// Recording sequence, the first continuation tiebreak.
     run_sequence: i64,
     /// Position within the recording, the second.
@@ -63,41 +57,29 @@ struct Sample {
 }
 
 /// Records hardware samples for `run` through the plain recording request:
-/// `(producer, measurement, resource, value, minute of day(1))`.
+/// `(measurement, value, minute of day(1))`.
 ///
 /// # Errors
 /// Returns the recording error.
 async fn sample(
     experiments: &Experiments,
     run: &ExperimentRun,
-    samples: &[(&str, &str, Option<&str>, f64, i64)],
+    samples: &[(&str, f64, i64)],
 ) -> Result<(), JourneyError> {
-    let mut request: RecordRunRequest =
-        serde_json::from_value(serde_json::json!({ "idempotency_key": uuid::Uuid::now_v7() }))?;
+    let mut request = RecordRunRequest::new(uuid::Uuid::now_v7());
     request.hardware_measurements = samples
         .iter()
-        .map(
-            |&(producer, name, resource, value, minute)| HardwareMeasurement {
-                producer_id: producer.to_owned(),
-                name: name.to_owned(),
-                value,
-                observed_at: day(1) + TimeDelta::minutes(minute),
-                unit: "ratio".to_owned(),
-                scope: if resource.is_some() {
-                    HardwareScope::Core
-                } else {
-                    HardwareScope::Host
-                },
-                resource_key: resource.map(str::to_owned),
-                sample_interval_ms: Some(60_000),
-            },
-        )
+        .map(|&(name, value, minute)| HardwareMeasurement {
+            name: name.to_owned(),
+            value,
+            observed_at: day(1) + TimeDelta::minutes(minute),
+        })
         .collect();
     experiments.record(run.run_id(), &request).await?;
     Ok(())
 }
 
-/// How long a finished Run may take to read back complete.
+/// How long a live metric sample may take to become visible.
 const VISIBLE: Duration = Duration::from_secs(60);
 
 /// The Oracle work one read recorded, summed over every query it ran.
@@ -246,24 +228,6 @@ async fn finish(server: &WyrdTestServer, run: ExperimentRun) -> Result<RunId, Jo
     Ok(run_id)
 }
 
-/// Reads `run_id` until its recording is complete.
-///
-/// # Errors
-/// Returns the read error, or an error when it never completes.
-async fn complete(experiments: &Experiments, run_id: &RunId) -> Result<RunRecord, JourneyError> {
-    let deadline = tokio::time::Instant::now() + VISIBLE;
-    loop {
-        let record = experiments.get_run(run_id).await?;
-        if record.summary.recording == Recording::Complete {
-            return Ok(record);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("Run {run_id} never completed: {record:?}").into());
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
 /// The Run names a search returned, in order.
 ///
 /// # Errors
@@ -326,11 +290,9 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
         .collect::<Result<Vec<_>, _>>()?;
     noise.log_metrics(&gradient)?;
     let noise_card = noise.experiment_ref().clone();
-    noise
-        .log_card(noise_card.clone(), CardRole::Input, Some("noise"))
-        .await?;
+    noise.log_card(noise_card.clone()).await?;
     let noisy: Vec<_> = (0..20)
-        .map(|minute| ("noise-sampler", "cpu.utilization", None, 0.9, minute))
+        .map(|minute| ("cpu.utilization", 0.9, minute))
         .collect();
     sample(&experiments, &noise, &noisy).await?;
     let noise = finish(server, noise).await?;
@@ -343,21 +305,19 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
     .await?;
     let empty = best.log_table("rejected", &predictions(&[])?, None).await?;
     let target_card = best.experiment_ref().clone();
-    best.log_card(noise_card.clone(), CardRole::Input, Some("baseline"))
-        .await?;
-    best.log_card(target_card.clone(), CardRole::Input, Some("reference"))
-        .await?;
-    // Two producers, a core resource beside the host, a time tie broken by
+    best.log_card(noise_card.clone()).await?;
+    best.log_card(target_card.clone()).await?;
+    // The page boundary splits a time tie broken by
     // recorded position, and a second measurement no page asks for.
     sample(
         &experiments,
         &best,
         &[
-            ("host-sampler", "cpu.utilization", None, 0.25, 0),
-            ("host-sampler", "cpu.utilization", None, 0.5, 1),
-            ("core-sampler", "cpu.utilization", Some("core-1"), 0.75, 1),
-            ("host-sampler", "cpu.utilization", None, 0.125, 5),
-            ("host-sampler", "memory.used", None, 0.5, 5),
+            ("cpu.utilization", 0.25, 0),
+            ("cpu.utilization", 0.5, 1),
+            ("cpu.utilization", 0.75, 1),
+            ("cpu.utilization", 0.125, 5),
+            ("memory.used", 0.5, 5),
         ],
     )
     .await?;
@@ -368,18 +328,35 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
         .to_string();
     let best = finish(server, best).await?;
     let other = trial(&experiments, "scan-target", (0.4, 0.1, 4), &[("c", 0.3)]).await?;
-    other
-        .log_card(noise_card.clone(), CardRole::Input, Some("other"))
-        .await?;
+    other.log_card(noise_card.clone()).await?;
     let others: Vec<_> = (0..10)
-        .map(|minute| ("other-sampler", "cpu.utilization", None, 0.3, minute))
+        .map(|minute| ("cpu.utilization", 0.3, minute))
         .collect();
     sample(&experiments, &other, &others).await?;
     let other = finish(server, other).await?;
-    for run in [&noise, &best, &other] {
-        complete(&experiments, run).await?;
-    }
     cluster.refresh_oracle_snapshots().await?;
+    for (run, depth, auc, loss) in [
+        (&noise, 8, 0.99, 0.01),
+        (&best, 8, 0.9, 0.2),
+        (&other, 4, 0.4, 0.1),
+    ] {
+        let summary = experiments.get_run(run).await?.summary;
+        assert_eq!(summary.status, RunStatus::Finished);
+        assert_eq!(
+            summary.parameters.get("max_depth"),
+            Some(&ParameterValue::Int(depth))
+        );
+        for (name, value) in [("auc", auc), ("loss", loss)] {
+            assert_eq!(
+                summary
+                    .metrics
+                    .iter()
+                    .find(|point| point.name == name)
+                    .map(|point| (point.step, point.value)),
+                Some((5, value))
+            );
+        }
+    }
     let target = Some(ExperimentSelector::Name("scan-target".parse()?));
 
     // Discovery: the exact Experiment scans its own files; supplied Runs
@@ -471,7 +448,7 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
     // Readback: one Run hydrates from its own files.
     let (record, selective) =
         Work::of(&cluster, async { Ok(experiments.get_run(&best).await?) }).await?;
-    assert_eq!(record.summary.recording, Recording::Complete);
+    assert_eq!(record.summary.status, RunStatus::Finished);
     assert_eq!(
         record.summary.parameters.get("max_depth"),
         Some(&ParameterValue::Int(8))
@@ -487,46 +464,37 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
         latest,
         [("auc".to_owned(), 0.9, 5), ("loss".to_owned(), 0.2, 5)]
     );
-    let mut cards: Vec<(String, Option<String>)> = record
-        .cards
-        .iter()
-        .map(|card| (card.card.name.to_string(), card.context.clone()))
-        .collect();
-    cards.sort();
-    assert_eq!(
-        cards,
-        [
-            ("scan-noise".to_owned(), Some("baseline".to_owned())),
-            ("scan-target".to_owned(), Some("reference".to_owned()))
-        ]
-    );
+    let mut cards: Vec<_> = record.cards.iter().map(|link| &link.card).collect();
+    cards.sort_by_key(|card| &card.name);
+    assert_eq!(cards, [&noise_card, &target_card]);
     assert_eq!(
         record.hardware.measurements,
         ["cpu.utilization", "memory.used"]
     );
-    let mut outputs: Vec<(String, Option<i64>)> = record
-        .table_outputs
+    let outputs = experiments
+        .list_artifacts(&best, &RunArtifactsQuery::default())
+        .await?;
+    assert!(outputs.next_cursor.is_none());
+    let mut tables = outputs
+        .items
         .iter()
-        .map(|output| (output.name.clone(), output.expected_rows))
-        .collect();
-    outputs.sort();
-    assert_eq!(
-        outputs,
-        [
-            ("predictions".to_owned(), Some(2)),
-            ("rejected".to_owned(), Some(0))
-        ]
-    );
-    // The control reads every row the readback's tables hold once; the
-    // readback reads several of them more than once and still decodes less.
-    let table = record
-        .table_outputs
-        .iter()
-        .find(|output| output.name == "predictions")
-        .ok_or("the output is discovered")?
-        .table_name
-        .clone();
-    let everything = ["runs", "parameters", "metrics", "hardware", "associations"]
+        .map(|output| match output {
+            RunArtifact::Table {
+                path,
+                table_name,
+                current: true,
+                ..
+            } => Ok((path.as_str(), table_name.as_str())),
+            _ => Err("expected a current table output"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    tables.sort_unstable();
+    let [("predictions", table), ("rejected", rejected)] = tables.as_slice() else {
+        return Err(format!("unexpected table outputs: {tables:?}").into());
+    };
+    assert_eq!(*rejected, empty.table_name);
+    // The control reads every row the readback's tables hold once.
+    let everything = ["runs", "parameters", "metrics", "hardware", "run_cards"]
         .map(|kind| format!("SELECT run_id FROM bifrost.experiments.{kind}"))
         .join(" UNION ALL ");
     let (_, broad) = Work::of(&cluster, async {
@@ -545,29 +513,20 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
         Ok(run_rows(
             &reader,
             &format!(
-                "SELECT {ASSOCIATION_COLUMNS} FROM bifrost.experiments.associations \
-                 WHERE run_id = '{best}' ORDER BY context"
+                "SELECT {ASSOCIATION_COLUMNS} FROM bifrost.experiments.run_cards \
+                 WHERE run_id = '{best}' ORDER BY card_name"
             ),
         )
         .await?
         .1)
     })
     .await?;
-    let linked: Vec<(&str, &str, &str)> = rows
-        .iter()
-        .map(|row| (row[2].as_str(), row[4].as_str(), row[5].as_str()))
-        .collect();
-    assert_eq!(
-        linked,
-        [
-            ("scan-noise", "input", "baseline"),
-            ("scan-target", "input", "reference")
-        ]
-    );
+    let linked: Vec<_> = rows.iter().map(|row| row[2].as_str()).collect();
+    assert_eq!(linked, ["scan-noise", "scan-target"]);
     let (rows, broad) = Work::of(&cluster, async {
         Ok(run_rows(
             &reader,
-            &format!("SELECT {ASSOCIATION_COLUMNS} FROM bifrost.experiments.associations"),
+            &format!("SELECT {ASSOCIATION_COLUMNS} FROM bifrost.experiments.run_cards"),
         )
         .await?
         .1)
@@ -577,7 +536,7 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
     scans_less("association readback", selective, broad, true)?;
 
     // Hardware samples alone: exact two-row pages of one Run's measurement
-    // keep each producer and resource and continue after the last sample.
+    // continue after the last sample, even when the next has the same time.
     let bifrost = Bifrost::connect_with(&reader, BifrostOptions::default()).await?;
     let page = |after: (i64, i64, i64), run: Option<&RunId>| {
         let bifrost = &bifrost;
@@ -626,18 +585,13 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
     assert_eq!(
         charted
             .iter()
-            .map(|sample| (
-                sample.observed_micros,
-                sample.producer_id.as_str(),
-                sample.resource_key.as_deref(),
-                sample.value
-            ))
+            .map(|sample| (sample.observed_micros, sample.value))
             .collect::<Vec<_>>(),
         [
-            (minute(0), "host-sampler", None, 0.25),
-            (minute(1), "host-sampler", None, 0.5),
-            (minute(1), "core-sampler", Some("core-1"), 0.75),
-            (minute(5), "host-sampler", None, 0.125),
+            (minute(0), 0.25),
+            (minute(1), 0.5),
+            (minute(1), 0.75),
+            (minute(5), 0.125),
         ]
     );
 
@@ -678,29 +632,35 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
     );
     scans_less("bounded metric history", selective, broad, true)?;
 
-    // Native outputs: one Run's rows read through its identity; the empty
-    // output reads empty.
+    // Both scans read the Run identity so their byte counts cover the same columns.
     let (rows, selective) = Work::of(&cluster, async {
         Ok(run_rows(
             &reader,
-            &format!("SELECT label FROM {table} WHERE run_id = '{best}' ORDER BY label"),
+            &format!("SELECT label, run_id FROM {table} WHERE run_id = '{best}' ORDER BY label"),
         )
         .await?
         .1)
     })
     .await?;
-    assert_eq!(rows, [["a"], ["b"]]);
+    assert_eq!(rows, [["a", best.as_str()], ["b", best.as_str()]]);
     let (rows, broad) = Work::of(&cluster, async {
         Ok(run_rows(
             &reader,
-            &format!("SELECT label FROM {table} ORDER BY label"),
+            &format!("SELECT label, run_id FROM {table} ORDER BY label"),
         )
         .await?
         .1)
     })
     .await?;
     // The other Experiment's rows live in its own output table.
-    assert_eq!(rows, [["a"], ["b"], ["c"]]);
+    assert_eq!(
+        rows,
+        [
+            ["a", best.as_str()],
+            ["b", best.as_str()],
+            ["c", other.as_str()]
+        ]
+    );
     scans_less("native output by Run", selective, broad, true)?;
     let (_, rows) = run_rows(
         &reader,
@@ -744,7 +704,11 @@ async fn tracking_reads_scan_only_their_experiment_and_runs() -> Result<(), Jour
             .collect::<Vec<_>>(),
         [0.5]
     );
-    assert_eq!(page.recording, Recording::Pending);
+    assert!(page.next_cursor.is_none());
+    assert_eq!(
+        experiments.get_run(live.run_id()).await?.summary.status,
+        RunStatus::Running
+    );
     if unsealed.rows > 0.0 || unsealed.row_groups_pruned <= 0.0 {
         return Err(format!("live metric history decoded sealed rows: {unsealed:?}").into());
     }

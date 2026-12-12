@@ -8,7 +8,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..corpus import PolicyQuestion
+from ..corpus import FEE_SCHEDULE_FILE, PolicyCorpus, PolicyQuestion
 from ..grader import ArmAnswer, ObservedCitation
 
 ProviderKind = Literal["openai", "anthropic", "gemini"]
@@ -30,16 +30,30 @@ _CONTROL_RATES_PER_M: dict[str, tuple[float, float, float]] = {
     "gpt-6-luna": (0.10, 0.01, 0.50),
 }
 
-SHARED_SYSTEM_RULES = (
-    "You are a regulated healthcare compliance analyst answering questions strictly from the "
-    "Meridian Health policy documents provided. Never rely on outside knowledge. "
-    "There are three files: meridian_policy_v2.pdf (ACTIVE v2.0 policy, 24 pages), "
-    "meridian_policy_v1.pdf (SUPERSEDED v1.0 policy, 24 pages), and "
-    "meridian_fee_schedule_v2.csv (active v2 fee schedule, 50 data rows; header is row 1). "
-    "Always check appendices and exceptions for overrides of general rules, and use active v2.0 "
-    "over superseded v1.0. If the requested fact is not present in the documents, return "
-    "status='not_found' and answer=null."
+# The one authored task instruction and question text every arm and provider sends verbatim.
+# Protocol, tool declarations and response-schema transport differ per arm; this text never does.
+SYSTEM_INSTRUCTION = (
+    "You are a healthcare compliance analyst. Answer the question using only the Meridian Health "
+    "documents available to you: two policy PDFs and a fee schedule CSV. Never rely on outside "
+    "knowledge. Give the exact value the question asks for. If the documents do not establish the "
+    "requested fact, return status 'not_found' with a null answer. Cite the document evidence "
+    "that supports your answer."
 )
+QUESTION_TEMPLATE = "Question: {question}"
+
+# One reasoning budget per provider, identical across arms.
+OPENAI_REASONING: dict[str, Any] = {"effort": "low"}
+GEMINI_THINKING_BUDGET = 256
+
+
+def csv_document_text(corpus: PolicyCorpus) -> str:
+    """The fee schedule CSV as a labelled text document part (Control A transport)."""
+    return f"File: {FEE_SCHEDULE_FILE}\n```csv\n{corpus.fee_csv_bytes.decode('utf-8')}```"
+
+
+def question_text(question: PolicyQuestion) -> str:
+    """The exact user-turn question text every arm sends."""
+    return QUESTION_TEMPLATE.format(question=question.question)
 
 
 class PolicyArm(Protocol):
@@ -156,22 +170,26 @@ def to_observed_citations(claimed: list[ClaimedCitation]) -> tuple[ObservedCitat
     )
 
 
+def _nullable(json_type: str) -> dict[str, Any]:
+    return {"anyOf": [{"type": json_type}, {"type": "null"}]}
+
+
 def control_json_schema() -> dict[str, Any]:
-    """Closed JSON Schema for ``ControlAnswerPayload`` compatible with all 3 providers."""
+    """Closed JSON Schema for ``ControlAnswerPayload``, sent as each provider's native response format."""
     return {
         "type": "object",
         "properties": {
             "status": {"type": "string", "enum": ["answered", "not_found"]},
-            "answer": {"type": ["string", "null"]},
+            "answer": _nullable("string"),
             "citations": {
                 "type": "array",
                 "items": {
                     "type": "object",
                     "properties": {
                         "file": {"type": "string"},
-                        "page": {"type": ["integer", "null"]},
-                        "row": {"type": ["integer", "null"]},
-                        "quote": {"type": ["string", "null"]},
+                        "page": _nullable("integer"),
+                        "row": _nullable("integer"),
+                        "quote": _nullable("string"),
                     },
                     "required": ["file", "page", "row", "quote"],
                     "additionalProperties": False,

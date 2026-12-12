@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import base64
-import json
 import time
 from dataclasses import dataclass
 from typing import Any
 
 from ...corpus import (
     ACTIVE_POLICY_FILE,
-    FEE_SCHEDULE_FILE,
     SUPERSEDED_POLICY_FILE,
     PolicyCorpus,
     PolicyQuestion,
@@ -18,10 +16,12 @@ from ...corpus import (
 from ...grader import ArmAnswer
 from ..common import (
     MAX_OUTPUT_TOKENS,
-    SHARED_SYSTEM_RULES,
+    SYSTEM_INSTRUCTION,
     control_json_schema,
+    csv_document_text,
     estimate_control_cost,
     parse_control_json,
+    question_text,
     require_api_key,
     to_observed_citations,
 )
@@ -47,49 +47,36 @@ class AnthropicControlRawArm:
         started = time.monotonic()
         try:
             client = anthropic.Anthropic(api_key=require_api_key("anthropic"))
-            v2_b64 = base64.b64encode(self.corpus.active_pdf_bytes).decode("ascii")
-            v1_b64 = base64.b64encode(self.corpus.superseded_pdf_bytes).decode("ascii")
-            csv_text = self.corpus.fee_csv_bytes.decode("utf-8")
-
+            documents = [
+                {
+                    "type": "document",
+                    "title": name,
+                    "source": {
+                        "type": "base64",
+                        "media_type": "application/pdf",
+                        "data": base64.b64encode(data).decode("ascii"),
+                    },
+                }
+                for name, data in (
+                    (ACTIVE_POLICY_FILE, self.corpus.active_pdf_bytes),
+                    (SUPERSEDED_POLICY_FILE, self.corpus.superseded_pdf_bytes),
+                )
+            ]
             resp = client.messages.create(
                 model=self.model,
                 max_tokens=MAX_OUTPUT_TOKENS,
-                system=(
-                    f"{SHARED_SYSTEM_RULES} Respond ONLY with valid JSON matching:\n"
-                    f"{json.dumps(control_json_schema())}"
-                ),
+                system=SYSTEM_INSTRUCTION,
                 messages=[
                     {
                         "role": "user",
                         "content": [
-                            {
-                                "type": "document",
-                                "title": ACTIVE_POLICY_FILE,
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": "application/pdf",
-                                    "data": v2_b64,
-                                },
-                            },
-                            {
-                                "type": "document",
-                                "title": SUPERSEDED_POLICY_FILE,
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": "application/pdf",
-                                    "data": v1_b64,
-                                },
-                            },
-                            {
-                                "type": "text",
-                                "text": (
-                                    f"File: {FEE_SCHEDULE_FILE}\n```csv\n{csv_text}\n```\n\n"
-                                    f"Question: {question.question}"
-                                ),
-                            },
+                            *documents,
+                            {"type": "text", "text": csv_document_text(self.corpus)},
+                            {"type": "text", "text": question_text(question)},
                         ],
                     }
-                ],
+                ],  # type: ignore[arg-type]
+                output_config={"format": {"type": "json_schema", "schema": control_json_schema()}},
             )
             text = "".join(
                 getattr(block, "text", "")
@@ -110,6 +97,7 @@ class AnthropicControlRawArm:
                 output_tokens=out_tok,
                 cost_usd=estimate_control_cost(self.model, in_tok, cached, out_tok),
                 elapsed_seconds=time.monotonic() - started,
+                transcript={"final_text": text},
             )
         except Exception as exc:
             return ArmAnswer(

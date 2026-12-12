@@ -12,10 +12,11 @@ from ...grader import ArmAnswer
 from ..common import (
     MAX_ITERATIONS,
     MAX_OUTPUT_TOKENS,
-    SHARED_SYSTEM_RULES,
+    SYSTEM_INSTRUCTION,
     control_json_schema,
     estimate_control_cost,
     parse_control_json,
+    question_text,
     require_api_key,
     to_observed_citations,
 )
@@ -53,25 +54,20 @@ class AnthropicControlToolsArm:
                 }
                 for t in plain_tool_schemas()
             ]
-            messages: list[dict[str, Any]] = [
-                {
-                    "role": "user",
-                    "content": (
-                        f"Question: {question.question}\n"
-                        "Inspect the documents with tools, then respond ONLY with JSON matching:\n"
-                        f"{json.dumps(control_json_schema())}"
-                    ),
-                }
-            ]
+            messages: list[dict[str, Any]] = [{"role": "user", "content": question_text(question)}]
+            trace: list[dict[str, Any]] = []
 
             for _ in range(MAX_ITERATIONS):
                 turns += 1
                 resp = client.messages.create(
                     model=self.model,
                     max_tokens=MAX_OUTPUT_TOKENS,
-                    system=SHARED_SYSTEM_RULES,
+                    system=SYSTEM_INSTRUCTION,
                     tools=tools,  # type: ignore[arg-type]
                     messages=messages,  # type: ignore[arg-type]
+                    output_config={
+                        "format": {"type": "json_schema", "schema": control_json_schema()}
+                    },
                 )
                 total_in += int(getattr(resp.usage, "input_tokens", 0) or 0)
                 total_out += int(getattr(resp.usage, "output_tokens", 0) or 0)
@@ -99,20 +95,23 @@ class AnthropicControlToolsArm:
                         output_tokens=total_out,
                         cost_usd=estimate_control_cost(self.model, total_in, cached_val, total_out),
                         elapsed_seconds=time.monotonic() - started,
+                        tool_calls=tuple(t["tool"] for t in trace),
+                        transcript={"tool_trace": trace, "final_text": text},
                     )
                 messages.append(
                     {"role": "assistant", "content": [b.model_dump() for b in resp.content]}
                 )
-                tool_results = [
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": tu.id,
-                        "content": json.dumps(
-                            execute_plain_tool(self.corpus, tu.name, tu.input or {})
-                        ),
-                    }
-                    for tu in tool_uses
-                ]
+                tool_results = []
+                for tu in tool_uses:
+                    args = dict(tu.input or {})
+                    trace.append({"tool": tu.name, "arguments": args})
+                    tool_results.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tu.id,
+                            "content": json.dumps(execute_plain_tool(self.corpus, tu.name, args)),
+                        }
+                    )
                 messages.append({"role": "user", "content": tool_results})
 
             return ArmAnswer(
@@ -125,6 +124,8 @@ class AnthropicControlToolsArm:
                 output_tokens=total_out,
                 elapsed_seconds=time.monotonic() - started,
                 error=f"exceeded max_iterations ({MAX_ITERATIONS})",
+                tool_calls=tuple(t["tool"] for t in trace),
+                transcript={"tool_trace": trace},
             )
         except Exception as exc:
             return ArmAnswer(

@@ -8,18 +8,20 @@ from typing import Any
 
 from ...corpus import (
     ACTIVE_POLICY_FILE,
-    FEE_SCHEDULE_FILE,
     SUPERSEDED_POLICY_FILE,
     PolicyCorpus,
     PolicyQuestion,
 )
 from ...grader import ArmAnswer
 from ..common import (
+    GEMINI_THINKING_BUDGET,
     MAX_OUTPUT_TOKENS,
-    SHARED_SYSTEM_RULES,
+    SYSTEM_INSTRUCTION,
     control_json_schema,
+    csv_document_text,
     estimate_control_cost,
     parse_control_json,
+    question_text,
     require_api_key,
     to_observed_citations,
 )
@@ -46,27 +48,25 @@ class GeminiControlRawArm:
         started = time.monotonic()
         try:
             client = genai.Client(api_key=require_api_key("gemini"))
-            csv_text = self.corpus.fee_csv_bytes.decode("utf-8")
+            parts: list[Any] = []
+            # The Gemini API has no per-file name on inline data, so a text part labels each PDF.
+            for name, data in (
+                (ACTIVE_POLICY_FILE, self.corpus.active_pdf_bytes),
+                (SUPERSEDED_POLICY_FILE, self.corpus.superseded_pdf_bytes),
+            ):
+                parts.append(types.Part.from_text(text=f"File: {name}"))
+                parts.append(types.Part.from_bytes(data=data, mime_type="application/pdf"))
+            parts.append(types.Part.from_text(text=csv_document_text(self.corpus)))
+            parts.append(types.Part.from_text(text=question_text(question)))
             resp = client.models.generate_content(
                 model=self.model,
-                contents=[
-                    types.Part.from_bytes(
-                        data=self.corpus.active_pdf_bytes, mime_type="application/pdf"
-                    ),
-                    types.Part.from_bytes(
-                        data=self.corpus.superseded_pdf_bytes, mime_type="application/pdf"
-                    ),
-                    (
-                        f"PDF 1 is {ACTIVE_POLICY_FILE}. PDF 2 is {SUPERSEDED_POLICY_FILE}.\n"
-                        f"File: {FEE_SCHEDULE_FILE}\n```csv\n{csv_text}\n```\n\n"
-                        f"Question: {question.question}"
-                    ),
-                ],
+                contents=[types.Content(role="user", parts=parts)],
                 config=types.GenerateContentConfig(
-                    system_instruction=SHARED_SYSTEM_RULES,
+                    system_instruction=SYSTEM_INSTRUCTION,
                     response_mime_type="application/json",
                     response_json_schema=control_json_schema(),
                     max_output_tokens=MAX_OUTPUT_TOKENS,
+                    thinking_config=types.ThinkingConfig(thinking_budget=GEMINI_THINKING_BUDGET),
                 ),
             )
             payload = parse_control_json(resp.text or "")
@@ -84,6 +84,7 @@ class GeminiControlRawArm:
                 output_tokens=out_tok,
                 cost_usd=estimate_control_cost(self.model, in_tok, cached, out_tok),
                 elapsed_seconds=time.monotonic() - started,
+                transcript={"final_text": resp.text},
             )
         except Exception as exc:
             return ArmAnswer(

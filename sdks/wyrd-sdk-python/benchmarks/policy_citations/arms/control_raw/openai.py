@@ -9,7 +9,6 @@ from typing import Any
 
 from ...corpus import (
     ACTIVE_POLICY_FILE,
-    FEE_SCHEDULE_FILE,
     SUPERSEDED_POLICY_FILE,
     PolicyCorpus,
     PolicyQuestion,
@@ -17,10 +16,13 @@ from ...corpus import (
 from ...grader import ArmAnswer
 from ..common import (
     MAX_OUTPUT_TOKENS,
-    SHARED_SYSTEM_RULES,
+    OPENAI_REASONING,
+    SYSTEM_INSTRUCTION,
     control_json_schema,
+    csv_document_text,
     estimate_control_cost,
     parse_control_json,
+    question_text,
     require_api_key,
     to_observed_citations,
 )
@@ -46,42 +48,32 @@ class OpenAIControlRawArm:
         started = time.monotonic()
         try:
             client = openai.OpenAI(api_key=require_api_key("openai"))
-            v2_b64 = base64.b64encode(self.corpus.active_pdf_bytes).decode("ascii")
-            v1_b64 = base64.b64encode(self.corpus.superseded_pdf_bytes).decode("ascii")
-            csv_text = self.corpus.fee_csv_bytes.decode("utf-8")
-
+            documents = [
+                {
+                    "type": "input_file",
+                    "filename": name,
+                    "file_data": "data:application/pdf;base64,"
+                    + base64.b64encode(data).decode("ascii"),
+                }
+                for name, data in (
+                    (ACTIVE_POLICY_FILE, self.corpus.active_pdf_bytes),
+                    (SUPERSEDED_POLICY_FILE, self.corpus.superseded_pdf_bytes),
+                )
+            ]
             resp = client.responses.create(
                 model=self.model,
-                instructions=(
-                    f"{SHARED_SYSTEM_RULES} Return JSON matching the schema with exact "
-                    "citations (file, 1-based page or row, and short verbatim quote)."
-                ),
+                instructions=SYSTEM_INSTRUCTION,
                 input=[
                     {
                         "role": "user",
                         "content": [
-                            {
-                                "type": "input_file",
-                                "filename": ACTIVE_POLICY_FILE,
-                                "file_data": f"data:application/pdf;base64,{v2_b64}",
-                            },
-                            {
-                                "type": "input_file",
-                                "filename": SUPERSEDED_POLICY_FILE,
-                                "file_data": f"data:application/pdf;base64,{v1_b64}",
-                            },
-                            {
-                                "type": "input_text",
-                                "text": (
-                                    f"File: {FEE_SCHEDULE_FILE} (row 1 is header, rows 2..51 are data)\n"
-                                    f"```csv\n{csv_text}\n```\n\n"
-                                    f"Question: {question.question}"
-                                ),
-                            },
+                            *documents,
+                            {"type": "input_text", "text": csv_document_text(self.corpus)},
+                            {"type": "input_text", "text": question_text(question)},
                         ],
                     }
                 ],
-                reasoning={"effort": "low"},
+                reasoning=OPENAI_REASONING,
                 max_output_tokens=MAX_OUTPUT_TOKENS,
                 text={
                     "format": {
@@ -108,6 +100,7 @@ class OpenAIControlRawArm:
                 output_tokens=out_tok,
                 cost_usd=estimate_control_cost(self.model, in_tok, cached, out_tok),
                 elapsed_seconds=time.monotonic() - started,
+                transcript={"final_text": resp.output_text},
             )
         except Exception as exc:
             return ArmAnswer(

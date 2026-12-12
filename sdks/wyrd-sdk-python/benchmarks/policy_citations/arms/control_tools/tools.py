@@ -8,9 +8,13 @@ from typing import Any
 from ...corpus import (
     ACTIVE_POLICY_FILE,
     FEE_SCHEDULE_FILE,
+    PAGE_COUNT,
     SUPERSEDED_POLICY_FILE,
     PolicyCorpus,
 )
+
+_MAX_CSV_ROWS = 60
+_MAX_SEARCH_HITS = 20
 
 
 def plain_tool_schemas() -> list[dict[str, Any]]:
@@ -36,7 +40,7 @@ def plain_tool_schemas() -> list[dict[str, Any]]:
                         "type": "string",
                         "enum": [ACTIVE_POLICY_FILE, SUPERSEDED_POLICY_FILE],
                     },
-                    "page": {"type": "integer", "minimum": 1, "maximum": 24},
+                    "page": {"type": "integer", "minimum": 1, "maximum": PAGE_COUNT},
                 },
                 "required": ["file", "page"],
                 "additionalProperties": False,
@@ -46,20 +50,56 @@ def plain_tool_schemas() -> list[dict[str, Any]]:
             "name": "read_csv_rows",
             "description": (
                 "Read bounded rows from meridian_fee_schedule_v2.csv with 1-based row numbers "
-                "(row 1 is the header; data rows are 2..51)."
+                "(row 1 is the header)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "file": {"type": "string", "enum": [FEE_SCHEDULE_FILE]},
-                    "start_row": {"type": "integer", "minimum": 1, "maximum": 51},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 51},
+                    "start_row": {"type": "integer", "minimum": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": _MAX_CSV_ROWS},
                 },
                 "required": ["file", "start_row", "limit"],
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "search_documents",
+            "description": (
+                "Case-insensitive substring search over every PDF page line and CSV row; "
+                "returns matching file, page or row, and the matching text."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
     ]
+
+
+def _search(corpus: PolicyCorpus, query: str) -> dict[str, Any]:
+    needle = query.strip().lower()
+    if not needle:
+        return {"error": "query must not be empty"}
+    hits: list[dict[str, Any]] = []
+    for fname, pages in (
+        (ACTIVE_POLICY_FILE, corpus.active_pdf_pages),
+        (SUPERSEDED_POLICY_FILE, corpus.superseded_pdf_pages),
+    ):
+        for page_num, text in enumerate(pages, start=1):
+            hits.extend(
+                {"file": fname, "page": page_num, "text": line}
+                for line in text.splitlines()
+                if needle in line.lower()
+            )
+    hits.extend(
+        {"file": FEE_SCHEDULE_FILE, "row": row_num, "text": line}
+        for row_num, line in enumerate(corpus.fee_csv_rows, start=1)
+        if needle in line.lower()
+    )
+    return {"query": query, "hits": hits[:_MAX_SEARCH_HITS], "total_hits": len(hits)}
 
 
 def execute_plain_tool(corpus: PolicyCorpus, name: str, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -96,10 +136,12 @@ def execute_plain_tool(corpus: PolicyCorpus, name: str, args: Mapping[str, Any])
         if fname != FEE_SCHEDULE_FILE:
             return {"error": f"unknown CSV file: {fname}"}
         start_row = max(1, int(args.get("start_row", 1)))
-        limit = max(1, min(51, int(args.get("limit", 25))))
+        limit = max(1, min(_MAX_CSV_ROWS, int(args.get("limit", 25))))
         end_row = min(len(corpus.fee_csv_rows), start_row + limit - 1)
         rows = [
             {"row": r, "text": corpus.fee_csv_rows[r - 1]} for r in range(start_row, end_row + 1)
         ]
         return {"file": fname, "rows": rows, "total_rows": len(corpus.fee_csv_rows)}
+    if name == "search_documents":
+        return _search(corpus, str(args.get("query", "")))
     return {"error": f"unknown tool: {name}"}

@@ -1,9 +1,10 @@
 """Experiment arm: Wyrd direct verification with ``citations_required=True``.
 
-Uploads all 3 policy files as Wyrd Artifact Cards, declares a direct Agent Verifier
-with ``Check.agent(agent).citations_required(True)`` and ``artifacts.open``, runs
-each question through ``run.observe.verify_typed``, and reads server-validated
-citations from ``Execution.details()`` plus exact USD cost from ``bifrost.gateway.calls``.
+Uploads the three raw policy files as Wyrd Artifact Cards (no prepared extract),
+mounts them under ``/inputs`` of a direct Agent check that may call only
+``fs.search``, ``fs.read`` and ``code.run``, runs each question through
+``run.observe.verify_typed``, and reads server-validated citations and the tool
+trace from ``Execution.details()`` plus exact USD cost from ``bifrost.gateway.calls``.
 """
 
 from __future__ import annotations
@@ -53,13 +54,30 @@ from ..corpus import (
 from ..grader import ArmAnswer, ObservedCitation
 from .common import (
     AGENT_TIMEOUT_MS,
+    GEMINI_THINKING_BUDGET,
     MAX_ITERATIONS,
     MAX_OUTPUT_TOKENS,
     MODEL_PROVIDERS,
-    SHARED_SYSTEM_RULES,
+    OPENAI_REASONING,
+    QUESTION_TEMPLATE,
+    SYSTEM_INSTRUCTION,
     PolicyAnswerPayload,
     require_api_key,
 )
+
+WYRD_TOOL_NAMES = ("fs.search", "fs.read", "code.run")
+
+# Verifier input slot -> mounted raw file.
+_SLOT_TO_FILE: dict[str, str] = {
+    "policy_v2": ACTIVE_POLICY_FILE,
+    "policy_v1": SUPERSEDED_POLICY_FILE,
+    "fee_schedule": FEE_SCHEDULE_FILE,
+}
+_FILE_TO_CARD = {
+    ACTIVE_POLICY_FILE: "meridian-policy-v2",
+    SUPERSEDED_POLICY_FILE: "meridian-policy-v1",
+    FEE_SCHEDULE_FILE: "meridian-fee-schedule-v2",
+}
 
 
 class _GatewayCallRow(BaseModel):
@@ -131,15 +149,11 @@ class WyrdCitedArm:
         }
         Gateway(self._admin).put_deployment(deployment)
 
-        # 2. Upload all 3 corpus files as Wyrd Artifact Cards.
+        # 2. Upload the raw corpus files byte for byte as Artifact Cards.
         cards = Cards(self._admin)
         uid_to_file: dict[str, str] = {}
         artifact_refs: dict[str, ArtifactRef] = {}
-        for fname, card_name in (
-            (ACTIVE_POLICY_FILE, "meridian-policy-v2"),
-            (SUPERSEDED_POLICY_FILE, "meridian-policy-v1"),
-            (FEE_SCHEDULE_FILE, "meridian-fee-schedule-v2"),
-        ):
+        for fname, card_name in _FILE_TO_CARD.items():
             ref = cards.upload_artifact(
                 file_paths[fname],
                 {"name": card_name, "version": "1.0.0"},
@@ -152,8 +166,7 @@ class WyrdCitedArm:
         self._server.flush_bifrost(to="published")
 
         # 3. Declare the direct Agent Verifier with citations_required=True.
-        service = build_wyrd_service(self.model)
-        WyrdState.declare(service, client=self._admin)
+        WyrdState.declare(build_wyrd_service(self.model), client=self._admin)
         bundle = cards.pull(
             CardRef("Service", "meridian-policy-service", "1.0.0"),
             tmp_path / "bundle",
@@ -220,32 +233,27 @@ class WyrdCitedArm:
 
             [req] = result.requirements
             data: PolicyAnswerPayload | None = req.get("data")
-            raw_citations = req.get("citations") or []
             rejected = req.get("rejected_citations") or []
 
-            # Map server-validated citation slots back to corpus filenames via Execution.details().
+            # Details carry the evidence declarations and every tool the check called.
             details = Execution(result.execution_id, client=self._admin).details()
-            evidence = details["outcome"].get("evidence") or {}
-            observed_cits = _extract_wyrd_citations(raw_citations, evidence, self._uid_to_file)
-
-            if data is None:
-                return ArmAnswer(
-                    status="error",
-                    answer=None,
-                    citations=observed_cits,
-                    rejected_citations_count=len(rejected),
-                    turns=len(rows),
-                    input_tokens=total_in,
-                    cached_input_tokens=total_cached if any_cached else None,
-                    output_tokens=total_out,
-                    cost_usd=float(total_cost) if all_priced else None,
-                    elapsed_seconds=elapsed,
-                    error=f"verdict={result.verdict}: {req.get('reason')}",
-                )
-
+            outcome = details["outcome"]
+            observed_cits = _extract_wyrd_citations(
+                req.get("citations") or [], outcome.get("evidence") or {}, self._uid_to_file
+            )
+            tool_calls = tuple(
+                str(call.get("tool"))
+                for detail in outcome.get("requirements") or []
+                for call in detail.get("tool_calls") or []
+            )
+            error = (
+                None
+                if result.verdict == "passed"
+                else f"verdict={result.verdict}: {req.get('reason')}"
+            )
             return ArmAnswer(
-                status=data.status,
-                answer=data.answer,
+                status="error" if data is None else data.status,
+                answer=None if data is None else data.answer,
                 citations=observed_cits,
                 rejected_citations_count=len(rejected),
                 turns=len(rows),
@@ -254,9 +262,9 @@ class WyrdCitedArm:
                 output_tokens=total_out,
                 cost_usd=float(total_cost) if all_priced else None,
                 elapsed_seconds=elapsed,
-                error=None
-                if result.verdict == "passed"
-                else f"verdict={result.verdict}: {req.get('reason')}",
+                error=error,
+                tool_calls=tool_calls,
+                transcript={"run_id": run_id, "details": details},
             )
         except Exception as exc:
             return ArmAnswer(
@@ -268,66 +276,62 @@ class WyrdCitedArm:
             )
 
 
-def build_wyrd_service(model: str) -> Service:
-    """Build the provider-agnostic Wyrd Service + Agent Verifier for ``model``.
+def build_wyrd_prompt(model: str) -> Prompt:
+    """Build the Agent prompt: the shared authored instruction and question template only.
 
-    Mounts all three Artifact inputs into the check's ``workspace`` so Wyrd provides
-    its native evidence workspace tools (``fs.extract``, ``fs.search``, ``fs.read``)
-    and enforces ``citations_required(True)`` against the original input slots.
-
-    Pure construction (no IO); can be validated offline via ``service.validate()``.
+    Pure construction (no IO). ``${question}`` is bound server-side from the
+    Verifier's ``question`` input.
     """
     provider = MODEL_PROVIDERS[model]
-    instructions = (
-        f"{SHARED_SYSTEM_RULES} "
-        "The three documents are mounted in your workspace under /inputs:\n"
-        f"- /inputs/{ACTIVE_POLICY_FILE} (PDF — run fs.extract to /work/v2.txt, then use fs.search/fs.read with view='evidence')\n"
-        f"- /inputs/{SUPERSEDED_POLICY_FILE} (PDF — only extract if needed)\n"
-        f"- /inputs/{FEE_SCHEDULE_FILE} (CSV — search or read directly with view='evidence')\n"
-        "Always read or search with view='evidence' so every passage returns a citable reference, "
-        "and cite the exact evidence reference(s) supporting your answer (for not_found answers, "
-        "cite the Scope Notice H.1 reference on page 24 or the searched/read passage confirming absence)."
-    )
-    user_tpl = "Question: ${question}"
+    user_tpl = QUESTION_TEMPLATE.format(question="${question}")
     rf = ResponseFormat.verdict(PolicyAnswerPayload)
-
     if provider == "openai":
-        prompt = Prompt.openai_responses(
+        return Prompt.openai_responses(
             model,
-            instructions=instructions,
+            instructions=SYSTEM_INSTRUCTION,
             messages=user_tpl,
             response_format=rf,
             model_settings=OpenAIResponsesSettings(
                 max_output_tokens=MAX_OUTPUT_TOKENS,
-                reasoning={"effort": "low"},
+                reasoning=OPENAI_REASONING,
             ),
         )
-    elif provider == "anthropic":
-        prompt = Prompt.anthropic(
+    if provider == "anthropic":
+        return Prompt.anthropic(
             model,
-            system=instructions,
+            system=SYSTEM_INSTRUCTION,
             messages=user_tpl,
             response_format=rf,
             model_settings=AnthropicSettings(max_tokens=MAX_OUTPUT_TOKENS),
         )
-    else:
-        prompt = Prompt.gemini(
-            model,
-            system=instructions,
-            messages=user_tpl,
-            response_format=rf,
-            model_settings=GeminiSettings(
-                generation_config={
-                    "max_output_tokens": MAX_OUTPUT_TOKENS,
-                    "thinking_config": {"thinking_budget": 256},
-                }
-            ),
-        )
+    return Prompt.gemini(
+        model,
+        system=SYSTEM_INSTRUCTION,
+        messages=user_tpl,
+        response_format=rf,
+        model_settings=GeminiSettings(
+            generation_config={
+                "max_output_tokens": MAX_OUTPUT_TOKENS,
+                "thinking_config": {"thinking_budget": GEMINI_THINKING_BUDGET},
+            }
+        ),
+    )
 
+
+def build_wyrd_service(model: str) -> Service:
+    """Build the provider-agnostic Wyrd Service + Agent Verifier for ``model``.
+
+    Mounts the three raw Artifact inputs into the check's workspace under
+    ``/inputs``; the agent reaches them only through ``WYRD_TOOL_NAMES`` and
+    ``citations_required(True)`` validates its citations against those slots.
+
+    Pure construction (no IO); can be validated offline via ``service.validate()``.
+    """
+    provider = MODEL_PROVIDERS[model]
     agent = Agent(
         "policy-citation-analyst",
-        prompt=prompt,
-        tool_names=["fs.extract", "fs.search", "fs.read"],
+        prompt=build_wyrd_prompt(model),
+        tool_names=list(WYRD_TOOL_NAMES),
         run_config=AgentRunConfig(
             max_iterations=MAX_ITERATIONS,
             timeout_ms=AGENT_TIMEOUT_MS,
@@ -344,9 +348,8 @@ def build_wyrd_service(model: str) -> Service:
                     agent,
                     inputs={"question": "inputs.question"},
                     workspace={
-                        f"/inputs/{ACTIVE_POLICY_FILE}": "inputs.policy_v2",
-                        f"/inputs/{SUPERSEDED_POLICY_FILE}": "inputs.policy_v1",
-                        f"/inputs/{FEE_SCHEDULE_FILE}": "inputs.fee_schedule",
+                        f"/inputs/{fname}": f"inputs.{slot}"
+                        for slot, fname in _SLOT_TO_FILE.items()
                     },
                 ).citations_required(True),
             )
@@ -361,56 +364,32 @@ def build_wyrd_service(model: str) -> Service:
     return Service("meridian-policy-service", "1.0.0").verified_by([verifier])
 
 
-_SLOT_TO_FILE: dict[str, str] = {
-    "policy_v2": ACTIVE_POLICY_FILE,
-    "policy_v1": SUPERSEDED_POLICY_FILE,
-    "fee_schedule": FEE_SCHEDULE_FILE,
-}
-
-
 def _extract_wyrd_citations(
     raw_citations: list[Any],
     evidence: Mapping[str, Any],
     uid_to_file: Mapping[str, str],
 ) -> tuple[ObservedCitation, ...]:
-    """Resolve Wyrd evidence slots and locators into normalized ``ObservedCitation`` rows."""
+    """Resolve Wyrd citation slots and ``page``/``lines`` locators into ``ObservedCitation`` rows."""
     observed: list[ObservedCitation] = []
     for cit in raw_citations:
-        slot = cit.get("slot")
-        ev = evidence.get(slot) if slot else None
-        fname = _SLOT_TO_FILE.get(str(slot), "")
+        slot = str(cit.get("slot") or "")
+        fname = _SLOT_TO_FILE.get(slot, "")
+        ev = evidence.get(slot)
         if not fname and isinstance(ev, Mapping) and ev.get("kind") == "artifact":
             art = ev.get("artifact") or {}
             uid = art.get("uid") if isinstance(art, Mapping) else None
             fname = uid_to_file.get(str(uid), str(ev.get("path") or ""))
 
         loc = cit.get("locator") or {}
-        page = loc.get("page") if isinstance(loc, Mapping) else None
-        row_start: int | None = None
-        row_end: int | None = None
-        if isinstance(loc, Mapping):
-            lines = loc.get("lines")
-            if isinstance(lines, Mapping) and "start" in lines:
-                row_start = int(lines["start"])
-                row_end = int(lines.get("end", row_start))
-            elif "row" in loc or "start_row" in loc:
-                raw_start = loc.get("row") or loc.get("start_row")
-                if raw_start is not None:
-                    row_start = int(raw_start)
-                raw_end = loc.get("end_row")
-                if raw_end is not None:
-                    row_end = int(raw_end)
-            elif isinstance(loc.get("rows"), list) and loc["rows"]:
-                row_start = int(min(loc["rows"]))
-                row_end = int(max(loc["rows"]))
-
+        page = loc.get("page")
+        lines = loc.get("lines")
         quote = cit.get("quote")
         observed.append(
             ObservedCitation(
                 file=fname,
                 page=int(page) if page is not None else None,
-                row=row_start,
-                row_end=row_end,
+                row=int(lines["start"]) if isinstance(lines, Mapping) else None,
+                row_end=int(lines["end"]) if isinstance(lines, Mapping) else None,
                 quote=str(quote) if quote is not None else None,
                 server_validated=True,
             )

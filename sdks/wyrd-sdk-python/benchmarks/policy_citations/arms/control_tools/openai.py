@@ -12,10 +12,12 @@ from ...grader import ArmAnswer
 from ..common import (
     MAX_ITERATIONS,
     MAX_OUTPUT_TOKENS,
-    SHARED_SYSTEM_RULES,
+    OPENAI_REASONING,
+    SYSTEM_INSTRUCTION,
     control_json_schema,
     estimate_control_cost,
     parse_control_json,
+    question_text,
     require_api_key,
     to_observed_citations,
 )
@@ -56,27 +58,18 @@ class OpenAIControlToolsArm:
                 for t in plain_tool_schemas()
             ]
             conversation: list[dict[str, Any]] = [
-                {
-                    "role": "user",
-                    "content": (
-                        f"Question: {question.question}\n"
-                        "Use the document reading tools to inspect the relevant pages/rows, then "
-                        "return the structured JSON answer with exact citations."
-                    ),
-                }
+                {"role": "user", "content": question_text(question)}
             ]
+            trace: list[dict[str, Any]] = []
 
             for _ in range(MAX_ITERATIONS):
                 turns += 1
                 resp = client.responses.create(
                     model=self.model,
-                    instructions=(
-                        f"{SHARED_SYSTEM_RULES} You have plain document tools; batch independent "
-                        "tool calls in one turn when reading multiple pages/rows."
-                    ),
+                    instructions=SYSTEM_INSTRUCTION,
                     input=conversation,  # type: ignore[arg-type]
                     tools=tools,  # type: ignore[arg-type]
-                    reasoning={"effort": "low"},
+                    reasoning=OPENAI_REASONING,
                     max_output_tokens=MAX_OUTPUT_TOKENS,
                     text={
                         "format": {
@@ -111,6 +104,8 @@ class OpenAIControlToolsArm:
                         output_tokens=total_out,
                         cost_usd=estimate_control_cost(self.model, total_in, cached_val, total_out),
                         elapsed_seconds=time.monotonic() - started,
+                        tool_calls=tuple(t["tool"] for t in trace),
+                        transcript={"tool_trace": trace, "final_text": resp.output_text},
                     )
 
                 for item in resp.output:
@@ -118,6 +113,7 @@ class OpenAIControlToolsArm:
                 for call in calls:
                     args = json.loads(call.arguments) if call.arguments else {}
                     out = execute_plain_tool(self.corpus, call.name, args)
+                    trace.append({"tool": call.name, "arguments": args})
                     conversation.append(
                         {
                             "type": "function_call_output",
@@ -138,6 +134,8 @@ class OpenAIControlToolsArm:
                 cost_usd=estimate_control_cost(self.model, total_in, cached_val, total_out),
                 elapsed_seconds=time.monotonic() - started,
                 error=f"exceeded max_iterations ({MAX_ITERATIONS})",
+                tool_calls=tuple(t["tool"] for t in trace),
+                transcript={"tool_trace": trace},
             )
         except Exception as exc:
             return ArmAnswer(

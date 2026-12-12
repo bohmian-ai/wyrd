@@ -7,7 +7,7 @@ import statistics
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from .corpus import (
     ACTIVE_POLICY_FILE,
@@ -49,6 +49,10 @@ class ArmAnswer:
     cost_usd: float | None = None
     elapsed_seconds: float = 0.0
     error: str | None = None
+    # Every tool the model invoked, in order (empty for single-shot Control A).
+    tool_calls: tuple[str, ...] = ()
+    # Raw evidence the runner saves beside results: final text, tool trace or Wyrd details.
+    transcript: Any = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,7 @@ class GradedTrial:
     output_tokens: int
     cost_usd: float | None
     elapsed_seconds: float
+    tool_calls: tuple[str, ...] = ()
     error: str | None = None
 
     def to_json_dict(self) -> dict[str, Any]:
@@ -222,8 +227,12 @@ def grade_answer(
         output_tokens=result.output_tokens,
         cost_usd=result.cost_usd,
         elapsed_seconds=round(result.elapsed_seconds, 3),
+        tool_calls=result.tool_calls,
         error=result.error,
     )
+
+
+_CLASSES: tuple[QuestionClass, ...] = get_args(QuestionClass)
 
 
 def _pct(num: int, denom: int) -> str:
@@ -239,8 +248,10 @@ def render_markdown_summary(trials: Sequence[GradedTrial]) -> str:
         groups[(t.model, t.arm)].append(t)
 
     lines = [
-        "| Model | Arm | N | Overall Pass | Answer Acc | Cit Valid | Cit Grounded | Hallucination | Exc / Unans / Ver / Cross | Turns (med) | In Tok (med) | Total USD | Elapsed (med) |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|",
+        "| Model | Arm | N | Overall Pass | Answer Acc | Cit Valid | Cit Grounded | Hallucination "
+        f"| Pass by class ({' / '.join(_CLASSES)}) | Errors | Turns (med) | In Tok (med) "
+        "| Total USD | Elapsed (med) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|",
     ]
     arm_order: dict[ArmName, int] = {"control_raw": 0, "control_tools": 1, "wyrd_cited": 2}
     for model, arm in sorted(groups.keys(), key=lambda k: (k[0], arm_order[k[1]])):
@@ -251,9 +262,10 @@ def render_markdown_summary(trials: Sequence[GradedTrial]) -> str:
         cvalid = sum(1 for r in rows if r.citations_valid)
         cground = sum(1 for r in rows if r.citations_grounded)
         halluc = sum(1 for r in rows if r.hallucinated)
+        errors = sum(1 for r in rows if r.observed_status == "error")
 
         class_parts = []
-        for qc in ("buried_exception", "unanswerable", "version_conflict", "cross_file"):
+        for qc in _CLASSES:
             sub = [r for r in rows if r.qclass == qc]
             class_parts.append(f"{sum(1 for r in sub if r.overall_pass)}/{len(sub)}")
 
@@ -266,6 +278,6 @@ def render_markdown_summary(trials: Sequence[GradedTrial]) -> str:
         lines.append(
             f"| `{model}` | `{arm}` | {n} | {_pct(overall, n)} ({overall}/{n}) "
             f"| {_pct(ans, n)} | {_pct(cvalid, n)} | {_pct(cground, n)} | {_pct(halluc, n)} "
-            f"| {' / '.join(class_parts)} | {turns_med:.1f} | {in_med:,} | {cost_str} | {el_med:.2f}s |"
+            f"| {' / '.join(class_parts)} | {errors} | {turns_med:.1f} | {in_med:,} | {cost_str} | {el_med:.2f}s |"
         )
     return "\n".join(lines)

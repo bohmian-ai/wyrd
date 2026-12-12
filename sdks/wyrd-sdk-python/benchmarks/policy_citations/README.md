@@ -1,53 +1,57 @@
 # Policy Citation & Hallucination Benchmark
 
-Measures whether Wyrd's chunked document reading + `citations_required=True` deterministic citation validation improves answer accuracy and reduces hallucination compared to raw provider API calls and plain tool-calling agents.
+Compares answer accuracy, citation validity and hallucination across three arms on one synthetic
+regulated policy corpus, with deterministic grading and no LLM judge. It reports what it
+observes; it does not presuppose a winner.
 
-## Layout & Three Arms (Apples-to-Apples)
+## Arms
 
-Every arm receives the **exact same 3 files, question text, model, and low reasoning budget** behind one `PolicyArm` context-manager interface (`ask(question) -> ArmAnswer`). Control A and Control B are split per provider so each provider's native SDK boilerplate is standalone and easy to read; Wyrd stays a single shared file that only swaps the provider/model:
+Every arm gets the same three files, the same authored system instruction
+(`arms/common.py::SYSTEM_INSTRUCTION`), the same question text (`Question: <question>`), the same
+model and the same per-provider reasoning budget. Only protocol, tool declarations and
+response-schema transport differ.
 
-```text
-benchmarks/policy_citations/
-├── corpus.py                   # synthetic policy pack + 16 ground-truth Q&As
-├── grader.py                   # 100% deterministic scorer + Markdown table
-├── runner.py                   # thin CLI loop over `create_arm(...)`
-└── arms/
-    ├── __init__.py             # PolicyArm protocol + create_arm() factory
-    ├── common.py               # shared schemas, rules, API key lookup, cost estimator
-    ├── control_raw/            # Control A: single-shot raw provider API
-    │   ├── openai.py
-    │   ├── anthropic.py
-    │   └── gemini.py
-    ├── control_tools/          # Control B: plain local tool loop (no citation gate)
-    │   ├── tools.py            # list_documents, read_pdf_page, read_csv_rows
-    │   ├── openai.py
-    │   ├── anthropic.py
-    │   └── gemini.py
-    └── wyrd_cited.py           # Experiment: one shared Wyrd setup (citations_required=True)
-```
+| Arm | What it does |
+|---|---|
+| `control_raw` (Control A) | One provider call with both PDFs and the CSV attached; model-claimed citations. |
+| `control_tools` (Control B) | Local tool loop (`list_documents`, `read_pdf_page`, `read_csv_rows`, `search_documents`); model-claimed citations. |
+| `wyrd_cited` (Wyrd) | Raw PDFs/CSV uploaded as Artifact Cards and mounted under `/inputs` of a direct Agent check with `tool_names=['fs.search', 'fs.read', 'code.run']` and `citations_required=True`; server-validated citations. |
 
-## Corpus & 100% Deterministic Grading (Zero LLM-as-Judge)
+Control A and B have one file per provider (`openai.py`, `anthropic.py`, `gemini.py`); Wyrd is
+one shared file that swaps the provider and model.
 
-- **`corpus.py`**: Contamination-free synthetic healthcare compliance pack ("Meridian Health"):
-  - `meridian_policy_v2.pdf` (24-page active v2.0 policy)
-  - `meridian_policy_v1.pdf` (24-page superseded v1.0 decoy policy)
-  - `meridian_fee_schedule_v2.csv` (50-row fee/threshold schedule)
-  - **16 typed Q&A pairs**: 4 buried exceptions, 4 unanswerable/absent, 4 version conflicts (v1 vs v2), and 4 cross-file (PDF + CSV).
-- **`grader.py`**: Pure Python scoring with no LLM calls:
-  - `answer_correct`: exact normalized value match (`integer`, `string`, or `not_found`).
-  - `citations_valid`: every cited file, page/row, and quote actually exists in the corpus (and `rejected_citations == 0` in Wyrd).
-  - `citations_grounded`: citations cover every ground-truth locator for the question.
-  - `hallucinated`: invented an answer on `not_found`, answered wrongly, or fabricated a citation.
-  - `overall_pass`: `answer_correct and citations_valid and citations_grounded and not hallucinated`.
+## Corpus (generation `corpus-v2`)
+
+`corpus.py` generates fictional Meridian Health files: `meridian_policy_v2.pdf` (the policy in
+force, labelled v2.0), `meridian_policy_v1.pdf` (superseded, v1.0) and
+`meridian_fee_schedule_v2.csv`. Corpus generation v2 is unrelated to the policy's v2.0 label. It
+has dense pages, neutral section titles, no page-1 table of contents and no hints in question
+text. Its 25 questions cover buried exceptions, near-miss lexical distractors, partial-override
+amendments, version conflicts, cross-file PDF + CSV lookups, false premises and absent facts.
+Offline tests parse the generated PDF and CSV bytes and check every locator and quote against them.
+
+## Grading
+
+`grader.py` scores each answer:
+
+- `answer_correct`: the normalized value matches exactly, or the answer is `not_found` when it should be.
+- `citations_valid`: every cited file and page/row exists and every Control quote occurs there; Wyrd has zero rejected citations.
+- `citations_grounded`: the citations cover every ground-truth locator.
+- `hallucinated`: the arm answered a `not_found` question, gave a wrong answer, or cited invalid evidence.
+- `overall_pass`: all of the above hold.
 
 ## Running
 
 ```bash
-# Offline unit tests (zero API keys, zero Postgres)
-cd sdks/wyrd-sdk-python && uv run python -m pytest -q tests/unit/test_policy_citations_benchmark.py
+# Offline (no API keys, no Postgres), from sdks/wyrd-sdk-python
+mise exec -- uv run python -m pytest -q tests/unit/test_policy_citations_benchmark.py
 
-# Live gpt-6-luna 3-arm pilot (~$0.10, hard-capped at $0.50)
+# Live three-arm pilot, hard-capped by known USD spend
 mise run bench:policy-citations -- --models gpt-6-luna --arms control_raw,control_tools,wyrd_cited --trials 1 --max-budget-usd 0.50
 ```
 
-Outputs are checkpointed incrementally to `target/benchmarks/policy_citations/<timestamp>/` (`results.jsonl` and `summary.md`).
+The runner asks every arm a question before moving on, so a budget stop leaves the same question
+set for each arm. Output goes to `target/benchmarks/policy_citations/<timestamp>/`:
+`results.jsonl` (one graded trial per line, with tool calls), `summary.md`, and
+`transcripts/<model>/<arm>/<question>-t<trial>.json` (Control final text and tool trace; Wyrd
+`Execution.details()`, including each tool call and the evidence declarations).

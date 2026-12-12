@@ -6,8 +6,8 @@
 //! `calamine`, and DOCX/PPTX structure from their OOXML parts read with
 //! `zip` and `quick-xml`. Every OOXML container first passes [`zip_guard`],
 //! which streams each entry under the archive byte, entry, and ratio limits
-//! so no parser sees an archive bomb. [`units`] projects an output into the
-//! located text units citation validation checks, and [`lines`] numbers the
+//! so no parser sees an archive bomb. [`crate::Units`] projects an output into the
+//! located text units citation validation checks, and [`crate::lines`] numbers the
 //! actual lines `fs.read` and `fs.search` serve. Extraction is text and
 //! structure only.
 
@@ -16,7 +16,8 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use calamine::{Data, Reader as _, Xlsx};
 use quick_xml::events::Event;
-use serde_json::{Number, Value};
+use serde_json::Number;
+use wyrd_runtime::resources::{ByteCharge, LedgerRefusal};
 use wyrd_spec::MediaFormat;
 use wyrd_spec::card::verifier::extract::{
     CellValue, DocxBlock, ExtractOutput, PdfPage, PptxSlide, Table, XlsxCell, XlsxSheet,
@@ -29,9 +30,7 @@ pub const EXTRACT_VERSION: &str = "wyrd-extract/1";
 
 /// The archive and extraction limits one [`Extraction`] enforces.
 ///
-/// Defaults are the approved Deployment limits; the server projects its
-/// configured limits into this shape and client-side extraction uses the
-/// defaults, so both sides refuse the same documents.
+/// The hosted server projects its configured Deployment limits into this shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtractLimits {
     /// Largest decompressed bytes per archive, including OOXML containers.
@@ -76,9 +75,12 @@ const DOCX_MAX_COLUMNS: usize = 63;
 
 /// One extraction under the Deployment limits.
 ///
-/// Owns the running extracted-text total so every string the parsers emit is
-/// charged against [`ExtractLimits::extract_text_max_bytes`].
-pub struct Extraction<'a> {
+/// Enforces the text limit separately from output capacity. The memory
+/// parameter keeps the standalone `run` interface unavailable on charged
+/// extractions, whose callers must handle retryable ledger pressure.
+pub struct Extraction<'a, M = ()> {
+    /// Hosted runs borrow the charge that stays with the resulting output.
+    memory: M,
     /// The limits in force.
     limits: &'a ExtractLimits,
     /// Extracted text bytes so far.
@@ -86,11 +88,12 @@ pub struct Extraction<'a> {
 }
 
 impl<'a> Extraction<'a> {
-    /// An extraction under `limits`.
+    /// A standalone extraction outside the hosted process budget.
     #[must_use]
     pub const fn new(limits: &'a ExtractLimits) -> Self {
         Self {
             limits,
+            memory: (),
             text_bytes: 0,
         }
     }
@@ -101,7 +104,77 @@ impl<'a> Extraction<'a> {
     /// Returns [`ExtractError`] for a non-extractable format, a file
     /// that does not parse as `format`, an encrypted PDF, a document above
     /// the page or text limit, or an OOXML container failing [`zip_guard`].
-    pub fn run(mut self, bytes: &[u8], format: MediaFormat) -> Result<ExtractOutput, ExtractError> {
+    ///
+    /// # Panics
+    /// A standalone run has no ledger and cannot receive a ledger refusal.
+    pub fn run(self, bytes: &[u8], format: MediaFormat) -> Result<ExtractOutput, ExtractError> {
+        Extraction {
+            memory: None,
+            limits: self.limits,
+            text_bytes: 0,
+        }
+        .run_charged(bytes, format)
+        .expect("a standalone extraction has no ledger")
+    }
+
+    /// Admit output capacity against `memory` before reserving it. Keep
+    /// this charge alive until the last consumer drops the output.
+    #[must_use]
+    pub const fn charged(
+        limits: &'a ExtractLimits,
+        memory: &'a mut ByteCharge,
+    ) -> Extraction<'a, Option<&'a mut ByteCharge>> {
+        Extraction {
+            limits,
+            memory: Some(memory),
+            text_bytes: 0,
+        }
+    }
+}
+
+/// A parser refusal is permanent for these bytes. Ledger pressure is retryable.
+#[derive(Debug, thiserror::Error)]
+enum BuildError {
+    /// The document cannot be extracted under the configured limits.
+    #[error(transparent)]
+    Document(#[from] ExtractError),
+    /// The next allocation cannot fit in the shared process budget.
+    #[error(transparent)]
+    Busy(#[from] LedgerRefusal),
+}
+
+impl Extraction<'_, Option<&mut ByteCharge>> {
+    /// Build a canonical document without reserving unused extraction limits.
+    /// A failed build returns only the capacity it added to the caller's charge.
+    ///
+    /// # Errors
+    /// The outer error is a retryable ledger refusal. The inner error is a
+    /// document that fails parsing or violates the extraction limits.
+    pub fn run_charged(
+        mut self,
+        bytes: &[u8],
+        format: MediaFormat,
+    ) -> Result<Result<ExtractOutput, ExtractError>, LedgerRefusal> {
+        let before = self.memory.as_deref().map_or(0, ByteCharge::bytes);
+        let result = self.build(bytes, format);
+        if result.is_err()
+            && let Some(memory) = self.memory
+        {
+            memory.shrink(memory.bytes() - before);
+        }
+        match result {
+            Ok(output) => Ok(Ok(output)),
+            Err(BuildError::Document(error)) => Ok(Err(error)),
+            Err(BuildError::Busy(error)) => Err(error),
+        }
+    }
+
+    /// Start the output charge before any format-specific allocation.
+    ///
+    /// # Errors
+    /// Propagates document refusals and insufficient memory separately.
+    fn build(&mut self, bytes: &[u8], format: MediaFormat) -> Result<ExtractOutput, BuildError> {
+        self.admit(size_of::<ExtractOutput>())?;
         match format {
             MediaFormat::Pdf => self.pdf(bytes),
             MediaFormat::Pptx => self.pptx(bytes),
@@ -115,19 +188,21 @@ impl<'a> Extraction<'a> {
                     .from_reader(bytes);
                 for record in reader.records() {
                     let record = record.map_err(|error| refused(format, &error))?;
-                    rows.push(
-                        record
-                            .iter()
-                            .map(|cell| self.text(cell.to_owned()))
-                            .collect::<Result<_, _>>()?,
-                    );
+                    let mut row = self.list(record.len())?;
+                    for cell in &record {
+                        row.push(self.text(cell)?);
+                    }
+                    self.push(&mut rows, row)?;
                 }
                 Ok(ExtractOutput::Csv { rows })
             }
             MediaFormat::Json => {
                 self.charge(bytes.len())?;
-                let value =
-                    serde_json::from_slice(bytes).map_err(|error| refused(format, &error))?;
+                let value = match self.memory.as_deref_mut() {
+                    Some(memory) => crate::json::decode(bytes, memory)?,
+                    None => serde_json::from_slice(bytes),
+                }
+                .map_err(|error| refused(format, &error))?;
                 Ok(ExtractOutput::Json { value })
             }
             MediaFormat::Text => Ok(ExtractOutput::Text {
@@ -142,11 +217,13 @@ impl<'a> Extraction<'a> {
             MediaFormat::Doc | MediaFormat::Xls | MediaFormat::Ppt => Err(terminal(format!(
                 "{format} is a legacy Office format; convert it to {}x before extracting",
                 format.as_str()
-            ))),
+            ))
+            .into()),
             other => Err(terminal(format!(
                 "{other} has no text extraction; bind images to a native media placeholder \
                  and archives to a workspace path"
-            ))),
+            ))
+            .into()),
         }
     }
 
@@ -165,23 +242,69 @@ impl<'a> Extraction<'a> {
         Ok(())
     }
 
-    /// Charge and return `text`.
+    /// Admit a single allocation before the caller performs it.
     ///
     /// # Errors
-    /// Returns [`ExtractError`] once the text limit is exceeded.
-    fn text(&mut self, text: String) -> Result<String, ExtractError> {
+    /// Returns the ledger refusal if the process cannot hold the allocation.
+    fn admit(&mut self, bytes: usize) -> Result<(), LedgerRefusal> {
+        if bytes > 0
+            && let Some(memory) = &mut self.memory
+        {
+            memory.try_grow(bytes as u64)?;
+        }
+        Ok(())
+    }
+
+    /// Reserve exactly the known count of output elements.
+    ///
+    /// # Errors
+    /// Returns a refusal before allocating if the capacity does not fit.
+    fn list<T>(&mut self, count: usize) -> Result<Vec<T>, LedgerRefusal> {
+        self.admit(count.saturating_mul(size_of::<T>()))?;
+        Ok(Vec::with_capacity(count))
+    }
+
+    /// Grow a list of unknown length geometrically, admitting each capacity
+    /// increase explicitly so `push` itself cannot trigger an allocation.
+    ///
+    /// # Errors
+    /// Returns a refusal before growing the list if the increase does not fit.
+    fn push<T>(&mut self, items: &mut Vec<T>, item: T) -> Result<(), LedgerRefusal> {
+        if items.len() == items.capacity() {
+            let extra = items.len().max(1);
+            self.admit(extra.saturating_mul(size_of::<T>()))?;
+            items.reserve_exact(extra);
+        }
+        items.push(item);
+        Ok(())
+    }
+
+    /// Copy an output field after admitting its UTF-8 bytes. Metadata such as
+    /// paragraph styles and cell addresses consumes memory but no text quota.
+    ///
+    /// # Errors
+    /// Returns a refusal when the field does not fit.
+    fn copy(&mut self, value: &str) -> Result<String, LedgerRefusal> {
+        self.admit(value.len())?;
+        Ok(value.to_owned())
+    }
+
+    /// Check the configured limit and available memory before copying text.
+    ///
+    /// # Errors
+    /// Returns a text-limit or ledger refusal.
+    fn text(&mut self, text: &str) -> Result<String, BuildError> {
         self.charge(text.len())?;
-        Ok(text)
+        Ok(self.copy(text)?)
     }
 
     /// Charge and decode UTF-8 source text.
     ///
     /// # Errors
-    /// Returns [`ExtractError`] for invalid UTF-8 or text over the
-    /// limit.
-    fn utf8(&mut self, bytes: &[u8], format: MediaFormat) -> Result<String, ExtractError> {
+    /// Returns a refusal for invalid UTF-8, text above the limit or low memory.
+    fn utf8(&mut self, bytes: &[u8], format: MediaFormat) -> Result<String, BuildError> {
         let text = std::str::from_utf8(bytes).map_err(|error| refused(format, &error))?;
-        self.text(text.to_owned())
+        self.text(text)
     }
 
     /// Refuse a document with more than the page limit.
@@ -202,42 +325,78 @@ impl<'a> Extraction<'a> {
     /// limit.
     ///
     /// # Errors
-    /// Returns [`ExtractError`] for an unparseable or encrypted PDF
-    /// or one over the page or text limit.
-    fn pdf(&mut self, bytes: &[u8]) -> Result<ExtractOutput, ExtractError> {
+    /// Returns a document refusal for malformed, encrypted or over-limit PDFs,
+    /// or a ledger refusal before growing the output.
+    fn pdf(&mut self, bytes: &[u8]) -> Result<ExtractOutput, BuildError> {
         let document =
             lopdf::Document::load_mem(bytes).map_err(|error| refused(MediaFormat::Pdf, &error))?;
         if document.is_encrypted() {
-            return Err(terminal("encrypted PDFs cannot be extracted".to_owned()));
+            return Err(terminal("encrypted PDFs cannot be extracted".to_owned()).into());
         }
-        let numbers: Vec<u32> = document.get_pages().into_keys().collect();
+        let numbers = document.get_pages();
         self.pages(numbers.len(), "pages")?;
-        let mut pages = Vec::with_capacity(numbers.len());
-        for number in numbers {
+        let mut pages = self.list(numbers.len())?;
+        for number in numbers.into_keys() {
             let text = document
                 .extract_text_with_limit(&[number], self.limits.extract_text_max_bytes)
                 .map_err(|error| refused(MediaFormat::Pdf, &error))?;
             pages.push(PdfPage {
                 number,
-                text: self.text(text.trim_end().to_owned())?,
+                text: self.text(text.trim_end())?,
             });
         }
         Ok(ExtractOutput::Pdf { pages })
+    }
+
+    /// Join XML runs directly into the output. A paragraph's run lengths
+    /// determine its admission before the first byte is copied. Titles skip
+    /// empty paragraphs while notes and table cells retain their line breaks.
+    ///
+    /// # Errors
+    /// Returns a text-limit or ledger refusal.
+    fn paragraphs<'n>(
+        &mut self,
+        nodes: impl IntoIterator<Item = &'n Node>,
+        skip_empty: bool,
+    ) -> Result<String, BuildError> {
+        let mut text = String::new();
+        let mut separator = false;
+        for node in nodes {
+            let mut len = 0;
+            node.runs(&mut |run| len += run.len());
+            if skip_empty && len == 0 {
+                continue;
+            }
+            len += usize::from(separator);
+            self.charge(len)?;
+            let needed = text.len() + len;
+            if needed > text.capacity() {
+                let capacity = needed.max(text.capacity().saturating_mul(2));
+                self.admit(capacity - text.capacity())?;
+                text.reserve_exact(capacity - text.len());
+            }
+            if separator {
+                text.push('\n');
+            }
+            node.runs(&mut |run| text.push_str(run));
+            separator = true;
+        }
+        Ok(text)
     }
 
     /// PPTX slides in presentation order with title, body paragraphs, tables,
     /// and speaker notes.
     ///
     /// # Errors
-    /// Returns [`ExtractError`] for a container failing
-    /// [`zip_guard`], missing or malformed parts, or limits.
-    fn pptx(&mut self, bytes: &[u8]) -> Result<ExtractOutput, ExtractError> {
+    /// Returns a document refusal for an unsafe container, malformed parts or
+    /// breached limits, or a ledger refusal before growing the output.
+    fn pptx(&mut self, bytes: &[u8]) -> Result<ExtractOutput, BuildError> {
         let mut parts = Parts::open(bytes, MediaFormat::Pptx, self.limits)?;
         let presentation = parts.xml("ppt/presentation.xml")?;
         let rels = parts.rels("ppt/presentation.xml")?;
         let ids: Vec<&Node> = presentation.descendants("sldId");
         self.pages(ids.len(), "slides")?;
-        let mut slides = Vec::with_capacity(ids.len());
+        let mut slides = self.list(ids.len())?;
         for (index, id) in ids.into_iter().enumerate() {
             // `sldId` carries both a numeric `id` and the relationship `r:id`.
             let path = id
@@ -252,62 +411,64 @@ impl<'a> Extraction<'a> {
                 .values()
                 .find(|target| target.contains("notesSlide"))
             {
-                Some(target) => parts
-                    .xml(target)?
-                    .descendants("sp")
-                    .into_iter()
-                    .filter(|shape| placeholder(shape) == Some("body"))
-                    .flat_map(|shape| shape.descendants("p"))
-                    .map(Node::text)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                Some(target) => self.paragraphs(
+                    parts
+                        .xml(target)?
+                        .descendants("sp")
+                        .into_iter()
+                        .filter(|shape| placeholder(shape) == Some("body"))
+                        .flat_map(|shape| shape.descendants("p")),
+                    false,
+                )?,
                 None => String::new(),
             };
-            let mut title = None;
+            let mut title: Option<String> = None;
             let mut paragraphs = Vec::new();
             for shape in slide.descendants("sp") {
-                let texts = shape
-                    .descendants("p")
-                    .into_iter()
-                    .map(Node::text)
-                    .filter(|text| !text.is_empty());
+                let nodes = shape.descendants("p");
                 if matches!(placeholder(shape), Some("title" | "ctrTitle")) {
-                    title = Some(self.text(texts.collect::<Vec<_>>().join("\n"))?);
+                    if let Some(previous) = title.take() {
+                        let released = previous.capacity();
+                        drop(previous);
+                        if let Some(memory) = &mut self.memory {
+                            memory.shrink(released as u64);
+                        }
+                    }
+                    title = Some(self.paragraphs(nodes, true)?);
                 } else {
-                    for text in texts {
-                        paragraphs.push(self.text(text)?);
+                    for node in nodes {
+                        let text = self.paragraphs([node], false)?;
+                        if !text.is_empty() {
+                            self.push(&mut paragraphs, text)?;
+                        }
                     }
                 }
             }
-            let tables = slide
-                .descendants("tbl")
-                .into_iter()
-                .map(|table| {
-                    let rows = table
-                        .children("tr")
-                        .map(|row| {
-                            row.children("tc")
-                                .map(|cell| {
-                                    let covered = cell.attr("hMerge") == Some("1")
-                                        || cell.attr("vMerge") == Some("1");
-                                    self.text(if covered {
-                                        String::new()
-                                    } else {
-                                        cell.paragraphs()
-                                    })
-                                })
-                                .collect::<Result<_, _>>()
-                        })
-                        .collect::<Result<_, _>>()?;
-                    Ok(Table { rows })
-                })
-                .collect::<Result<_, ExtractError>>()?;
+            let mut tables = Vec::new();
+            for table in slide.descendants("tbl") {
+                let mut rows = Vec::new();
+                for row in table.children("tr") {
+                    let mut cells = Vec::new();
+                    for cell in row.children("tc") {
+                        let covered =
+                            cell.attr("hMerge") == Some("1") || cell.attr("vMerge") == Some("1");
+                        let text = if covered {
+                            String::new()
+                        } else {
+                            self.paragraphs(cell.descendants("p"), false)?
+                        };
+                        self.push(&mut cells, text)?;
+                    }
+                    self.push(&mut rows, cells)?;
+                }
+                self.push(&mut tables, Table { rows })?;
+            }
             slides.push(PptxSlide {
                 number: u32::try_from(index + 1).unwrap_or(u32::MAX),
                 title,
                 paragraphs,
                 tables,
-                notes: self.text(notes)?,
+                notes,
             });
         }
         Ok(ExtractOutput::Pptx { slides })
@@ -316,9 +477,9 @@ impl<'a> Extraction<'a> {
     /// DOCX paragraphs and tables in body order.
     ///
     /// # Errors
-    /// Returns [`ExtractError`] for a container failing
-    /// [`zip_guard`], a missing or malformed document part, or limits.
-    fn docx(&mut self, bytes: &[u8]) -> Result<ExtractOutput, ExtractError> {
+    /// Returns a refusal for an unsafe container, missing or malformed
+    /// document parts, or exhausted text or memory budgets.
+    fn docx(&mut self, bytes: &[u8]) -> Result<ExtractOutput, BuildError> {
         let document =
             Parts::open(bytes, MediaFormat::Docx, self.limits)?.xml("word/document.xml")?;
         let body = document
@@ -338,23 +499,25 @@ impl<'a> Extraction<'a> {
     /// row is checked against Word's column limit before expanding.
     ///
     /// # Errors
-    /// Returns [`ExtractError`] once the text limit is exceeded or a
-    /// row's spans are invalid or exceed [`DOCX_MAX_COLUMNS`].
+    /// Returns a refusal if text or memory is exhausted, or if row spans
+    /// are invalid or exceed [`DOCX_MAX_COLUMNS`].
     fn docx_blocks(
         &mut self,
         parent: &Node,
         blocks: &mut Vec<DocxBlock>,
-    ) -> Result<(), ExtractError> {
+    ) -> Result<(), BuildError> {
         for node in parent.nodes() {
             match node.name.as_str() {
-                "p" => blocks.push(DocxBlock::Paragraph {
-                    text: self.text(node.text())?,
-                    style: node
+                "p" => {
+                    let text = self.paragraphs([node], false)?;
+                    let style = node
                         .child("pPr")
                         .and_then(|properties| properties.child("pStyle"))
                         .and_then(|style| style.attr("val"))
-                        .map(str::to_owned),
-                }),
+                        .map(|style| self.copy(style))
+                        .transpose()?;
+                    self.push(blocks, DocxBlock::Paragraph { text, style })?;
+                }
                 "tbl" => {
                     let mut rows = Vec::new();
                     for row in node.children("tr") {
@@ -379,17 +542,19 @@ impl<'a> Extraction<'a> {
                                         ),
                                     )
                                 })?;
-                            cells.push(self.text(if covered {
+                            let text = if covered {
                                 String::new()
                             } else {
-                                cell.paragraphs()
-                            })?);
-                            cells
-                                .extend(std::iter::repeat_n(String::new(), span.saturating_sub(1)));
+                                self.paragraphs(cell.descendants("p"), false)?
+                            };
+                            self.push(&mut cells, text)?;
+                            for _ in 1..span {
+                                self.push(&mut cells, String::new())?;
+                            }
                         }
-                        rows.push(cells);
+                        self.push(&mut rows, cells)?;
                     }
-                    blocks.push(DocxBlock::Table { rows });
+                    self.push(blocks, DocxBlock::Table { rows })?;
                 }
                 "sdt" => {
                     if let Some(content) = node.child("sdtContent") {
@@ -406,9 +571,9 @@ impl<'a> Extraction<'a> {
     /// values, formulas, and errors.
     ///
     /// # Errors
-    /// Returns [`ExtractError`] for a container failing
-    /// [`zip_guard`], an unreadable workbook, or the text limit.
-    fn xlsx(&mut self, bytes: &[u8]) -> Result<ExtractOutput, ExtractError> {
+    /// Returns a refusal for an unsafe or unreadable workbook, or when
+    /// the text limit or memory budget is exhausted.
+    fn xlsx(&mut self, bytes: &[u8]) -> Result<ExtractOutput, BuildError> {
         zip_guard(Cursor::new(bytes), self.limits)?;
         let mut workbook =
             Xlsx::new(Cursor::new(bytes)).map_err(|error| refused(MediaFormat::Xlsx, &error))?;
@@ -420,45 +585,97 @@ impl<'a> Extraction<'a> {
             let formulas = workbook
                 .worksheet_formula(&name)
                 .map_err(|error| refused(MediaFormat::Xlsx, &error))?;
-            let mut cells: BTreeMap<(u32, u32), CellParts<'_>> = BTreeMap::new();
+            // Both ranges yield used cells in row-major order. Merge them
+            // directly instead of holding a second map of the whole sheet.
             let (row0, col0) = values.start().unwrap_or_default();
-            for (row, col, value) in values.used_cells() {
-                cells.entry(absolute(row0, col0, row, col)).or_default().0 = Some(value);
-            }
+            let mut values = values
+                .used_cells()
+                .map(|(row, col, value)| (absolute(row0, col0, row, col), value))
+                .peekable();
             let (row0, col0) = formulas.start().unwrap_or_default();
-            for (row, col, formula) in formulas.used_cells() {
-                cells.entry(absolute(row0, col0, row, col)).or_default().1 = Some(formula);
-            }
-            let mut out = Vec::with_capacity(cells.len());
-            for ((row, col), (value, formula)) in cells {
+            let mut formulas = formulas
+                .used_cells()
+                .map(|(row, col, value)| (absolute(row0, col0, row, col), value))
+                .peekable();
+            let mut cells = Vec::new();
+            while let Some(position) = values
+                .peek()
+                .map(|entry| entry.0)
+                .into_iter()
+                .chain(formulas.peek().map(|entry| entry.0))
+                .min()
+            {
+                let (row, col) = position;
+                let value = values
+                    .next_if(|entry| entry.0 == position)
+                    .map(|entry| entry.1);
                 let (value, error) = match value {
-                    Some(Data::Error(error)) => (None, Some(self.text(error.to_string())?)),
+                    Some(Data::Error(error)) => (None, Some(self.text(&error.to_string())?)),
                     Some(data) => (self.cell(data)?, None),
                     None => (None, None),
                 };
-                out.push(XlsxCell {
-                    address: address(row, col),
-                    value,
-                    formula: formula
-                        .map(|formula| self.text(format!("={}", formula.trim_start_matches('='))))
-                        .transpose()?,
-                    error,
-                });
+                let formula =
+                    if let Some((_, formula)) = formulas.next_if(|entry| entry.0 == position) {
+                        let body = formula.trim_start_matches('=');
+                        let len = body.len() + 1;
+                        self.charge(len)?;
+                        self.admit(len)?;
+                        let mut text = String::with_capacity(len);
+                        text.push('=');
+                        text.push_str(body);
+                        Some(text)
+                    } else {
+                        None
+                    };
+                let address = self.address(row, col)?;
+                self.push(
+                    &mut cells,
+                    XlsxCell {
+                        address,
+                        value,
+                        formula,
+                        error,
+                    },
+                )?;
             }
-            sheets.push(XlsxSheet {
-                name: self.text(name)?,
-                cells: out,
-            });
+            let name = self.text(&name)?;
+            self.push(&mut sheets, XlsxSheet { name, cells })?;
         }
         Ok(ExtractOutput::Xlsx { sheets })
+    }
+
+    /// Render a zero-based worksheet location as a single admitted A1 string.
+    /// A one-based u32 coordinate needs at most seven letters and ten digits.
+    ///
+    /// # Errors
+    /// Returns a refusal if the address does not fit the ledger.
+    ///
+    /// # Panics
+    /// The address is constructed exclusively from ASCII letters and digits.
+    fn address(&mut self, row: u32, col: u32) -> Result<String, LedgerRefusal> {
+        let mut address = [0; 17];
+        let mut start = address.len();
+        let mut row = u64::from(row) + 1;
+        while row > 0 {
+            start -= 1;
+            address[start] = b'0' + u8::try_from(row % 10).expect("a decimal digit");
+            row /= 10;
+        }
+        let mut col = u64::from(col) + 1;
+        while col > 0 {
+            start -= 1;
+            address[start] = b'A' + u8::try_from((col - 1) % 26).expect("an alphabet index");
+            col = (col - 1) / 26;
+        }
+        self.copy(std::str::from_utf8(&address[start..]).expect("ASCII cell address"))
     }
 
     /// The JSON value of one non-error cell; dates stay serial numbers and
     /// integral numbers serialize as integers.
     ///
     /// # Errors
-    /// Returns [`ExtractError`] once the text limit is exceeded.
-    fn cell(&mut self, data: &Data) -> Result<Option<CellValue>, ExtractError> {
+    /// Returns a refusal if cell text exceeds the text or memory limit.
+    fn cell(&mut self, data: &Data) -> Result<Option<CellValue>, BuildError> {
         // Rust prints integral floats without a fraction, so `30.0` parses back
         // as the integer `30` and compares equal to an authored `30`.
         let number = |value: f64| value.to_string().parse().ok().map(CellValue::Number);
@@ -468,15 +685,12 @@ impl<'a> Extraction<'a> {
             Data::DateTime(value) => number(value.as_f64()),
             Data::Bool(value) => Some(CellValue::Boolean(*value)),
             Data::String(value) | Data::DateTimeIso(value) | Data::DurationIso(value) => {
-                Some(CellValue::String(self.text(value.clone())?))
+                Some(CellValue::String(self.text(value)?))
             }
             Data::Error(_) | Data::Empty => None,
         })
     }
 }
-
-/// The cached value and formula found for one worksheet position.
-type CellParts<'w> = (Option<&'w Data>, Option<&'w String>);
 
 /// Refuse an archive above the entry, decompressed-byte, or ratio limit.
 ///
@@ -517,72 +731,6 @@ pub fn zip_guard(mut source: impl Read + Seek, limits: &ExtractLimits) -> Result
         }
     }
     Ok(())
-}
-
-/// Located text units of `output`, the locations citation validation
-/// accepts.
-///
-/// PDF pages and PPTX slides are page and slide units; DOCX and XLSX text
-/// fields are JSON-pointer units into the canonical output; JSON leaves are
-/// JSON-pointer units into the input document itself; text formats and CSV
-/// are one-line units of `source`.
-#[must_use]
-pub fn units(output: &ExtractOutput, source: &[u8]) -> Vec<(Locator, String)> {
-    match output {
-        ExtractOutput::Pdf { pages } => pages
-            .iter()
-            .map(|page| (Locator::Page(page.number), page.text.clone()))
-            .collect(),
-        ExtractOutput::Pptx { slides } => slides
-            .iter()
-            .map(|slide| {
-                let mut text: Vec<&str> = slide.title.iter().map(String::as_str).collect();
-                text.extend(slide.paragraphs.iter().map(String::as_str));
-                for table in &slide.tables {
-                    text.extend(table.rows.iter().flatten().map(String::as_str));
-                }
-                text.push(&slide.notes);
-                (
-                    Locator::Slide(slide.number),
-                    text.join("\n").trim_end().to_owned(),
-                )
-            })
-            .collect(),
-        ExtractOutput::Docx { .. } | ExtractOutput::Xlsx { .. } => {
-            let mut units = Vec::new();
-            let canonical = serde_json::to_value(output).unwrap_or(Value::Null);
-            leaves(&canonical, String::new(), true, &mut units);
-            units
-        }
-        ExtractOutput::Json { value } => {
-            let mut units = Vec::new();
-            leaves(value, String::new(), false, &mut units);
-            units
-        }
-        ExtractOutput::Csv { .. }
-        | ExtractOutput::Text { .. }
-        | ExtractOutput::Markdown { .. }
-        | ExtractOutput::Html { .. } => lines(&String::from_utf8_lossy(source)),
-    }
-}
-
-/// One-line units of `text`, numbered from 1: the locators `fs.read`,
-/// `fs.search`, and citations of ordinary text files share.
-#[must_use]
-pub fn lines(text: &str) -> Vec<(Locator, String)> {
-    text.lines()
-        .enumerate()
-        .map(|(index, line)| {
-            let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
-            (
-                Locator::Lines {
-                    start: number,
-                    end: number,
-                },
-                line.to_owned(),
-            )
-        })
-        .collect()
 }
 
 /// Whether `locator` names a location in `units`.
@@ -635,49 +783,41 @@ pub fn quoted(units: &[(Locator, String)], locator: Option<&Locator>, quote: &st
         }
         Some(Locator::Lines { start, end }) => {
             let within = |unit: &Locator| matches!(unit, Locator::Lines { start: at, .. } if start <= at && at <= end);
-            let lines: Vec<&str> = units
+            let lines = units
                 .iter()
                 .filter(|(unit, _)| within(unit))
-                .map(|(_, text)| text.as_str())
-                .collect();
-            count(&lines.join("\n"))
+                .map(|(_, text)| text.as_str());
+            let Some((first, rest)) = quote.split_once('\n') else {
+                return lines.map(count).sum();
+            };
+            // A cross-line match must start at a suffix of the first line
+            // and end at a prefix of the last. Never join the whole range.
+            let mut remaining = lines;
+            let mut matches = 0;
+            while let Some(line) = remaining.next() {
+                if line.ends_with(first) {
+                    let mut next = remaining.clone();
+                    let mut tail = rest;
+                    while let Some((part, after)) = tail.split_once('\n') {
+                        if next.next() != Some(part) {
+                            break;
+                        }
+                        tail = after;
+                    }
+                    if !tail.contains('\n')
+                        && next.next().is_some_and(|last| last.starts_with(tail))
+                    {
+                        matches += 1;
+                    }
+                }
+            }
+            matches
         }
         Some(Locator::Region { .. }) => 0,
         Some(locator) => units
             .iter()
             .find(|(unit, _)| unit == locator)
             .map_or(0, |(_, text)| count(text)),
-    }
-}
-
-/// Collect the leaves under `value` as JSON-pointer units, including null,
-/// empty strings, and empty containers with empty text so their locations
-/// stay citable; with `canonical`, skip the `format` and `kind` discriminants and DOCX
-/// styles of extracted output.
-fn leaves(value: &Value, pointer: String, canonical: bool, units: &mut Vec<(Locator, String)>) {
-    match value {
-        Value::Object(map) if map.is_empty() => {
-            units.push((Locator::JsonPointer(pointer), String::new()));
-        }
-        Value::Array(items) if items.is_empty() => {
-            units.push((Locator::JsonPointer(pointer), String::new()));
-        }
-        Value::Object(map) => {
-            for (key, child) in map {
-                if !canonical || !matches!(key.as_str(), "format" | "kind" | "style") {
-                    let escaped = key.replace('~', "~0").replace('/', "~1");
-                    leaves(child, format!("{pointer}/{escaped}"), canonical, units);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for (index, child) in items.iter().enumerate() {
-                leaves(child, format!("{pointer}/{index}"), canonical, units);
-            }
-        }
-        Value::String(text) => units.push((Locator::JsonPointer(pointer), text.clone())),
-        Value::Null => units.push((Locator::JsonPointer(pointer), String::new())),
-        other => units.push((Locator::JsonPointer(pointer), other.to_string())),
     }
 }
 
@@ -774,18 +914,6 @@ fn absolute(row0: u32, col0: u32, row: usize, col: usize) -> (u32, u32) {
         row0 + u32::try_from(row).unwrap_or(u32::MAX - row0),
         col0 + u32::try_from(col).unwrap_or(u32::MAX - col0),
     )
-}
-
-/// The A1 address of zero-based `(row, col)`.
-fn address(row: u32, col: u32) -> String {
-    let mut letters = Vec::new();
-    let mut col = col + 1;
-    while col > 0 {
-        let rem = (col - 1) % 26;
-        letters.push(char::from(b'A' + u8::try_from(rem).unwrap_or(0)));
-        col = (col - 1) / 26;
-    }
-    letters.iter().rev().collect::<String>() + &(row + 1).to_string()
 }
 
 /// A terminal error with `reason`.
@@ -924,38 +1052,23 @@ impl Node {
         found
     }
 
-    /// The run text of a paragraph: `t` text, tabs, and breaks in order.
-    fn text(&self) -> String {
-        let mut text = String::new();
-        self.collect(&mut text);
-        text
-    }
-
-    /// Append this element's run text to `text`.
-    fn collect(&self, text: &mut String) {
+    /// Visit the XML paragraph's text, tabs and breaks in document order
+    /// so counting bytes and copying text use the same traversal.
+    fn runs(&self, emit: &mut impl FnMut(&str)) {
         for node in self.nodes() {
             match node.name.as_str() {
                 "t" => {
                     for child in &node.children {
                         if let Child::Text(chars) = child {
-                            text.push_str(chars);
+                            emit(chars);
                         }
                     }
                 }
-                "tab" => text.push('\t'),
-                "br" | "cr" => text.push('\n'),
-                _ => node.collect(text),
+                "tab" => emit("\t"),
+                "br" | "cr" => emit("\n"),
+                _ => node.runs(emit),
             }
         }
-    }
-
-    /// The paragraphs of a table cell joined by newlines.
-    fn paragraphs(&self) -> String {
-        self.descendants("p")
-            .into_iter()
-            .map(Self::text)
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 }
 

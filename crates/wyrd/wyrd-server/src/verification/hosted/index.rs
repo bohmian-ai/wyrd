@@ -17,14 +17,15 @@
 //! that read, never from client upload metadata. Concurrent misses of one key
 //! coalesce into one build. A refused document, a cancelled build, or a
 //! storage or memory failure publishes nothing, so a later access retries.
-//! Outputs are charged to the process memory ledger by an upper bound on
-//! their decoded size, and retained ones bounded by a retention budget; an output larger than that budget is still returned
+//! Output capacity is admitted as the document grows. A separate retention
+//! budget bounds the cache. An output larger than that budget is returned
 //! to its caller, charged while it is used, and served from storage next.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 
+use futures_util::TryStreamExt as _;
 use vala_verify::blocks::BlockError;
 use wyrd_extract::{EXTRACT_VERSION, ExtractError, ExtractLimits, Extraction};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
@@ -32,9 +33,9 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::MediaFormat;
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::card::verifier::extract::ExtractOutput;
-use wyrd_storage::StorageHandle;
 use wyrd_storage::error::StorageError;
 use wyrd_storage::tenant_path;
+use wyrd_storage::{StorageHandle, ValidatedPath};
 
 /// Bytes of canonical outputs the process keeps in memory between uses.
 // ponytail: a fixed budget beside the process ledger; derive it from the
@@ -74,7 +75,7 @@ pub fn profile(format: MediaFormat, limits: &ExtractLimits) -> String {
 pub struct Indexed {
     /// The canonical extraction of the document.
     pub output: ExtractOutput,
-    /// Process memory charged for `output`, sized by [`resident_bound`].
+    /// Process memory charged for `output`, held until the last reader drops it.
     _memory: ByteCharge,
 }
 
@@ -87,6 +88,9 @@ pub struct IndexCounts {
     pub storage_hit: u64,
     /// Lookups that ran the extractor and published its output.
     pub extracted: u64,
+    /// Lookups that found another lookup building their key and waited for
+    /// it instead of building again.
+    pub waited: u64,
 }
 
 /// Outputs kept in process memory, least recently used evicted first.
@@ -117,6 +121,8 @@ pub struct CitationIndex {
     storage_hits: AtomicU64,
     /// Lookups that extracted.
     extracted: AtomicU64,
+    /// Lookups that waited on another's build.
+    waited: AtomicU64,
 }
 
 impl CitationIndex {
@@ -132,6 +138,7 @@ impl CitationIndex {
             memory_hits: AtomicU64::new(0),
             storage_hits: AtomicU64::new(0),
             extracted: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
         }
     }
 
@@ -150,6 +157,7 @@ impl CitationIndex {
             memory_hit: self.memory_hits.load(Ordering::Relaxed),
             storage_hit: self.storage_hits.load(Ordering::Relaxed),
             extracted: self.extracted.load(Ordering::Relaxed),
+            waited: self.waited.load(Ordering::Relaxed),
         }
     }
 
@@ -192,7 +200,14 @@ impl CitationIndex {
             return Ok(Ok(self.hit(&self.memory_hits, "memory_hit", found)));
         }
         let build = self.build_lock(&key);
-        let _building = build.lock().unwrap_or_else(PoisonError::into_inner);
+        let _building = match build.try_lock() {
+            Ok(building) => building,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.waited.fetch_add(1, Ordering::Relaxed);
+                build.lock().unwrap_or_else(PoisonError::into_inner)
+            }
+        };
         if let Some(found) = self.remembered(&key) {
             return Ok(Ok(self.hit(&self.memory_hits, "memory_hit", found)));
         }
@@ -201,40 +216,28 @@ impl CitationIndex {
                 reason: "the extractor profile is not a valid index path".to_owned(),
             }
         })?;
-        let bound = stored_bound(limits);
-        match runtime.block_on(storage.get_object_bounded(&path, bound)) {
-            Ok(stored) if (stored.len() as u64) <= bound => {
-                let size = resident_bound(&stored);
-                // The object and its decoded form are both held while decoding.
-                let mut charge = self.charge(stored.len() as u64 + size)?;
-                if let Ok(output) = serde_json::from_slice::<ExtractOutput>(&stored) {
-                    charge.shrink(stored.len() as u64);
-                    drop(stored);
-                    let found = self.retain(key, output, charge, size);
-                    return Ok(Ok(self.hit(&self.storage_hits, "storage_hit", found)));
-                }
-                tracing::warn!("a citation index object does not decode; extracting again");
+        if let Some((stored, _body)) = runtime.block_on(self.read(storage, &path))? {
+            let mut charge = self.memory.empty_charge();
+            if let Ok(output) = wyrd_extract::reload(&stored, format, &mut charge).map_err(busy)? {
+                let found = self.retain(key, output, charge);
+                return Ok(Ok(self.hit(&self.storage_hits, "storage_hit", found)));
             }
-            Ok(_) => tracing::warn!("a citation index object exceeds its bound; extracting again"),
-            Err(StorageError::ObjectNotFound { .. }) => {}
-            Err(_) => {
-                tracing::warn!(backend = ?storage.backend(), "the citation index read failed");
-                return Err(BlockError::Retryable {
-                    reason: "the citation index cannot be read now".to_owned(),
-                });
-            }
+            tracing::warn!("a citation index object does not decode; extracting again");
         }
-        let output = match Extraction::new(limits).run(bytes, format) {
+        let mut charge = self.memory.empty_charge();
+        let output = match Extraction::charged(limits, &mut charge)
+            .run_charged(bytes, format)
+            .map_err(busy)?
+        {
             Ok(output) => output,
             Err(refused) => return Ok(Err(refused)),
         };
-        let json = serde_json::to_vec(&output).map_err(|error| BlockError::Terminal {
+        let written = crate::verification::encoded_len(&output, false);
+        let _encoding = self.memory.try_charge(written).map_err(busy)?;
+        let mut json = Vec::with_capacity(usize::try_from(written).map_err(busy)?);
+        serde_json::to_writer(&mut json, &output).map_err(|error| BlockError::Terminal {
             reason: format!("the extraction output does not serialize: {error}"),
         })?;
-        let size = resident_bound(&json);
-        let written = json.len() as u64;
-        // The output and its serialized form are both held until written.
-        let mut charge = self.charge(written + size)?;
         // An existing object is an equal concurrent or earlier build of the
         // same bytes and extractor, so not creating is as good as creating.
         runtime
@@ -245,8 +248,7 @@ impl CitationIndex {
                     reason: "the citation index cannot be written now".to_owned(),
                 }
             })?;
-        charge.shrink(written);
-        let found = self.retain(key, output, charge, size);
+        let found = self.retain(key, output, charge);
         Ok(Ok(self.hit(&self.extracted, "extracted", found)))
     }
 
@@ -284,25 +286,45 @@ impl CitationIndex {
         lock
     }
 
-    /// A process memory charge of `bytes`.
+    /// Bound the GET by admitting its exact encoded size before polling the
+    /// body, just as the writer does before encoding. The extracted text
+    /// limit does not bound structure such as empty CSV cells.
     ///
     /// # Errors
-    /// Returns [`BlockError::Busy`] when process memory cannot hold them.
-    fn charge(&self, bytes: u64) -> Result<ByteCharge, BlockError> {
-        self.memory.try_charge(bytes).map_err(|_| BlockError::Busy {
-            reason: "process memory cannot hold the citation index now".to_owned(),
-        })
+    /// Memory pressure is busy. A failed or incomplete transfer is retryable.
+    async fn read(
+        &self,
+        storage: &StorageHandle,
+        path: &ValidatedPath,
+    ) -> Result<Option<(Vec<u8>, ByteCharge)>, BlockError> {
+        let failed = || BlockError::Retryable {
+            reason: "the citation index cannot be read now".to_owned(),
+        };
+        let (mut stream, size) = match storage.get_object_stream(path).await {
+            Ok(opened) => opened,
+            Err(StorageError::ObjectNotFound { .. }) => return Ok(None),
+            Err(_) => return Err(failed()),
+        };
+        let charge = self.memory.try_charge(size).map_err(busy)?;
+        let size = usize::try_from(size).map_err(busy)?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(size).map_err(busy)?;
+        while let Some(chunk) = stream.try_next().await.map_err(|_| failed())? {
+            if chunk.len() > size - body.len() {
+                return Err(failed());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if body.len() != size {
+            return Err(failed());
+        }
+        Ok(Some((body, charge)))
     }
 
-    /// `output` as a shared entry, retained under `key` when `size` fits the
+    /// `output` as a shared entry, retained under `key` when its charge fits the
     /// retention budget, evicting the least recently used entries first.
-    fn retain(
-        &self,
-        key: Key,
-        output: ExtractOutput,
-        memory: ByteCharge,
-        size: u64,
-    ) -> Arc<Indexed> {
+    fn retain(&self, key: Key, output: ExtractOutput, memory: ByteCharge) -> Arc<Indexed> {
+        let size = memory.bytes();
         let found = Arc::new(Indexed {
             output,
             _memory: memory,
@@ -338,33 +360,11 @@ impl CitationIndex {
     }
 }
 
-/// A conservative bound on the process memory the decoded form of `json`,
-/// one serialized [`ExtractOutput`], holds.
-///
-/// Every decoded string, its text included, is at most twice its serialized
-/// bytes once spare capacity is counted, and every value is counted from each
-/// byte that can open, separate, or key one. Each such value is charged a
-/// [`serde_json::Value`] header twice over, for the spare capacity of the
-/// growing `Vec` holding it, plus a key `String` header and a map node's
-/// links, which cover a typed field or an object entry alike. A string
-/// holding such a byte only raises the bound.
-fn resident_bound(json: &[u8]) -> u64 {
-    const PER_VALUE: u64 =
-        (2 * size_of::<serde_json::Value>() + size_of::<String>() + 4 * size_of::<usize>()) as u64;
-    let values = json
-        .iter()
-        .filter(|byte| matches!(byte, b',' | b'[' | b'{' | b':'))
-        .count() as u64
-        + 1;
-    (json.len() as u64).saturating_mul(2) + values.saturating_mul(PER_VALUE)
-}
-
-/// The largest index object a lookup reads: the extracted text bound with
-/// room for JSON structure and escaping.
-fn stored_bound(limits: &ExtractLimits) -> u64 {
-    (limits.extract_text_max_bytes as u64)
-        .saturating_mul(16)
-        .saturating_add(1024 * 1024)
+/// Report process pressure independently of document validity.
+fn busy(_: impl std::error::Error) -> BlockError {
+    BlockError::Busy {
+        reason: "process memory cannot hold the citation index now".to_owned(),
+    }
 }
 
 /// The Citation Index bound to one execution's tenant and storage, as the

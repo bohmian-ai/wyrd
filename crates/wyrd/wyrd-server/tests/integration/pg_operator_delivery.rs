@@ -602,7 +602,7 @@ fn failing_script(runs: usize) -> EngineScript {
     };
     let script = EngineScript::default();
     for _ in 0..runs {
-        script.push(EngineOutcome::Completed(outcome.clone()));
+        script.push(EngineOutcome::Completed(outcome.clone().into()));
     }
     script
 }
@@ -2118,7 +2118,7 @@ async fn verifiers_progress_while_operator_deliveries_are_capped() {
 
     script.hold();
     for _ in 0..8 {
-        script.push(EngineOutcome::Completed(passed_outcome()));
+        script.push(EngineOutcome::Completed(passed_outcome().into()));
     }
     let mut held = Vec::new();
     for _ in 0..6 {

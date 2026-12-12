@@ -5,7 +5,8 @@
 //! object with a head. Journeys that must hold a query at its first object
 //! read, prove a pruned object was never opened, or count the heads and
 //! listings a read issues, observe those reads here instead of through a
-//! production seam.
+//! production seam. A journey that must prove a write was attempted, fail
+//! one, or hold one in flight arms the next put here the same way.
 
 use std::fmt;
 use std::ops::Range;
@@ -24,8 +25,10 @@ use object_store::{
 /// Delegating store that counts ranged reads and can stall the next one.
 ///
 /// Every operation runs against the wrapped production store unchanged; only
-/// ranged gets, heads and listings are counted, and at most one armed stall
-/// holds the next ranged get or head until the journey releases it.
+/// ranged gets, heads and listings are counted, each put's location is
+/// recorded, at most one armed stall holds the next ranged get or head until
+/// the journey releases it, and at most one armed [`PutFault`] fails or holds
+/// the next put under its prefix.
 #[derive(Debug)]
 pub struct ObjectReadProbe {
     /// The production store every call delegates to.
@@ -38,6 +41,22 @@ pub struct ObjectReadProbe {
     listings: AtomicUsize,
     /// The stall the next ranged get takes, when one is armed.
     armed: Mutex<Option<Arc<ReadStall>>>,
+    /// The location of every put attempted since construction, failed ones
+    /// included, in attempt order.
+    puts: Mutex<Vec<String>>,
+    /// Creates the underlying store refused because the key was occupied.
+    create_conflicts: AtomicUsize,
+    /// The fault the next put under the prefix takes, when one is armed.
+    put_fault: Mutex<Option<(String, PutFault)>>,
+}
+
+/// What the next put of an [`ObjectReadProbe`] does instead of a plain write.
+#[derive(Debug, Clone)]
+pub enum PutFault {
+    /// Refuse the put with a backend error, writing nothing.
+    Fail,
+    /// Hold the put at this stall until it is released, then write.
+    Stall(Arc<ReadStall>),
 }
 
 impl ObjectReadProbe {
@@ -50,7 +69,43 @@ impl ObjectReadProbe {
             heads: AtomicUsize::new(0),
             listings: AtomicUsize::new(0),
             armed: Mutex::new(None),
+            puts: Mutex::new(Vec::new()),
+            create_conflicts: AtomicUsize::new(0),
+            put_fault: Mutex::new(None),
         })
+    }
+
+    /// Counts refused creates so equal payloads cannot hide an overwrite.
+    #[must_use]
+    pub fn create_conflicts(&self) -> usize {
+        self.create_conflicts.load(Ordering::Acquire)
+    }
+
+    /// Returns the puts attempted under `prefix` since construction, failed
+    /// ones included.
+    ///
+    /// # Panics
+    /// Panics when the put log lock is poisoned.
+    #[must_use]
+    pub fn puts_under(&self, prefix: &str) -> usize {
+        self.puts
+            .lock()
+            .expect("put log lock is not poisoned")
+            .iter()
+            .filter(|location| location.starts_with(prefix))
+            .count()
+    }
+
+    /// Arms `fault` for the next put whose location starts with `prefix`,
+    /// replacing any unused one; puts elsewhere pass unchanged.
+    ///
+    /// # Panics
+    /// Panics when the put-fault lock is poisoned.
+    pub fn arm_put(&self, prefix: &str, fault: PutFault) {
+        *self
+            .put_fault
+            .lock()
+            .expect("put-fault lock is not poisoned") = Some((prefix.to_owned(), fault));
     }
 
     /// Returns the ranged gets observed since construction.
@@ -119,17 +174,46 @@ impl fmt::Display for ObjectReadProbe {
 
 #[async_trait]
 impl ObjectStore for ObjectReadProbe {
-    /// Delegates a put unchanged.
+    /// Delegates a put, recording its location and applying the armed
+    /// [`PutFault`] when the location is under its prefix.
     ///
     /// # Errors
-    /// Returns the wrapped store's error.
+    /// Returns a backend error for an armed [`PutFault::Fail`], else the
+    /// wrapped store's error.
     async fn put_opts(
         &self,
         location: &Path,
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
+        self.puts
+            .lock()
+            .expect("put log lock is not poisoned")
+            .push(location.to_string());
+        let fault = {
+            let mut armed = self
+                .put_fault
+                .lock()
+                .expect("put-fault lock is not poisoned");
+            armed
+                .take_if(|(prefix, _)| location.as_ref().starts_with(prefix.as_str()))
+                .map(|(_, fault)| fault)
+        };
+        match fault {
+            Some(PutFault::Fail) => {
+                return Err(object_store::Error::Generic {
+                    store: "ObjectReadProbe",
+                    source: "the armed put fault refused the write".into(),
+                });
+            }
+            Some(PutFault::Stall(stall)) => stall.hold().await,
+            None => {}
+        }
+        let result = self.inner.put_opts(location, payload, opts).await;
+        if matches!(result, Err(object_store::Error::AlreadyExists { .. })) {
+            self.create_conflicts.fetch_add(1, Ordering::AcqRel);
+        }
+        result
     }
 
     /// Delegates a multipart upload unchanged.

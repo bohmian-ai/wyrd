@@ -18,7 +18,7 @@ use serde_json::json;
 use skald_spec::{MediaFormat, MediaKind, MediaRef, MediaSource};
 use skald_tool::ToolError;
 use vala_verify::blocks::{BlockError, tool_error};
-use wyrd_extract::{ExtractError, ExtractLimits, Extraction, Image, TableSlice, units};
+use wyrd_extract::{ExtractError, ExtractLimits, Extraction, Image, TableSlice, Units};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::error::WyrdError;
@@ -242,7 +242,13 @@ impl Selection<'_> {
             Some(MediaFormat::Xlsx) => true,
             other => return Err(unsupported("table", other)),
         };
-        let working = self.charge(self.working_bytes(xlsx))?;
+        // The table reader loads one workbook sheet directly through calamine.
+        let sheet = if xlsx {
+            self.limits.extract_text_max_bytes as u64
+        } else {
+            0
+        };
+        let working = self.charge(sheet + self.result_max_bytes as u64)?;
         let position = match &selection.cursor {
             Some(cursor) => {
                 if selection.columns.is_some()
@@ -361,7 +367,7 @@ impl Selection<'_> {
                 MediaFormat::Text | MediaFormat::Markdown | MediaFormat::Csv | MediaFormat::Html
             )
         );
-        let working = self.charge(self.working_bytes(!lines))?;
+        let mut working = self.charge(self.result_max_bytes as u64)?;
         let ranged = selection.start.is_some() || selection.limit.is_some();
         let position = match (&selection.cursor, selection.page) {
             (Some(_), _) if ranged || selection.page.is_some() => {
@@ -417,18 +423,16 @@ impl Selection<'_> {
                     ));
                 }
             };
-            let unit = self
-                .extracted(format)?
-                .into_iter()
-                .find(|(locator, _)| *locator == wanted)
-                .ok_or_else(|| {
-                    refused(
-                        "text_selection",
-                        "selection",
-                        format!("the document has no page {number}"),
-                    )
-                })?;
-            (vec![unit], false)
+            let mut units = self.extracted(format, &mut working)?;
+            units.retain(|(locator, _)| *locator == wanted);
+            if units.is_empty() {
+                return Err(refused(
+                    "text_selection",
+                    "selection",
+                    format!("the document has no page {number}"),
+                ));
+            }
+            (units, false)
         } else {
             let skip = position.start as usize - 1;
             let take = position.limit as usize;
@@ -440,27 +444,29 @@ impl Selection<'_> {
                         format!("the file is not UTF-8: {error}"),
                     )
                 })?;
-                let mut lines = (1_u32..).zip(text.lines()).skip(skip);
-                let found = lines
-                    .by_ref()
-                    .take(take)
-                    .map(|(number, line)| {
-                        let at = Locator::Lines {
-                            start: number,
-                            end: number,
-                        };
-                        (at, line.to_owned())
-                    })
-                    .collect();
+                let mut lines = wyrd_extract::lines(text).skip(skip);
+                let mut found = Vec::new();
+                for (locator, line) in lines.by_ref().take(take) {
+                    working
+                        .try_grow((line.len() + size_of::<(Locator, String)>()) as u64)
+                        .map_err(|_| busy())?;
+                    found.reserve_exact(1);
+                    found.push((locator, line.to_owned()));
+                }
                 (found, lines.next().is_some())
             } else {
-                let mut all = self.extracted(format)?.into_iter().skip(skip);
-                let found = all.by_ref().take(take).collect();
-                (found, all.next().is_some())
+                let mut all = self.extracted(format, &mut working)?;
+                all.drain(..skip.min(all.len()));
+                let more = all.len() > take;
+                all.truncate(take);
+                (all, more)
             }
         };
         let budget = self.result_max_bytes.saturating_sub(RESULT_ENVELOPE_BYTES);
         let (mut spent, mut stopped) = (0_usize, false);
+        working
+            .try_grow((found.len() * size_of::<TextUnit>()) as u64)
+            .map_err(|_| busy())?;
         let mut kept = Vec::with_capacity(found.len());
         for (locator, text) in found {
             let unit = TextUnit {
@@ -468,9 +474,9 @@ impl Selection<'_> {
                 text,
                 reference: None,
             };
-            let size = serde_json::to_vec(&unit).map_or(usize::MAX, |json| {
-                json.len().saturating_add(REFERENCE_BYTES)
-            });
+            let size = usize::try_from(crate::verification::encoded_len(&unit, false))
+                .unwrap_or(usize::MAX)
+                .saturating_add(REFERENCE_BYTES);
             if spent.saturating_add(size) > budget {
                 stopped = true;
                 break;
@@ -496,7 +502,13 @@ impl Selection<'_> {
                 ..position.clone()
             })
         });
-        let held = spent - kept.len() * REFERENCE_BYTES;
+        let mut held = kept.capacity() * size_of::<TextUnit>() + kept.len() * size_of::<Locator>();
+        for unit in &kept {
+            held += unit.text.capacity();
+            if let Locator::JsonPointer(pointer) = &unit.locator {
+                held += pointer.capacity() + pointer.len();
+            }
+        }
         let charge = kept_charge(working, held as u64)?;
         Ok(Selected {
             selection: ArtifactSelection::Text(selection),
@@ -512,24 +524,22 @@ impl Selection<'_> {
     /// The located units the extractor reads from a document or workbook.
     ///
     /// # Errors
-    /// Returns a `source_format` refusal for bytes the extractor refuses.
-    fn extracted(&self, format: MediaFormat) -> Result<Vec<(Locator, String)>, ToolError> {
-        let output = Extraction::new(&self.limits)
-            .run(self.bytes, format)
+    /// Returns a busy host stop if the extraction cannot grow, or a
+    /// `source_format` refusal for bytes the extractor refuses.
+    fn extracted(
+        &self,
+        format: MediaFormat,
+        working: &mut ByteCharge,
+    ) -> Result<Vec<(Locator, String)>, ToolError> {
+        let output = Extraction::charged(&self.limits, working)
+            .run_charged(self.bytes, format)
+            .map_err(|_| busy())?
             .map_err(unreadable)?;
-        Ok(units(&output, self.bytes))
-    }
-
-    /// The working memory a table or text read holds beside its source: the
-    /// result it builds, plus, for a document or workbook it `extracts`,
-    /// the extraction the limits bound.
-    fn working_bytes(&self, extracts: bool) -> u64 {
-        let extraction = if extracts {
-            self.limits.extract_text_max_bytes as u64
-        } else {
-            0
-        };
-        extraction + self.result_max_bytes as u64
+        let mut units = Units::new(working.sibling());
+        units.document(&output, self.bytes).map_err(|_| busy())?;
+        let (items, memory) = units.into_parts();
+        working.merge(memory);
+        Ok(items)
     }
 
     /// A charge of `bytes` of process memory, held while the read's
@@ -974,7 +984,8 @@ mod tests {
     /// long as that content lives, and returns everything else when it
     /// ends, whether it reads or is refused; a ledger that cannot hold the
     /// buffers stops the call busy with no content, and a PDF is refused
-    /// before its bytes are copied and parsed.
+    /// before its bytes are copied and parsed. A small document needs
+    /// only its actual extraction beside the result buffer.
     ///
     /// # Panics
     /// Panics when a read runs uncharged, returned content is held
@@ -1023,6 +1034,28 @@ mod tests {
         .concat();
         busy(of(&pdf, MediaFormat::Pdf, &ByteLedger::new(pdf.len() as u64)).read(crop()));
         assert_eq!(cramped.used(), 0, "a refused read holds nothing");
+
+        let expanded = serde_json::to_vec(&serde_json::json!({("k".repeat(1024)): vec![7;512]}))
+            .expect("JSON fixture");
+        let projecting = ByteLedger::new(result_max + (128 << 10));
+        busy(of(&expanded, MediaFormat::Json, &projecting).read(ArtifactSelection::Auto));
+        assert_eq!(projecting.used(), 0, "refused pointers are released");
+
+        let document = br#"["policy"]"#;
+        busy(
+            of(document, MediaFormat::Json, &ByteLedger::new(result_max))
+                .read(ArtifactSelection::Auto),
+        );
+        let selected = of(document, MediaFormat::Json, &cramped)
+            .read(ArtifactSelection::Auto)
+            .expect("a small document fits below the extraction ceiling");
+        let OpenedContent::Text(text) = &selected.content else {
+            panic!("expected document text");
+        };
+        assert_eq!(text.units[0].text, "policy");
+        assert_eq!(cramped.used(), selected.charge.bytes());
+        drop(selected);
+        assert_eq!(cramped.used(), 0);
 
         let roomy = ByteLedger::new(u64::MAX);
         for (bytes, format, selection) in [

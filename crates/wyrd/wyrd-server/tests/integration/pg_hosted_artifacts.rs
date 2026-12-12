@@ -956,7 +956,7 @@ pub(crate) fn answer(text: Option<&str>, calls: &[(&str, Value)]) -> ProviderRes
         id: "resp".to_owned(),
         object: "chat.completion".to_owned(),
         created: 0,
-        model: "gpt-test".to_owned(),
+        model: "gpt-4o".to_owned(),
         choices: vec![OpenAiChatChoice {
             index: 0,
             message: OpenAiChatMessage {
@@ -988,7 +988,7 @@ pub(crate) fn answer(text: Option<&str>, calls: &[(&str, Value)]) -> ProviderRes
 /// Panics when the static Prompt or schema is invalid.
 pub(crate) fn reviewer(tools: &[&str]) -> AgentCall {
     let prompt = openai_chat(
-        "gpt-test",
+        "gpt-4o",
         OpenAiChatOptions {
             messages: vec!["Review: {{document}}".to_owned()],
             output: Some(
@@ -2616,7 +2616,7 @@ impl CodeAgent {
         )
         .await;
         calls.settle().await;
-        output.map(|output| output.output)
+        output.map(|output| output.output.value)
     }
 }
 

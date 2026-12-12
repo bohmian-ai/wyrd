@@ -9,6 +9,25 @@ use serde_json::json;
 use zip::write::SimpleFileOptions;
 
 use super::*;
+use serde_json::Value;
+
+/// Project an extracted fixture with room for every unit.
+///
+/// # Panics
+/// Panics when a fixture exceeds the test ledger.
+pub(crate) fn units(output: &ExtractOutput, source: &[u8]) -> Vec<(Locator, String)> {
+    let mut list =
+        crate::Units::new(wyrd_runtime::resources::ByteLedger::new(u64::MAX).empty_charge());
+    list.document(output, source).expect("fixture fits");
+    list.into_parts().0
+}
+
+/// Collect actual lines for location assertions.
+pub(crate) fn lines(text: &str) -> Vec<(Locator, String)> {
+    crate::lines(text)
+        .map(|(locator, line)| (locator, line.to_owned()))
+        .collect()
+}
 
 /// A stored zip container holding `parts`.
 ///
@@ -430,6 +449,45 @@ fn unsupported_and_wrong_formats_are_refused() {
     }
 }
 
+/// A short CSV with many empty fields needs more memory than its text.
+/// Refusing the wide row must release the first row but keep the source
+/// charged so the caller can retry the same document after pressure lifts.
+///
+/// # Panics
+/// Panics if pressure becomes a document refusal or a charge leaks.
+#[test]
+fn ledger_refusal_returns_partial_output_and_preserves_the_source_charge() {
+    let bytes = format!("header\n{}end", ",".repeat(512));
+    let limits = ExtractLimits::default();
+    let ledger = wyrd_runtime::resources::ByteLedger::new(32_768);
+    let mut memory = ledger.try_charge(bytes.len() as u64).expect("source fits");
+    let pressure = ledger
+        .try_charge(30_720)
+        .expect("leave room for one narrow row");
+    let before = ledger.used();
+    let result =
+        Extraction::charged(&limits, &mut memory).run_charged(bytes.as_bytes(), MediaFormat::Csv);
+    assert!(result.is_err(), "the wide row needs more capacity");
+    assert_eq!(ledger.used(), before);
+
+    drop(pressure);
+    let output = Extraction::charged(&limits, &mut memory)
+        .run_charged(bytes.as_bytes(), MediaFormat::Csv)
+        .expect("process memory recovered")
+        .expect("the CSV is valid");
+    let ExtractOutput::Csv { rows } = output else {
+        panic!("a CSV should extract as rows");
+    };
+    assert_eq!(rows[1].len(), 513);
+    assert_eq!(rows[1][512], "end");
+    assert!(
+        memory.bytes() >= bytes.len() as u64 + std::mem::size_of_val(rows[1].as_slice()) as u64
+    );
+    drop(rows);
+    drop(memory);
+    assert_eq!(ledger.used(), 0);
+}
+
 /// Page, text, entry, and ratio limits refuse extraction.
 ///
 /// # Panics
@@ -509,6 +567,9 @@ fn quoted_counts_exact_occurrences_at_the_location() {
     let range = |start, end| Locator::Lines { start, end };
     assert_eq!(quoted(&file, Some(&range(1, 2)), "alpha\nbeta"), 1);
     assert_eq!(quoted(&file, Some(&range(3, 3)), "beta"), 0);
+    assert_eq!(quoted(&file, Some(&range(1, 3)), "ha\nbeta gamma\ndel"), 1);
+    assert_eq!(quoted(&file, Some(&range(1, 3)), "ha\nbeta\ndel"), 0);
+    assert_eq!(quoted(&lines("a\na\na"), Some(&range(1, 3)), "a\na"), 2);
     assert_eq!(quoted(&file, None, "gamma"), 1);
     assert_eq!(
         quoted(&file, None, "alpha\nbeta"),
@@ -598,12 +659,29 @@ fn outputs_round_trip_through_their_persisted_form() {
         ),
     ];
     for (bytes, format, locator, quote) in cases {
-        let output = extract(&bytes, format).expect("extracts");
+        let ledger = wyrd_runtime::resources::ByteLedger::new(u64::MAX);
+        let mut memory = ledger.empty_charge();
+        let output = Extraction::charged(&ExtractLimits::default(), &mut memory)
+            .run_charged(&bytes, format)
+            .expect("capacity")
+            .expect("extracts");
         let stored = serde_json::to_vec(&output).expect("serializes");
-        let reloaded: ExtractOutput = serde_json::from_slice(&stored).expect("reloads");
+        let mut charge = wyrd_runtime::resources::ByteLedger::new(u64::MAX).empty_charge();
+        let reloaded = crate::reload(&stored, format, &mut charge)
+            .expect("memory")
+            .expect("reloads");
         assert_eq!(reloaded, output, "{format}");
         let located = units(&reloaded, &bytes);
         assert_eq!(located, units(&output, &bytes), "{format}");
+        let (value, held) = crate::action_value(output, memory).expect("action fits");
+        assert_eq!(
+            serde_json::to_vec(&value).expect("action JSON"),
+            stored,
+            "{format}"
+        );
+        assert!(held.bytes() > 0);
+        drop((value, held));
+        assert_eq!(ledger.used(), 0);
         assert!(locates(&located, &locator), "{format}: {locator:?}");
         assert_eq!(
             quoted(&located, Some(&locator), quote),
@@ -626,4 +704,48 @@ fn outputs_round_trip_through_their_persisted_form() {
     assert!(!locates(&docx_units, &Locator::Lines { start: 1, end: 1 }));
     let text_units = units(&extract(text, MediaFormat::Text).expect("text"), text);
     assert!(!locates(&text_units, &Locator::Lines { start: 2, end: 3 }));
+}
+
+/// Many short object keys still need ordered entries, lookup buckets and
+/// nested strings. Reload must retain precisely the same document charge.
+///
+/// # Panics
+/// Panics if object growth bypasses admission, loses ordering or leaks memory.
+#[test]
+fn ordered_json_objects_keep_their_charge_across_reload() {
+    use wyrd_runtime::resources::ByteLedger;
+
+    let source = format!(
+        "{{{}}}",
+        (0..256)
+            .rev()
+            .map(|key| format!(r#""{key}":{{"label":"item-{key}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let limits = ExtractLimits::default();
+    let ledger = ByteLedger::new(1 << 20);
+    let mut memory = ledger.empty_charge();
+    let pressure = ledger.try_charge((1 << 20) - 16_384).expect("leave 16 KiB");
+    assert!(
+        Extraction::charged(&limits, &mut memory)
+            .run_charged(source.as_bytes(), MediaFormat::Json)
+            .is_err()
+    );
+    assert_eq!(memory.bytes(), 0);
+    drop(pressure);
+    let output = Extraction::charged(&limits, &mut memory)
+        .run_charged(source.as_bytes(), MediaFormat::Json)
+        .expect("capacity")
+        .expect("valid document");
+    let stored = serde_json::to_vec(&output).expect("canonical output");
+    let mut reloaded = memory.sibling();
+    let restored = crate::reload(&stored, MediaFormat::Json, &mut reloaded)
+        .expect("capacity")
+        .expect("reload");
+    assert_eq!(memory.bytes(), reloaded.bytes());
+    let ExtractOutput::Json { value } = restored else {
+        panic!("expected JSON")
+    };
+    assert_eq!(serde_json::to_string(&value).expect("JSON"), source);
 }

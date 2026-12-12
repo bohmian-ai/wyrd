@@ -414,9 +414,11 @@ impl ExecutionBinding {
             .extract_pull_request(self.caller.data_tenant_id, source)
             .await?;
         Ok(ActionOutput {
-            output: serde_json::to_value(extraction).map_err(|error| BlockError::Terminal {
-                reason: format!("extraction output does not serialize: {error}"),
-            })?,
+            output: serde_json::to_value(extraction)
+                .map_err(|error| BlockError::Terminal {
+                    reason: format!("extraction output does not serialize: {error}"),
+                })?
+                .into(),
             provenance: Some(CallProvenance::Extract {
                 version: PULL_REQUEST_EXTRACT_VERSION.to_owned(),
             }),
@@ -615,7 +617,7 @@ mod tests {
         async fn execute(&self, _call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
             tokio::time::sleep(Duration::from_millis(50)).await;
             Ok(ActionOutput {
-                output: serde_json::json!({}),
+                output: serde_json::json!({}).into(),
                 provenance: None,
             })
         }
@@ -842,7 +844,8 @@ mod pg_tests {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
-                    .unwrap_or(Value::Null),
+                    .unwrap_or(Value::Null)
+                    .into(),
                 provenance: None,
             })
         }

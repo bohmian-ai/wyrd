@@ -9,11 +9,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use tracing::Instrument as _;
-use vala_verify::blocks::{BlockError, CallInput, CallValue, EvidenceReader, EvidenceReferences};
+use vala_verify::blocks::{
+    BlockError, CallInput, CallValue, EngineError, EvidenceReader, EvidenceReferences,
+};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use wyrd_client::cards::Cards;
@@ -23,14 +26,15 @@ use wyrd_runtime::resources::ByteLedger;
 use wyrd_server::verification::hosted::HostedLimits;
 use wyrd_server::verification::hosted::evidence::TenantEvidence;
 use wyrd_server::verification::hosted::index::{CitationIndex, IndexCounts};
-use wyrd_server::verification::hosted::workspace::{Search, View};
+use wyrd_server::verification::hosted::workspace::{Search, View, Workspace};
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::ids::{CardUid, SlotName};
 use wyrd_spec::verification::execution::{Citation, InputDeclaration, Locator};
 use wyrd_spec::{DataTenantId, MediaFormat};
 use wyrd_storage::tenant_path::ValidatedPath;
-use wyrd_storage::{LocalSigner, StorageHandle};
+use wyrd_storage::{BackendConfig, StorageHandle, StorageSettings};
 use wyrd_testing::StatementCapture;
+use wyrd_testing::bifrost::object_reads::{ObjectReadProbe, PutFault, ReadStall};
 use wyrd_testing::{Bootstrap, WyrdTestServer, WyrdTestServerBuilder};
 
 use crate::pg_hosted_artifacts::{client, user};
@@ -112,16 +116,30 @@ fn completion(message: Value) -> ResponseTemplate {
     }))
 }
 
+/// A model turn making every one of `calls`, each a provider function and
+/// its arguments, in one response.
+fn tool_calls(calls: &[(&str, Value)]) -> ResponseTemplate {
+    let calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(at, (function, arguments))| {
+            json!({
+                "id": format!("call-{function}-{at}"), "type": "function",
+                "function": {"name": function, "arguments": arguments.to_string()},
+            })
+        })
+        .collect();
+    completion(json!({"role": "assistant", "content": null, "tool_calls": calls}))
+}
+
+/// The call of selected tool `tool` with `arguments` through `wyrd_tool`.
+fn invoke(tool: &str, arguments: &Value) -> (&'static str, Value) {
+    ("wyrd_tool", json!({"tool": tool, "arguments": arguments}))
+}
+
 /// A model turn calling built-in `tool` with `arguments`.
 fn tool_call(tool: &str, arguments: &Value) -> ResponseTemplate {
-    completion(
-        json!({"role": "assistant", "content": null, "tool_calls": [{
-            "id": format!("call-{tool}"), "type": "function",
-            "function": {"name": "wyrd_tool", "arguments": json!({
-                "tool": tool, "arguments": arguments,
-            }).to_string()},
-        }]}),
-    )
+    tool_calls(&[invoke(tool, arguments)])
 }
 
 /// The tool results `body` carries, in call order, parsed as JSON.
@@ -136,31 +154,37 @@ fn tool_results(body: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// The judge's reply to `request`. Its first tool turn searches the raw
-/// mounted PDF's evidence view for [`CLAUSE`]; its second reads the file the
-/// match names; then it cites the read unit holding the clause by its issued
+/// The judge's reply to `request`. Its first tool turn browses the tools
+/// selected for it and searches the raw mounted PDF's evidence view for
+/// [`CLAUSE`] together; its second reads the file the match names; then it
+/// cites the read unit at the matched passage's own source by its issued
 /// reference, quoting that unit's clause line exactly as the read showed it.
 /// It knows no marker: whatever it quotes came from the server's index.
 fn judge(request: &Request) -> ResponseTemplate {
     let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
     let results = tool_results(&body);
     match results.as_slice() {
-        [] => tool_call(
-            "fs.search",
-            &json!({"query": CLAUSE, "path": "/inputs/policy.pdf", "view": "evidence"}),
-        ),
-        [searched] => {
+        [] => tool_calls(&[
+            ("wyrd_search_tools", json!({})),
+            invoke(
+                "fs.search",
+                &json!({"query": CLAUSE, "path": "/inputs/policy.pdf", "view": "evidence"}),
+            ),
+        ]),
+        [_, searched] => {
             let path = searched["matches"][0]["path"]
                 .as_str()
                 .unwrap_or("/missing")
                 .to_owned();
             tool_call("fs.read", &json!({"path": path, "view": "evidence"}))
         }
-        [.., read] => {
+        [_, searched, read, ..] => {
+            let matched = &searched["matches"][0]["source"];
             let cited = read["units"]
                 .as_array()
                 .into_iter()
                 .flatten()
+                .filter(|unit| unit["source"] == *matched)
                 .find_map(|unit| {
                     let line = unit["text"]
                         .as_str()?
@@ -174,6 +198,7 @@ fn judge(request: &Request) -> ResponseTemplate {
             );
             completion(json!({"role": "assistant", "content": verdict.to_string()}))
         }
+        [_] => completion(json!({"role": "assistant", "content": "unexpected turn"})),
     }
 }
 
@@ -239,12 +264,20 @@ impl Desk {
             .with_gateway_provider_root_for_test(model.uri().parse().expect("model URL parses"))
     }
 
-    /// Start the server and the judge, deploy the model, and declare the
-    /// Service and the File Verifier.
+    /// Start the server and the [`judge`], deploy the model, and declare
+    /// the Service and the File Verifier.
     ///
     /// # Panics
     /// Panics when the server, deployment, bootstrap, or a declaration fails.
     async fn start() -> Self {
+        Self::start_with(judge).await
+    }
+
+    /// [`Self::start`] with `respond` answering every model request.
+    ///
+    /// # Panics
+    /// Panics when the server, deployment, bootstrap, or a declaration fails.
+    async fn start_with(respond: fn(&Request) -> ResponseTemplate) -> Self {
         let model = MockServer::start().await;
         let observed: Arc<Mutex<Option<Arc<CitationIndex>>>> = Arc::default();
         let turns: Arc<Mutex<Vec<IndexCounts>>> = Arc::default();
@@ -255,7 +288,7 @@ impl Desk {
                 if let Some(index) = seen.lock().expect("observed index").as_ref() {
                     log.lock().expect("turn log").push(index.counts());
                 }
-                judge(request)
+                respond(request)
             })
             .mount(&model)
             .await;
@@ -421,16 +454,17 @@ const fn counts(extracted: u64, storage_hit: u64, memory_hit: u64) -> IndexCount
         memory_hit,
         storage_hit,
         extracted,
+        waited: 0,
     }
 }
 
 /// The one requirement of `judged`, asserting it passed citing exactly one
-/// original Page of the `policy` slot with a quote holding `marker`; returns
-/// that citation.
+/// original Page 2 of `slot` with a quote holding `marker`; returns that
+/// citation.
 ///
 /// # Panics
 /// Panics when the requirement did not pass or cites otherwise.
-fn cited_page(judged: &Value, marker: &str) -> Value {
+fn cited_page(judged: &Value, slot: &str, marker: &str) -> Value {
     assert_eq!(judged["outcome"]["verdict"], "passed", "{judged}");
     let requirement = &judged["outcome"]["requirements"][0];
     assert_eq!(requirement["outcome"], "passed", "{judged}");
@@ -441,43 +475,91 @@ fn cited_page(judged: &Value, marker: &str) -> Value {
     let citations = requirement["citations"].as_array().expect("citations");
     assert_eq!(citations.len(), 1, "{requirement}");
     let citation = &citations[0];
-    assert_eq!(citation["slot"], "policy", "{citation}");
+    assert_eq!(citation["slot"], slot, "{citation}");
     assert_eq!(citation["locator"], json!({"page": 2}), "{citation}");
     let quote = citation["quote"].as_str().expect("an exact quote");
     assert!(quote.contains(marker), "{quote}");
     citation.clone()
 }
 
-/// Assert the judge in `requests` was declared and called only the two
-/// evidence tools, searched the raw mounted PDF's evidence view on its first
-/// tool turn, and never saw a prepared sidecar.
+/// The provider functions every hosted Agent request declares: tool
+/// discovery and invocation, never a tool of its own.
+const DECLARED: [&str; 3] = ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"];
+
+/// Assert the judge in `requests` was declared exactly the discovery
+/// functions and selected exactly `fs.read` and `fs.search`, never saw an
+/// extraction tool or prepared sidecar, and that in its latest verification
+/// the first tool turn's evidence search of `/inputs/policy.pdf` matched
+/// exactly one passage, at original Page 2 of `slot` holding `marker`,
+/// which its read then showed as the same unit; returns that passage's text.
 ///
 /// # Panics
-/// Panics when an extraction tool is declared or called, or the first turn
-/// is anything else.
-fn only_evidence_tools(requests: &[Value]) {
+/// Panics when another function or tool is declared or selected, an
+/// extraction tool or sidecar reaches the model, or the search matched
+/// anything else.
+fn evidence_turns(requests: &[Value], slot: &str, marker: &str) -> String {
     assert!(!requests.is_empty());
     for body in requests {
+        let declared: Vec<&str> = body["tools"]
+            .as_array()
+            .expect("declared tools")
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().expect("function name"))
+            .collect();
+        assert_eq!(declared, DECLARED, "{body}");
         let text = body.to_string();
         for absent in ["fs.extract", "extracted/", "policy.json"] {
             assert!(!text.contains(absent), "{absent} reached the model: {text}");
         }
-        assert!(
-            text.contains("fs.search") && text.contains("fs.read"),
-            "{text}"
-        );
     }
+    let last = requests.last().expect("a final request");
+    let [catalog, searched, read] = tool_results(last)
+        .try_into()
+        .unwrap_or_else(|results| panic!("one catalog, search, and read: {results:?}"));
+    let mut selected: Vec<&str> = catalog["tools"]
+        .as_array()
+        .expect("selected tools")
+        .iter()
+        .map(|tool| tool["tool"].as_str().expect("tool ID"))
+        .collect();
+    selected.sort_unstable();
+    assert_eq!(selected, ["fs.read", "fs.search"], "{catalog}");
+    let [matched] = searched["matches"].as_array().expect("matches").as_slice() else {
+        panic!("exactly one matching passage: {searched}");
+    };
+    assert_eq!(matched["path"], "/inputs/policy.pdf", "{matched}");
+    assert_eq!(
+        matched["source"],
+        json!({"slot": slot, "locator": {"page": 2}}),
+        "{matched}"
+    );
+    let text = matched["text"].as_str().expect("passage text").to_owned();
+    assert!(text.contains(marker) && text.contains(CLAUSE), "{text}");
+    let shown: Vec<&Value> = read["units"]
+        .as_array()
+        .expect("units")
+        .iter()
+        .filter(|unit| unit["source"] == matched["source"])
+        .collect();
+    assert!(
+        matches!(&shown[..], [unit] if unit["text"] == text.as_str()),
+        "the read shows the matched passage as one unit: {read}"
+    );
+    text
 }
 
 /// A raw uploaded policy PDF is cited from one server extraction across
 /// verifications, an already-uploaded Artifact holding the same bytes, and
 /// a server restart.
 ///
-/// Each verification's judge has exactly `fs.search` and `fs.read`: its
-/// first tool turn searches `/inputs/policy.pdf`'s evidence view, it reads
-/// the matched page, and cites it by issued reference with a quote holding
-/// a fresh marker no prompt or responder carries; the required-citation
-/// result names the original Page 2 and the marker. Snapshots taken as the
+/// Each verification's judge is declared only the discovery functions, and
+/// the tools selected for it are exactly `fs.read` and `fs.search`: its
+/// first tool turn searches `/inputs/policy.pdf`'s evidence view, whose one
+/// match is the original Page 2 passage holding a fresh marker no prompt or
+/// responder carries; it reads that page, and cites the unit at the match's
+/// source by issued reference, quoting the matched passage; the
+/// required-citation result names the slot, the original Page 2, and the
+/// marker, under the File's slot or the Artifact's issued one. Snapshots taken as the
 /// model is called separate the phases: the search builds the index once,
 /// the read is then a memory hit, and so is each of the final answer's two
 /// citation validations, the Agent's correction review and the engine's
@@ -502,7 +584,7 @@ async fn a_raw_policy_pdf_is_cited_from_one_extraction_across_runs_and_a_restart
     desk.upload(&policy).await;
 
     let first = desk.verify(&desk.file_verifier, file_inputs(&policy)).await;
-    let cited = cited_page(&first, &marker);
+    let cited = cited_page(&first, "policy", &marker);
     assert_eq!(
         desk.take_turns(),
         [counts(0, 0, 0), counts(1, 0, 0), counts(1, 0, 1)],
@@ -514,7 +596,12 @@ async fn a_raw_policy_pdf_is_cited_from_one_extraction_across_runs_and_a_restart
         "the review and the classification of the answer are memory hits"
     );
     let requests = desk.requests().await;
-    only_evidence_tools(&requests);
+    let passage = evidence_turns(&requests, "policy", &marker);
+    assert_eq!(
+        cited["quote"],
+        passage.as_str(),
+        "the citation quotes the match"
+    );
     let first_turn = &requests[0];
     assert!(
         !first_turn.to_string().contains(&marker),
@@ -522,7 +609,8 @@ async fn a_raw_policy_pdf_is_cited_from_one_extraction_across_runs_and_a_restart
     );
 
     let second = desk.verify(&desk.file_verifier, file_inputs(&policy)).await;
-    assert_eq!(cited_page(&second, &marker), cited);
+    assert_eq!(cited_page(&second, "policy", &marker), cited);
+    evidence_turns(&desk.requests().await, "policy", &marker);
     assert_eq!(desk.take_turns().len(), 3);
     assert_eq!(desk.index().counts(), counts(1, 0, 7));
 
@@ -548,26 +636,225 @@ async fn a_raw_policy_pdf_is_cited_from_one_extraction_across_runs_and_a_restart
             json!({"claim": {"kind": "json", "value": "a refund"}}),
         )
         .await;
-    assert_eq!(judged["outcome"]["verdict"], "passed", "{judged}");
+    // The Artifact file is evidence the check reached beyond its slots, so
+    // it is cited under the slot its issued references name.
+    let attached = cited_page(&judged, "attachment_0", &marker);
+    assert_eq!(attached["quote"], cited["quote"], "{attached}");
+    assert_eq!(
+        evidence_turns(&desk.requests().await, "attachment_0", &marker),
+        passage
+    );
     desk.take_turns();
     assert_eq!(
         desk.index().counts(),
         counts(1, 0, 11),
         "equal bytes acquired as an Artifact reuse the File's entry"
     );
-    only_evidence_tools(&desk.requests().await);
 
     let desk = desk.restart().await;
     assert_eq!(desk.index().counts(), IndexCounts::default());
     let restarted = desk.verify(&desk.file_verifier, file_inputs(&policy)).await;
-    assert_eq!(cited_page(&restarted, &marker), cited);
+    assert_eq!(cited_page(&restarted, "policy", &marker), cited);
     assert_eq!(
         desk.take_turns(),
         [counts(0, 0, 0), counts(0, 1, 0), counts(0, 1, 1)],
         "the new process reads the index from storage once, then from memory"
     );
     assert_eq!(desk.index().counts(), counts(0, 1, 3));
-    only_evidence_tools(&desk.requests().await);
+    evidence_turns(&desk.requests().await, "policy", &marker);
+}
+
+/// The text of a protected field beside the selected value of a JSON input.
+const PROTECTED: &str = "PROTECTED-SIBLING-c41e7";
+
+/// The selected value's clause, the passage the record judge cites.
+const PUBLIC_CLAUSE: &str = "Refund clause: refunds within 30 days";
+
+/// Whether `body` carries the server's citation correction turn.
+fn corrected(body: &Value) -> bool {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.starts_with("Some citations"))
+        })
+}
+
+/// The record judge's reply to `request`. Its first tool turn searches the
+/// mounted selection's evidence view for [`PROTECTED`] and reads the mounted
+/// file's plain lines; its second reads the evidence view; it then cites
+/// the [`PUBLIC_CLAUSE`] unit by its issued reference, and once more with
+/// [`PROTECTED`] as the quote, dropping that one when corrected.
+fn record_judge(request: &Request) -> ResponseTemplate {
+    let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+    let results = tool_results(&body);
+    match results.as_slice() {
+        [] => tool_calls(&[
+            invoke(
+                "fs.search",
+                &json!({"query": PROTECTED, "path": "/inputs/record.json", "view": "evidence"}),
+            ),
+            invoke("fs.read", &json!({"path": "/inputs/record.json"})),
+        ]),
+        [_, _] => tool_call(
+            "fs.read",
+            &json!({"path": "/inputs/record.json", "view": "evidence"}),
+        ),
+        [_, _, read, ..] => {
+            let reference = read["units"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|unit| unit["text"] == PUBLIC_CLAUSE)
+                .map_or(Value::Null, |unit| unit["reference"].clone());
+            let mut citations = vec![json!({"reference": reference, "quote": PUBLIC_CLAUSE})];
+            if !corrected(&body) {
+                citations.push(json!({"reference": reference, "quote": PROTECTED}));
+            }
+            let verdict = json!({"outcome": "passed", "reason": "the clause permits it", "citations": citations});
+            completion(json!({"role": "assistant", "content": verdict.to_string()}))
+        }
+        [_] => completion(json!({"role": "assistant", "content": "unexpected turn"})),
+    }
+}
+
+/// A workspace mounting one selected value of a JSON input confines its
+/// Agent to that value through evidence access and citation validation.
+///
+/// The `record` input holds a `public` object beside a protected `secret`
+/// field; the Verifier mounts only `inputs.record.public` at
+/// `/inputs/record.json`, staged by the engine's own selection. The judge's
+/// evidence search for the protected text matches nothing, the mounted
+/// file's plain lines and its evidence view show only the selected value,
+/// every unit cites the `record` slot under `/public`, and no tool result
+/// carries the protected text. Citing the shown clause unit with the
+/// protected text as its quote is refused in the correction turn, which
+/// repeats no quote; the accepted answer cites the clause at its original
+/// `/public/clause` pointer.
+///
+/// # Panics
+/// Panics when the protected field reaches a tool result or the correction,
+/// a unit cites outside the selection, or the citations differ.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_selected_json_mount_confines_evidence_and_citations_to_the_selection() {
+    let desk = Desk::start_with(record_judge).await;
+    let verifier = desk
+        .server
+        .verification_fixture()
+        .await
+        .expect("verification fixture provisions")
+        .verifier(
+            "ci-selected-record",
+            &json!({
+                "inputs": {"record": {"type": "json"}, "claim": {"type": "json"}},
+                "requirements": [{
+                    "id": "record-permits",
+                    "statement": "The record permits the claim.",
+                    "check": {
+                        "kind": "agent",
+                        "agent": judge_agent(),
+                        "inputs": {"claim": "inputs.claim"},
+                        "workspace": {"/inputs/record.json": "inputs.record.public"},
+                        "citations_required": true,
+                    },
+                }],
+            }),
+        )
+        .await
+        .expect("the selected-record Verifier registers");
+    let judged = desk
+        .verify(
+            &verifier,
+            json!({
+                "record": {"kind": "json", "value": {
+                    "public": {"clause": PUBLIC_CLAUSE, "window_days": 30},
+                    "secret": PROTECTED,
+                }},
+                "claim": {"kind": "json", "value": "a refund"},
+            }),
+        )
+        .await;
+    assert_eq!(judged["outcome"]["verdict"], "passed", "{judged}");
+    let requirement = &judged["outcome"]["requirements"][0];
+    assert_eq!(
+        requirement["citations"],
+        json!([{"slot": "record", "locator": {"json_pointer": "/public/clause"}, "quote": PUBLIC_CLAUSE}]),
+        "{requirement}"
+    );
+    assert!(
+        requirement.get("rejected_citations").is_none(),
+        "{requirement}"
+    );
+
+    let requests = desk.requests().await;
+    for body in &requests {
+        for result in tool_results(body) {
+            assert!(
+                !result.to_string().contains(PROTECTED) && !result.to_string().contains("secret"),
+                "a tool result reveals the protected sibling: {result}"
+            );
+        }
+    }
+    let last = requests.last().expect("a final request");
+    let [searched, plain, evidence] = tool_results(last)
+        .try_into()
+        .unwrap_or_else(|results| panic!("one search and two reads: {results:?}"));
+    assert_eq!(searched["matches"], json!([]), "{searched}");
+    let plain: String = plain["units"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .map(|line| line["text"].as_str().expect("line text"))
+        .collect();
+    assert_eq!(
+        serde_json::from_str::<Value>(&plain).expect("the mounted file is JSON"),
+        json!({"clause": PUBLIC_CLAUSE, "window_days": 30}),
+        "the mounted file holds exactly the selected value"
+    );
+    let shown: BTreeMap<&str, &str> = evidence["units"]
+        .as_array()
+        .expect("units")
+        .iter()
+        .map(|unit| {
+            assert_eq!(unit["source"]["slot"], "record", "{unit}");
+            (
+                unit["source"]["locator"]["json_pointer"]
+                    .as_str()
+                    .expect("pointer"),
+                unit["text"].as_str().expect("text"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        BTreeMap::from([
+            ("/public/clause", PUBLIC_CLAUSE),
+            ("/public/window_days", "30")
+        ])
+    );
+    let corrections: Vec<&str> = last["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .filter(|content| content.starts_with("Some citations"))
+        .collect();
+    let [correction] = corrections.as_slice() else {
+        panic!("one correction turn: {corrections:?}");
+    };
+    assert!(
+        correction.contains("citations[1]") && !correction.contains("citations[0]"),
+        "{correction}"
+    );
+    assert!(
+        correction.contains("is not at the cited location") && !correction.contains(PROTECTED),
+        "{correction}"
+    );
 }
 
 /// Register Artifact `ci-policy` 1.0.0 holding `policy` as `policy.pdf`
@@ -600,7 +887,9 @@ async fn register_artifact(desk: &Desk, policy: &[u8]) -> Value {
 }
 
 /// An in-process server over local storage rooted where the test can see
-/// it, and an editor uploading Files through the public routes.
+/// it, whose data plane runs through a probe that records every put and
+/// fails or holds an armed one, and an editor uploading Files through the
+/// public routes.
 struct Files {
     /// The server; dropping it stops the server.
     server: WyrdTestServer,
@@ -608,18 +897,37 @@ struct Files {
     jwt: String,
     /// The storage root, kept alive for the server.
     root: tempfile::TempDir,
+    /// The server storage's data plane.
+    probe: Arc<ObjectReadProbe>,
 }
 
 impl Files {
-    /// Start the server over fresh local storage.
+    /// Start the server over fresh local storage behind the probe.
     ///
     /// # Panics
     /// Panics when storage, the server, or bootstrap fails.
     async fn start() -> Self {
         let root = tempfile::tempdir().expect("storage root");
-        let signer = LocalSigner::new(root.path().to_path_buf()).expect("local signer");
+        let settings = StorageSettings {
+            backend: BackendConfig::Local {
+                root: root.path().to_path_buf(),
+            },
+            require_encryption: false,
+            presign_ttl: Duration::from_mins(10),
+            part_size_bytes: 16 * 1024 * 1024,
+            multipart_threshold_bytes: 64 * 1024 * 1024,
+        };
+        let local = wyrd_storage::factory::build_signer(&settings.backend)
+            .await
+            .expect("local signer")
+            .objects()
+            .expect("local store");
+        let probe = ObjectReadProbe::new(local);
+        let storage = StorageHandle::from_settings_with_store(settings, Arc::clone(&probe) as _)
+            .await
+            .expect("probed storage");
         let server = WyrdTestServer::builder()
-            .with_storage_handle(Arc::new(StorageHandle::new(signer)))
+            .with_storage_handle(storage)
             .start_in_process()
             .await
             .expect("test server starts");
@@ -630,7 +938,12 @@ impl Files {
         else {
             panic!("user bootstrap returned a non-user principal");
         };
-        Self { server, jwt, root }
+        Self {
+            server,
+            jwt,
+            root,
+            probe,
+        }
     }
 
     /// Upload `bytes` as a File and return its declaration as `format`.
@@ -684,13 +997,15 @@ impl Files {
             .expect("storage lists")
     }
 
-    /// The local directory holding `tenant`'s index objects.
-    fn index_dir(&self, tenant: DataTenantId) -> std::path::PathBuf {
-        self.root
-            .path()
-            .join(tenant.to_string())
-            .join("citation-index")
+    /// The index writes attempted under `tenant`, failed ones included.
+    fn index_puts(&self, tenant: DataTenantId) -> usize {
+        self.probe.puts_under(&index_prefix(tenant))
     }
+}
+
+/// The storage prefix of `tenant`'s index objects.
+fn index_prefix(tenant: DataTenantId) -> String {
+    format!("{tenant}/citation-index/")
 }
 
 /// The File declaration of `bytes` read as `format`.
@@ -734,10 +1049,23 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 /// The sum of every `wyrd_storage_operations_total` sample for `operation`
 /// in `rendered`.
 fn operations(rendered: &str, operation: &str) -> u64 {
-    let label = format!("operation=\"{operation}\"");
+    samples(
+        rendered,
+        "wyrd_storage_operations_total",
+        &format!("operation=\"{operation}\""),
+    )
+}
+
+/// The sum of every sample of counter `name` whose labels hold `label` in
+/// `rendered`.
+fn samples(rendered: &str, name: &str, label: &str) -> u64 {
     rendered
         .lines()
-        .filter(|line| line.starts_with("wyrd_storage_operations_total{") && line.contains(&label))
+        .filter(|line| {
+            line.strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('{') || rest.starts_with(' '))
+                && line.contains(label)
+        })
         .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
         .sum()
 }
@@ -760,6 +1088,8 @@ struct Cost {
     indexing_statements: usize,
     /// Bifrost read decisions the access made.
     bifrost_reads: i64,
+    /// Public HTTP requests the server served during the access.
+    http: u64,
 }
 
 /// The cost of `access`, measured by the process statement `capture`,
@@ -804,6 +1134,8 @@ async fn measured<T>(
             .filter(|(span, _)| span.starts_with("verification.citation_index"))
             .count(),
         bifrost_reads,
+        http: samples(&after.1, "wyrd_http_requests_total", "")
+            - samples(&before.1, "wyrd_http_requests_total", ""),
     };
     (value, cost)
 }
@@ -811,13 +1143,18 @@ async fn measured<T>(
 /// Index work is per document, never per unit, match, or citation, and
 /// adds no SQL, Bifrost, or public HTTP work to source acquisition.
 ///
-/// A text File of 1 line and one of 50, each cited on every line with its
-/// exact quote, cost the same: a cold validation makes one lookup that
-/// extracts, one index GET beyond the source read, and one PUT; a later
-/// reader's validation is one memory hit with only the source read; no
-/// statement runs inside an index lookup and the SQL and Bifrost reads of
-/// both sizes are equal. A workspace evidence search over all 50 lines is
-/// one memory hit with no storage or SQL work at all.
+/// For a text File of 1 line and one of 50, each cited on every line with
+/// its exact quote, source acquisition is measured on its own first, as a
+/// reader's plain verified read of the File, and is equal at both sizes.
+/// Each validation then costs exactly that plus the index: a cold one makes
+/// one lookup that extracts, exactly one index GET (the memory miss) and
+/// one index PUT (the cold build); a later reader's is one memory hit with
+/// no index storage work at all. No statement runs inside an index lookup,
+/// and no validation adds a statement, a Bifrost read, or a public HTTP
+/// request beyond its source read. A workspace evidence search over all 50
+/// lines is one memory hit with no storage, SQL, Bifrost, or HTTP work.
+/// Even with index retention disabled, 50 aliases need one source GET per
+/// execution and one index GET per validation.
 ///
 /// # Panics
 /// Panics when a cost grows with the units or citations, or indexing runs
@@ -831,16 +1168,15 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
     let files = Files::start().await;
     let tenant = files.server.data_tenant_id();
     let index = Arc::new(CitationIndex::new(ByteLedger::new(u64::MAX), u64::MAX));
-    let mut costs = Vec::new();
+    let mut sources = Vec::new();
+    let mut large = None;
     for size in [1_u32, 50] {
         let lines: Vec<String> = (1..=size)
             .map(|line| format!("rule {line} of {size}"))
             .collect();
         let bytes = lines.join("\n").into_bytes();
-        let slots = Arc::new(BTreeMap::from([(
-            slot("policy"),
-            files.put(&bytes, MediaFormat::Text).await,
-        )]));
+        let declaration = files.put(&bytes, MediaFormat::Text).await;
+        let slots = Arc::new(BTreeMap::from([(slot("policy"), declaration.clone())]));
         let citations: Vec<Citation> = (1..=size)
             .zip(&lines)
             .map(|(line, text)| {
@@ -855,6 +1191,22 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
             })
             .collect();
         let cited: Vec<&Citation> = citations.iter().collect();
+
+        let reader = files
+            .reader(tenant, HostedLimits::default(), &index, &slots)
+            .await;
+        let (read, source) = Box::pin(measured(
+            &files,
+            capture,
+            &metrics,
+            &index,
+            reader.read(&declaration),
+        ))
+        .await;
+        assert_eq!(read.expect("the File reads").0.bytes, bytes);
+        assert_eq!(source.counts, IndexCounts::default(), "{size}: no lookup");
+        assert_eq!(source.http, 0, "{size}: the read is in process");
+
         let mut phases = Vec::new();
         for _ in ["cold", "warm"] {
             let evidence = files
@@ -870,43 +1222,57 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
             phases.push(cost);
         }
         let [cold, warm] = <[Cost; 2]>::try_from(phases).expect("two phases");
-        assert_eq!(cold.counts, counts(1, 0, 0), "{size}: one cold lookup");
-        assert_eq!(warm.counts, counts(0, 0, 1), "{size}: one warm lookup");
+        let beyond = |counts, gets, puts| Cost {
+            counts,
+            gets: source.gets + gets,
+            puts: source.puts + puts,
+            statements: source.statements,
+            indexing_statements: 0,
+            bifrost_reads: source.bifrost_reads,
+            http: 0,
+        };
         assert_eq!(
-            (cold.gets - warm.gets, cold.puts, warm.puts),
-            (1, 1, 0),
-            "{size}: one index GET on the miss and one PUT on the cold build"
+            cold,
+            beyond(counts(1, 0, 0), 1, 1),
+            "{size}: one extracting lookup, one index GET and one index PUT beyond the source read"
         );
         assert_eq!(
-            (cold.indexing_statements, warm.indexing_statements),
-            (0, 0),
-            "{size}: indexing runs no SQL"
+            warm,
+            beyond(counts(0, 0, 1), 0, 0),
+            "{size}: one memory hit and no index work beyond the source read"
         );
-        assert_eq!(cold.statements, warm.statements, "{size}");
-        assert_eq!(cold.bifrost_reads, warm.bifrost_reads, "{size}");
-        costs.push((cold, warm, slots));
+        sources.push(source);
+        large = Some(slots);
     }
-    let (large_cold, large_warm, large) = costs.pop().expect("50 units");
-    let (small_cold, small_warm, _) = costs.pop().expect("1 unit");
-    assert_eq!(small_cold, large_cold, "cold work does not grow with units");
-    assert_eq!(small_warm, large_warm, "warm work does not grow with units");
+    let [small_source, large_source] = <[Cost; 2]>::try_from(sources).expect("two sizes");
+    assert_eq!(
+        small_source, large_source,
+        "source work does not grow with units"
+    );
+    let large = large.expect("50 units");
 
     let evidence = files
         .reader(tenant, HostedLimits::default(), &index, &large)
         .await;
-    let workspace = workspaces(HostedLimits::default())
-        .open(
-            &BTreeMap::from([(
-                "/inputs/policy.txt".to_owned(),
-                CallInput {
-                    value: CallValue::Evidence(large[&slot("policy")].clone()),
-                    sources: BTreeSet::from([slot("policy")]),
-                },
-            )]),
-            &evidence,
-        )
-        .await
-        .expect("the workspace opens");
+    let mounts = BTreeMap::from([(
+        "/inputs/policy.txt".to_owned(),
+        CallInput {
+            value: CallValue::Evidence(large[&slot("policy")].clone()),
+            sources: BTreeSet::from([slot("policy")]),
+        },
+    )]);
+    let pool = workspaces(HostedLimits::default());
+    let ((first, second), staging) = Box::pin(measured(&files, capture, &metrics, &index, async {
+        tokio::join!(pool.open(&mounts, &evidence), pool.open(&mounts, &evidence))
+    }))
+    .await;
+    let workspace = first.expect("the workspace opens");
+    drop(second.expect("the concurrent workspace opens"));
+    assert_eq!(
+        staging.gets, 1,
+        "concurrent mounts share the source download"
+    );
+    assert_eq!(staging.counts, IndexCounts::default(), "mounts are lazy");
     let (found, cost) = measured(
         &files,
         capture,
@@ -939,18 +1305,244 @@ async fn index_work_is_per_document_at_one_and_fifty_citations() {
             statements: 0,
             indexing_statements: 0,
             bifrost_reads: 0,
+            http: 0,
         },
         "a search over every unit is one memory hit"
     );
+
+    let quote = cite(
+        "policy",
+        Some(Locator::Lines { start: 1, end: 1 }),
+        Some("rule 1 of 50"),
+    );
+    let (classified, validation) = measured(
+        &files,
+        capture,
+        &metrics,
+        &index,
+        evidence.validate(&[&quote]),
+    )
+    .await;
+    assert_eq!(
+        classified.expect("validated after workspace closed"),
+        [None]
+    );
+    assert_eq!(
+        validation, cost,
+        "validation reuses the staged source and index"
+    );
+
+    Box::pin(alias_costs(&files, capture, &metrics)).await;
 }
 
-/// Index infrastructure failures stay infrastructure: a storage write or
-/// read that fails now is retryable and a starved process memory ledger is
-/// busy, at the validator and the evidence view alike, never a rejected
-/// citation; nothing partial is published, and the same access succeeds
-/// once storage or memory recovers. An output over the retention budget is
-/// still served, from storage, and a lowered page limit still refuses a
-/// document whose roomier extraction is already stored.
+/// Measure cold and reloaded validation of one and fifty aliases of a
+/// single File. Each slot must pass its own source checks before sharing
+/// index work, even when the process cannot retain the output.
+///
+/// # Panics
+/// Panics if work grows beyond one source read per execution and one index
+/// lookup, or if sharing widens access or mixes extractor profiles.
+async fn alias_costs(
+    files: &Files,
+    capture: &StatementCapture,
+    metrics: &metrics_exporter_prometheus::PrometheusHandle,
+) {
+    let tenant = files.server.data_tenant_id();
+    let index = Arc::new(CitationIndex::new(ByteLedger::new(u64::MAX), 0));
+    for size in [1_u32, 50] {
+        let bytes = json!({"days": size}).to_string();
+        let declaration = files.put(bytes.as_bytes(), MediaFormat::Json).await;
+        let days = size.to_string();
+        let pointer = || Some(Locator::JsonPointer("/days".to_owned()));
+        let citations: Vec<_> = (0..size)
+            .map(|i| cite(&format!("policy_{i}"), pointer(), Some(&days)))
+            .collect();
+        let mut slots: BTreeMap<_, _> = citations
+            .iter()
+            .map(|citation| (citation.slot.clone(), declaration.clone()))
+            .collect();
+        slots.insert(slot("text"), file(bytes.as_bytes(), MediaFormat::Text));
+        slots.insert(slot("pdf"), file(bytes.as_bytes(), MediaFormat::Pdf));
+        let slots = Arc::new(slots);
+        let evidence = files
+            .reader(tenant, HostedLimits::default(), &index, &slots)
+            .await;
+        let cited: Vec<_> = citations.iter().collect();
+        for (expected, gets, puts) in [(counts(1, 0, 0), 2, 1), (counts(0, 1, 0), 1, 0)] {
+            let (reasons, cost) =
+                measured(files, capture, metrics, &index, evidence.validate(&cited)).await;
+            assert_eq!(reasons.expect("classified"), vec![None; cited.len()]);
+            assert_eq!(
+                cost,
+                Cost {
+                    counts: expected,
+                    gets,
+                    puts,
+                    statements: 0,
+                    indexing_statements: 0,
+                    bifrost_reads: 0,
+                    http: 0,
+                },
+                "{size} aliases share one verified source across validations"
+            );
+        }
+
+        // The same bytes are also valid text, but text has no JSON
+        // pointers. A bogus PDF declaration fails the source check, and
+        // a precise citation of an unpinned slot gains no access.
+        let mixed = [
+            cited[0],
+            &cite("text", pointer(), Some(&days)),
+            &cite(
+                "text",
+                Some(Locator::Lines { start: 1, end: 1 }),
+                Some(&bytes),
+            ),
+            &cite("pdf", pointer(), Some(&days)),
+            &cite("unpinned", pointer(), Some(&days)),
+        ];
+        let (reasons, cost) =
+            measured(files, capture, metrics, &index, evidence.validate(&mixed)).await;
+        let reasons = reasons.expect("classified by each slot's own format");
+        assert!(
+            matches!(&reasons[..], [None, Some(text), None, Some(pdf), Some(unpinned)]
+                if text.contains("slot text has no location")
+                    && pdf.contains("slot pdf has no location")
+                    && unpinned.contains("slot unpinned is not pinned")),
+            "{reasons:?}"
+        );
+        assert_eq!(
+            cost,
+            Cost {
+                counts: counts(1, 1, 0),
+                gets: 2,
+                puts: 1,
+                statements: 0,
+                indexing_statements: 0,
+                bifrost_reads: 0,
+                http: 0,
+            },
+            "only JSON and text read their indexes, neither downloads the source again"
+        );
+    }
+}
+
+/// The canonical tree fits even under pressure, but the original JSON
+/// pointer to each leaf includes the same long ancestor. Both a memory hit
+/// and a stored reload must admit this additional working set. Refusal is
+/// Busy, releases temporary charges and leaves the citation valid on retry.
+///
+/// # Panics
+/// Panics when projection escapes the ledger, rejects the quote, leaks
+/// memory, or rebuilds an already published document.
+#[tokio::test(flavor = "multi_thread")]
+async fn expanded_json_locations_are_busy_until_process_memory_recovers() {
+    let files = Files::start().await;
+    let tenant = files.server.data_tenant_id();
+    let key = "k".repeat(1024);
+    let bytes = json!({(key.clone()): vec![7; 512]}).to_string();
+    let slots = Arc::new(BTreeMap::from([(
+        slot("record"),
+        files.put(bytes.as_bytes(), MediaFormat::Json).await,
+    )]));
+    let quoted = cite(
+        "record",
+        Some(Locator::JsonPointer(format!("/{key}/511"))),
+        Some("7"),
+    );
+    let memory = ByteLedger::new(2 << 20);
+    for retain in [true, false] {
+        let index = Arc::new(CitationIndex::new(
+            memory.clone(),
+            if retain { memory.limit() } else { 0 },
+        ));
+        let evidence = TenantEvidence::new(
+            files.server.state().clone(),
+            user(tenant, []),
+            HostedLimits::default(),
+            memory.clone(),
+            Arc::clone(&index),
+        );
+        evidence
+            .admit(&BTreeMap::new(), &slots)
+            .await
+            .expect("admitted");
+        if retain {
+            assert_eq!(evidence.validate(&[&quoted]).await.expect("built"), [None]);
+            assert_eq!(index.counts(), counts(1, 0, 0));
+        }
+        let retained = memory.used();
+        assert_eq!(retained > 0, retain);
+        // The pointers alone require over 512 KiB. Leave 128 KiB, enough
+        // for the File, the stored body and its 512-element JSON array.
+        let pressure = memory
+            .try_charge(memory.available() - (128 << 10))
+            .expect("pressure");
+        let source = bytes.len() as u64;
+        let newly_cached = if retain { 0 } else { source };
+        let before = memory.used();
+        let busy = evidence.validate(&[&quoted]).await;
+        assert!(matches!(busy, Err(BlockError::Busy { .. })), "{busy:?}");
+        assert_eq!(
+            index.counts(),
+            if retain {
+                counts(1, 0, 1)
+            } else {
+                counts(0, 1, 0)
+            }
+        );
+        assert_eq!(
+            memory.used(),
+            before + newly_cached,
+            "only verified bytes survive a busy projection"
+        );
+        drop(pressure);
+        assert_eq!(evidence.validate(&[&quoted]).await.expect("retry"), [None]);
+        assert_eq!(
+            index.counts(),
+            if retain {
+                counts(1, 0, 2)
+            } else {
+                counts(0, 2, 0)
+            }
+        );
+        assert_eq!(
+            memory.used(),
+            retained + newly_cached,
+            "retry shares the source"
+        );
+        drop(evidence);
+        assert_eq!(
+            memory.used(),
+            retained + newly_cached - source,
+            "execution releases the source and leaves only the index"
+        );
+    }
+    assert_eq!(
+        memory.used(),
+        0,
+        "the last reader and index released everything"
+    );
+    assert_eq!(files.index_puts(tenant), 1);
+}
+
+/// Whether `viewed` is the busy host stop a starved evidence view returns.
+fn is_busy(viewed: &Result<(), skald_tool::ToolError>) -> bool {
+    matches!(
+        viewed,
+        Err(skald_tool::ToolError::Invocation { cause: Some(cause), .. })
+            if matches!(cause.downcast_ref::<BlockError>(), Some(BlockError::Busy { .. }))
+    )
+}
+
+/// Index infrastructure failures stay infrastructure: an index write that
+/// fails after a genuine miss or a read that fails now is retryable and
+/// memory held elsewhere is busy, at the validator and the evidence view
+/// alike, never a rejected citation; nothing partial is published, and the
+/// same reader and index succeed once storage recovers or the memory
+/// pressure is released. An output over the retention budget is still
+/// served, from storage, and a lowered page limit still refuses a document
+/// whose roomier extraction is already stored.
 ///
 /// # Panics
 /// Panics when a failure is classified as a citation rejection, leaves an
@@ -970,10 +1562,8 @@ async fn index_failures_are_retryable_and_never_reject_a_citation() {
     let quoted = cite("policy", Some(Locator::Page(2)), Some(&marker));
     let index = Arc::new(CitationIndex::new(ByteLedger::new(u64::MAX), u64::MAX));
 
-    // A file where the index directory belongs fails the write.
-    let blocked = files.index_dir(tenant);
-    std::fs::create_dir_all(blocked.parent().expect("tenant dir")).expect("tenant dir");
-    std::fs::write(&blocked, b"x").expect("blocking file");
+    // The miss reaches its index write, which the backend refuses.
+    files.probe.arm_put(&index_prefix(tenant), PutFault::Fail);
     let evidence = files
         .reader(tenant, HostedLimits::default(), &index, &slots)
         .await;
@@ -982,11 +1572,13 @@ async fn index_failures_are_retryable_and_never_reject_a_citation() {
         matches!(failed, Err(BlockError::Retryable { .. })),
         "{failed:?}"
     );
+    assert_eq!(files.index_puts(tenant), 1, "the failed write ran");
     assert_eq!(index.counts(), IndexCounts::default());
-    std::fs::remove_file(&blocked).expect("storage recovers");
+    assert_eq!(files.index_objects(tenant).await, Vec::<String>::new());
     assert_eq!(
         evidence.validate(&[&quoted]).await.expect("classified"),
-        [None]
+        [None],
+        "the same reader recovers"
     );
     assert_eq!(index.counts(), counts(1, 0, 0));
     let stored = files.index_objects(tenant).await;
@@ -1008,26 +1600,49 @@ async fn index_failures_are_retryable_and_never_reject_a_citation() {
     );
     assert_eq!(restarted.counts(), IndexCounts::default());
 
-    // Process memory too small for the index is busy at both consumers.
-    let starved = Arc::new(CitationIndex::new(ByteLedger::new(1), u64::MAX));
+    // Process memory held elsewhere leaves no room for the index: both
+    // consumers are busy, until the pressure is released.
+    let memory = ByteLedger::new(u64::MAX);
+    let pressured = Arc::new(CitationIndex::new(memory.clone(), u64::MAX));
+    let pressure = memory.try_charge(u64::MAX).expect("all process memory");
     let evidence = files
-        .reader(tenant, HostedLimits::default(), &starved, &slots)
+        .reader(tenant, HostedLimits::default(), &pressured, &slots)
         .await;
     let busy = evidence.validate(&[&quoted]).await;
     assert!(matches!(busy, Err(BlockError::Busy { .. })), "{busy:?}");
-    let workspace = workspaces(HostedLimits::default())
-        .open(&mounted_policy(&slots), &evidence)
-        .await
-        .expect("the workspace opens");
-    let viewed = blocking(move || {
-        workspace
-            .read_evidence("/inputs/policy.pdf", 0, &EvidenceReferences::new())
-            .map(|_| ())
-    })
-    .await;
-    assert!(viewed.is_err(), "a starved evidence view is a host stop");
-    assert_eq!(starved.counts(), IndexCounts::default());
+    let workspace = Arc::new(
+        workspaces(HostedLimits::default())
+            .open(&mounted_policy(&slots), &evidence)
+            .await
+            .expect("the workspace opens"),
+    );
+    let view = |workspace: Arc<Workspace>| {
+        blocking(move || {
+            workspace
+                .read_evidence("/inputs/policy.pdf", 0, &EvidenceReferences::new())
+                .map(|_| ())
+        })
+    };
+    let viewed = view(Arc::clone(&workspace)).await;
+    assert!(
+        is_busy(&viewed),
+        "a starved evidence view is busy: {viewed:?}"
+    );
+    assert_eq!(pressured.counts(), IndexCounts::default());
     assert_eq!(files.index_objects(tenant).await, stored, "nothing new");
+    drop(pressure);
+    assert_eq!(
+        evidence.validate(&[&quoted]).await.expect("classified"),
+        [None],
+        "the same reader recovers once memory is free"
+    );
+    view(workspace).await.expect("the same view recovers");
+    assert_eq!(pressured.counts(), counts(0, 1, 1));
+    assert_eq!(
+        files.index_puts(tenant),
+        2,
+        "the failed and the recovered write only; memory recovery writes nothing"
+    );
 
     // Retaining nothing, the recovered process serves the output from
     // storage on every access.
@@ -1082,7 +1697,7 @@ fn mounted_policy(slots: &BTreeMap<SlotName, InputDeclaration>) -> BTreeMap<Stri
 /// digest it claimed since a GCS or Azure completion checks only the
 /// object's size, is refused by the evidence reader's own digest check
 /// before any lookup, so neither the claimed nor the actual digest gets an
-/// entry. An honest File's one object is named by the digest of its bytes.
+/// entry. Restoring the original lets the same reader retry and index it.
 /// A caller of another tenant declaring the same digest reads nothing and
 /// gains nothing from the cached entry.
 ///
@@ -1097,14 +1712,15 @@ async fn only_verified_tenant_bytes_reach_the_index() {
 
     let claimed = b"refunds within 30 days";
     let stored = upload_file(&files.server, &files.jwt, claimed).await;
+    let object = wyrd_storage::tenant_path::validate_evidence(&stored, tenant)
+        .expect("the recorded File location validates");
     let substituted = b"refunds within 90 days";
     files
         .server
         .state()
         .storage
         .put_object(
-            &wyrd_storage::tenant_path::validate_evidence(&stored, tenant)
-                .expect("the recorded File location validates"),
+            &object,
             substituted.to_vec(),
             wyrd_spec::storage::ObjectDetail::default(),
         )
@@ -1114,40 +1730,53 @@ async fn only_verified_tenant_bytes_reach_the_index() {
         slot("policy"),
         file(claimed, MediaFormat::Text),
     )]));
-    let reasons = files
+    let reader = files
         .reader(tenant, HostedLimits::default(), &index, &slots)
-        .await
+        .await;
+    let reasons = reader
         .validate(&[&cite(
             "policy",
             Some(Locator::Lines { start: 1, end: 1 }),
             Some("90 days"),
         )])
-        .await;
-    assert!(
-        !matches!(&reasons, Ok(reasons) if reasons == &[None]),
-        "the substituted bytes are never cited: {reasons:?}"
+        .await
+        .expect("an integrity refusal is classified, never an infrastructure failure");
+    assert_eq!(
+        reasons,
+        [Some(
+            "slot policy has no location {\"lines\":{\"start\":1,\"end\":1}}".to_owned()
+        )],
+        "the substituted bytes are refused, so they have no location to cite"
     );
     assert_eq!(index.counts(), IndexCounts::default(), "no lookup ran");
     assert_eq!(files.index_objects(tenant).await, Vec::<String>::new());
 
-    let honest = b"refunds within 14 days";
-    let slots = Arc::new(BTreeMap::from([(
-        slot("policy"),
-        files.put(honest, MediaFormat::Text).await,
-    )]));
-    let reasons = files
-        .reader(tenant, HostedLimits::default(), &index, &slots)
+    files
+        .server
+        .state()
+        .storage
+        .put_object(
+            &object,
+            claimed.to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
+        .expect("restore the uploaded bytes");
+    let reasons = reader
         .validate(&[&cite(
             "policy",
             Some(Locator::Lines { start: 1, end: 1 }),
-            Some("14 days"),
+            Some("30 days"),
         )])
         .await
         .expect("classified");
-    assert_eq!(reasons, [None]);
+    assert_eq!(
+        reasons,
+        [None],
+        "the failed download left the source retryable"
+    );
     let objects = files.index_objects(tenant).await;
-    let digest = Sha256Hex::digest(honest).to_string();
+    let digest = Sha256Hex::digest(claimed).to_string();
     assert!(
         matches!(&objects[..], [only] if only.ends_with(&format!("/{digest}.json"))),
         "{objects:?}"
@@ -1167,19 +1796,22 @@ async fn only_verified_tenant_bytes_reach_the_index() {
     );
     let admitted = foreign.admit(&BTreeMap::new(), &slots).await;
     assert!(
-        admitted.is_err(),
-        "another tenant cannot pin this tenant's File by its digest"
+        matches!(admitted, Err(EngineError::EvidenceUnavailable(_))),
+        "another tenant cannot pin this tenant's File by its digest: {admitted:?}"
     );
     let cited = foreign
         .validate(&[&cite(
             "policy",
             Some(Locator::Lines { start: 1, end: 1 }),
-            Some("14 days"),
+            Some("30 days"),
         )])
         .await;
-    assert!(
-        !matches!(&cited, Ok(reasons) if reasons == &[None]),
-        "another tenant cites nothing through the cached entry: {cited:?}"
+    assert_eq!(
+        cited.expect("classified"),
+        [Some(
+            "slot policy is not pinned evidence of this execution".to_owned()
+        )],
+        "another tenant cites nothing through the cached entry"
     );
     assert_eq!(
         index.counts(),
@@ -1189,18 +1821,23 @@ async fn only_verified_tenant_bytes_reach_the_index() {
     assert_eq!(files.index_objects(other).await, Vec::<String>::new());
 }
 
-/// Simultaneous first uses of one document by its workspace evidence view
-/// and the citation validator build it once, agree on its canonical units,
-/// and leave no process memory charged once both are done.
+/// A validator miss arriving while the workspace evidence view's first use
+/// of the same document is mid-build waits for that build instead of
+/// building again; both agree on its canonical units, and no process
+/// memory stays charged once both are done.
 ///
-/// Both start together behind one barrier on the blocking pool; nothing is
-/// retained, so whichever is second reads the first one's stored object.
+/// The view's lookup is held inside its index write, past extraction and
+/// under the key's build lock, before the validator starts; the validator's
+/// own lookup is observed begun while the view is still held, and nothing
+/// has completed. Nothing is retained, so once the write is released the
+/// validator reads the view's stored object: one extraction, one index
+/// write.
 ///
 /// # Panics
-/// Panics when the document is extracted twice, the consumers disagree, or
-/// memory stays charged.
+/// Panics when the document is extracted or written twice, the consumers
+/// disagree, or memory stays charged.
 #[tokio::test(flavor = "multi_thread")]
-async fn simultaneous_consumers_build_one_document_once() {
+async fn a_validator_waits_for_the_evidence_views_outstanding_build() {
     let files = Files::start().await;
     let tenant = files.server.data_tenant_id();
     let marker = format!("M{}", uuid::Uuid::now_v7().simple());
@@ -1218,30 +1855,57 @@ async fn simultaneous_consumers_build_one_document_once() {
         .open(&mounted_policy(&slots), &evidence)
         .await
         .expect("the workspace opens");
-    let start = Arc::new(std::sync::Barrier::new(2));
+    let held = Arc::new(ReadStall::default());
+    files
+        .probe
+        .arm_put(&index_prefix(tenant), PutFault::Stall(Arc::clone(&held)));
     let references = Arc::new(EvidenceReferences::new());
-    let viewer = {
-        let (start, references) = (Arc::clone(&start), Arc::clone(&references));
-        blocking(move || {
-            start.wait();
-            workspace.read_evidence("/inputs/policy.pdf", 0, &references)
-        })
+    let viewer = tokio::spawn(blocking({
+        let references = Arc::clone(&references);
+        move || workspace.read_evidence("/inputs/policy.pdf", 0, &references)
+    }));
+    held.wait_until_reached().await;
+    let validator = tokio::spawn({
+        let evidence = Arc::clone(&evidence);
+        async move {
+            evidence
+                .validate(&[&cite("policy", Some(Locator::Page(2)), Some(&marker))])
+                .await
+        }
+    });
+    let waiting = async {
+        while index.counts().waited < 1 {
+            tokio::task::yield_now().await;
+        }
     };
-    let validator = {
-        let (start, evidence) = (Arc::clone(&start), Arc::clone(&evidence));
-        let runtime = tokio::runtime::Handle::current();
-        blocking(move || {
-            start.wait();
-            runtime.block_on(evidence.validate(&[&cite(
-                "policy",
-                Some(Locator::Page(2)),
-                Some(&marker),
-            )]))
-        })
-    };
-    let (viewed, validated) = tokio::join!(viewer, validator);
+    tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("the validator waits on the view's build");
+    assert_eq!(
+        index.counts(),
+        IndexCounts {
+            waited: 1,
+            ..IndexCounts::default()
+        },
+        "nothing completed"
+    );
+    assert_eq!(files.index_puts(tenant), 1, "only the view writes");
+    held.release();
+
+    let validated = validator.await.expect("the validator joins");
     assert_eq!(validated.expect("classified"), [None]);
-    let viewed = viewed.expect("the evidence view reads");
+    let viewed = viewer
+        .await
+        .expect("the viewer joins")
+        .expect("the evidence view reads");
+    assert_eq!(
+        index.counts(),
+        IndexCounts {
+            waited: 1,
+            ..counts(1, 1, 0)
+        }
+    );
+    assert_eq!(files.index_puts(tenant), 1, "the validator never writes");
     let page = viewed["units"]
         .as_array()
         .expect("units")
@@ -1269,9 +1933,86 @@ async fn simultaneous_consumers_build_one_document_once() {
         [None],
         "the validator accepts the unit the view showed"
     );
-    assert_eq!(index.counts(), counts(1, 2, 0));
+    assert_eq!(
+        index.counts(),
+        IndexCounts {
+            waited: 1,
+            ..counts(1, 2, 0)
+        }
+    );
     drop(viewed);
     assert_eq!(memory.used(), 0, "every index charge returned");
+}
+
+/// A validation cancelled while its document's index is mid-build leaves
+/// nothing partial behind: while the build is held inside its index write
+/// no object exists and nothing is retained, the detached build then
+/// finishes and returns every charge, and what it published is the whole
+/// output, which a new process serves from storage without extracting.
+///
+/// # Panics
+/// Panics when the cancelled build publishes early or partially, keeps
+/// memory charged, or its object does not serve a later lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_build_publishes_nothing_partial_and_returns_its_memory() {
+    let files = Files::start().await;
+    let tenant = files.server.data_tenant_id();
+    let marker = format!("M{}", uuid::Uuid::now_v7().simple());
+    let pdf = policy_pdf(&["Overview", &format!("{CLAUSE} {marker}")]);
+    let slots = Arc::new(BTreeMap::from([(
+        slot("policy"),
+        files.put(&pdf, MediaFormat::Pdf).await,
+    )]));
+    let quoted = cite("policy", Some(Locator::Page(2)), Some(&marker));
+    let memory = ByteLedger::new(u64::MAX);
+    let index = Arc::new(CitationIndex::new(memory.clone(), 0));
+    let held = Arc::new(ReadStall::default());
+    files
+        .probe
+        .arm_put(&index_prefix(tenant), PutFault::Stall(Arc::clone(&held)));
+    let evidence = files
+        .reader(tenant, HostedLimits::default(), &index, &slots)
+        .await;
+    let cancelled = tokio::spawn({
+        let (evidence, quoted) = (Arc::clone(&evidence), quoted.clone());
+        async move { evidence.validate(&[&quoted]).await }
+    });
+    held.wait_until_reached().await;
+    assert!(memory.used() > 0, "the build holds its working memory");
+    cancelled.abort();
+    assert!(
+        cancelled
+            .await
+            .expect_err("the validation is cancelled")
+            .is_cancelled(),
+        "the validation ended by cancellation"
+    );
+    assert_eq!(files.index_objects(tenant).await, Vec::<String>::new());
+    assert_eq!(index.counts(), IndexCounts::default(), "nothing published");
+
+    held.release();
+    let returned = async {
+        while memory.used() > 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), returned)
+        .await
+        .expect("the detached build returns every charge");
+    assert_eq!(index.counts(), counts(1, 0, 0));
+    let stored = files.index_objects(tenant).await;
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    let restarted = Arc::new(CitationIndex::new(ByteLedger::new(u64::MAX), u64::MAX));
+    assert_eq!(
+        files
+            .reader(tenant, HostedLimits::default(), &restarted, &slots)
+            .await
+            .validate(&[&quoted])
+            .await
+            .expect("classified"),
+        [None]
+    );
+    assert_eq!(restarted.counts(), counts(0, 1, 0));
 }
 
 /// Reloaded canonical outputs validate the same original locations and
@@ -1494,6 +2235,7 @@ async fn reloaded_outputs_validate_the_locations_and_quotes_they_showed() {
             )
             .await
             .expect("every citation is classified");
+        assert_eq!(reasons.len(), cases.len(), "one result per citation");
         for ((citation, expected), reason) in cases.iter().zip(&reasons) {
             match (expected, reason) {
                 (None, None) => {}

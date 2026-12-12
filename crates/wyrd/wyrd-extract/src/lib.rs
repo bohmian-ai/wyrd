@@ -8,9 +8,12 @@
 
 mod extract;
 mod inspect;
+mod json;
+mod units;
+pub use json::{action_value, decode, reload};
+pub use units::{Units, lines};
 
 pub use extract::{
-    EXTRACT_VERSION, ExtractError, ExtractLimits, Extraction, lines, locates, quoted, units,
-    zip_guard,
+    EXTRACT_VERSION, ExtractError, ExtractLimits, Extraction, locates, quoted, zip_guard,
 };
 pub use inspect::{Image, TableSlice};

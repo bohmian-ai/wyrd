@@ -825,7 +825,7 @@ mod tests {
             vec![(4, lines(5), vec!["0.77".to_owned(), "3".to_owned()])]
         );
         assert_eq!(rest.next_row, None);
-        let located = crate::extract::lines(std::str::from_utf8(table).expect("utf-8"));
+        let located = crate::extract::tests::lines(std::str::from_utf8(table).expect("utf-8"));
         for (_, locator, _) in first.rows.iter().chain(&rest.rows) {
             assert!(crate::extract::locates(&located, locator), "{locator:?}");
         }
@@ -1036,7 +1036,7 @@ mod tests {
             .expect("the sheet extracts");
         let located = Locator::JsonPointer(format!("/sheets/{index}"));
         assert!(crate::extract::locates(
-            &crate::extract::units(&output, &book),
+            &crate::extract::tests::units(&output, &book),
             &located
         ));
         assert_eq!(sheet.columns, ["Days", "B", "C", "D"]);

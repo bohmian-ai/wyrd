@@ -15,10 +15,11 @@
 //! can never feed a pass. Every read charges the process memory ledger for
 //! its declared size before a byte is fetched, refusing busy when that does
 //! not fit, and returns the charge with the bytes as [`Loaded`]. Extraction,
-//! citations, Artifact code, and native media read through it. A workspace
-//! instead [stages](TenantEvidence::stage) each file: the object streams from
-//! storage straight into a file, hashed and counted as it passes, so only
-//! the chunk in flight is in process memory. The reader is also the Agent
+//! citations, Artifact code, and native media read through it. Workspaces
+//! and citation checks share verified document bytes within this execution.
+//! A workspace streams each download to disk, retaining a charged copy
+//! for citation checks only when memory permits.
+//! The reader is also the Agent
 //! executor's [`EvidenceReader`] and the `extract` action's
 //! [`ActionExecutor`]. Bound to an execution's state, it also reads the
 //! publications that execution's steps accepted, which workspaces stage the
@@ -31,14 +32,15 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use futures_util::TryStreamExt as _;
+use futures_util::{TryFutureExt as _, TryStreamExt as _};
 use sha2::Digest as _;
 use skald_spec::{MediaFormat, MediaRef, MediaSource};
 use tokio::io::AsyncWriteExt as _;
 use vala_verify::blocks::{
     ActionExecutor, ActionOutput, BlockCall, BlockError, CallValue, EngineError, EvidenceReader,
+    Retained,
 };
-use wyrd_extract::{EXTRACT_VERSION, Extraction, Image, lines, locates, quoted, units};
+use wyrd_extract::{EXTRACT_VERSION, Extraction, Image, Units, locates, quoted};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, Workload};
 use wyrd_spec::auth::{CardPermissionScope, Sha256Hex};
 use wyrd_spec::card::verifier::{Action, InputSlot};
@@ -90,6 +92,8 @@ pub struct TenantEvidence {
     /// Each File's recorded location by declared digest and size, resolved
     /// once for this execution.
     files: Mutex<HashMap<(Sha256Hex, u64), ValidatedPath>>,
+    /// Verified source bodies shared by workspace mounts and validation.
+    sources: Mutex<Sources>,
     /// Each exact Artifact's UID and files, resolved once for this execution.
     artifacts: Mutex<BTreeMap<ArtifactKey, Arc<ArtifactInventory>>>,
     /// File limits in force.
@@ -116,6 +120,32 @@ pub struct Loaded {
     /// The process memory charge for `bytes`.
     pub charge: ByteCharge,
 }
+
+/// Concurrent readers wait for the same download. Failure or cancellation
+/// leaves the cell empty so the next reader can retry.
+type Source = Arc<tokio::sync::OnceCell<Arc<Loaded>>>;
+
+/// One execution's bounded set of source downloads. Identity includes the
+/// authorized object, since a digest alone cannot prove a second object.
+#[derive(Default)]
+struct Sources {
+    /// Completed and in-flight downloads keyed by object, digest and length.
+    entries: HashMap<(String, Sha256Hex, u64), Source>,
+    /// Combined declared sizes, including downloads still in flight.
+    bytes: u64,
+}
+
+/// A verified download writes either to an admitted buffer or to scratch.
+enum Destination<'a> {
+    /// The entire allocation is covered by the caller's charge.
+    Memory(&'a mut Vec<u8>),
+    /// Charge one chunk at a time while writing a large file.
+    Scratch(&'a mut tokio::fs::File, &'a mut Option<Loaded>),
+}
+
+/// This validation has one tenant, extractor version and set of limits.
+/// Only the verified digest and format vary between its document keys.
+type LocatedDocuments = HashMap<(Sha256Hex, MediaFormat), Arc<Units>>;
 
 /// An exact Artifact reference: its identity and optional pinned UID.
 type ArtifactKey = (CardRefIdentity, Option<CardUid>);
@@ -159,6 +189,7 @@ impl TenantEvidence {
             declared_slots: Mutex::default(),
             consumed: Mutex::default(),
             files: Mutex::default(),
+            sources: Mutex::default(),
             artifacts: Mutex::default(),
             limits,
             execution: None,
@@ -237,123 +268,96 @@ impl TenantEvidence {
     async fn located(
         &self,
         declaration: &InputDeclaration,
-    ) -> Result<Option<Vec<(Locator, String)>>, BlockError> {
-        if let InputDeclaration::Json { value } = declaration {
-            let mut found = units(
-                &wyrd_spec::card::verifier::extract::ExtractOutput::Json {
-                    value: value.clone(),
-                },
-                b"",
-            );
-            found.extend(lines(
-                &serde_json::to_string_pretty(value).unwrap_or_default(),
-            ));
-            return Ok(Some(found));
-        }
-        let read = match declaration {
-            InputDeclaration::Artifact { artifact, path } => {
-                match self.artifact_file(artifact, path.as_deref()).await {
-                    Ok(file) => self
-                        .stored(&file.object, file.size, &file.sha256)
-                        .await
-                        .map(|loaded| (loaded, file.listed)),
-                    Err(error) => Err(error),
-                }
-            }
-            declaration => self
-                .read(declaration)
-                .await
-                .map(|(loaded, format)| (loaded, Some(format))),
+        documents: &mut LocatedDocuments,
+    ) -> Result<Option<Arc<Units>>, BlockError> {
+        let busy = |_| BlockError::Busy {
+            reason: "process memory cannot hold the citation locations now".to_owned(),
         };
-        let (Loaded { bytes, charge }, format) = match read {
-            Ok(read) => read,
+        let mut found = Units::new(self.memory.empty_charge());
+        if let InputDeclaration::Json { value } = declaration {
+            found.json(value, "").map_err(busy)?;
+            let size = crate::verification::encoded_len(value, true);
+            let _pretty = self.memory.try_charge(size).map_err(busy)?;
+            let size = usize::try_from(size).map_err(|_| BlockError::Busy {
+                reason: "the JSON evidence exceeds addressable memory".to_owned(),
+            })?;
+            let mut bytes = Vec::with_capacity(size);
+            serde_json::to_writer_pretty(&mut bytes, value)
+                .map_err(|_| terminal("invalid JSON evidence"))?;
+            let text =
+                std::str::from_utf8(&bytes).map_err(|_| terminal("invalid JSON evidence"))?;
+            found.lines(text).map_err(busy)?;
+            return Ok(Some(Arc::new(found)));
+        }
+        let (file, loaded) = match self.citation_source(declaration).await {
+            Ok(source) => source,
             Err(BlockError::Terminal { .. }) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let raster = matches!(
-            format,
-            Some(MediaFormat::Png | MediaFormat::Jpeg | MediaFormat::Gif | MediaFormat::Tiff)
-        );
-        if !raster
-            && format.and_then(MediaFormat::native_kind) == Some(skald_spec::MediaKind::Image)
-        {
-            return Ok(Some(vec![(Locator::Page(1), String::new())]));
+        let format = file.listed;
+        let key = format
+            .filter(|format| format.is_extractable())
+            .map(|format| (file.sha256, format));
+        if let Some(hit) = key.and_then(|key| documents.get(&key)) {
+            return Ok(Some(Arc::clone(hit)));
         }
         let limits = self.limits.extract();
         let index = self.index();
         let found = tokio::task::spawn_blocking(move || {
-            let _charge = charge;
-            if let Some(format) = format.filter(|_| raster) {
+            let bytes = loaded.bytes.as_slice();
+            if let Some(format) = format.filter(|format| {
+                *format == MediaFormat::Tiff
+                    || format.native_kind() == Some(skald_spec::MediaKind::Image)
+            }) {
                 // Every image has its first page, even when its frames cannot be counted.
-                let pages = Image::pages(&bytes, format).unwrap_or(1).max(1);
-                return Ok((1..=pages)
-                    .map(|page| (Locator::Page(page), String::new()))
-                    .collect());
+                let pages = Image::pages(bytes, format).unwrap_or(1).max(1);
+                found.pages(pages).map_err(busy)?;
+            } else {
+                if let Some((_, format)) = key
+                    && let Ok(indexed) = index.output(bytes, format, &limits)?
+                {
+                    found.document(&indexed.output, bytes).map_err(busy)?;
+                }
+                if !matches!(found.items().first(), Some((Locator::Lines { .. }, _)))
+                    && let Ok(text) = std::str::from_utf8(bytes)
+                {
+                    found.lines(text).map_err(busy)?;
+                }
             }
-            let mut found = match format.filter(|format| format.is_extractable()) {
-                Some(format) => match index.output(&bytes, format, &limits)? {
-                    Ok(indexed) => units(&indexed.output, &bytes),
-                    Err(_) => Vec::new(),
-                },
-                None => Vec::new(),
-            };
-            // A text format already extracts to its lines.
-            if !matches!(found.first(), Some((Locator::Lines { .. }, _)))
-                && let Ok(text) = std::str::from_utf8(&bytes)
-            {
-                found.extend(lines(text));
-            }
-            Ok::<_, BlockError>(found)
+            Ok::<_, BlockError>(Arc::new(found))
         })
         .await
         .map_err(|error| BlockError::Retryable {
             reason: format!("citation extraction stopped: {error}"),
         })??;
-        Ok((!found.is_empty()).then_some(found))
+        if let Some(key) = key {
+            documents.insert(key, Arc::clone(&found));
+        }
+        Ok(Some(found))
     }
 
     /// The verified bytes and format of file or Artifact `evidence`.
     ///
     /// A file is the tenant's pinned evidence object; an Artifact file is
-    /// loaded through [`Self::artifact`] and takes its format from its
+    /// resolved through [`Self::file`] and takes its format from its
     /// stored content type. Either way the sniffed format must match.
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] for JSON or trace evidence, an
     /// Artifact file with no supported content type, a format mismatch,
-    /// and [`Self::stored`] and [`Self::artifact`] refusals;
+    /// and [`Self::load`] and [`Self::file`] refusals;
     /// [`BlockError::Retryable`] for a transient storage or registry
     /// failure.
     pub async fn read(
         &self,
         evidence: &InputDeclaration,
     ) -> Result<(Loaded, MediaFormat), BlockError> {
-        let (loaded, format) = match evidence {
-            InputDeclaration::File { format, .. } => {
-                let file = self.file(evidence).await?;
-                (
-                    self.stored(&file.object, file.size, &file.sha256).await?,
-                    *format,
-                )
-            }
-            InputDeclaration::Artifact { artifact, path } => {
-                let (loaded, format) = self.artifact(artifact, path.as_deref()).await?;
-                let format = format.ok_or_else(|| {
-                    terminal("the Artifact file has no supported media content type")
-                })?;
-                (loaded, format)
-            }
-            InputDeclaration::Json { .. } | InputDeclaration::Trace { .. } => {
-                return Err(terminal(
-                    "only file and Artifact evidence have readable bytes",
-                ));
-            }
-        };
-        if !sniffs_as(std::io::Cursor::new(&loaded.bytes), format) {
-            return Err(BlockError::Terminal {
-                reason: format!("the file content is not {format}"),
-            });
-        }
+        let file = self.file(evidence).await?;
+        let format = file
+            .format
+            .ok_or_else(|| terminal("the Artifact file has no supported media content type"))?;
+        let loaded = self.load(&file).await?;
+        loaded.check_format(format)?;
         Ok((loaded, format))
     }
 
@@ -387,15 +391,9 @@ impl TenantEvidence {
         }
     }
 
-    /// Stream stored `file` from storage into a new file at `dest`, which
-    /// must not exist yet, and verify it there.
-    ///
-    /// One GET serves the body. Each chunk is charged to process memory
-    /// while it is hashed and written, so a file of any size holds only the
-    /// chunk in flight; the body may not run past `file.size`, and at its end
-    /// its length and SHA-256 must match. With `sniff`, the written file must
-    /// then also carry that format's signature. The caller owns `dest` and
-    /// its scratch charge, and removes it on any error.
+    /// Stage an authorized file at a new scratch path. Reuse the verified
+    /// source for extractable documents when it fits. Other files stream
+    /// directly to scratch. Check each mount's own format before installation.
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] for a file over the limit, an absent
@@ -417,48 +415,35 @@ impl TenantEvidence {
         if file.size > self.limits.file_max_bytes {
             return Err(terminal("the file exceeds the input file limit"));
         }
-        let mismatched = || terminal("the stored file length does not match its declaration");
-        let local = |error: std::io::Error| BlockError::Retryable {
-            reason: format!("the evidence file cannot be staged: {error}"),
-        };
-        let (mut body, stored) = self
-            .state
-            .storage
-            .get_object_stream(&file.object)
+        let mut out = tokio::fs::File::create_new(dest)
             .await
-            .map_err(|error| self.failed(&error))?;
-        if stored != file.size {
-            return Err(mismatched());
-        }
-        let mut out = tokio::fs::File::create_new(dest).await.map_err(local)?;
-        let mut hasher = sha2::Sha256::new();
-        let (mut written, mut chunks) = (0_u64, 0_u64);
-        while let Some(chunk) = body.try_next().await.map_err(|error| self.failed(&error))? {
-            let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-            written = written.saturating_add(len);
-            chunks += 1;
-            if written > file.size {
-                return Err(mismatched());
+            .map_err(stage_failed)?;
+        if let Some(cell) = self.source_cell(file) {
+            let mut staged = false;
+            let source = cell
+                .get_or_try_init(|| async {
+                    let mut retained = self.buffer(file).ok();
+                    self.download(file, Destination::Scratch(&mut out, &mut retained))
+                        .await
+                        .map_err(Some)?;
+                    staged = true;
+                    // A complete scratch file can outlive a refused cache
+                    // allocation. Leave the cell empty so a later read can retry.
+                    retained.map(Arc::new).ok_or(None)
+                })
+                .await;
+            match source {
+                Ok(loaded) if !staged => {
+                    out.write_all(&loaded.bytes).await.map_err(stage_failed)?;
+                }
+                Err(Some(error)) => return Err(error),
+                Ok(_) | Err(None) => {}
             }
-            // ponytail: the backend sizes each chunk, so it is allocated
-            // before it is charged; bound the backend's read size if chunks
-            // measurably overrun the ledger.
-            let _chunk = self.memory.try_charge(len).map_err(|_| BlockError::Busy {
-                reason: "process memory cannot hold the evidence read now".to_owned(),
-            })?;
-            hasher.update(&chunk);
-            out.write_all(&chunk).await.map_err(local)?;
+        } else {
+            self.download(file, Destination::Scratch(&mut out, &mut None))
+                .await?;
         }
-        out.flush().await.map_err(local)?;
-        tracing::Span::current().record("chunks", chunks);
-        if written != file.size {
-            return Err(mismatched());
-        }
-        if Sha256Hex::from(<[u8; 32]>::from(hasher.finalize())) != file.sha256 {
-            return Err(terminal(
-                "the stored file digest does not match its declaration",
-            ));
-        }
+        out.flush().await.map_err(stage_failed)?;
         let Some(format) = sniff else {
             return Ok(());
         };
@@ -470,7 +455,7 @@ impl TenantEvidence {
         .map_err(|error| BlockError::Retryable {
             reason: format!("the evidence format check stopped: {error}"),
         })?
-        .map_err(local)?;
+        .map_err(stage_failed)?;
         if !sniffed {
             return Err(BlockError::Terminal {
                 reason: format!("the file content is not {format}"),
@@ -529,18 +514,18 @@ impl TenantEvidence {
     /// media format its stored content type names.
     ///
     /// The file is located through [`Self::artifact_file`], then its bytes
-    /// are read through [`Self::stored`] against the inventory's size and
+    /// are read through [`Self::load`] against the inventory's size and
     /// digest. Code sources and evidence share this one loader.
     ///
     /// # Errors
-    /// Returns [`Self::artifact_file`] and [`Self::stored`] refusals.
+    /// Returns [`Self::artifact_file`] and [`Self::load`] refusals.
     pub async fn artifact(
         &self,
         card: &CardRef,
         path: Option<&str>,
     ) -> Result<(Loaded, Option<MediaFormat>), BlockError> {
         let file = self.artifact_file(card, path).await?;
-        let loaded = self.stored(&file.object, file.size, &file.sha256).await?;
+        let loaded = self.load(&file).await?;
         Ok((loaded, file.format))
     }
 
@@ -618,12 +603,80 @@ impl TenantEvidence {
         self.inventory(card).await
     }
 
-    /// The verified bytes of `file`.
+    /// Resolve each slot under its own authority before reusing bytes.
+    /// Artifact access still requires an audited permission decision, and
+    /// File aliases must each match the format they declare.
     ///
     /// # Errors
-    /// Returns [`Self::stored`]'s errors.
+    /// Returns resolution, download or format refusals to the validator.
+    async fn citation_source(
+        &self,
+        declaration: &InputDeclaration,
+    ) -> Result<(StoredFile, Arc<Loaded>), BlockError> {
+        let file = self.file(declaration).await?;
+        let loaded = match self.source_cell(&file) {
+            Some(cell) => Arc::clone(
+                cell.get_or_try_init(|| self.load(&file).map_ok(Arc::new))
+                    .await?,
+            ),
+            None => Arc::new(self.load(&file).await?),
+        };
+        if let InputDeclaration::File { format, .. } = declaration {
+            loaded.check_format(*format)?;
+        }
+        Ok((file, loaded))
+    }
+
+    /// Share at most one workspace's worth of documents, leaving most of
+    /// process memory for active work. Larger inputs retain streaming access.
+    fn source_cell(&self, file: &StoredFile) -> Option<Source> {
+        if !file.listed.is_some_and(MediaFormat::is_extractable) {
+            return None;
+        }
+        let key = (file.object.full.clone(), file.sha256, file.size);
+        let mut sources = lock(&self.sources);
+        if let Some(cell) = sources.entries.get(&key) {
+            return Some(Arc::clone(cell));
+        }
+        let limit = self.limits.files_max_bytes.min(self.memory.limit() / 8);
+        if file.size > limit - sources.bytes {
+            return None;
+        }
+        sources.bytes += file.size;
+        Some(Arc::clone(sources.entries.entry(key).or_default()))
+    }
+
+    /// Read an authorized file into an exactly sized, charged buffer.
+    ///
+    /// # Errors
+    /// Returns busy before allocation or the download's integrity or storage error.
     pub(super) async fn load(&self, file: &StoredFile) -> Result<Loaded, BlockError> {
-        self.stored(&file.object, file.size, &file.sha256).await
+        if file.size > self.limits.file_max_bytes {
+            return Err(terminal("the file exceeds the input file limit"));
+        }
+        let mut loaded = self.buffer(file)?;
+        self.download(file, Destination::Memory(&mut loaded.bytes))
+            .await?;
+        Ok(loaded)
+    }
+
+    /// Reserve the exact declared length before allocating the original.
+    ///
+    /// # Errors
+    /// Returns busy if the process cannot admit the buffer now.
+    fn buffer(&self, file: &StoredFile) -> Result<Loaded, BlockError> {
+        let charge = self
+            .memory
+            .try_charge(file.size)
+            .map_err(|_| BlockError::Busy {
+                reason: "process memory cannot hold the evidence read now".to_owned(),
+            })?;
+        let size =
+            usize::try_from(file.size).map_err(|_| terminal("file exceeds addressable memory"))?;
+        Ok(Loaded {
+            bytes: Vec::with_capacity(size),
+            charge,
+        })
     }
 
     /// The evidence slot citations of file `path` of exact Artifact `card`
@@ -732,55 +785,73 @@ impl TenantEvidence {
         Ok(inventory)
     }
 
-    /// The bytes of stored object `path`, which must be `size` bytes long
-    /// and hash to `sha256`.
-    ///
-    /// The size is checked against the file limit and the stored object's
-    /// length, and charged to process memory, before the read, which is
-    /// bounded by `size`; the body's length and digest are checked after it.
+    /// Check the GET's declared length, bound every chunk, then verify the
+    /// finished body's length and digest before the caller publishes it.
     ///
     /// # Errors
-    /// Returns [`BlockError::Terminal`] for a file over the limit, an
-    /// absent object, or a length or digest mismatch,
-    /// [`BlockError::Busy`] when process memory cannot hold `size` bytes
-    /// now, and [`BlockError::Retryable`] for another storage failure.
-    async fn stored(
+    /// Returns terminal for a missing or mismatched object, busy for a chunk
+    /// over budget and retryable for transient storage or local IO errors.
+    async fn download(
         &self,
-        path: &ValidatedPath,
-        size: u64,
-        sha256: &Sha256Hex,
-    ) -> Result<Loaded, BlockError> {
-        if size > self.limits.file_max_bytes {
-            return Err(terminal("the file exceeds the input file limit"));
-        }
-        let charge = self.memory.try_charge(size).map_err(|_| BlockError::Busy {
-            reason: "process memory cannot hold the evidence read now".to_owned(),
-        })?;
-        let storage = &self.state.storage;
-        let stored = storage
-            .object_len(path)
+        file: &StoredFile,
+        mut dest: Destination<'_>,
+    ) -> Result<(), BlockError> {
+        let mismatched = || terminal("the stored file length does not match its declaration");
+        let (mut body, stored) = self
+            .state
+            .storage
+            .get_object_stream(&file.object)
             .await
             .map_err(|error| self.failed(&error))?;
-        if stored != size {
-            return Err(terminal(
-                "the stored file length does not match its declaration",
-            ));
+        if stored != file.size {
+            return Err(mismatched());
         }
-        let bytes = storage
-            .get_object_bounded(path, size)
-            .await
-            .map_err(|error| self.failed(&error))?;
-        if u64::try_from(bytes.len()).ok() != Some(size) {
-            return Err(terminal(
-                "the stored file length does not match its declaration",
-            ));
+
+        let mut hasher = sha2::Sha256::new();
+        let (mut written, mut chunks) = (0_u64, 0_u64);
+        while let Some(chunk) = body.try_next().await.map_err(|error| self.failed(&error))? {
+            let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            written = written.saturating_add(len);
+            chunks += 1;
+            if written > file.size {
+                return Err(mismatched());
+            }
+            hasher.update(&chunk);
+            match &mut dest {
+                Destination::Memory(bytes) => bytes.extend_from_slice(&chunk),
+                Destination::Scratch(out, retained) => {
+                    // Staging takes priority over optional source retention.
+                    let _chunk = self
+                        .memory
+                        .try_charge(len)
+                        .or_else(|error| {
+                            if retained.take().is_some() {
+                                self.memory.try_charge(len)
+                            } else {
+                                Err(error)
+                            }
+                        })
+                        .map_err(|_| BlockError::Busy {
+                            reason: "process memory cannot hold the evidence read now".to_owned(),
+                        })?;
+                    if let Some(loaded) = retained {
+                        loaded.bytes.extend_from_slice(&chunk);
+                    }
+                    out.write_all(&chunk).await.map_err(stage_failed)?;
+                }
+            }
         }
-        if Sha256Hex::digest(&bytes) != *sha256 {
+
+        tracing::Span::current().record("chunks", chunks);
+        if written != file.size {
+            return Err(mismatched());
+        }
+        if Sha256Hex::from(<[u8; 32]>::from(hasher.finalize())) != file.sha256 {
             return Err(terminal(
                 "the stored file digest does not match its declaration",
             ));
         }
-        Ok(Loaded { bytes, charge })
+        Ok(())
     }
 
     /// Classify a storage failure without exposing its key or backend text.
@@ -1044,7 +1115,8 @@ impl EvidenceReader for TenantEvidence {
     /// evidence cannot be read now.
     async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
         let pinned = lock(&self.slots).upgrade();
-        let mut located: BTreeMap<&SlotName, Option<Vec<(Locator, String)>>> = BTreeMap::new();
+        let mut located = BTreeMap::new();
+        let mut documents = LocatedDocuments::new();
         let mut reasons = Vec::with_capacity(citations.len());
         let consumed = lock(&self.consumed).clone();
         for citation in citations {
@@ -1064,12 +1136,13 @@ impl EvidenceReader for TenantEvidence {
                 continue;
             }
             if !located.contains_key(&citation.slot) {
-                let units = self.located(declaration).await?;
+                let units = self.located(declaration, &mut documents).await?;
                 located.insert(&citation.slot, units);
             }
             let units = located
                 .get(&citation.slot)
                 .and_then(Option::as_deref)
+                .map(Units::items)
                 .unwrap_or_default();
             let locator = citation.locator.as_ref();
             let absent = locator.filter(|locator| !locates(units, locator));
@@ -1099,7 +1172,8 @@ impl ActionExecutor for TenantEvidence {
     /// # Errors
     /// Returns [`BlockError::Terminal`] for a non-extract action or a `from`
     /// that is not evidence, [`Self::read`]'s errors, extraction refusals,
-    /// and [`BlockError::Retryable`] when the blocking task fails.
+    /// [`BlockError::Busy`] when the extracted output cannot grow, and
+    /// [`BlockError::Retryable`] when the blocking task fails.
     async fn execute(&self, call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
         let Action::Extract { .. } = call.block else {
             return Err(terminal("the extract executor runs only extract actions"));
@@ -1111,18 +1185,54 @@ impl ActionExecutor for TenantEvidence {
         };
         let (loaded, format) = self.read(declaration).await?;
         let limits = self.limits.extract();
-        let output = tokio::task::spawn_blocking(move || {
-            Extraction::new(&limits).run(&loaded.bytes, format)
-        })
-        .await
-        .map_err(|error| BlockError::Retryable {
-            reason: format!("extraction stopped: {error}"),
-        })?
-        .map_err(extract_refused)?;
+        tokio::task::spawn_blocking(move || loaded.action(format, &limits))
+            .await
+            .map_err(|error| BlockError::Retryable {
+                reason: format!("extraction stopped: {error}"),
+            })?
+    }
+}
+
+impl Loaded {
+    /// Verify the current declaration even when another slot supplied the bytes.
+    ///
+    /// # Errors
+    /// Returns a terminal refusal for a mismatched format.
+    fn check_format(&self, format: MediaFormat) -> Result<(), BlockError> {
+        if !sniffs_as(std::io::Cursor::new(&self.bytes), format) {
+            return Err(BlockError::Terminal {
+                reason: format!("the file content is not {format}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Keep source and output admission independent. A cancelled caller
+    /// leaves both with the blocking worker until their buffers drop.
+    ///
+    /// # Errors
+    /// Returns busy on either allocation refusal and terminal on invalid input.
+    fn action(
+        self,
+        format: MediaFormat,
+        limits: &wyrd_extract::ExtractLimits,
+    ) -> Result<ActionOutput, BlockError> {
+        let busy = |_| BlockError::Busy {
+            reason: "process memory cannot hold the extraction now".to_owned(),
+        };
+        let mut memory = self.charge.sibling();
+        let extracted = Extraction::charged(limits, &mut memory)
+            .run_charged(&self.bytes, format)
+            .map_err(busy)?
+            .map_err(extract_refused)?;
+        drop(self);
+        let (value, memory) = wyrd_extract::action_value(extracted, memory).map_err(busy)?;
+        let output = Retained {
+            value,
+            memory: Some(memory),
+        };
         Ok(ActionOutput {
-            output: serde_json::to_value(output).map_err(|error| BlockError::Terminal {
-                reason: format!("extraction output does not serialize: {error}"),
-            })?,
+            output,
             provenance: Some(CallProvenance::Extract {
                 version: EXTRACT_VERSION.to_owned(),
             }),
@@ -1214,6 +1324,13 @@ fn lock<T>(memo: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     memo.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Classify scratch IO errors consistently for streamed and cached files.
+fn stage_failed(error: std::io::Error) -> BlockError {
+    BlockError::Retryable {
+        reason: format!("the evidence file cannot be staged: {error}"),
+    }
+}
+
 /// A terminal error with fixed `reason`.
 fn terminal(reason: &str) -> BlockError {
     BlockError::Terminal {
@@ -1226,6 +1343,51 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    /// A source and its text fit before the JSON envelope needs more memory.
+    /// Refusal unwinds both, while success keeps only the output admitted.
+    ///
+    /// # Panics
+    /// Panics if conversion overcommits, leaks, or releases a live result.
+    #[test]
+    fn extraction_charge_follows_the_action_output() {
+        let limits = wyrd_extract::ExtractLimits::default();
+        let ledger = ByteLedger::new(4096);
+        let loaded = || Loaded {
+            charge: ledger.try_charge(1).expect("one source byte"),
+            bytes: vec![b'x'],
+        };
+        let typed = size_of::<wyrd_spec::card::verifier::extract::ExtractOutput>() as u64 + 1;
+        let pressure = ledger
+            .try_charge(ledger.limit() - typed - 1)
+            .expect("leave room for extraction");
+        let mut proof = ledger.try_charge(1).expect("source");
+        Extraction::charged(&limits, &mut proof)
+            .run_charged(b"x", MediaFormat::Text)
+            .expect("typed output fits")
+            .expect("text");
+        drop(proof);
+        assert!(matches!(
+            loaded().action(MediaFormat::Text, &limits),
+            Err(BlockError::Busy { .. })
+        ));
+        assert_eq!(ledger.used(), pressure.bytes());
+        drop(pressure);
+        let action = loaded().action(MediaFormat::Text, &limits).expect("retry");
+        assert_eq!(action.output["text"], "x");
+        assert!(ledger.used() > typed);
+        assert_eq!(
+            ledger.used(),
+            action
+                .output
+                .memory
+                .as_ref()
+                .expect("output charge")
+                .bytes()
+        );
+        drop(action);
+        assert_eq!(ledger.used(), 0);
+    }
 
     /// Text sniffing validates UTF-8 in bounded pieces: a character split
     /// across a piece boundary still sniffs as text, and an invalid byte

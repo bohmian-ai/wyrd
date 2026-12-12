@@ -34,6 +34,7 @@ tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 vala-drift = { workspace = true }
 wyrd-benchmark = { workspace = true }
+wyrd-runtime = { workspace = true }
 wyrd-spec = { workspace = true }
 
 [dev-dependencies]

@@ -27,10 +27,10 @@ use crate::components::github::extraction::PULL_REQUEST_EXTRACT_VERSION;
 /// interval without charging an attempt, `Parked` persists the waiting
 /// state and requeues the same execution without charging an attempt, and
 /// `Terminal` settles without a verdict.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum EngineOutcome {
     /// The engine produced a verdict and its breakdown.
-    Completed(ExecutedOutcome),
+    Completed(vala_verify::blocks::Retained<ExecutedOutcome>),
     /// A transient failure; the same execution and frozen input may be
     /// attempted again.
     Retry(VerificationError),

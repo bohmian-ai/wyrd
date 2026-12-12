@@ -658,7 +658,7 @@ impl ActionExecutor for AgentExecutor {
             .structured
             .map_or(Value::String(invoked.text), Value::Object);
         Ok(ActionOutput {
-            output,
+            output: output.into(),
             provenance: Some(invoked.provenance),
         })
     }

@@ -2360,7 +2360,10 @@ fn iterations(mut call: AgentCall, iterations: u32) -> AgentCall {
 async fn run_engine(
     executor: AgentExecutor,
     spec: Value,
-) -> Result<wyrd_spec::verification::execution::ExecutedOutcome, vala_verify::blocks::EngineError> {
+) -> Result<
+    vala_verify::blocks::Retained<wyrd_spec::verification::execution::ExecutedOutcome>,
+    vala_verify::blocks::EngineError,
+> {
     let spec: wyrd_spec::card::verifier::VerifierSpec =
         serde_json::from_value(spec).expect("Verifier");
     spec.validate().expect("valid Verifier");

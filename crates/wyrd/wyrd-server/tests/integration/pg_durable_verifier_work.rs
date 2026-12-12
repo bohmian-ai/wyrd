@@ -2903,7 +2903,10 @@ async fn terminal_selection_and_inspection_use_run_state() {
         .expect("the value publishes");
     let selected = leased
         .run
-        .select(&outcome(VerificationVerdict::Failed), chrono::Utc::now())
+        .select(
+            outcome(VerificationVerdict::Failed).into(),
+            chrono::Utc::now(),
+        )
         .expect("the outcome is selected");
     leased
         .run
@@ -2914,12 +2917,19 @@ async fn terminal_selection_and_inspection_use_run_state() {
 
     let current = leased.reclaim().await;
     assert_eq!(
-        current.snapshot().terminal.map(Decision::Selected),
-        Some(selected.clone())
+        current
+            .snapshot()
+            .terminal
+            .map(|value| Decision::Selected(value.into()))
+            .as_ref(),
+        Some(&selected)
     );
     assert_eq!(
         current
-            .select(&outcome(VerificationVerdict::Passed), chrono::Utc::now())
+            .select(
+                outcome(VerificationVerdict::Passed).into(),
+                chrono::Utc::now()
+            )
             .expect("the selection reads"),
         selected,
         "a reclaim re-delivers the selected outcome and identity"

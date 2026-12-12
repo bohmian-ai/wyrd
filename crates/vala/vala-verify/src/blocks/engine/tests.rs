@@ -80,6 +80,8 @@ fn span(trace: TraceId, span: SpanId, name: &str) -> SpanRecord {
 
 /// What a scripted block does when called.
 enum Behavior {
+    /// Return an admitted output with a known allocation.
+    Charged(wyrd_runtime::resources::ByteLedger),
     /// Return these errors on successive attempts, then this output.
     Attempts(Vec<BlockError>, Value),
     /// Wait for every sibling at the barrier, then return this output.
@@ -230,11 +232,21 @@ impl ActionExecutor for Script {
             *count - 1
         };
         let output = |output: &Value| ActionOutput {
-            output: output.clone(),
+            output: output.clone().into(),
             provenance: None,
         };
         match self.actions.get(id.as_str()) {
             None => Ok(output(&json!({}))),
+            Some(Behavior::Charged(ledger)) => {
+                let memory = ledger.try_charge(128).expect("scripted output fits");
+                Ok(ActionOutput {
+                    output: Retained {
+                        value: Value::String("x".repeat(128)),
+                        memory: Some(memory),
+                    },
+                    provenance: None,
+                })
+            }
             Some(Behavior::Attempts(errors, value)) => match errors.get(attempt) {
                 Some(error) => Err(error.clone()),
                 None => Ok(output(value)),
@@ -381,7 +393,7 @@ async fn run(
     engine: &VerificationEngine,
     spec: &Arc<VerifierSpec>,
     inputs: Value,
-) -> Result<ExecutedOutcome, EngineError> {
+) -> Result<Retained<ExecutedOutcome>, EngineError> {
     let evidence = inputs
         .as_object()
         .expect("object")
@@ -3454,12 +3466,12 @@ impl Checkpoints for Ledger {
     async fn settle(
         &self,
         producer: &Producer,
-        settled: &InvocationSettlement,
+        settled: Retained<InvocationSettlement>,
     ) -> Result<(), String> {
         self.attempts
             .lock()
             .expect("ledger")
-            .insert(producer.clone(), Some(settled.clone()));
+            .insert(producer.clone(), Some(settled.value));
         Ok(())
     }
 
@@ -5408,4 +5420,104 @@ async fn approvals_hold_only_their_dependents_until_decided() {
         .expect("a recovered run restores every decision");
     assert!(replayed.calls().is_empty(), "{:?}", replayed.calls());
     assert_eq!(outcomes(&again), outcomes(&outcome));
+}
+
+/// A step's memory moves into the completed report. Dropping a waiting
+/// execution or refusing its checkpoint copy releases the original.
+///
+/// # Panics
+/// Panics if a live value loses its charge, refusal is misclassified, or
+/// any completion path leaves bytes behind.
+#[tokio::test(start_paused = true)]
+async fn action_memory_survives_settlement_and_returns_on_cancellation_or_refusal() {
+    let ledger = wyrd_runtime::resources::ByteLedger::new(128);
+    let script = Arc::new(Script {
+        actions: HashMap::from([
+            ("a", Behavior::Charged(ledger.clone())),
+            ("b", Behavior::Hang(Arc::new(Notify::new()))),
+        ]),
+        ..Script::default()
+    });
+    let first = json!({"id":"a","action":code_action(json!({"x":"inputs.answer"}))});
+    let mut definition = json!({
+        "inputs":{"answer":{"type":"json"}},
+        "steps":[first],
+        "requirements":[{"id":"ok","statement":"Present","check":{"kind":"assert","path":"steps.a.output","operator":"is_not_null"}}]
+    });
+    let spec = verifier(definition.clone());
+    let engine = engine(&script, InMemoryTraceSource::new(), 1);
+    let inputs = json!({"answer":1});
+    let report = run(&engine, &spec, inputs.clone())
+        .await
+        .expect("completed");
+    assert_eq!(step(&report, "a").output, Some(json!("x".repeat(128))));
+    assert_eq!(ledger.used(), 128);
+    drop(report);
+    assert_eq!(ledger.used(), 0);
+
+    definition["steps"]
+        .as_array_mut()
+        .expect("steps")
+        .push(json!({
+            "id":"b","action":code_action(json!({"x":"steps.a.output"}))
+        }));
+    let waiting = verifier(definition);
+    assert!(matches!(
+        run(&engine, &waiting, inputs.clone()).await,
+        Err(EngineError::DeadlineExceeded)
+    ));
+    assert_eq!(ledger.used(), 0);
+
+    let checkpoints = Arc::new(Ledger::default());
+    let checkpointed = engine.with_checkpoints(
+        Arc::clone(&checkpoints) as Arc<dyn Checkpoints>,
+        &ExecutionState::default(),
+    );
+    assert!(matches!(
+        run(&checkpointed, &spec, inputs).await,
+        Err(EngineError::Busy(_))
+    ));
+    assert_eq!(ledger.used(), 0);
+    assert!(
+        checkpoints.attempts().is_empty(),
+        "busy leaves the attempt available"
+    );
+}
+
+/// The fanout array takes over both members' buffers. At peak, each
+/// individual root and its destination slot must fit at the same time.
+///
+/// # Panics
+/// Panics if the aggregate overcommits, duplicates, or loses the charges.
+#[tokio::test]
+async fn fanout_transfers_member_charges_and_admits_array_slots() {
+    let spec = verifier(json!({
+        "inputs":{"answer":{"type":"json"}},
+        "steps":[{"id":"a", "foreach":{"items":"inputs.answer", "max_items":2},
+            "action":code_action(json!({"x":"item"}))}],
+        "requirements":[{"id":"ok","statement":"Present","check":{"kind":"assert","path":"steps.a.output","operator":"is_not_null"}}]
+    }));
+    let slot = size_of::<Value>() as u64;
+    let ledger = wyrd_runtime::resources::ByteLedger::new(256 + 3 * slot);
+    let script = Arc::new(Script {
+        actions: HashMap::from([("a", Behavior::Charged(ledger.clone()))]),
+        ..Script::default()
+    });
+    let engine = engine(&script, InMemoryTraceSource::new(), 1);
+    let inputs = json!({"answer":[1,2]});
+    let pressure = ledger.try_charge(1).expect("pressure");
+    assert!(matches!(
+        run(&engine, &spec, inputs.clone()).await,
+        Err(EngineError::Busy(_))
+    ));
+    assert_eq!(ledger.used(), 1);
+    drop(pressure);
+    let report = run(&engine, &spec, inputs).await.expect("the peak fits");
+    assert_eq!(
+        step(&report, "a").output,
+        Some(json!(["x".repeat(128), "x".repeat(128)]))
+    );
+    assert_eq!(ledger.used(), 256 + slot);
+    drop(report);
+    assert_eq!(ledger.used(), 0);
 }

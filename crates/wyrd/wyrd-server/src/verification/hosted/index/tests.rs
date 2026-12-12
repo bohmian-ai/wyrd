@@ -1,7 +1,8 @@
 //! The Citation Index reuses one canonical extraction per tenant document
 //! across lookups, consumers and processes, and never publishes a failure.
 
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
+use std::time::Duration;
 
 use tempfile::TempDir;
 use vala_verify::blocks::BlockError;
@@ -10,7 +11,9 @@ use wyrd_runtime::resources::ByteLedger;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::MediaFormat;
 use wyrd_spec::auth::Sha256Hex;
-use wyrd_storage::{LocalSigner, StorageHandle, tenant_path};
+use wyrd_spec::storage::ObjectDetail;
+use wyrd_storage::{BackendConfig, LocalSigner, StorageHandle, StorageSettings, tenant_path};
+use wyrd_testing::bifrost::object_reads::{ObjectReadProbe, PutFault, ReadStall};
 
 use super::{CitationIndex, IndexCounts, profile};
 use wyrd_spec::card::verifier::extract::ExtractOutput;
@@ -37,12 +40,47 @@ fn storage() -> (TempDir, Arc<StorageHandle>) {
     (root, Arc::new(StorageHandle::new(signer)))
 }
 
+/// Local storage under a fresh root whose data plane runs through a probe
+/// that records every put and fails or holds an armed one, kept alive by the
+/// returned directory.
+///
+/// # Panics
+/// Panics when the root or the handle cannot be built.
+async fn probed_storage() -> (TempDir, Arc<StorageHandle>, Arc<ObjectReadProbe>) {
+    let root = TempDir::new().expect("storage root");
+    let settings = StorageSettings {
+        backend: BackendConfig::Local {
+            root: root.path().to_path_buf(),
+        },
+        require_encryption: false,
+        presign_ttl: Duration::from_mins(10),
+        part_size_bytes: 16 * 1024 * 1024,
+        multipart_threshold_bytes: 64 * 1024 * 1024,
+    };
+    let local = wyrd_storage::factory::build_signer(&settings.backend)
+        .await
+        .expect("local signer")
+        .objects()
+        .expect("local store");
+    let probe = ObjectReadProbe::new(local);
+    let storage = StorageHandle::from_settings_with_store(settings, Arc::clone(&probe) as _)
+        .await
+        .expect("probed storage");
+    (root, storage, probe)
+}
+
+/// The storage prefix of `tenant`'s index objects.
+fn index_prefix(tenant: DataTenantId) -> String {
+    format!("{tenant}/citation-index/")
+}
+
 /// The counts `extracted`, `storage_hit`, `memory_hit` as one value.
 const fn counts(extracted: u64, storage_hit: u64, memory_hit: u64) -> IndexCounts {
     IndexCounts {
         memory_hit,
         storage_hit,
         extracted,
+        waited: 0,
     }
 }
 
@@ -144,6 +182,10 @@ async fn one_build_serves_memory_storage_and_a_restarted_process() {
 /// version each select their own entry, keyed by the digest the index
 /// computed rather than any claimed one.
 ///
+/// A stored object of a prior extractor version for the same tenant and
+/// bytes, holding a distinguishable output that the current version's path
+/// would serve, is never read: the lookup extracts afresh.
+///
 /// # Panics
 /// Panics when a distinct key reuses another's entry or object.
 #[tokio::test(flavor = "multi_thread")]
@@ -172,6 +214,49 @@ async fn tenants_bytes_and_versions_never_share_an_entry() {
     let next = tenant_path::citation_index(tenant, &Sha256Hex::digest(&pdf), &next_version)
         .expect("valid path");
     assert!(!root.path().join(&next.full).exists());
+
+    let limits = ExtractLimits::default();
+    let expected = Extraction::new(&limits)
+        .run(&pdf, MediaFormat::Pdf)
+        .expect("the sample extracts");
+    let planted = Extraction::new(&limits)
+        .run(&changed, MediaFormat::Pdf)
+        .expect("the three pages extract");
+    assert_ne!(planted, expected, "the planted output is distinguishable");
+    let plant = |owner: DataTenantId, profile: String| {
+        let path = tenant_path::citation_index(owner, &Sha256Hex::digest(&pdf), &profile)
+            .expect("valid path");
+        let body = serde_json::to_vec(&planted).expect("output serializes");
+        let storage = Arc::clone(&storage);
+        async move {
+            storage
+                .put_object(&path, body, ObjectDetail::default())
+                .await
+                .expect("the object is planted");
+        }
+    };
+    let prior_version = pdf_profile().replacen(EXTRACT_VERSION, "wyrd-extract/0", 1);
+    assert_ne!(prior_version, pdf_profile());
+    let (upgraded, current) = (DataTenantId::new_v7(), DataTenantId::new_v7());
+    plant(upgraded, prior_version).await;
+    plant(current, pdf_profile()).await;
+    let restarted = Arc::new(CitationIndex::new(ByteLedger::new(u64::MAX), u64::MAX));
+    assert_eq!(
+        lookup(&restarted, &storage, current, &pdf)
+            .await
+            .expect("stored"),
+        planted,
+        "an object at the current version's path is what a lookup serves"
+    );
+    assert_eq!(restarted.counts(), counts(0, 1, 0));
+    assert_eq!(
+        lookup(&restarted, &storage, upgraded, &pdf)
+            .await
+            .expect("built"),
+        expected,
+        "the prior version's object is never read"
+    );
+    assert_eq!(restarted.counts(), counts(1, 1, 0));
 }
 
 /// Equal bytes read as another format extract as that format, and a
@@ -225,55 +310,115 @@ async fn formats_and_limits_select_their_own_entry() {
     assert_eq!(restarted.counts(), IndexCounts::default());
 }
 
-/// Simultaneous misses of one key build once and share its output, and
-/// every charge returns once the outputs are dropped.
+/// Independent servers can both miss before either publishes. The late
+/// writer must accept the winning object without replacing it.
 ///
 /// # Panics
-/// Panics when two builds run, outputs differ, or memory stays charged.
+/// Panics if the writers fail to race, either lookup fails, the object is
+/// overwritten, or a fresh index cannot reuse the published extraction.
 #[tokio::test(flavor = "multi_thread")]
-async fn simultaneous_misses_build_once_and_release_their_memory() {
-    let (_root, storage) = storage();
+async fn independent_indexes_publish_once_when_both_miss() {
+    let (_root, storage, probe) = probed_storage().await;
+    let tenant = DataTenantId::new_v7();
+    let pdf = sample_pdf();
+    let new_index = || Arc::new(CitationIndex::new(ByteLedger::new(u64::MAX), 0));
+    let (first, second) = (new_index(), new_index());
+    let prefix = index_prefix(tenant);
+    let held = Arc::new(ReadStall::default());
+    probe.arm_put(&prefix, PutFault::Stall(Arc::clone(&held)));
+
+    let race = tokio::time::timeout(Duration::from_secs(30), async {
+        held.wait_until_reached().await;
+        lookup(&second, &storage, tenant, &pdf).await
+    });
+    let (late, winner) = tokio::join!(lookup(&first, &storage, tenant, &pdf), async {
+        let result = race.await;
+        held.release();
+        result
+    });
+    let published = winner
+        .expect("second writer finishes first")
+        .expect("published");
+    assert_eq!(late.expect("occupied key is a success"), published);
+    assert_eq!(probe.puts_under(&prefix), 2);
+    assert_eq!(probe.create_conflicts(), 1);
+
+    let fresh = new_index();
+    assert_eq!(
+        lookup(&fresh, &storage, tenant, &pdf)
+            .await
+            .expect("reload"),
+        published
+    );
+    assert_eq!(fresh.counts(), counts(0, 1, 0));
+}
+
+/// A miss arriving while another lookup of its key is mid-build waits on
+/// that build instead of building again, and shares its output; every
+/// charge returns once the outputs are dropped.
+///
+/// The first lookup is held inside its index write before the second
+/// starts; the second is counted as waiting while the first is still held,
+/// and the held write is then the only index write the two make.
+///
+/// # Panics
+/// Panics when the waiter builds or writes, outputs differ, or memory stays
+/// charged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_miss_during_an_outstanding_build_waits_for_it_and_builds_nothing() {
+    let (_root, storage, probe) = probed_storage().await;
     let memory = ByteLedger::new(u64::MAX);
     let index = Arc::new(CitationIndex::new(memory.clone(), 0));
     let tenant = DataTenantId::new_v7();
-    let pdf = Arc::new(sample_pdf());
-    let start = Arc::new(Barrier::new(2));
-    let runtime = tokio::runtime::Handle::current();
-    let racers: Vec<_> = (0..2)
-        .map(|_| {
-            let (index, storage, pdf, start, runtime) = (
-                Arc::clone(&index),
-                Arc::clone(&storage),
-                Arc::clone(&pdf),
-                Arc::clone(&start),
-                runtime.clone(),
-            );
-            tokio::task::spawn_blocking(move || {
-                start.wait();
-                index
-                    .output(
-                        &storage,
-                        &runtime,
-                        tenant,
-                        &pdf,
-                        MediaFormat::Pdf,
-                        &ExtractLimits::default(),
-                    )
-                    .expect("indexed")
-                    .expect("extracts")
-            })
-        })
-        .collect();
-    let mut outputs = Vec::new();
-    for racer in racers {
-        outputs.push(racer.await.expect("racer"));
-    }
-    assert_eq!(outputs[0].output, outputs[1].output);
+    let pdf = sample_pdf();
+    let held = Arc::new(ReadStall::default());
+    probe.arm_put(&index_prefix(tenant), PutFault::Stall(Arc::clone(&held)));
+
+    let builder = tokio::spawn({
+        let (index, storage, pdf) = (Arc::clone(&index), Arc::clone(&storage), pdf.clone());
+        async move { lookup(&index, &storage, tenant, &pdf).await }
+    });
+    held.wait_until_reached().await;
+    let waiter = tokio::spawn({
+        let (index, storage, pdf) = (Arc::clone(&index), Arc::clone(&storage), pdf.clone());
+        async move { lookup(&index, &storage, tenant, &pdf).await }
+    });
+    let registered = async {
+        while index.counts().waited < 1 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), registered)
+        .await
+        .expect("the waiter joins the outstanding build");
+    assert_eq!(
+        index.counts(),
+        IndexCounts {
+            waited: 1,
+            ..IndexCounts::default()
+        },
+        "nothing has finished"
+    );
+    assert_eq!(probe.puts_under(&index_prefix(tenant)), 1);
+    held.release();
+
+    let built = builder.await.expect("builder").expect("built");
+    let waited = waiter.await.expect("waiter").expect("waited");
+    assert_eq!(built, waited);
     // Nothing is retained, so the waiter reads the builder's stored object.
-    assert_eq!(index.counts(), counts(1, 1, 0));
-    assert!(memory.used() > 0);
-    drop(outputs);
-    assert_eq!(memory.used(), 0);
+    assert_eq!(
+        index.counts(),
+        IndexCounts {
+            waited: 1,
+            ..counts(1, 1, 0)
+        }
+    );
+    assert_eq!(
+        probe.puts_under(&index_prefix(tenant)),
+        1,
+        "the waiter never writes"
+    );
+    assert_eq!(memory.used(), 0, "every charge returned");
 }
 
 /// An output larger than the retention budget stays usable: it is served
@@ -295,9 +440,102 @@ async fn outputs_over_the_retention_budget_stay_usable_from_storage() {
     assert_eq!(index.counts(), counts(1, 2, 0));
 }
 
-/// Storage that cannot be written or read is retryable, publishes nothing,
-/// and a later lookup succeeds once storage recovers; an exhausted memory
-/// ledger is busy the same way; neither is an extraction refusal.
+/// Empty CSV cells cost no extracted text, but each has a serialized value.
+/// A restarted index must read that structure even without any retention.
+///
+/// # Panics
+/// Panics if the sparse table changes, is extracted twice or causes another PUT.
+#[tokio::test(flavor = "multi_thread")]
+async fn sparse_csv_reloads_after_restart_without_another_write() {
+    let (_root, storage, probe) = probed_storage().await;
+    let tenant = DataTenantId::new_v7();
+    let limits = ExtractLimits {
+        extract_text_max_bytes: 1024,
+        ..ExtractLimits::default()
+    };
+    let csv = format!("{}\n", ",".repeat(95)).repeat(4096);
+    let memory = ByteLedger::new(128 * 1024 * 1024);
+    let first = Arc::new(CitationIndex::new(memory.clone(), 0));
+    let built = lookup_as(
+        &first,
+        &storage,
+        tenant,
+        csv.as_bytes(),
+        MediaFormat::Csv,
+        limits,
+    )
+    .await
+    .expect("cold lookup")
+    .expect("the table extracts");
+    let ExtractOutput::Csv { rows } = &built else {
+        panic!("expected CSV rows");
+    };
+    assert_eq!(rows.len(), 4096);
+    assert!(rows.iter().all(|row| row.len() == 96));
+    assert_eq!(first.counts(), counts(1, 0, 0));
+    assert_eq!(probe.puts_under(&index_prefix(tenant)), 1);
+    drop(first);
+    assert_eq!(memory.used(), 0);
+
+    let restarted = Arc::new(CitationIndex::new(memory.clone(), 0));
+    let stored = lookup_as(
+        &restarted,
+        &storage,
+        tenant,
+        csv.as_bytes(),
+        MediaFormat::Csv,
+        limits,
+    )
+    .await
+    .expect("restart lookup")
+    .expect("the table reloads");
+    assert_eq!(restarted.counts(), counts(0, 1, 0));
+    assert_eq!(probe.puts_under(&index_prefix(tenant)), 1);
+    assert_eq!(stored, built);
+    assert_eq!(memory.used(), 0);
+}
+
+/// Refuse a body that cannot fit before decoding it. With memory available,
+/// malformed bytes fall through to extraction and never become a storage hit.
+///
+/// # Panics
+/// Panics if memory pressure is bypassed or the malformed body is trusted.
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_body_requires_admission_and_valid_encoding() {
+    let (_root, storage) = storage();
+    let tenant = DataTenantId::new_v7();
+    let bytes = b"original";
+    let limits = ExtractLimits::default();
+    let path = tenant_path::citation_index(
+        tenant,
+        &Sha256Hex::digest(bytes),
+        &profile(MediaFormat::Text, &limits),
+    )
+    .expect("valid path");
+    storage
+        .put_object(&path, vec![b'!'; 65_536], ObjectDetail::default())
+        .await
+        .expect("malformed object stored");
+    let memory = ByteLedger::new(131_072);
+    let index = Arc::new(CitationIndex::new(memory.clone(), 0));
+    let read = || lookup_as(&index, &storage, tenant, bytes, MediaFormat::Text, limits);
+    let pressure = memory
+        .try_charge(65_537)
+        .expect("the body falls one byte short");
+    assert!(matches!(read().await, Err(BlockError::Busy { .. })));
+    assert_eq!(index.counts(), IndexCounts::default());
+    assert_eq!(memory.used(), pressure.bytes());
+    drop(pressure);
+    let recovered = read().await.expect("recovered").expect("valid original");
+    assert!(matches!(recovered, ExtractOutput::Text { text } if text == "original"));
+    assert_eq!(index.counts(), counts(1, 0, 0));
+    assert_eq!(memory.used(), 0);
+}
+
+/// A write that fails after a genuine miss, an unreadable stored object,
+/// and an exhausted memory ledger are retryable or busy, publish nothing,
+/// and are never an extraction refusal; the same index then succeeds once
+/// storage recovers or the memory pressure is released.
 ///
 /// # Panics
 /// Panics when a failure is misclassified, leaves an entry, or blocks the
@@ -306,33 +544,27 @@ async fn outputs_over_the_retention_budget_stay_usable_from_storage() {
 async fn storage_and_memory_failures_are_retryable_and_publish_nothing() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let (root, storage) = storage();
+    let (root, storage, probe) = probed_storage().await;
     let tenant = DataTenantId::new_v7();
     let pdf = sample_pdf();
     let path = tenant_path::citation_index(tenant, &Sha256Hex::digest(&pdf), &pdf_profile())
         .expect("valid path");
     let object = root.path().join(&path.full);
-    // A file where the index directory belongs fails the write.
-    let ancestor = root.path().join(tenant.to_string()).join("citation-index");
-    std::fs::create_dir_all(ancestor.parent().expect("tenant dir")).expect("tenant dir");
-    std::fs::write(&ancestor, b"x").expect("blocking file");
+
+    // The miss reaches its write, which the backend refuses.
+    probe.arm_put(&index_prefix(tenant), PutFault::Fail);
     let index = Arc::new(CitationIndex::new(ByteLedger::new(u64::MAX), u64::MAX));
     let failed = lookup(&index, &storage, tenant, &pdf).await;
     assert!(
         matches!(failed, Err(BlockError::Retryable { .. })),
         "{failed:?}"
     );
+    assert_eq!(probe.puts_under(&index_prefix(tenant)), 1, "the write ran");
+    assert!(!object.exists(), "a failed write publishes no index");
     assert_eq!(index.counts(), IndexCounts::default());
-    std::fs::remove_file(&ancestor).expect("recovered storage");
-
-    let starved = Arc::new(CitationIndex::new(ByteLedger::new(1), u64::MAX));
-    let busy = lookup(&starved, &storage, tenant, &pdf).await;
-    assert!(matches!(busy, Err(BlockError::Busy { .. })), "{busy:?}");
-    assert!(!object.exists(), "a refused build wrote no index");
-
     lookup(&index, &storage, tenant, &pdf)
         .await
-        .expect("recovered");
+        .expect("the same index recovers");
     assert_eq!(index.counts(), counts(1, 0, 0));
     assert!(object.is_file());
 
@@ -350,6 +582,23 @@ async fn storage_and_memory_failures_are_retryable_and_publish_nothing() {
         .await
         .expect("recovered read");
     assert_eq!(restarted.counts(), counts(0, 1, 0));
+
+    // Memory held elsewhere starves a cold build, which writes nothing; the
+    // same index builds once the pressure is released.
+    let other = DataTenantId::new_v7();
+    let memory = ByteLedger::new(u64::MAX);
+    let pressured = Arc::new(CitationIndex::new(memory.clone(), u64::MAX));
+    let pressure = memory.try_charge(u64::MAX).expect("all process memory");
+    let busy = lookup(&pressured, &storage, other, &pdf).await;
+    assert!(matches!(busy, Err(BlockError::Busy { .. })), "{busy:?}");
+    assert_eq!(pressured.counts(), IndexCounts::default());
+    assert_eq!(probe.puts_under(&index_prefix(other)), 0, "nothing written");
+    drop(pressure);
+    lookup(&pressured, &storage, other, &pdf)
+        .await
+        .expect("the same index builds once memory is free");
+    assert_eq!(pressured.counts(), counts(1, 0, 0));
+    assert_eq!(probe.puts_under(&index_prefix(other)), 1);
 }
 
 /// A document the extractor refuses is refused on every lookup and never
@@ -386,4 +635,44 @@ async fn refused_documents_are_never_recorded() {
     let path = tenant_path::citation_index(tenant, &Sha256Hex::digest(&broken), &pdf_profile())
         .expect("valid path");
     assert!(!root.path().join(&path.full).exists());
+}
+
+/// Singleton arrays own backing storage even when the encoded payload is tiny.
+/// Both cold builds and reloads must back off without publishing a partial entry.
+///
+/// # Panics
+/// Panics if either path bypasses admission, leaks a charge, or cannot recover.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_json_requires_memory_on_build_and_reload() {
+    let (_root, storage) = storage();
+    let tenant = DataTenantId::new_v7();
+    let chain = format!("{}0{}", "[".repeat(100), "]".repeat(100));
+    let json = format!("[{}]", vec![chain; 40].join(","));
+    for expected in [counts(1, 0, 0), counts(0, 1, 0)] {
+        let memory = ByteLedger::new(2_000_000);
+        let index = Arc::new(CitationIndex::new(memory.clone(), u64::MAX));
+        let read = || {
+            lookup_as(
+                &index,
+                &storage,
+                tenant,
+                json.as_bytes(),
+                MediaFormat::Json,
+                ExtractLimits::default(),
+            )
+        };
+        let slots = (4000 * 4 * size_of::<serde_json::Value>()) as u64;
+        let pressure = memory
+            .try_charge(2_000_000 - slots)
+            .expect("only array slots fit");
+        assert!(matches!(read().await, Err(BlockError::Busy { .. })));
+        assert_eq!(memory.used(), pressure.bytes());
+        assert_eq!(index.counts(), IndexCounts::default());
+        drop(pressure);
+        let output = read().await.expect("recovered").expect("valid JSON");
+        assert!(matches!(output, ExtractOutput::Json { .. }));
+        assert_eq!(index.counts(), expected);
+        drop(index);
+        assert_eq!(memory.used(), 0);
+    }
 }

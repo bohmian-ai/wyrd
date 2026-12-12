@@ -3114,7 +3114,7 @@ async fn queued_subject_authority_survives_restart() -> Result<(), ServerJourney
     let first = settled(EngineOutcome::Retry(retryable), &["retrying"]).await?;
     seed.make_retry_due(execution).await?;
     let second = settled(
-        EngineOutcome::Completed(drift_outcome(None)?),
+        EngineOutcome::Completed(drift_outcome(None)?.into()),
         &["completed", "errored"],
     )
     .await?;
@@ -3275,7 +3275,7 @@ async fn cancel_and_revocation_fence_unfinished_work() -> Result<(), ServerJourn
     let stop = CancellationToken::new();
     let task = tokio::spawn(runtime.run(stop.clone()));
 
-    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let done = enqueue().await?;
     let completed = reached(done, "completed").await?;
     if cancel(done).await? || seed.execution(done).await? != completed {
@@ -3283,7 +3283,7 @@ async fn cancel_and_revocation_fence_unfinished_work() -> Result<(), ServerJourn
     }
 
     script.hold();
-    script.push(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let stopped = enqueue().await?;
     entered(&script, 2).await?;
     if !cancel(stopped).await? || cancel(stopped).await? {
@@ -3302,7 +3302,7 @@ async fn cancel_and_revocation_fence_unfinished_work() -> Result<(), ServerJourn
     }
 
     script.hold();
-    script.push(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let active = enqueue().await?;
     entered(&script, 3).await?;
     let waiting = enqueue().await?;
@@ -3788,7 +3788,7 @@ async fn runner_transitions_record_lifecycle_status() -> Result<(), ServerJourne
         message: format!("the scripted attempt failed with {code}"),
     };
 
-    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let completed = journey.enqueue().await?;
     journey.await_newest(completed, "completed").await?;
     journey
@@ -3813,7 +3813,7 @@ async fn runner_transitions_record_lifecycle_status() -> Result<(), ServerJourne
         .await?;
 
     script.hold();
-    script.push(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let held = journey.enqueue().await?;
     journey.await_newest(held, "running").await?;
     script.release();
@@ -3885,7 +3885,7 @@ async fn running_cancellation_and_revocation_record_cancelled_status()
     let task = tokio::spawn(journey.runtime(&script)?.run(stop.clone()));
 
     script.hold();
-    script.push(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let stopped = journey.enqueue().await?;
     journey.await_newest(stopped, "running").await?;
     if journey.cancel(stopped).await? != "cancelled" {
@@ -3894,7 +3894,7 @@ async fn running_cancellation_and_revocation_record_cancelled_status()
     journey.await_newest(stopped, "cancelled").await?;
     script.release();
     // The one slot runs the probe only after the released worker settles.
-    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let probe = journey.enqueue().await?;
     journey.await_newest(probe, "completed").await?;
     if journey.seed.execution(stopped).await?.status != "cancelled" {
@@ -3905,7 +3905,7 @@ async fn running_cancellation_and_revocation_record_cancelled_status()
         .await?;
 
     script.hold();
-    script.push(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let active = journey.enqueue().await?;
     journey.await_newest(active, "running").await?;
     let waiting = journey.enqueue().await?;

@@ -1311,7 +1311,7 @@ impl ActionExecutor for CodeExecutor {
         };
         let (output, provenance) = self.run(code, &call.inputs, call.deadline).await?;
         Ok(ActionOutput {
-            output,
+            output: output.into(),
             provenance: Some(provenance),
         })
     }

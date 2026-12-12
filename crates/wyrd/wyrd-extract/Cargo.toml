@@ -21,9 +21,11 @@ jpeg-decoder = { workspace = true }
 lopdf = { workspace = true }
 png = { workspace = true }
 quick-xml = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 tiff = { workspace = true }
+wyrd-runtime = { workspace = true }
 wyrd-spec = { workspace = true }
 zip = { workspace = true }
 

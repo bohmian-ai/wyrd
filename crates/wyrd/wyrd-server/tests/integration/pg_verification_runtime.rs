@@ -744,7 +744,7 @@ fn drift_outcome(
 ///
 /// # Panics
 /// Panics when a static feature name is invalid.
-fn drifting_report() -> ExecutedOutcome {
+fn drifting_report() -> vala_verify::blocks::Retained<ExecutedOutcome> {
     let features = [
         ("latency", 3.0, DriftVerdict::Drift),
         ("tokens", 0.1, DriftVerdict::NoDrift),
@@ -773,13 +773,14 @@ fn drifting_report() -> ExecutedOutcome {
             verdict: DriftVerdict::Drift,
         },
     )
+    .into()
 }
 
 /// An inconclusive Drift outcome that scored no feature.
 ///
 /// # Panics
 /// Panics when the static drift check is invalid.
-fn unscored_report() -> ExecutedOutcome {
+fn unscored_report() -> vala_verify::blocks::Retained<ExecutedOutcome> {
     drift_outcome(
         VerificationVerdict::Inconclusive,
         RequirementOutcome::Inconclusive,
@@ -789,6 +790,7 @@ fn unscored_report() -> ExecutedOutcome {
             verdict: DriftVerdict::Inconclusive,
         },
     )
+    .into()
 }
 
 /// The requirement ID of the fixture Verifier's one drift check.

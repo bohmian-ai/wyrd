@@ -7,9 +7,9 @@
 //! rather than queueing it, and a write charge that does not fit refuses
 //! that write. [`Workspaces::open`] creates a fresh directory below the
 //! server's verification scratch root and stages each declared file into it
-//! through [`TenantEvidence::stage`], which streams the object from storage
-//! straight to disk and verifies it there, so evidence never passes through
-//! process memory whole. A verified file is then renamed into `inputs/`;
+//! through [`TenantEvidence::stage`]. A download streams to disk with each
+//! chunk charged. The execution may separately retain the verified source
+//! for later mounts and citation checks. A verified file moves into `inputs/`;
 //! uploaded evidence declared as an archive is unpacked from its staged file
 //! after [`zip_guard`] or the equivalent tar.gz checks, each entry streamed
 //! to its own file, and the staged archive removed. A JSON input is encoded
@@ -44,7 +44,7 @@ use sha2::Digest as _;
 use skald_spec::MediaFormat;
 use skald_tool::ToolError;
 use vala_verify::blocks::{BlockError, CallInput, CallValue, EvidenceReferences, tool_error};
-use wyrd_extract::{EXTRACT_VERSION, Extraction, lines, units, zip_guard};
+use wyrd_extract::{EXTRACT_VERSION, ExtractError, Extraction, Units, lines, zip_guard};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger, ProcessResources};
 use wyrd_spec::auth::Sha256Hex;
 use wyrd_spec::error::WyrdError;
@@ -113,8 +113,8 @@ impl Workspaces {
     /// hold refuse the open at once, so no waiter queue can grow toward
     /// execution deadlines and the execution is deferred instead. Each file
     /// is charged to scratch for its declared size before it is fetched,
-    /// then streamed into the workspace's private staging directory and
-    /// verified there; a JSON input is encoded and charged to process memory
+    /// then staged from a verified source or streamed and checked on disk.
+    /// A JSON input is encoded and charged to process memory
     /// instead. Only once every file is staged or encoded are they placed
     /// under `/inputs` on the blocking pool. An Artifact file keeps its stored
     /// content type only as a hint for `fs.extract`; it is never unpacked.
@@ -128,7 +128,7 @@ impl Workspaces {
     ///
     /// Profiled as `debug` spans inside the engine phase:
     /// `verification.workspace.open` for the whole open, a
-    /// `verification.workspace.stage` per streamed file, and
+    /// `verification.workspace.stage` per staged file, and
     /// `verification.workspace.install` for the blocking placement pass.
     #[tracing::instrument(
         level = "debug",
@@ -682,9 +682,9 @@ type Unit = (Citation, String);
 /// returns it once. Shared as [`HeldUnits`]; the units are only lent out.
 struct EvidenceUnits {
     /// The units.
-    units: Box<[Unit]>,
+    units: Vec<Unit>,
     /// The process memory the units take, as [`Workspace::held`] counts it.
-    _memory: Option<ByteCharge>,
+    _memory: ByteCharge,
 }
 
 impl std::ops::Deref for EvidenceUnits {
@@ -1504,9 +1504,9 @@ impl Workspace {
         );
         let piece = (out.room() / 8).max(4);
         let mut next = None;
-        let pieces = units
-            .iter()
-            .flat_map(|(locator, text)| pieces(text, piece).map(move |text| (locator, text)));
+        let pieces = units.flat_map(|(locator, text)| {
+            pieces(text, piece).map(move |text| (locator.clone(), text))
+        });
         for (index, (locator, text)) in pieces.enumerate().skip(start) {
             if !out.push(json!({"locator": locator, "text": text})) {
                 if out.items.is_empty() {
@@ -1685,13 +1685,13 @@ impl Workspace {
                 continue;
             };
             for (locator, line) in lines(&text) {
-                let Some(found) = matcher.find(&line) else {
+                let Some(found) = matcher.find(line) else {
                     continue;
                 };
                 let hit = json!({
                     "path": path,
                     "locator": locator,
-                    "snippet": snippet(&line, found.start()),
+                    "snippet": snippet(line, found.start()),
                     "sources": sources,
                 });
                 if !matches.push(hit) {
@@ -1826,26 +1826,26 @@ impl Workspace {
     fn units_of(&self, path: &str) -> Result<Result<HeldUnits, &'static str>, ToolError> {
         let (host, _) = self.file(path)?;
         if let Some(view) = self.input_view(path) {
+            let mut found = Units::new(self.projection_charge());
             let (slot, format, precise) = match view {
                 InputView::Unavailable(why) => return Ok(Err(why)),
-                InputView::Whole(slot) => return Ok(Ok(self.held(whole(slot))?)),
+                InputView::Whole(slot) => return Ok(Ok(Self::held(&slot, found, false)?)),
                 InputView::Selected(slot, selection) => {
                     let size = std::fs::metadata(&host).map_err(failed)?.len();
-                    let _held = self.charge_memory(size)?;
+                    let source = self.charge_memory(size)?;
                     let bytes = std::fs::read(&host).map_err(failed)?;
-                    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                    let mut decoded = self.projection_charge();
+                    let Ok(value) =
+                        wyrd_extract::decode(&bytes, &mut decoded).map_err(|_| memory_busy())?
+                    else {
                         return Ok(Err("does not read as JSON"));
                     };
-                    let leaves = units(&ExtractOutput::Json { value }, b"")
-                        .into_iter()
-                        .map(|(locator, text)| match locator {
-                            Locator::JsonPointer(leaf) => {
-                                (Locator::JsonPointer(format!("{selection}{leaf}")), text)
-                            }
-                            other => (other, text),
-                        })
-                        .collect();
-                    return Ok(Ok(self.held(cited(&slot, leaves, true))?));
+                    drop(bytes);
+                    drop(source);
+                    found.json(&value, &selection).map_err(|_| memory_busy())?;
+                    drop(value);
+                    drop(decoded);
+                    return Ok(Ok(Self::held(&slot, found, true)?));
                 }
                 InputView::Units {
                     slot,
@@ -1856,16 +1856,15 @@ impl Workspace {
             let size = std::fs::metadata(&host).map_err(failed)?.len();
             let _held = self.charge_memory(size)?;
             let bytes = std::fs::read(&host).map_err(failed)?;
-            let found = match format {
-                Some(format) => {
-                    match self.indexed(&bytes, format, |output| units(output, &bytes))? {
-                        Ok(found) => found,
-                        Err(_) => return Ok(Err("does not read as its format")),
-                    }
+            if let Some(format) = format {
+                match self.indexed(&bytes, format, |output| found.document(output, &bytes))? {
+                    Ok(result) => result.map_err(|_| memory_busy())?,
+                    Err(_) => return Ok(Err("does not read as its format")),
                 }
-                None => std::str::from_utf8(&bytes).map(lines).unwrap_or_default(),
-            };
-            return Ok(Ok(self.held(cited(&slot, found, precise))?));
+            } else if let Ok(text) = std::str::from_utf8(&bytes) {
+                found.lines(text).map_err(|_| memory_busy())?;
+            }
+            return Ok(Ok(Self::held(&slot, found, precise)?));
         }
         let registered = {
             let views = self
@@ -1911,38 +1910,89 @@ impl Workspace {
         bytes: &[u8],
         format: MediaFormat,
         project: impl FnOnce(&ExtractOutput) -> T,
-    ) -> Result<Result<T, wyrd_extract::ExtractError>, ToolError> {
-        let limits = self.limits.extract();
+    ) -> Result<Result<T, ExtractError>, ToolError> {
         let Some(index) = &self.index else {
-            return Ok(Extraction::new(&limits)
-                .run(bytes, format)
+            let mut held = self.memory.as_ref().map(ByteLedger::empty_charge);
+            return Ok(self
+                .extract_document(bytes, format, held.as_mut())?
                 .map(|output| project(&output)));
         };
         index
-            .output(bytes, format, &limits)
+            .output(bytes, format, &self.limits.extract())
             .map(|found| found.map(|indexed| project(&indexed.output)))
             .map_err(host_stop)
     }
 
-    /// `units` holding process memory for their materialized form: each
-    /// unit's own size plus the slot, text, and JSON pointer it owns.
+    /// Extract directly for an explicit tool call or a workspace without an
+    /// index. The caller keeps the charge while it uses the output.
+    ///
+    /// # Errors
+    /// Returns a busy host stop when the output cannot grow. A document
+    /// refusal stays distinct so each tool can report it to the model.
+    fn extract_document(
+        &self,
+        bytes: &[u8],
+        format: MediaFormat,
+        held: Option<&mut ByteCharge>,
+    ) -> Result<Result<ExtractOutput, ExtractError>, ToolError> {
+        let limits = self.limits.extract();
+        match held {
+            Some(charge) => Extraction::charged(&limits, charge)
+                .run_charged(bytes, format)
+                .map_err(|_| memory_busy()),
+            None => Ok(Extraction::new(&limits).run(bytes, format)),
+        }
+    }
+
+    /// Standalone workspaces can run without process resources. Hosted
+    /// workspaces always use the process ledger, including during projection.
+    fn projection_charge(&self) -> ByteCharge {
+        self.memory.as_ref().map_or_else(
+            || ByteLedger::new(u64::MAX).empty_charge(),
+            ByteLedger::empty_charge,
+        )
+    }
+
+    /// Move projected buffers into citations. Admit the destination slots
+    /// and their source names while the original vector still exists.
     ///
     /// # Errors
     /// Returns a busy host stop when process memory cannot hold them.
-    fn held(&self, units: Box<[Unit]>) -> Result<HeldUnits, ToolError> {
-        let bytes: usize = units
-            .iter()
-            .map(|(citation, text)| {
-                let pointer = match &citation.locator {
-                    Some(Locator::JsonPointer(pointer)) => pointer.len(),
-                    _ => 0,
-                };
-                size_of::<Unit>() + citation.slot.as_str().len() + text.len() + pointer
-            })
-            .sum();
+    fn held(slot: &SlotName, found: Units, precise: bool) -> Result<HeldUnits, ToolError> {
+        let (items, mut memory) = found.into_parts();
+        let capacity = items.len().max(1);
+        let bytes =
+            size_of::<EvidenceUnits>() + capacity * (size_of::<Unit>() + slot.as_str().len());
+        memory.try_grow(bytes as u64).map_err(|_| memory_busy())?;
+        let mut units = Vec::with_capacity(capacity);
+        let mut released = items.capacity() * size_of::<(Locator, String)>();
+        for (locator, text) in items {
+            if !precise && let Locator::JsonPointer(pointer) = &locator {
+                released += pointer.capacity();
+            }
+            units.push((
+                Citation {
+                    slot: slot.clone(),
+                    locator: precise.then_some(locator),
+                    quote: None,
+                },
+                text,
+            ));
+        }
+        if units.is_empty() {
+            units.push((
+                Citation {
+                    slot: slot.clone(),
+                    locator: None,
+                    quote: None,
+                },
+                String::new(),
+            ));
+        }
+        memory.shrink(released as u64);
         Ok(Arc::new(EvidenceUnits {
-            _memory: self.charge_memory(bytes as u64)?,
             units,
+            _memory: memory,
         }))
     }
 
@@ -1961,7 +2011,8 @@ impl Workspace {
     /// `extraction_refused` when the extractor refuses it, `output_path`
     /// for an output outside `/work`, `output_exists` for one already
     /// present, and `work_budget` for one over the `/work` budget. A local
-    /// IO or serialization failure is an [`invocation`] failure.
+    /// IO or serialization failure is an [`invocation`] failure. Insufficient
+    /// process memory or scratch stops the call busy.
     pub fn extract(&self, path: &str, output_path: &str) -> Result<Value, ToolError> {
         let (host, sources) = self.file(path)?;
         let format = self
@@ -1986,8 +2037,8 @@ impl Workspace {
         let size = std::fs::metadata(&host).map_err(failed)?.len();
         let mut held = self.charge_memory(size)?;
         let bytes = std::fs::read(&host).map_err(failed)?;
-        let output = Extraction::new(&self.limits.extract())
-            .run(&bytes, format)
+        let output = self
+            .extract_document(&bytes, format, held.as_mut())?
             .map_err(|error| {
                 invalid(
                     "extraction_refused",
@@ -1997,14 +2048,8 @@ impl Workspace {
                     "a well-formed document within the extraction limits",
                 )
             })?;
-        // The encoding streams from the extracted value into its staged
-        // file, so it is never held in memory whole. Its exact counted
-        // length is admitted to scratch before it is written, and stands in
-        // for the extracted value's own size in memory while it streams.
+        // Only the staged file holds the complete encoding.
         let written = crate::verification::encoded_len(&output, true);
-        if let Some(held) = &mut held {
-            held.try_grow(written).map_err(|_| memory_busy())?;
-        }
         match self.admit_write(written) {
             Ok(()) => {}
             Err(WriteRefusal::Scratch) => {
@@ -2049,9 +2094,11 @@ impl Workspace {
         });
         let view = input
             .map(|(slot, precise)| -> Result<ExtractedView, ToolError> {
+                let mut found = Units::new(self.projection_charge());
+                found.document(&output, &bytes).map_err(|_| memory_busy())?;
                 Ok(ExtractedView {
                     digest,
-                    units: self.held(cited(slot, units(&output, &bytes), precise))?,
+                    units: Self::held(slot, found, precise)?,
                 })
             })
             .transpose()?;
@@ -2655,40 +2702,6 @@ fn tree_refused(path: &str, reason: &str) -> ToolError {
         format!("{path} cannot be published: {reason}"),
         "a tree of regular files and directories with distinct UTF-8 names",
     )
-}
-
-/// The one whole-source unit of `slot`, for evidence with no located text.
-fn whole(slot: SlotName) -> Box<[Unit]> {
-    Box::new([(
-        Citation {
-            slot,
-            locator: None,
-            quote: None,
-        },
-        String::new(),
-    )])
-}
-
-/// `units` of one original `slot`, each with its canonical citation: at its
-/// location when `precise`, otherwise naming the whole source while keeping
-/// its text searchable. No units at all is one whole-source unit.
-fn cited(slot: &SlotName, units: Vec<(Locator, String)>, precise: bool) -> Box<[Unit]> {
-    if units.is_empty() {
-        return whole(slot.clone());
-    }
-    units
-        .into_iter()
-        .map(|(locator, text)| {
-            (
-                Citation {
-                    slot: slot.clone(),
-                    locator: precise.then_some(locator),
-                    quote: None,
-                },
-                text,
-            )
-        })
-        .collect()
 }
 
 /// A writer hashing every byte it passes to `inner`.

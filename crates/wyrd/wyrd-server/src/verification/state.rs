@@ -57,8 +57,9 @@ use super::inputs::InputResolver;
 use super::results::{ResultPayloadBuilder, ResultRun};
 use crate::scribe_outbox::{ScribeOutbox, ScribeSink, ScribeWrite, revision_batch_id};
 use crate::state::AppState;
+use vala_verify::blocks::Retained;
 use wyrd_runtime::outbox::Reservation;
-use wyrd_runtime::resources::{Workload, WorkloadManager};
+use wyrd_runtime::resources::{ByteCharge, Workload, WorkloadManager};
 
 /// The table every revision is a row of, and the logical table of every
 /// revision's batch fence.
@@ -136,25 +137,12 @@ pub enum StateError {
 
 /// The one terminal decision an execution's state holds: a selected
 /// outcome or a recorded failure, whichever was accepted first.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Decision {
     /// The outcome the execution completes with.
-    Selected(TerminalSelection),
+    Selected(Retained<TerminalSelection>),
     /// How the execution ended without an outcome.
     Failed(TerminalFailure),
-}
-
-impl Decision {
-    /// The decision `state` holds, if any. A state holding both, which no
-    /// writer produces, is read as its selection.
-    #[must_use]
-    pub fn of(state: &ExecutionState) -> Option<Self> {
-        state
-            .terminal
-            .clone()
-            .map(Self::Selected)
-            .or_else(|| state.failure.clone().map(Self::Failed))
-    }
 }
 
 /// The execution identities every revision's row records.
@@ -267,6 +255,10 @@ const CAPACITY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 struct Held {
     /// The live state steps read and change.
     state: ExecutionState,
+    /// Hosted outputs retained by this claim's invocation settlements.
+    action_memory: Option<ByteCharge>,
+    /// Hosted outputs moved into the terminal selection.
+    terminal_memory: Option<ByteCharge>,
     /// Changes applied to `state` since the claim; a change's ticket is this
     /// count once it is applied.
     changes: u64,
@@ -287,6 +279,8 @@ impl Held {
     const fn new(state: ExecutionState, revision: i64) -> Self {
         Self {
             state,
+            action_memory: None,
+            terminal_memory: None,
             changes: 0,
             revision,
             covered: 0,
@@ -295,10 +289,30 @@ impl Held {
         }
     }
 
-    /// A copy of the terminal decision the state holds, as
-    /// [`Decision::of`] reads it; `None` when nothing is decided.
+    /// Mandatory settlement cannot be refused after acceptance. Account
+    /// for the copied buffers before cloning and release them with the copy.
+    fn settlement_memory(&self, include_actions: bool) -> Option<ByteCharge> {
+        let terminal = self.terminal_memory.as_ref();
+        let actions = self.action_memory.as_ref().filter(|_| include_actions);
+        let mut copy = terminal.or(actions)?.sibling();
+        copy.grow_infallible(
+            terminal.map_or(0, ByteCharge::bytes) + actions.map_or(0, ByteCharge::bytes),
+        );
+        Some(copy)
+    }
+
+    /// A copy of the live terminal decision, if one has been recorded.
     fn decision(&self) -> Option<Decision> {
-        Decision::of(&self.state)
+        self.state
+            .terminal
+            .as_ref()
+            .map(|selection| {
+                Decision::Selected(Retained {
+                    memory: self.settlement_memory(false),
+                    value: selection.clone(),
+                })
+            })
+            .or_else(|| self.state.failure.clone().map(Decision::Failed))
     }
 }
 
@@ -372,7 +386,14 @@ impl Writer {
                 Some(slot) => {
                     let (revision, covers, state) = {
                         let held = self.lock();
-                        (held.revision + 1, held.changes, held.state.clone())
+                        (
+                            held.revision + 1,
+                            held.changes,
+                            Retained {
+                                memory: held.settlement_memory(true),
+                                value: held.state.clone(),
+                            },
+                        )
                     };
                     let row = Arc::clone(&self.row);
                     // Preparation is mandatory drain: it begins without
@@ -753,15 +774,18 @@ impl RunState {
     /// because the writer broke or lost its lease.
     pub fn select(
         &self,
-        outcome: &ExecutedOutcome,
+        outcome: Retained<ExecutedOutcome>,
         started_at: DateTime<Utc>,
     ) -> Result<Decision, StateError> {
         self.decide(|| {
-            Decision::Selected(TerminalSelection {
-                result_id: VerificationResultId::new_v7(),
-                started_at,
-                ended_at: Utc::now(),
-                outcome: outcome.clone(),
+            Decision::Selected(Retained {
+                memory: outcome.memory,
+                value: TerminalSelection {
+                    result_id: VerificationResultId::new_v7(),
+                    started_at,
+                    ended_at: Utc::now(),
+                    outcome: outcome.value,
+                },
             })
         })
     }
@@ -805,7 +829,10 @@ impl RunState {
             return Err(StateError::Stale);
         }
         match decision() {
-            Decision::Selected(selected) => held.state.terminal = Some(selected),
+            Decision::Selected(selected) => {
+                held.state.terminal = Some(selected.value);
+                held.terminal_memory = selected.memory;
+            }
             Decision::Failed(failure) => held.state.failure = Some(failure),
         }
         held.state.input_waits.clear();
@@ -967,11 +994,29 @@ impl RunState {
         &self,
         change: impl FnOnce(&mut ExecutionState) -> Result<bool, String>,
     ) -> Result<(), String> {
+        self.change_with_memory(None, change)
+    }
+
+    /// Transfer newly retained buffers under the same lock as their state.
+    ///
+    /// # Errors
+    /// Refused or stale changes leave the live state's accounting untouched.
+    fn change_with_memory(
+        &self,
+        memory: Option<ByteCharge>,
+        change: impl FnOnce(&mut ExecutionState) -> Result<bool, String>,
+    ) -> Result<(), String> {
         let mut held = self.writer.lock();
         if !self.writer.current(&held) {
             return Err(StateError::Stale.to_string());
         }
         if change(&mut held.state)? {
+            if let Some(charge) = memory {
+                match &mut held.action_memory {
+                    Some(held) => held.merge(charge),
+                    None => held.action_memory = Some(charge),
+                }
+            }
             self.writer.changed(&mut held);
         }
         Ok(())
@@ -1102,9 +1147,9 @@ impl vala_verify::blocks::Checkpoints for RunState {
     async fn settle(
         &self,
         producer: &Producer,
-        settled: &InvocationSettlement,
+        settled: Retained<InvocationSettlement>,
     ) -> Result<(), String> {
-        self.change(|state| {
+        self.change_with_memory(settled.memory, |state| {
             let record = state
                 .invocations
                 .iter_mut()
@@ -1112,7 +1157,7 @@ impl vala_verify::blocks::Checkpoints for RunState {
                     &record.producer == producer && record.settlement.is_none() && !record.released
                 })
                 .ok_or_else(|| "the invocation attempt is not recorded unsettled".to_owned())?;
-            record.settlement = Some(settled.clone());
+            record.settlement = Some(settled.value);
             Ok(true)
         })
     }
@@ -1542,12 +1587,74 @@ mod tests {
             evidence: BTreeMap::new(),
         };
         let started = chrono::Utc::now();
-        let first = state.select(&outcome, started).expect("selected");
-        let second = state.select(&outcome, started).expect("selected");
+        let first = state
+            .select(outcome.clone().into(), started)
+            .expect("selected");
+        let second = state.select(outcome.into(), started).expect("selected");
         assert_eq!(first, second, "both share one selected result");
         scribe.release.add_permits(1);
         settled(&state).await.expect("the selection is accepted");
         assert_eq!(revisions(&scribe).len(), 1);
+    }
+
+    /// The live checkpoint, terminal record and delivery copy each own
+    /// their buffers until the corresponding state or decision is dropped.
+    ///
+    /// # Panics
+    /// Panics if an accepted output loses its charge or a clone leaks one.
+    #[tokio::test]
+    async fn queued_outputs_keep_their_charges_through_settlement() {
+        use vala_verify::blocks::Retained;
+        use wyrd_spec::verification::execution::{InvocationSettlement, StepResult, StepStatus};
+
+        let (state, scribe) = held_state();
+        let ledger = wyrd_runtime::resources::ByteLedger::new(4096);
+        let producer = Producer::plain(&task("extract"), 1);
+        let step = StepResult {
+            id: task("extract"),
+            status: StepStatus::Succeeded,
+            output: Some(Value::String("x".repeat(128))),
+            attempts: 1,
+            duration_ms: 0,
+            reason: None,
+            provenance: None,
+            tool_calls: Vec::new(),
+        };
+        state.begin(&producer).await.expect("begin");
+        state
+            .settle(
+                &producer,
+                Retained {
+                    memory: Some(ledger.try_charge(128).expect("checkpoint")),
+                    value: InvocationSettlement::Action {
+                        result: Box::new(step.clone()),
+                        sources: BTreeSet::new(),
+                    },
+                },
+            )
+            .await
+            .expect("settle");
+        let decision = state
+            .select(
+                Retained {
+                    memory: Some(ledger.try_charge(128).expect("selection")),
+                    value: ExecutedOutcome {
+                        verdict: VerificationVerdict::Passed,
+                        requirements: Vec::new(),
+                        steps: vec![step],
+                        evidence: BTreeMap::new(),
+                    },
+                },
+                chrono::Utc::now(),
+            )
+            .expect("selected");
+        scribe.release.add_permits(3);
+        settled(&state).await.expect("accepted");
+        assert_eq!(ledger.used(), 384);
+        drop(decision);
+        assert_eq!(ledger.used(), 256);
+        drop(state);
+        charged(&ledger, 0).await;
     }
 
     /// Proves a recorded failure is the execution's one decision: a later
@@ -1577,7 +1684,7 @@ mod tests {
             evidence: BTreeMap::new(),
         };
         let selected = state
-            .select(&outcome, chrono::Utc::now())
+            .select(outcome.into(), chrono::Utc::now())
             .expect("the decision reads");
         let refailed = state
             .fail(
@@ -1911,7 +2018,7 @@ mod tests {
             evidence: BTreeMap::new(),
         };
         let selected = state
-            .select(&outcome, chrono::Utc::now())
+            .select(outcome.into(), chrono::Utc::now())
             .expect("selected");
         settled(&state).await.expect("the selection is accepted");
         charged(&memory, 0).await;

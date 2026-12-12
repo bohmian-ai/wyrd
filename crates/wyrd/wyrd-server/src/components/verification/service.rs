@@ -818,7 +818,7 @@ impl<'a> VerificationControl<'a> {
             )
             .instrument(tracing::debug_span!("verification.engine"))
             .await;
-        let mut outcome = match ran {
+        let retained = match ran {
             Ok(outcome) => outcome,
             Err(EngineError::DeadlineExceeded) => return timed_out(),
             // A capacity wait bounded by the deadline that ends with it is
@@ -869,6 +869,8 @@ impl<'a> VerificationControl<'a> {
             }
             Err(error) => return ("errored", Err(WyrdError::internal(error.to_string()))),
         };
+        // Keep the step buffers admitted through staging and compaction.
+        let mut outcome = retained.value;
         // The engine returned the one evidence copy it ran on. The caller's
         // declarations become the input record; the slots the engine added,
         // which no Verifier declares, stay with the outcome, whose output

@@ -38,6 +38,7 @@ use skald_spec::{PreparedSchemas, SharedSchema};
 use thiserror::Error;
 use tokio::time::Instant;
 
+use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::card::verifier::{Action, Check, PathSegment};
 use wyrd_spec::ids::SlotName;
 use wyrd_spec::verification::execution::{
@@ -122,7 +123,7 @@ enum Bound {
     /// The value at `path` in a settled step's output.
     Output {
         /// The step's output, shared with the ledger.
-        output: Arc<Value>,
+        output: Arc<Retained<Value>>,
         /// Field and index selectors below the output.
         path: Vec<PathSegment>,
     },
@@ -171,7 +172,7 @@ impl BoundJson {
 
     /// The value at `path` in a step's `output`, or `None` when `path`
     /// selects nothing.
-    pub(crate) fn output(output: &Arc<Value>, path: &[PathSegment]) -> Option<Self> {
+    pub(crate) fn output(output: &Arc<Retained<Value>>, path: &[PathSegment]) -> Option<Self> {
         scope::find(output, path)?;
         Some(Self(Bound::Output {
             output: Arc::clone(output),
@@ -281,11 +282,54 @@ impl<B> BlockCall<'_, B> {
     }
 }
 
+/// A runtime value and the process memory owned by its hosted buffers.
+/// Bindings share this owner. Only the wire value enters a serialized result.
+#[derive(Debug)]
+pub struct Retained<T> {
+    /// The materialized value.
+    pub value: T,
+    /// Admission for dynamically allocated output, if the producer supplied it.
+    pub memory: Option<ByteCharge>,
+}
+
+impl<T> From<T> for Retained<T> {
+    /// Wrap a value with no hosted allocation to transfer.
+    fn from(value: T) -> Self {
+        Self {
+            value,
+            memory: None,
+        }
+    }
+}
+
+impl<T> Deref for Retained<T> {
+    type Target = T;
+
+    /// Borrow the value while its buffers stay admitted.
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T: PartialEq> PartialEq for Retained<T> {
+    /// Accounting identity does not participate in value equality.
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl<T: PartialEq> PartialEq<T> for Retained<T> {
+    /// Compare against an ordinary wire value.
+    fn eq(&self, other: &T) -> bool {
+        self.value == *other
+    }
+}
+
 /// Data one step action produced.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct ActionOutput {
     /// The output `steps.<id>.output` reads; may embed citations.
-    pub output: Value,
+    pub output: Retained<Value>,
     /// What executed the action.
     pub provenance: Option<CallProvenance>,
 }
@@ -425,7 +469,7 @@ pub trait Checkpoints: Send + Sync {
     async fn settle(
         &self,
         producer: &Producer,
-        settled: &InvocationSettlement,
+        settled: Retained<InvocationSettlement>,
     ) -> Result<(), String>;
 
     /// Record a scheduling decision recovery must reproduce rather than make
@@ -550,7 +594,7 @@ mod tests {
         async fn execute(&self, call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
             match call.inputs.get("from").map(|input| &input.value) {
                 Some(CallValue::Json(value)) => Ok(ActionOutput {
-                    output: Value::clone(value),
+                    output: Value::clone(value).into(),
                     provenance: None,
                 }),
                 _ => Err(BlockError::Terminal {

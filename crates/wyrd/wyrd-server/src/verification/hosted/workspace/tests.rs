@@ -888,8 +888,8 @@ fn extraction_charges_process_memory_and_scratch() {
     let per_line = (size_of::<Unit>() + "evidence".len()) as u64;
     assert_eq!(
         memory.used(),
-        128 * per_line + view_text,
-        "only the evidence view's 128 lines, without their newlines, stay held"
+        size_of::<EvidenceUnits>() as u64 + 128 * per_line + view_text,
+        "only the view owner and its 128 lines, without their newlines, stay held"
     );
     let written = std::fs::metadata(workspace.work_dir().join("a.json"))
         .expect("output")
@@ -1810,16 +1810,21 @@ fn extracted_office_documents_cite_their_original_coordinates() {
     ] {
         workspace.extract(input, output).expect("extracts");
         let bytes = std::fs::read(workspace.host(input).expect("host")).expect("input");
-        let expected = units(
-            &Extraction::new(&HostedLimits::default().extract())
-                .run(&bytes, format)
-                .expect("extracts"),
-            &bytes,
-        );
-        assert!(!expected.is_empty(), "{input}");
+        let mut expected = Units::new(workspace.projection_charge());
+        expected
+            .document(
+                &Extraction::new(&HostedLimits::default().extract())
+                    .run(&bytes, format)
+                    .expect("extracts"),
+                &bytes,
+            )
+            .expect("projects Office units");
+        assert!(!expected.items().is_empty(), "{input}");
         assert_eq!(
             sources(&workspace, output, &references),
             expected
+                .into_parts()
+                .0
                 .into_iter()
                 .map(|(locator, _)| evidence_at(Some(locator)))
                 .collect::<Vec<_>>(),
@@ -1920,6 +1925,42 @@ fn an_undeclared_document_offers_only_its_whole_source() {
         sources(&workspace, "/work/policy.json", &EvidenceReferences::new()),
         [evidence_at(None), evidence_at(None), evidence_at(None)]
     );
+}
+
+/// Many leaves under one escaped key expand into distinct original pointers.
+/// A failed view releases its work and a retry keeps its charge through the last reader.
+///
+/// # Panics
+/// Panics if expansion escapes admission, changes coordinates or leaks memory.
+#[test]
+fn expanded_pointers_hold_memory_through_the_last_reader() {
+    let key = "a~/".repeat(256);
+    let bytes = serde_json::to_vec(&json!({(key): vec![7;512]})).expect("JSON fixture");
+    let path = "/inputs/items.json";
+    let mut workspace = open(vec![staged(path, bytes, MediaFormat::Json)]).expect("materializes");
+    let memory = ByteLedger::new(2 << 20);
+    workspace.memory = Some(memory.clone());
+    let pressure = memory
+        .try_charge(memory.available() - (128 << 10))
+        .expect("pressure");
+    let refused = workspace.units_of(path).map(|_| json!(null));
+    assert!(busy_stop(&refused, "memory"), "{refused:?}");
+    assert_eq!(memory.used(), pressure.bytes());
+    drop(pressure);
+    let view = workspace.evidence(path).expect("fits on retry");
+    assert_eq!(view.len(), 512);
+    let token = "a~0~1".repeat(256);
+    assert_eq!(
+        view[511].0.locator,
+        Some(Locator::JsonPointer(format!("/{token}/511")))
+    );
+    let held = memory.used();
+    assert!(held >= (512 * token.len()) as u64);
+    let reader = Arc::clone(&view);
+    drop(view);
+    assert_eq!(memory.used(), held);
+    drop(reader);
+    assert_eq!(memory.used(), 0);
 }
 
 /// An `/inputs` file's materialized evidence units, ordinary lines and a

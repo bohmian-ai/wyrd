@@ -44,6 +44,10 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{CoalesceConfig, ReadAtRequest, ReadAtStream, VortexReadAt};
 #[cfg(test)]
 use vortex::layout::LayoutReaderRef;
+use vortex::layout::layouts::chunked::Chunked as ChunkedLayoutTag;
+use vortex::layout::layouts::dict::Dict as DictLayoutTag;
+use vortex::layout::layouts::struct_::Struct as StructLayoutTag;
+use vortex::layout::layouts::zoned::Zoned as ZonedLayoutTag;
 use vortex::layout::segments::{SegmentCache, SegmentFuture, SegmentId, SegmentSource};
 use vortex::session::VortexSession;
 use vortex_datafusion::reader::VortexReaderFactory;
@@ -1746,8 +1750,9 @@ impl Drop for PendingRestartBlockGuard<'_> {
 /// drops.
 #[derive(Debug)]
 pub(crate) struct CachedFrontCodedFingerprintsEntry {
-    /// Compact 16-byte-per-code 128-bit fingerprint table.
-    pub(crate) table: DictFingerprintTable,
+    /// Compact 16-byte-per-code 128-bit fingerprint table shared zero-copy
+    /// across warm cross-query hits.
+    pub(crate) table: Arc<DictFingerprintTable>,
     /// Original front-coded source array retained for O(1) single-block
     /// deferred exact-byte resolution on collision or Top-K winner emission.
     raw_encoded: vortex::array::ArrayRef,
@@ -1758,6 +1763,10 @@ pub(crate) struct CachedFrontCodedFingerprintsEntry {
     /// Query-execution memory reservation held for the exact lifetime of this
     /// retained entry (`16 B/code` table + validity + defined struct/map overhead).
     _reservation: Option<MemoryReservation>,
+    /// Optional handle pinning the cross-query [`ResidentFrontCodedFingerprints`]
+    /// entry (and its [`MetadataReservation`]) alive while any warm borrower
+    /// still references `table` or `raw_encoded`, even after cache eviction.
+    _resident: Option<Arc<ResidentFrontCodedFingerprints>>,
     /// Test-only counter of deferred restart-block decodes performed via
     /// [`Self::resolve_entry_bytes_into`].
     #[cfg(test)]
@@ -1783,10 +1792,11 @@ impl CachedFrontCodedFingerprintsEntry {
         raw_encoded: vortex::array::ArrayRef,
     ) -> Self {
         Self {
-            table,
+            table: Arc::new(table),
             raw_encoded,
             block_memo: std::sync::Mutex::new(RestartBlockMemo::default()),
             _reservation: None,
+            _resident: None,
             resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
             decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
             max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
@@ -2319,13 +2329,13 @@ fn build_front_coded_fingerprints_direct(
                 "corrupt front-coded dictionary entry at index {idx}"
             ))
         })?;
-        let needed_len = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
-            encoded.len()
+        let (shared, suffix) = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+            (0_usize, encoded)
         } else {
-            let (shared, suffix) = parse_front_coded_prefix(encoded, idx, rolling_buf.len())
-                .map_err(FrontCodedDecodeErr::Vortex)?;
-            shared.saturating_add(suffix.len())
+            parse_front_coded_prefix(encoded, idx, rolling_buf.len())
+                .map_err(FrontCodedDecodeErr::Vortex)?
         };
+        let needed_len = shared.saturating_add(suffix.len());
         if needed_len > reserved_rolling_cap {
             let next_cap = needed_len.next_power_of_two();
             let delta = next_cap.saturating_sub(reserved_rolling_cap);
@@ -2339,15 +2349,8 @@ fn build_front_coded_fingerprints_direct(
             rolling_buf.reserve(next_cap.saturating_sub(rolling_buf.len()));
             reserved_rolling_cap = rolling_buf.capacity();
         }
-        if idx % FRONT_CODE_BLOCK_SIZE == 0 {
-            rolling_buf.clear();
-            rolling_buf.extend_from_slice(encoded);
-        } else {
-            let (shared, suffix) = parse_front_coded_prefix(encoded, idx, rolling_buf.len())
-                .map_err(FrontCodedDecodeErr::Vortex)?;
-            rolling_buf.truncate(shared);
-            rolling_buf.extend_from_slice(suffix);
-        }
+        rolling_buf.truncate(shared);
+        rolling_buf.extend_from_slice(suffix);
         fingerprints.push([
             primary_hasher.hash_bytes(&rolling_buf),
             secondary_hasher.hash_bytes(&rolling_buf),
@@ -2370,13 +2373,14 @@ fn build_front_coded_fingerprints_direct(
         .map(|pool| MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo").register(&pool));
 
     Ok(CachedFrontCodedFingerprintsEntry {
-        table: DictFingerprintTable {
+        table: Arc::new(DictFingerprintTable {
             fingerprints: fingerprints.into_boxed_slice(),
             validity: (!all_valid).then(|| mask.to_bit_buffer()),
-        },
+        }),
         raw_encoded: values.clone(),
         block_memo: std::sync::Mutex::new(RestartBlockMemo::with_reservation(memo_res)),
         _reservation: table_res,
+        _resident: None,
         #[cfg(test)]
         resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
         #[cfg(test)]
@@ -3336,6 +3340,9 @@ enum ColdFlightAcquire<'a> {
 pub(crate) struct FrontCodedDictCache {
     /// Node-wide tenant-isolated Layer-1/dict cache.
     immutable_file_cache: Arc<ImmutableFileCache>,
+    /// Optional Oracle metadata memory root governing cross-query resident
+    /// front-coded fingerprint tables.
+    metadata_resources: Option<OracleMetadataResources>,
     /// Per-attempt cancellation and memory-pool context.
     attempt: Arc<VortexAttemptContext>,
     /// Mapping `(object, values_segment_id) -> (col_id, dict_slice_id)`
@@ -3422,6 +3429,7 @@ impl FrontCodedDictCache {
     ) -> Self {
         Self {
             immutable_file_cache,
+            metadata_resources: None,
             attempt,
             dict_slices,
             cold_in_flight: std::sync::Mutex::new(HashMap::new()),
@@ -3434,6 +3442,19 @@ impl FrontCodedDictCache {
                 None,
             )),
         }
+    }
+
+    /// Attaches an [`OracleMetadataResources`] root so immutable
+    /// 16-byte-per-code fingerprint tables can be admitted into the governed
+    /// cross-query [`FrontCodedFingerprintsStore`] under the Oracle memory
+    /// ledger.
+    #[must_use]
+    pub(crate) fn with_metadata_resources(
+        mut self,
+        metadata_resources: Option<OracleMetadataResources>,
+    ) -> Self {
+        self.metadata_resources = metadata_resources;
+        self
     }
 
     /// Records `key` as a Vortex-confirmed front-coded dictionary deferred for
@@ -3641,6 +3662,44 @@ impl FrontCodedDictCache {
         } else {
             None
         };
+        if let Some(key) = cache_key
+            && let Some(resident) = self
+                .immutable_file_cache
+                .front_coded_fingerprints()
+                .get(key)
+        {
+            let memo_res = self.attempt.memory_pool().map(|pool| {
+                MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo").register(&pool)
+            });
+            let entry = Arc::new(CachedFrontCodedFingerprintsEntry {
+                table: Arc::clone(&resident.table),
+                raw_encoded: resident.raw_encoded.clone(),
+                block_memo: std::sync::Mutex::new(RestartBlockMemo::with_reservation(memo_res)),
+                _reservation: None,
+                _resident: Some(resident),
+                #[cfg(test)]
+                resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut guard = self
+                .fingerprints_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
+                guard.retain(|_, weak| weak.strong_count() > 0);
+                if guard.len() >= MAX_FINGERPRINT_CACHE_ENTRIES {
+                    guard.clear();
+                }
+            }
+            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+                return Ok(existing);
+            }
+            guard.insert(key, Arc::downgrade(&entry));
+            return Ok(entry);
+        }
         let entry = match build_front_coded_fingerprints_direct(
             values,
             exec_ctx,
@@ -3656,6 +3715,16 @@ impl FrontCodedDictCache {
             }
         };
         if let Some(key) = cache_key {
+            if let Some(resources) = self.metadata_resources.as_ref() {
+                self.immutable_file_cache
+                    .front_coded_fingerprints()
+                    .insert_governed(
+                        key,
+                        Arc::clone(&entry.table),
+                        entry.raw_encoded.clone(),
+                        resources,
+                    );
+            }
             let mut guard = self
                 .fingerprints_cache
                 .lock()
@@ -4946,6 +5015,264 @@ impl OpenedVortexFileCache {
     }
 }
 
+/// Immutable cross-query resident entry for one front-coded dictionary's
+/// 16-byte-per-code fingerprint table and compressed source array, governed
+/// strictly by [`OracleMetadataResources`].
+///
+/// Retains zero query-execution [`MemoryReservation`] handles so individual
+/// query pools settle to `0` immediately upon completion while subsequent
+/// queries reuse the fingerprint table with zero rebuilds and zero flat-dict
+/// expansion. Its retained bytes are charged to the shared Oracle metadata
+/// ledger via [`MetadataReservation`] and remain charged until both the cache
+/// and all warm borrowers drop their `Arc` handles.
+#[derive(Debug)]
+pub(crate) struct ResidentFrontCodedFingerprints {
+    /// Shared immutable 16-byte-per-code fingerprint table.
+    table: Arc<DictFingerprintTable>,
+    /// Original front-coded source array retained for O(1) deferred
+    /// single-block exact-byte resolution on collision or Top-K winner emission.
+    raw_encoded: vortex::array::ArrayRef,
+    /// Exact retained byte weight for this resident entry (table + compressed
+    /// source + resident struct + `Arc` header + slot metadata).
+    #[cfg(test)]
+    charged_bytes: usize,
+    /// Oracle metadata ledger reservation released when the cache and every
+    /// warm borrower drop their `Arc<ResidentFrontCodedFingerprints>`.
+    _reservation: MetadataReservation,
+}
+
+/// Internal LRU slot inside [`FrontCodedFingerprintsStore`].
+struct ResidentFingerprintSlot {
+    /// Resident fingerprint entry holding its [`MetadataReservation`].
+    entry: Arc<ResidentFrontCodedFingerprints>,
+    /// Monotonic access tick for LRU eviction when `OracleMetadataResources`
+    /// refuses a new admission under memory pressure.
+    last_access: u64,
+}
+
+/// Mutable state owned directly by an [`ImmutableFileCache`]'s
+/// [`FrontCodedFingerprintsStore`].
+struct FrontCodedFingerprintsStoreState {
+    /// Resident entries keyed by [`FlatDictKey`].
+    entries: HashMap<FlatDictKey, ResidentFingerprintSlot>,
+    /// Oracle metadata ledger reservation covering `entries`'s backing
+    /// `hashbrown` bucket and control-byte capacity.
+    map_reservation: Option<MetadataReservation>,
+    /// Currently reserved `entries` map capacity byte charge.
+    map_reserved_bytes: usize,
+    /// Monotonic access counter for LRU ordering.
+    clock: u64,
+}
+
+/// Per-[`ImmutableFileCache`] ledger-governed cross-query store of immutable
+/// 16-byte-per-code front-coded dictionary fingerprint tables.
+///
+/// Owned directly as a field on [`ImmutableFileCache`] (with zero global outer
+/// map), so clearing or dropping an [`ImmutableFileCache`] deterministically
+/// releases all resident entries, `HashMap` bucket capacity, and
+/// [`MetadataReservation`]s without waiting for any subsequent cache operation.
+/// Every resident entry and `HashMap` capacity growth holds an exact
+/// [`MetadataReservation`] from [`OracleMetadataResources`]; under memory
+/// pressure, least-recently-used entries are evicted and their reservations
+/// dropped before retrying admission.
+pub(crate) struct FrontCodedFingerprintsStore {
+    /// Synchronized LRU table of governed resident entries.
+    state: std::sync::Mutex<FrontCodedFingerprintsStoreState>,
+}
+
+impl FrontCodedFingerprintsStore {
+    /// Creates an empty ledger-governed fingerprint store.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(FrontCodedFingerprintsStoreState {
+                entries: HashMap::new(),
+                map_reservation: None,
+                map_reserved_bytes: 0,
+                clock: 0,
+            }),
+        }
+    }
+
+    /// Returns the conservative `hashbrown` power-of-two bucket + control-byte
+    /// allocation size for `cap` entries.
+    const fn map_capacity_bytes(cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        cap.saturating_mul(8)
+            .div_ceil(7)
+            .next_power_of_two()
+            .saturating_mul(
+                std::mem::size_of::<(FlatDictKey, ResidentFingerprintSlot)>().saturating_add(1),
+            )
+            .saturating_add(16)
+    }
+
+    /// Computes exact resident byte charge for one entry (fingerprint table +
+    /// compressed source array + resident struct + `Arc` header + slot).
+    const fn entry_charged_bytes(table_bytes: usize, raw_nbytes: usize) -> usize {
+        table_bytes
+            .saturating_add(raw_nbytes)
+            .saturating_add(std::mem::size_of::<ResidentFrontCodedFingerprints>())
+            .saturating_add(std::mem::size_of::<usize>().saturating_mul(2))
+            .saturating_add(std::mem::size_of::<ResidentFingerprintSlot>())
+    }
+
+    /// Returns the resident fingerprint entry for `key`, updating its LRU tick.
+    fn get(&self, key: FlatDictKey) -> Option<Arc<ResidentFrontCodedFingerprints>> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next_tick = guard.clock.wrapping_add(1);
+        guard.clock = next_tick;
+        let slot = guard.entries.get_mut(&key)?;
+        slot.last_access = next_tick;
+        Some(Arc::clone(&slot.entry))
+    }
+
+    /// Evicts the least-recently-used resident entry, resetting `entries` and
+    /// dropping `map_reservation` if the store becomes empty, and returns
+    /// `true` if an entry was evicted.
+    fn evict_one_lru(state: &mut FrontCodedFingerprintsStoreState) -> bool {
+        let victim = state
+            .entries
+            .iter()
+            .min_by_key(|(_, slot)| slot.last_access)
+            .map(|(&k, _)| k);
+        let Some(victim_key) = victim else {
+            return false;
+        };
+        let evicted = state.entries.remove(&victim_key);
+        drop(evicted);
+        if state.entries.is_empty() {
+            state.entries = HashMap::new();
+            state.map_reservation = None;
+            state.map_reserved_bytes = 0;
+        }
+        true
+    }
+
+    /// Admits `(table, raw_encoded)` under `resources`, charging both the entry
+    /// and any `HashMap` capacity growth against
+    /// [`OracleMetadataResources::try_reserve_metadata`].
+    ///
+    /// Evicts least-recently-used entries under memory pressure; if the ledger
+    /// still refuses admission, skips cross-query caching cleanly so the active
+    /// query proceeds with its query-pool entry.
+    fn insert_governed(
+        &self,
+        key: FlatDictKey,
+        table: Arc<DictFingerprintTable>,
+        raw_encoded: vortex::array::ArrayRef,
+        resources: &OracleMetadataResources,
+    ) {
+        let charged_bytes = Self::entry_charged_bytes(
+            table.retained_bytes(),
+            usize::try_from(raw_encoded.nbytes()).unwrap_or(0),
+        );
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.entries.contains_key(&key) {
+            return;
+        }
+
+        // Reserve entry bytes first, evicting LRU entries if the ledger is full.
+        let entry_reservation = loop {
+            if let Ok(res) = resources.try_reserve_metadata(charged_bytes) {
+                break res;
+            }
+            if !Self::evict_one_lru(&mut guard) {
+                return;
+            }
+        };
+
+        // Ensure HashMap capacity growth is charged to `resources` BEFORE
+        // growing the map.
+        if guard.entries.len() >= guard.entries.capacity() {
+            let next_cap = guard.entries.capacity().saturating_mul(2).max(8);
+            let next_map_bytes = Self::map_capacity_bytes(next_cap);
+            let new_map_res = loop {
+                if let Ok(res) = resources.try_reserve_metadata(next_map_bytes) {
+                    break res;
+                }
+                if !Self::evict_one_lru(&mut guard) {
+                    drop(entry_reservation);
+                    return;
+                }
+            };
+            let needed = next_cap.saturating_sub(guard.entries.len());
+            guard.entries.reserve(needed);
+            guard.map_reservation = Some(new_map_res);
+            guard.map_reserved_bytes = next_map_bytes;
+        }
+
+        let next_tick = guard.clock.wrapping_add(1);
+        guard.clock = next_tick;
+        guard.entries.insert(
+            key,
+            ResidentFingerprintSlot {
+                entry: Arc::new(ResidentFrontCodedFingerprints {
+                    table,
+                    raw_encoded,
+                    #[cfg(test)]
+                    charged_bytes,
+                    _reservation: entry_reservation,
+                }),
+                last_access: next_tick,
+            },
+        );
+    }
+
+    /// Clears every resident entry and releases the backing `HashMap` capacity
+    /// and [`MetadataReservation`]s synchronously outside the lock.
+    pub(crate) fn clear(&self) {
+        let (drained_entries, drained_map_res) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entries = std::mem::take(&mut guard.entries);
+            let map_res = guard.map_reservation.take();
+            guard.map_reserved_bytes = 0;
+            (entries, map_res)
+        };
+        drop(drained_entries);
+        drop(drained_map_res);
+    }
+
+    /// Returns the total resident bytes (entries + `HashMap` capacity)
+    /// currently charged by this store.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn resident_bytes(&self) -> usize {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entries_bytes: usize = guard
+            .entries
+            .values()
+            .map(|slot| slot.entry.charged_bytes)
+            .sum();
+        entries_bytes.saturating_add(guard.map_reserved_bytes)
+    }
+
+    /// Returns the number of resident fingerprint entries currently cached.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn resident_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+}
+
 /// Returns the process-level bounded cross-query [`OpenedVortexFileCache`].
 fn opened_vortex_file_cache() -> &'static OpenedVortexFileCache {
     /// Process-wide singleton backing [`opened_vortex_file_cache`].
@@ -5180,14 +5507,14 @@ impl Cache<Path, CachedFileMetadataEntry> for OpenedFileMetadataCache {
 
 /// Collects `(object, values_segment_id) -> (col_id, dict_slice_id)`
 /// coordinates across `root_layout`'s top-level columns using stable Iceberg
-/// `PARQUET:field_id`s when `sealed_schema` is present.
+/// `PARQUET:field_id`s when `sealed_schema` is present, unwrapping any
+/// enclosing `Chunked` or `Zoned` root layouts so every column segment is
+/// mapped to its true `(col_id, dict_slice_id)`.
 fn collect_dict_slice_coords(
     root_layout: &vortex::layout::LayoutRef,
     sealed_schema: Option<&arrow::datatypes::Schema>,
     object: ObjectIdentity,
 ) -> Vec<DictSliceCoordEntry> {
-    use vortex::layout::layouts::dict::Dict;
-
     /// Recursively walks a column layout tree and records `(object, segment_id)`
     /// coordinates for every leaf segment under each `Dict` values child.
     fn walk_col(
@@ -5197,7 +5524,7 @@ fn collect_dict_slice_coords(
         slice_idx: &mut u32,
         out: &mut Vec<DictSliceCoordEntry>,
     ) {
-        if layout.is::<Dict>() {
+        if layout.is::<DictLayoutTag>() {
             let current_slice = *slice_idx;
             *slice_idx = slice_idx.saturating_add(1);
             if let Ok(children) = layout.children()
@@ -5218,22 +5545,60 @@ fn collect_dict_slice_coords(
         }
     }
 
+    /// Recursively unwraps enclosing `Chunked` or `Zoned` root wrappers until
+    /// reaching a `Struct` (or top-level column container) and walks each
+    /// column with persistent per-column slice indices.
+    fn walk_root(
+        layout: &vortex::layout::LayoutRef,
+        sealed_schema: Option<&arrow::datatypes::Schema>,
+        object: ObjectIdentity,
+        col_slice_indices: &mut HashMap<u32, u32>,
+        out: &mut Vec<DictSliceCoordEntry>,
+    ) {
+        if layout.is::<ChunkedLayoutTag>() {
+            if let Ok(children) = layout.children() {
+                for child in children {
+                    walk_root(&child, sealed_schema, object, col_slice_indices, out);
+                }
+            }
+            return;
+        }
+        if layout.is::<ZonedLayoutTag>() {
+            if let Ok(children) = layout.children()
+                && let Some(data_child) = children.first()
+            {
+                walk_root(data_child, sealed_schema, object, col_slice_indices, out);
+            }
+            return;
+        }
+        let Ok(cols) = layout.children() else {
+            return;
+        };
+        if layout.is::<StructLayoutTag>() || !cols.is_empty() {
+            for (idx, col_layout) in cols.iter().enumerate() {
+                let col_id = sealed_schema
+                    .and_then(|s| s.fields().get(idx))
+                    .and_then(|f| f.metadata().get(crate::tables::fields::PARQUET_FIELD_ID))
+                    .and_then(|raw| raw.parse::<u32>().ok())
+                    .unwrap_or_else(|| u32::try_from(idx).unwrap_or(u32::MAX));
+                let slice_idx = col_slice_indices.entry(col_id).or_insert(0);
+                walk_col(col_layout, col_id, object, slice_idx, out);
+            }
+        }
+    }
+
     #[cfg(test)]
     COLLECT_DICT_SLICE_COORDS_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let mut out = Vec::new();
-    let Ok(cols) = root_layout.children() else {
-        return out;
-    };
-    for (idx, col_layout) in cols.iter().enumerate() {
-        let col_id = sealed_schema
-            .and_then(|s| s.fields().get(idx))
-            .and_then(|f| f.metadata().get(crate::tables::fields::PARQUET_FIELD_ID))
-            .and_then(|raw| raw.parse::<u32>().ok())
-            .unwrap_or_else(|| u32::try_from(idx).unwrap_or(u32::MAX));
-        let mut slice_idx = 0_u32;
-        walk_col(col_layout, col_id, object, &mut slice_idx, &mut out);
-    }
+    let mut col_slice_indices = HashMap::new();
+    walk_root(
+        root_layout,
+        sealed_schema,
+        object,
+        &mut col_slice_indices,
+        &mut out,
+    );
     out
 }
 
@@ -6640,7 +7005,7 @@ fn tenant_reads(
         decoded_onpair_cache,
         dict_slices: Arc::clone(&dict_slices),
         attempt: Arc::clone(&attempt),
-        metadata_resources,
+        metadata_resources: metadata_resources.clone(),
         cache_writes,
         tenant,
     };
@@ -6648,11 +7013,10 @@ fn tenant_reads(
         session = session.with_some(VortexDecodedOnPairCacheSession(onpair_cache));
     }
     if let Some(file_cache) = immutable_file_cache {
-        let fc_cache = Arc::new(FrontCodedDictCache::new(
-            Arc::clone(&file_cache),
-            Arc::clone(&attempt),
-            dict_slices,
-        ));
+        let fc_cache = Arc::new(
+            FrontCodedDictCache::new(Arc::clone(&file_cache), Arc::clone(&attempt), dict_slices)
+                .with_metadata_resources(metadata_resources),
+        );
         session = session
             .with_some(vortex::layout::layouts::flat::SegmentUnwrapSession::new(
                 Arc::new(ImmutableSegmentUnwrapCache {
@@ -8428,6 +8792,8 @@ pub(crate) mod tests {
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use async_trait::async_trait;
     use bytes::Bytes;
+    use datafusion::common::tree_node::{Transformed, TreeNode as _};
+    use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
     use futures_util::stream::BoxStream;
     use object_store::ObjectStoreExt as _;
     use object_store::path::Path;
@@ -8437,8 +8803,12 @@ pub(crate) mod tests {
     };
     use serde_json::{Value, json};
     use vortex::array::VortexSessionExecute as _;
-    use vortex::arrow::ExecuteArrowExt as _;
+    use vortex::arrow::{ArrowSessionExt as _, ExecuteArrowExt as _};
+    use vortex::compressor::BtrBlocksCompressorBuilder;
+    use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
     use vortex::layout::LayoutRef;
+    use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 
     use super::super::exec::is_tenant_invariant_error;
     use super::super::exec::tests::FIXTURE_TENANT;
@@ -19669,6 +20039,881 @@ pub(crate) mod tests {
             memo_pool.reserved(),
             0,
             "dropping RestartBlockMemo must release 100% of block + collection capacity reservations"
+        );
+    }
+
+    /// Verifies that persisted `OnPair`+`Pco` front-coded dictionaries with
+    /// high cardinality, long shared prefixes, NULLs, and empty strings stay
+    /// strictly on the 16-byte-per-code fingerprint path for eligible grouping
+    /// SQL scans with zero `FlatDict` expansion, zero full-string fallback
+    /// rows, one cold build + zero warm rebuilds across consecutive queries,
+    /// exactly one rebuild per evicted identity after deliberate eviction,
+    /// exact result parity (including predicate queries that require string
+    /// bytes), and clean reservation settlement on success, cancellation, and
+    /// memory-pool refusal.
+    #[tokio::test]
+    async fn front_coded_predicate_and_grouping_decode_each_dictionary_once() {
+        const LONG_PREFIX: &str = "https://telemetry.wyrd.example.org/v1/workspaces/prod-us-east-1/segments/front-coded-shared-prefix/";
+        const DIRECT_CARDINALITY: usize = 4_096;
+        const SQL_ROWS_PER_SLICE: usize = 8_192;
+        const SQL_SLICES: usize = 2;
+        const SQL_TOTAL_ROWS: usize = SQL_ROWS_PER_SLICE * SQL_SLICES;
+        const SQL_DISTINCT_NON_EMPTY: usize = 2_048;
+
+        // 1. Direct persisted OnPair+PCO front-coded dictionary contract:
+        //    16 B/code payload, 1 cold build, 0 warm rebuilds across
+        //    independent sessions, 1 rebuild after deliberate eviction, and
+        //    clean reservation settlement on success, cancellation, and refusal.
+        let build_session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let direct_owned: Vec<Option<String>> = (0..DIRECT_CARDINALITY)
+            .map(|i| match i {
+                0 => None,
+                1 => Some(String::new()),
+                _ => Some(format!("{LONG_PREFIX}direct-entry-{i:05}")),
+            })
+            .collect();
+        let direct_refs: Vec<Option<&[u8]>> = direct_owned
+            .iter()
+            .map(|opt| opt.as_deref().map(str::as_bytes))
+            .collect();
+        let persisted_onpair_pco = persist_front_coded_onpair_pco(
+            &build_session,
+            &direct_refs,
+            false,
+            "warehouse/fc_fp_once/direct_onpair_pco.vortex",
+            11,
+        )
+        .await;
+
+        let direct_metadata = crate::resources::OracleResources::for_test().metadata();
+        let direct_ledger_baseline = direct_metadata.process_memory_used_bytes();
+        let direct_file_cache = Arc::new(ImmutableFileCache::new(64 << 20, None));
+        let direct_pool = RecordingMemoryPool::new(128 << 20);
+        let direct_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&direct_pool) as Arc<dyn MemoryPool>;
+        let mut dict_map = HashMap::new();
+        dict_map.insert(
+            (
+                ObjectIdentity::from_path("warehouse/fc_fp_once/direct_onpair_pco.vortex", None),
+                11_u32,
+            ),
+            (701_u32, 0_u32),
+        );
+        let shared_dict_map = Arc::new(RwLock::new(dict_map));
+
+        let cold_attempt = VortexAttemptContext::new();
+        cold_attempt.bind(None, Some(Arc::clone(&direct_pool_dyn)));
+        let cold_fc = FrontCodedDictCache::new(
+            Arc::clone(&direct_file_cache),
+            cold_attempt,
+            Arc::clone(&shared_dict_map),
+        )
+        .with_metadata_resources(Some(direct_metadata.clone()));
+        let mut exec_ctx = build_session.create_execution_ctx();
+        let cold_entry = cold_fc
+            .decode_front_coded_fingerprints_sync(&persisted_onpair_pco, &mut exec_ctx)
+            .expect("cold persisted OnPair+PCO fingerprint build");
+        assert_eq!(cold_entry.table.len(), DIRECT_CARDINALITY);
+        let expected_table_bytes = std::mem::size_of::<
+            crate::storage::file_cache::DictFingerprintTable,
+        >() + DIRECT_CARDINALITY * std::mem::size_of::<[u64; 2]>()
+            + DIRECT_CARDINALITY.div_ceil(8);
+        assert_eq!(
+            cold_entry.table.retained_bytes(),
+            expected_table_bytes,
+            "fingerprint table payload must be exact 16 B/code plus 1-bit validity mask"
+        );
+        let expected_entry_bytes = FrontCodedFingerprintsStore::entry_charged_bytes(
+            expected_table_bytes,
+            usize::try_from(persisted_onpair_pco.nbytes()).unwrap_or(0),
+        );
+        let expected_resident_bytes =
+            expected_entry_bytes.saturating_add(FrontCodedFingerprintsStore::map_capacity_bytes(8));
+        assert_eq!(
+            direct_file_cache
+                .front_coded_fingerprints()
+                .resident_bytes(),
+            expected_resident_bytes,
+            "governed cross-query fingerprint store must record exact entry + map capacity bytes"
+        );
+        assert_eq!(
+            direct_metadata
+                .process_memory_used_bytes()
+                .saturating_sub(direct_ledger_baseline),
+            u64::try_from(expected_resident_bytes).expect("u64"),
+            "OracleMetadataResources ledger must reflect exact resident entry + map capacity bytes"
+        );
+        assert!(!cold_entry.table.is_valid(0), "code 0 must remain NULL");
+        assert_eq!(
+            cold_entry.table.fp128(1),
+            Some(fp128_bytes(b"")),
+            "code 1 must hash empty string accurately"
+        );
+        assert_eq!(
+            cold_entry.table.fp128(2_047),
+            Some(fp128_bytes(
+                direct_owned[2_047].as_deref().expect("entry").as_bytes()
+            )),
+            "high-cardinality shared-prefix entry must hash accurately"
+        );
+        drop(cold_entry);
+        assert_eq!(
+            direct_pool.reserved(),
+            0,
+            "cold fingerprint entry drop must settle query pool reservations to 0"
+        );
+
+        let direct_after_cold = direct_file_cache.dict_hot_path_stats();
+        assert_eq!(direct_after_cold.fingerprint_only_builds, 1);
+        assert_eq!(direct_after_cold.flat_dict_builds, 0);
+        assert_eq!(direct_after_cold.direct_decode_payload_bytes, 0);
+        assert_eq!(direct_after_cold.direct_decode_offset_bytes, 0);
+
+        // Warm cross-query reuse with a brand-new FrontCodedDictCache session: 0 rebuilds.
+        // Hold the warm borrower across deliberate eviction and prove its
+        // MetadataReservation stays charged until the borrower itself drops.
+        let warm_attempt = VortexAttemptContext::new();
+        warm_attempt.bind(None, Some(Arc::clone(&direct_pool_dyn)));
+        let warm_fc = FrontCodedDictCache::new(
+            Arc::clone(&direct_file_cache),
+            warm_attempt,
+            Arc::clone(&shared_dict_map),
+        )
+        .with_metadata_resources(Some(direct_metadata.clone()));
+        let warm_entry = warm_fc
+            .decode_front_coded_fingerprints_sync(&persisted_onpair_pco, &mut exec_ctx)
+            .expect("warm cross-query fingerprint reuse");
+        assert_eq!(warm_entry.table.len(), DIRECT_CARDINALITY);
+        assert_eq!(direct_pool.reserved(), 0);
+        assert_eq!(
+            direct_metadata
+                .process_memory_used_bytes()
+                .saturating_sub(direct_ledger_baseline),
+            u64::try_from(expected_resident_bytes).expect("u64"),
+            "warm cross-query reuse must not add ledger charge"
+        );
+        let direct_after_warm = direct_file_cache.dict_hot_path_stats();
+        assert_eq!(
+            direct_after_warm.fingerprint_only_builds, 1,
+            "warm cross-query reuse must perform 0 additional fingerprint builds"
+        );
+        assert_eq!(direct_after_warm.flat_dict_builds, 0);
+        assert_eq!(direct_after_warm.direct_decode_payload_bytes, 0);
+        assert_eq!(direct_after_warm.direct_decode_offset_bytes, 0);
+
+        // Deliberate eviction while warm borrower is still alive:
+        // map capacity is released, while the warm borrower keeps the entry's
+        // MetadataReservation charged until `warm_entry` drops.
+        direct_file_cache.front_coded_fingerprints().clear();
+        assert_eq!(
+            direct_file_cache
+                .front_coded_fingerprints()
+                .resident_bytes(),
+            0,
+            "invalidation must clear cache table immediately"
+        );
+        assert_eq!(
+            direct_metadata
+                .process_memory_used_bytes()
+                .saturating_sub(direct_ledger_baseline),
+            u64::try_from(expected_entry_bytes).expect("u64"),
+            "warm borrower must keep its entry MetadataReservation charged across eviction"
+        );
+        drop(warm_entry);
+        assert_eq!(
+            direct_metadata.process_memory_used_bytes(),
+            direct_ledger_baseline,
+            "dropping last warm borrower must release 100% of OracleMetadataResources ledger bytes"
+        );
+        let rebuild_attempt = VortexAttemptContext::new();
+        rebuild_attempt.bind(None, Some(Arc::clone(&direct_pool_dyn)));
+        let rebuild_fc = FrontCodedDictCache::new(
+            Arc::clone(&direct_file_cache),
+            rebuild_attempt,
+            Arc::clone(&shared_dict_map),
+        )
+        .with_metadata_resources(Some(direct_metadata.clone()));
+        let rebuilt_entry = rebuild_fc
+            .decode_front_coded_fingerprints_sync(&persisted_onpair_pco, &mut exec_ctx)
+            .expect("rebuild after deliberate eviction");
+        assert_eq!(rebuilt_entry.table.len(), DIRECT_CARDINALITY);
+        drop(rebuilt_entry);
+        assert_eq!(direct_pool.reserved(), 0);
+        assert_eq!(
+            direct_file_cache
+                .dict_hot_path_stats()
+                .fingerprint_only_builds,
+            2,
+            "deliberate eviction must trigger exactly 1 rebuild"
+        );
+        assert_eq!(
+            direct_metadata
+                .process_memory_used_bytes()
+                .saturating_sub(direct_ledger_baseline),
+            u64::try_from(expected_resident_bytes).expect("u64"),
+            "rebuild must restore exact OracleMetadataResources ledger charge"
+        );
+
+        // Cancellation and memory-pool refusal must settle reservations to 0.
+        direct_file_cache.front_coded_fingerprints().clear();
+        assert_eq!(
+            direct_metadata.process_memory_used_bytes(),
+            direct_ledger_baseline,
+            "post-rebuild invalidation must settle OracleMetadataResources ledger to baseline"
+        );
+        let cancelled_token = CancellationToken::new();
+        cancelled_token.cancel();
+        let cancel_attempt = VortexAttemptContext::new();
+        cancel_attempt.bind(Some(cancelled_token), Some(Arc::clone(&direct_pool_dyn)));
+        let cancel_fc = FrontCodedDictCache::new(
+            Arc::clone(&direct_file_cache),
+            cancel_attempt,
+            Arc::clone(&shared_dict_map),
+        );
+        assert!(
+            cancel_fc
+                .decode_front_coded_fingerprints_sync(&persisted_onpair_pco, &mut exec_ctx)
+                .is_err(),
+            "cancelled fingerprint preparation must fail"
+        );
+        assert_eq!(direct_pool.reserved(), 0);
+
+        let tiny_pool = RecordingMemoryPool::new(512);
+        let refusal_attempt = VortexAttemptContext::new();
+        refusal_attempt.bind(None, Some(Arc::clone(&tiny_pool) as Arc<dyn MemoryPool>));
+        let refusal_fc = FrontCodedDictCache::new(
+            Arc::clone(&direct_file_cache),
+            refusal_attempt,
+            Arc::clone(&shared_dict_map),
+        );
+        assert!(
+            refusal_fc
+                .decode_front_coded_fingerprints_sync(&persisted_onpair_pco, &mut exec_ctx)
+                .is_err(),
+            "tight pool must refuse fingerprint build cleanly"
+        );
+        assert_eq!(
+            tiny_pool.reserved(),
+            0,
+            "refused fingerprint build must settle pool reservations to 0"
+        );
+
+        // Owner drop & clear() settlement: dropping ImmutableFileCache releases
+        // 100% of resident fingerprint entries + map capacity deterministically
+        // WITHOUT any subsequent cache operation.
+        {
+            let ephemeral_cache = Arc::new(ImmutableFileCache::new(64 << 20, None));
+            let eph_attempt = VortexAttemptContext::new();
+            eph_attempt.bind(None, Some(Arc::clone(&direct_pool_dyn)));
+            let eph_fc = FrontCodedDictCache::new(
+                Arc::clone(&ephemeral_cache),
+                eph_attempt,
+                Arc::clone(&shared_dict_map),
+            )
+            .with_metadata_resources(Some(direct_metadata.clone()));
+            let eph_entry = eph_fc
+                .decode_front_coded_fingerprints_sync(&persisted_onpair_pco, &mut exec_ctx)
+                .expect("ephemeral build");
+            drop(eph_entry);
+            drop(eph_fc);
+            assert_eq!(
+                direct_metadata
+                    .process_memory_used_bytes()
+                    .saturating_sub(direct_ledger_baseline),
+                u64::try_from(expected_resident_bytes).expect("u64"),
+                "ephemeral owner must charge exact resident bytes before drop"
+            );
+            // First verify ImmutableFileCache::clear() settles immediately.
+            ephemeral_cache.clear();
+            assert_eq!(
+                direct_metadata.process_memory_used_bytes(),
+                direct_ledger_baseline,
+                "ImmutableFileCache::clear must release 100% of resident fingerprint bytes"
+            );
+            // Re-populate and verify Drop settles immediately with zero further cache ops.
+            let eph_attempt2 = VortexAttemptContext::new();
+            eph_attempt2.bind(None, Some(Arc::clone(&direct_pool_dyn)));
+            let eph_fc2 = FrontCodedDictCache::new(
+                Arc::clone(&ephemeral_cache),
+                eph_attempt2,
+                Arc::clone(&shared_dict_map),
+            )
+            .with_metadata_resources(Some(direct_metadata.clone()));
+            let eph_entry2 = eph_fc2
+                .decode_front_coded_fingerprints_sync(&persisted_onpair_pco, &mut exec_ctx)
+                .expect("ephemeral rebuild before drop");
+            drop(eph_entry2);
+            drop(eph_fc2);
+            assert!(
+                direct_metadata.process_memory_used_bytes() > direct_ledger_baseline,
+                "repopulated ephemeral owner must be resident before drop"
+            );
+            drop(ephemeral_cache);
+            assert_eq!(
+                direct_metadata.process_memory_used_bytes(),
+                direct_ledger_baseline,
+                "dropping ImmutableFileCache must release 100% of resident fingerprint bytes immediately"
+            );
+
+            // Multi-owner isolation + independent owner-drop cleanup: two
+            // independent ImmutableFileCache owners sharing the same
+            // OracleMetadataResources must charge independently; dropping owner
+            // A releases only owner A's exact bytes while owner B stays warm,
+            // and dropping owner B settles the ledger to exact baseline.
+            let owner_a = Arc::new(ImmutableFileCache::new(64 << 20, None));
+            let owner_b = Arc::new(ImmutableFileCache::new(64 << 20, None));
+            let attempt_a = VortexAttemptContext::new();
+            attempt_a.bind(None, Some(Arc::clone(&direct_pool_dyn)));
+            let fc_a = FrontCodedDictCache::new(
+                Arc::clone(&owner_a),
+                attempt_a,
+                Arc::clone(&shared_dict_map),
+            )
+            .with_metadata_resources(Some(direct_metadata.clone()));
+            let attempt_b = VortexAttemptContext::new();
+            attempt_b.bind(None, Some(Arc::clone(&direct_pool_dyn)));
+            let fc_b = FrontCodedDictCache::new(
+                Arc::clone(&owner_b),
+                attempt_b,
+                Arc::clone(&shared_dict_map),
+            )
+            .with_metadata_resources(Some(direct_metadata.clone()));
+            drop(
+                fc_a.decode_front_coded_fingerprints_sync(&persisted_onpair_pco, &mut exec_ctx)
+                    .expect("owner A build"),
+            );
+            drop(
+                fc_b.decode_front_coded_fingerprints_sync(&persisted_onpair_pco, &mut exec_ctx)
+                    .expect("owner B build"),
+            );
+            drop(fc_a);
+            assert_eq!(
+                direct_metadata
+                    .process_memory_used_bytes()
+                    .saturating_sub(direct_ledger_baseline),
+                u64::try_from(expected_resident_bytes * 2).expect("u64"),
+                "two independent owners must charge 2x exact resident bytes"
+            );
+            drop(owner_a);
+            assert_eq!(
+                direct_metadata
+                    .process_memory_used_bytes()
+                    .saturating_sub(direct_ledger_baseline),
+                u64::try_from(expected_resident_bytes).expect("u64"),
+                "dropping owner A must release only owner A's exact bytes"
+            );
+            assert_eq!(
+                owner_b.front_coded_fingerprints().resident_count(),
+                1,
+                "owner B must remain warm after owner A drops"
+            );
+            drop(fc_b);
+            drop(owner_b);
+            assert_eq!(
+                direct_metadata.process_memory_used_bytes(),
+                direct_ledger_baseline,
+                "dropping owner B must settle ledger to exact baseline"
+            );
+        }
+
+        // Tight OracleMetadataResources pressure triggers LRU eviction cleanly:
+        // leave room for 1 resident entry (+ map capacity) but NOT 2, then admit
+        // a second dictionary and verify LRU eviction keeps exactly 1 resident
+        // entry and settles to exact baseline on drop.
+        {
+            let second_persisted = persist_front_coded_onpair_pco(
+                &build_session,
+                &direct_refs,
+                false,
+                "warehouse/fc_fp_once/direct_onpair_pco_second.vortex",
+                12,
+            )
+            .await;
+            let mut lru_map = HashMap::new();
+            lru_map.insert(
+                (
+                    ObjectIdentity::from_path(
+                        "warehouse/fc_fp_once/direct_onpair_pco.vortex",
+                        None,
+                    ),
+                    11_u32,
+                ),
+                (701_u32, 0_u32),
+            );
+            lru_map.insert(
+                (
+                    ObjectIdentity::from_path(
+                        "warehouse/fc_fp_once/direct_onpair_pco_second.vortex",
+                        None,
+                    ),
+                    12_u32,
+                ),
+                (701_u32, 1_u32),
+            );
+            let lru_dict_map = Arc::new(RwLock::new(lru_map));
+            let lru_owner = Arc::new(ImmutableFileCache::new(64 << 20, None));
+            let lru_attempt = VortexAttemptContext::new();
+            lru_attempt.bind(None, Some(Arc::clone(&direct_pool_dyn)));
+            let lru_fc =
+                FrontCodedDictCache::new(Arc::clone(&lru_owner), lru_attempt, lru_dict_map)
+                    .with_metadata_resources(Some(direct_metadata.clone()));
+
+            // Admit first entry, then pin remaining ledger headroom so a second
+            // entry can only fit by evicting the first via LRU.
+            let first = lru_fc
+                .decode_front_coded_fingerprints_sync(&persisted_onpair_pco, &mut exec_ctx)
+                .expect("admit first lru entry");
+            drop(first);
+            assert_eq!(lru_owner.front_coded_fingerprints().resident_count(), 1);
+            let snapshot = direct_metadata.snapshot().expect("resource snapshot");
+            let oracle_cap = snapshot.plan.managed_memory_bytes;
+            let used_now = snapshot.governed_memory_used_bytes;
+            let free_room = oracle_cap.saturating_sub(used_now);
+            let pressure_bytes = free_room.saturating_sub(expected_entry_bytes / 2);
+            let pressure_hold = direct_metadata
+                .try_reserve_metadata(pressure_bytes)
+                .expect("pin oracle metadata headroom for LRU eviction test");
+
+            let second = lru_fc
+                .decode_front_coded_fingerprints_sync(&second_persisted, &mut exec_ctx)
+                .expect("second entry triggers LRU eviction of first");
+            drop(second);
+            assert_eq!(
+                lru_owner.front_coded_fingerprints().resident_count(),
+                1,
+                "tight OracleMetadataResources pressure must evict the LRU entry before admitting the new one"
+            );
+            drop(pressure_hold);
+            drop(lru_fc);
+            drop(lru_owner);
+            assert_eq!(
+                direct_metadata.process_memory_used_bytes(),
+                direct_ledger_baseline,
+                "dropping LRU owner + pressure reservation must settle ledger to exact baseline"
+            );
+        }
+
+        // 2. End-to-end production SQL scans over a persisted two-slice
+        //    front-coded Vortex file with high cardinality, long shared
+        //    prefixes, NULLs, and empty strings.
+        let field_with_id = |name: &str, dt: DataType, is_nullable: bool, id: i32| {
+            Field::new(name, dt, is_nullable).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                id.to_string(),
+            )]))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("url", DataType::Utf8, true, 701),
+            field_with_id("counter_id", DataType::Int64, false, 702),
+        ]));
+        let mut expected_counts: HashMap<Option<String>, i64> = HashMap::new();
+        let mut expected_like_counts: HashMap<Option<String>, i64> = HashMap::new();
+        let make_sql_batch =
+            |slice_idx: usize,
+             expected_counts: &mut HashMap<Option<String>, i64>,
+             expected_like_counts: &mut HashMap<Option<String>, i64>| {
+                let mut urls: Vec<Option<String>> = Vec::with_capacity(SQL_ROWS_PER_SLICE);
+                let mut counters: Vec<i64> = Vec::with_capacity(SQL_ROWS_PER_SLICE);
+                for row in 0..SQL_ROWS_PER_SLICE {
+                    let global_row = slice_idx * SQL_ROWS_PER_SLICE + row;
+                    let url_opt = if row < 320 {
+                        None
+                    } else if row < 760 {
+                        Some(String::new())
+                    } else if row < 1_400 {
+                        Some(format!("{LONG_PREFIX}hot-shard-{:04}/landing", row % 8))
+                    } else {
+                        let key_id = (global_row - 1_400) % SQL_DISTINCT_NON_EMPTY;
+                        Some(format!("{LONG_PREFIX}shard-{key_id:04}/page-view"))
+                    };
+                    *expected_counts.entry(url_opt.clone()).or_insert(0) += 1;
+                    if url_opt
+                        .as_deref()
+                        .is_some_and(|s| s.contains("hot-shard-0003"))
+                    {
+                        *expected_like_counts.entry(url_opt.clone()).or_insert(0) += 1;
+                    }
+                    urls.push(url_opt);
+                    counters.push(i64::try_from(global_row % 16).expect("counter fits i64"));
+                }
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(StringArray::from(urls)),
+                        Arc::new(Int64Array::from(counters)),
+                    ],
+                )
+                .expect("sql batch")
+            };
+
+        let storage = storage_schema(&schema);
+        let strategy = WriteStrategyBuilder::from_session(&build_session)
+            .with_row_block_size(SQL_ROWS_PER_SLICE)
+            .with_data_block_target_bytes(None)
+            .with_segment_row_multiple(SQL_ROWS_PER_SLICE)
+            .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+            .with_dict_options(DictLayoutOptions {
+                constraints: DictLayoutConstraints {
+                    max_bytes: 64 << 20,
+                    max_len: u32::try_from(SQL_ROWS_PER_SLICE).expect("slice len fits u32"),
+                },
+                probe_len: SQL_ROWS_PER_SLICE,
+                strings_only: true,
+                max_ndv_ratio: Some(0.65),
+                max_rows: Some(SQL_ROWS_PER_SLICE),
+                sort_values: true,
+            })
+            .with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(&build_session)
+                    .with_compact()
+                    .exclude_zstd(),
+            )
+            .build();
+
+        let mut v_batches = Vec::with_capacity(SQL_SLICES);
+        let mut dtype_opt = None;
+        for slice_idx in 0..SQL_SLICES {
+            let batch = make_sql_batch(slice_idx, &mut expected_counts, &mut expected_like_counts);
+            let arr = build_session
+                .arrow()
+                .from_arrow_record_batch(batch, &storage)
+                .expect("arrow to vortex");
+            if dtype_opt.is_none() {
+                dtype_opt = Some(arr.dtype().clone());
+            }
+            v_batches.push(arr);
+        }
+        let mut sink = Vec::new();
+        let mut writer = build_session
+            .write_options()
+            .include_nested_statistics()
+            .with_strategy(strategy)
+            .writer(&mut sink, dtype_opt.expect("dtype"));
+        for arr in v_batches {
+            writer.push(arr).await.expect("push slice");
+        }
+        let seal = crate::vortex::VortexSeal::new(
+            &schema,
+            "test-front-coded-fp-once".to_owned(),
+            *FIXTURE_TENANT,
+            None,
+        );
+        let _ = writer
+            .finish_with_metadata(seal.segments().expect("seal segments"))
+            .await
+            .expect("finish vortex file");
+        let file_bytes = Bytes::from(sink);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let file_cache = Arc::clone(
+            warehouse
+                .storage()
+                .immutable_file_cache()
+                .expect("immutable_file_cache"),
+        );
+        let path_str = "warehouse/fc_fp_once/sql_onpair_pco.vortex".to_owned();
+        let sealed_len = file_bytes.len();
+        warehouse
+            .storage()
+            .objects()
+            .put(&Path::from(path_str.as_str()), file_bytes.into())
+            .await
+            .expect("put sealed file");
+
+        let run_sql_with_plan = |sql: &str, pool: Arc<RecordingMemoryPool>| {
+            let warehouse = Arc::clone(&warehouse);
+            let schema = Arc::clone(&schema);
+            let path_str = path_str.clone();
+            let sql = sql.to_owned();
+            async move {
+                let df_ctx = datafusion::prelude::SessionContext::new();
+                df_ctx
+                    .register_table(
+                        "t",
+                        Arc::new(
+                            datafusion::datasource::MemTable::try_new(
+                                Arc::clone(&schema),
+                                vec![Vec::new()],
+                            )
+                            .expect("memtable"),
+                        ),
+                    )
+                    .expect("register");
+                let opts = crate::resources::OracleSessionShape::for_test().config_options();
+                let source = vortex_source_with_options(
+                    &HotObjects::Warehouse(Arc::clone(&warehouse)),
+                    *FIXTURE_TENANT,
+                    &schema,
+                    true,
+                    None,
+                );
+                let base_scan = super::super::exec::hot_file_scan(
+                    source,
+                    vec![super::super::exec::HotFileSource {
+                        location: path_str,
+                        size_bytes: sealed_len,
+                        row_count: Some(u64::try_from(SQL_TOTAL_ROWS).expect("row count fits u64")),
+                        event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                            crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                        ),
+                    }],
+                    &HotObjects::Warehouse(warehouse),
+                    &schema,
+                    None,
+                    &Arc::new(opts.clone()),
+                    None,
+                )
+                .expect("base scan");
+                let swapped = df_ctx
+                    .sql(&sql)
+                    .await
+                    .expect("sql")
+                    .create_physical_plan()
+                    .await
+                    .expect("plan")
+                    .transform_up(|node| {
+                        if !node.children().is_empty() {
+                            return Ok(Transformed::no(node));
+                        }
+                        let cols = node
+                            .schema()
+                            .fields()
+                            .iter()
+                            .map(|f| {
+                                let idx = schema.index_of(f.name()).expect("col");
+                                datafusion::physical_expr::projection::ProjectionExpr::new(
+                                    Arc::new(datafusion::physical_expr::expressions::Column::new(
+                                        f.name(),
+                                        idx,
+                                    )),
+                                    f.name(),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        Ok(Transformed::yes(Arc::new(
+                            datafusion::physical_plan::projection::ProjectionExec::try_new(
+                                cols,
+                                Arc::clone(&base_scan),
+                            )?,
+                        )))
+                    })
+                    .expect("swap")
+                    .data;
+                let filtered =
+                    datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
+                        .optimize(swapped, &opts)
+                        .expect("filter pushdown");
+                let projected =
+                    datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
+                        .optimize(filtered, &opts)
+                        .expect("projection pushdown");
+                let fused = super::super::fused::fuse_vortex_plans(projected);
+                let grant = super::super::bindings::OracleExecutionGrant::for_test(
+                    crate::oracle::QueryClass::Analytical,
+                );
+                bind_plan_attempt_context(
+                    fused.as_ref(),
+                    Some(grant.cancellation.clone()),
+                    Some(Arc::clone(&pool)
+                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+                );
+                let task_ctx = super::super::bindings::bind_test_session(
+                    datafusion::prelude::SessionConfig::new(),
+                    pool,
+                    grant,
+                );
+                let batches = datafusion::physical_plan::collect(Arc::clone(&fused), task_ctx)
+                    .await
+                    .expect("collect sql");
+                (fused, batches)
+            }
+        };
+
+        let mut expected_top10: Vec<(Option<String>, i64)> = expected_counts.into_iter().collect();
+        expected_top10.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        expected_top10.truncate(10);
+
+        let collect_url_counts = |batches: &[RecordBatch], url_col: usize, count_col: usize| {
+            let mut out = Vec::new();
+            for batch in batches {
+                let urls = batch
+                    .column(url_col)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("url utf8 column");
+                let counts = batch
+                    .column(count_col)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("count i64 column");
+                for row in 0..batch.num_rows() {
+                    let key = (!urls.is_null(row)).then(|| urls.value(row).to_owned());
+                    out.push((key, counts.value(row)));
+                }
+            }
+            out
+        };
+
+        let find_fallback_rows = |plan: &Arc<dyn ExecutionPlan>| -> usize {
+            let mut total = 0_usize;
+            let mut stack = vec![Arc::clone(plan)];
+            while let Some(node) = stack.pop() {
+                if let Some(metrics) = node.metrics() {
+                    for metric in metrics.iter() {
+                        if metric.value().name() == "full_string_fallback_rows" {
+                            total = total.saturating_add(metric.value().as_usize());
+                        }
+                    }
+                }
+                for child in node.children() {
+                    stack.push(Arc::clone(child));
+                }
+            }
+            total
+        };
+
+        let grouping_sql =
+            "SELECT url, COUNT(*) AS c FROM t GROUP BY url ORDER BY c DESC, url ASC LIMIT 10";
+        let sql_pool = RecordingMemoryPool::new(128 << 20);
+
+        // Cold eligible fingerprint-only grouping scan.
+        let (cold_plan, cold_batches) =
+            run_sql_with_plan(grouping_sql, Arc::clone(&sql_pool)).await;
+        assert_eq!(
+            collect_url_counts(&cold_batches, 0, 1),
+            expected_top10,
+            "cold eligible grouping must match exact ground truth including NULL and empty strings"
+        );
+        assert_eq!(
+            find_fallback_rows(&cold_plan),
+            0,
+            "eligible fingerprint-only grouping must have 0 full-string fallback rows"
+        );
+        assert_eq!(
+            sql_pool.reserved(),
+            0,
+            "cold grouping scan must settle all query reservations to 0"
+        );
+        let stats_after_cold = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            stats_after_cold.fingerprint_only_builds, SQL_SLICES as u64,
+            "cold eligible grouping must build exactly 1 fingerprint table per dictionary slice"
+        );
+        assert_eq!(
+            stats_after_cold.flat_dict_builds, 0,
+            "eligible fingerprint-only grouping must perform 0 FlatDict builds"
+        );
+        assert_eq!(
+            stats_after_cold.direct_decode_payload_bytes, 0,
+            "eligible fingerprint-only grouping must expand 0 FlatDict payload bytes"
+        );
+        assert_eq!(
+            stats_after_cold.direct_decode_offset_bytes, 0,
+            "eligible fingerprint-only grouping must expand 0 FlatDict offset bytes"
+        );
+        assert_eq!(
+            file_cache.flat_dicts_accounted_bytes(),
+            (0, 0),
+            "eligible fingerprint-only grouping must admit 0 FlatDict bytes"
+        );
+
+        // Warm consecutive eligible grouping queries: 0 additional builds, 0 expansion bytes.
+        let (warm_plan_1, warm_batches_1) =
+            run_sql_with_plan(grouping_sql, Arc::clone(&sql_pool)).await;
+        assert_eq!(collect_url_counts(&warm_batches_1, 0, 1), expected_top10);
+        assert_eq!(find_fallback_rows(&warm_plan_1), 0);
+        assert_eq!(sql_pool.reserved(), 0);
+
+        let const_grouping_sql = "SELECT 1 AS k, url, COUNT(*) AS c FROM t GROUP BY 1, url ORDER BY c DESC, url ASC LIMIT 10";
+        let (warm_plan_2, warm_batches_2) =
+            run_sql_with_plan(const_grouping_sql, Arc::clone(&sql_pool)).await;
+        assert_eq!(collect_url_counts(&warm_batches_2, 1, 2), expected_top10);
+        assert_eq!(find_fallback_rows(&warm_plan_2), 0);
+        assert_eq!(sql_pool.reserved(), 0);
+
+        let stats_after_warm = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            stats_after_warm.fingerprint_only_builds, SQL_SLICES as u64,
+            "consecutive warm eligible grouping queries must perform 0 additional fingerprint builds"
+        );
+        assert_eq!(stats_after_warm.flat_dict_builds, 0);
+        assert_eq!(stats_after_warm.direct_decode_payload_bytes, 0);
+        assert_eq!(stats_after_warm.direct_decode_offset_bytes, 0);
+
+        // Deliberate cache eviction: verify exact OracleMetadataResources ledger
+        // release, then next eligible query triggers exactly 1 rebuild per slice.
+        let sql_metadata = warehouse
+            .storage()
+            .metadata_resources()
+            .expect("warehouse metadata_resources");
+        let resident_fp_bytes = file_cache.front_coded_fingerprints().resident_bytes();
+        assert!(
+            resident_fp_bytes > 0,
+            "eligible grouping queries must retain governed resident fingerprint bytes"
+        );
+        let ledger_before_evict = sql_metadata.process_memory_used_bytes();
+        file_cache.front_coded_fingerprints().clear();
+        let ledger_after_evict = sql_metadata.process_memory_used_bytes();
+        assert_eq!(
+            ledger_before_evict.saturating_sub(ledger_after_evict),
+            u64::try_from(resident_fp_bytes).expect("u64"),
+            "deliberate eviction must release exact resident fingerprint bytes from OracleMetadataResources"
+        );
+        let (evict_plan, evict_batches) =
+            run_sql_with_plan(grouping_sql, Arc::clone(&sql_pool)).await;
+        assert_eq!(collect_url_counts(&evict_batches, 0, 1), expected_top10);
+        assert_eq!(find_fallback_rows(&evict_plan), 0);
+        assert_eq!(sql_pool.reserved(), 0);
+        let stats_after_evict = file_cache.dict_hot_path_stats();
+        assert_eq!(
+            stats_after_evict.fingerprint_only_builds,
+            (SQL_SLICES * 2) as u64,
+            "deliberate eviction must trigger exactly 1 fingerprint rebuild per evicted slice"
+        );
+        assert_eq!(stats_after_evict.flat_dict_builds, 0);
+        assert_eq!(stats_after_evict.direct_decode_payload_bytes, 0);
+        assert_eq!(stats_after_evict.direct_decode_offset_bytes, 0);
+
+        // Final cleanup releases all resident fingerprint bytes back to the ledger.
+        let ledger_before_cleanup = sql_metadata.process_memory_used_bytes();
+        let rebuilt_resident_bytes = file_cache.front_coded_fingerprints().resident_bytes();
+        file_cache.front_coded_fingerprints().clear();
+        assert_eq!(
+            ledger_before_cleanup.saturating_sub(sql_metadata.process_memory_used_bytes()),
+            u64::try_from(rebuilt_resident_bytes).expect("u64"),
+            "cleanup invalidation must release 100% of rebuilt fingerprint bytes"
+        );
+
+        // Predicate + grouping scan that genuinely needs string bytes: exact parity,
+        // each dictionary decoded once on cold miss and 0 rebuilds on warm repeat.
+        let mut expected_like: Vec<(Option<String>, i64)> =
+            expected_like_counts.into_iter().collect();
+        expected_like.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let pred_sql = "SELECT url, COUNT(*) AS c FROM t WHERE url LIKE '%hot-shard-0003%' GROUP BY url ORDER BY c DESC, url ASC LIMIT 10";
+        let (_pred_cold_plan, pred_cold_batches) =
+            run_sql_with_plan(pred_sql, Arc::clone(&sql_pool)).await;
+        assert_eq!(
+            collect_url_counts(&pred_cold_batches, 0, 1),
+            expected_like,
+            "predicate grouping scan must preserve exact string-predicate parity"
+        );
+        assert_eq!(sql_pool.reserved(), 0);
+        let pred_cold_builds = file_cache.dict_hot_path_stats().flat_dict_builds;
+        assert_eq!(
+            pred_cold_builds, SQL_SLICES as u64,
+            "predicate grouping scan must decode each dictionary slice once on cold miss"
+        );
+
+        let (_pred_warm_plan, pred_warm_batches) =
+            run_sql_with_plan(pred_sql, Arc::clone(&sql_pool)).await;
+        assert_eq!(collect_url_counts(&pred_warm_batches, 0, 1), expected_like);
+        assert_eq!(sql_pool.reserved(), 0);
+        assert_eq!(
+            file_cache.dict_hot_path_stats().flat_dict_builds,
+            pred_cold_builds,
+            "warm predicate grouping scan must reuse cached FlatDict with 0 rebuilds"
         );
     }
 }

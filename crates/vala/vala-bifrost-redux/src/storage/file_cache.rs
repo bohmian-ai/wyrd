@@ -2931,6 +2931,9 @@ pub struct ImmutableFileCache {
     secondary_owner: Arc<SecondaryCacheOwner>,
     /// Atomic counters tracking hot-path dictionary build, fallback, and prefix-scan activity.
     dict_hot_path_stats: DictHotPathStats,
+    /// Per-owner ledger-governed cross-query store of 16-byte-per-code
+    /// front-coded dictionary fingerprint tables.
+    front_coded_fingerprints: crate::oracle::vortex_scan::FrontCodedFingerprintsStore,
     /// Optional test-only per-class pause hooks for deterministic single-flight tests.
     #[cfg(test)]
     flight_pause: [Mutex<Option<Arc<TestFlightPause>>>; CACHE_KIND_COUNT],
@@ -2975,6 +2978,8 @@ impl ImmutableFileCache {
             stats,
             secondary_owner,
             dict_hot_path_stats: DictHotPathStats::default(),
+            front_coded_fingerprints: crate::oracle::vortex_scan::FrontCodedFingerprintsStore::new(
+            ),
             #[cfg(test)]
             flight_pause: std::array::from_fn(|_| Mutex::new(None)),
             #[cfg(test)]
@@ -4209,6 +4214,16 @@ impl ImmutableFileCache {
                 .collect()
         };
         drop(drained);
+        self.front_coded_fingerprints.clear();
+    }
+
+    /// Returns this cache's ledger-governed cross-query store of
+    /// 16-byte-per-code front-coded dictionary fingerprint tables.
+    #[must_use]
+    pub(crate) const fn front_coded_fingerprints(
+        &self,
+    ) -> &crate::oracle::vortex_scan::FrontCodedFingerprintsStore {
+        &self.front_coded_fingerprints
     }
 
     /// Installs a test-only [`TestFlightPause`] hook for `UnwrappedSegment`.

@@ -6,7 +6,6 @@ import csv
 import io
 import json
 import re
-import sys
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,21 +14,9 @@ from typing import Any
 import pytest
 from wyrd.cards import CardRef
 
-from benchmarks.policy_citations.arms import (
-    MODEL_PROVIDERS,
-    AnthropicControlRawArm,
-    AnthropicControlToolsArm,
-    GeminiControlRawArm,
-    GeminiControlToolsArm,
-    OpenAIControlRawArm,
-    OpenAIControlToolsArm,
-    WyrdCitedArm,
-    build_wyrd_service,
-    create_arm,
-    execute_plain_tool,
-    wyrd_cited,
-)
-from benchmarks.policy_citations.arms.common import PolicyAnswerPayload
+from benchmarks.policy_citations import control_raw, control_tools, wyrd_cited
+from benchmarks.policy_citations.control_raw import ControlRawArm
+from benchmarks.policy_citations.control_tools import ControlToolsArm, run_tool
 from benchmarks.policy_citations.corpus import (
     ACTIVE_POLICY_FILE,
     FEE_SCHEDULE_FILE,
@@ -45,6 +32,8 @@ from benchmarks.policy_citations.grader import (
     normalize_answer,
     render_markdown_summary,
 )
+from benchmarks.policy_citations.task import MODELS, PolicyAnswer
+from benchmarks.policy_citations.wyrd_cited import WyrdCitedArm, policy_service
 
 
 def _norm(text: str) -> str:
@@ -342,45 +331,31 @@ def test_grade_answer_deterministic_pass_fail_and_hallucination_branches() -> No
 
 def test_control_b_plain_tools_read_search_and_validate_bounds() -> None:
     corpus = generate_policy_corpus()
-    assert len(execute_plain_tool(corpus, "list_documents", {})["documents"]) == 3
+    assert len(run_tool(corpus, "list_documents", {})["documents"]) == 3
 
-    p1 = execute_plain_tool(corpus, "read_pdf_page", {"file": ACTIVE_POLICY_FILE, "page": 1})
+    p1 = run_tool(corpus, "read_pdf_page", {"file": ACTIVE_POLICY_FILE, "page": 1})
     assert p1["page"] == 1 and p1["text"] == corpus.active_pdf_pages[0]
-    assert "error" in execute_plain_tool(
-        corpus, "read_pdf_page", {"file": ACTIVE_POLICY_FILE, "page": 99}
-    )
+    assert "error" in run_tool(corpus, "read_pdf_page", {"file": ACTIVE_POLICY_FILE, "page": 99})
 
-    rows = execute_plain_tool(
+    rows = run_tool(
         corpus, "read_csv_rows", {"file": FEE_SCHEDULE_FILE, "start_row": 1, "limit": 3}
     )
     assert [r["row"] for r in rows["rows"]] == [1, 2, 3]
     assert rows["rows"][0]["text"].startswith("code,tier,category,description,cap_usd")
 
-    hits = execute_plain_tool(corpus, "search_documents", {"query": "mh-onc-509"})["hits"]
+    hits = run_tool(corpus, "search_documents", {"query": "mh-onc-509"})["hits"]
     assert {(h["file"], h.get("page"), h.get("row")) for h in hits} == {
         (ACTIVE_POLICY_FILE, 21, None),
         (SUPERSEDED_POLICY_FILE, 21, None),
         (FEE_SCHEDULE_FILE, None, 46),
         (FEE_SCHEDULE_FILE, None, 47),
     }
-    assert "error" in execute_plain_tool(corpus, "search_documents", {"query": " "})
-
-    assert isinstance(create_arm("control_raw", "gpt-6-luna", corpus), OpenAIControlRawArm)
-    assert isinstance(create_arm("control_raw", "claude-haiku-5-5", corpus), AnthropicControlRawArm)
-    assert isinstance(create_arm("control_raw", "gemini-3.8-flash", corpus), GeminiControlRawArm)
-    assert isinstance(create_arm("control_tools", "gpt-6-luna", corpus), OpenAIControlToolsArm)
-    assert isinstance(
-        create_arm("control_tools", "claude-haiku-5-5", corpus), AnthropicControlToolsArm
-    )
-    assert isinstance(
-        create_arm("control_tools", "gemini-3.8-flash", corpus), GeminiControlToolsArm
-    )
-    assert isinstance(create_arm("wyrd_cited", "gpt-6-luna", corpus), WyrdCitedArm)
+    assert "error" in run_tool(corpus, "search_documents", {"query": " "})
 
 
 def test_wyrd_service_declaration_validates_offline_for_all_models() -> None:
-    for model in MODEL_PROVIDERS:
-        build_wyrd_service(model).validate()
+    for model in MODELS:
+        policy_service(model).validate()
 
 
 # --- Outbound-boundary capture -------------------------------------------------------------
@@ -437,11 +412,9 @@ def _install_fake_providers(monkeypatch: pytest.MonkeyPatch, sent: list[dict[str
                 text=_CONTROL_JSON, usage_metadata=usage, function_calls=None, candidates=[]
             )
 
-    from google import genai
-
-    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=FakeOpenAI))
-    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=FakeAnthropic))
-    monkeypatch.setattr(genai, "Client", FakeGemini)
+    monkeypatch.setattr(control_raw.openai, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(control_raw.anthropic, "Anthropic", FakeAnthropic)
+    monkeypatch.setattr(control_raw.genai, "Client", FakeGemini)
 
 
 def _control_outbound(request: dict[str, Any]) -> tuple[str, str]:
@@ -497,14 +470,11 @@ class _FakeWyrd:
                 uid = f"018f90f5-8e1b-7c4a-a834-{len(fake.uploads):012x}"
                 return CardRef("Artifact", metadata["name"], "1.0.0", uid=uid)
 
-            def pull(self, ref: Any, dest: Path) -> Any:
-                return SimpleNamespace(destination=dest)
-
         class Observe:
             def verify_typed(self, verifier: str, data_type: Any, **inputs: Any) -> Any:
                 fake.verify_calls.append({"verifier": verifier, **inputs})
                 req = {
-                    "data": PolicyAnswerPayload(status="answered", answer="18"),
+                    "data": PolicyAnswer(status="answered", answer="18"),
                     "citations": [
                         {
                             "slot": "policy_v2",
@@ -528,12 +498,9 @@ class _FakeWyrd:
 
         class State:
             @staticmethod
-            def declare(service: Any, client: Any) -> None:
+            def declare(service: Any, client: Any) -> Any:
                 fake.declared.append(service)
-
-            @staticmethod
-            def from_path(path: Path, client: Any) -> Any:
-                return SimpleNamespace(run=Run)
+                return SimpleNamespace(run=Run, shutdown=lambda: None)
 
         class Execution:
             def __init__(self, execution_id: str, client: Any) -> None:
@@ -575,16 +542,18 @@ def test_authored_prompt_is_identical_at_every_arm_and_provider_boundary(
     fake_wyrd.install(monkeypatch)
 
     observed: dict[tuple[str, str, str], tuple[str, str]] = {}
-    for model, provider in MODEL_PROVIDERS.items():
-        for arm_name in ("control_raw", "control_tools"):
-            with create_arm(arm_name, model, corpus) as arm:
-                for q in questions:
-                    before = len(sent)
-                    assert arm.ask(q).error is None
-                    [request] = sent[before:]
-                    assert request["provider"] == provider
-                    observed[(arm_name, provider, q.id)] = _control_outbound(request)
-        with create_arm("wyrd_cited", model, corpus) as arm:
+    for model, provider in MODELS.items():
+        for arm_name, arm in (
+            ("control_raw", ControlRawArm(model, corpus)),
+            ("control_tools", ControlToolsArm(model, corpus)),
+        ):
+            for q in questions:
+                before = len(sent)
+                assert arm.ask(q).error is None
+                [request] = sent[before:]
+                assert request["provider"] == provider
+                observed[(arm_name, provider, q.id)] = _control_outbound(request)
+        with WyrdCitedArm.open(model, corpus) as arm:
             prompt = fake_wyrd.agents[-1]["prompt"]
             for q in questions:
                 assert arm.ask(q).error is None
@@ -595,7 +564,7 @@ def test_authored_prompt_is_identical_at_every_arm_and_provider_boundary(
                     _text_of(rendered.messages[-1]),
                 )
 
-    assert len(observed) == 3 * len(MODEL_PROVIDERS) * len(questions)
+    assert len(observed) == 3 * len(MODELS) * len(questions)
     systems = {system for system, _ in observed.values()}
     assert len(systems) == 1, systems
     for q in questions:
@@ -614,7 +583,7 @@ def test_wyrd_arm_mounts_raw_files_and_declares_only_search_read_code(
     fake_wyrd = _FakeWyrd(corpus)
     fake_wyrd.install(monkeypatch)
 
-    with WyrdCitedArm(model="gpt-6-luna", corpus=corpus) as arm:
+    with WyrdCitedArm.open("gpt-6-luna", corpus) as arm:
         answer = arm.ask(corpus.questions[0])
 
     # Raw bytes uploaded with no preparation options.
@@ -650,3 +619,70 @@ def test_wyrd_arm_mounts_raw_files_and_declares_only_search_read_code(
         corpus, corpus.questions[0], answer, model="gpt-6-luna", arm="wyrd_cited", trial=1
     )
     assert graded.answer_correct and graded.citations_valid and graded.citations_grounded
+
+
+def test_control_tools_failure_keeps_the_turns_and_tokens_already_spent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    corpus = generate_policy_corpus()
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    read_page = SimpleNamespace(
+        type="function_call",
+        name="read_pdf_page",
+        call_id="call-1",
+        arguments=json.dumps({"file": ACTIVE_POLICY_FILE, "page": 18}),
+        model_dump=lambda **_: {"type": "function_call", "call_id": "call-1"},
+    )
+    replies = iter([SimpleNamespace(output=[read_page], output_text="")])
+
+    class FlakyOpenAI:
+        def __init__(self, api_key: str) -> None:
+            self.responses = SimpleNamespace(create=self._create)
+
+        def _create(self, **kwargs: Any) -> Any:
+            reply = next(replies, None)
+            if reply is None:
+                raise TimeoutError("provider timed out")
+            reply.usage = SimpleNamespace(
+                input_tokens=1000, output_tokens=50, input_tokens_details=None
+            )
+            return reply
+
+    monkeypatch.setattr(control_tools.openai, "OpenAI", FlakyOpenAI)
+
+    answer = ControlToolsArm("gpt-6-luna", corpus).ask(corpus.questions[0])
+
+    assert answer.status == "error" and answer.error == "TimeoutError: provider timed out"
+    assert (answer.turns, answer.input_tokens, answer.output_tokens) == (1, 1000, 50)
+    assert answer.cost_usd is not None and answer.cost_usd > 0
+    assert answer.tool_calls == ("read_pdf_page",)
+
+
+@pytest.mark.parametrize("arm_type", [ControlRawArm, ControlToolsArm])
+@pytest.mark.parametrize("model", ["gpt-6-luna", "gemini-3.8-flash"])
+def test_a_completed_call_without_usage_still_counts_as_a_turn(
+    monkeypatch: pytest.MonkeyPatch, arm_type: type[ControlRawArm | ControlToolsArm], model: str
+) -> None:
+    corpus = generate_policy_corpus()
+    _install_fake_providers(monkeypatch, [])
+    unmetered = SimpleNamespace(output=[], output_text=_CONTROL_JSON, usage=None)
+    unmetered_gemini = SimpleNamespace(
+        text=_CONTROL_JSON, usage_metadata=None, function_calls=None, candidates=[]
+    )
+    monkeypatch.setattr(
+        control_raw.openai,
+        "OpenAI",
+        lambda api_key: SimpleNamespace(responses=SimpleNamespace(create=lambda **_: unmetered)),
+    )
+    monkeypatch.setattr(
+        control_raw.genai,
+        "Client",
+        lambda api_key: SimpleNamespace(
+            models=SimpleNamespace(generate_content=lambda **_: unmetered_gemini)
+        ),
+    )
+
+    answer = arm_type(model, corpus).ask(corpus.questions[-1])
+
+    assert answer.error is None and answer.status == "not_found"
+    assert (answer.turns, answer.input_tokens, answer.cached_input_tokens) == (1, 0, None)

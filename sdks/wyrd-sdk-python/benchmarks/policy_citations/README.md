@@ -7,7 +7,7 @@ observes; it does not presuppose a winner.
 ## Arms
 
 Every arm gets the same three files, the same authored system instruction
-(`arms/common.py::SYSTEM_INSTRUCTION`), the same question text (`Question: <question>`), the same
+(`task.py::SYSTEM_INSTRUCTION`), the same question text (`Question: <question>`), the same
 model and the same per-provider reasoning budget. Only protocol, tool declarations and
 response-schema transport differ.
 
@@ -17,8 +17,8 @@ response-schema transport differ.
 | `control_tools` (Control B) | Local tool loop (`list_documents`, `read_pdf_page`, `read_csv_rows`, `search_documents`); model-claimed citations. |
 | `wyrd_cited` (Wyrd) | Raw PDFs/CSV uploaded as Artifact Cards and mounted under `/inputs` of a direct Agent check with `tool_names=['fs.search', 'fs.read', 'code.run']` and `citations_required=True`; server-validated citations. |
 
-Control A and B have one file per provider (`openai.py`, `anthropic.py`, `gemini.py`); Wyrd is
-one shared file that swaps the provider and model.
+Each arm is one module: `control_raw.py`, `control_tools.py` and `wyrd_cited.py`. The Control
+modules hold one native SDK call per provider; `task.py` holds what every arm shares.
 
 ## Corpus (generation `corpus-v2`)
 

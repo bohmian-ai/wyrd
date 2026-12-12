@@ -5,14 +5,12 @@ from __future__ import annotations
 import re
 import statistics
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, get_args
 
 from .corpus import (
-    ACTIVE_POLICY_FILE,
     FEE_SCHEDULE_FILE,
-    SUPERSEDED_POLICY_FILE,
     ExpectedLocator,
     PolicyCorpus,
     PolicyQuestion,
@@ -115,41 +113,33 @@ def normalize_answer(raw: str | None, answer_type: str) -> str | None:
     return text.upper()
 
 
-def _citation_exists_in_corpus(corpus: PolicyCorpus, cit: ObservedCitation) -> bool:
-    """Verify that a citation points to a real file, in-bounds page/row, and real quote."""
-    fname = _normalize_filename(cit.file)
-    if fname == ACTIVE_POLICY_FILE:
-        pages = corpus.active_pdf_pages
-    elif fname == SUPERSEDED_POLICY_FILE:
-        pages = corpus.superseded_pdf_pages
-    elif fname == FEE_SCHEDULE_FILE:
-        pages = None
-    else:
-        return False
-
+def _citation_exists_in_corpus(corpus: PolicyCorpus, citation: ObservedCitation) -> bool:
+    """Whether ``citation`` names a real file and an in-range page or row, and, for a
+    model-claimed citation, whether its quote occurs there."""
+    file = _normalize_filename(citation.file)
+    pages = corpus.pdf_pages(file)
     if pages is not None:
-        if cit.page is None or not (1 <= cit.page <= len(pages)):
+        if citation.page is None or not 1 <= citation.page <= len(pages):
             return False
-        if not cit.server_validated and cit.quote:
-            page_text = _norm_ws(pages[cit.page - 1])
-            quote_norm = _norm_ws(cit.quote)
-            if len(quote_norm) >= 6 and quote_norm not in page_text:
-                return False
-        return True
+        return _quote_occurs(citation, pages[citation.page - 1], min_length=6)
+    if file != FEE_SCHEDULE_FILE:
+        return False
+    rows = corpus.fee_csv_rows
+    if citation.row is None or not 1 <= citation.row <= len(rows):
+        return False
+    row_end = citation.row if citation.row_end is None else min(citation.row_end, len(rows))
+    if row_end < citation.row:
+        return False
+    return _quote_occurs(citation, " ".join(rows[citation.row - 1 : row_end]), min_length=4)
 
-    # CSV file
-    total_rows = len(corpus.fee_csv_rows)
-    if cit.row is None or not (1 <= cit.row <= total_rows):
-        return False
-    row_end = cit.row if cit.row_end is None else min(cit.row_end, total_rows)
-    if row_end < cit.row:
-        return False
-    if not cit.server_validated and cit.quote:
-        chunk = _norm_ws(" ".join(corpus.fee_csv_rows[cit.row - 1 : row_end]))
-        quote_norm = _norm_ws(cit.quote)
-        if len(quote_norm) >= 4 and quote_norm not in chunk:
-            return False
-    return True
+
+def _quote_occurs(citation: ObservedCitation, text: str, *, min_length: int) -> bool:
+    """A model-claimed quote of at least ``min_length`` characters must occur in ``text``;
+    the server already checked a validated citation's quote."""
+    if citation.server_validated or not citation.quote:
+        return True
+    quote = _norm_ws(citation.quote)
+    return len(quote) < min_length or quote in _norm_ws(text)
 
 
 def _matches_expected_locator(cit: ObservedCitation, exp: ExpectedLocator) -> bool:
@@ -232,52 +222,51 @@ def grade_answer(
     )
 
 
-_CLASSES: tuple[QuestionClass, ...] = get_args(QuestionClass)
+QUESTION_CLASSES: tuple[QuestionClass, ...] = get_args(QuestionClass)
+ARM_NAMES: tuple[ArmName, ...] = get_args(ArmName)
+"""Every arm, in the order each question is asked of them and the summary lists them."""
 
 
-def _pct(num: int, denom: int) -> str:
-    if denom == 0:
-        return "0.0%"
-    return f"{(100.0 * num / denom):.1f}%"
+def _percent(count: int, total: int) -> str:
+    return f"{100.0 * count / total:.1f}%" if total else "0.0%"
+
+
+def _rate(group: Sequence[GradedTrial], passed: Callable[[GradedTrial], bool]) -> str:
+    return _percent(sum(1 for trial in group if passed(trial)), len(group))
 
 
 def render_markdown_summary(trials: Sequence[GradedTrial]) -> str:
-    """Render a side-by-side Markdown comparison table grouped by (model, arm)."""
+    """One Markdown table row per (model, arm): pass rates, per-class passes and spend."""
     groups: dict[tuple[str, ArmName], list[GradedTrial]] = defaultdict(list)
-    for t in trials:
-        groups[(t.model, t.arm)].append(t)
+    for trial in trials:
+        groups[(trial.model, trial.arm)].append(trial)
 
     lines = [
         "| Model | Arm | N | Overall Pass | Answer Acc | Cit Valid | Cit Grounded | Hallucination "
-        f"| Pass by class ({' / '.join(_CLASSES)}) | Errors | Turns (med) | In Tok (med) "
+        f"| Pass by class ({' / '.join(QUESTION_CLASSES)}) | Errors | Turns (med) | In Tok (med) "
         "| Total USD | Elapsed (med) |",
         "|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|",
     ]
-    arm_order: dict[ArmName, int] = {"control_raw": 0, "control_tools": 1, "wyrd_cited": 2}
-    for model, arm in sorted(groups.keys(), key=lambda k: (k[0], arm_order[k[1]])):
-        rows = groups[(model, arm)]
-        n = len(rows)
-        overall = sum(1 for r in rows if r.overall_pass)
-        ans = sum(1 for r in rows if r.answer_correct)
-        cvalid = sum(1 for r in rows if r.citations_valid)
-        cground = sum(1 for r in rows if r.citations_grounded)
-        halluc = sum(1 for r in rows if r.hallucinated)
-        errors = sum(1 for r in rows if r.observed_status == "error")
+    for model, arm in sorted(groups, key=lambda key: (key[0], ARM_NAMES.index(key[1]))):
+        group = groups[(model, arm)]
+        total = len(group)
 
-        class_parts = []
-        for qc in _CLASSES:
-            sub = [r for r in rows if r.qclass == qc]
-            class_parts.append(f"{sum(1 for r in sub if r.overall_pass)}/{len(sub)}")
-
-        turns_med = statistics.median([r.turns for r in rows]) if rows else 0
-        in_med = int(statistics.median([r.input_tokens for r in rows])) if rows else 0
-        el_med = statistics.median([r.elapsed_seconds for r in rows]) if rows else 0.0
-        known_costs = [r.cost_usd for r in rows if r.cost_usd is not None]
-        cost_str = f"${sum(known_costs):.4f}" if len(known_costs) == n and n > 0 else "unknown"
-
+        overall = sum(1 for trial in group if trial.overall_pass)
+        by_class = " / ".join(
+            f"{sum(1 for t in group if t.qclass == qclass and t.overall_pass)}"
+            f"/{sum(1 for t in group if t.qclass == qclass)}"
+            for qclass in QUESTION_CLASSES
+        )
+        errors = sum(1 for trial in group if trial.observed_status == "error")
+        costs = [trial.cost_usd for trial in group if trial.cost_usd is not None]
+        total_cost = f"${sum(costs):.4f}" if len(costs) == total else "unknown"
+        turns = statistics.median(trial.turns for trial in group)
+        input_tokens = int(statistics.median(trial.input_tokens for trial in group))
+        elapsed = statistics.median(trial.elapsed_seconds for trial in group)
         lines.append(
-            f"| `{model}` | `{arm}` | {n} | {_pct(overall, n)} ({overall}/{n}) "
-            f"| {_pct(ans, n)} | {_pct(cvalid, n)} | {_pct(cground, n)} | {_pct(halluc, n)} "
-            f"| {' / '.join(class_parts)} | {errors} | {turns_med:.1f} | {in_med:,} | {cost_str} | {el_med:.2f}s |"
+            f"| `{model}` | `{arm}` | {total} | {_percent(overall, total)} ({overall}/{total}) "
+            f"| {_rate(group, lambda t: t.answer_correct)} | {_rate(group, lambda t: t.citations_valid)} "
+            f"| {_rate(group, lambda t: t.citations_grounded)} | {_rate(group, lambda t: t.hallucinated)} "
+            f"| {by_class} | {errors} | {turns:.1f} | {input_tokens:,} | {total_cost} | {elapsed:.2f}s |"
         )
     return "\n".join(lines)

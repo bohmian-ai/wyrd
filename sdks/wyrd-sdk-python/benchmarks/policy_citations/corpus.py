@@ -90,6 +90,21 @@ class PolicyCorpus:
     fee_csv_rows: tuple[str, ...]  # index i is 1-based row i+1
     questions: tuple[PolicyQuestion, ...]
 
+    def pdfs(self) -> tuple[tuple[str, bytes], ...]:
+        """Each policy PDF's file name and bytes, the policy in force first."""
+        return (
+            (ACTIVE_POLICY_FILE, self.active_pdf_bytes),
+            (SUPERSEDED_POLICY_FILE, self.superseded_pdf_bytes),
+        )
+
+    def pdf_pages(self, file: str) -> tuple[str, ...] | None:
+        """The page texts of the policy PDF named ``file``, or ``None`` when it names none."""
+        if file == ACTIVE_POLICY_FILE:
+            return self.active_pdf_pages
+        if file == SUPERSEDED_POLICY_FILE:
+            return self.superseded_pdf_pages
+        return None
+
     def write_to_dir(self, directory: Path) -> dict[str, Path]:
         """Write all three corpus files into ``directory`` and return name -> Path."""
         directory.mkdir(parents=True, exist_ok=True)

@@ -338,17 +338,25 @@ impl CitationIndex {
     }
 }
 
-/// An upper bound on the process memory the decoded form of `json`, one
-/// serialized [`ExtractOutput`], holds: its bytes plus one [`serde_json::Value`]
-/// worth of header per value, counted from every byte that can open or
-/// separate one. A string holding such a byte only raises the bound.
+/// A conservative bound on the process memory the decoded form of `json`,
+/// one serialized [`ExtractOutput`], holds.
+///
+/// Every decoded string, its text included, is at most twice its serialized
+/// bytes once spare capacity is counted, and every value is counted from each
+/// byte that can open, separate, or key one. Each such value is charged a
+/// [`serde_json::Value`] header twice over, for the spare capacity of the
+/// growing `Vec` holding it, plus a key `String` header and a map node's
+/// links, which cover a typed field or an object entry alike. A string
+/// holding such a byte only raises the bound.
 fn resident_bound(json: &[u8]) -> u64 {
+    const PER_VALUE: u64 =
+        (2 * size_of::<serde_json::Value>() + size_of::<String>() + 4 * size_of::<usize>()) as u64;
     let values = json
         .iter()
         .filter(|byte| matches!(byte, b',' | b'[' | b'{' | b':'))
         .count() as u64
         + 1;
-    json.len() as u64 + values * size_of::<serde_json::Value>() as u64
+    (json.len() as u64).saturating_mul(2) + values.saturating_mul(PER_VALUE)
 }
 
 /// The largest index object a lookup reads: the extracted text bound with

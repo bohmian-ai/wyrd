@@ -11,6 +11,9 @@ mod pg_approvals;
 /// Rust-owned opaque browser sessions through `/auth/browser`.
 mod pg_browser_sessions;
 mod pg_card_declaration_route;
+/// The server Citation Index across evidence views, citation validation,
+/// storage, and restarts.
+mod pg_citation_index;
 /// The code-review pipeline over Wyrd object storage and Postgres cache custody.
 mod pg_code_review_cache;
 mod pg_deferred_evidence;

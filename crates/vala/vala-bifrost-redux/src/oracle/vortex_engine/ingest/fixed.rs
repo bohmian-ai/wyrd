@@ -1,13 +1,12 @@
 //! Ingestion kernels for fixed-width keys and fixed keys paired with a string.
 
 use super::{
-    AccSlot, AggKind, Arc, BorrowedDict, CompactFixed64StrKey, DENSE_U32_MAX_BYTES,
-    DENSE_U32_MAX_RANGE, DataFusionResult, DecodedSegment, DenseU32Mode, DenseU32Table, DictCodes,
-    FixedIntKey, FixedKeySchema, GermanStr, GroupKey, HashedGermanStr, IngestSwwcRunStage,
-    LocalByteHasher, MemoryPool, RowSelection, STR_NULL_HASH, ScatterSpec, SegmentScratchBufs,
-    StrArena, StrStore, VortexColumn, WorkerKeyState, WorkerScratch, estimate_flat_tag_table_bytes,
-    extract_retained_flat_dict_any, hash_opt_bytes, mix_u64, mix_u128, update_direct_aggs_slice,
-    visit_dict_codes,
+    AccSlot, AggKind, Arc, BorrowedDict, CompactFixed64StrKey, DataFusionResult, DecodedSegment,
+    DenseU32Mode, DenseU32Table, DictCodes, FixedIntKey, FixedKeySchema, GermanStr, GroupKey,
+    HashedGermanStr, IngestSwwcRunStage, LocalByteHasher, MemoryPool, RowSelection, STR_NULL_HASH,
+    ScatterSpec, SegmentScratchBufs, StrArena, StrStore, VortexColumn, WorkerKeyState,
+    WorkerScratch, extract_retained_flat_dict_any, hash_opt_bytes, mix_u64, mix_u128,
+    update_direct_aggs_slice, visit_dict_codes,
 };
 
 /// Attempts zero-copy extraction of single-column non-null primitive `u32`
@@ -149,50 +148,6 @@ fn try_extract_u32_keys_direct(
         }
         _ => Ok(false),
     }
-}
-
-/// Computes the largest power-of-two L2 hash-table entry bound `<= DENSE_U32_MAX_RANGE`
-/// whose total worst-case allocated footprint — including live L2 storage
-/// (`FlatTagTable` + `l2_keys` + `l2_hashes` + geometrically rounded `l2_accs`)
-/// AND the overlapping L2→scatter flush copy (`keys` + `accs`) — fits within
-/// [`DENSE_U32_MAX_BYTES`] (8 MiB). Returns `0` if even 1 entry would exceed
-/// the budget so the worker starts directly in scatter mode.
-pub(super) fn sparse_u32_l2_max_entries(aggs: &[AggKind], num_partitions: usize) -> usize {
-    let mut cap = DENSE_U32_MAX_RANGE;
-    while cap >= 1 {
-        let acc_bytes = if aggs.is_empty() {
-            0
-        } else {
-            cap.saturating_mul(aggs.len())
-                .next_power_of_two()
-                .saturating_mul(size_of::<AccSlot>())
-        };
-        let l2_live = estimate_flat_tag_table_bytes(cap)
-            .saturating_add(cap.saturating_mul(size_of::<u32>()))
-            .saturating_add(cap.saturating_mul(size_of::<u64>()))
-            .saturating_add(acc_bytes);
-        let flush_overlap = cap
-            .saturating_mul(2)
-            .saturating_mul(
-                size_of::<u32>().saturating_add(aggs.len().saturating_mul(size_of::<AccSlot>())),
-            )
-            .saturating_add(
-                num_partitions.saturating_mul(
-                    4usize
-                        .saturating_mul(size_of::<u32>())
-                        .saturating_add(if aggs.is_empty() {
-                            0
-                        } else {
-                            4usize.saturating_mul(size_of::<AccSlot>())
-                        }),
-                ),
-            );
-        if l2_live.saturating_add(flush_overlap) <= DENSE_U32_MAX_BYTES {
-            return cap;
-        }
-        cap >>= 1;
-    }
-    0
 }
 
 /// Canonicalizes an `f32` value (`-0.0` -> `+0.0`, NaN -> canonical NaN) into
@@ -814,7 +769,13 @@ pub(super) fn ingest_fixed_u32_segment(
         };
 
         if matches!(dense, DenseU32Mode::Pending) && !u32_keys.is_empty() {
-            if let Some(tbl) = DenseU32Table::try_init(&u32_keys, aggs) {
+            let grant_bytes = state.dense_grant_bytes();
+            if let Some(tbl) = DenseU32Table::try_init_with_grant_and_pool(
+                &u32_keys,
+                aggs,
+                grant_bytes,
+                state.memory_pool(),
+            ) {
                 *dense = DenseU32Mode::Active(tbl);
             } else {
                 *dense = DenseU32Mode::Hash;

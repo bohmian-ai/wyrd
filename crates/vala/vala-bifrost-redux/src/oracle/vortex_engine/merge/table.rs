@@ -1434,6 +1434,16 @@ mod tests {
         fn tag_arena_id(self, _worker_idx: u16) -> Self {
             self
         }
+
+        fn write_spill_bytes(self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+            out.write_all(&self.0.to_le_bytes())
+        }
+
+        fn read_spill_bytes(inp: &mut impl std::io::Read) -> std::io::Result<Self> {
+            let mut buf = [0u8; 8];
+            inp.read_exact(&mut buf)?;
+            Ok(Self(u64::from_le_bytes(buf)))
+        }
     }
 
     /// Verifies that [`MergeTable<u128>`] (`CHEAP_REHASH == true`) keeps

@@ -7,11 +7,113 @@
 //! blocks, halved down to `8 KiB` when partition chains hold fewer than 6 full
 //! blocks).
 
-/// Default phase-1 hash table footprint deducted from each worker's scatter budget.
-pub(crate) const T1_DEFAULT_BYTES: u64 = 512 << 10;
+use std::sync::OnceLock;
+
+/// Reference L2 cache size (`2 MiB`) used when host cache topology is unavailable.
+const REFERENCE_L2_BYTES: u64 = 2 << 20;
+
+/// Minimum host L2 cache floor (`64 KiB`) used when deriving [`t1_default_bytes`].
+const MIN_HOST_L2_BYTES: u64 = 64 << 10;
+
+/// Upper bound (`2^40`) on estimated group counts considered by [`t1_open_bytes_with_default`].
+const MAX_T1_GROUPS_BOUND: u64 = 1u64 << 40;
+
+/// Reference phase-1 hash table footprint (`512 KiB`) used as the fallback
+/// default and upper fit preference in [`t1_open_bytes_with_default`].
+pub const T1_DEFAULT_BYTES: u64 = 512 << 10;
+
+/// Parses a cache size string such as `"1024K"` or `"2M"` into bytes.
+fn parse_cache_size_bytes(raw: &str) -> Option<u64> {
+    let split = raw
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+        .len();
+    let (num, unit) = raw.split_at(split);
+    let n: u64 = num.parse().ok()?;
+    match unit {
+        "K" | "k" => n.checked_shl(10),
+        "M" | "m" => n.checked_shl(20),
+        "" => Some(n),
+        _ => None,
+    }
+}
+
+/// Reads the host CPU's L2 cache size in bytes once per process, falling back
+/// to [`REFERENCE_L2_BYTES`] (`2 MiB`) when topology files are unavailable.
+#[must_use]
+pub fn host_l2_bytes() -> u64 {
+    static L2_BYTES: OnceLock<u64> = OnceLock::new();
+    *L2_BYTES.get_or_init(|| {
+        for index in 0..8 {
+            let dir = format!("/sys/devices/system/cpu/cpu0/cache/index{index}");
+            let Ok(level) = std::fs::read_to_string(format!("{dir}/level")) else {
+                break;
+            };
+            if level.trim().parse::<u32>().ok() != Some(2) {
+                continue;
+            }
+            if let Ok(size) = std::fs::read_to_string(format!("{dir}/size"))
+                && let Some(bytes) = parse_cache_size_bytes(size.trim())
+                && bytes > 0
+            {
+                return bytes;
+            }
+        }
+        REFERENCE_L2_BYTES
+    })
+}
+
+/// Derives the default phase-1 opening byte budget from host L2 cache size:
+/// `floor_pow2(max(host_l2_bytes(), 64 KiB) / 4)`.
+#[must_use]
+pub fn t1_default_bytes() -> u64 {
+    let quarter = host_l2_bytes().max(MIN_HOST_L2_BYTES) / 4;
+    1u64 << quarter.ilog2()
+}
+
+/// Computes the preferred phase-1 table opening byte budget for `groups`
+/// estimated groups of `record_bytes` width given a host default `default_bytes`.
+///
+/// Returns `default_bytes` when `record_bytes == 0`, `groups == 0`,
+/// `groups > 2^40`, or `groups == default_bytes / record_bytes` (the unknown-bound
+/// sentinel). Otherwise computes `fit = ceil_pow2(2 * groups) * record_bytes`
+/// and uses `fit` when `default_bytes < fit <= max(default_bytes, 512 KiB)`.
+#[inline]
+#[must_use]
+pub const fn t1_open_bytes_with_default(default_bytes: u64, groups: u64, record_bytes: u64) -> u64 {
+    if record_bytes == 0
+        || groups == default_bytes / record_bytes
+        || groups == 0
+        || groups > MAX_T1_GROUPS_BOUND
+    {
+        return default_bytes;
+    }
+    let doubled = groups.saturating_mul(2);
+    let fit = match doubled.checked_next_power_of_two() {
+        Some(slots) => slots.saturating_mul(record_bytes),
+        None => u64::MAX,
+    };
+    let upper = if default_bytes > T1_DEFAULT_BYTES {
+        default_bytes
+    } else {
+        T1_DEFAULT_BYTES
+    };
+    if fit > default_bytes && fit <= upper {
+        fit
+    } else {
+        default_bytes
+    }
+}
+
+/// Computes the preferred phase-1 table opening byte budget using the detected
+/// host [`t1_default_bytes`].
+#[inline]
+#[must_use]
+pub fn t1_open_bytes(groups: u64, record_bytes: u64) -> u64 {
+    t1_open_bytes_with_default(t1_default_bytes(), groups, record_bytes)
+}
 
 /// Target L2-resident byte slice per phase-1 partition (`512 KiB`).
-pub(crate) const PARTITION_SLICE_BYTES: u64 = 512 << 10;
+pub const PARTITION_SLICE_BYTES: u64 = 512 << 10;
 
 /// Minimum runtime partition bit width (`2^3 = 8` partitions).
 pub(crate) const PARTITION_MIN_BITS: u8 = 3;
@@ -72,10 +174,10 @@ pub(crate) const fn table_hash(h: u64) -> u64 {
 /// routing bits `0..33` into `th[24..57]`, leaving `FlatTagTable`'s low H1
 /// bucket-index bits (`th[0..24]`) and 7-bit H2 SIMD tag (`th[57..64]`)
 /// completely independent of partition and sub-split selection.
-pub(crate) const MAX_ROUTE_BIT_END: u32 = 33;
+pub const MAX_ROUTE_BIT_END: u32 = 33;
 
 /// Number of hash bits added per 8-way [`SubSplitFilter`] refinement level.
-pub(crate) const SUB_SPLIT_STEP_BITS: u32 = 3;
+pub const SUB_SPLIT_STEP_BITS: u32 = 3;
 
 const _: () = {
     const FLAT_TAG_TABLE_H1_BIT_END: u32 = 16;
@@ -115,11 +217,7 @@ const fn clamp_partition_bits(bits: u8) -> u8 {
 /// `[PARTITION_MIN_BITS, PARTITION_MAX_BITS]` (`3..=11`, `8..=2,048` partitions).
 #[inline]
 #[must_use]
-pub(crate) const fn partition_bits(
-    estimated_records: u64,
-    record_width: u64,
-    slice_bytes: u64,
-) -> u8 {
+pub const fn partition_bits(estimated_records: u64, record_width: u64, slice_bytes: u64) -> u8 {
     if estimated_records == 0 {
         return PARTITION_DEFAULT_BITS;
     }
@@ -141,7 +239,7 @@ pub(crate) const fn partition_bits(
 /// `[PARTITION_MIN_BITS, PARTITION_MAX_BITS]`.
 #[inline]
 #[must_use]
-pub(crate) const fn opened_bits(planned_bits: u8, width: usize) -> u8 {
+pub const fn opened_bits(planned_bits: u8, width: usize) -> u8 {
     let clamped = clamp_partition_bits(planned_bits);
     if width >= PARTITION_WIDE_WIDTH && clamped < PARTITION_WIDE_MIN_BITS {
         PARTITION_WIDE_MIN_BITS
@@ -154,17 +252,19 @@ pub(crate) const fn opened_bits(planned_bits: u8, width: usize) -> u8 {
 /// whose scatter-block footprint (`SCATTER_BLOCK_BYTES << b`) fits alongside a
 /// `t1_bytes` pre-aggregation table inside a `share_bytes` memory region.
 ///
-/// Returns `bits` unchanged (clamped to `[PARTITION_MIN_BITS, PARTITION_MAX_BITS]`)
-/// when `share_bytes == 0`.
+/// Returns `bits` unchanged when `share_bytes == 0` or `bits <= PARTITION_MIN_BITS`.
 #[inline]
 #[must_use]
-pub(crate) const fn granted_bits(bits: u8, share_bytes: u64, t1_bytes: u64) -> u8 {
-    let clamped = clamp_partition_bits(bits);
-    if share_bytes == 0 {
-        return clamped;
+pub const fn granted_bits(bits: u8, share_bytes: u64, t1_bytes: u64) -> u8 {
+    if share_bytes == 0 || bits <= PARTITION_MIN_BITS {
+        return bits;
     }
+    let mut b = if bits > PARTITION_MAX_BITS {
+        PARTITION_MAX_BITS
+    } else {
+        bits
+    };
     let room = share_bytes.saturating_sub(t1_bytes);
-    let mut b = clamped;
     while b > PARTITION_MIN_BITS && ((SCATTER_BLOCK_BYTES as u64) << b) > room {
         b -= 1;
     }
@@ -175,16 +275,19 @@ pub(crate) const fn granted_bits(bits: u8, share_bytes: u64, t1_bytes: u64) -> u
 /// one partition's expected merge table (`(groups >> k).max(1) * 2` power-of-two
 /// slots of `record_width` bytes) fits inside `share_bytes`.
 ///
-/// Returns `bits` unchanged (clamped to `[PARTITION_MIN_BITS, PARTITION_MAX_BITS]`)
-/// when `groups == 0`, `record_width == 0`, `share_bytes == 0`, or
-/// `bits <= PARTITION_MIN_BITS`.
+/// Returns `bits` unchanged when `groups == 0`, `record_width == 0`,
+/// `share_bytes == 0`, or `bits <= PARTITION_MIN_BITS`.
 #[inline]
 #[must_use]
-pub(crate) const fn fit_bits(bits: u8, groups: u64, record_width: u64, share_bytes: u64) -> u8 {
-    let clamped = clamp_partition_bits(bits);
-    if groups == 0 || record_width == 0 || share_bytes == 0 || clamped <= PARTITION_MIN_BITS {
-        return clamped;
+pub const fn fit_bits(bits: u8, groups: u64, record_width: u64, share_bytes: u64) -> u8 {
+    if groups == 0 || record_width == 0 || share_bytes == 0 || bits <= PARTITION_MIN_BITS {
+        return bits;
     }
+    let clamped = if bits > PARTITION_MAX_BITS {
+        PARTITION_MAX_BITS
+    } else {
+        bits
+    };
     let mut k = PARTITION_MIN_BITS;
     while k < clamped {
         let per = groups >> k;
@@ -195,6 +298,68 @@ pub(crate) const fn fit_bits(bits: u8, groups: u64, record_width: u64, share_byt
         }
     }
     k
+}
+
+/// Estimates the 8-byte-aligned merge-region footprint required to fold and
+/// emit one batch holding `held_bytes` of records of `record_bytes` width.
+#[inline]
+#[must_use]
+pub const fn batch_region_bytes(held_bytes: u64, record_bytes: usize, floor_bytes: u64) -> u64 {
+    let rec = if record_bytes == 0 {
+        1u64
+    } else {
+        record_bytes as u64
+    };
+    let rows = held_bytes.div_ceil(rec);
+    let table_bytes = if rows == 0 {
+        0
+    } else {
+        let min_buckets = rows.saturating_mul(4).div_ceil(3);
+        let clamped = if min_buckets < 16 { 16 } else { min_buckets };
+        let buckets = match clamped.checked_next_power_of_two() {
+            Some(b) => b,
+            None => u64::MAX / 5,
+        };
+        buckets.saturating_mul(5).saturating_add(16)
+    };
+    let gather_bytes = rows.saturating_mul(8);
+    let sum = held_bytes
+        .saturating_add(table_bytes)
+        .saturating_add(gather_bytes);
+    let total = if sum < floor_bytes { floor_bytes } else { sum };
+    total.div_ceil(8).saturating_mul(8)
+}
+
+/// Packs consecutive partitions `[lo, hi)` into merge batches whose estimated
+/// [`batch_region_bytes`] footprint stays within `budget_bytes`.
+///
+/// Any single partition that exceeds `budget_bytes` on its own forms a
+/// singleton batch `[p, p + 1)`. Empty partitions join their neighbors; all-empty
+/// input yields an empty plan.
+pub fn pack_partitions_within_budget(
+    part_bytes: &[u64],
+    record_bytes: usize,
+    floor_bytes: u64,
+    budget_bytes: u64,
+    out: &mut Vec<(u32, u32)>,
+) {
+    out.clear();
+    let (mut lo, mut held) = (0u32, 0u64);
+    for (part, &bytes) in part_bytes.iter().enumerate() {
+        let part = u32::try_from(part).unwrap_or(u32::MAX);
+        if held != 0
+            && batch_region_bytes(held.saturating_add(bytes), record_bytes, floor_bytes)
+                > budget_bytes
+        {
+            out.push((lo, part));
+            lo = part;
+            held = 0;
+        }
+        held = held.saturating_add(bytes);
+    }
+    if held != 0 {
+        out.push((lo, u32::try_from(part_bytes.len()).unwrap_or(u32::MAX)));
+    }
 }
 
 /// Payload after reserving the cache-line stagger in a full block.
@@ -240,7 +405,7 @@ pub(crate) const fn block_records_for_width(record_width: usize, block_bytes: us
 
 /// Runtime hash-partitioning plan shared by ingest workers and merge owners.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PartitionPlan {
+pub struct PartitionPlan {
     /// Partition bit width derived from the estimated input bytes before
     /// execution-width and memory-share adjustments (`3..=11`).
     pub(crate) planned_bits: u8,
@@ -306,10 +471,9 @@ impl PartitionPlan {
     /// Builds a [`PartitionPlan`] with an explicit partition bit width (clamped
     /// to `[PARTITION_MIN_BITS, PARTITION_MAX_BITS]`) and default
     /// [`SCATTER_PAYLOAD_BYTES`].
-    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) const fn with_bits(bits: u8) -> Self {
+    pub const fn with_bits(bits: u8) -> Self {
         let clamped = clamp_partition_bits(bits);
         let num_partitions = 1usize << clamped;
         Self {
@@ -323,17 +487,16 @@ impl PartitionPlan {
 
     /// Returns the default [`PartitionPlan`] used when no estimate or width is
     /// supplied ([`PARTITION_DEFAULT_BITS`] = 16 partitions, `32 KiB` blocks).
-    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) const fn default_plan() -> Self {
+    pub const fn default_plan() -> Self {
         Self::with_bits(PARTITION_DEFAULT_BITS)
     }
 
     /// Returns the power-of-two number of partitions (`8..=2,048`).
     #[inline]
     #[must_use]
-    pub(crate) const fn num_partitions(&self) -> usize {
+    pub const fn num_partitions(&self) -> usize {
         self.num_partitions
     }
 
@@ -383,7 +546,7 @@ impl PartitionPlan {
 /// reaches its group capacity, stopping cleanly before routing bits encroach on
 /// `FlatTagTable`'s H1/H2 hash-bit region (`max_route_bit_end`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SubSplitFilter {
+pub struct SubSplitFilter {
     /// Right-shift past the ingest partition routing bits.
     pub(crate) base_shift: u32,
     /// Number of active sub-split bits (`0` at root matches all keys).
@@ -401,7 +564,7 @@ impl SubSplitFilter {
     /// canonical H1/H2-isolated route limit [`MAX_ROUTE_BIT_END`] (`33`).
     #[inline]
     #[must_use]
-    pub(crate) const fn root(base_shift: u32) -> Self {
+    pub const fn root(base_shift: u32) -> Self {
         Self::root_with_limit(base_shift, MAX_ROUTE_BIT_END)
     }
 
@@ -409,7 +572,7 @@ impl SubSplitFilter {
     /// `max_route_bit_end` (clamped to `<= 64`).
     #[inline]
     #[must_use]
-    pub(crate) const fn root_with_limit(base_shift: u32, max_route_bit_end: u32) -> Self {
+    pub const fn root_with_limit(base_shift: u32, max_route_bit_end: u32) -> Self {
         let limit = if max_route_bit_end > 64 {
             64
         } else {
@@ -436,7 +599,7 @@ impl SubSplitFilter {
     /// subdivision on bounded merge-table overflow.
     #[inline]
     #[must_use]
-    pub(crate) const fn can_refine(self) -> bool {
+    pub const fn can_refine(self) -> bool {
         self.base_shift
             .saturating_add(self.bits)
             .saturating_add(SUB_SPLIT_STEP_BITS)
@@ -461,7 +624,7 @@ impl SubSplitFilter {
     /// Returns child sub-split `sub ∈ 0..8` adding 3 finer hash bits.
     #[inline]
     #[must_use]
-    pub(crate) const fn refine_child(self, sub: u64) -> Self {
+    pub const fn refine_child(self, sub: u64) -> Self {
         let next_bits = self.bits + SUB_SPLIT_STEP_BITS;
         let next_mask = if next_bits >= 64 {
             u64::MAX

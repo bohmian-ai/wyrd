@@ -1583,7 +1583,7 @@ async fn front_coded_consumers_materialize_only_required_dictionary_state() {
     coll_state.ingest_count_only_run(k0, 0xCAFE_BABE_u64, 3, &coll_aggs, &shared, &arena);
     coll_state.ingest_count_only_run(k1, 0xCAFE_BABE_u64, 2, &coll_aggs, &shared, &arena);
     coll_state.ingest_count_only_run(k0, 0xCAFE_BABE_u64, 4, &coll_aggs, &shared, &arena);
-    let finished = coll_state.finish(0, &coll_aggs);
+    let finished = coll_state.finish(0, &coll_aggs).expect("finish");
     let mut decoder = crate::oracle::vortex_engine::german_str::StrOutputDecoder::new();
     let mut coll_groups: std::collections::BTreeMap<(u64, Option<Vec<u8>>), u64> =
         std::collections::BTreeMap::new();

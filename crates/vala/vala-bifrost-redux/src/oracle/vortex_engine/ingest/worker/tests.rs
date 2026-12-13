@@ -20,7 +20,7 @@ fn successive_worker_scatter_blocks_preserve_aligned_payload() {
     let runs = worker.block_records[1];
     worker.push_scatter_rle_burst(1, &[2], &[3]);
     worker.push_scatter_rle_burst(1, &vec![4; runs], &vec![5; runs]);
-    let parts = worker.finish(0, &[]);
+    let parts = worker.finish(0, &[]).expect("finish");
     let blocks = &parts.scattered[1];
     assert_eq!(blocks.len(), 2);
     assert_eq!(blocks[0].keys.len(), runs);
@@ -174,7 +174,7 @@ fn consumed_directories_release_their_reservation_at_handoff() {
     .expect("directories");
     let transferred = state.take_scatter_reservation();
     assert!(pool.reserved() > 0);
-    drop(state.finish(0, &aggs));
+    drop(state.finish(0, &aggs).expect("finish"));
     assert_eq!(pool.reserved(), 0);
     drop(transferred);
 }
@@ -341,6 +341,7 @@ async fn redecode_refuses_unfunded_validity() {
         keys: vec![key],
         run_lens: vec![],
         cols: vec![col],
+        depot: None,
     };
     let fixed = 2
         * (4 * size_of::<HashedGermanStr>() + size_of::<TypedScatterCol>() + 4 * size_of::<i64>());

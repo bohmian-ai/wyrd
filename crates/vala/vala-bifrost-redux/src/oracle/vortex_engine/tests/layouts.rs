@@ -498,6 +498,7 @@ fn source_fold_inline_payload_parity_and_memory_accounting() {
         let mut flushed = FlushedPart::<u128> {
             keys: Vec::new(),
             accs: Vec::new(),
+            depot: None,
         };
         for g in 0i64..200 {
             let k0 = g * 10;
@@ -687,7 +688,7 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
             expected_keys.push(k);
         }
         stage.flush(&mut state);
-        let finished = state.finish(0, &aggs);
+        let finished = state.finish(0, &aggs).expect("finish");
         let mut collected = Vec::new();
         for blocks in &finished.scattered {
             for sp in blocks {
@@ -725,7 +726,7 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
         *expected_counts.entry(k).or_insert(0) += u64::try_from(run).expect("fits");
     }
     rle_stage.flush(&mut state);
-    let finished = state.finish(0, &aggs);
+    let finished = state.finish(0, &aggs).expect("finish");
     let mut actual_counts: std::collections::HashMap<u128, u64> = std::collections::HashMap::new();
     for blocks in &finished.scattered {
         for sp in blocks {
@@ -768,7 +769,7 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
         run_stage.push_run(pk, ph, run_len, &mut run_state);
     }
     run_stage.flush(&mut run_state);
-    let run_finished = run_state.finish(0, &aggs);
+    let run_finished = run_state.finish(0, &aggs).expect("finish");
     let mut run_actual: std::collections::HashMap<u128, u64> = std::collections::HashMap::new();
     for blocks in &run_finished.scattered {
         for sp in blocks {

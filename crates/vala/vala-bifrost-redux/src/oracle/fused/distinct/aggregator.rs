@@ -286,6 +286,8 @@ impl FusedDistinctAggregator {
                 }
             }
         };
+        let (depot, memory_pool) =
+            crate::oracle::memory::RegionDepot::for_pool(Arc::clone(&memory_pool));
         let ingest_reservation =
             TrackedReservation::new(format!("FusedDistinct::ingest[{worker_id}]"), &memory_pool);
         Self {
@@ -296,7 +298,7 @@ impl FusedDistinctAggregator {
             #[cfg(test)]
             memory_pool,
             ingest_reservation,
-            arena: ByteArena::for_worker(worker_id),
+            arena: ByteArena::for_worker_in(worker_id, Some(depot)),
             dict_registry: DictRegistry::for_worker(worker_id),
             hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
             stream_set,

@@ -1225,7 +1225,7 @@ async fn lazy_onpair_minmax_compacted_preagg_parity() {
     let WorkerState::GermanStr { state: ks, .. } = state else {
         panic!("expected GermanStr worker state");
     };
-    let finished = ks.finish(0, &aggs);
+    let finished = ks.finish(0, &aggs).expect("finish");
     for part_flushed in finished.flushed {
         for chunk in part_flushed {
             for (gi, hk) in chunk.keys.iter().enumerate() {
@@ -1856,7 +1856,9 @@ pub(super) fn mixed_dictionary_counts(
     let aggs = vec![AggKind::CountStar];
     let scatter_spec = ScatterSpec::build(&aggs);
     let mut state: WorkerKeyState<HashedGermanStr> =
-        WorkerKeyState::new_with_plan(&aggs, &scatter_spec, None, plan).expect("worker");
+        WorkerKeyState::new_with_plan(&aggs, &scatter_spec, None, plan)
+            .expect("worker")
+            .with_l2_budget_bytes(3 << 20);
     let mut expected_counts: HashMap<String, u64> = HashMap::new();
 
     // 1a. Ingest all 17,032 entries from dict1 to overflow L2 into scattered_mode.
@@ -1935,7 +1937,7 @@ pub(super) fn mixed_dictionary_counts(
         tracked.reserved(),
         state.allocated_bytes() + arena.allocated_bytes()
     );
-    let finished = state.finish(0, &aggs);
+    let finished = state.finish(0, &aggs).expect("finish");
     let arenas = vec![arena.into_vec()];
     let final_store = StrStore::new(frozen_dicts.as_slice(), &arenas);
 

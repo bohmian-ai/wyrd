@@ -1,12 +1,20 @@
 //! Worker-local L2 pre-aggregation table and runtime-partitioned scatter
 //! lifecycle for generic [`GroupKey`] types.
 
-use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
-use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+use std::sync::Arc;
 
-use crate::oracle::hash_partition::PartitionPlan;
-use crate::oracle::memory::vec_growth_bytes_for;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::disk_manager::DiskManager;
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
+use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+use tokio_util::sync::CancellationToken;
+
+use crate::oracle::hash_partition::{PartitionPlan, t1_open_bytes};
+use crate::oracle::memory::{
+    REGION_MIN, RegionDepot, estimate_flat_tag_table_bytes, vec_growth_bytes_for,
+};
 
 use super::super::agg_state::{
     AccSlot, AggKind, PreResolvedDictAgg, ResolvedSegment, RowSelection, ScatterSpec,
@@ -16,17 +24,21 @@ use super::super::german_str::{
 };
 use super::super::key_layout::GroupKey;
 use super::super::memory::TrackedReservation;
-use super::super::partitions::{FlushedPart, PartitionScatter, SWWC_MAX_BUCKETS};
+use super::super::partitions::{FlushedPart, PartitionScatter};
 use super::super::vector::WorkerScratch;
 use super::composite::{
     CompositeIngestStats, CompositeLayout, CompositeProbe, CompositeRows, FixedIngestPlan,
 };
 use super::dictionary::RedecodeCtx;
-use super::{INGEST_L2_MAX_ENTRIES, SegmentWorkBufs};
+use super::spill::{FRAME_INDEX_INIT_CAP, SPILL_IO_BUF_BYTES, SpillStore, spill_store_base_bytes};
+use super::swwc::{
+    INGEST_SWWC_BURST, IngestRleSwwcStage, IngestSwwcRunStage, IngestSwwcStage, SwwcHeapScratch,
+};
+use super::{FinishedWorkerParts, SegmentWorkBufs, l2_max_entries_for_budget};
 
 /// Fixed-width integer [`GroupKey`] supporting static extraction from packed
 /// `u128` words and register-only hashing.
-pub(crate) trait FixedIntKey: GroupKey + Eq {
+pub trait FixedIntKey: GroupKey + Eq {
     /// Extracts `Self` from a packed `u128` key word.
     fn from_u128_word(word: u128) -> Self;
 
@@ -67,413 +79,6 @@ impl FixedIntKey for u128 {
     #[inline]
     fn hash_fixed(self) -> u64 {
         mix_u128(self)
-    }
-}
-
-/// Burst width for ingest SWWC staging (`<= 64` partitions uses stack staging;
-/// `> 64` partitions uses pre-admitted reusable heap staging).
-pub(crate) const INGEST_SWWC_BURST: usize = 4;
-
-/// Reusable heap-backed SWWC staging buffers retained by [`WorkerKeyState`]
-/// only when `partition_plan.num_partitions() > SWWC_MAX_BUCKETS`, avoiding
-/// per-segment heap allocations at high partition fanout (`128..=2,048`).
-struct SwwcHeapScratch<K: GroupKey> {
-    /// Per-partition staged keys (`num_partitions × INGEST_SWWC_BURST`).
-    buf: Vec<[K; INGEST_SWWC_BURST]>,
-    /// Per-partition staged RLE run lengths (`num_partitions × INGEST_SWWC_BURST`).
-    rle_lens: Vec<[u16; INGEST_SWWC_BURST]>,
-    /// Number of staged entries per partition (`0..INGEST_SWWC_BURST`).
-    lens: Vec<u8>,
-}
-
-impl<K: GroupKey> SwwcHeapScratch<K> {
-    /// Computes the exact heap byte footprint for `num_partitions` staging slots.
-    #[inline]
-    const fn required_bytes(num_partitions: usize, with_rle: bool) -> usize {
-        let key_bytes = num_partitions.saturating_mul(size_of::<[K; INGEST_SWWC_BURST]>());
-        let rle_bytes = if with_rle {
-            num_partitions.saturating_mul(size_of::<[u16; INGEST_SWWC_BURST]>())
-        } else {
-            0
-        };
-        key_bytes
-            .saturating_add(rle_bytes)
-            .saturating_add(num_partitions)
-    }
-
-    /// Allocates zero-initialized heap staging buffers for `num_partitions`.
-    fn new(num_partitions: usize, with_rle: bool) -> Self {
-        Self {
-            buf: vec![[K::ZERO; INGEST_SWWC_BURST]; num_partitions],
-            rle_lens: if with_rle {
-                vec![[0; INGEST_SWWC_BURST]; num_partitions]
-            } else {
-                Vec::new()
-            },
-            lens: vec![0; num_partitions],
-        }
-    }
-
-    /// Returns heap bytes currently retained by these staging vectors.
-    #[inline]
-    fn allocated_bytes(&self) -> usize {
-        self.buf
-            .capacity()
-            .saturating_mul(size_of::<[K; INGEST_SWWC_BURST]>())
-            .saturating_add(
-                self.rle_lens
-                    .capacity()
-                    .saturating_mul(size_of::<[u16; INGEST_SWWC_BURST]>()),
-            )
-            .saturating_add(self.lens.capacity())
-    }
-}
-
-/// Storage backing for [`IngestSwwcStage`]: stack-allocated for `<= 64`
-/// partitions, heap-backed for `> 64` partitions (up to `2,048`).
-enum SwwcKeyStorage<K: GroupKey> {
-    /// Stack-resident staging (`<= SWWC_MAX_BUCKETS` partitions).
-    Stack {
-        /// Per-partition staged keys.
-        buf: [[K; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-        /// Staged entry counts per partition.
-        lens: [u8; SWWC_MAX_BUCKETS],
-    },
-    /// Heap-resident staging (`> SWWC_MAX_BUCKETS` partitions).
-    Heap(SwwcHeapScratch<K>),
-}
-
-/// Software write-combining (SWWC) staging buffer for non-RLE key scatter
-/// (such as inline-payload `u128` scatter), flushing `INGEST_SWWC_BURST`-key
-/// bursts into [`WorkerKeyState`].
-pub(crate) struct IngestSwwcStage<K: GroupKey> {
-    /// Runtime partition plan governing routing mask and partition count.
-    plan: PartitionPlan,
-    /// Stack (`<= 64`) or heap (`> 64`) staging storage.
-    storage: SwwcKeyStorage<K>,
-}
-
-impl<K: GroupKey> IngestSwwcStage<K> {
-    /// Creates an empty [`IngestSwwcStage`] sized for `plan`.
-    #[inline]
-    pub(crate) fn new(plan: PartitionPlan) -> Self {
-        let storage = if plan.num_partitions() <= SWWC_MAX_BUCKETS {
-            SwwcKeyStorage::Stack {
-                buf: [[K::ZERO; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-                lens: [0; SWWC_MAX_BUCKETS],
-            }
-        } else {
-            SwwcKeyStorage::Heap(SwwcHeapScratch::new(plan.num_partitions(), false))
-        };
-        Self { plan, storage }
-    }
-
-    /// Creates an [`IngestSwwcStage`] reusing `state`'s pre-admitted heap
-    /// staging when `plan.num_partitions() > SWWC_MAX_BUCKETS`.
-    ///
-    /// Returns `None` if heap scratch admission fails (the refusal is recorded
-    /// in `state.oom_err` before any heap allocation occurs).
-    #[inline]
-    fn from_state(state: &mut WorkerKeyState<K>) -> Option<Self> {
-        let plan = state.partition_plan;
-        if plan.num_partitions() <= SWWC_MAX_BUCKETS {
-            Some(Self::new(plan))
-        } else {
-            let scratch = state.take_or_alloc_swwc_heap(false)?;
-            Some(Self {
-                plan,
-                storage: SwwcKeyStorage::Heap(scratch),
-            })
-        }
-    }
-
-    /// Stages one key routed by `hash` into its partition slot, flushing a
-    /// full [`INGEST_SWWC_BURST`]-key burst to `state` when the slot fills.
-    #[inline]
-    pub(crate) fn push(&mut self, key: K, hash: u64, state: &mut WorkerKeyState<K>) {
-        let p = self.plan.partition_for_hash(hash);
-        let (buf_slot, len_slot) = match &mut self.storage {
-            SwwcKeyStorage::Stack { buf, lens } => (&mut buf[p], &mut lens[p]),
-            SwwcKeyStorage::Heap(h) => (&mut h.buf[p], &mut h.lens[p]),
-        };
-        let cur = usize::from(*len_slot);
-        buf_slot[cur] = key;
-        if cur + 1 == INGEST_SWWC_BURST {
-            state.push_scatter_keys_burst(p, buf_slot);
-            *len_slot = 0;
-        } else {
-            *len_slot = u8::try_from(cur + 1).expect("burst fits in u8");
-        }
-    }
-
-    /// Flushes all partial-burst remainders into `state`, returning any heap
-    /// staging buffer back to `state` for zero-allocation reuse.
-    #[inline]
-    pub(crate) fn flush(self, state: &mut WorkerKeyState<K>) {
-        let num_parts = self.plan.num_partitions();
-        match self.storage {
-            SwwcKeyStorage::Stack { buf, lens } => {
-                for (p, &cnt) in lens.iter().enumerate().take(num_parts) {
-                    let n = usize::from(cnt);
-                    if n > 0 {
-                        state.push_scatter_keys_burst(p, &buf[p][..n]);
-                    }
-                }
-            }
-            SwwcKeyStorage::Heap(mut h) => {
-                for (p, cnt) in h.lens.iter_mut().enumerate().take(num_parts) {
-                    let n = usize::from(*cnt);
-                    if n > 0 {
-                        state.push_scatter_keys_burst(p, &h.buf[p][..n]);
-                        *cnt = 0;
-                    }
-                }
-                state.return_swwc_heap(h);
-            }
-        }
-    }
-}
-
-/// SWWC staging buffer for pre-collapsed `(key, run_len)` RLE runs, flushing
-/// [`INGEST_SWWC_BURST`]-entry bursts directly into
-/// [`WorkerKeyState::push_scatter_rle_burst`] with zero per-bucket equality
-/// checks.
-///
-/// Uses stack-resident staging when `plan.num_partitions() <= SWWC_MAX_BUCKETS`
-/// and pre-admitted reusable heap staging when `num_partitions > SWWC_MAX_BUCKETS`.
-pub(crate) struct IngestSwwcRunStage<K: GroupKey> {
-    /// Runtime partition plan governing routing mask and partition count.
-    plan: PartitionPlan,
-    /// Stack-resident staged keys (`<= SWWC_MAX_BUCKETS` partitions).
-    stack_buf: [[K; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-    /// Stack-resident staged RLE run lengths (`<= SWWC_MAX_BUCKETS` partitions).
-    stack_rle: [[u16; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-    /// Stack-resident staged entry counts (`<= SWWC_MAX_BUCKETS` partitions).
-    stack_lens: [u8; SWWC_MAX_BUCKETS],
-    /// Heap-resident staging used only when `num_partitions > SWWC_MAX_BUCKETS`.
-    heap: Option<SwwcHeapScratch<K>>,
-}
-
-impl<K: GroupKey> IngestSwwcRunStage<K> {
-    /// Creates an empty [`IngestSwwcRunStage`] sized for `plan`.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn new(plan: PartitionPlan) -> Self {
-        let heap = (plan.num_partitions() > SWWC_MAX_BUCKETS)
-            .then(|| SwwcHeapScratch::new(plan.num_partitions(), true));
-        Self {
-            plan,
-            stack_buf: [[K::ZERO; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-            stack_rle: [[0; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-            stack_lens: [0; SWWC_MAX_BUCKETS],
-            heap,
-        }
-    }
-
-    /// Creates an [`IngestSwwcRunStage`] reusing `state`'s pre-admitted heap
-    /// staging when `plan.num_partitions() > SWWC_MAX_BUCKETS`.
-    ///
-    /// Returns `None` if heap scratch admission fails (the refusal is recorded
-    /// in `state.oom_err` before any heap allocation occurs).
-    #[inline]
-    pub(crate) fn from_state(state: &mut WorkerKeyState<K>) -> Option<Self> {
-        let plan = state.partition_plan;
-        let heap = if plan.num_partitions() > SWWC_MAX_BUCKETS {
-            Some(state.take_or_alloc_swwc_heap(true)?)
-        } else {
-            None
-        };
-        Some(Self {
-            plan,
-            stack_buf: [[K::ZERO; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-            stack_rle: [[0; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-            stack_lens: [0; SWWC_MAX_BUCKETS],
-            heap,
-        })
-    }
-
-    /// Stages one pre-collapsed `(key, run_len)` run routed by `hash`, flushing
-    /// a full [`INGEST_SWWC_BURST`]-entry burst to `state` when the slot fills.
-    #[inline]
-    pub(crate) fn push_run(
-        &mut self,
-        key: K,
-        hash: u64,
-        run_len: u16,
-        state: &mut WorkerKeyState<K>,
-    ) {
-        let p = self.plan.partition_for_hash(hash);
-        let (buf_slot, rle_slot, len_slot) = match &mut self.heap {
-            Some(h) => (&mut h.buf[p], &mut h.rle_lens[p], &mut h.lens[p]),
-            None => (
-                &mut self.stack_buf[p],
-                &mut self.stack_rle[p],
-                &mut self.stack_lens[p],
-            ),
-        };
-        let cur = usize::from(*len_slot);
-        buf_slot[cur] = key;
-        rle_slot[cur] = run_len;
-        if cur + 1 == INGEST_SWWC_BURST {
-            state.push_scatter_rle_burst(p, buf_slot, rle_slot);
-            *len_slot = 0;
-        } else {
-            *len_slot = u8::try_from(cur + 1).expect("burst fits in u8");
-        }
-    }
-
-    /// Flushes all partial-burst remainders into `state`, returning any heap
-    /// staging buffer back to `state` for zero-allocation reuse.
-    #[inline]
-    pub(crate) fn flush(self, state: &mut WorkerKeyState<K>) {
-        let num_parts = self.plan.num_partitions();
-        match self.heap {
-            Some(mut h) => {
-                for (p, cnt) in h.lens.iter_mut().enumerate().take(num_parts) {
-                    let n = usize::from(*cnt);
-                    if n > 0 {
-                        state.push_scatter_rle_burst(p, &h.buf[p][..n], &h.rle_lens[p][..n]);
-                        *cnt = 0;
-                    }
-                }
-                state.return_swwc_heap(h);
-            }
-            None => {
-                for (p, &cnt) in self.stack_lens.iter().enumerate().take(num_parts) {
-                    let n = usize::from(cnt);
-                    if n > 0 {
-                        state.push_scatter_rle_burst(
-                            p,
-                            &self.stack_buf[p][..n],
-                            &self.stack_rle[p][..n],
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// SWWC staging buffer with L1 consecutive-key RLE collapsing for count-only
-/// (`cols.is_empty()`) ingest scatter.
-///
-/// Uses stack-resident staging when `plan.num_partitions() <= SWWC_MAX_BUCKETS`
-/// and pre-admitted reusable heap staging when `num_partitions > SWWC_MAX_BUCKETS`.
-pub(crate) struct IngestRleSwwcStage<K: GroupKey> {
-    /// Runtime partition plan governing routing mask and partition count.
-    plan: PartitionPlan,
-    /// Stack-resident staged keys (`<= SWWC_MAX_BUCKETS` partitions).
-    stack_buf: [[K; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-    /// Stack-resident staged RLE run lengths (`<= SWWC_MAX_BUCKETS` partitions).
-    stack_rle: [[u16; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-    /// Stack-resident staged entry counts (`<= SWWC_MAX_BUCKETS` partitions).
-    stack_lens: [u8; SWWC_MAX_BUCKETS],
-    /// Heap-resident staging used only when `num_partitions > SWWC_MAX_BUCKETS`.
-    heap: Option<SwwcHeapScratch<K>>,
-}
-
-impl<K: GroupKey> IngestRleSwwcStage<K> {
-    /// Creates an empty [`IngestRleSwwcStage`] sized for `plan`.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn new(plan: PartitionPlan) -> Self {
-        let heap = (plan.num_partitions() > SWWC_MAX_BUCKETS)
-            .then(|| SwwcHeapScratch::new(plan.num_partitions(), true));
-        Self {
-            plan,
-            stack_buf: [[K::ZERO; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-            stack_rle: [[0; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-            stack_lens: [0; SWWC_MAX_BUCKETS],
-            heap,
-        }
-    }
-
-    /// Creates an [`IngestRleSwwcStage`] reusing `state`'s pre-admitted heap
-    /// staging when `plan.num_partitions() > SWWC_MAX_BUCKETS`.
-    ///
-    /// Returns `None` if heap scratch admission fails (the refusal is recorded
-    /// in `state.oom_err` before any heap allocation occurs).
-    #[inline]
-    fn from_state(state: &mut WorkerKeyState<K>) -> Option<Self> {
-        let plan = state.partition_plan;
-        let heap = if plan.num_partitions() > SWWC_MAX_BUCKETS {
-            Some(state.take_or_alloc_swwc_heap(true)?)
-        } else {
-            None
-        };
-        Some(Self {
-            plan,
-            stack_buf: [[K::ZERO; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-            stack_rle: [[0; INGEST_SWWC_BURST]; SWWC_MAX_BUCKETS],
-            stack_lens: [0; SWWC_MAX_BUCKETS],
-            heap,
-        })
-    }
-
-    /// Stages one count-only row routed by `hash`, collapsing consecutive
-    /// identical keys in L1 and flushing [`INGEST_SWWC_BURST`]-entry bursts
-    /// into `state`.
-    #[inline]
-    pub(crate) fn push(
-        &mut self,
-        key: K,
-        hash: u64,
-        store: &StrStore<'_>,
-        state: &mut WorkerKeyState<K>,
-    ) {
-        let p = self.plan.partition_for_hash(hash);
-        let (buf_slot, rle_slot, len_slot) = match &mut self.heap {
-            Some(h) => (&mut h.buf[p], &mut h.rle_lens[p], &mut h.lens[p]),
-            None => (
-                &mut self.stack_buf[p],
-                &mut self.stack_rle[p],
-                &mut self.stack_lens[p],
-            ),
-        };
-        let cur = usize::from(*len_slot);
-        if cur > 0 && buf_slot[cur - 1].eq_key(key, store) && rle_slot[cur - 1] < u16::MAX {
-            rle_slot[cur - 1] += 1;
-            return;
-        }
-        buf_slot[cur] = key;
-        rle_slot[cur] = 1;
-        if cur + 1 == INGEST_SWWC_BURST {
-            state.push_scatter_rle_burst(p, buf_slot, rle_slot);
-            *len_slot = 0;
-        } else {
-            *len_slot = u8::try_from(cur + 1).expect("burst fits in u8");
-        }
-    }
-
-    /// Flushes all partial-burst remainders into `state`, returning any heap
-    /// staging buffer back to `state` for zero-allocation reuse.
-    #[inline]
-    pub(crate) fn flush(self, state: &mut WorkerKeyState<K>) {
-        let num_parts = self.plan.num_partitions();
-        match self.heap {
-            Some(mut h) => {
-                for (p, cnt) in h.lens.iter_mut().enumerate().take(num_parts) {
-                    let n = usize::from(*cnt);
-                    if n > 0 {
-                        state.push_scatter_rle_burst(p, &h.buf[p][..n], &h.rle_lens[p][..n]);
-                        *cnt = 0;
-                    }
-                }
-                state.return_swwc_heap(h);
-            }
-            None => {
-                for (p, &cnt) in self.stack_lens.iter().enumerate().take(num_parts) {
-                    let n = usize::from(cnt);
-                    if n > 0 {
-                        state.push_scatter_rle_burst(
-                            p,
-                            &self.stack_buf[p][..n],
-                            &self.stack_rle[p][..n],
-                        );
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -525,23 +130,13 @@ impl<T> RedecodeStage<T> {
     }
 }
 
-/// Completed ingest chunks extracted from one worker for handoff to the merge stage.
-pub(crate) struct FinishedWorkerParts<K: GroupKey> {
-    /// Pre-aggregated L2-flushed chunks per runtime radix partition.
-    pub(crate) flushed: Vec<Vec<FlushedPart<K>>>,
-    /// Raw scattered chunks per runtime radix partition.
-    pub(crate) scattered: Vec<Vec<PartitionScatter<K>>>,
-    /// Optional 1-slot `NULL` side accumulator for single-column nullable fixed keys.
-    pub(crate) null_acc: Option<Vec<AccSlot>>,
-}
-
 /// Worker-local ingest state for a generic [`GroupKey`] `K`.
 ///
-/// Begins in L2 pre-aggregation mode (`<= INGEST_L2_MAX_ENTRIES` distinct keys)
-/// with a 1-register consecutive-key RLE cache. On overflow, transitions once
-/// through [`Self::enter_scatter_mode`] into runtime-partitioned chunked
-/// scatter streams sized by [`PartitionPlan`].
-pub(crate) struct WorkerKeyState<K: GroupKey> {
+/// Begins in L2 pre-aggregation mode (bounded by layout-aware fitting capacity
+/// derived from the worker's byte budget) with a 1-register consecutive-key
+/// RLE cache. On overflow, transitions once through [`Self::enter_scatter_mode`]
+/// into runtime-partitioned chunked scatter streams sized by [`PartitionPlan`].
+pub struct WorkerKeyState<K: GroupKey> {
     /// Open-addressed L2 pre-aggregation table mapping `table_hash(h)` to slot index.
     l2_table: FlatTagTable<u32>,
     /// Distinct keys stored in the L2 pre-aggregation table.
@@ -573,12 +168,29 @@ pub(crate) struct WorkerKeyState<K: GroupKey> {
     /// Maximum distinct entries retained in the worker-local L2 hash table
     /// before flushing and transitioning to radix scatter mode.
     l2_max_entries: usize,
+    /// Byte budget governing worker-local L2 and dense pre-aggregation.
+    l2_budget_bytes: usize,
+    /// Bytes currently charged in [`Self::scatter_res`] for pre-admitted L2
+    /// table/vector capacity, released when L2 storage is dropped on flush.
+    l2_reserved_bytes: usize,
+    /// Optional pool-backed reclaiming [`RegionDepot`] governing partition
+    /// buffer recycling for this worker.
+    depot: Option<Arc<RegionDepot>>,
+    /// Optional query [`MemoryPool`] backing this worker's reservations.
+    pool: Option<Arc<dyn MemoryPool>>,
+    /// Optional query-governed [`DiskManager`] routing spills through the
+    /// process scratch ledger and per-query spill cap.
+    disk_manager: Option<Arc<DiskManager>>,
+    /// Optional cooperative [`CancellationToken`] checked during spill and refill.
+    cancel: Option<CancellationToken>,
+    /// Lazily opened disk-backed spill run writer populated when
+    /// constrained-grant scatter spills completed blocks to disk and frees RAM.
+    spill_store: Option<SpillStore<K>>,
     /// Optional per-worker pre-admission reservation charged BEFORE checking
-    /// out new scatter blocks from [`crate::oracle::memory::oracle_region_depot`]
-    /// and released once the batch-level [`TrackedReservation`] reconciles.
+    /// out new scatter blocks and released once reconciled.
     scatter_res: Option<MemoryReservation>,
-    /// Deferred `ResourcesExhausted` error recorded when [`Self::roll_scatter_block`]
-    /// fails pre-admission inside an infallible inner row loop.
+    /// Deferred `ResourcesExhausted` or cancellation error recorded when
+    /// spill or scatter admission fails inside an infallible inner row loop.
     oom_err: Option<DataFusionError>,
 }
 
@@ -604,35 +216,119 @@ impl<K: GroupKey> WorkerKeyState<K> {
     }
 
     /// Creates a new [`WorkerKeyState`] for `aggs`, `scatter_spec`, optional
-    /// `pool`, and explicit runtime `partition_plan`.
+    /// `pool`, and explicit runtime `partition_plan`. When `pool` is `Some`,
+    /// automatically attaches a pool-backed [`RegionDepot::for_pool`].
     ///
     /// # Errors
     /// Returns a pool refusal before allocating the partition directories.
-    pub(crate) fn new_with_plan(
+    pub fn new_with_plan(
         aggs: &[AggKind],
         scatter_spec: &ScatterSpec,
-        pool: Option<&std::sync::Arc<dyn MemoryPool>>,
+        pool: Option<&Arc<dyn MemoryPool>>,
         partition_plan: PartitionPlan,
     ) -> DataFusionResult<Self> {
+        let (depot, reclaiming) = match pool {
+            Some(p) => {
+                let (d, r) = RegionDepot::for_pool(Arc::clone(p));
+                (Some(d), Some(r))
+            }
+            None => (None, None),
+        };
+        Self::new_with_plan_and_depot(
+            aggs,
+            scatter_spec,
+            reclaiming.as_ref(),
+            depot,
+            partition_plan,
+        )
+    }
+
+    /// Creates a new [`WorkerKeyState`] wired to a query-owned pool-backed
+    /// reclaiming [`RegionDepot`].
+    ///
+    /// # Errors
+    /// Returns a pool refusal before allocating the partition directories.
+    pub fn new_with_plan_and_depot(
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        pool: Option<&Arc<dyn MemoryPool>>,
+        depot: Option<Arc<RegionDepot>>,
+        partition_plan: PartitionPlan,
+    ) -> DataFusionResult<Self> {
+        let num_parts = partition_plan.num_partitions();
+        let dir_bytes = Self::directory_bytes(num_parts, scatter_spec.cols.len());
+        if let Some(p) = pool
+            && let MemoryLimit::Finite(limit) = p.memory_limit()
+            && p.reserved().saturating_add(dir_bytes) > limit
+        {
+            if let Some(d) = depot.as_ref()
+                && d.parked_bytes() > 0
+            {
+                let deficit = p.reserved().saturating_add(dir_bytes).saturating_sub(limit);
+                let _ = d.trim_to(d.parked_bytes().saturating_sub(deficit));
+            }
+            if p.reserved().saturating_add(dir_bytes) > limit {
+                return Err(DataFusionError::ResourcesExhausted(String::new()));
+            }
+        }
         let mut scatter_res =
             pool.map(|p| MemoryConsumer::new("VortexAggregateExec[scatter_preadmit]").register(p));
-        let num_parts = partition_plan.num_partitions();
         if let Some(res) = &mut scatter_res {
-            res.try_grow(Self::directory_bytes(num_parts, scatter_spec.cols.len()))?;
+            res.try_grow(dir_bytes)?;
         }
         let scatter_parts: Vec<_> = (0..num_parts)
             .map(|_| PartitionScatter::<K>::new(scatter_spec))
             .collect();
+        let avail_after_dir = match pool.map(|p| p.memory_limit()) {
+            Some(MemoryLimit::Finite(limit)) => {
+                Some(limit.saturating_sub(pool.map_or(0, |p| p.reserved())))
+            }
+            _ => None,
+        };
         let block_records = [false, true].map(|rle| {
-            partition_plan.block_records(PartitionScatter::row_width_bytes(&scatter_parts[0], rle))
+            let row_w = PartitionScatter::row_width_bytes(&scatter_parts[0], rle);
+            let planned = partition_plan.block_records(row_w);
+            if let Some(avail) = avail_after_dir
+                && num_parts > 0
+                && scatter_spec.cols.is_empty()
+            {
+                let avail_for_blocks = avail.saturating_sub(spill_store_base_bytes(num_parts));
+                let per_part_cap =
+                    avail_for_blocks / num_parts.saturating_add(num_parts / 4).max(1);
+                let num_vecs = 1 + usize::from(rle);
+                let mut per_vec = per_part_cap / num_vecs;
+                if depot.is_some() && per_vec >= REGION_MIN {
+                    per_vec = (per_vec / REGION_MIN) * REGION_MIN;
+                }
+                let effective_cap = per_vec.saturating_mul(num_vecs);
+                if effective_cap < planned.saturating_mul(row_w) && effective_cap >= row_w {
+                    return (effective_cap / row_w).max(1).min(planned);
+                }
+            }
+            planned
         });
+        let record_bytes = size_of::<K>()
+            .saturating_add(aggs.len().saturating_mul(size_of::<AccSlot>()))
+            .max(1) as u64;
+        let estimated_groups = (num_parts as u64)
+            .saturating_mul(block_records[0] as u64)
+            .max(1);
+        let l2_working_budget =
+            usize::try_from(t1_open_bytes(estimated_groups, record_bytes)).unwrap_or(usize::MAX);
+        let scatter_reserve = num_parts.saturating_mul(8 * 1024);
+        let l2_budget = match avail_after_dir {
+            Some(avail) => l2_working_budget.min(avail.saturating_sub(scatter_reserve)),
+            None => l2_working_budget,
+        };
+        let l2_max_entries =
+            l2_max_entries_for_budget(size_of::<K>(), aggs.len(), num_parts, l2_budget);
         Ok(Self {
             l2_table: FlatTagTable::new(),
             l2_keys: Vec::new(),
             l2_hashes: Vec::new(),
             l2_accs: Vec::new(),
             rle_last: None,
-            scattered_mode: false,
+            scattered_mode: l2_max_entries == 0,
             partition_plan,
             flushed_parts: (0..num_parts).map(|_| Vec::new()).collect(),
             completed_scatter_parts: (0..num_parts).map(|_| Vec::new()).collect(),
@@ -641,10 +337,71 @@ impl<K: GroupKey> WorkerKeyState<K> {
             swwc_heap: None,
             null_acc: None,
             num_aggs: aggs.len(),
-            l2_max_entries: INGEST_L2_MAX_ENTRIES,
+            l2_max_entries,
+            l2_budget_bytes: l2_budget,
+            l2_reserved_bytes: 0,
+            depot,
+            pool: pool.cloned(),
+            disk_manager: None,
+            cancel: None,
+            spill_store: None,
             scatter_res,
             oom_err: None,
         })
+    }
+
+    /// Attaches the query-governed [`DiskManager`] used for spill files.
+    #[must_use]
+    pub fn with_disk_manager(mut self, disk_manager: Arc<DiskManager>) -> Self {
+        self.disk_manager = Some(disk_manager);
+        self
+    }
+
+    /// Attaches a cooperative [`CancellationToken`] checked during spill and refill.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Sizes this worker's L2 opening budget directly from `estimated_groups`
+    /// via [`t1_open_bytes`] (clamped by available pool headroom when finite).
+    #[must_use]
+    pub fn with_estimated_groups(mut self, estimated_groups: u64) -> Self {
+        let num_parts = self.partition_plan.num_partitions();
+        let record_bytes = size_of::<K>()
+            .saturating_add(self.num_aggs.saturating_mul(size_of::<AccSlot>()))
+            .max(1) as u64;
+        let working =
+            usize::try_from(t1_open_bytes(estimated_groups, record_bytes)).unwrap_or(usize::MAX);
+        let scatter_reserve = num_parts.saturating_mul(8 * 1024);
+        let budget = match self.pool.as_ref().map(|p| p.memory_limit()) {
+            Some(MemoryLimit::Finite(limit)) => {
+                let avail = limit.saturating_sub(self.pool.as_ref().map_or(0, |p| p.reserved()));
+                working.min(avail.saturating_sub(scatter_reserve))
+            }
+            _ => working,
+        };
+        self.l2_budget_bytes = budget;
+        self.l2_max_entries =
+            l2_max_entries_for_budget(size_of::<K>(), self.num_aggs, num_parts, budget);
+        self.scattered_mode = self.l2_max_entries == 0;
+        self
+    }
+
+    /// Returns the working byte budget governing grant-bounded dense `u32`
+    /// initialization for this worker.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn dense_grant_bytes(&self) -> usize {
+        self.l2_budget_bytes
+    }
+
+    /// Returns this worker's governing [`MemoryPool`], if configured.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn memory_pool(&self) -> Option<&Arc<dyn MemoryPool>> {
+        self.pool.as_ref()
     }
 
     /// Includes the active column descriptors owned by each directory entry.
@@ -687,7 +444,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// On admission refusal, restores any previously valid [`Self::swwc_heap`],
     /// records the error in [`Self::oom_err`], and returns `None` without
     /// resizing or allocating heap buffers.
-    fn take_or_alloc_swwc_heap(&mut self, with_rle: bool) -> Option<SwwcHeapScratch<K>> {
+    pub(super) fn take_or_alloc_swwc_heap(&mut self, with_rle: bool) -> Option<SwwcHeapScratch<K>> {
         let num_parts = self.partition_plan.num_partitions();
         if let Some(mut scratch) = self.swwc_heap.take() {
             if with_rle && scratch.rle_lens.len() < num_parts {
@@ -715,7 +472,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
 
     /// Returns a reusable heap SWWC staging buffer to this worker state.
     #[inline]
-    fn return_swwc_heap(&mut self, scratch: SwwcHeapScratch<K>) {
+    pub(super) fn return_swwc_heap(&mut self, scratch: SwwcHeapScratch<K>) {
         self.swwc_heap = Some(scratch);
     }
 
@@ -726,12 +483,98 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// mode so even a single oversized group is never forced into L2.
     #[inline]
     #[must_use]
-    pub(crate) fn with_l2_max_entries(mut self, max_entries: usize) -> Self {
+    pub fn with_l2_max_entries(mut self, max_entries: usize) -> Self {
         self.l2_max_entries = max_entries;
-        if max_entries == 0 {
-            self.scattered_mode = true;
-        }
+        self.scattered_mode = max_entries == 0;
         self
+    }
+
+    /// Recomputes the worker's L2 distinct-entry threshold from an explicit
+    /// admitted byte budget `budget_bytes` using [`l2_max_entries_for_budget`].
+    #[inline]
+    #[must_use]
+    pub fn with_l2_budget_bytes(mut self, budget_bytes: usize) -> Self {
+        let cap = l2_max_entries_for_budget(
+            size_of::<K>(),
+            self.num_aggs,
+            self.partition_plan.num_partitions(),
+            budget_bytes,
+        );
+        self.l2_max_entries = cap;
+        self.scattered_mode = cap == 0;
+        self
+    }
+
+    /// Returns the currently configured L2 distinct-entry capacity.
+    #[inline]
+    #[must_use]
+    pub const fn l2_max_entries(&self) -> usize {
+        self.l2_max_entries
+    }
+
+    /// Pre-allocates L2 hash-table, key, hash, and accumulator capacity for up
+    /// to `entries.min(self.l2_max_entries)` distinct groups, admitting the
+    /// exact L2 capacity delta against [`Self::scatter_res`] BEFORE allocating.
+    pub fn reserve_l2(&mut self, entries: usize) {
+        if self.oom_err.is_some() {
+            return;
+        }
+        let cap = entries.min(self.l2_max_entries);
+        if cap == 0 {
+            return;
+        }
+        let need_table = self.l2_table.is_empty() && self.l2_table.allocation_size() == 0;
+        let table_bytes = if need_table {
+            estimate_flat_tag_table_bytes(cap)
+        } else {
+            0
+        };
+        let keys_add = cap.saturating_sub(self.l2_keys.len());
+        let hashes_add = cap.saturating_sub(self.l2_hashes.len());
+        let acc_cap = cap.saturating_mul(self.num_aggs);
+        let accs_add = acc_cap.saturating_sub(self.l2_accs.len());
+        let est_delta = table_bytes
+            .saturating_add(vec_growth_bytes_for(&self.l2_keys, keys_add))
+            .saturating_add(vec_growth_bytes_for(&self.l2_hashes, hashes_add))
+            .saturating_add(vec_growth_bytes_for(&self.l2_accs, accs_add));
+        let before = self.l2_table.allocation_size()
+            + self.l2_keys.capacity().saturating_mul(size_of::<K>())
+            + self.l2_hashes.capacity().saturating_mul(size_of::<u64>())
+            + self.l2_accs.capacity().saturating_mul(size_of::<AccSlot>());
+        if est_delta > 0
+            && let Some(res) = self.scatter_res.as_mut()
+            && let Err(err) = res.try_grow(est_delta)
+        {
+            self.oom_err = Some(err);
+            return;
+        }
+        if need_table {
+            self.l2_table = FlatTagTable::with_capacity(cap);
+        }
+        self.l2_keys.reserve(keys_add);
+        self.l2_hashes.reserve(hashes_add);
+        self.l2_accs.reserve(accs_add);
+        let after = self.l2_table.allocation_size()
+            + self.l2_keys.capacity().saturating_mul(size_of::<K>())
+            + self.l2_hashes.capacity().saturating_mul(size_of::<u64>())
+            + self.l2_accs.capacity().saturating_mul(size_of::<AccSlot>());
+        let actual_delta = after.saturating_sub(before);
+        if let Some(res) = self.scatter_res.as_mut() {
+            if actual_delta > est_delta {
+                if let Err(err) = res.try_grow(actual_delta - est_delta) {
+                    self.oom_err = Some(err);
+                    self.l2_reserved_bytes = self.l2_reserved_bytes.saturating_add(est_delta);
+                } else {
+                    self.l2_reserved_bytes = self.l2_reserved_bytes.saturating_add(actual_delta);
+                }
+            } else {
+                if est_delta > actual_delta {
+                    let excess = est_delta - actual_delta;
+                    res.shrink(excess.min(res.size()));
+                }
+                self.l2_reserved_bytes = self.l2_reserved_bytes.saturating_add(actual_delta);
+            }
+        }
     }
 
     /// Returns `true` if a deferred `ResourcesExhausted` error has been
@@ -846,17 +689,24 @@ impl<K: GroupKey> WorkerKeyState<K> {
         Ok(())
     }
 
-    /// Takes and propagates any deferred `ResourcesExhausted` error recorded
-    /// during L2 flush or scatter block admission.
+    /// Takes and propagates any deferred `ResourcesExhausted` or cancellation
+    /// error recorded during L2 flush, spill, or scatter block admission.
     ///
     /// # Errors
     ///
-    /// Returns the recorded [`DataFusionError::ResourcesExhausted`] if a
-    /// flush directory or scatter block failed memory pre-admission.
+    /// Returns the recorded [`DataFusionError`] if a flush directory, spill
+    /// write, cancellation check, or scatter block failed.
     #[inline]
     pub(crate) fn take_oom_err(&mut self) -> DataFusionResult<()> {
         if let Some(err) = self.oom_err.take() {
             return Err(err);
+        }
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
         Ok(())
     }
@@ -902,6 +752,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
         if self.oom_err.is_some() {
             return None;
         }
+        if self.l2_keys.is_empty() && self.l2_max_entries > 64 && self.l2_keys.capacity() == 0 {
+            self.reserve_l2(self.l2_max_entries.min(512));
+        }
         let parts = self.partition_plan.num_partitions();
         let mut counts = [0usize; 1 << crate::oracle::hash_partition::PARTITION_MAX_BITS];
         let counts = &mut counts[..parts];
@@ -937,10 +790,11 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     res.shrink(old);
                 }
             }
-            by_part.push(FlushedPart {
-                keys: Vec::with_capacity(count),
-                accs: Vec::with_capacity(count * self.num_aggs),
-            });
+            by_part.push(FlushedPart::new(
+                Vec::with_capacity(count),
+                Vec::with_capacity(count * self.num_aggs),
+                self.depot.clone(),
+            ));
         }
         Some((charge, by_part))
     }
@@ -1031,8 +885,12 @@ impl<K: GroupKey> WorkerKeyState<K> {
 
     /// Ingests one count-only row (`scatter_spec.cols.is_empty()`, no `COUNT(DISTINCT)`)
     /// into L2 or the runtime `PartitionPlan` RLE scatter buffers.
+    ///
+    /// Existing groups remain updatable when L2 is at capacity
+    /// (`l2_keys.len() == l2_max_entries`); only a missing key that would
+    /// exceed `l2_max_entries` flushes L2 and transitions into scatter mode.
     #[inline]
-    pub(crate) fn ingest_count_only_row(
+    pub fn ingest_count_only_row(
         &mut self,
         key: K,
         hash: u64,
@@ -1041,6 +899,40 @@ impl<K: GroupKey> WorkerKeyState<K> {
         arena: &StrArena,
     ) {
         if !self.scattered_mode {
+            if self.l2_keys.len() >= self.l2_max_entries {
+                if self.oom_err.is_some() {
+                    return;
+                }
+                let store = StrStore::single(local_dicts, arena.as_slice());
+                let existing = if let Some((last_k, last_slot)) = self.rle_last
+                    && last_k.eq_key(key, &store)
+                {
+                    Some(last_slot)
+                } else {
+                    let th = table_hash(hash);
+                    let keys_ref: &[K] = &self.l2_keys;
+                    let hashes_ref: &[u64] = &self.l2_hashes;
+                    self.l2_table
+                        .find(th, |&slot| {
+                            let s = slot as usize;
+                            hashes_ref[s] == hash && keys_ref[s].eq_key(key, &store)
+                        })
+                        .map(|&slot| slot as usize)
+                };
+                if let Some(slot_idx) = existing {
+                    self.rle_last = Some((key, slot_idx));
+                    if self.num_aggs > 0 {
+                        let base = slot_idx * self.num_aggs;
+                        for ai in 0..self.num_aggs {
+                            self.l2_accs[base + ai].add_count(1);
+                        }
+                    }
+                    return;
+                }
+                self.enter_scatter_mode();
+                self.scatter_count_only_row(key, hash, &store);
+                return;
+            }
             let Some(slot_idx) = self.l2_get_or_insert(key, hash, aggs, local_dicts, arena) else {
                 return;
             };
@@ -1049,9 +941,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 for ai in 0..self.num_aggs {
                     self.l2_accs[base + ai].add_count(1);
                 }
-            }
-            if self.l2_keys.len() >= self.l2_max_entries {
-                self.enter_scatter_mode();
             }
             return;
         }
@@ -1192,55 +1081,268 @@ impl<K: GroupKey> WorkerKeyState<K> {
         true
     }
 
-    /// Ensures partition `p`'s active scatter block has room for at least `needed`
-    /// additional rows without reallocating and matches `with_rle` mode, archiving
-    /// the previous block into `completed_scatter_parts[p]` when full or switching
-    /// between RLE and non-RLE scatter.
+    /// Returns total logical bytes written to the worker's temporary spill file.
+    #[inline]
+    #[must_use]
+    pub fn spilled_bytes(&self) -> u64 {
+        self.spill_store
+            .as_ref()
+            .map_or(0, SpillStore::bytes_written)
+    }
+
+    /// Returns total logical records written to the worker's temporary spill file.
+    #[inline]
+    #[must_use]
+    pub fn spilled_records(&self) -> u64 {
+        self.spill_store
+            .as_ref()
+            .map_or(0, SpillStore::records_spilled)
+    }
+
+    /// Pre-admits [`SPILL_IO_BUF_BYTES`] and opens [`Self::spill_store`] lazily
+    /// through [`Self::disk_manager`] on first spill, recording [`Self::oom_err`]
+    /// and returning `false` on cancellation, missing disk manager, admission
+    /// refusal, or file creation error.
+    fn ensure_spill_store(&mut self) -> bool {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.oom_err = Some(DataFusionError::Execution("query cancelled".to_owned()));
+            return false;
+        }
+        if self.spill_store.is_some() {
+            return true;
+        }
+        let Some(disk_manager) = self.disk_manager.as_ref() else {
+            self.oom_err = Some(DataFusionError::ResourcesExhausted(
+                "spill requires a query DiskManager".to_owned(),
+            ));
+            return false;
+        };
+        if let Some(res) = self.scatter_res.as_mut()
+            && let Err(err) = res.try_grow(SPILL_IO_BUF_BYTES)
+        {
+            self.oom_err = Some(err);
+            return false;
+        }
+        match SpillStore::new(
+            disk_manager,
+            self.partition_plan.num_partitions(),
+            self.scatter_res.as_mut(),
+        ) {
+            Ok(store) => {
+                self.spill_store = Some(store);
+                true
+            }
+            Err(err) => {
+                if let Some(res) = self.scatter_res.as_mut() {
+                    res.shrink(SPILL_IO_BUF_BYTES.min(res.size()));
+                }
+                self.oom_err = Some(err);
+                false
+            }
+        }
+    }
+
+    /// Spills completed flushed and scattered chunks to the query-governed
+    /// spill file and immediately drops their in-memory allocations so RAM is
+    /// freed and [`Self::scatter_res`] shrinks back under the query memory pool.
+    fn spill_completed_blocks(&mut self) -> usize {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.oom_err = Some(DataFusionError::Execution("query cancelled".to_owned()));
+            return 0;
+        }
+        let num_parts = self.partition_plan.num_partitions();
+        let has_work = (0..num_parts).any(|p| {
+            !self.flushed_parts[p].is_empty() || !self.completed_scatter_parts[p].is_empty()
+        });
+        if !has_work {
+            return 0;
+        }
+        let num_aggs = self.num_aggs;
+        if !self.ensure_spill_store() {
+            return 0;
+        }
+        let cancel = self.cancel.as_ref();
+        let mut freed = 0usize;
+        for p in 0..num_parts {
+            for mut chunk in self.flushed_parts[p].drain(..) {
+                let bytes = chunk.allocated_bytes();
+                if let Some(store) = self.spill_store.as_mut()
+                    && let Err(err) =
+                        store.write_flushed(p, &chunk, num_aggs, cancel, self.scatter_res.as_mut())
+                {
+                    self.oom_err = Some(err);
+                    return freed;
+                }
+                chunk.depot = None;
+                drop(chunk);
+                if let Some(res) = self.scatter_res.as_mut()
+                    && bytes > 0
+                {
+                    res.shrink(bytes.min(res.size()));
+                }
+                freed = freed.saturating_add(bytes);
+            }
+            for mut block in self.completed_scatter_parts[p].drain(..) {
+                let bytes = block
+                    .allocated_bytes()
+                    .saturating_add(size_of_val(block.cols.as_slice()));
+                if let Some(store) = self.spill_store.as_mut()
+                    && let Err(err) =
+                        store.write_scatter(p, &block, cancel, self.scatter_res.as_mut())
+                {
+                    self.oom_err = Some(err);
+                    return freed;
+                }
+                block.depot = None;
+                drop(block);
+                if let Some(res) = self.scatter_res.as_mut()
+                    && bytes > 0
+                {
+                    res.shrink(bytes.min(res.size()));
+                }
+                freed = freed.saturating_add(bytes);
+            }
+        }
+        freed
+    }
+
+    /// Rolls the active scatter block for partition `p`, archiving the previous
+    /// block into `completed_scatter_parts[p]` when full or switching between
+    /// RLE and non-RLE scatter.
     ///
     /// Pre-admits the new block's exact byte capacity against [`Self::scatter_res`]
-    /// (when configured) before checking out buffers from
-    /// [`crate::oracle::memory::oracle_region_depot`]. Returns `false` if memory
-    /// admission fails, recording the error in [`Self::oom_err`].
+    /// (when configured) before checking out buffers from the pool-backed depot.
+    /// Under constrained grants, spills completed blocks to disk (and spills
+    /// and recycles the full active block in place for both RLE and non-RLE
+    /// burst blocks) before returning OOM.
     #[inline]
     fn roll_scatter_block(&mut self, p: usize, needed: usize, with_rle: bool) -> bool {
         if self.oom_err.is_some() {
             return false;
         }
-        let cur = &mut self.scatter_parts[p];
-        let mode_mismatch = !cur.keys.is_empty() && (cur.run_lens.is_empty() == with_rle);
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.oom_err = Some(DataFusionError::Execution("query cancelled".to_owned()));
+            return false;
+        }
+        let cur_empty = self.scatter_parts[p].keys.is_empty();
+        let mode_mismatch = !cur_empty && (self.scatter_parts[p].run_lens.is_empty() == with_rle);
         let cap = self.block_records[usize::from(with_rle)];
-        if mode_mismatch || cur.keys.len().saturating_add(needed) > cap.min(cur.keys.capacity()) {
-            let list = &mut self.completed_scatter_parts[p];
-            let additional = 1 + usize::from(!cur.keys.is_empty());
-            let growth = vec_growth_bytes_for(list, additional);
+        let cur_len = self.scatter_parts[p].keys.len();
+        let cur_cap = self.scatter_parts[p].keys.capacity();
+        if mode_mismatch || cur_len.saturating_add(needed) > cap.min(cur_cap) {
+            let additional = 1 + usize::from(!cur_empty);
+            let growth = vec_growth_bytes_for(&self.completed_scatter_parts[p], additional);
             let overlap = if growth > 0 {
-                list.capacity() * size_of::<PartitionScatter<K>>()
+                self.completed_scatter_parts[p].capacity() * size_of::<PartitionScatter<K>>()
             } else {
                 0
             };
-            if let Some(res) = self.scatter_res.as_mut() {
-                let descriptors = if cur.keys.is_empty() {
-                    0
+            let descriptors = if cur_empty {
+                0
+            } else {
+                size_of_val(self.scatter_parts[p].cols.as_slice())
+            };
+            let need = PartitionScatter::<K>::estimate_capacity_bytes_in(
+                &self.scatter_parts[p],
+                cap,
+                with_rle,
+                self.depot.is_some(),
+            );
+            let total_need = need + descriptors + growth + overlap;
+            let spill_headroom = if self.disk_manager.is_some() {
+                if let Some(store) = self.spill_store.as_ref() {
+                    store.next_offset_growth_bytes(p)
                 } else {
-                    size_of_val(cur.cols.as_slice())
-                };
-                let need = PartitionScatter::<K>::estimate_capacity_bytes(cur, cap, with_rle);
-                if let Err(err) = res.try_grow(need + descriptors + growth + overlap) {
+                    spill_store_base_bytes(self.partition_plan.num_partitions())
+                        .saturating_add(FRAME_INDEX_INIT_CAP * size_of::<(u64, u32)>())
+                }
+            } else {
+                0
+            };
+            let admitted = if let Some(res) = self.scatter_res.as_mut() {
+                let res_try = res.try_grow(total_need + spill_headroom);
+                if res_try.is_ok() && spill_headroom > 0 {
+                    res.shrink(spill_headroom);
+                }
+                res_try
+            } else {
+                Ok(())
+            };
+            if let Err(err) = admitted {
+                let freed = self.spill_completed_blocks();
+                if self.oom_err.is_some() {
+                    return false;
+                }
+                if !cur_empty && !mode_mismatch && self.scatter_parts[p].cols.is_empty() {
+                    if !self.ensure_spill_store() {
+                        return false;
+                    }
+                    let cancel = self.cancel.as_ref();
+                    let cur = &mut self.scatter_parts[p];
+                    let write_res = if let Some(store) = self.spill_store.as_mut() {
+                        if cur.run_lens.is_empty() {
+                            store.write_scatter_keys(
+                                p,
+                                &cur.keys,
+                                cancel,
+                                self.scatter_res.as_mut(),
+                            )
+                        } else {
+                            store.write_scatter_rle(
+                                p,
+                                &cur.keys,
+                                &cur.run_lens,
+                                cancel,
+                                self.scatter_res.as_mut(),
+                            )
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(io_err) = write_res {
+                        self.oom_err = Some(io_err);
+                        return false;
+                    }
+                    cur.keys.clear();
+                    cur.run_lens.clear();
+                    return true;
+                }
+                if freed == 0 {
                     self.oom_err = Some(err);
                     return false;
                 }
+                if let Some(res) = self.scatter_res.as_mut()
+                    && let Err(err2) = res.try_grow(total_need)
+                {
+                    self.oom_err = Some(err2);
+                    return false;
+                }
             }
-            list.reserve(additional);
+            self.completed_scatter_parts[p].reserve(additional);
             if overlap > 0
                 && let Some(res) = self.scatter_res.as_mut()
             {
                 res.shrink(overlap);
             }
+            let depot = self.depot.clone();
+            let cur = &mut self.scatter_parts[p];
             if cur.keys.is_empty() {
-                cur.allocate_buffers(cap, with_rle);
+                cur.allocate_buffers_in(cap, with_rle, depot);
             } else {
-                let fresh = PartitionScatter::with_capacity_like(cur, cap, with_rle);
-                list.push(std::mem::replace(cur, fresh));
+                let fresh = PartitionScatter::with_capacity_like_in(cur, cap, with_rle, depot);
+                self.completed_scatter_parts[p].push(std::mem::replace(cur, fresh));
             }
         }
         true
@@ -1699,6 +1801,49 @@ impl<K: GroupKey> WorkerKeyState<K> {
         }
     }
 
+    /// Probes or inserts `(key, hash)` in the worker's L2 table without
+    /// exceeding [`Self::l2_max_entries`], returning a mutable slice over the
+    /// group's [`AccSlot`]s on hit or admitted insert, or `None` when the L2
+    /// table is at capacity and `key` is not already resident (leaving all
+    /// existing entries intact).
+    pub fn try_l2_find_or_insert(
+        &mut self,
+        key: K,
+        hash: u64,
+        aggs: &[AggKind],
+        dicts: &[BorrowedDict],
+        arena: &StrArena,
+    ) -> Option<&mut [AccSlot]> {
+        if self.oom_err.is_some() {
+            return None;
+        }
+        let store = StrStore::single(dicts, arena.as_slice());
+        if let Some((last_k, last_slot)) = self.rle_last
+            && last_k.eq_key(key, &store)
+        {
+            let base = last_slot.saturating_mul(self.num_aggs);
+            return Some(&mut self.l2_accs[base..base + self.num_aggs]);
+        }
+        let th = table_hash(hash);
+        if self.l2_keys.len() >= self.l2_max_entries {
+            let keys_ref: &[K] = &self.l2_keys;
+            let hashes_ref: &[u64] = &self.l2_hashes;
+            let slot = self
+                .l2_table
+                .find(th, |&idx| {
+                    let s = idx as usize;
+                    hashes_ref[s] == hash && keys_ref[s].eq_key(key, &store)
+                })
+                .copied()? as usize;
+            self.rle_last = Some((key, slot));
+            let base = slot.saturating_mul(self.num_aggs);
+            return Some(&mut self.l2_accs[base..base + self.num_aggs]);
+        }
+        let slot = self.l2_get_or_insert(key, hash, aggs, dicts, arena)?;
+        let base = slot.saturating_mul(self.num_aggs);
+        Some(&mut self.l2_accs[base..base + self.num_aggs])
+    }
+
     /// Probes or inserts `(key, hash)` in the worker's L2 pre-aggregation table,
     /// using the RLE cache first. A pending refusal prevents even cached updates.
     #[inline]
@@ -1712,6 +1857,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
     ) -> Option<usize> {
         if self.oom_err.is_some() {
             return None;
+        }
+        if self.l2_keys.is_empty() && self.l2_max_entries > 64 && self.l2_keys.capacity() == 0 {
+            self.reserve_l2(self.l2_max_entries.min(512));
         }
         let store = StrStore::single(dicts, arena.as_slice());
         if let Some((last_k, last_slot)) = self.rle_last
@@ -1787,6 +1935,12 @@ impl<K: GroupKey> WorkerKeyState<K> {
             self.l2_keys = Vec::new();
             self.l2_hashes = Vec::new();
             self.l2_accs = Vec::new();
+            let l2_freed = std::mem::take(&mut self.l2_reserved_bytes);
+            if l2_freed > 0
+                && let Some(res) = self.scatter_res.as_mut()
+            {
+                res.shrink(l2_freed.min(res.size()));
+            }
         }
         self.rle_last = None;
     }
@@ -1851,9 +2005,8 @@ impl<K: GroupKey> WorkerKeyState<K> {
                             }
                             any_moved = true;
                         }
-                        let dest = stage.destination(dst_p, || FlushedPart {
-                            keys: Vec::new(),
-                            accs: Vec::new(),
+                        let dest = stage.destination(dst_p, || {
+                            FlushedPart::new(Vec::new(), Vec::new(), self.depot.clone())
                         });
                         tracked.reserve_list(&mut dest.keys, 1)?;
                         tracked.reserve_list(&mut dest.accs, num_aggs)?;
@@ -1962,11 +2115,36 @@ impl<K: GroupKey> WorkerKeyState<K> {
         }
     }
 
-    /// Flushes any remaining L2 entries, tags all arena-backed
-    /// [`super::super::german_str::GermanStr`]s with `worker_idx`, and returns
-    /// the runtime-planned partition chunks for merge handoff.
-    pub(crate) fn finish(mut self, worker_idx: u16, aggs: &[AggKind]) -> FinishedWorkerParts<K> {
+    /// Flushes any remaining L2 entries, seals any active disk spill run into a
+    /// read-only [`super::SealedSpillRun`] without materializing spilled frames
+    /// in RAM, tags all arena-backed [`super::super::german_str::GermanStr`]s
+    /// with `worker_idx`, and returns the runtime-planned partition chunks for
+    /// merge handoff.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any deferred OOM, cancellation, or spill flush/finish error.
+    pub fn finish(
+        mut self,
+        worker_idx: u16,
+        aggs: &[AggKind],
+    ) -> DataFusionResult<FinishedWorkerParts<K>> {
+        self.take_oom_err()?;
         self.flush_l2_to_parts(false);
+        self.take_oom_err()?;
+        let spill = if let Some(spill) = self.spill_store.take() {
+            let sealed = spill.finish_writing(
+                worker_idx,
+                self.cancel.as_ref(),
+                self.scatter_res.as_mut(),
+            )?;
+            if let Some(res) = self.scatter_res.as_mut() {
+                res.shrink(SPILL_IO_BUF_BYTES.min(res.size()));
+            }
+            Some(Arc::new(sealed))
+        } else {
+            None
+        };
         for part_chunks in &mut self.flushed_parts {
             for chunk in part_chunks.iter_mut() {
                 for k in &mut chunk.keys {
@@ -1996,11 +2174,12 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 accs[ai].tag_arena_id(kind, worker_idx);
             }
         }
-        FinishedWorkerParts {
+        Ok(FinishedWorkerParts {
             flushed: self.flushed_parts,
             scattered: self.completed_scatter_parts,
+            spill,
             null_acc: self.null_acc,
-        }
+        })
     }
 }
 
@@ -2052,6 +2231,10 @@ impl WorkerKeyState<HashedGermanStr> {
                 FixedIngestPlan::Empty => {
                     for r in 0..n {
                         if !rows.same_as_prev(fixed_keys, r) {
+                            if self.l2_keys.len() >= self.l2_max_entries {
+                                overflowed = true;
+                                break;
+                            }
                             let probe = rows.probe_at(fixed_keys, r);
                             stats.hashes = stats.hashes.saturating_add(1);
                             stats.probes = stats.probes.saturating_add(1);
@@ -2061,10 +2244,6 @@ impl WorkerKeyState<HashedGermanStr> {
                         }
                         let _ = prev_slot;
                         start_pos = r + 1;
-                        if self.l2_keys.len() >= self.l2_max_entries {
-                            overflowed = true;
-                            break;
-                        }
                     }
                 }
                 FixedIngestPlan::CountStar => {
@@ -2072,6 +2251,10 @@ impl WorkerKeyState<HashedGermanStr> {
                         let slot = if rows.same_as_prev(fixed_keys, r) {
                             prev_slot
                         } else {
+                            if self.l2_keys.len() >= self.l2_max_entries {
+                                overflowed = true;
+                                break;
+                            }
                             let probe = rows.probe_at(fixed_keys, r);
                             stats.hashes = stats.hashes.saturating_add(1);
                             stats.probes = stats.probes.saturating_add(1);
@@ -2083,10 +2266,6 @@ impl WorkerKeyState<HashedGermanStr> {
                         };
                         self.l2_accs[slot].lo = self.l2_accs[slot].lo.wrapping_add(1);
                         start_pos = r + 1;
-                        if self.l2_keys.len() >= self.l2_max_entries {
-                            overflowed = true;
-                            break;
-                        }
                     }
                 }
                 FixedIngestPlan::FixedOps(ops) => {
@@ -2095,6 +2274,10 @@ impl WorkerKeyState<HashedGermanStr> {
                         let slot = if rows.same_as_prev(fixed_keys, r) {
                             prev_slot
                         } else {
+                            if self.l2_keys.len() >= self.l2_max_entries {
+                                overflowed = true;
+                                break;
+                            }
                             let probe = rows.probe_at(fixed_keys, r);
                             stats.hashes = stats.hashes.saturating_add(1);
                             stats.probes = stats.probes.saturating_add(1);
@@ -2110,10 +2293,6 @@ impl WorkerKeyState<HashedGermanStr> {
                             op.update_row(group_accs, resolved, r);
                         }
                         start_pos = r + 1;
-                        if self.l2_keys.len() >= self.l2_max_entries {
-                            overflowed = true;
-                            break;
-                        }
                     }
                 }
                 FixedIngestPlan::Generic => {
@@ -2123,6 +2302,10 @@ impl WorkerKeyState<HashedGermanStr> {
                         let slot = if rows.same_as_prev(fixed_keys, r) {
                             prev_slot
                         } else {
+                            if self.l2_keys.len() >= self.l2_max_entries {
+                                overflowed = true;
+                                break;
+                            }
                             let probe = rows.probe_at(fixed_keys, r);
                             stats.hashes = stats.hashes.saturating_add(1);
                             stats.probes = stats.probes.saturating_add(1);
@@ -2135,10 +2318,6 @@ impl WorkerKeyState<HashedGermanStr> {
                         work.l2_slot_indices
                             .push(u32::try_from(slot).expect("L2 slot fits in u32"));
                         start_pos = r + 1;
-                        if self.l2_keys.len() >= self.l2_max_entries {
-                            overflowed = true;
-                            break;
-                        }
                     }
                     let store = StrStore::single(dicts, arena.as_slice());
                     AccSlot::update_l2_from_resolved(
@@ -2224,13 +2403,16 @@ impl WorkerKeyState<HashedGermanStr> {
     }
 }
 
-#[cfg(test)]
 impl<K: GroupKey> WorkerKeyState<K> {
     /// Returns the L2-resident distinct keys and their flat row-major accumulators.
-    pub(crate) fn l2_keys_and_accs(&self) -> (&[K], &[AccSlot]) {
+    #[must_use]
+    pub fn l2_keys_and_accs(&self) -> (&[K], &[AccSlot]) {
         (&self.l2_keys, &self.l2_accs)
     }
+}
 
+#[cfg(test)]
+impl<K: GroupKey> WorkerKeyState<K> {
     /// Returns the total rows retained in raw scatter buffers and flushed parts
     /// are not counted; only raw (unaggregated) scattered keys are returned.
     pub(crate) fn scattered_key_count(&self) -> usize {

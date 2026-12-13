@@ -1,8 +1,9 @@
 //! Ingest stage of the 2-level cache-aware radix aggregation engine.
 //!
 //! Each pinned worker executes on its own local [`WorkerState`]:
-//! - Maintains 1 L2-resident `FlatTagTable<u32>` (`<= INGEST_L2_MAX_ENTRIES`
-//!   entries) plus 1-register consecutive-key RLE.
+//! - Maintains 1 L2-resident `FlatTagTable<u32>` sized from the admitted byte
+//!   budget and physical key/accumulator layout (preserving live + flush
+//!   overlap) plus 1-register consecutive-key RLE.
 //! - On overflow, flushes the L2 table into pre-aggregated per-partition chunks
 //!   and transitions into scattering directly into runtime `PartitionPlan` partitions
 //!   L1/TLB-resident partition streams (`keys: Vec<K>` with NO 8 B hash —
@@ -11,7 +12,7 @@
 //! - Resolves segment-level fixed-width key slices and string dictionaries ONCE
 //!   per segment outside the row loop, and caches `local_dicts` per worker
 //!   (refreshing only on dictionary miss).
-//! - Charges DataFusion's `MemoryPool` at [`super::memory::MEMORY_SYNC_GRANULARITY`]
+//! - Reconciles DataFusion's `MemoryPool` immediately at ownership boundaries
 //!   and transfers every worker's [`TrackedReservation`] into
 //!   [`super::partitions::IngestOutput`] so ingest buffers remain accounted until
 //!   the merge stage drains and drops them.
@@ -21,13 +22,20 @@ mod dense_u32;
 mod dictionary;
 mod fixed;
 mod locked;
+pub(crate) mod spill;
+mod swwc;
 mod worker;
 
 use std::sync::Arc;
 
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::Result as DataFusionResult;
+use datafusion::execution::disk_manager::DiskManager;
 use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+pub use tokio_util::sync::CancellationToken;
+
+pub use spill::SealedSpillRun;
+pub(crate) use spill::SpillPartitionItem;
 
 use super::agg_state::{
     AccSlot, AggKind, ResolvedScatterCol, ResolvedSegment, RowSelection, ScatterSpec,
@@ -49,29 +57,209 @@ use crate::oracle::hash_partition::PartitionPlan;
 use crate::oracle::memory::estimate_flat_tag_table_bytes;
 use crate::storage::file_cache::extract_retained_flat_dict_any;
 
-pub(crate) use self::dense_u32::{
-    DENSE_U32_MAX_BYTES, DENSE_U32_MAX_RANGE, DenseU32Mode, DenseU32Table, update_direct_aggs_slice,
-};
+pub use self::dense_u32::DenseU32Table;
+pub(crate) use self::dense_u32::{DenseU32Mode, update_direct_aggs_slice};
+#[cfg(any(test, feature = "test-support"))]
+pub use self::dense_u32::{dense_pays, dense_storage_bytes};
 pub(crate) use self::dictionary::PendingDictPreAgg;
 pub(crate) use self::dictionary::RedecodeCtx;
 use self::fixed::{
     DictSlice, FixedPlusStrWord, ingest_fixed_l2_only, ingest_fixed_plus_str_dict_count_only,
     ingest_fixed_plus_str_resolved_count_only, ingest_fixed_plus_str_split,
     ingest_fixed_slice_into_worker, ingest_fixed_u32_segment, ingest_fixed_u64_segment,
-    sparse_u32_l2_max_entries, try_pack_u64_keys_direct,
+    try_pack_u64_keys_direct,
 };
 pub(crate) use self::locked::LockedAggState;
+#[cfg(test)]
+pub(crate) use self::swwc::IngestRleSwwcStage;
+pub(crate) use self::swwc::IngestSwwcRunStage;
+#[cfg(test)]
+pub(crate) use self::swwc::IngestSwwcStage;
 use self::worker::FixedIntKey;
-#[cfg(test)]
-pub(crate) use self::worker::IngestRleSwwcStage;
-pub(crate) use self::worker::IngestSwwcRunStage;
-#[cfg(test)]
-pub(crate) use self::worker::IngestSwwcStage;
-pub(crate) use self::worker::WorkerKeyState;
+pub use self::worker::WorkerKeyState;
 
-/// Maximum entries held in a worker's single L2-resident pre-aggregation table
-/// before switching to runtime-partitioned scatter.
-pub(crate) const INGEST_L2_MAX_ENTRIES: usize = 16_384;
+/// Computes the peak byte footprint of an L2 pre-aggregation table holding
+/// `entries` distinct keys of width `key_bytes` with `num_aggs` accumulators
+/// across `num_partitions` runtime partitions, including both live L2 storage
+/// (`FlatTagTable`, geometrically rounded `l2_keys`, `l2_hashes`, and
+/// `l2_accs`) and the overlapping L2→scatter flush copy.
+#[inline]
+#[must_use]
+pub fn l2_table_peak_bytes(
+    entries: usize,
+    key_bytes: usize,
+    num_aggs: usize,
+    num_partitions: usize,
+) -> usize {
+    if entries == 0 {
+        return 0;
+    }
+    let vec_cap = entries.checked_next_power_of_two().unwrap_or(usize::MAX);
+    let acc_bytes = if num_aggs == 0 {
+        0
+    } else {
+        entries
+            .saturating_mul(num_aggs)
+            .checked_next_power_of_two()
+            .map_or(usize::MAX, |slots| {
+                slots.saturating_mul(size_of::<AccSlot>())
+            })
+    };
+    let l2_live = estimate_flat_tag_table_bytes(entries)
+        .saturating_add(vec_cap.saturating_mul(key_bytes))
+        .saturating_add(vec_cap.saturating_mul(size_of::<u64>()))
+        .saturating_add(acc_bytes);
+    let flush_overlap = entries
+        .saturating_mul(2)
+        .saturating_mul(key_bytes.saturating_add(num_aggs.saturating_mul(size_of::<AccSlot>())))
+        .saturating_add(
+            num_partitions.saturating_mul(4usize.saturating_mul(key_bytes).saturating_add(
+                if num_aggs == 0 {
+                    0
+                } else {
+                    4usize.saturating_mul(size_of::<AccSlot>())
+                },
+            )),
+        );
+    l2_live.saturating_add(flush_overlap)
+}
+
+/// Completed ingest chunks extracted from one worker for handoff to the merge stage.
+pub struct FinishedWorkerParts<K: GroupKey> {
+    /// Pre-aggregated L2-flushed chunks per runtime radix partition.
+    pub flushed: Vec<Vec<super::partitions::FlushedPart<K>>>,
+    /// Raw scattered chunks per runtime radix partition.
+    pub scattered: Vec<Vec<super::partitions::PartitionScatter<K>>>,
+    /// Optional sealed disk-backed spill run streamed partition-by-partition
+    /// during merge without reconstructing spilled frames in memory.
+    pub spill: Option<Arc<spill::SealedSpillRun<K>>>,
+    /// Optional 1-slot `NULL` side accumulator for single-column nullable fixed keys.
+    pub null_acc: Option<Vec<AccSlot>>,
+}
+
+impl<K: GroupKey> FinishedWorkerParts<K> {
+    /// Streams all in-memory and disk-spilled `(key, count)` records for a
+    /// single partition `p` using the production 4 KiB [`spill::SealedSpillRun`]
+    /// streaming refill path, checking `cancel` at every spilled frame boundary.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, I/O, or spill framing errors.
+    pub fn stream_partition_counts(
+        &self,
+        p: usize,
+        aggs: &[AggKind],
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+        mut on_entry: impl FnMut(K, u64),
+    ) -> DataFusionResult<()> {
+        let num_aggs = aggs.len();
+        if let Some(chunks) = self.flushed.get(p) {
+            for chunk in chunks {
+                for (i, &k) in chunk.keys.iter().enumerate() {
+                    let c = if num_aggs > 0 {
+                        chunk.accs[i * num_aggs].lo
+                    } else {
+                        1
+                    };
+                    on_entry(k, c);
+                }
+            }
+        }
+        if let Some(blocks) = self.scattered.get(p) {
+            for block in blocks {
+                if block.run_lens.is_empty() {
+                    for &k in &block.keys {
+                        on_entry(k, 1);
+                    }
+                } else {
+                    for (&k, &rl) in block.keys.iter().zip(&block.run_lens) {
+                        on_entry(k, u64::from(rl));
+                    }
+                }
+            }
+        }
+        if let Some(spill) = self.spill.as_ref() {
+            spill.stream_partition(p, aggs, cancel, None, |item| {
+                match item {
+                    spill::SpillPartitionItem::Flushed(k, accs) => {
+                        let c = accs.first().map_or(1, |a| a.lo);
+                        on_entry(k, c);
+                    }
+                    spill::SpillPartitionItem::KeyCount(k, c) => on_entry(k, c),
+                    spill::SpillPartitionItem::ScatterBlock(block) => {
+                        for &k in &block.keys {
+                            on_entry(k, 1);
+                        }
+                    }
+                }
+                Ok(true)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Packs non-empty merge partitions into contiguous `[start, end)` batches
+/// fitting within `budget_bytes` using [`crate::oracle::hash_partition::pack_partitions_within_budget`].
+pub(crate) fn plan_merge_partition_batches(
+    partition_rows: &[u64],
+    record_bytes: usize,
+    floor_bytes: u64,
+    budget_bytes: u64,
+) -> Vec<(u32, u32)> {
+    let mut batches = Vec::new();
+    crate::oracle::hash_partition::pack_partitions_within_budget(
+        partition_rows,
+        record_bytes,
+        floor_bytes,
+        budget_bytes,
+        &mut batches,
+    );
+    batches
+}
+
+/// Solves for the largest distinct-entry capacity `n` whose
+/// [`l2_table_peak_bytes`] fits within `budget_bytes` across the exact physical
+/// layout (no fixed entry or 8 MiB ceilings).
+///
+/// Returns `0` when even a single entry exceeds `budget_bytes` so the worker
+/// starts directly in scatter mode.
+#[must_use]
+pub fn l2_max_entries_for_budget(
+    key_bytes: usize,
+    num_aggs: usize,
+    num_partitions: usize,
+    budget_bytes: usize,
+) -> usize {
+    if budget_bytes == 0
+        || l2_table_peak_bytes(1, key_bytes, num_aggs, num_partitions) > budget_bytes
+    {
+        return 0;
+    }
+    let min_per_entry = key_bytes
+        .saturating_mul(3)
+        .saturating_add(size_of::<u64>())
+        .saturating_add(num_aggs.saturating_mul(size_of::<AccSlot>()))
+        .saturating_add(5)
+        .max(1);
+    let mut hi = (budget_bytes / min_per_entry).max(1);
+    while l2_table_peak_bytes(hi, key_bytes, num_aggs, num_partitions) <= budget_bytes {
+        let Some(next) = hi.checked_mul(2) else {
+            return hi;
+        };
+        hi = next;
+    }
+    let mut lo = 1usize;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if l2_table_peak_bytes(mid, key_bytes, num_aggs, num_partitions) <= budget_bytes {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
 
 /// Mutable per-segment work buffers disjoint from `resolved_scatter`, allowing
 /// callers to hold a borrowed [`ResolvedSegment`] while updating L2 slot
@@ -277,16 +465,29 @@ impl FixedPlusStrLane {
         aggs: &[AggKind],
         scatter_spec: &ScatterSpec,
         pool: Option<&Arc<dyn MemoryPool>>,
+        depot: Option<Arc<crate::oracle::memory::RegionDepot>>,
         partition_plan: PartitionPlan,
     ) -> DataFusionResult<Self> {
         Ok(if schema.is_narrow_fixed() {
             Self::U64 {
-                main: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
+                main: WorkerKeyState::new_with_plan_and_depot(
+                    aggs,
+                    scatter_spec,
+                    pool,
+                    depot,
+                    partition_plan,
+                )?,
                 empty_str: None,
             }
         } else {
             Self::U128 {
-                main: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
+                main: WorkerKeyState::new_with_plan_and_depot(
+                    aggs,
+                    scatter_spec,
+                    pool,
+                    depot,
+                    partition_plan,
+                )?,
                 empty_str: None,
             }
         })
@@ -775,19 +976,51 @@ impl WorkerState {
     }
 
     /// Creates a new worker state with an optional [`MemoryPool`] and explicit
-    /// runtime [`PartitionPlan`] so every scatter block roll pre-admits its
-    /// exact capacity before checking out buffers from
-    /// [`crate::oracle::memory::oracle_region_depot`]. A locked plan instead
-    /// supplies the worker reservation that follows its slots through merge.
+    /// runtime [`PartitionPlan`], automatically constructing a pool-backed
+    /// [`crate::oracle::memory::RegionDepot`] when `pool` is `Some`.
     ///
     /// # Errors
     /// Propagates refusal of the partition directory or locked aggregate buffers.
+    #[cfg(test)]
     pub(crate) fn new_with_plan(
         layout: &KeyLayout,
         aggs: &[AggKind],
         scatter_spec: &ScatterSpec,
         locked_keys: Option<(Arc<LockedKeys>, &mut TrackedReservation)>,
         pool: Option<&Arc<dyn MemoryPool>>,
+        partition_plan: PartitionPlan,
+    ) -> DataFusionResult<Self> {
+        let (depot, reclaiming) = match pool {
+            Some(p) => {
+                let (d, r) = crate::oracle::memory::RegionDepot::for_pool(Arc::clone(p));
+                (Some(d), Some(r))
+            }
+            None => (None, None),
+        };
+        Self::new_with_plan_and_depot(
+            layout,
+            aggs,
+            scatter_spec,
+            locked_keys,
+            reclaiming.as_ref(),
+            depot,
+            partition_plan,
+        )
+    }
+
+    /// Creates a new worker state wired to a query-scoped pool-backed
+    /// [`crate::oracle::memory::RegionDepot`] and explicit runtime
+    /// [`PartitionPlan`].
+    ///
+    /// # Errors
+    /// Propagates refusal of the partition directory or locked aggregate buffers.
+    pub(crate) fn new_with_plan_and_depot(
+        layout: &KeyLayout,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        locked_keys: Option<(Arc<LockedKeys>, &mut TrackedReservation)>,
+        pool: Option<&Arc<dyn MemoryPool>>,
+        depot: Option<Arc<crate::oracle::memory::RegionDepot>>,
         partition_plan: PartitionPlan,
     ) -> DataFusionResult<Self> {
         if let Some((locked, tracked)) = locked_keys {
@@ -801,24 +1034,44 @@ impl WorkerState {
             },
             KeyLayout::FixedU32(schema) => Self::FixedU32 {
                 schema: schema.clone(),
-                state: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?
-                    .with_l2_max_entries(sparse_u32_l2_max_entries(
-                        aggs,
-                        partition_plan.num_partitions(),
-                    )),
+                state: WorkerKeyState::new_with_plan_and_depot(
+                    aggs,
+                    scatter_spec,
+                    pool,
+                    depot,
+                    partition_plan,
+                )?,
                 dense: DenseU32Mode::Pending,
             },
             KeyLayout::FixedU64(schema) => Self::FixedU64 {
                 schema: schema.clone(),
-                state: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
+                state: WorkerKeyState::new_with_plan_and_depot(
+                    aggs,
+                    scatter_spec,
+                    pool,
+                    depot,
+                    partition_plan,
+                )?,
             },
             KeyLayout::FixedU128(schema) => Self::FixedU128 {
                 schema: schema.clone(),
-                state: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
+                state: WorkerKeyState::new_with_plan_and_depot(
+                    aggs,
+                    scatter_spec,
+                    pool,
+                    depot,
+                    partition_plan,
+                )?,
             },
             KeyLayout::GermanStr(schema) => Self::GermanStr {
                 schema: schema.clone(),
-                state: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
+                state: WorkerKeyState::new_with_plan_and_depot(
+                    aggs,
+                    scatter_spec,
+                    pool,
+                    depot,
+                    partition_plan,
+                )?,
                 pending_dict: Box::new(PendingDictPreAgg::default()),
             },
             KeyLayout::RowBytes(schema) => Self::RowBytes {
@@ -829,21 +1082,130 @@ impl WorkerState {
                     )
                 }),
                 schema: schema.clone(),
-                state: WorkerKeyState::new_with_plan(aggs, scatter_spec, pool, partition_plan)?,
+                state: WorkerKeyState::new_with_plan_and_depot(
+                    aggs,
+                    scatter_spec,
+                    pool,
+                    depot,
+                    partition_plan,
+                )?,
             },
             KeyLayout::FixedPlusStr(schema) => Self::FixedPlusStr(FixedPlusStrWorkerState {
-                lane: FixedPlusStrLane::new(schema, aggs, scatter_spec, pool, partition_plan)?,
+                lane: FixedPlusStrLane::new(
+                    schema,
+                    aggs,
+                    scatter_spec,
+                    pool,
+                    depot,
+                    partition_plan,
+                )?,
                 schema: schema.clone(),
                 pool: pool.cloned(),
             }),
         })
     }
 
+    /// Attaches the query [`DiskManager`], cooperative [`CancellationToken`],
+    /// and estimated group count to this worker's underlying [`WorkerKeyState`].
+    #[must_use]
+    pub(crate) fn with_spill_context(
+        self,
+        disk_manager: Arc<DiskManager>,
+        cancel: Option<CancellationToken>,
+        estimated_groups: u64,
+    ) -> Self {
+        fn configure<K: GroupKey>(
+            mut st: WorkerKeyState<K>,
+            disk_manager: Arc<DiskManager>,
+            cancel: Option<CancellationToken>,
+            estimated_groups: u64,
+        ) -> WorkerKeyState<K> {
+            st = st.with_disk_manager(disk_manager);
+            if let Some(c) = cancel {
+                st = st.with_cancel(c);
+            }
+            st = st.with_estimated_groups(estimated_groups);
+            st
+        }
+        match self {
+            Self::Empty { accs } => Self::Empty { accs },
+            Self::Locked(locked) => Self::Locked(locked),
+            Self::FixedU32 {
+                schema,
+                state,
+                dense,
+            } => Self::FixedU32 {
+                schema,
+                state: configure(state, disk_manager, cancel, estimated_groups),
+                dense,
+            },
+            Self::FixedU64 { schema, state } => Self::FixedU64 {
+                schema,
+                state: configure(state, disk_manager, cancel, estimated_groups),
+            },
+            Self::FixedU128 { schema, state } => Self::FixedU128 {
+                schema,
+                state: configure(state, disk_manager, cancel, estimated_groups),
+            },
+            Self::GermanStr {
+                schema,
+                state,
+                pending_dict,
+            } => Self::GermanStr {
+                schema,
+                state: configure(state, disk_manager, cancel, estimated_groups),
+                pending_dict,
+            },
+            Self::RowBytes {
+                schema,
+                composite_plan,
+                state,
+            } => Self::RowBytes {
+                schema,
+                composite_plan,
+                state: configure(state, disk_manager, cancel, estimated_groups),
+            },
+            Self::FixedPlusStr(mut fps) => {
+                fps.lane = match fps.lane {
+                    FixedPlusStrLane::U64 { main, empty_str } => FixedPlusStrLane::U64 {
+                        main: configure(
+                            main,
+                            Arc::clone(&disk_manager),
+                            cancel.clone(),
+                            estimated_groups,
+                        ),
+                        empty_str: empty_str.map(|b| {
+                            Box::new(configure(*b, disk_manager, cancel, estimated_groups))
+                        }),
+                    },
+                    FixedPlusStrLane::U128 { main, empty_str } => FixedPlusStrLane::U128 {
+                        main: configure(
+                            main,
+                            Arc::clone(&disk_manager),
+                            cancel.clone(),
+                            estimated_groups,
+                        ),
+                        empty_str: empty_str.map(|b| {
+                            Box::new(configure(*b, disk_manager, cancel, estimated_groups))
+                        }),
+                    },
+                };
+                Self::FixedPlusStr(fps)
+            }
+        }
+    }
+
     /// Returns total transient scatter pre-admission bytes held across worker states.
     fn scatter_preadmit_bytes(&self) -> usize {
         match self {
             Self::Empty { .. } | Self::Locked(_) => 0,
-            Self::FixedU32 { state, .. } => state.scatter_preadmit_bytes(),
+            Self::FixedU32 { state, dense, .. } => {
+                let dense_res = match dense {
+                    DenseU32Mode::Active(tbl) => tbl.reserved_bytes(),
+                    DenseU32Mode::Pending | DenseU32Mode::Hash => 0,
+                };
+                state.scatter_preadmit_bytes().saturating_add(dense_res)
+            }
             Self::FixedU64 { state, .. } => state.scatter_preadmit_bytes(),
             Self::FixedU128 { state, .. } => state.scatter_preadmit_bytes(),
             Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => {

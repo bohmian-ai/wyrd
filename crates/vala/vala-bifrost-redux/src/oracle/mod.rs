@@ -66,6 +66,9 @@ pub mod dispatcher;
 mod distinct_riders_tests;
 pub(crate) mod exec;
 pub(crate) mod fused;
+#[cfg(feature = "test-support")]
+pub mod hash_partition;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod hash_partition;
 
 /// Test-only observation of the column closure each Iceberg physical scan is
@@ -80,6 +83,9 @@ pub use exec::iceberg_projection_probe;
 pub use exec::{remote_partition_attempts_for_test, reset_remote_partition_attempts_for_test};
 pub mod follower;
 mod live;
+#[cfg(feature = "test-support")]
+pub mod memory;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod memory;
 mod memtable_source;
 #[cfg(test)]
@@ -289,6 +295,9 @@ mod tail_discovery;
 pub mod telemetry;
 #[cfg(test)]
 mod two_pass_topk_tests;
+#[cfg(feature = "test-support")]
+pub mod vortex_engine;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod vortex_engine;
 pub(crate) mod vortex_scan;
 

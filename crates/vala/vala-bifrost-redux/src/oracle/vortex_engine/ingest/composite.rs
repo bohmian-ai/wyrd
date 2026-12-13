@@ -1726,7 +1726,8 @@ mod tests {
         let spec = ScatterSpec::build(&aggs);
         let plan = FixedIngestPlan::select(&aggs);
         let mut worker =
-            WorkerKeyState::<HashedGermanStr>::new_with_pool(&aggs, &spec, Some(&pool));
+            WorkerKeyState::<HashedGermanStr>::new_with_pool(&aggs, &spec, Some(&pool))
+                .with_l2_max_entries(CANON_SLOTS + 1);
         let layout = CompositeLayout {
             fixed_class: 1,
             fixed_bytes: 8,
@@ -1999,7 +2000,7 @@ mod tests {
         assert!(stats.hashes < n, "adjacent duplicate rows reuse hashes");
 
         // Merge all flushed and scattered partitions through fixed-layout MergeTable.
-        let finished = worker.finish(0, &aggs);
+        let finished = worker.finish(0, &aggs).expect("finish");
         let flushed_groups: usize = finished
             .flushed
             .iter()
@@ -2122,7 +2123,8 @@ mod tests {
         let spec = ScatterSpec::build(&aggs);
         let plan = FixedIngestPlan::select(&aggs);
         let mut worker =
-            WorkerKeyState::<HashedGermanStr>::new_with_pool(&aggs, &spec, Some(&pool));
+            WorkerKeyState::<HashedGermanStr>::new_with_pool(&aggs, &spec, Some(&pool))
+                .with_l2_max_entries(CANON_SLOTS + 1);
         let layout = CompositeLayout {
             fixed_class: 1,
             fixed_bytes: 8,
@@ -2356,7 +2358,7 @@ mod tests {
             &mut stats,
         );
         drop(work);
-        let finished = worker.finish(0, &aggs);
+        let finished = worker.finish(0, &aggs).expect("finish");
         let store = StrStore::single(&dicts, arena.as_slice());
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let out_schema: SchemaRef = Arc::new(Schema::empty());

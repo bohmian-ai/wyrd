@@ -1,0 +1,1748 @@
+/// Compact 1-bit-per-key duplicate tracker (`seen_once` = 0, `seen_twice+` = 1)
+/// avoiding an 8-byte `u64` frequency table in Pass 1 (`twopass_bare`).
+#[derive(Default)]
+struct DupBitset {
+    words: Vec<u64>,
+}
+
+impl DupBitset {
+    /// Ensures bit `slot` is addressable and sets it to `is_dup`.
+    #[inline]
+    fn push_bit(&mut self, slot: usize, is_dup: bool) {
+        let word_idx = slot >> 6;
+        if word_idx >= self.words.len() {
+            self.words.resize(word_idx + 1, 0);
+        }
+        if is_dup {
+            self.words[word_idx] |= 1_u64 << (slot & 63);
+        }
+    }
+
+    /// Marks `slot` as seen at least twice (`duplicate = true`).
+    #[inline]
+    fn mark_dup(&mut self, slot: usize) {
+        self.words[slot >> 6] |= 1_u64 << (slot & 63);
+    }
+
+    /// Returns `true` when `slot` has been observed at least twice.
+    #[inline]
+    fn is_dup(&self, slot: usize) -> bool {
+        let word_idx = slot >> 6;
+        word_idx < self.words.len() && (self.words[word_idx] & (1_u64 << (slot & 63))) != 0
+    }
+
+    /// Returns bytes currently allocated by this bitset.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        self.words.capacity().saturating_mul(size_of::<u64>())
+    }
+
+    /// Estimates backing bytes required for `cap` keys.
+    #[inline]
+    fn estimate_bytes(cap: usize) -> usize {
+        cap.div_ceil(64).saturating_mul(size_of::<u64>())
+    }
+}
+
+/// Fixed-width primitive Pass-1 scalar key (`i64` or `u64`) supporting
+/// canonical 8-byte raw encoding and order-preserving XOR masking for
+/// single-branch [`Pass1TopKFloor`] rejection.
+trait Pass1ScalarKey: Copy + Ord {
+    /// Converts `self` to its canonical 8-byte raw `u64` representation.
+    fn to_raw_u64(self) -> u64;
+
+    /// Returns the XOR mask that maps `self.to_raw_u64()` to an unsigned
+    /// ascending order key (`0` = best, `u64::MAX` = worst) for `descending`.
+    fn order_flip_mask(descending: bool) -> u64;
+}
+
+impl Pass1ScalarKey for i64 {
+    #[inline]
+    fn to_raw_u64(self) -> u64 {
+        self.cast_unsigned()
+    }
+
+    #[inline]
+    fn order_flip_mask(descending: bool) -> u64 {
+        const SIGN_BIT: u64 = 1_u64 << 63;
+        if descending {
+            SIGN_BIT ^ u64::MAX
+        } else {
+            SIGN_BIT
+        }
+    }
+}
+
+impl Pass1ScalarKey for u64 {
+    #[inline]
+    fn to_raw_u64(self) -> u64 {
+        self
+    }
+
+    #[inline]
+    fn order_flip_mask(descending: bool) -> u64 {
+        if descending { u64::MAX } else { 0 }
+    }
+}
+
+/// Bounded per-worker (and global) top-`K` distinct scalar key tracker used as
+/// the Pass-1 singleton floor.
+///
+/// Stores retained keys in a contiguous sorted [`Vec<T>`] (ascending for
+/// `Asc`/`Unspecified`, descending for `Desc`) so exact heap capacity is
+/// `keys.capacity() * size_of::<T>()` with zero hidden node allocations. Once
+/// full (`keys.len() == limit`), [`Self::should_consider_raw`] XORs the raw key
+/// with [`Self::flip_mask`] and compares against the cached unsigned worst key
+/// [`Self::fast_threshold`] in a single predicted-not-taken branch per run.
+struct Pass1TopKFloor<T: Pass1ScalarKey> {
+    /// Maximum number of distinct candidate keys retained (`limit + offset`).
+    limit: usize,
+    /// `true` when keeping the `limit` largest keys (`SecondaryScalarOrder::Desc`).
+    descending: bool,
+    /// Precomputed XOR mask mapping `val.to_raw_u64()` into ascending unsigned
+    /// order (`0` = best, `u64::MAX` = worst) so [`Self::should_consider_raw`]
+    /// avoids branching on [`Self::descending`].
+    flip_mask: u64,
+    /// Cached order-mapped worst key currently retained once `keys.len() == limit`
+    /// (`u64::MAX` while open; `0` when `limit == 0`).
+    fast_threshold: u64,
+    /// `true` while `limit > 0 && keys.len() < limit` so even the maximum
+    /// order-mapped key (`u64::MAX`) enters before the floor fills; `false`
+    /// once full or when `limit == 0`.
+    open: bool,
+    /// Contiguous sorted distinct candidate keys (`keys.len() <= limit`).
+    keys: Vec<T>,
+}
+
+impl<T: Pass1ScalarKey> Pass1TopKFloor<T> {
+    /// Creates an empty top-`limit` distinct scalar key floor for `order`.
+    #[must_use]
+    fn new(limit: usize, order: SecondaryScalarOrder) -> Self {
+        let descending = matches!(order, SecondaryScalarOrder::Desc { .. });
+        let open = limit > 0;
+        Self {
+            limit,
+            descending,
+            flip_mask: T::order_flip_mask(descending),
+            fast_threshold: if open { u64::MAX } else { 0 },
+            open,
+            keys: Vec::new(),
+        }
+    }
+
+    /// Creates an empty top-`limit` distinct scalar key floor pre-sized to
+    /// `initial_cap.min(limit)` elements (caller must pre-admit the capacity).
+    #[must_use]
+    fn with_capacity(limit: usize, initial_cap: usize, order: SecondaryScalarOrder) -> Self {
+        let descending = matches!(order, SecondaryScalarOrder::Desc { .. });
+        let open = limit > 0;
+        Self {
+            limit,
+            descending,
+            flip_mask: T::order_flip_mask(descending),
+            fast_threshold: if open { u64::MAX } else { 0 },
+            open,
+            keys: Vec::with_capacity(initial_cap.min(limit)),
+        }
+    }
+
+    /// Returns the number of distinct candidate keys currently retained.
+    #[inline]
+    #[must_use]
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Returns exact heap bytes currently allocated by [`Self::keys`].
+    #[inline]
+    #[must_use]
+    fn allocated_bytes(&self) -> usize {
+        self.keys.capacity().saturating_mul(size_of::<T>())
+    }
+
+    /// Fast hot-path predicate returning `true` only when the raw 8-byte key
+    /// `raw` might enter the top-`limit` distinct set, using a single branch
+    /// against the cached order-mapped threshold.
+    #[inline]
+    #[must_use]
+    fn should_consider_raw(&self, raw: u64) -> bool {
+        let ordered = raw ^ self.flip_mask;
+        (ordered < self.fast_threshold) | self.open
+    }
+
+    /// Fast hot-path predicate returning `true` only when `val` might enter
+    /// the top-`limit` distinct set.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn should_consider(&self, val: T) -> bool {
+        self.should_consider_raw(val.to_raw_u64())
+    }
+
+    /// Refreshes [`Self::fast_threshold`] and clears [`Self::open`] once
+    /// [`Self::keys`] reaches [`Self::limit`].
+    #[inline]
+    fn refresh_fast_threshold(&mut self) {
+        if let Some(&worst) = self.keys.last() {
+            self.fast_threshold = worst.to_raw_u64() ^ self.flip_mask;
+            self.open = false;
+        }
+    }
+
+    /// Locates `val` in [`Self::keys`] according to [`Self::descending`].
+    #[inline]
+    fn search(&self, val: T) -> Result<usize, usize> {
+        if self.descending {
+            self.keys.binary_search_by(|k| val.cmp(k))
+        } else {
+            self.keys.binary_search(&val)
+        }
+    }
+
+    /// Inserts `val` into the bounded distinct top-`limit` set when `self.keys`
+    /// already has spare capacity or is already full at `self.limit`.
+    fn insert_preallocated(&mut self, val: T) {
+        if self.limit == 0 {
+            return;
+        }
+        let Err(pos) = self.search(val) else {
+            return;
+        };
+        if self.keys.len() < self.limit {
+            self.keys.insert(pos, val);
+            if self.keys.len() == self.limit {
+                self.refresh_fast_threshold();
+            }
+        } else if pos < self.limit {
+            let _ = self.keys.pop();
+            self.keys.insert(pos, val);
+            self.refresh_fast_threshold();
+        }
+    }
+
+    /// Inserts `val` into the bounded distinct top-`limit` set, pre-admitting
+    /// coexisting old + new capacity on `reservation` (relative to `base_bytes`
+    /// of sibling allocations governed by the same reservation) before growing
+    /// [`Self::keys`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` refuses
+    /// projected growth of [`Self::keys`].
+    fn try_insert(
+        &mut self,
+        val: T,
+        reservation: &mut FusedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<()> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        let Err(pos) = self.search(val) else {
+            return Ok(());
+        };
+        if self.keys.len() < self.limit {
+            if self.keys.len() == self.keys.capacity() {
+                let old_cap = self.keys.capacity();
+                let new_cap = if old_cap == 0 {
+                    self.limit.min(16)
+                } else {
+                    old_cap.saturating_mul(2).min(self.limit)
+                };
+                let peak = base_bytes.saturating_add(
+                    old_cap
+                        .saturating_add(new_cap)
+                        .saturating_mul(size_of::<T>()),
+                );
+                reservation.sync(peak)?;
+                self.keys
+                    .reserve_exact(new_cap.saturating_sub(self.keys.len()));
+                self.keys.insert(pos, val);
+                reservation.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
+            } else {
+                self.keys.insert(pos, val);
+            }
+            if self.keys.len() == self.limit {
+                self.refresh_fast_threshold();
+            }
+        } else if pos < self.limit {
+            let _ = self.keys.pop();
+            self.keys.insert(pos, val);
+            self.refresh_fast_threshold();
+        }
+        Ok(())
+    }
+
+    /// Consumes this floor and yields its retained distinct candidate keys.
+    fn into_iter(self) -> std::vec::IntoIter<T> {
+        self.keys.into_iter()
+    }
+}
+
+/// Number of 8-byte raw keys per [`oracle_region_depot`]-backed Pass-1 scatter
+/// block when `num_partitions <= 128` (`4_096 * 8 = 32 KiB`, exact
+/// [`RegionDepot`] power-of-two class, capping active tail residency at `4 MiB`
+/// per worker).
+const PASS1_SCATTER_BLOCK_ELEMS_SMALL_PARTS: usize = 4_096;
+
+/// Number of 8-byte raw keys per [`oracle_region_depot`]-backed Pass-1 scatter
+/// block when `128 < num_partitions <= 512` (`2_048 * 8 = 16 KiB`, exact
+/// [`RegionDepot`] power-of-two class, capping active tail residency at `8 MiB`
+/// per worker).
+const PASS1_SCATTER_BLOCK_ELEMS_MEDIUM_PARTS: usize = 2_048;
+
+/// Number of 8-byte raw keys per [`oracle_region_depot`]-backed Pass-1 scatter
+/// block when `num_partitions > 512` (`1_024 * 8 = 8 KiB`, exact
+/// [`RegionDepot`] power-of-two class, capping active tail residency at `16 MiB`
+/// per worker at 2,048 partitions).
+const PASS1_SCATTER_BLOCK_ELEMS_LARGE_PARTS: usize = 1_024;
+
+/// Selects the power-of-two [`oracle_region_depot`] block length (in `u64`
+/// elements) for [`Pass1PrimScatter`] from `num_partitions`.
+///
+/// Every returned element count maps to an exact power-of-two [`RegionDepot`]
+/// size class (`32 KiB` for `<= 128` partitions, `16 KiB` for `<= 512`
+/// partitions, `8 KiB` for `> 512` partitions), reducing block-allocation and
+/// depot-lock turnover while keeping per-worker tail residency bounded.
+#[inline]
+#[must_use]
+const fn pass1_scatter_block_elems(num_partitions: usize) -> usize {
+    if num_partitions <= 128 {
+        PASS1_SCATTER_BLOCK_ELEMS_SMALL_PARTS
+    } else if num_partitions <= 512 {
+        PASS1_SCATTER_BLOCK_ELEMS_MEDIUM_PARTS
+    } else {
+        PASS1_SCATTER_BLOCK_ELEMS_LARGE_PARTS
+    }
+}
+
+/// One radix partition's fixed-size block chain inside [`Pass1PrimScatter`].
+///
+/// Keys append directly into [`Self::cur`] with zero reallocation until it
+/// fills to the scatter's adaptive [`pass1_scatter_block_elems`] capacity
+/// (`32 KiB`, `16 KiB`, or `8 KiB`), at which point the filled block moves into
+/// [`Self::full`] and a fresh resident block of the same size class is leased
+/// from [`oracle_region_depot`]. Dropping returns any remaining blocks back to
+/// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`] call.
+#[derive(Default)]
+struct Pass1PrimShard {
+    /// Active tail block currently accepting writes (capacity `0` or `block_elems`).
+    cur: Vec<u64>,
+    /// Completed depot-sized blocks previously filled for this partition.
+    full: Vec<Vec<u64>>,
+}
+
+impl Pass1PrimShard {
+    /// Returns the number of non-empty blocks currently held by this shard.
+    #[inline]
+    fn non_empty_block_count(&self) -> usize {
+        self.full
+            .len()
+            .saturating_add(usize::from(!self.cur.is_empty()))
+    }
+
+    /// Returns total scattered key count across [`Self::full`] and [`Self::cur`].
+    #[cfg(test)]
+    #[inline]
+    fn total_len(&self) -> usize {
+        self.full
+            .iter()
+            .map(Vec::len)
+            .fold(self.cur.len(), usize::saturating_add)
+    }
+
+    /// Moves all non-empty blocks from this shard into `bucket` and returns any
+    /// empty allocated blocks back to [`oracle_region_depot`] in one batch.
+    fn drain_into_bucket(&mut self, bucket: &mut Pass1PrimBucket) {
+        let full = std::mem::take(&mut self.full);
+        let cur = std::mem::take(&mut self.cur);
+        let mut empty_blocks = Vec::new();
+        for block in full {
+            if block.is_empty() {
+                if block.capacity() > 0 {
+                    empty_blocks.push(block);
+                }
+            } else {
+                bucket.push_chunk(block);
+            }
+        }
+        if !cur.is_empty() {
+            bucket.push_chunk(cur);
+        } else if cur.capacity() > 0 {
+            empty_blocks.push(cur);
+        }
+        if !empty_blocks.is_empty() {
+            oracle_region_depot().put_vecs(empty_blocks);
+        }
+    }
+}
+
+impl Drop for Pass1PrimShard {
+    /// Returns the active tail block and all retired blocks back to
+    /// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`]
+    /// call on drop.
+    ///
+    /// Callers must ensure the owning [`FusedReservation`] outlives this shard
+    /// (for example by declaring `shards` before `reservation` in
+    /// [`Pass1PrimScatter`]) so leased pages are parked before memory-pool
+    /// accounting settles.
+    fn drop(&mut self) {
+        let cur = std::mem::take(&mut self.cur);
+        let full = std::mem::take(&mut self.full);
+        if cur.capacity() == 0 && full.is_empty() {
+            return;
+        }
+        oracle_region_depot().put_vecs(full.into_iter().chain(std::iter::once(cur)));
+    }
+}
+
+/// Bare 8-byte key scatter buffer for one Pass-1 worker over fixed-width
+/// primitive scalar keys (`i64` / `u64`).
+///
+/// Workers collapse consecutive identical scalar runs in a register and emit
+/// the raw 8-byte `u64` key ONCE for `run_len == 1` or TWICE for
+/// `run_len >= 2` directly into L2-sized radix partitions backed by
+/// partition-count-adaptive [`oracle_region_depot`] blocks (`32 KiB`, `16 KiB`,
+/// or `8 KiB`; zero geometric doubling/copying, zero hash vector, zero
+/// duplicate bitmap, zero worker hash table), while maintaining a bounded
+/// [`Pass1TopKFloor<T>`] for tie-break-safe singleton admission.
+struct Pass1PrimScatter<T: Pass1ScalarKey> {
+    /// Per-partition fixed-size block chains (`shards.len() == num_partitions`).
+    /// Declared before [`Self::reservation`] so on early drop all leased blocks
+    /// are returned to [`oracle_region_depot`] while the reservation is still live.
+    shards: Vec<Pass1PrimShard>,
+    /// Partition-count-adaptive [`RegionDepot`] block length in `u64` elements
+    /// (`4_096`, `2_048`, or `1_024`).
+    block_elems: usize,
+    /// Sum of `block.capacity()` (in `u64` elements) across all live blocks in
+    /// [`Self::shards`].
+    total_block_cap: usize,
+    /// Sum of `shard.full.capacity()` (in `Vec<u64>` slots) across [`Self::shards`].
+    total_full_spine_cap: usize,
+    /// Power-of-two partition mask (`shards.len() - 1`).
+    part_mask: usize,
+    /// Per-worker bounded top-`K` distinct scalar key floor.
+    floor: Pass1TopKFloor<T>,
+    /// `true` if this worker observed at least one SQL `NULL` scalar key.
+    has_null: bool,
+    /// Query memory-pool reservation governing [`Self::shards`] and [`Self::floor`].
+    reservation: FusedReservation,
+}
+
+impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
+    /// Creates an empty bare scatter state with `num_partitions` radix shards
+    /// and partition-count-adaptive [`oracle_region_depot`] block sizing,
+    /// pre-admitting the outer shard header vector against `pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` refuses the
+    /// outer shard vector allocation.
+    fn try_new(
+        num_partitions: usize,
+        retention_bound: usize,
+        order: SecondaryScalarOrder,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<Self> {
+        let p = num_partitions.max(1);
+        let block_elems = pass1_scatter_block_elems(p);
+        let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_scatter", pool);
+        let header_bytes = p.saturating_mul(size_of::<Pass1PrimShard>());
+        reservation.sync_exact(header_bytes)?;
+        let mut shards = Vec::with_capacity(p);
+        shards.resize_with(p, Pass1PrimShard::default);
+        Ok(Self {
+            shards,
+            block_elems,
+            total_block_cap: 0,
+            total_full_spine_cap: 0,
+            part_mask: p - 1,
+            floor: Pass1TopKFloor::new(retention_bound, order),
+            has_null: false,
+            reservation,
+        })
+    }
+
+    /// Returns exact shard header + block-list spine + block payload bytes
+    /// (excluding [`Self::floor`]).
+    #[inline]
+    fn shards_bytes(&self) -> usize {
+        self.shards
+            .capacity()
+            .saturating_mul(size_of::<Pass1PrimShard>())
+            .saturating_add(
+                self.total_full_spine_cap
+                    .saturating_mul(size_of::<Vec<u64>>()),
+            )
+            .saturating_add(self.total_block_cap.saturating_mul(size_of::<u64>()))
+    }
+
+    /// Returns fixed non-block-payload bytes owned by this scatter state
+    /// (outer shard headers, per-shard `full` block-list spines, and bounded
+    /// top-`K` floor).
+    #[inline]
+    fn base_bytes(&self) -> usize {
+        self.shards
+            .capacity()
+            .saturating_mul(size_of::<Pass1PrimShard>())
+            .saturating_add(
+                self.total_full_spine_cap
+                    .saturating_mul(size_of::<Vec<u64>>()),
+            )
+            .saturating_add(self.floor.allocated_bytes())
+    }
+
+    /// Returns exact live allocated bytes governed by [`Self::reservation`].
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        self.base_bytes()
+            .saturating_add(self.total_block_cap.saturating_mul(size_of::<u64>()))
+    }
+
+    /// Records one collapsed scalar run `(val, raw, is_dup)`, updating the
+    /// bounded top-`K` floor when `val` beats its cached threshold and
+    /// appending `raw` once (`is_dup == false`) or twice (`is_dup == true`)
+    /// into its radix partition via a single-branch inline fast path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if leasing a new block
+    /// or growing the floor exceeds the memory pool.
+    #[inline]
+    fn record_run(&mut self, val: T, raw: u64, is_dup: bool) -> DataFusionResult<()> {
+        if self.floor.should_consider_raw(raw) {
+            self.insert_floor(val)?;
+        }
+        let part = partition_for_raw_key(raw, self.part_mask);
+        let need = 1 + usize::from(is_dup);
+        let cur = &mut self.shards[part].cur;
+        if cur.len() + need <= cur.capacity() {
+            let pair = [raw, raw];
+            cur.extend_from_slice(&pair[..need]);
+            return Ok(());
+        }
+        self.rollover_and_record_run(part, raw, is_dup)
+    }
+
+    /// Pre-admits floor growth and inserts `val` into [`Self::floor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if growing [`Self::floor`]
+    /// exceeds the memory pool.
+    #[cold]
+    #[inline(never)]
+    fn insert_floor(&mut self, val: T) -> DataFusionResult<()> {
+        let base_bytes = self.shards_bytes();
+        self.floor
+            .try_insert(val, &mut self.reservation, base_bytes)
+    }
+
+    /// Cold rollover path when `shards[part].cur` lacks room for `1 + is_dup`
+    /// raw keys: fills any remaining single tail slot so every retired block is
+    /// completely full, leases a fresh [`Self::block_elems`] block from
+    /// [`oracle_region_depot`], and writes the remaining key(s).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if leasing a new block
+    /// or growing `shards[part].full` exceeds the memory pool.
+    #[cold]
+    #[inline(never)]
+    fn rollover_and_record_run(
+        &mut self,
+        part: usize,
+        raw: u64,
+        is_dup: bool,
+    ) -> DataFusionResult<()> {
+        let cur = &mut self.shards[part].cur;
+        if cur.len() < cur.capacity() {
+            cur.push(raw);
+            return self.alloc_block_and_push(part, raw);
+        }
+        self.alloc_block_and_push(part, raw)?;
+        if is_dup {
+            self.shards[part].cur.push(raw);
+        }
+        Ok(())
+    }
+
+    /// Pre-admits one [`Self::block_elems`]-element [`oracle_region_depot`]
+    /// block (plus any outer `full` block-list spine growth), retires the
+    /// filled `cur` block without copying its elements, leases a fresh block of
+    /// the same power-of-two class, pushes `raw`, and reconciles exact live
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
+    /// refuses the projected block or block-list spine growth.
+    #[cold]
+    #[inline(never)]
+    fn alloc_block_and_push(&mut self, part: usize, raw: u64) -> DataFusionResult<()> {
+        let block_elems = self.block_elems;
+        let block_bytes = RegionDepot::pooled_vec_capacity_bytes::<u64>(block_elems);
+        let cur_non_empty = !self.shards[part].cur.is_empty();
+        let old_full_cap = self.shards[part].full.capacity();
+        let need_full_grow = cur_non_empty && self.shards[part].full.len() == old_full_cap;
+        let new_full_cap = if need_full_grow {
+            if old_full_cap == 0 {
+                4
+            } else {
+                old_full_cap.saturating_mul(2)
+            }
+        } else {
+            old_full_cap
+        };
+        let full_growth_peak = if need_full_grow {
+            new_full_cap.saturating_mul(size_of::<Vec<u64>>())
+        } else {
+            0
+        };
+        let peak_bytes = self
+            .allocated_bytes()
+            .saturating_add(block_bytes)
+            .saturating_add(full_growth_peak);
+        self.reservation.sync(peak_bytes)?;
+
+        let shard = &mut self.shards[part];
+        if need_full_grow {
+            shard
+                .full
+                .reserve_exact(new_full_cap.saturating_sub(shard.full.len()));
+            let actual_full_cap = shard.full.capacity();
+            self.total_full_spine_cap = self
+                .total_full_spine_cap
+                .saturating_sub(old_full_cap)
+                .saturating_add(actual_full_cap);
+        }
+
+        let mut next_block = oracle_region_depot().take_vec::<u64>(block_elems);
+        let next_cap = next_block.capacity();
+        next_block.push(raw);
+
+        let prev = std::mem::replace(&mut shard.cur, next_block);
+        if prev.is_empty() {
+            let prev_cap = prev.capacity();
+            if prev_cap > 0 {
+                oracle_region_depot().put_vec(prev);
+            }
+            self.total_block_cap = self
+                .total_block_cap
+                .saturating_sub(prev_cap)
+                .saturating_add(next_cap);
+        } else {
+            shard.full.push(prev);
+            self.total_block_cap = self.total_block_cap.saturating_add(next_cap);
+        }
+
+        self.reservation.sync_exact(self.allocated_bytes())?;
+        Ok(())
+    }
+
+    /// Records that at least one `NULL` scalar key was observed.
+    #[inline]
+    fn record_null(&mut self) {
+        self.has_null = true;
+    }
+}
+
+/// One L2-sized radix partition's scattered raw 8-byte key chunks collected
+/// across all Pass-1 scan workers (plus any injected global floor keys).
+///
+/// Dropping returns any remaining depot-sized scatter blocks back to
+/// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`] call.
+#[derive(Default)]
+struct Pass1PrimBucket {
+    /// Non-empty raw 8-byte key vectors routed to this partition.
+    chunks: Vec<Vec<u64>>,
+    /// Total scattered key count across [`Self::chunks`].
+    total_len: usize,
+}
+
+impl Drop for Pass1PrimBucket {
+    /// Returns any remaining depot-sized scatter blocks in [`Self::chunks`]
+    /// back to [`oracle_region_depot`] via a single batched
+    /// [`RegionDepot::put_vecs`] call on drop (smaller non-depot floor chunks
+    /// are dropped normally outside the depot lock).
+    ///
+    /// Callers must ensure the governing scan and floor [`FusedReservation`]s
+    /// drop strictly **before** this bucket parks blocks in
+    /// [`oracle_region_depot`] (for example via [`Pass1MergeShared`]'s forward
+    /// struct-field drop order) so no buffer is parked in the depot while still
+    /// charged to an active reservation.
+    fn drop(&mut self) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        oracle_region_depot().put_vecs(std::mem::take(&mut self.chunks));
+    }
+}
+
+impl Pass1PrimBucket {
+    /// Appends a non-empty raw 8-byte key chunk to this partition bucket.
+    #[inline]
+    fn push_chunk(&mut self, chunk: Vec<u64>) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.total_len = self.total_len.saturating_add(chunk.len());
+        self.chunks.push(chunk);
+    }
+}
+
+/// Reusable inline open-addressed `u64` duplicate detector allocated ONCE per
+/// Pass-1 merge worker and reset across L2-sized radix partitions.
+///
+/// Uses `0` as the empty-slot sentinel and tracks `key == 0` out-of-band via
+/// `zero_state` (`0` = unseen, `1` = seen once, `2` = seen twice / emitted),
+/// while keeping a 1-bit-per-slot `dup_bits` bitmap so keys seen `>= 2` times
+/// are emitted into `admitted` strictly once and unique keys touch only the
+/// inline `keys` slice (1 cache line per probe).
+struct ReusableU64DupSet {
+    /// Inline open-addressed key slots (`0` = empty sentinel).
+    keys: Vec<u64>,
+    /// 1-bit-per-slot duplicate flag bitmap (touched only on duplicate hits).
+    dup_bits: Vec<u64>,
+    /// Active power-of-two probe window size for the current partition (`<= keys.len()`).
+    active_cap: usize,
+    /// Bitmask for indexing [`Self::keys`] (`active_cap - 1`).
+    mask: usize,
+    /// Out-of-band state for `key == 0` (`0` = unseen, `1` = seen once, `2` = emitted).
+    zero_state: u8,
+    /// Distinct non-null keys observed in the current partition.
+    distinct_count: usize,
+    /// Distinct keys seen `>= 2` times (emitted) in the current partition.
+    dup_count: usize,
+    /// `true` when at least one non-zero bit was set in [`Self::dup_bits`] for the current partition.
+    any_dup_in_table: bool,
+    /// `true` once at least one partition has populated [`Self::keys`].
+    dirty: bool,
+}
+
+impl ReusableU64DupSet {
+    /// Estimates exact heap bytes required for a reusable table of `cap` slots.
+    #[inline]
+    #[must_use]
+    fn estimate_bytes(cap: usize) -> usize {
+        let cap = cap.max(16).next_power_of_two();
+        cap.saturating_mul(size_of::<u64>())
+            .saturating_add(cap.div_ceil(64).saturating_mul(size_of::<u64>()))
+    }
+
+    /// Allocates a zero-initialized reusable table with `cap` slots (rounded
+    /// up to a power of two `>= 16`).
+    #[must_use]
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(16).next_power_of_two();
+        Self {
+            keys: vec![0_u64; cap],
+            dup_bits: vec![0_u64; cap.div_ceil(64)],
+            active_cap: cap,
+            mask: cap - 1,
+            zero_state: 0,
+            distinct_count: 0,
+            dup_count: 0,
+            any_dup_in_table: false,
+            dirty: false,
+        }
+    }
+
+    /// Returns exact live heap bytes allocated by this reusable table.
+    #[inline]
+    #[must_use]
+    fn allocated_bytes(&self) -> usize {
+        self.keys
+            .capacity()
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(self.dup_bits.capacity().saturating_mul(size_of::<u64>()))
+    }
+
+    /// Resets the table for a new partition of `part_len` scattered entries,
+    /// clearing only the active prefix touched by the previous partition and
+    /// sizing the active probe window to `next_power_of_two(2 * part_len)`.
+    fn reset_for_partition(&mut self, part_len: usize) {
+        if self.dirty {
+            self.keys[..self.active_cap].fill(0);
+            if self.any_dup_in_table {
+                self.dup_bits[..self.active_cap.div_ceil(64)].fill(0);
+            }
+        }
+        let next_cap = part_len
+            .saturating_mul(2)
+            .max(16)
+            .next_power_of_two()
+            .min(self.keys.len());
+        self.active_cap = next_cap;
+        self.mask = next_cap - 1;
+        self.zero_state = 0;
+        self.distinct_count = 0;
+        self.dup_count = 0;
+        self.any_dup_in_table = false;
+        self.dirty = true;
+    }
+
+    /// Probes and inserts `key` into the active partition window using
+    /// `hash_fn`. Returns `true` if and only if this is the 2nd observation of
+    /// `key` (transitioning from seen-once to duplicate).
+    #[inline]
+    fn insert_with_hash(&mut self, key: u64, hash_fn: &impl Fn(u64) -> u64) -> bool {
+        if key == 0 {
+            return match self.zero_state {
+                0 => {
+                    self.zero_state = 1;
+                    self.distinct_count += 1;
+                    false
+                }
+                1 => {
+                    self.zero_state = 2;
+                    self.dup_count += 1;
+                    true
+                }
+                _ => false,
+            };
+        }
+        let mask = self.mask;
+        let keys = &mut self.keys[..=mask];
+        let mask_u64 = u64::try_from(mask).unwrap_or(u64::MAX);
+        let mut slot = usize::try_from(hash_fn(key) & mask_u64).unwrap_or(0);
+        loop {
+            let cur = keys[slot];
+            if cur == 0 {
+                keys[slot] = key;
+                self.distinct_count += 1;
+                return false;
+            }
+            if cur == key {
+                let word_idx = slot >> 6;
+                let bit = 1_u64 << (slot & 63);
+                if (self.dup_bits[word_idx] & bit) == 0 {
+                    self.dup_bits[word_idx] |= bit;
+                    self.dup_count += 1;
+                    self.any_dup_in_table = true;
+                    return true;
+                }
+                return false;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Returns the exact count of singleton keys (seen once and not promoted)
+    /// eliminated in the current partition.
+    #[inline]
+    #[must_use]
+    fn eliminated_singletons(&self) -> u64 {
+        self.distinct_count.saturating_sub(self.dup_count) as u64
+    }
+}
+
+/// Output of one Pass-1 primitive merge worker across its assigned L2-sized
+/// radix partitions (already deduplicated keys seen `>= 2` times plus exact
+/// eliminated singleton count).
+struct Pass1MergeWorkerOut {
+    /// Deduplicated keys seen `>= 2` times across this merge worker's partitions.
+    admitted: Vec<u64>,
+    /// Exact count of eliminated singleton rows across this merge worker's partitions.
+    eliminated_rows: u64,
+    /// Memory-pool reservation governing [`Self::admitted`].
+    reservation: FusedReservation,
+}
+
+/// Cold growth helper for [`merge_pass1_u64_buckets`] that pre-admits the
+/// old + new overlap peak of `admitted` against `merge_res` before doubling
+/// its capacity and reconciling exact live bytes.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if growing `admitted`
+/// exceeds the query memory pool.
+#[cold]
+#[inline(never)]
+fn grow_pass1_admitted(
+    admitted: &mut Vec<u64>,
+    table_bytes: usize,
+    merge_res: &mut FusedReservation,
+) -> DataFusionResult<()> {
+    let old_cap = admitted.capacity();
+    let new_cap = if old_cap == 0 {
+        16
+    } else {
+        old_cap.saturating_mul(2)
+    };
+    let peak = table_bytes.saturating_add(
+        old_cap
+            .saturating_add(new_cap)
+            .saturating_mul(size_of::<u64>()),
+    );
+    merge_res.sync(peak)?;
+    admitted.reserve_exact(new_cap.saturating_sub(admitted.len()));
+    merge_res.sync_exact(
+        table_bytes.saturating_add(admitted.capacity().saturating_mul(size_of::<u64>())),
+    )
+}
+
+/// Streams one merge worker's assigned L2-sized radix partitions through a
+/// single pre-sized [`ReusableU64DupSet`], emitting only keys seen `>= 2`
+/// times into a compact `Vec<u64>` while polling `cancel` every 4,096 keys.
+///
+/// Callers retain ownership of `buckets` so they can release scan/floor
+/// [`FusedReservation`]s **before** returning consumed blocks to
+/// [`oracle_region_depot`] via [`RegionDepot::put_vecs`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on memory exhaustion or
+/// [`DataFusionError::Execution`] on cancellation.
+fn merge_pass1_u64_buckets(
+    buckets: &[Pass1PrimBucket],
+    pool: &Arc<dyn MemoryPool>,
+    hash_fn: impl Fn(u64) -> u64,
+    cancel: &CancellationToken,
+) -> DataFusionResult<Pass1MergeWorkerOut> {
+    let max_part_len = buckets.iter().map(|b| b.total_len).max().unwrap_or(0);
+    if max_part_len == 0 {
+        return Ok(Pass1MergeWorkerOut {
+            admitted: Vec::new(),
+            eliminated_rows: 0,
+            reservation: FusedReservation::new("FusedTwoPassTopK::pass1_merge", pool),
+        });
+    }
+
+    let table_cap = max_part_len
+        .checked_mul(2)
+        .and_then(|n| n.max(16).checked_next_power_of_two())
+        .ok_or_else(|| {
+            DataFusionError::ResourcesExhausted(
+                "Pass-1 reusable duplicate table capacity overflow".to_owned(),
+            )
+        })?;
+    let mut merge_res = FusedReservation::new("FusedTwoPassTopK::pass1_merge", pool);
+    merge_res.sync_exact(ReusableU64DupSet::estimate_bytes(table_cap))?;
+    let mut dup_set = ReusableU64DupSet::new(table_cap);
+    let table_bytes = dup_set.allocated_bytes();
+    merge_res.sync_exact(table_bytes)?;
+
+    let mut admitted: Vec<u64> = Vec::new();
+    let mut eliminated_rows = 0u64;
+    let mut keys_since_cancel_poll = 0usize;
+
+    for bucket in buckets {
+        check_cancelled(Some(cancel))?;
+        if bucket.total_len == 0 {
+            continue;
+        }
+        dup_set.reset_for_partition(bucket.total_len);
+        for chunk in &bucket.chunks {
+            for sub in chunk.chunks(CANCEL_POLL_MASK + 1) {
+                if keys_since_cancel_poll > CANCEL_POLL_MASK {
+                    check_cancelled(Some(cancel))?;
+                    keys_since_cancel_poll = 0;
+                }
+                for &key in sub {
+                    if dup_set.insert_with_hash(key, &hash_fn) {
+                        if admitted.len() == admitted.capacity() {
+                            grow_pass1_admitted(&mut admitted, table_bytes, &mut merge_res)?;
+                        }
+                        admitted.push(key);
+                    }
+                }
+                keys_since_cancel_poll = keys_since_cancel_poll.saturating_add(sub.len());
+            }
+        }
+        eliminated_rows = eliminated_rows.saturating_add(dup_set.eliminated_singletons());
+    }
+
+    drop(dup_set);
+    merge_res.sync_exact(admitted.capacity().saturating_mul(size_of::<u64>()))?;
+    Ok(Pass1MergeWorkerOut {
+        admitted,
+        eliminated_rows,
+        reservation: merge_res,
+    })
+}
+
+/// Combines disjoint Pass-1 primitive merge-worker outputs into the final
+/// [`FlatU64AdmitSet`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+fn combine_pass1_u64_merge_outputs(
+    outputs: Vec<Pass1MergeWorkerOut>,
+    admit_null: bool,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<FlatU64AdmitSet> {
+    if outputs.len() == 1 {
+        let o = outputs.into_iter().next().expect("checked len == 1");
+        return FlatU64AdmitSet::try_from_keys(
+            o.admitted,
+            admit_null,
+            o.eliminated_rows,
+            o.reservation,
+            cancel,
+        );
+    }
+
+    let mut total_admitted = 0usize;
+    let mut eliminated_rows = 0u64;
+    for o in &outputs {
+        total_admitted = total_admitted.saturating_add(o.admitted.len());
+        eliminated_rows = eliminated_rows.saturating_add(o.eliminated_rows);
+    }
+    let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool);
+    reservation.sync_exact(total_admitted.saturating_mul(size_of::<u64>()))?;
+    let mut raw_keys = Vec::with_capacity(total_admitted);
+    let mut copied = 0usize;
+    for o in &outputs {
+        for &k in &o.admitted {
+            if (copied & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            copied += 1;
+            raw_keys.push(k);
+        }
+    }
+    drop(outputs);
+    FlatU64AdmitSet::try_from_keys(raw_keys, admit_null, eliminated_rows, reservation, cancel)
+}
+
+/// Compact bare Pass-1 string/binary duplicate set backed by
+/// [`HashedStringKey`], [`StringArena`], and 1-bit [`DupBitset`].
+struct Pass1BytesBare {
+    table: FlatTagTable<u32>,
+    keys: Vec<HashedStringKey>,
+    dup_bits: DupBitset,
+    arena: StringArena,
+    /// Exact payload bytes already written into [`Self::arena`], used to avoid
+    /// phantom doubling when remaining capacity fits the next key.
+    arena_used_bytes: usize,
+    has_null: bool,
+    reservation: FusedReservation,
+}
+
+impl Pass1BytesBare {
+    /// Creates an empty bare Pass-1 bytes set governed by `pool`.
+    fn new(pool: &Arc<dyn MemoryPool>) -> Self {
+        Self {
+            table: FlatTagTable::new(),
+            keys: Vec::new(),
+            dup_bits: DupBitset::default(),
+            arena: StringArena::default(),
+            arena_used_bytes: 0,
+            has_null: false,
+            reservation: FusedReservation::new("FusedTwoPassTopK::pass1", pool),
+        }
+    }
+
+    /// Returns `true` when this shard holds no keys and no `NULL` observation.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && !self.has_null
+    }
+
+    /// Returns live allocated bytes held by this bare Pass-1 bytes set.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        self.table
+            .allocation_size()
+            .saturating_add(
+                self.keys
+                    .capacity()
+                    .saturating_mul(size_of::<HashedStringKey>()),
+            )
+            .saturating_add(self.dup_bits.allocated_bytes())
+            .saturating_add(self.arena.allocated_bytes())
+    }
+
+    /// Pre-admits projected growth (including coexisting old + new buffers
+    /// during table/vector/arena reallocation) before inserting a new key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
+    /// refuses the projected capacity growth.
+    fn reserve_for_insert(&mut self, extra_arena_bytes: usize) -> DataFusionResult<bool> {
+        let next_len = self.keys.len().saturating_add(1);
+        let vec_growing = next_len > self.keys.capacity();
+        let projected_cap = if vec_growing {
+            self.keys.capacity().saturating_mul(2).max(16)
+        } else {
+            self.keys.capacity()
+        };
+        let cur_table = self.table.allocation_size();
+        let table_growing = next_len > self.table.capacity();
+        let table_est = if table_growing {
+            cur_table.saturating_add(estimate_flat_tag_table_bytes(next_len))
+        } else {
+            cur_table
+        };
+        let keys_est = if vec_growing {
+            self.keys
+                .capacity()
+                .saturating_add(projected_cap)
+                .saturating_mul(size_of::<HashedStringKey>())
+        } else {
+            projected_cap.saturating_mul(size_of::<HashedStringKey>())
+        };
+        let cur_arena = self.arena.allocated_bytes();
+        let arena_projected =
+            cur_arena.saturating_add(self.arena.estimate_growth_for_lengths([extra_arena_bytes]));
+        let arena_growing = arena_projected > cur_arena;
+        let projected = table_est
+            .saturating_add(keys_est)
+            .saturating_add(DupBitset::estimate_bytes(projected_cap))
+            .saturating_add(arena_projected);
+        self.reservation.sync(projected)?;
+        Ok(table_growing || vec_growing || arena_growing)
+    }
+
+    /// Records one observation of borrowed `bytes` with precomputed hash `h`
+    /// and returns its dense slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if inserting a new
+    /// distinct key exceeds the memory pool.
+    fn record_bytes_with_hash(&mut self, bytes: &[u8], h: u64) -> DataFusionResult<usize> {
+        if let Some(&slot) = self.table.find(h, |&s| {
+            let k = self.keys[s as usize];
+            k.hash() == h && k.eq_raw_bytes(bytes, &self.arena)
+        }) {
+            let idx = slot as usize;
+            self.dup_bits.mark_dup(idx);
+            return Ok(idx);
+        }
+        let extra = if bytes.len() > INLINE_STR_MAX {
+            bytes.len()
+        } else {
+            0
+        };
+        let grew = self.reserve_for_insert(extra)?;
+        let k = HashedStringKey::from_bytes_with_hash(bytes, h, &mut self.arena);
+        self.arena_used_bytes = self.arena_used_bytes.saturating_add(extra);
+        let slot = self.keys.len();
+        let idx = u32::try_from(slot).expect("pass1 bytes keys fit in u32");
+        self.keys.push(k);
+        self.dup_bits.push_bit(slot, false);
+        let keys_ref = &self.keys;
+        self.table
+            .insert_unique(h, idx, |&s| keys_ref[s as usize].hash());
+        if grew {
+            self.reservation.sync_exact(self.allocated_bytes())?;
+        }
+        Ok(slot)
+    }
+
+    /// Marks `slot` as duplicate (used when run-collapsing consecutive equal
+    /// string slices).
+    #[inline]
+    fn mark_slot_dup(&mut self, slot: usize) {
+        self.dup_bits.mark_dup(slot);
+    }
+
+    /// Records that at least one `NULL` scalar key was observed.
+    #[inline]
+    fn record_null(&mut self) {
+        self.has_null = true;
+    }
+
+    /// Merges another worker's bare Pass-1 bytes shard into `self` reusing
+    /// cached hashes and polling `cancel` every 4,096 entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on memory exhaustion or
+    /// [`DataFusionError::Execution`] on cancellation.
+    fn merge_from(
+        &mut self,
+        other: Self,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
+        self.has_null |= other.has_null;
+        let mut inline_buf = [0u8; INLINE_STR_MAX];
+        for (src_slot, &k) in other.keys.iter().enumerate() {
+            if (src_slot & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            let bytes = k.as_bytes(&other.arena, &mut inline_buf);
+            let h = k.hash();
+            if let Some(&slot) = self.table.find(h, |&s| {
+                let existing = self.keys[s as usize];
+                existing.hash() == h && existing.eq_raw_bytes(bytes, &self.arena)
+            }) {
+                self.dup_bits.mark_dup(slot as usize);
+                continue;
+            }
+            let extra = if bytes.len() > INLINE_STR_MAX {
+                bytes.len()
+            } else {
+                0
+            };
+            let grew = self.reserve_for_insert(extra)?;
+            let new_k = HashedStringKey::from_bytes_with_hash(bytes, h, &mut self.arena);
+            self.arena_used_bytes = self.arena_used_bytes.saturating_add(extra);
+            let dst_slot = self.keys.len();
+            let idx = u32::try_from(dst_slot).expect("pass1 merged keys fit in u32");
+            self.keys.push(new_k);
+            self.dup_bits
+                .push_bit(dst_slot, other.dup_bits.is_dup(src_slot));
+            let keys_ref = &self.keys;
+            self.table
+                .insert_unique(h, idx, |&s| keys_ref[s as usize].hash());
+            if grew {
+                self.reservation.sync_exact(self.allocated_bytes())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Partitioned per-worker bare Pass-1 state specialized by [`ScalarKeyFamily`].
+/// Each worker routes keys into `num_partitions` disjoint hash shards so owner
+/// tasks can merge and select candidates concurrently without a serial global
+/// coordinator merge.
+enum Pass1WorkerState {
+    I64(Pass1PrimScatter<i64>),
+    U64(Pass1PrimScatter<u64>),
+    Bool {
+        /// `0` = unseen, `1` = seen once, `2` = seen at least twice.
+        false_state: u8,
+        /// `0` = unseen, `1` = seen once, `2` = seen at least twice.
+        true_state: u8,
+        has_null: bool,
+    },
+    Bytes {
+        shards: Vec<Pass1BytesBare>,
+        part_mask: usize,
+        hasher: LocalByteHasher,
+    },
+}
+
+impl Pass1WorkerState {
+    /// Creates an empty hash-partitioned per-worker bare Pass-1 state for
+    /// `family` with `num_partitions` disjoint shards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` refuses the
+    /// initial shard header vector allocation for primitive scatter states.
+    fn try_new(
+        family: ScalarKeyFamily,
+        num_partitions: usize,
+        retention_bound: usize,
+        secondary_order: SecondaryScalarOrder,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<Self> {
+        let p = num_partitions.max(1);
+        let part_mask = p - 1;
+        match family {
+            ScalarKeyFamily::I64 => Ok(Self::I64(Pass1PrimScatter::try_new(
+                p,
+                retention_bound,
+                secondary_order,
+                pool,
+            )?)),
+            ScalarKeyFamily::U64 => Ok(Self::U64(Pass1PrimScatter::try_new(
+                p,
+                retention_bound,
+                secondary_order,
+                pool,
+            )?)),
+            ScalarKeyFamily::Bool => Ok(Self::Bool {
+                false_state: 0,
+                true_state: 0,
+                has_null: false,
+            }),
+            ScalarKeyFamily::Bytes => Ok(Self::Bytes {
+                shards: (0..p).map(|_| Pass1BytesBare::new(pool)).collect(),
+                part_mask,
+                hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
+            }),
+        }
+    }
+}
+
+/// Pruned per-partition Pass-1 bytes owner output (all repeated keys plus at
+/// most `retention_bound` top singletons for one disjoint hash partition,
+/// emitted after dropping the full partition hash table).
+struct Pass1BytesOwnerOut {
+    repeated: Vec<HashedStringKey>,
+    singletons: Vec<HashedStringKey>,
+    arena: StringArena,
+    has_null: bool,
+    eliminated_rows: u64,
+    reservation: FusedReservation,
+}
+
+/// Merges one owner partition's byte-key Pass-1 shards, selects all repeated
+/// keys plus the top `retention_bound` singletons, and drops the full hash
+/// table immediately before returning.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+fn finalize_pass1_bytes_owner(
+    mut shards: Vec<Pass1BytesBare>,
+    spec: TwoPassAdmissionSpec,
+    cancel: &CancellationToken,
+) -> DataFusionResult<Pass1BytesOwnerOut> {
+    let best_idx = shards
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, s)| s.keys.len())
+        .map_or(0, |(idx, _)| idx);
+    let mut dst = shards.swap_remove(best_idx);
+    for src in shards {
+        if !src.is_empty() {
+            dst.merge_from(src, Some(cancel))?;
+        }
+    }
+
+    let retention_bound = spec.limit().saturating_add(spec.offset());
+    let order = spec.secondary_order();
+    let mut repeated_count = 0usize;
+    let mut singleton_count = 0usize;
+    for idx in 0..dst.keys.len() {
+        if (idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(Some(cancel))?;
+        }
+        if dst.dup_bits.is_dup(idx) {
+            repeated_count += 1;
+        } else {
+            singleton_count += 1;
+        }
+    }
+    let heap_cap = retention_bound.min(singleton_count);
+    let base_bytes = dst.allocated_bytes();
+    let sel_bytes = heap_cap.saturating_mul(size_of::<usize>()).saturating_add(
+        repeated_count
+            .saturating_add(heap_cap)
+            .saturating_mul(size_of::<HashedStringKey>()),
+    );
+    dst.reservation
+        .sync_exact(base_bytes.saturating_add(sel_bytes))?;
+
+    let mut repeated = Vec::with_capacity(repeated_count);
+    let mut top_singleton_heap: Vec<usize> = Vec::with_capacity(heap_cap);
+    let cmp_idx = |&a: &usize, &b: &usize| -> Ordering {
+        let mut buf_a = [0u8; INLINE_STR_MAX];
+        let mut buf_b = [0u8; INLINE_STR_MAX];
+        let ba = dst.keys[a].as_bytes(&dst.arena, &mut buf_a);
+        let bb = dst.keys[b].as_bytes(&dst.arena, &mut buf_b);
+        match order {
+            SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => ba.cmp(bb),
+            SecondaryScalarOrder::Desc { .. } => bb.cmp(ba),
+        }
+    };
+    for (idx, &k) in dst.keys.iter().enumerate() {
+        if (idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(Some(cancel))?;
+        }
+        if dst.dup_bits.is_dup(idx) {
+            repeated.push(k);
+        } else if heap_cap > 0 {
+            bounded_max_heap_push(&mut top_singleton_heap, heap_cap, idx, &cmp_idx);
+        }
+    }
+    let mut singletons = Vec::with_capacity(top_singleton_heap.len());
+    for (i, idx) in top_singleton_heap.into_iter().enumerate() {
+        if (i & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(Some(cancel))?;
+        }
+        singletons.push(dst.keys[idx]);
+    }
+    let eliminated_rows = (singleton_count - singletons.len()) as u64;
+    let has_null = dst.has_null;
+    let arena = dst.arena;
+    let mut reservation = dst.reservation;
+    drop(dst.table);
+    drop(dst.keys);
+    drop(dst.dup_bits);
+    let live_bytes = repeated
+        .capacity()
+        .saturating_add(singletons.capacity())
+        .saturating_mul(size_of::<HashedStringKey>())
+        .saturating_add(arena.allocated_bytes());
+    reservation.sync_exact(live_bytes)?;
+    Ok(Pass1BytesOwnerOut {
+        repeated,
+        singletons,
+        arena,
+        has_null,
+        eliminated_rows,
+        reservation,
+    })
+}
+
+/// Combines pruned per-partition byte-key Pass-1 owner outputs into the final
+/// [`FlatBytesAdmitSet`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or memory exhaustion.
+fn combine_pass1_bytes_owners(
+    owners: Vec<Pass1BytesOwnerOut>,
+    spec: &TwoPassAdmissionSpec,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<FlatBytesAdmitSet> {
+    if owners.len() == 1 {
+        let mut o = owners.into_iter().next().expect("checked len == 1");
+        let total = o.repeated.len().saturating_add(o.singletons.len());
+        let existing_bytes = o
+            .repeated
+            .capacity()
+            .saturating_add(o.singletons.capacity())
+            .saturating_mul(size_of::<HashedStringKey>())
+            .saturating_add(o.arena.allocated_bytes());
+        let combined_vec_bytes = total.saturating_mul(size_of::<HashedStringKey>());
+        // Pre-admit combined key vector while `o.repeated` + `o.singletons` coexist.
+        o.reservation
+            .sync_exact(existing_bytes.saturating_add(combined_vec_bytes))?;
+        let mut keys = Vec::with_capacity(total);
+        let mut copied = 0usize;
+        for k in o.repeated {
+            if (copied & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            copied += 1;
+            keys.push(k);
+        }
+        for k in o.singletons {
+            if (copied & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            copied += 1;
+            keys.push(k);
+        }
+        o.reservation.sync_exact(
+            keys.capacity()
+                .saturating_mul(size_of::<HashedStringKey>())
+                .saturating_add(o.arena.allocated_bytes()),
+        )?;
+        return FlatBytesAdmitSet::try_from_owned_keys(
+            keys,
+            o.arena,
+            o.has_null,
+            o.eliminated_rows,
+            o.reservation,
+            cancel,
+        );
+    }
+
+    let retention_bound = spec.limit().saturating_add(spec.offset());
+    let order = spec.secondary_order();
+    let mut admit_null = false;
+    let mut eliminated_rows = 0u64;
+    let mut total_repeated = 0usize;
+    let mut total_singletons = 0usize;
+    for o in &owners {
+        admit_null |= o.has_null;
+        eliminated_rows = eliminated_rows.saturating_add(o.eliminated_rows);
+        total_repeated = total_repeated.saturating_add(o.repeated.len());
+        total_singletons = total_singletons.saturating_add(o.singletons.len());
+    }
+    let keep_singletons = retention_bound.min(total_singletons);
+
+    // Pre-admit bounded top-K singleton heap BEFORE allocating, then scan all
+    // owners' singletons while polling `cancel` every 4,096 items.
+    let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool);
+    let heap_bytes = keep_singletons.saturating_mul(size_of::<(usize, usize)>());
+    reservation.sync_exact(heap_bytes)?;
+    let mut top_singletons: Vec<(usize, usize)> = Vec::with_capacity(keep_singletons);
+    if keep_singletons > 0 {
+        let cmp_ref = |&(oa, sa): &(usize, usize), &(ob, sb): &(usize, usize)| -> Ordering {
+            let mut buf_a = [0u8; INLINE_STR_MAX];
+            let mut buf_b = [0u8; INLINE_STR_MAX];
+            let ba = owners[oa].singletons[sa].as_bytes(&owners[oa].arena, &mut buf_a);
+            let bb = owners[ob].singletons[sb].as_bytes(&owners[ob].arena, &mut buf_b);
+            match order {
+                SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => ba.cmp(bb),
+                SecondaryScalarOrder::Desc { .. } => bb.cmp(ba),
+            }
+        };
+        let mut scan_idx = 0usize;
+        for (o_idx, o) in owners.iter().enumerate() {
+            for s_idx in 0..o.singletons.len() {
+                if (scan_idx & CANCEL_POLL_MASK) == 0 {
+                    check_cancelled(cancel)?;
+                }
+                scan_idx += 1;
+                bounded_max_heap_push(
+                    &mut top_singletons,
+                    keep_singletons,
+                    (o_idx, s_idx),
+                    &cmp_ref,
+                );
+            }
+        }
+    }
+    eliminated_rows = eliminated_rows.saturating_add((total_singletons - keep_singletons) as u64);
+
+    // Compute slab-accurate arena bytes needed for combined admitted keys,
+    // polling `cancel` every 4,096 keys.
+    let mut regular_payload_bytes = 0usize;
+    let mut regular_count = 0usize;
+    let mut max_regular_len = 0usize;
+    let mut oversized_bytes = 0usize;
+    let mut oversized_count = 0usize;
+    let mut inline_buf = [0u8; INLINE_STR_MAX];
+    let mut size_idx = 0usize;
+    for o in &owners {
+        for &k in &o.repeated {
+            if (size_idx & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            size_idx += 1;
+            let len = k.as_bytes(&o.arena, &mut inline_buf).len();
+            if len > INLINE_STR_MAX {
+                if len > STRING_ARENA_SLAB_BYTES {
+                    oversized_bytes = oversized_bytes.saturating_add(len);
+                    oversized_count = oversized_count.saturating_add(1);
+                } else {
+                    regular_payload_bytes = regular_payload_bytes.saturating_add(len);
+                    regular_count = regular_count.saturating_add(1);
+                    max_regular_len = max_regular_len.max(len);
+                }
+            }
+        }
+    }
+    for &(o_idx, s_idx) in &top_singletons {
+        if (size_idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        size_idx += 1;
+        let k = owners[o_idx].singletons[s_idx];
+        let len = k.as_bytes(&owners[o_idx].arena, &mut inline_buf).len();
+        if len > INLINE_STR_MAX {
+            if len > STRING_ARENA_SLAB_BYTES {
+                oversized_bytes = oversized_bytes.saturating_add(len);
+                oversized_count = oversized_count.saturating_add(1);
+            } else {
+                regular_payload_bytes = regular_payload_bytes.saturating_add(len);
+                regular_count = regular_count.saturating_add(1);
+                max_regular_len = max_regular_len.max(len);
+            }
+        }
+    }
+
+    let arena_needed = regular_payload_bytes.saturating_add(oversized_bytes);
+    let arena_est = StringArena::estimate_fresh_slab_bytes(
+        regular_payload_bytes,
+        regular_count,
+        max_regular_len,
+        oversized_bytes,
+        oversized_count,
+    );
+    let total_admitted = total_repeated.saturating_add(keep_singletons);
+    let combined_est_bytes = total_admitted
+        .saturating_mul(size_of::<HashedStringKey>())
+        .saturating_add(arena_est);
+    reservation.sync_exact(heap_bytes.saturating_add(combined_est_bytes))?;
+    let mut combined_arena = StringArena::with_capacity(arena_needed);
+    let mut combined_keys = Vec::with_capacity(total_admitted);
+    let mut seen_idx = 0usize;
+    for o in &owners {
+        for &k in &o.repeated {
+            if (seen_idx & CANCEL_POLL_MASK) == 0 {
+                check_cancelled(cancel)?;
+            }
+            seen_idx += 1;
+            let b = k.as_bytes(&o.arena, &mut inline_buf);
+            combined_keys.push(HashedStringKey::from_bytes_with_hash(
+                b,
+                k.hash(),
+                &mut combined_arena,
+            ));
+        }
+    }
+    for &(o_idx, s_idx) in &top_singletons {
+        if (seen_idx & CANCEL_POLL_MASK) == 0 {
+            check_cancelled(cancel)?;
+        }
+        seen_idx += 1;
+        let k = owners[o_idx].singletons[s_idx];
+        let b = k.as_bytes(&owners[o_idx].arena, &mut inline_buf);
+        combined_keys.push(HashedStringKey::from_bytes_with_hash(
+            b,
+            k.hash(),
+            &mut combined_arena,
+        ));
+    }
+    drop(top_singletons);
+    drop(owners);
+    let actual_combined_bytes = combined_keys
+        .capacity()
+        .saturating_mul(size_of::<HashedStringKey>())
+        .saturating_add(combined_arena.allocated_bytes());
+    reservation.sync_exact(actual_combined_bytes)?;
+
+    FlatBytesAdmitSet::try_from_owned_keys(
+        combined_keys,
+        combined_arena,
+        admit_null,
+        eliminated_rows,
+        reservation,
+        cancel,
+    )
+}
+
+/// Maintains a bounded binary max-heap of at most `cap` elements under `cmp`
+/// (retaining the `cap` smallest elements according to `cmp` so the worst kept
+/// element sits at index `0`).
+fn bounded_max_heap_push<T>(
+    heap: &mut Vec<T>,
+    cap: usize,
+    item: T,
+    cmp: &impl Fn(&T, &T) -> Ordering,
+) {
+    if cap == 0 {
+        return;
+    }
+    if heap.len() < cap {
+        let mut idx = heap.len();
+        heap.push(item);
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if cmp(&heap[idx], &heap[parent]) == Ordering::Greater {
+                heap.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+        return;
+    }
+    if cmp(&item, &heap[0]) != Ordering::Less {
+        return;
+    }
+    heap[0] = item;
+    let len = heap.len();
+    let mut idx = 0usize;
+    loop {
+        let left = idx * 2 + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let largest = if right < len && cmp(&heap[right], &heap[left]) == Ordering::Greater {
+            right
+        } else {
+            left
+        };
+        if cmp(&heap[largest], &heap[idx]) == Ordering::Greater {
+            heap.swap(idx, largest);
+            idx = largest;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Reusable per-worker primitive tile scratch for Pass 1 and Pass 2.
+#[derive(Default)]
+struct ScalarTileScratch {
+    i8: Option<Box<PrimitiveTileScratch<i8>>>,
+    i16: Option<Box<PrimitiveTileScratch<i16>>>,
+    i32: Option<Box<PrimitiveTileScratch<i32>>>,
+    i64: Option<Box<PrimitiveTileScratch<i64>>>,
+    u8: Option<Box<PrimitiveTileScratch<u8>>>,
+    u16: Option<Box<PrimitiveTileScratch<u16>>>,
+    u32: Option<Box<PrimitiveTileScratch<u32>>>,
+    u64: Option<Box<PrimitiveTileScratch<u64>>>,
+}
+
+impl ScalarTileScratch {
+    /// Returns the exact total heap bytes retained across all boxed
+    /// [`PrimitiveTileScratch`] instances currently allocated in this scratch.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        if self.i8.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<i8>>());
+        }
+        if self.i16.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<i16>>());
+        }
+        if self.i32.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<i32>>());
+        }
+        if self.i64.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<i64>>());
+        }
+        if self.u8.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<u8>>());
+        }
+        if self.u16.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<u16>>());
+        }
+        if self.u32.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<u32>>());
+        }
+        if self.u64.is_some() {
+            total = total.saturating_add(size_of::<PrimitiveTileScratch<u64>>());
+        }
+        total
+    }
+
+    /// Pre-admits `size_of::<PrimitiveTileScratch<T>>()` on `res` before
+    /// boxing a new scratch slot when `slot` is `None`, never shrinking `res`
+    /// below any other live allocations (such as `admitted_rows`) sharing `res`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit
+    /// the new scratch allocation.
+    fn get_or_alloc<'a, T: FastLanesChunkUnpack + Default>(
+        slot: &'a mut Option<Box<PrimitiveTileScratch<T>>>,
+        cur_total: usize,
+        res: &mut FusedReservation,
+    ) -> DataFusionResult<&'a mut PrimitiveTileScratch<T>> {
+        if slot.is_none() {
+            let next_scratch = cur_total.saturating_add(size_of::<PrimitiveTileScratch<T>>());
+            let prev_covered = cur_total.max(size_of::<PrimitiveTileScratch<i64>>());
+            let delta = next_scratch.saturating_sub(prev_covered);
+            let target = res.reserved().saturating_add(delta).max(next_scratch);
+            if target > res.reserved() {
+                res.sync(target)?;
+            }
+            *slot = Some(Box::default());
+        }
+        Ok(slot.as_deref_mut().expect("just initialized"))
+    }
+}
+
+/// Grows `res` by `extra` bytes to pre-admit temporary decode buffers without
+/// shrinking any live buffers sharing `res`, returning the previous reserved
+/// byte count for reconciliation once temporary buffers drop.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit
+/// `extra` bytes.
+#[inline]
+fn reserve_temp_decode(res: &mut FusedReservation, extra: usize) -> DataFusionResult<usize> {
+    let prev = res.reserved();
+    if extra > 0 {
+        res.sync(prev.saturating_add(extra))?;
+    }
+    Ok(prev)
+}
+
+/// Reconciles `res` after temporary decode buffers drop while preserving
+/// `prev_reserved` and any newly allocated [`ScalarTileScratch`] growth.
+#[inline]
+fn release_temp_decode(
+    res: &mut FusedReservation,
+    prev_reserved: usize,
+    scratch_before: usize,
+    scratch_after: usize,
+) {
+    let scratch_delta = scratch_after.saturating_sub(scratch_before);
+    let target = prev_reserved.saturating_add(scratch_delta);
+    if res.reserved() > target {
+        let _ = res.sync_exact(target);
+    }
+}

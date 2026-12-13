@@ -19,21 +19,16 @@
 //! Emits [`super::unordered_limit::UNORDERED_LIMIT_LOCKED_GROUPS_METRIC`] ONLY
 //! when [`super::work_diagnostics_enabled`] is `true`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use arrow::array::{
-    Array, ArrayRef, BinaryBuilder, BinaryViewBuilder, BooleanArray, BooleanBuilder, Date32Array,
-    Date32Builder, Date64Array, Date64Builder, Int8Array, Int8Builder, Int16Array, Int16Builder,
-    Int32Array, Int32Builder, Int64Array, Int64Builder, LargeBinaryBuilder, LargeStringBuilder,
-    RecordBatch, StringBuilder, StringViewBuilder, TimestampMicrosecondArray,
-    TimestampMicrosecondBuilder, TimestampMillisecondArray, TimestampMillisecondBuilder,
-    TimestampNanosecondArray, TimestampNanosecondBuilder, TimestampSecondArray,
-    TimestampSecondBuilder, UInt8Array, UInt8Builder, UInt16Array, UInt16Builder, UInt32Array,
-    UInt32Builder, UInt64Array, UInt64Builder,
+    Array, BooleanArray, Date32Array, Date64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    RecordBatch, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -50,7 +45,7 @@ use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter_pushdown::PushedDown;
 use datafusion::physical_plan::metrics::{
-    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricsSet,
 };
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -59,7 +54,6 @@ use datafusion::physical_plan::{
 use datafusion::scalar::ScalarValue;
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::chunked::ChunkedArrayExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
@@ -72,21 +66,14 @@ use vortex::encodings::fastlanes::{
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use super::distinct_exec::scan_batch_to_record_batch;
-use super::memory::{
-    CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
-};
+use super::memory::{FusedReservation, RetainedBatchStream};
 use super::top_k_scan::{
     SharedProbeDictCache, SpanProbeDictResolver, check_cancelled, prepared_primitive_aux_bytes,
-    view_builder_ool_block_bytes,
 };
 use super::two_pass_exec::{CompositeKeyVal, TwoPassOutputCol, extract_composite_key_val};
-use super::unordered_limit::record_unordered_limit_locked_groups;
-use super::work_diagnostics_enabled;
-use crate::oracle::profile::{
-    BYTES_READ_METRIC, FILES_OPENED_METRIC, GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC,
-    SEGMENTS_SCANNED_METRIC,
-};
+use crate::oracle::vortex_engine::dict_eval::cache::hash_map_backing_bytes;
 use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
+use crate::oracle::vortex_engine::unordered_limit::scan::VortexBatchStream;
 use crate::oracle::vortex_engine::vector::{
     DecodedSegment, VortexColumn, peel_scan_batch, read_arrow_bytes,
 };
@@ -95,29 +82,24 @@ use crate::oracle::vortex_engine::vector::{
     unwrap_shared,
 };
 
-/// Type alias for a boxed stream of [`VortexScanBatch`] items.
-type VortexBatchStream = BoxStream<'static, DataFusionResult<VortexScanBatch>>;
+mod execution;
+#[cfg(test)]
+mod tests;
+
+use execution::execute_unordered_limit;
 
 /// Return payload of one parallel-escape grouping worker.
 type EscapeWorkerResult =
     DataFusionResult<(HashMap<Vec<CompositeKeyVal>, i64>, usize, FusedReservation)>;
 
 /// Maximum distinct primary fixed-key values checked via flat L1 linear scan
-/// before switching to a hash set for O(1) lookup.
+/// before switching to the existing group index for O(1) lookup.
 const LINEAR_PRIMARY_FILTER_MAX: usize = 32;
 
 /// Maximum distinct non-null locked primary keys pushed into Phase B's
 /// [`VortexSource`] `IN (...)` predicate so Bloom filters and `Zoned` bounds
 /// skip non-matching granules before decoding.
 const PHASE_B_PUSHDOWN_MAX_KEYS: usize = 1024;
-
-/// Maximum number of pilot morsels scanned serially in Phase A before escaping
-/// to parallel grouping when fewer than `LIMIT K` distinct groups are found.
-const PILOT_MAX_MORSELS: usize = 1;
-
-/// Maximum number of rows scanned serially in Phase A before escaping to
-/// parallel grouping when fewer than `LIMIT K` distinct groups are found.
-const PILOT_MAX_ROWS: usize = 65_536;
 
 /// Row interval between cooperative cancellation checks inside CPU loops.
 const CANCEL_POLL_ROW_MASK: usize = 0x3ff;
@@ -310,6 +292,8 @@ impl ExecutionPlan for FusedUnorderedLimitExec {
 #[cfg(test)]
 #[derive(Default)]
 struct PhaseBStats {
+    /// Optional first-batch rendezvous for fixtures that require concurrent workers.
+    overlap: std::sync::OnceLock<Arc<tests::BatchOverlap>>,
     /// Number of `<= 1,024`-row tiles scanned via [`PreparedPrimitive`].
     prepared_tiles: AtomicUsize,
     /// Number of rows rejected on the primary fixed key before touching secondary columns.
@@ -324,7 +308,7 @@ struct PhaseBStats {
     peak_concurrent_workers: AtomicUsize,
     /// Number of morsels popped serially during Phase A pilot discovery.
     pilot_morsels_scanned: AtomicUsize,
-    /// `1` if Phase A escaped to parallel grouping after hitting its pilot budget.
+    /// `1` if Phase A escaped to parallel grouping when discovery stalled.
     pilot_escaped: AtomicUsize,
     /// `1` if Phase B pushed a locked primary-key `IN (...)` / `IS NULL` predicate
     /// down into `VortexSource`.
@@ -343,12 +327,16 @@ struct ActiveWorkerGuard<'a> {
 #[cfg(test)]
 impl<'a> ActiveWorkerGuard<'a> {
     /// Enters an active worker region and updates `peak_concurrent_workers`.
-    fn enter(stats: &'a PhaseBStats) -> Self {
+    async fn enter(stats: &'a PhaseBStats) -> Self {
         let active = stats.in_flight_workers.fetch_add(1, AtomicOrdering::SeqCst) + 1;
         stats
             .peak_concurrent_workers
             .fetch_max(active, AtomicOrdering::SeqCst);
-        Self { stats }
+        let guard = Self { stats };
+        if let Some(overlap) = stats.overlap.get() {
+            overlap.wait().await;
+        }
+        guard
     }
 }
 
@@ -373,8 +361,6 @@ enum PrimaryFixedFilter {
         dt: DataType,
         /// Distinct non-null locked values (tiny L1 slice when `<= 32`).
         values: Vec<i64>,
-        /// Optional hash set when `values.len() > LINEAR_PRIMARY_FILTER_MAX`.
-        hash_set: Option<HashSet<i64>>,
         /// Maps each locked `i64` value to the locked group indices sharing it.
         groups_by_val: HashMap<i64, Vec<usize>>,
         /// Locked group indices whose primary column is `NULL`.
@@ -388,8 +374,6 @@ enum PrimaryFixedFilter {
         dt: DataType,
         /// Distinct non-null locked values (tiny L1 slice when `<= 32`).
         values: Vec<u64>,
-        /// Optional hash set when `values.len() > LINEAR_PRIMARY_FILTER_MAX`.
-        hash_set: Option<HashSet<u64>>,
         /// Maps each locked `u64` value to the locked group indices sharing it.
         groups_by_val: HashMap<u64, Vec<usize>>,
         /// Locked group indices whose primary column is `NULL`.
@@ -429,11 +413,16 @@ impl PrimaryFixedFilter {
     fn contains_i64(&self, v: i64) -> bool {
         match self {
             Self::Signed {
-                values, hash_set, ..
-            } => match hash_set {
-                Some(hs) => hs.contains(&v),
-                None => values.contains(&v),
-            },
+                values,
+                groups_by_val,
+                ..
+            } => {
+                if values.len() <= LINEAR_PRIMARY_FILTER_MAX {
+                    values.contains(&v)
+                } else {
+                    groups_by_val.contains_key(&v)
+                }
+            }
             Self::Unsigned { .. } => false,
         }
     }
@@ -443,11 +432,16 @@ impl PrimaryFixedFilter {
     fn contains_u64(&self, v: u64) -> bool {
         match self {
             Self::Unsigned {
-                values, hash_set, ..
-            } => match hash_set {
-                Some(hs) => hs.contains(&v),
-                None => values.contains(&v),
-            },
+                values,
+                groups_by_val,
+                ..
+            } => {
+                if values.len() <= LINEAR_PRIMARY_FILTER_MAX {
+                    values.contains(&v)
+                } else {
+                    groups_by_val.contains_key(&v)
+                }
+            }
             Self::Signed { .. } => false,
         }
     }
@@ -491,6 +485,24 @@ struct LockedGroupMatcher {
 }
 
 impl LockedGroupMatcher {
+    /// Bounds cloned column descriptors, both secondary vectors and the
+    /// primary index. Each group index belongs to exactly one list, including
+    /// the null list. Four words per index cover either a singleton's minimum
+    /// allocation or both generations during geometric list growth.
+    fn backing_bytes(cols: &[(usize, DataType)], groups: usize) -> usize {
+        let descriptors = cols.len().saturating_mul(size_of::<(usize, DataType)>());
+        let primary = select_primary_fixed_col(cols).is_some();
+        let secondary = cols.len() - usize::from(primary);
+        let mut bytes =
+            descriptors.saturating_add(secondary.saturating_mul(2 * size_of::<usize>()));
+        if primary {
+            bytes = bytes
+                .saturating_add(hash_map_backing_bytes::<u64, Vec<usize>>(groups))
+                .saturating_add(groups.saturating_mul(size_of::<u64>() + 4 * size_of::<usize>()));
+        }
+        bytes
+    }
+
     /// Builds a [`LockedGroupMatcher`] from `group_scan_cols` and the pilot's
     /// `locked_keys`.
     fn new(
@@ -502,8 +514,9 @@ impl LockedGroupMatcher {
             let (scan_col, ref dt) = group_scan_cols[pos];
             build_primary_fixed_filter(pos, scan_col, dt, &locked_keys)
         });
-        let mut secondary_positions = Vec::new();
-        let mut secondary_scan_cols = Vec::new();
+        let secondary = group_scan_cols.len() - usize::from(primary_pos.is_some());
+        let mut secondary_positions = Vec::with_capacity(secondary);
+        let mut secondary_scan_cols = Vec::with_capacity(secondary);
         for (pos, &(scan_col, _)) in group_scan_cols.iter().enumerate() {
             if primary_pos != Some(pos) {
                 secondary_positions.push(pos);
@@ -557,7 +570,8 @@ fn build_primary_fixed_filter(
     match dt {
         DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
             let mut values: Vec<u64> = Vec::with_capacity(locked_keys.len());
-            let mut groups_by_val: HashMap<u64, Vec<usize>> = HashMap::new();
+            let mut groups_by_val: HashMap<u64, Vec<usize>> =
+                HashMap::with_capacity(locked_keys.len());
             let mut null_groups: Vec<usize> = Vec::new();
             for (g, key) in locked_keys.iter().enumerate() {
                 match key[col_pos] {
@@ -572,20 +586,18 @@ fn build_primary_fixed_filter(
                     _ => {}
                 }
             }
-            let hash_set = (values.len() > LINEAR_PRIMARY_FILTER_MAX)
-                .then(|| values.iter().copied().collect());
             PrimaryFixedFilter::Unsigned {
                 scan_col,
                 dt: dt.clone(),
                 values,
-                hash_set,
                 groups_by_val,
                 null_groups,
             }
         }
         _ => {
             let mut values: Vec<i64> = Vec::with_capacity(locked_keys.len());
-            let mut groups_by_val: HashMap<i64, Vec<usize>> = HashMap::new();
+            let mut groups_by_val: HashMap<i64, Vec<usize>> =
+                HashMap::with_capacity(locked_keys.len());
             let mut null_groups: Vec<usize> = Vec::new();
             for (g, key) in locked_keys.iter().enumerate() {
                 match key[col_pos] {
@@ -600,13 +612,10 @@ fn build_primary_fixed_filter(
                     _ => {}
                 }
             }
-            let hash_set = (values.len() > LINEAR_PRIMARY_FILTER_MAX)
-                .then(|| values.iter().copied().collect());
             PrimaryFixedFilter::Signed {
                 scan_col,
                 dt: dt.clone(),
                 values,
-                hash_set,
                 groups_by_val,
                 null_groups,
             }
@@ -734,290 +743,6 @@ macro_rules! impl_primary_filter_unsigned {
 
 impl_primary_filter_signed!(i8, i16, i32, i64);
 impl_primary_filter_unsigned!(u8, u16, u32, u64);
-
-/// Computes exact total UTF-8/binary payload byte length for group column `pos`.
-fn exact_group_varlen_bytes(rows: &[(Vec<CompositeKeyVal>, i64)], pos: usize) -> usize {
-    rows.iter()
-        .map(|(k, _)| match &k[pos] {
-            CompositeKeyVal::Str(s) => s.len(),
-            CompositeKeyVal::Bytes(b) => b.len(),
-            _ => 0,
-        })
-        .sum()
-}
-
-/// Computes exact out-of-line payload bytes (`len > 12`) for `Utf8View` /
-/// `BinaryView` group column `pos`.
-fn exact_group_view_out_of_line_bytes(rows: &[(Vec<CompositeKeyVal>, i64)], pos: usize) -> usize {
-    rows.iter()
-        .map(|(k, _)| match &k[pos] {
-            CompositeKeyVal::Str(s) if s.len() > 12 => s.len(),
-            CompositeKeyVal::Bytes(b) if b.len() > 12 => b.len(),
-            _ => 0,
-        })
-        .sum()
-}
-
-/// Estimates exact per-column Arrow output builder bytes for `rows` before
-/// constructing output arrays (including repeated projected group columns,
-/// offsets, validity bitmaps, and view buffers).
-fn estimate_unordered_limit_output_bytes(
-    rows: &[(Vec<CompositeKeyVal>, i64)],
-    output_col_map: &[TwoPassOutputCol],
-    output_schema: &SchemaRef,
-) -> usize {
-    let n = rows.len();
-    let validity_bytes = n.div_ceil(8);
-    let mut total = 0usize;
-    for (out_idx, mapping) in output_col_map.iter().enumerate() {
-        let col_bytes = match mapping {
-            TwoPassOutputCol::CountStar => n.saturating_mul(size_of::<i64>()),
-            TwoPassOutputCol::Rider(_) => 0,
-            TwoPassOutputCol::GroupCol(pos) => {
-                let dt = output_schema.field(out_idx).data_type();
-                match dt {
-                    DataType::Utf8 | DataType::Binary => {
-                        let data_bytes = exact_group_varlen_bytes(rows, *pos);
-                        let offsets = n.saturating_add(1).saturating_mul(size_of::<i32>());
-                        data_bytes
-                            .saturating_add(offsets)
-                            .saturating_add(validity_bytes)
-                    }
-                    DataType::LargeUtf8 | DataType::LargeBinary => {
-                        let data_bytes = exact_group_varlen_bytes(rows, *pos);
-                        let offsets = n.saturating_add(1).saturating_mul(size_of::<i64>());
-                        data_bytes
-                            .saturating_add(offsets)
-                            .saturating_add(validity_bytes)
-                    }
-                    DataType::Utf8View | DataType::BinaryView => {
-                        let ool = exact_group_view_out_of_line_bytes(rows, *pos);
-                        let ool_block = view_builder_ool_block_bytes(ool);
-                        n.saturating_mul(16)
-                            .saturating_add(ool_block)
-                            .saturating_add(validity_bytes)
-                    }
-                    DataType::Boolean => validity_bytes.saturating_mul(2),
-                    other => {
-                        let width = other.primitive_width().unwrap_or(8);
-                        n.saturating_mul(width).saturating_add(validity_bytes)
-                    }
-                }
-            }
-        };
-        total = total.saturating_add(col_bytes);
-    }
-    total
-}
-
-/// Emits one output group-key column using exact pre-admitted builder
-/// capacities matching [`estimate_unordered_limit_output_bytes`].
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`] on mismatched key variant or unsupported type.
-fn emit_unordered_key_column(
-    dt: &DataType,
-    rows: &[(Vec<CompositeKeyVal>, i64)],
-    pos: usize,
-) -> DataFusionResult<ArrayRef> {
-    let n = rows.len();
-    /// Appends signed integer or temporal `CompositeKeyVal::Int64` keys into a
-    /// pre-sized Arrow primitive builder.
-    macro_rules! emit_signed {
-        ($builder:expr, $conv:expr) => {{
-            let mut b = $builder;
-            for (k, _) in rows {
-                match &k[pos] {
-                    CompositeKeyVal::Int64(v) => b.append_value($conv(*v)),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched signed integer key value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }};
-    }
-    /// Appends unsigned integer `CompositeKeyVal::UInt64` keys into a
-    /// pre-sized Arrow primitive builder.
-    macro_rules! emit_unsigned {
-        ($builder:expr, $conv:expr) => {{
-            let mut b = $builder;
-            for (k, _) in rows {
-                match &k[pos] {
-                    CompositeKeyVal::UInt64(v) => b.append_value($conv(*v)),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched unsigned integer key value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }};
-    }
-    match dt {
-        DataType::Utf8 => {
-            let mut b = StringBuilder::with_capacity(n, exact_group_varlen_bytes(rows, pos));
-            for (k, _) in rows {
-                match &k[pos] {
-                    CompositeKeyVal::Str(s) => b.append_value(s),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched Utf8 value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::LargeUtf8 => {
-            let mut b = LargeStringBuilder::with_capacity(n, exact_group_varlen_bytes(rows, pos));
-            for (k, _) in rows {
-                match &k[pos] {
-                    CompositeKeyVal::Str(s) => b.append_value(s),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched LargeUtf8 value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Utf8View => {
-            let ool_block =
-                view_builder_ool_block_bytes(exact_group_view_out_of_line_bytes(rows, pos));
-            let mut b = if let Ok(bs) = u32::try_from(ool_block)
-                && bs > 0
-            {
-                StringViewBuilder::with_capacity(n).with_fixed_block_size(bs)
-            } else {
-                StringViewBuilder::with_capacity(n)
-            };
-            for (k, _) in rows {
-                match &k[pos] {
-                    CompositeKeyVal::Str(s) => b.append_value(s),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched Utf8View value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Binary => {
-            let mut b = BinaryBuilder::with_capacity(n, exact_group_varlen_bytes(rows, pos));
-            for (k, _) in rows {
-                match &k[pos] {
-                    CompositeKeyVal::Bytes(v) => b.append_value(v),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched Binary value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::LargeBinary => {
-            let mut b = LargeBinaryBuilder::with_capacity(n, exact_group_varlen_bytes(rows, pos));
-            for (k, _) in rows {
-                match &k[pos] {
-                    CompositeKeyVal::Bytes(v) => b.append_value(v),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched LargeBinary value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::BinaryView => {
-            let ool_block =
-                view_builder_ool_block_bytes(exact_group_view_out_of_line_bytes(rows, pos));
-            let mut b = if let Ok(bs) = u32::try_from(ool_block)
-                && bs > 0
-            {
-                BinaryViewBuilder::with_capacity(n).with_fixed_block_size(bs)
-            } else {
-                BinaryViewBuilder::with_capacity(n)
-            };
-            for (k, _) in rows {
-                match &k[pos] {
-                    CompositeKeyVal::Bytes(v) => b.append_value(v),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched BinaryView value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Boolean => {
-            let mut b = BooleanBuilder::with_capacity(n);
-            for (k, _) in rows {
-                match &k[pos] {
-                    CompositeKeyVal::Bool(v) => b.append_value(*v),
-                    CompositeKeyVal::Null => b.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched Boolean value: {other:?}"
-                        )));
-                    }
-                }
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Int8 => emit_signed!(Int8Builder::with_capacity(n), |v| i8::try_from(v)
-            .unwrap_or(0)),
-        DataType::Int16 => emit_signed!(Int16Builder::with_capacity(n), |v| i16::try_from(v)
-            .unwrap_or(0)),
-        DataType::Int32 => emit_signed!(Int32Builder::with_capacity(n), |v| i32::try_from(v)
-            .unwrap_or(0)),
-        DataType::Int64 => emit_signed!(Int64Builder::with_capacity(n), |v| v),
-        DataType::Date32 => emit_signed!(Date32Builder::with_capacity(n), |v| i32::try_from(v)
-            .unwrap_or(0)),
-        DataType::Date64 => emit_signed!(Date64Builder::with_capacity(n), |v| v),
-        DataType::Timestamp(TimeUnit::Second, tz) => emit_signed!(
-            TimestampSecondBuilder::with_capacity(n).with_timezone_opt(tz.clone()),
-            |v| v
-        ),
-        DataType::Timestamp(TimeUnit::Millisecond, tz) => emit_signed!(
-            TimestampMillisecondBuilder::with_capacity(n).with_timezone_opt(tz.clone()),
-            |v| v
-        ),
-        DataType::Timestamp(TimeUnit::Microsecond, tz) => emit_signed!(
-            TimestampMicrosecondBuilder::with_capacity(n).with_timezone_opt(tz.clone()),
-            |v| v
-        ),
-        DataType::Timestamp(TimeUnit::Nanosecond, tz) => emit_signed!(
-            TimestampNanosecondBuilder::with_capacity(n).with_timezone_opt(tz.clone()),
-            |v| v
-        ),
-        DataType::UInt8 => emit_unsigned!(UInt8Builder::with_capacity(n), |v| u8::try_from(v)
-            .unwrap_or(0)),
-        DataType::UInt16 => emit_unsigned!(UInt16Builder::with_capacity(n), |v| u16::try_from(v)
-            .unwrap_or(0)),
-        DataType::UInt32 => emit_unsigned!(UInt32Builder::with_capacity(n), |v| u32::try_from(v)
-            .unwrap_or(0)),
-        DataType::UInt64 => emit_unsigned!(UInt64Builder::with_capacity(n), |v| v),
-        other => super::two_pass_exec::emit_key_column(other, rows, pos),
-    }
-}
 
 /// Compares row `row` of an Arrow column against `target` by borrowing with
 /// zero heap allocation.
@@ -2012,7 +1737,7 @@ async fn drain_phase_b_stream(
         let batch = item?;
         segments_scanned = segments_scanned.saturating_add(1);
         #[cfg(test)]
-        let _active_guard = ActiveWorkerGuard::enter(&matcher.stats);
+        let _active_guard = ActiveWorkerGuard::enter(&matcher.stats).await;
         #[cfg(test)]
         matcher.stats.phase_b_rows_received.fetch_add(
             match &batch {
@@ -2272,6 +1997,7 @@ async fn run_phase_b_worker(
         .or_else(|| scheduler.next_for_worker(worker_idx))
     {
         check_cancelled(attempt_cancel.as_ref())?;
+        let morsel_units = morsel.units;
         w_files_opened = w_files_opened.saturating_add(1);
         w_scans_built = w_scans_built.saturating_add(1);
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
@@ -2304,6 +2030,9 @@ async fn run_phase_b_worker(
             attempt_cancel.as_ref(),
         )
         .await?;
+        if segs == 0 {
+            scheduler.record_skipped_for_worker(worker_idx, morsel_units);
+        }
         w_segments_scanned = w_segments_scanned.saturating_add(segs);
     }
 
@@ -2316,22 +2045,25 @@ async fn run_phase_b_worker(
     Ok((local_counts, worker_res))
 }
 
-/// Computes conservative fixed container backing bytes for a `HashMap` of
-/// `cap` capacity with key `K` and value `V` (accounting for hashbrown's 7/8
-/// load factor and control bytes).
-#[inline]
-fn hash_map_backing_bytes<K, V>(cap: usize) -> usize {
-    let buckets = cap
-        .max(1)
-        .saturating_mul(8)
-        .div_ceil(7)
-        .next_power_of_two()
-        .max(8);
-    buckets.saturating_mul(
-        size_of::<K>()
-            .saturating_add(size_of::<V>())
-            .saturating_add(1),
-    )
+/// Admits the replacement hash table while the old table, payloads and
+/// any decoded batch are still live. Count maps only insert, never remove.
+///
+/// # Errors
+/// Returns pool refusal before rehashing or publishing a new group.
+fn reserve_count_entry<V>(
+    map: &mut HashMap<Vec<CompositeKeyVal>, V>,
+    reservation: &mut FusedReservation,
+    live: usize,
+) -> DataFusionResult<()> {
+    if map.len() == map.capacity() {
+        let replacement =
+            hash_map_backing_bytes::<Vec<CompositeKeyVal>, V>(map.len().saturating_add(1));
+        reservation.sync_exact(live.saturating_add(replacement))?;
+        map.reserve(1);
+    } else {
+        reservation.sync(live)?;
+    }
+    Ok(())
 }
 
 /// Computes total owned heap bytes for one composite group key `key`.
@@ -2571,16 +2303,13 @@ fn consume_escape_batch(
         } else {
             let extra = composite_key_owned_bytes(&key, key.capacity());
             let next_key_bytes = map_key_heap_bytes.saturating_add(extra);
-            let projected_cap = if local_map.len() >= local_map.capacity() {
-                local_map.capacity().saturating_mul(2).max(16)
-            } else {
-                local_map.capacity()
-            };
-            let projected_bytes =
-                hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(projected_cap)
-                    .saturating_add(next_key_bytes)
-                    .saturating_add(batch_bytes);
-            worker_res.sync(projected_bytes)?;
+            reserve_count_entry(
+                local_map,
+                worker_res,
+                live_map_bytes
+                    .saturating_add(batch_bytes)
+                    .saturating_add(extra),
+            )?;
             *map_key_heap_bytes = next_key_bytes;
             local_map.insert(key, 1);
         }
@@ -2588,8 +2317,8 @@ fn consume_escape_batch(
     Ok(())
 }
 
-/// Runs one parallel-escape grouping worker when Phase A exhausts its bounded
-/// pilot budget without locking `K` distinct groups.
+/// Runs one parallel-escape grouping worker when Phase A stops discovering
+/// new keys before locking `K` distinct groups.
 ///
 /// Drains its seeded `initial_stream` / `initial_morsel` plus stealable morsels
 /// from `scheduler` in parallel, counting every row exactly once into its local
@@ -2648,7 +2377,7 @@ async fn run_parallel_escape_worker(
             let scan_batch = item?;
             w_segments_scanned = w_segments_scanned.saturating_add(1);
             #[cfg(test)]
-            let _active_guard = ActiveWorkerGuard::enter(&stats);
+            let _active_guard = ActiveWorkerGuard::enter(&stats).await;
             let live_map_bytes =
                 hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(local_map.capacity())
                     .saturating_add(map_key_heap_bytes);
@@ -2682,6 +2411,7 @@ async fn run_parallel_escape_worker(
         .or_else(|| scheduler.next_for_worker(worker_idx))
     {
         check_cancelled(attempt_cancel.as_ref())?;
+        let morsel_units = morsel.units;
         w_files_opened = w_files_opened.saturating_add(1);
         w_scans_built = w_scans_built.saturating_add(1);
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
@@ -2701,6 +2431,7 @@ async fn run_parallel_escape_worker(
             },
             None => open_fut.await?,
         };
+        let mut morsel_batches = 0usize;
         loop {
             let next_item = match &attempt_cancel {
                 Some(token) => tokio::select! {
@@ -2716,9 +2447,10 @@ async fn run_parallel_escape_worker(
                 break;
             };
             let scan_batch = item?;
+            morsel_batches = morsel_batches.saturating_add(1);
             w_segments_scanned = w_segments_scanned.saturating_add(1);
             #[cfg(test)]
-            let _active_guard = ActiveWorkerGuard::enter(&stats);
+            let _active_guard = ActiveWorkerGuard::enter(&stats).await;
             let live_map_bytes =
                 hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(local_map.capacity())
                     .saturating_add(map_key_heap_bytes);
@@ -2745,6 +2477,9 @@ async fn run_parallel_escape_worker(
                 worker_res.sync(retained)?;
             }
         }
+        if morsel_batches == 0 {
+            scheduler.record_skipped_for_worker(worker_idx, morsel_units);
+        }
     }
 
     substrate.files_opened.add(w_files_opened);
@@ -2756,2479 +2491,4 @@ async fn run_parallel_escape_worker(
         .saturating_add(map_key_heap_bytes);
     worker_res.sync_exact(retained)?;
     Ok((local_map, map_key_heap_bytes, worker_res))
-}
-
-/// Scans all selected files in two phases: Phase A locks up to `spec.limit`
-/// candidate groups within a bounded pilot budget while counting pilot rows
-/// exactly once; if `K` groups lock, Phase B fans out all remaining work across
-/// bounded parallel `JoinSet` workers with fixed-key-first prepared-tile
-/// rejection. If fewer than `K` groups are found within the pilot budget and
-/// remaining work exists, execution transitions cleanly to parallel grouping
-/// with exact single-count semantics.
-///
-/// Admits initial table backing, newly locked candidate keys, and output Arrow
-/// buffers against [`FusedReservation`] BEFORE allocation and returns the live
-/// reservation so the output stream keeps Arrow buffers charged until drop.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] on cancellation, scan/decode error, memory
-/// exhaustion, or Arrow batch construction failure.
-async fn execute_unordered_limit(
-    spec: Arc<FusedUnorderedLimitSpec>,
-    context: Arc<TaskContext>,
-    metrics: &ExecutionPlanMetricsSet,
-    partition: usize,
-) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
-    execute_unordered_limit_inner(spec, context, metrics, partition)
-        .await
-        .map(|(batch, res, _matcher)| (batch, res))
-}
-
-/// Test-only return payload carrying Phase B instrumentation counters.
-#[cfg(test)]
-type PhaseBStatsOut = Option<Arc<PhaseBStats>>;
-/// Zero-sized unit return payload in non-test builds.
-#[cfg(not(test))]
-type PhaseBStatsOut = ();
-
-/// Empty Phase B instrumentation payload for early-exit paths in tests.
-#[cfg(test)]
-const EMPTY_PHASE_B_STATS: PhaseBStatsOut = None;
-/// Empty Phase B instrumentation payload for early-exit paths in non-test builds.
-#[cfg(not(test))]
-const EMPTY_PHASE_B_STATS: PhaseBStatsOut = ();
-
-/// Internal implementation of [`execute_unordered_limit`] returning Phase B
-/// instrumentation stats in tests so unit tests can verify prepared-tile
-/// consumption, fixed-key rejection, and simultaneous worker overlap.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] on cancellation, scan/decode error, memory
-/// exhaustion, or Arrow batch construction failure.
-async fn execute_unordered_limit_inner(
-    spec: Arc<FusedUnorderedLimitSpec>,
-    context: Arc<TaskContext>,
-    metrics: &ExecutionPlanMetricsSet,
-    partition: usize,
-) -> DataFusionResult<(RecordBatch, Option<FusedReservation>, PhaseBStatsOut)> {
-    if spec.limit == 0 {
-        return Ok((
-            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-            None,
-            EMPTY_PHASE_B_STATS,
-        ));
-    }
-
-    let substrate = UnorderedLimitSubstrateMetrics {
-        files_opened: MetricBuilder::new(metrics).counter(FILES_OPENED_METRIC, partition),
-        scans_built: MetricBuilder::new(metrics).counter(SCANS_BUILT_METRIC, partition),
-        segments_scanned: MetricBuilder::new(metrics).counter(SEGMENTS_SCANNED_METRIC, partition),
-        bytes_read: MetricBuilder::new(metrics).counter(BYTES_READ_METRIC, partition),
-    };
-    if work_diagnostics_enabled() {
-        let _ = MetricBuilder::new(metrics).counter(GENERIC_DECODE_SPANS_METRIC, partition);
-    }
-
-    let pool = Arc::clone(context.memory_pool());
-    let attempt_cancel = crate::oracle::bindings::bindings_for_task(&context)
-        .ok()
-        .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()));
-    let worker_cancel = attempt_cancel
-        .as_ref()
-        .map_or_else(CancellationToken::new, CancellationToken::child_token);
-    let _worker_cancel_guard = CancelOnDropGuard(worker_cancel.clone());
-
-    crate::oracle::vortex_scan::bind_source_attempt_context(
-        &spec.vortex_source,
-        Some(worker_cancel.clone()),
-        Some(Arc::clone(&pool)),
-    );
-
-    let total_files: usize = spec
-        .file_scan_config
-        .file_groups
-        .iter()
-        .map(|g| g.files().len())
-        .sum();
-    if total_files == 0 {
-        return Ok((
-            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-            None,
-            EMPTY_PHASE_B_STATS,
-        ));
-    }
-
-    let target_partitions = context.session_config().target_partitions().max(1);
-    let seed_bytes = target_partitions.saturating_mul(size_of::<(
-        usize,
-        Option<VortexBatchStream>,
-        Option<Morsel>,
-    )>());
-    let mut sched_res = FusedReservation::new("FusedUnorderedLimitExec[morsel_schedule]", &pool);
-    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
-        &spec.file_scan_config,
-        target_partitions,
-        seed_bytes,
-        &mut sched_res,
-    )?);
-    let object_store = context
-        .runtime_env()
-        .object_store(&spec.file_scan_config.object_store_url)?;
-    let decoded_onpair_cache = context
-        .session_config()
-        .get_extension::<crate::storage::DecodedOnPairCache>();
-    let vx_session = spec.vortex_source.vortex_session().clone();
-    let mut ctx = vx_session.create_execution_ctx();
-
-    let locked_vec_stride = size_of::<Vec<CompositeKeyVal>>().saturating_add(size_of::<i64>());
-    let init_cap = spec.limit.min(1024);
-    let initial_pilot_fixed =
-        init_cap
-            .saturating_mul(locked_vec_stride)
-            .saturating_add(hash_map_backing_bytes::<Vec<CompositeKeyVal>, usize>(
-                init_cap,
-            ));
-    let mut reservation = FusedReservation::new("FusedUnorderedLimitExec", &pool);
-    reservation.sync_exact(initial_pilot_fixed)?;
-
-    // Phase A (Bounded Pilot): lock up to `spec.limit` distinct candidate
-    // groups within `PILOT_MAX_MORSELS` / `PILOT_MAX_ROWS` while counting every
-    // row of each pilot-scanned batch exactly once.
-    // Track `locked_key_heap_bytes` and `pilot_map_key_heap_bytes` separately
-    // so `reservation.sync` never drops the live `pilot_map` copy charge before
-    // `drop(pilot_map)`.
-    let mut locked_keys: Vec<Vec<CompositeKeyVal>> = Vec::with_capacity(init_cap);
-    let mut pilot_counts: Vec<i64> = Vec::with_capacity(init_cap);
-    let mut pilot_map: HashMap<Vec<CompositeKeyVal>, usize> = HashMap::with_capacity(init_cap);
-    let mut locked_key_heap_bytes: usize = 0;
-    let mut pilot_map_key_heap_bytes: usize = 0;
-    let mut pilot_leftover_stream: Option<VortexBatchStream> = None;
-    let mut pilot_morsels_scanned: usize = 0;
-    let mut pilot_rows_scanned: usize = 0;
-
-    while locked_keys.len() < spec.limit
-        && pilot_morsels_scanned < PILOT_MAX_MORSELS
-        && pilot_rows_scanned < PILOT_MAX_ROWS
-    {
-        check_cancelled(Some(&worker_cancel))?;
-        let Some(morsel) = scheduler.pop_pilot() else {
-            break;
-        };
-        pilot_morsels_scanned = pilot_morsels_scanned.saturating_add(1);
-        substrate.files_opened.add(1);
-        substrate.scans_built.add(1);
-        substrate.bytes_read.add(file_scanned_bytes(&morsel.file));
-        let open_fut = spec.vortex_source.open_scan_batches(
-            Arc::clone(&object_store),
-            &spec.file_scan_config,
-            morsel.group_idx,
-            morsel.file,
-        )?;
-        let mut batch_stream = tokio::select! {
-            biased;
-            () = worker_cancel.cancelled() => {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            res = open_fut => res?,
-        };
-        loop {
-            let next_item = tokio::select! {
-                biased;
-                () = worker_cancel.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                item = batch_stream.next() => item,
-            };
-            let Some(item) = next_item else {
-                break;
-            };
-            let scan_batch = item?;
-            substrate.segments_scanned.add(1);
-            let live_pilot_bytes = locked_keys
-                .capacity()
-                .saturating_mul(size_of::<Vec<CompositeKeyVal>>())
-                .saturating_add(pilot_counts.capacity().saturating_mul(size_of::<i64>()))
-                .saturating_add(hash_map_backing_bytes::<Vec<CompositeKeyVal>, usize>(
-                    pilot_map.capacity(),
-                ))
-                .saturating_add(locked_key_heap_bytes)
-                .saturating_add(pilot_map_key_heap_bytes);
-            let Some((rb, batch_bytes)) = admit_and_decode_scan_batch(
-                scan_batch,
-                &spec.raw_schema,
-                &mut ctx,
-                &mut reservation,
-                live_pilot_bytes,
-            )?
-            else {
-                continue;
-            };
-            let row_fixed_key_bytes = spec
-                .group_scan_cols
-                .len()
-                .saturating_mul(size_of::<CompositeKeyVal>());
-
-            for row in 0..rb.num_rows() {
-                if (row & CANCEL_POLL_ROW_MASK) == 0 {
-                    check_cancelled(Some(&worker_cancel))?;
-                }
-                if locked_keys.len() <= LINEAR_PRIMARY_FILTER_MAX {
-                    if let Some(slot) =
-                        find_matching_group_in_rb(&rb, row, &spec.group_scan_cols, &locked_keys)?
-                    {
-                        pilot_counts[slot] = pilot_counts[slot].saturating_add(1);
-                        continue;
-                    }
-                    if locked_keys.len() >= spec.limit {
-                        continue;
-                    }
-                }
-
-                let row_varlen_bytes: usize = spec
-                    .group_scan_cols
-                    .iter()
-                    .map(|&(scan_col, _)| arrow_varlen_byte_len(rb.column(scan_col).as_ref(), row))
-                    .sum();
-                let live_pilot_bytes = locked_keys
-                    .capacity()
-                    .saturating_mul(size_of::<Vec<CompositeKeyVal>>())
-                    .saturating_add(pilot_counts.capacity().saturating_mul(size_of::<i64>()))
-                    .saturating_add(hash_map_backing_bytes::<Vec<CompositeKeyVal>, usize>(
-                        pilot_map.capacity(),
-                    ))
-                    .saturating_add(locked_key_heap_bytes)
-                    .saturating_add(pilot_map_key_heap_bytes);
-                // Pre-admit both fixed slots and owned string/binary payload bytes BEFORE copying,
-                // keeping `batch_bytes` continuously charged while `rb` is live.
-                reservation.sync(
-                    live_pilot_bytes
-                        .saturating_add(batch_bytes)
-                        .saturating_add(row_fixed_key_bytes)
-                        .saturating_add(row_varlen_bytes),
-                )?;
-                let mut key = Vec::with_capacity(spec.group_scan_cols.len());
-                for &(scan_col, _) in &spec.group_scan_cols {
-                    key.push(extract_composite_key_val(
-                        rb.column(scan_col).as_ref(),
-                        row,
-                    )?);
-                }
-                if let Some(&slot) = pilot_map.get(&key) {
-                    pilot_counts[slot] = pilot_counts[slot].saturating_add(1);
-                } else if locked_keys.len() < spec.limit {
-                    let extra = composite_key_owned_bytes(&key, key.capacity());
-                    let next_locked_heap = locked_key_heap_bytes.saturating_add(extra);
-                    let next_map_heap = pilot_map_key_heap_bytes.saturating_add(extra);
-                    let projected_vec_cap = if locked_keys.len() >= locked_keys.capacity() {
-                        locked_keys.capacity().saturating_mul(2).max(16)
-                    } else {
-                        locked_keys.capacity()
-                    };
-                    let projected_map_cap = if pilot_map.len() >= pilot_map.capacity() {
-                        pilot_map.capacity().saturating_mul(2).max(16)
-                    } else {
-                        pilot_map.capacity()
-                    };
-                    // Admit BOTH `locked_keys` and the temporary `pilot_map` copy BEFORE cloning/inserting,
-                    // keeping `batch_bytes` continuously charged while `rb` is live.
-                    let projected_pilot_bytes = projected_vec_cap
-                        .saturating_mul(locked_vec_stride)
-                        .saturating_add(hash_map_backing_bytes::<Vec<CompositeKeyVal>, usize>(
-                            projected_map_cap,
-                        ))
-                        .saturating_add(next_locked_heap)
-                        .saturating_add(next_map_heap)
-                        .saturating_add(batch_bytes);
-                    reservation.sync(projected_pilot_bytes)?;
-                    locked_key_heap_bytes = next_locked_heap;
-                    pilot_map_key_heap_bytes = next_map_heap;
-                    let slot = locked_keys.len();
-                    pilot_map.insert(key.clone(), slot);
-                    locked_keys.push(key);
-                    pilot_counts.push(1);
-                }
-            }
-            pilot_rows_scanned = pilot_rows_scanned.saturating_add(rb.num_rows());
-            drop(rb);
-            let live_pilot_after = locked_keys
-                .capacity()
-                .saturating_mul(size_of::<Vec<CompositeKeyVal>>())
-                .saturating_add(pilot_counts.capacity().saturating_mul(size_of::<i64>()))
-                .saturating_add(hash_map_backing_bytes::<Vec<CompositeKeyVal>, usize>(
-                    pilot_map.capacity(),
-                ))
-                .saturating_add(locked_key_heap_bytes)
-                .saturating_add(pilot_map_key_heap_bytes);
-            reservation.sync(live_pilot_after)?;
-
-            if locked_keys.len() >= spec.limit || pilot_rows_scanned >= PILOT_MAX_ROWS {
-                // Remaining batches in this stream have not been read yet; hand
-                // them directly to worker 0 so every row is counted once.
-                pilot_leftover_stream = Some(batch_stream);
-                break;
-            }
-        }
-    }
-
-    // Seed remaining work (unread batches of the pilot morsel + remaining morsels).
-    let mut seeds: Vec<(usize, Option<VortexBatchStream>, Option<Morsel>)> =
-        Vec::with_capacity(target_partitions);
-    for worker_idx in 0..target_partitions {
-        let initial_stream = if worker_idx == 0 {
-            pilot_leftover_stream.take()
-        } else {
-            None
-        };
-        let initial_morsel = if initial_stream.is_some() {
-            None
-        } else {
-            scheduler.next_for_worker(worker_idx)
-        };
-        if initial_stream.is_some() || initial_morsel.is_some() {
-            seeds.push((worker_idx, initial_stream, initial_morsel));
-        }
-    }
-
-    // Pilot escape path: fewer than `spec.limit` groups were discovered within
-    // the bounded serial pilot budget and remaining work still exists. Fan out
-    // all remaining work across parallel grouping workers and merge counts with
-    // exact single-count semantics before truncating to `spec.limit`.
-    if locked_keys.len() < spec.limit && !seeds.is_empty() {
-        #[cfg(test)]
-        let escape_stats = Arc::new(PhaseBStats::default());
-        #[cfg(test)]
-        {
-            escape_stats
-                .pilot_morsels_scanned
-                .store(pilot_morsels_scanned, AtomicOrdering::Relaxed);
-            escape_stats.pilot_escaped.store(1, AtomicOrdering::Relaxed);
-        }
-
-        let mut join_set: JoinSet<EscapeWorkerResult> = JoinSet::new();
-        for (worker_idx, initial_stream, initial_morsel) in seeds {
-            let scheduler = Arc::clone(&scheduler);
-            let spec = Arc::clone(&spec);
-            let object_store = Arc::clone(&object_store);
-            let pool = Arc::clone(&pool);
-            let substrate_w = substrate.clone();
-            let cancel = Some(worker_cancel.clone());
-            #[cfg(test)]
-            let stats_w = Arc::clone(&escape_stats);
-            join_set.spawn(run_parallel_escape_worker(
-                worker_idx,
-                initial_stream,
-                initial_morsel,
-                scheduler,
-                spec,
-                object_store,
-                pool,
-                substrate_w,
-                cancel,
-                #[cfg(test)]
-                stats_w,
-            ));
-        }
-
-        let merge_res: DataFusionResult<()> = async {
-            while let Some(joined) = join_set.join_next().await {
-                let (worker_map, mut worker_key_bytes, mut worker_res) =
-                    joined.map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "FusedUnorderedLimitExec escape worker task failed: {e}"
-                        ))
-                    })??;
-                let worker_backing =
-                    hash_map_backing_bytes::<Vec<CompositeKeyVal>, i64>(worker_map.capacity());
-                for (key, cnt) in worker_map {
-                    let key_bytes = composite_key_owned_bytes(&key, key.capacity());
-                    worker_key_bytes = worker_key_bytes.saturating_sub(key_bytes);
-                    worker_res.sync_exact(worker_backing.saturating_add(worker_key_bytes))?;
-                    if let Some(&slot) = pilot_map.get(&key) {
-                        pilot_counts[slot] = pilot_counts[slot].saturating_add(cnt);
-                    } else {
-                        let next_locked_heap = locked_key_heap_bytes.saturating_add(key_bytes);
-                        let next_map_heap = pilot_map_key_heap_bytes.saturating_add(key_bytes);
-                        let projected_vec_cap = if locked_keys.len() >= locked_keys.capacity() {
-                            locked_keys.capacity().saturating_mul(2).max(16)
-                        } else {
-                            locked_keys.capacity()
-                        };
-                        let projected_map_cap = if pilot_map.len() >= pilot_map.capacity() {
-                            pilot_map.capacity().saturating_mul(2).max(16)
-                        } else {
-                            pilot_map.capacity()
-                        };
-                        let projected_bytes = projected_vec_cap
-                            .saturating_mul(locked_vec_stride)
-                            .saturating_add(hash_map_backing_bytes::<Vec<CompositeKeyVal>, usize>(
-                                projected_map_cap,
-                            ))
-                            .saturating_add(next_locked_heap)
-                            .saturating_add(next_map_heap);
-                        reservation.sync(projected_bytes)?;
-                        locked_key_heap_bytes = next_locked_heap;
-                        pilot_map_key_heap_bytes = next_map_heap;
-                        let slot = locked_keys.len();
-                        pilot_map.insert(key.clone(), slot);
-                        locked_keys.push(key);
-                        pilot_counts.push(cnt);
-                    }
-                }
-                drop(worker_res);
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(err) = merge_res {
-            worker_cancel.cancel();
-            abort_and_drain_join_set(&mut join_set).await;
-            return Err(err);
-        }
-
-        drop(scheduler);
-        drop(sched_res);
-        drop(pilot_map);
-        locked_keys.truncate(spec.limit);
-        pilot_counts.truncate(spec.limit);
-
-        let emitted_groups = locked_keys.len();
-        if emitted_groups > 0 {
-            record_unordered_limit_locked_groups(metrics, partition, emitted_groups);
-        }
-        if emitted_groups == 0 {
-            return Ok((
-                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-                None,
-                #[cfg(test)]
-                Some(escape_stats),
-                #[cfg(not(test))]
-                (),
-            ));
-        }
-
-        let rows: Vec<(Vec<CompositeKeyVal>, i64)> =
-            locked_keys.into_iter().zip(pilot_counts).collect();
-        let retained_rows_bytes = rows
-            .capacity()
-            .saturating_mul(size_of::<(Vec<CompositeKeyVal>, i64)>())
-            .saturating_add(
-                rows.iter()
-                    .map(|(k, _)| composite_key_owned_bytes(k, k.capacity()))
-                    .sum::<usize>(),
-            );
-        let est_output_bytes =
-            estimate_unordered_limit_output_bytes(&rows, &spec.output_col_map, &spec.output_schema);
-        reservation.sync_exact(retained_rows_bytes.saturating_add(est_output_bytes))?;
-
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(spec.output_col_map.len());
-        for (out_idx, mapping) in spec.output_col_map.iter().enumerate() {
-            let out_dt = spec.output_schema.field(out_idx).data_type();
-            let col: ArrayRef = match mapping {
-                TwoPassOutputCol::CountStar => {
-                    let vals: Vec<i64> = rows.iter().map(|(_, cnt)| *cnt).collect();
-                    Arc::new(Int64Array::from(vals))
-                }
-                TwoPassOutputCol::GroupCol(pos) => emit_unordered_key_column(out_dt, &rows, *pos)?,
-                TwoPassOutputCol::Rider(_) => {
-                    return Err(DataFusionError::Internal(
-                        "FusedUnorderedLimitExec does not support rider columns".to_owned(),
-                    ));
-                }
-            };
-            columns.push(col);
-        }
-        let batch = RecordBatch::try_new(Arc::clone(&spec.output_schema), columns)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-        drop(rows);
-        reservation.sync_exact(batch.get_array_memory_size())?;
-        #[cfg(test)]
-        let out_stats = Some(escape_stats);
-        #[cfg(not(test))]
-        let out_stats = ();
-        return Ok((batch, Some(reservation), out_stats));
-    }
-
-    drop(pilot_map);
-
-    let locked_groups = locked_keys.len();
-    if locked_groups > 0 {
-        record_unordered_limit_locked_groups(metrics, partition, locked_groups);
-    }
-    if locked_groups == 0 {
-        return Ok((
-            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
-            None,
-            EMPTY_PHASE_B_STATS,
-        ));
-    }
-
-    // Reconcile reservation to ONLY `locked_keys` + `pilot_counts` + matcher
-    // structures after dropping `pilot_map`.
-    let table_bytes = locked_keys
-        .capacity()
-        .saturating_mul(size_of::<Vec<CompositeKeyVal>>())
-        .saturating_add(pilot_counts.capacity().saturating_mul(size_of::<i64>()))
-        .saturating_add(locked_key_heap_bytes);
-    let est_matcher_bytes = locked_groups
-        .saturating_mul(size_of::<i64>() + size_of::<Vec<usize>>() + size_of::<usize>() * 4)
-        .saturating_add(spec.group_scan_cols.len().saturating_mul(32));
-    reservation.sync_exact(table_bytes.saturating_add(est_matcher_bytes))?;
-
-    // Phase B (Parallel completion): fan out all remaining work across
-    // `W <= target_partitions.min(available_work)` workers.
-    let matcher = Arc::new(LockedGroupMatcher::new(
-        spec.group_scan_cols.clone(),
-        locked_keys,
-    ));
-    let (phase_b_source, phase_b_config, pushed_primary_pred) = matcher
-        .primary_fixed
-        .as_ref()
-        .and_then(|filter| build_phase_b_primary_pushdown(&spec, filter, &worker_cancel, &pool))
-        .map_or_else(
-            || {
-                (
-                    Arc::clone(&spec.vortex_source),
-                    Arc::new(spec.file_scan_config.clone()),
-                    false,
-                )
-            },
-            |(vs, fsc)| (vs, Arc::new(fsc), true),
-        );
-    #[cfg(test)]
-    {
-        matcher
-            .stats
-            .pilot_morsels_scanned
-            .store(pilot_morsels_scanned, AtomicOrdering::Relaxed);
-        matcher
-            .stats
-            .phase_b_predicate_pushed
-            .store(usize::from(pushed_primary_pred), AtomicOrdering::Relaxed);
-    }
-    #[cfg(not(test))]
-    let _ = pushed_primary_pred;
-    let shared_dicts = Arc::new(SharedProbeDictCache::new(
-        &pool,
-        decoded_onpair_cache,
-        Some(worker_cancel.clone()),
-    ));
-
-    let mut join_set: JoinSet<DataFusionResult<(Vec<i64>, FusedReservation)>> = JoinSet::new();
-    for (worker_idx, initial_stream, initial_morsel) in seeds {
-        let scheduler = Arc::clone(&scheduler);
-        let spec = Arc::clone(&spec);
-        let phase_b_source = Arc::clone(&phase_b_source);
-        let phase_b_config = Arc::clone(&phase_b_config);
-        let matcher = Arc::clone(&matcher);
-        let object_store = Arc::clone(&object_store);
-        let shared_dicts = Arc::clone(&shared_dicts);
-        let pool = Arc::clone(&pool);
-        let substrate_w = substrate.clone();
-        let cancel = Some(worker_cancel.clone());
-        join_set.spawn(run_phase_b_worker(
-            worker_idx,
-            initial_stream,
-            initial_morsel,
-            scheduler,
-            spec,
-            phase_b_source,
-            phase_b_config,
-            matcher,
-            object_store,
-            shared_dicts,
-            pool,
-            substrate_w,
-            cancel,
-        ));
-    }
-
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok((worker_counts, _worker_res))) => {
-                for (dst, &src) in pilot_counts.iter_mut().zip(&worker_counts) {
-                    *dst = dst.saturating_add(src);
-                }
-            }
-            Ok(Err(err)) => {
-                worker_cancel.cancel();
-                abort_and_drain_join_set(&mut join_set).await;
-                return Err(err);
-            }
-            Err(join_err) => {
-                worker_cancel.cancel();
-                abort_and_drain_join_set(&mut join_set).await;
-                return Err(DataFusionError::Execution(format!(
-                    "FusedUnorderedLimitExec worker task failed: {join_err}"
-                )));
-            }
-        }
-    }
-
-    drop(scheduler);
-    drop(sched_res);
-
-    #[cfg(test)]
-    let stats_snapshot = Arc::new(PhaseBStats {
-        prepared_tiles: AtomicUsize::new(
-            matcher.stats.prepared_tiles.load(AtomicOrdering::Relaxed),
-        ),
-        rows_rejected_on_fixed_key: AtomicUsize::new(
-            matcher
-                .stats
-                .rows_rejected_on_fixed_key
-                .load(AtomicOrdering::Relaxed),
-        ),
-        secondary_probes: AtomicUsize::new(
-            matcher.stats.secondary_probes.load(AtomicOrdering::Relaxed),
-        ),
-        secondary_spans_peeled: AtomicUsize::new(
-            matcher
-                .stats
-                .secondary_spans_peeled
-                .load(AtomicOrdering::Relaxed),
-        ),
-        in_flight_workers: AtomicUsize::new(
-            matcher
-                .stats
-                .in_flight_workers
-                .load(AtomicOrdering::Relaxed),
-        ),
-        peak_concurrent_workers: AtomicUsize::new(
-            matcher
-                .stats
-                .peak_concurrent_workers
-                .load(AtomicOrdering::Relaxed),
-        ),
-        pilot_morsels_scanned: AtomicUsize::new(
-            matcher
-                .stats
-                .pilot_morsels_scanned
-                .load(AtomicOrdering::Relaxed),
-        ),
-        pilot_escaped: AtomicUsize::new(0),
-        phase_b_predicate_pushed: AtomicUsize::new(
-            matcher
-                .stats
-                .phase_b_predicate_pushed
-                .load(AtomicOrdering::Relaxed),
-        ),
-        phase_b_rows_received: AtomicUsize::new(
-            matcher
-                .stats
-                .phase_b_rows_received
-                .load(AtomicOrdering::Relaxed),
-        ),
-    });
-
-    // All Phase B workers have joined, so refcount is 1: move `locked_keys`
-    // out without cloning.
-    let owned_locked_keys = match Arc::try_unwrap(matcher) {
-        Ok(m) => m.locked_keys,
-        Err(arc) => arc.locked_keys.clone(),
-    };
-    let rows: Vec<(Vec<CompositeKeyVal>, i64)> =
-        owned_locked_keys.into_iter().zip(pilot_counts).collect();
-    let est_output_bytes =
-        estimate_unordered_limit_output_bytes(&rows, &spec.output_col_map, &spec.output_schema);
-    // Admit Arrow output buffers BEFORE allocating output columns.
-    reservation.sync_exact(table_bytes.saturating_add(est_output_bytes))?;
-
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(spec.output_col_map.len());
-    for (out_idx, mapping) in spec.output_col_map.iter().enumerate() {
-        let out_dt = spec.output_schema.field(out_idx).data_type();
-        let col: ArrayRef = match mapping {
-            TwoPassOutputCol::CountStar => {
-                let vals: Vec<i64> = rows.iter().map(|(_, cnt)| *cnt).collect();
-                Arc::new(Int64Array::from(vals))
-            }
-            TwoPassOutputCol::GroupCol(pos) => emit_unordered_key_column(out_dt, &rows, *pos)?,
-            TwoPassOutputCol::Rider(_) => {
-                return Err(DataFusionError::Internal(
-                    "FusedUnorderedLimitExec does not support rider columns".to_owned(),
-                ));
-            }
-        };
-        columns.push(col);
-    }
-
-    let batch = RecordBatch::try_new(Arc::clone(&spec.output_schema), columns)
-        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-    drop(rows);
-    reservation.sync_exact(batch.get_array_memory_size())?;
-    #[cfg(test)]
-    let out_stats = Some(stats_snapshot);
-    #[cfg(not(test))]
-    let out_stats = ();
-    Ok((batch, Some(reservation), out_stats))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use arrow::array::StringArray;
-    use arrow::datatypes::{Field, Schema};
-    use datafusion::datasource::listing::{
-        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-    };
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::prelude::{SessionConfig, SessionContext};
-    use object_store::memory::InMemory;
-    use object_store::path::Path as ObjPath;
-    use url::Url;
-    use vortex::arrow::ArrowSessionExt as _;
-    use vortex::file::WriteOptionsSessionExt as _;
-    use vortex::io::object_store::ObjectStoreWrite;
-    use vortex_datafusion::VortexFormat;
-
-    /// Proves that `FusedUnorderedLimitExec` admits output Arrow buffers
-    /// against `FusedReservation` and retains that reservation inside the
-    /// returned stream until stream drop.
-    #[tokio::test]
-    async fn unordered_limit_exec_retains_output_reservation_until_stream_drop() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let session =
-            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Utf8, false)]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(StringArray::from(vec![
-                "alpha_group",
-                "beta_group",
-                "alpha_group",
-            ]))],
-        )
-        .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = ObjPath::from("ulim_exec/part-0.vortex");
-        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-            .await
-            .expect("open writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown");
-
-        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
-        runtime.register_object_store(
-            &Url::parse("memory://ulim-exec/").expect("url"),
-            Arc::clone(&store),
-        );
-        let ctx = SessionContext::new_with_config_rt(
-            SessionConfig::new().with_target_partitions(1),
-            runtime,
-        );
-        let format = Arc::new(VortexFormat::new(session));
-        let opts = ListingOptions::new(format).with_file_extension(".vortex");
-        let table_url = ListingTableUrl::parse("memory://ulim-exec/ulim_exec/").expect("url");
-        let table = Arc::new(
-            ListingTable::try_new(
-                ListingTableConfig::new(table_url)
-                    .with_listing_options(opts)
-                    .with_schema(Arc::clone(&schema)),
-            )
-            .expect("table"),
-        );
-        ctx.register_table("t", table).expect("register");
-
-        let plan = ctx
-            .sql("SELECT key, COUNT(*) FROM t GROUP BY key LIMIT 1")
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan);
-        let exec = if fused.downcast_ref::<FusedUnorderedLimitExec>().is_some() {
-            fused
-        } else {
-            fused
-                .children()
-                .into_iter()
-                .find(|c| c.downcast_ref::<FusedUnorderedLimitExec>().is_some())
-                .cloned()
-                .expect("expected FusedUnorderedLimitExec in fused plan")
-        };
-
-        let mut stream = exec.execute(0, ctx.task_ctx()).expect("execute");
-        let out = stream.next().await.expect("batch").expect("ok batch");
-        assert_eq!(out.num_rows(), 1);
-        assert!(out.get_array_memory_size() > 0);
-        assert!(
-            ctx.runtime_env().memory_pool.reserved() >= out.get_array_memory_size(),
-            "FusedUnorderedLimitExec output Arrow buffers must remain charged while stream is alive"
-        );
-        drop(stream);
-        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
-    }
-
-    /// Like-for-like Q17 proof (Class B + Class C):
-    /// 1. Multi-file `(UserID: Int64, SearchPhrase: Utf8)` table executes across
-    ///    parallel Phase B `JoinSet` workers (`W = 1, 2, 4`), proving simultaneous
-    ///    active-worker overlap (`peak_concurrent_workers >= 2`) and cross-width
-    ///    result parity.
-    /// 2. Phase A locks `LIMIT 2` candidate groups from the pilot morsel and
-    ///    counts pilot rows **exactly once** (never double-counting).
-    /// 3. Phase B scans `UserID` via [`PreparedPrimitive<i64>`] tiles and
-    ///    rejects non-matching `UserID` rows BEFORE probing or peeling
-    ///    `SearchPhrase`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn unordered_limit_parallel_fixed_key_first_skips_strings_and_counts_pilot_once() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let session =
-            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("user_id", DataType::Int64, false),
-            Field::new("search_phrase", DataType::Utf8, false),
-        ]));
-
-        let mut expected_alpha = 0_i64;
-        let mut expected_beta = 0_i64;
-        for idx in 0..8_i64 {
-            let mut users: Vec<i64> = Vec::with_capacity(8192);
-            let mut phrases: Vec<String> = Vec::with_capacity(8192);
-            for _ in 0..3 {
-                users.push(100);
-                phrases.push("alpha".to_owned());
-                expected_alpha += 1;
-            }
-            for _ in 0..2 {
-                users.push(200);
-                phrases.push("beta".to_owned());
-                expected_beta += 1;
-            }
-            for _ in 0..2 {
-                users.push(100);
-                phrases.push("other".to_owned());
-            }
-            for i in 0..8185_i64 {
-                users.push(10_000 + (idx * 10_000) + ((i * 7919) % 9_973));
-                phrases.push(format!("miss_{idx}_{i}"));
-            }
-
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(users)),
-                    Arc::new(StringArray::from(phrases)),
-                ],
-            )
-            .expect("batch");
-            let arr = session
-                .arrow()
-                .from_arrow_record_batch(batch.clone(), &batch.schema())
-                .expect("arrow to vortex");
-            let path = ObjPath::from(format!("q17_par/part-{idx}.vortex"));
-            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-                .await
-                .expect("open writer");
-            session
-                .write_options()
-                .write(&mut writer, arr.to_array_stream())
-                .await
-                .expect("write vortex");
-            vortex::io::VortexWrite::shutdown(&mut writer)
-                .await
-                .expect("shutdown");
-        }
-
-        let mut expected_sorted = vec![
-            ((100_i64, "alpha".to_owned()), expected_alpha),
-            ((200_i64, "beta".to_owned()), expected_beta),
-        ];
-        expected_sorted.sort();
-
-        let mut baseline_rows: Option<Vec<((i64, String), i64)>> = None;
-        let mut max_peak_concurrent = 0usize;
-        for width in [1_usize, 2, 4] {
-            let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
-            runtime.register_object_store(
-                &Url::parse("memory://q17-par/").expect("url"),
-                Arc::clone(&store),
-            );
-            let ctx = SessionContext::new_with_config_rt(
-                SessionConfig::new().with_target_partitions(width),
-                runtime,
-            );
-            let format = Arc::new(VortexFormat::new(session.clone()));
-            let opts = ListingOptions::new(format).with_file_extension(".vortex");
-            let table_url = ListingTableUrl::parse("memory://q17-par/q17_par/").expect("url");
-            let table = Arc::new(
-                ListingTable::try_new(
-                    ListingTableConfig::new(table_url)
-                        .with_listing_options(opts)
-                        .with_schema(Arc::clone(&schema)),
-                )
-                .expect("table"),
-            );
-            ctx.register_table("hits", table).expect("register");
-
-            let plan = ctx
-                .sql("SELECT user_id, search_phrase, COUNT(*) FROM hits GROUP BY user_id, search_phrase LIMIT 2")
-                .await
-                .expect("sql")
-                .create_physical_plan()
-                .await
-                .expect("plan");
-            let fused = super::super::planner::fuse_vortex_plans(plan);
-            let exec = if let Some(e) = fused.downcast_ref::<FusedUnorderedLimitExec>() {
-                e
-            } else {
-                fused
-                    .children()
-                    .into_iter()
-                    .find_map(|c| c.downcast_ref::<FusedUnorderedLimitExec>())
-                    .expect("expected FusedUnorderedLimitExec")
-            };
-
-            let metrics = ExecutionPlanMetricsSet::new();
-            let (batch, res, stats) =
-                execute_unordered_limit_inner(Arc::clone(&exec.spec), ctx.task_ctx(), &metrics, 0)
-                    .await
-                    .expect("execute");
-            let stats = stats.expect("Phase B stats returned");
-
-            assert_eq!(batch.num_rows(), 2, "width={width}");
-            let uids = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("user_id");
-            let phrases = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("search_phrase");
-            let cnts = batch
-                .column(2)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("count");
-
-            let mut got_rows: Vec<((i64, String), i64)> = (0..batch.num_rows())
-                .map(|r| ((uids.value(r), phrases.value(r).to_owned()), cnts.value(r)))
-                .collect();
-            got_rows.sort();
-            assert_eq!(
-                got_rows, expected_sorted,
-                "width={width}: exact full-table counts must match ground truth (pilot rows counted once)"
-            );
-            if let Some(ref base) = baseline_rows {
-                assert_eq!(
-                    &got_rows, base,
-                    "width={width} must produce identical output to W=1"
-                );
-            } else {
-                baseline_rows = Some(got_rows);
-            }
-
-            let tiles = stats.prepared_tiles.load(AtomicOrdering::Relaxed);
-            let pushed = stats.phase_b_predicate_pushed.load(AtomicOrdering::Relaxed);
-            let received = stats.phase_b_rows_received.load(AtomicOrdering::Relaxed);
-            let sec_probes = stats.secondary_probes.load(AtomicOrdering::Relaxed);
-            let in_flight = stats.in_flight_workers.load(AtomicOrdering::Relaxed);
-            let peak_concurrent = stats.peak_concurrent_workers.load(AtomicOrdering::Relaxed);
-            assert_eq!(in_flight, 0, "all workers must drain before completion");
-            assert_eq!(
-                pushed, 1,
-                "width={width}: Phase B must push locked primary-key IN (...) predicate into VortexSource"
-            );
-            assert!(
-                tiles > 0,
-                "width={width}: Phase B must scan UserID via PreparedPrimitive<i64> tiles"
-            );
-            assert!(
-                received < 256,
-                "width={width}: Phase B pushdown must eliminate >99.5% of non-matching rows in VortexSource before decoding, got {received} rows"
-            );
-            assert!(
-                sec_probes <= 64,
-                "width={width}: fixed-key-first rejection must only probe secondary strings on fixed-key hits, got {sec_probes}"
-            );
-            max_peak_concurrent = max_peak_concurrent.max(peak_concurrent);
-
-            drop(res);
-            assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
-        }
-        assert!(
-            max_peak_concurrent >= 2,
-            "Phase B must achieve simultaneous multi-worker overlap (peak_concurrent_workers >= 2), got {max_peak_concurrent}"
-        );
-    }
-
-    /// Class D proof: tight `GreedyMemoryPool` fails pre-admission cleanly
-    /// BOTH in Phase A (64 B) AND in-flight during Phase B worker startup
-    /// (after Phase A locks groups), draining all workers and settling to 0 B.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unordered_limit_tight_memory_pool_rejects_and_releases_to_zero() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let session =
-            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("user_id", DataType::Int64, false),
-            Field::new("search_phrase", DataType::Utf8, false),
-        ]));
-        for idx in 0..3_usize {
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(vec![1, 2, 3])),
-                    Arc::new(StringArray::from(vec!["a", "b", "c"])),
-                ],
-            )
-            .expect("batch");
-            let arr = session
-                .arrow()
-                .from_arrow_record_batch(batch.clone(), &batch.schema())
-                .expect("arrow to vortex");
-            let path = ObjPath::from(format!("ulim_oom/part-{idx}.vortex"));
-            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-                .await
-                .expect("open writer");
-            session
-                .write_options()
-                .write(&mut writer, arr.to_array_stream())
-                .await
-                .expect("write vortex");
-            vortex::io::VortexWrite::shutdown(&mut writer)
-                .await
-                .expect("shutdown");
-        }
-
-        for (label, pool_bytes) in [("phase_a_64b", 64_usize), ("phase_b_8kib", 8 * 1024)] {
-            let tight_pool = Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(
-                pool_bytes,
-            ));
-            let runtime = RuntimeEnvBuilder::new()
-                .with_memory_pool(tight_pool)
-                .build_arc()
-                .expect("runtime");
-            runtime.register_object_store(
-                &Url::parse("memory://ulim-oom/").expect("url"),
-                Arc::clone(&store),
-            );
-            let ctx = SessionContext::new_with_config_rt(
-                SessionConfig::new().with_target_partitions(2),
-                runtime,
-            );
-            let format = Arc::new(VortexFormat::new(session.clone()));
-            let opts = ListingOptions::new(format).with_file_extension(".vortex");
-            let table_url = ListingTableUrl::parse("memory://ulim-oom/ulim_oom/").expect("url");
-            let table = Arc::new(
-                ListingTable::try_new(
-                    ListingTableConfig::new(table_url)
-                        .with_listing_options(opts)
-                        .with_schema(Arc::clone(&schema)),
-                )
-                .expect("table"),
-            );
-            ctx.register_table("t", table).expect("register");
-
-            let plan = ctx
-                .sql("SELECT user_id, search_phrase, COUNT(*) FROM t GROUP BY user_id, search_phrase LIMIT 2")
-                .await
-                .expect("sql")
-                .create_physical_plan()
-                .await
-                .expect("plan");
-            let fused = super::super::planner::fuse_vortex_plans(plan);
-            let exec = if fused.downcast_ref::<FusedUnorderedLimitExec>().is_some() {
-                fused
-            } else {
-                fused
-                    .children()
-                    .into_iter()
-                    .find(|c| c.downcast_ref::<FusedUnorderedLimitExec>().is_some())
-                    .cloned()
-                    .expect("expected FusedUnorderedLimitExec")
-            };
-
-            let mut stream = exec.execute(0, ctx.task_ctx()).expect("execute");
-            let res = stream.next().await.expect("item");
-            assert!(
-                res.is_err(),
-                "{label}: tight {pool_bytes}-byte MemoryPool must reject pre-admission"
-            );
-            drop(stream);
-            assert_eq!(
-                ctx.runtime_env().memory_pool.reserved(),
-                0,
-                "{label}: MemoryPool reservation must drain and settle to 0 after OOM failure"
-            );
-        }
-    }
-
-    /// Class D proof: in-flight cancellation via attempt `CancellationToken`
-    /// while Phase B workers are paused inside real object-store I/O with live
-    /// reservations exercises the production `tokio::select!` cancellation
-    /// path, aborts and drains all workers, and settles `MemoryPool` to 0.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-    async fn unordered_limit_cancellation_drains_workers_and_settles_to_zero() {
-        /// ObjectStore wrapper that signals once a Phase B part read begins and
-        /// parks that read so the test can fire real in-flight cancellation.
-        #[derive(Debug)]
-        struct GatedCancelStore {
-            /// Backing in-memory object store holding the written Vortex parts.
-            inner: Arc<InMemory>,
-            /// Notifier fired when a Phase B worker begins reading a non-pilot part.
-            phase_b_started: Arc<tokio::sync::Notify>,
-            /// Armed after planning so Phase A reads normally while Phase B parks.
-            gate_active: Arc<std::sync::atomic::AtomicBool>,
-        }
-
-        impl std::fmt::Display for GatedCancelStore {
-            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-                write!(f, "GatedCancelStore")
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl ObjectStore for GatedCancelStore {
-            async fn put_opts(
-                &self,
-                location: &ObjPath,
-                payload: object_store::PutPayload,
-                opts: object_store::PutOptions,
-            ) -> object_store::Result<object_store::PutResult> {
-                self.inner.put_opts(location, payload, opts).await
-            }
-
-            async fn put_multipart_opts(
-                &self,
-                location: &ObjPath,
-                opts: object_store::PutMultipartOptions,
-            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-                self.inner.put_multipart_opts(location, opts).await
-            }
-
-            async fn get_opts(
-                &self,
-                location: &ObjPath,
-                options: object_store::GetOptions,
-            ) -> object_store::Result<object_store::GetResult> {
-                if self.gate_active.load(AtomicOrdering::SeqCst)
-                    && !location.as_ref().ends_with("part-0.vortex")
-                {
-                    self.phase_b_started.notify_waiters();
-                    futures_util::future::pending::<()>().await;
-                }
-                self.inner.get_opts(location, options).await
-            }
-
-            async fn get_ranges(
-                &self,
-                location: &ObjPath,
-                ranges: &[std::ops::Range<u64>],
-            ) -> object_store::Result<Vec<bytes::Bytes>> {
-                if self.gate_active.load(AtomicOrdering::SeqCst)
-                    && !location.as_ref().ends_with("part-0.vortex")
-                {
-                    self.phase_b_started.notify_waiters();
-                    futures_util::future::pending::<()>().await;
-                }
-                self.inner.get_ranges(location, ranges).await
-            }
-
-            fn delete_stream(
-                &self,
-                locations: BoxStream<'static, object_store::Result<ObjPath>>,
-            ) -> BoxStream<'static, object_store::Result<ObjPath>> {
-                self.inner.delete_stream(locations)
-            }
-
-            fn list(
-                &self,
-                prefix: Option<&ObjPath>,
-            ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-                self.inner.list(prefix)
-            }
-
-            async fn list_with_delimiter(
-                &self,
-                prefix: Option<&ObjPath>,
-            ) -> object_store::Result<object_store::ListResult> {
-                self.inner.list_with_delimiter(prefix).await
-            }
-
-            async fn copy_opts(
-                &self,
-                from: &ObjPath,
-                to: &ObjPath,
-                options: object_store::CopyOptions,
-            ) -> object_store::Result<()> {
-                self.inner.copy_opts(from, to, options).await
-            }
-        }
-
-        let inner = Arc::new(InMemory::new());
-        let phase_b_started = Arc::new(tokio::sync::Notify::new());
-        let gate_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let store: Arc<dyn ObjectStore> = Arc::new(GatedCancelStore {
-            inner: Arc::clone(&inner),
-            phase_b_started: Arc::clone(&phase_b_started),
-            gate_active: Arc::clone(&gate_active),
-        });
-        let session =
-            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("user_id", DataType::Int64, false),
-            Field::new("search_phrase", DataType::Utf8, false),
-        ]));
-        for idx in 0..4_usize {
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
-                    Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
-                ],
-            )
-            .expect("batch");
-            let arr = session
-                .arrow()
-                .from_arrow_record_batch(batch.clone(), &batch.schema())
-                .expect("arrow to vortex");
-            let path = ObjPath::from(format!("ulim_cancel/part-{idx}.vortex"));
-            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-                .await
-                .expect("open writer");
-            session
-                .write_options()
-                .write(&mut writer, arr.to_array_stream())
-                .await
-                .expect("write vortex");
-            vortex::io::VortexWrite::shutdown(&mut writer)
-                .await
-                .expect("shutdown");
-        }
-
-        let cancel = CancellationToken::new();
-        let mut grant = crate::oracle::bindings::OracleExecutionGrant::for_test(
-            wyrd_spec::vala::api::QueryClass::Interactive,
-        );
-        grant.cancellation = cancel.clone();
-        let pool: Arc<dyn MemoryPool> = Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
-        );
-        let bound_task_ctx = crate::oracle::bindings::bind_test_session(
-            SessionConfig::new().with_target_partitions(2),
-            Arc::clone(&pool),
-            grant,
-        );
-        bound_task_ctx.runtime_env().register_object_store(
-            &Url::parse("memory://ulim-cancel/").expect("url"),
-            Arc::clone(&store),
-        );
-        let ctx = SessionContext::new_with_config_rt(
-            SessionConfig::new().with_target_partitions(2),
-            bound_task_ctx.runtime_env(),
-        );
-
-        let format = Arc::new(VortexFormat::new(session));
-        let opts = ListingOptions::new(format).with_file_extension(".vortex");
-        let table_url = ListingTableUrl::parse("memory://ulim-cancel/ulim_cancel/").expect("url");
-        let table = Arc::new(
-            ListingTable::try_new(
-                ListingTableConfig::new(table_url)
-                    .with_listing_options(opts)
-                    .with_schema(Arc::clone(&schema)),
-            )
-            .expect("table"),
-        );
-        ctx.register_table("t", table).expect("register");
-
-        let plan = ctx
-            .sql("SELECT user_id, search_phrase, COUNT(*) FROM t GROUP BY user_id, search_phrase LIMIT 2")
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan);
-        let exec = if fused.downcast_ref::<FusedUnorderedLimitExec>().is_some() {
-            fused
-        } else {
-            fused
-                .children()
-                .into_iter()
-                .find(|c| c.downcast_ref::<FusedUnorderedLimitExec>().is_some())
-                .cloned()
-                .expect("expected FusedUnorderedLimitExec")
-        };
-
-        // Enable the Phase B I/O gate after planning so Phase A completes on
-        // part-0 and Phase B workers park inside real `open_scan_batches` I/O
-        // with live reservations.
-        gate_active.store(true, AtomicOrdering::SeqCst);
-        let notified = phase_b_started.notified();
-        let mut stream = exec
-            .execute(0, Arc::clone(&bound_task_ctx))
-            .expect("execute");
-        let exec_handle = tokio::spawn(async move {
-            let res = stream.next().await;
-            drop(stream);
-            res
-        });
-
-        notified.await;
-        assert!(
-            pool.reserved() > 0,
-            "Phase B workers must hold live reservations before cancellation fires"
-        );
-        cancel.cancel();
-
-        let res = exec_handle.await.expect("join exec handle").expect("item");
-        assert!(
-            res.is_err(),
-            "in-flight cancellation must abort FusedUnorderedLimitExec via production select!"
-        );
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "MemoryPool reservation must drain and settle to 0 after in-flight cancellation"
-        );
-    }
-
-    /// Proves that when `< K` distinct groups exist across many files, Phase A
-    /// stops after its bounded pilot morsel budget instead of scanning all
-    /// files serially, fans out the remaining files across parallel workers,
-    /// and produces exact single-counted group totals with 0-byte settlement.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn unordered_limit_pilot_escape_fans_out_parallel_and_counts_once() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let session =
-            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("user_id", DataType::Int64, false),
-            Field::new("search_phrase", DataType::Utf8, false),
-        ]));
-
-        // 8 files, only 3 distinct groups total while LIMIT 10 (> 3).
-        // Group (30, "gamma") only appears in files 4..8 to prove newly
-        // discovered groups after Phase A are counted completely and accurately.
-        let mut expected_alpha = 0_i64;
-        let mut expected_beta = 0_i64;
-        let mut expected_gamma = 0_i64;
-        for idx in 0..8_usize {
-            let mut users = Vec::with_capacity(2048);
-            let mut phrases = Vec::with_capacity(2048);
-            for r in 0..2048_usize {
-                if r % 2 == 0 {
-                    users.push(10);
-                    phrases.push("alpha");
-                    expected_alpha += 1;
-                } else if idx >= 4 && r % 4 == 1 {
-                    users.push(30);
-                    phrases.push("gamma");
-                    expected_gamma += 1;
-                } else {
-                    users.push(20);
-                    phrases.push("beta");
-                    expected_beta += 1;
-                }
-            }
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(users)),
-                    Arc::new(StringArray::from(phrases)),
-                ],
-            )
-            .expect("batch");
-            let arr = session
-                .arrow()
-                .from_arrow_record_batch(batch.clone(), &batch.schema())
-                .expect("arrow to vortex");
-            let path = ObjPath::from(format!("pilot_escape/part-{idx}.vortex"));
-            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-                .await
-                .expect("open writer");
-            session
-                .write_options()
-                .write(&mut writer, arr.to_array_stream())
-                .await
-                .expect("write vortex");
-            vortex::io::VortexWrite::shutdown(&mut writer)
-                .await
-                .expect("shutdown");
-        }
-
-        let mut expected_sorted = vec![
-            ((10_i64, "alpha".to_owned()), expected_alpha),
-            ((20_i64, "beta".to_owned()), expected_beta),
-            ((30_i64, "gamma".to_owned()), expected_gamma),
-        ];
-        expected_sorted.sort();
-
-        let mut max_peak_concurrent = 0usize;
-        for width in [1_usize, 2, 4] {
-            let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
-            runtime.register_object_store(
-                &Url::parse("memory://pilot-esc/").expect("url"),
-                Arc::clone(&store),
-            );
-            let ctx = SessionContext::new_with_config_rt(
-                SessionConfig::new().with_target_partitions(width),
-                runtime,
-            );
-            let format = Arc::new(VortexFormat::new(session.clone()));
-            let opts = ListingOptions::new(format).with_file_extension(".vortex");
-            let table_url =
-                ListingTableUrl::parse("memory://pilot-esc/pilot_escape/").expect("url");
-            let table = Arc::new(
-                ListingTable::try_new(
-                    ListingTableConfig::new(table_url)
-                        .with_listing_options(opts)
-                        .with_schema(Arc::clone(&schema)),
-                )
-                .expect("table"),
-            );
-            ctx.register_table("hits", table).expect("register");
-
-            let plan = ctx
-                .sql("SELECT user_id, search_phrase, COUNT(*) FROM hits GROUP BY user_id, search_phrase LIMIT 10")
-                .await
-                .expect("sql")
-                .create_physical_plan()
-                .await
-                .expect("plan");
-            let fused = super::super::planner::fuse_vortex_plans(plan);
-            let exec = if let Some(e) = fused.downcast_ref::<FusedUnorderedLimitExec>() {
-                e
-            } else {
-                fused
-                    .children()
-                    .into_iter()
-                    .find_map(|c| c.downcast_ref::<FusedUnorderedLimitExec>())
-                    .expect("expected FusedUnorderedLimitExec")
-            };
-
-            let metrics = ExecutionPlanMetricsSet::new();
-            let (batch, res, stats) =
-                execute_unordered_limit_inner(Arc::clone(&exec.spec), ctx.task_ctx(), &metrics, 0)
-                    .await
-                    .expect("execute");
-            let stats = stats.expect("escape stats returned");
-
-            assert_eq!(
-                stats.pilot_morsels_scanned.load(AtomicOrdering::Relaxed),
-                PILOT_MAX_MORSELS,
-                "width={width}: Phase A must stop after PILOT_MAX_MORSELS instead of scanning all 8 files serially"
-            );
-            assert_eq!(
-                stats.pilot_escaped.load(AtomicOrdering::Relaxed),
-                1,
-                "width={width}: Phase A must transition to parallel escape when < K groups found"
-            );
-            assert_eq!(
-                stats.in_flight_workers.load(AtomicOrdering::Relaxed),
-                0,
-                "width={width}: all escape workers must drain"
-            );
-            max_peak_concurrent = max_peak_concurrent
-                .max(stats.peak_concurrent_workers.load(AtomicOrdering::Relaxed));
-
-            let uids = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("user_id");
-            let phrases = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("search_phrase");
-            let cnts = batch
-                .column(2)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("count");
-            let mut got_rows: Vec<((i64, String), i64)> = (0..batch.num_rows())
-                .map(|r| ((uids.value(r), phrases.value(r).to_owned()), cnts.value(r)))
-                .collect();
-            got_rows.sort();
-            assert_eq!(
-                got_rows, expected_sorted,
-                "width={width}: pilot escape must produce exact single-counted totals across all 8 files"
-            );
-
-            drop(res);
-            assert_eq!(
-                ctx.runtime_env().memory_pool.reserved(),
-                0,
-                "width={width}: MemoryPool must settle to 0 after dropping output reservation"
-            );
-        }
-        assert!(
-            max_peak_concurrent >= 2,
-            "pilot escape must execute concurrently across workers (peak_concurrent_workers >= 2), got {max_peak_concurrent}"
-        );
-    }
-
-    /// Proves that dropping an active [`FusedUnorderedLimitExec`] stream while
-    /// concurrent Phase B workers are overlapped at a real `Barrier` and
-    /// holding live `FusedReservation`s immediately cancels `worker_cancel` via
-    /// `CancelOnDropGuard` (WITHOUT cancelling any external parent token),
-    /// drains all workers, and settles the `MemoryPool` to 0 bytes.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn unordered_limit_active_stream_drop_cancels_workers_and_settles_memory_to_zero() {
-        use super::super::test_support::ControlledObjectStore;
-
-        /// Routes `part-0.vortex` (Phase A pilot) directly to `inner` and
-        /// routes Phase B parts through `controlled` so concurrent Phase B
-        /// workers overlap at a `Barrier` and park while holding live memory.
-        #[derive(Debug)]
-        struct PhaseBControlledStore {
-            /// Underlying store serving planning and Phase A pilot reads.
-            inner: Arc<dyn ObjectStore>,
-            /// Barrier + park store serving Phase B worker reads.
-            controlled: Arc<ControlledObjectStore>,
-        }
-
-        impl PhaseBControlledStore {
-            /// Returns the target store for `location`.
-            fn route(&self, location: &ObjPath) -> &dyn ObjectStore {
-                if location.as_ref().ends_with("part-0.vortex") {
-                    self.inner.as_ref()
-                } else {
-                    self.controlled.as_ref()
-                }
-            }
-        }
-
-        impl fmt::Display for PhaseBControlledStore {
-            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-                f.write_str("PhaseBControlledStore")
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl ObjectStore for PhaseBControlledStore {
-            async fn put_opts(
-                &self,
-                location: &ObjPath,
-                payload: object_store::PutPayload,
-                opts: object_store::PutOptions,
-            ) -> object_store::Result<object_store::PutResult> {
-                self.inner.put_opts(location, payload, opts).await
-            }
-
-            async fn put_multipart_opts(
-                &self,
-                location: &ObjPath,
-                opts: object_store::PutMultipartOptions,
-            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-                self.inner.put_multipart_opts(location, opts).await
-            }
-
-            async fn get_opts(
-                &self,
-                location: &ObjPath,
-                options: object_store::GetOptions,
-            ) -> object_store::Result<object_store::GetResult> {
-                self.route(location).get_opts(location, options).await
-            }
-
-            async fn get_ranges(
-                &self,
-                location: &ObjPath,
-                ranges: &[std::ops::Range<u64>],
-            ) -> object_store::Result<Vec<bytes::Bytes>> {
-                self.route(location).get_ranges(location, ranges).await
-            }
-
-            fn delete_stream(
-                &self,
-                locations: BoxStream<'static, object_store::Result<ObjPath>>,
-            ) -> BoxStream<'static, object_store::Result<ObjPath>> {
-                self.inner.delete_stream(locations)
-            }
-
-            fn list(
-                &self,
-                prefix: Option<&ObjPath>,
-            ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-                self.inner.list(prefix)
-            }
-
-            async fn list_with_delimiter(
-                &self,
-                prefix: Option<&ObjPath>,
-            ) -> object_store::Result<object_store::ListResult> {
-                self.inner.list_with_delimiter(prefix).await
-            }
-
-            async fn copy_opts(
-                &self,
-                from: &ObjPath,
-                to: &ObjPath,
-                options: object_store::CopyOptions,
-            ) -> object_store::Result<()> {
-                self.inner.copy_opts(from, to, options).await
-            }
-        }
-
-        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let session =
-            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("user_id", DataType::Int64, false),
-            Field::new("search_phrase", DataType::Utf8, false),
-        ]));
-        for idx in 0..4_usize {
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
-                    Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
-                ],
-            )
-            .expect("batch");
-            let arr = session
-                .arrow()
-                .from_arrow_record_batch(batch.clone(), &batch.schema())
-                .expect("arrow to vortex");
-            let path = ObjPath::from(format!("ulim_drop/part-{idx}.vortex"));
-            let mut writer = ObjectStoreWrite::new(Arc::clone(&inner), &path)
-                .await
-                .expect("open writer");
-            session
-                .write_options()
-                .write(&mut writer, arr.to_array_stream())
-                .await
-                .expect("write vortex");
-            vortex::io::VortexWrite::shutdown(&mut writer)
-                .await
-                .expect("shutdown");
-        }
-
-        // Plan against the raw in-memory store so listing does not hit the barrier.
-        let plan_runtime = RuntimeEnvBuilder::new().build_arc().expect("plan runtime");
-        plan_runtime.register_object_store(
-            &Url::parse("memory://ulim-drop/").expect("url"),
-            Arc::clone(&inner),
-        );
-        let plan_ctx = SessionContext::new_with_config_rt(
-            SessionConfig::new().with_target_partitions(2),
-            plan_runtime,
-        );
-        let format = Arc::new(VortexFormat::new(session));
-        let opts = ListingOptions::new(format).with_file_extension(".vortex");
-        let table_url = ListingTableUrl::parse("memory://ulim-drop/ulim_drop/").expect("url");
-        let table = Arc::new(
-            ListingTable::try_new(
-                ListingTableConfig::new(table_url)
-                    .with_listing_options(opts)
-                    .with_schema(Arc::clone(&schema)),
-            )
-            .expect("table"),
-        );
-        plan_ctx.register_table("t", table).expect("register");
-        let plan = plan_ctx
-            .sql("SELECT user_id, search_phrase, COUNT(*) FROM t GROUP BY user_id, search_phrase LIMIT 2")
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan);
-        let exec = if fused.downcast_ref::<FusedUnorderedLimitExec>().is_some() {
-            fused
-        } else {
-            fused
-                .children()
-                .into_iter()
-                .find(|c| c.downcast_ref::<FusedUnorderedLimitExec>().is_some())
-                .cloned()
-                .expect("expected FusedUnorderedLimitExec")
-        };
-
-        // Execute with a plain `SessionContext` (NO external parent cancellation token)
-        // backed by a `ControlledObjectStore` barrier + park gate for Phase B.
-        let park_ready = Arc::new(tokio::sync::Notify::new());
-        let (_park_tx, park_rx) = tokio::sync::watch::channel(false);
-        let controlled = Arc::new(
-            ControlledObjectStore::with_overlap_barrier(Arc::clone(&inner), 2).with_park_gate(
-                2,
-                Arc::clone(&park_ready),
-                park_rx,
-            ),
-        );
-        let gated_store: Arc<dyn ObjectStore> = Arc::new(PhaseBControlledStore {
-            inner: Arc::clone(&inner),
-            controlled: Arc::clone(&controlled),
-        });
-        let pool: Arc<dyn MemoryPool> = Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
-        );
-        let exec_runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()
-            .expect("exec runtime");
-        exec_runtime.register_object_store(
-            &Url::parse("memory://ulim-drop/").expect("url"),
-            gated_store,
-        );
-        let exec_ctx = SessionContext::new_with_config_rt(
-            SessionConfig::new().with_target_partitions(2),
-            exec_runtime,
-        );
-        let task_ctx = exec_ctx.task_ctx();
-
-        let notified = park_ready.notified();
-        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
-        let stream_task = tokio::spawn(async move {
-            let mut stream = exec.execute(0, task_ctx).expect("execute");
-            tokio::select! {
-                biased;
-                _ = drop_rx => {
-                    drop(stream);
-                }
-                _ = stream.next() => {
-                    panic!("stream must remain parked at Phase B barrier until dropped");
-                }
-            }
-        });
-
-        notified.await;
-        assert!(
-            controlled.peak_active() >= 2,
-            "at least 2 Phase B workers must overlap concurrently at the barrier"
-        );
-        assert!(
-            pool.reserved() > 0,
-            "Phase B workers must hold live reservations before active stream drop"
-        );
-
-        let _ = drop_tx.send(());
-        stream_task.await.expect("join stream drop task");
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-        while (controlled.current_active() != 0 || pool.reserved() != 0)
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            controlled.current_active(),
-            0,
-            "all Phase B worker I/O tasks must drain after active stream drop"
-        );
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "MemoryPool must settle to 0 after active stream drop without external parent cancel"
-        );
-    }
-
-    /// Verifies that `FusedUnorderedLimitExec` pre-admits [`MorselScheduler`]
-    /// and its worker `seeds` vector against `MemoryPool` BEFORE allocating or
-    /// opening any pilot/worker scan, returning `ResourcesExhausted` from
-    /// `FusedUnorderedLimitExec[morsel_schedule]` with zero object-store reads
-    /// and settling the pool back to 0.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unordered_limit_scheduling_pre_admission_oom_refuses_before_worker_allocation() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("user_id", DataType::Int64, false),
-            Field::new("search_phrase", DataType::Utf8, false),
-        ]));
-        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let session =
-            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-        for idx in 0..4_i64 {
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(vec![idx, idx + 100])),
-                    Arc::new(StringArray::from(vec!["alpha", "beta"])),
-                ],
-            )
-            .expect("batch");
-            let arr = session
-                .arrow()
-                .from_arrow_record_batch(batch.clone(), &batch.schema())
-                .expect("arrow to vortex");
-            let path = ObjPath::from(format!("ulim_sched_oom/part-{idx}.vortex"));
-            let mut writer = ObjectStoreWrite::new(Arc::clone(&inner), &path)
-                .await
-                .expect("open writer");
-            session
-                .write_options()
-                .write(&mut writer, arr.to_array_stream())
-                .await
-                .expect("write vortex");
-            vortex::io::VortexWrite::shutdown(&mut writer)
-                .await
-                .expect("shutdown");
-        }
-
-        let plan_runtime = RuntimeEnvBuilder::new().build_arc().expect("plan runtime");
-        plan_runtime.register_object_store(
-            &Url::parse("memory://ulim-sched-oom/").expect("url"),
-            Arc::clone(&inner),
-        );
-        let plan_ctx = SessionContext::new_with_config_rt(
-            SessionConfig::new().with_target_partitions(4),
-            plan_runtime,
-        );
-        let format = Arc::new(VortexFormat::new(session));
-        let opts = ListingOptions::new(format).with_file_extension(".vortex");
-        let table_url =
-            ListingTableUrl::parse("memory://ulim-sched-oom/ulim_sched_oom/").expect("url");
-        let table = Arc::new(
-            ListingTable::try_new(
-                ListingTableConfig::new(table_url)
-                    .with_listing_options(opts)
-                    .with_schema(Arc::clone(&schema)),
-            )
-            .expect("table"),
-        );
-        plan_ctx.register_table("t", table).expect("register");
-        let plan = plan_ctx
-            .sql("SELECT user_id, search_phrase, COUNT(*) FROM t GROUP BY user_id, search_phrase LIMIT 2")
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan);
-        assert!(
-            fused.downcast_ref::<FusedUnorderedLimitExec>().is_some()
-                || fused
-                    .children()
-                    .into_iter()
-                    .any(|c| c.downcast_ref::<FusedUnorderedLimitExec>().is_some()),
-            "expected FusedUnorderedLimitExec"
-        );
-
-        let tight_pool: Arc<dyn MemoryPool> = Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(256),
-        );
-        let controlled = Arc::new(
-            crate::oracle::fused::test_support::ControlledObjectStore::with_overlap_barrier(
-                Arc::clone(&inner),
-                0,
-            ),
-        );
-        let exec_runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&tight_pool))
-            .build_arc()
-            .expect("exec runtime");
-        exec_runtime.register_object_store(
-            &Url::parse("memory://ulim-sched-oom/").expect("url"),
-            Arc::clone(&controlled) as Arc<dyn ObjectStore>,
-        );
-        let exec_ctx = SessionContext::new_with_config_rt(
-            SessionConfig::new().with_target_partitions(4),
-            exec_runtime,
-        );
-
-        let res = datafusion::physical_plan::collect(Arc::clone(&fused), exec_ctx.task_ctx()).await;
-        assert!(
-            matches!(res, Err(DataFusionError::ResourcesExhausted(_))),
-            "expected ResourcesExhausted on scheduling pre-admission, got {res:?}"
-        );
-        assert_eq!(
-            controlled.peak_active(),
-            0,
-            "scheduling pre-admission OOM must refuse before any worker opens or reads a file"
-        );
-        assert_eq!(
-            tight_pool.reserved(),
-            0,
-            "MemoryPool must settle to 0 after scheduling pre-admission OOM"
-        );
-    }
-
-    /// Proves that `admit_and_decode_scan_batch` and `FusedUnorderedLimitExec`
-    /// pre-admit a decoded-size upper bound BEFORE calling `execute_arrow`,
-    /// refusing expansion-heavy Vortex inputs (tiny encoded `ConstantArray`
-    /// expanding to multi-MiB Arrow `Utf8` buffers) with `ResourcesExhausted`
-    /// before Arrow decoding allocates, and reconciling to exact
-    /// `RecordBatch::get_array_memory_size()` when admitted.
-    ///
-    /// # Panics
-    ///
-    /// Panics if pre-admission fails to reject before `execute_arrow` allocates,
-    /// if `peak_reserved` exceeds the pool budget, or if `pool.reserved()` does
-    /// not settle to zero.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unordered_limit_execute_arrow_expansion_pre_admission_refuses_before_decode() {
-        use arrow::datatypes::Field;
-        use datafusion::datasource::listing::{
-            ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
-        };
-        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-        use datafusion::prelude::{SessionConfig, SessionContext};
-        use object_store::ObjectStoreExt as _;
-        use object_store::memory::InMemory;
-        use object_store::path::Path as ObjectPath;
-        use url::Url;
-        use vortex::array::IntoArray as _;
-        use vortex::array::arrays::ConstantArray;
-        use vortex::scalar::Scalar;
-        use vortex_datafusion::VortexFormat;
-
-        use crate::oracle::fused::test_support::PeakTrackingPool;
-        use crate::oracle::vortex_scan::oracle_vortex_session;
-
-        // Part 1: Direct expansion-sensitive pre-admission proof on a tiny
-        // ConstantArray (16 KiB string repeated 256 times -> ~16 KiB encoded,
-        // > 4 MiB decoded Arrow Utf8).
-        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
-            Field::new("user_id", DataType::Int64, false),
-            Field::new("search_phrase", DataType::Utf8, false),
-        ]));
-        let rows = 256_usize;
-        let wide_str = "A".repeat(16 * 1024);
-        let id_col = ConstantArray::new(Scalar::from(7_i64), rows).into_array();
-        let str_col = ConstantArray::new(Scalar::from(wide_str.as_str()), rows).into_array();
-        let struct_arr = StructArray::try_new(
-            ["user_id", "search_phrase"].into(),
-            vec![id_col, str_col],
-            rows,
-            Validity::NonNullable,
-        )
-        .expect("struct array")
-        .into_array();
-        assert!(
-            struct_arr.nbytes() < 32 * 1024,
-            "encoded ConstantArray struct must be tiny (< 32 KiB), got {} B",
-            struct_arr.nbytes()
-        );
-
-        let est = estimate_scan_batch_decoded_bytes(
-            &VortexScanBatch::Vortex(struct_arr.clone()),
-            &schema,
-        );
-        assert!(
-            est >= rows * 16 * 1024,
-            "decoded upper bound must reflect full ConstantArray expansion (>= {} B), got {est} B",
-            rows * 16 * 1024
-        );
-
-        let session = oracle_vortex_session();
-        let mut ctx = session.create_execution_ctx();
-        let tight_limit = 128 * 1024_usize;
-        let tight_pool = Arc::new(PeakTrackingPool::new(Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(tight_limit),
-        )));
-        let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_pool) as Arc<dyn MemoryPool>;
-        {
-            let mut res = FusedReservation::new("test_ulim_expansion", &pool_dyn);
-            reset_execute_arrow_entries();
-            let err = admit_and_decode_scan_batch(
-                VortexScanBatch::Vortex(struct_arr.clone()),
-                &schema,
-                &mut ctx,
-                &mut res,
-                0,
-            )
-            .expect_err("expansion-heavy Vortex batch must be refused BEFORE execute_arrow");
-            assert!(
-                matches!(err, DataFusionError::ResourcesExhausted(_)),
-                "expected ResourcesExhausted, got {err:?}"
-            );
-            assert_eq!(
-                execute_arrow_entries(),
-                0,
-                "ResourcesExhausted must fire strictly BEFORE execute_arrow allocates"
-            );
-            assert!(
-                tight_pool.peak_reserved() <= tight_limit,
-                "peak_reserved ({}) must not exceed tight limit ({tight_limit})",
-                tight_pool.peak_reserved()
-            );
-        }
-        assert_eq!(
-            tight_pool.reserved(),
-            0,
-            "pool must settle to 0 after refusal"
-        );
-
-        // Under a generous pool, admission succeeds, enters `execute_arrow`,
-        // and reconciles to exact `RecordBatch::get_array_memory_size()`.
-        let gen_pool = Arc::new(PeakTrackingPool::new(Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
-        )));
-        let gen_dyn: Arc<dyn MemoryPool> = Arc::clone(&gen_pool) as Arc<dyn MemoryPool>;
-        {
-            let mut res = FusedReservation::new("test_ulim_reconcile", &gen_dyn);
-            let base = 4096_usize;
-            res.sync_exact(base).expect("base reserve");
-            reset_execute_arrow_entries();
-            let (rb, actual_bytes) = admit_and_decode_scan_batch(
-                VortexScanBatch::Vortex(struct_arr),
-                &schema,
-                &mut ctx,
-                &mut res,
-                base,
-            )
-            .expect("generous pool admission")
-            .expect("non-empty batch");
-            assert!(
-                execute_arrow_entries() > 0,
-                "generous pool admission must enter execute_arrow"
-            );
-            assert_eq!(actual_bytes, rb.get_array_memory_size());
-            assert_eq!(
-                res.reserved(),
-                base + actual_bytes,
-                "reservation must reconcile to exact base + batch.get_array_memory_size()"
-            );
-        }
-        assert_eq!(gen_pool.reserved(), 0, "generous pool must settle to 0");
-
-        // Part 2: End-to-end FusedUnorderedLimitExec over a highly compressible
-        // Vortex file (64 rows of 32 KiB repeated 'A' -> tiny on-disk file,
-        // ~2 MiB decoded Arrow batch) fails with ResourcesExhausted under a
-        // 128 KiB pool and settles to 0.
-        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let ids: Vec<i64> = (0..64_i64).collect();
-        let phrases: Vec<String> = (0..64).map(|_| "A".repeat(32 * 1024)).collect();
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(ids)),
-                Arc::new(arrow::array::StringArray::from(phrases)),
-            ],
-        )
-        .expect("batch");
-        let arr = session
-            .arrow()
-            .from_arrow_record_batch(batch.clone(), &batch.schema())
-            .expect("arrow to vortex");
-        let path = ObjectPath::from("ulim_exp_oom/part-0.vortex");
-        let mut writer = vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(&inner), &path)
-            .await
-            .expect("open writer");
-        session
-            .write_options()
-            .write(&mut writer, arr.to_array_stream())
-            .await
-            .expect("write vortex");
-        vortex::io::VortexWrite::shutdown(&mut writer)
-            .await
-            .expect("shutdown");
-
-        let meta = inner.head(&path).await.expect("head");
-        assert!(
-            meta.size < 64 * 1024,
-            "compressed Vortex file should be far smaller than the 128 KiB pool (< 64 KiB vs 2 MiB decoded), got {} B",
-            meta.size
-        );
-
-        let plan_runtime = RuntimeEnvBuilder::new().build_arc().expect("plan runtime");
-        plan_runtime.register_object_store(
-            &Url::parse("memory://ulim-exp-oom/").expect("url"),
-            Arc::clone(&inner),
-        );
-        let plan_ctx = SessionContext::new_with_config_rt(
-            SessionConfig::new().with_target_partitions(1),
-            plan_runtime,
-        );
-        let format = Arc::new(VortexFormat::new(session));
-        let opts = ListingOptions::new(format).with_file_extension(".vortex");
-        let table_url = ListingTableUrl::parse("memory://ulim-exp-oom/ulim_exp_oom/").expect("url");
-        let table = Arc::new(
-            ListingTable::try_new(
-                ListingTableConfig::new(table_url)
-                    .with_listing_options(opts)
-                    .with_schema(Arc::clone(&schema)),
-            )
-            .expect("table"),
-        );
-        plan_ctx.register_table("t", table).expect("register");
-        let plan = plan_ctx
-            .sql("SELECT user_id, search_phrase, COUNT(*) FROM t GROUP BY user_id, search_phrase LIMIT 2")
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan);
-
-        let e2e_limit = 128 * 1024_usize;
-        let e2e_pool = Arc::new(PeakTrackingPool::new(Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(e2e_limit),
-        )));
-        let exec_runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&e2e_pool) as Arc<dyn MemoryPool>)
-            .build_arc()
-            .expect("exec runtime");
-        exec_runtime.register_object_store(
-            &Url::parse("memory://ulim-exp-oom/").expect("url"),
-            Arc::clone(&inner),
-        );
-        let exec_ctx = SessionContext::new_with_config_rt(
-            SessionConfig::new().with_target_partitions(1),
-            exec_runtime,
-        );
-
-        let res = datafusion::physical_plan::collect(Arc::clone(&fused), exec_ctx.task_ctx()).await;
-        assert!(
-            matches!(res, Err(DataFusionError::ResourcesExhausted(_))),
-            "expected ResourcesExhausted for expansion-heavy pilot decode, got {res:?}"
-        );
-        assert!(
-            e2e_pool.peak_reserved() <= e2e_limit,
-            "e2e peak_reserved ({}) must not exceed budget ({e2e_limit})",
-            e2e_pool.peak_reserved()
-        );
-        assert_eq!(
-            e2e_pool.reserved(),
-            0,
-            "e2e MemoryPool must settle to 0 after refusal"
-        );
-    }
-
-    /// Proves that `estimate_scan_batch_decoded_bytes` uses a true worst-case
-    /// `max_value_bytes * num_rows` upper bound (not average dictionary value
-    /// width) for skewed `DictArray` inputs: 65,536 rows selecting mostly one
-    /// 4 KiB string among 256 dictionary entries (where average width would
-    /// underestimate at ~1.1 MiB) is refused with `ResourcesExhausted` strictly
-    /// BEFORE `execute_arrow` (`execute_arrow_entries() == 0`), while a
-    /// generous-pool control enters `execute_arrow` (`> 0`) and reconciles to
-    /// exact `RecordBatch::get_array_memory_size()`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the decoded upper bound underestimates the skewed dictionary,
-    /// if refusal enters `execute_arrow`, if `peak_reserved` exceeds the pool
-    /// ceiling, or if the generous-pool control fails to enter `execute_arrow`.
-    #[test]
-    fn unordered_limit_skewed_dictionary_pre_admission_refuses_before_execute_arrow() {
-        use arrow::datatypes::Field;
-        use vortex::array::IntoArray as _;
-        use vortex::array::arrays::{ConstantArray, DictArray, PrimitiveArray, VarBinViewArray};
-        use vortex::buffer::Buffer;
-        use vortex::scalar::Scalar;
-
-        use crate::oracle::fused::test_support::PeakTrackingPool;
-        use crate::oracle::vortex_scan::oracle_vortex_session;
-
-        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
-            Field::new("user_id", DataType::Int64, false),
-            Field::new("search_phrase", DataType::Utf8, false),
-        ]));
-
-        // 256 dictionary entries: entry 0 is 4 KiB, entries 1..256 are 1 byte.
-        // Average width is ~17 B, but 65,536 rows mostly referencing entry 0
-        // decode to ~256 MiB in Arrow `Utf8`.
-        let mut dict_entries: Vec<String> = Vec::with_capacity(256);
-        dict_entries.push("W".repeat(4096));
-        for _ in 1..256 {
-            dict_entries.push("x".to_owned());
-        }
-        let dict_values = VarBinViewArray::from_iter_str(dict_entries).into_array();
-
-        let rows = 65_536_usize;
-        let codes: Vec<u16> = (0..rows)
-            .map(|i| {
-                if i % 256 == 0 {
-                    u16::try_from(i / 256).expect("code fits in u16")
-                } else {
-                    0_u16
-                }
-            })
-            .collect();
-        let codes_arr =
-            PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable).into_array();
-        let dict_col = DictArray::try_new(codes_arr, dict_values.clone())
-            .expect("skewed dict array")
-            .into_array();
-        let id_col = ConstantArray::new(Scalar::from(1_i64), rows).into_array();
-        let struct_arr = StructArray::try_new(
-            ["user_id", "search_phrase"].into(),
-            vec![id_col, dict_col],
-            rows,
-            Validity::NonNullable,
-        )
-        .expect("skewed struct array")
-        .into_array();
-
-        let est = estimate_scan_batch_decoded_bytes(
-            &VortexScanBatch::Vortex(struct_arr.clone()),
-            &schema,
-        );
-        assert!(
-            est >= rows * 4096,
-            "skewed dictionary upper bound must reflect max_value_bytes * num_rows (>= {} B), got {est} B",
-            rows * 4096
-        );
-
-        // An 8 MiB pool would have PASSED an average-width estimate (~1.1 MiB)
-        // and exploded to ~256 MiB inside `execute_arrow`. The true upper bound
-        // refuses strictly BEFORE `execute_arrow`.
-        let session = oracle_vortex_session();
-        let mut ctx = session.create_execution_ctx();
-        let tight_limit = 8 * 1024 * 1024_usize;
-        let tight_pool = Arc::new(PeakTrackingPool::new(Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(tight_limit),
-        )));
-        let tight_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_pool) as Arc<dyn MemoryPool>;
-        {
-            let mut res = FusedReservation::new("test_ulim_skewed_dict", &tight_dyn);
-            reset_execute_arrow_entries();
-            let err = admit_and_decode_scan_batch(
-                VortexScanBatch::Vortex(struct_arr),
-                &schema,
-                &mut ctx,
-                &mut res,
-                0,
-            )
-            .expect_err("skewed dictionary must be refused BEFORE execute_arrow");
-            assert!(
-                matches!(err, DataFusionError::ResourcesExhausted(_)),
-                "expected ResourcesExhausted, got {err:?}"
-            );
-            assert_eq!(
-                execute_arrow_entries(),
-                0,
-                "skewed-dictionary refusal must fire strictly BEFORE execute_arrow allocates"
-            );
-            assert!(
-                tight_pool.peak_reserved() <= tight_limit,
-                "peak_reserved ({}) must not exceed tight limit ({tight_limit})",
-                tight_pool.peak_reserved()
-            );
-        }
-        assert_eq!(
-            tight_pool.reserved(),
-            0,
-            "tight pool must settle to 0 after skewed-dictionary refusal"
-        );
-
-        // Generous-pool control over the same skewed dictionary (512 rows ->
-        // ~2 MiB upper bound under a 16 MiB pool): enters `execute_arrow` once
-        // and reconciles to exact `RecordBatch::get_array_memory_size()`.
-        let ctrl_rows = 512_usize;
-        let ctrl_codes: Vec<u16> = (0..ctrl_rows)
-            .map(|i| {
-                if i % 64 == 0 {
-                    u16::try_from(i / 64).expect("code fits in u16")
-                } else {
-                    0_u16
-                }
-            })
-            .collect();
-        let ctrl_dict = DictArray::try_new(
-            PrimitiveArray::new(Buffer::from(ctrl_codes), Validity::NonNullable).into_array(),
-            dict_values,
-        )
-        .expect("ctrl dict")
-        .into_array();
-        let ctrl_struct = StructArray::try_new(
-            ["user_id", "search_phrase"].into(),
-            vec![
-                ConstantArray::new(Scalar::from(1_i64), ctrl_rows).into_array(),
-                ctrl_dict,
-            ],
-            ctrl_rows,
-            Validity::NonNullable,
-        )
-        .expect("ctrl struct")
-        .into_array();
-
-        let gen_pool = Arc::new(PeakTrackingPool::new(Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
-        )));
-        let gen_dyn: Arc<dyn MemoryPool> = Arc::clone(&gen_pool) as Arc<dyn MemoryPool>;
-        {
-            let mut res = FusedReservation::new("test_ulim_skewed_dict_ctrl", &gen_dyn);
-            reset_execute_arrow_entries();
-            let (rb, actual_bytes) = admit_and_decode_scan_batch(
-                VortexScanBatch::Vortex(ctrl_struct),
-                &schema,
-                &mut ctx,
-                &mut res,
-                0,
-            )
-            .expect("generous pool control")
-            .expect("non-empty control batch");
-            assert_eq!(
-                execute_arrow_entries(),
-                1,
-                "generous pool control must enter execute_arrow once"
-            );
-            assert_eq!(actual_bytes, rb.get_array_memory_size());
-            assert_eq!(res.reserved(), actual_bytes);
-        }
-        assert_eq!(gen_pool.reserved(), 0, "control pool must settle to 0");
-    }
-
-    /// Verifies Q17 Phase-B primary-key `IN (...)` pushdown skips non-matching
-    /// files/granules in `VortexSource` while preserving exact counts, AND
-    /// preserves `NULL` primary keys via `IS NULL OR col IN (...)`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unordered_limit_phase_b_pushdown_skips_non_matching_files_and_preserves_null_keys() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let session =
-            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("user_id", DataType::Int64, true),
-            Field::new("search_phrase", DataType::Utf8, false),
-        ]));
-
-        // Part 0 locks 2 candidate groups: `(NULL, "null_phrase")` and `(42, "hit_phrase")`.
-        // Parts 1..4 contain mostly non-matching users (100_000..110_000), plus a few
-        // `(NULL, "null_phrase")` and `(42, "hit_phrase")` hits in parts 1 and 3, and
-        // ZERO matching users in parts 2 and 4.
-        let mut expected_null = 0_i64;
-        let mut expected_42 = 0_i64;
-        for part in 0..5_i64 {
-            let mut users: Vec<Option<i64>> = Vec::with_capacity(2048);
-            let mut phrases: Vec<String> = Vec::with_capacity(2048);
-            if part == 0 || part == 1 || part == 3 {
-                for _ in 0..3 {
-                    users.push(None);
-                    phrases.push("null_phrase".to_owned());
-                    expected_null += 1;
-                }
-                for _ in 0..4 {
-                    users.push(Some(42));
-                    phrases.push("hit_phrase".to_owned());
-                    expected_42 += 1;
-                }
-                // Same user_id=42 with a different secondary phrase (must NOT be counted).
-                users.push(Some(42));
-                phrases.push("other_phrase".to_owned());
-            }
-            while users.len() < 2048 {
-                let idx = i64::try_from(users.len()).expect("fits i64");
-                users.push(Some(100_000 + part * 10_000 + idx));
-                phrases.push(format!("miss_{part}_{idx}"));
-            }
-
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(users)),
-                    Arc::new(StringArray::from(phrases)),
-                ],
-            )
-            .expect("batch");
-            let arr = session
-                .arrow()
-                .from_arrow_record_batch(batch.clone(), &batch.schema())
-                .expect("arrow to vortex");
-            let path = ObjPath::from(format!("q17_null_pushdown/part-{part}.vortex"));
-            let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
-                .await
-                .expect("open writer");
-            session
-                .write_options()
-                .write(&mut writer, arr.to_array_stream())
-                .await
-                .expect("write vortex");
-            vortex::io::VortexWrite::shutdown(&mut writer)
-                .await
-                .expect("shutdown");
-        }
-
-        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
-        runtime.register_object_store(
-            &Url::parse("memory://q17-null/").expect("url"),
-            Arc::clone(&store),
-        );
-        let ctx = SessionContext::new_with_config_rt(
-            SessionConfig::new().with_target_partitions(2),
-            runtime,
-        );
-        let format = Arc::new(VortexFormat::new(session.clone()));
-        let opts = ListingOptions::new(format).with_file_extension(".vortex");
-        let table = ListingTable::try_new(
-            ListingTableConfig::new(
-                ListingTableUrl::parse("memory://q17-null/q17_null_pushdown/").expect("url"),
-            )
-            .with_listing_options(opts)
-            .with_schema(Arc::clone(&schema)),
-        )
-        .expect("table");
-        ctx.register_table("hits", Arc::new(table))
-            .expect("register");
-
-        let plan = ctx
-            .sql("SELECT user_id, search_phrase, COUNT(*) AS c FROM hits GROUP BY user_id, search_phrase LIMIT 2")
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan);
-        let exec = fused
-            .downcast_ref::<FusedUnorderedLimitExec>()
-            .or_else(|| {
-                fused
-                    .children()
-                    .into_iter()
-                    .find_map(|c| c.downcast_ref::<FusedUnorderedLimitExec>())
-            })
-            .expect("expected FusedUnorderedLimitExec");
-
-        let metrics = ExecutionPlanMetricsSet::new();
-        let (batch, res, stats) =
-            execute_unordered_limit_inner(Arc::clone(&exec.spec), ctx.task_ctx(), &metrics, 0)
-                .await
-                .expect("execute");
-        let stats = stats.expect("Phase B stats");
-
-        assert_eq!(
-            stats.phase_b_predicate_pushed.load(AtomicOrdering::Relaxed),
-            1,
-            "Phase B must push `col = 42 OR col IS NULL` into VortexSource"
-        );
-        let received = stats.phase_b_rows_received.load(AtomicOrdering::Relaxed);
-        assert!(
-            received < 128,
-            "Phase B pushdown must skip non-matching files/rows even with NULL key locked, got {received} rows"
-        );
-
-        assert_eq!(batch.num_rows(), 2);
-        let uids = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("user_id");
-        let phrases = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("search_phrase");
-        let cnts = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("count");
-
-        let mut got: Vec<(Option<i64>, String, i64)> = (0..batch.num_rows())
-            .map(|r| {
-                (
-                    uids.is_valid(r).then(|| uids.value(r)),
-                    phrases.value(r).to_owned(),
-                    cnts.value(r),
-                )
-            })
-            .collect();
-        got.sort();
-        let mut expected = vec![
-            (None, "null_phrase".to_owned(), expected_null),
-            (Some(42), "hit_phrase".to_owned(), expected_42),
-        ];
-        expected.sort();
-        assert_eq!(
-            got, expected,
-            "NULL and non-NULL locked keys must match exact counts"
-        );
-
-        drop(res);
-        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
-    }
 }

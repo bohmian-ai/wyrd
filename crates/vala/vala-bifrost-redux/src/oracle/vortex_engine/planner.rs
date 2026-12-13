@@ -41,6 +41,7 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::filter_pushdown::PushedDown;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -114,12 +115,18 @@ fn rewrite_plan(
 /// `AggregateExec`) for shapes not yet retired to `oracle/fused/`.
 ///
 /// Ordered row Top-K (`VortexTopKScanExec`), `COUNT(DISTINCT)` with riders,
-/// restricted two-pass grouped Top-K, and unordered grouped `LIMIT` are owned
+/// restricted two-pass grouped Top-K, and raw-key count-only LIMIT are owned
 /// exclusively by `oracle/fused/` (REQ-008: no selectable duplicates).
 fn try_fuse_node(
     node: &Arc<dyn ExecutionPlan>,
     parent_requires_hash: bool,
 ) -> Option<Arc<dyn ExecutionPlan>> {
+    // Retain the physical limit so a stalled or declined pilot can fall back to
+    // complete grouping without changing output cardinality.
+    if !parent_requires_hash && let Some(fused) = try_fuse_limit(node, None) {
+        return Some(fused);
+    }
+
     // 1. SortExec(fetch = Some(K)) over optional CoalescePartitionsExec / ProjectionExec
     //    and optional pushable HAVING FilterExec directly above AggregateExec.
     if let Some(sort) = node.downcast_ref::<SortExec>()
@@ -132,7 +139,7 @@ fn try_fuse_node(
         let agg_needs_hash = parent_requires_hash && !had_coalesce && sort.preserve_partitioning();
         if let Some(agg) = peeled.downcast_ref::<AggregateExec>()
             && let Some(spec) = extract_top_k_spec_through_wrappers(sort, limit, &wrappers)
-            && let Some(fused) = try_fuse_aggregate(agg, Some(spec), None, agg_needs_hash)
+            && let Some(fused) = try_fuse_aggregate(agg, Some(spec), None, agg_needs_hash, None)
         {
             let child = rewrap_pass_through(fused, &wrappers)?;
             let new_sort = SortExec::new(sort.expr().clone(), child)
@@ -148,8 +155,13 @@ fn try_fuse_node(
             let inner_needs_hash = agg_needs_hash && !inner_had_coalesce;
             if let Some(agg) = inner_node.downcast_ref::<AggregateExec>()
                 && let Some(spec) = extract_top_k_spec_through_wrappers(sort, limit, &wrappers)
-                && let Some(fused) =
-                    try_fuse_aggregate(agg, Some(spec), Some(filter.predicate()), inner_needs_hash)
+                && let Some(fused) = try_fuse_aggregate(
+                    agg,
+                    Some(spec),
+                    Some(filter.predicate()),
+                    inner_needs_hash,
+                    None,
+                )
             {
                 let mut child = fused;
                 if inner_had_coalesce {
@@ -172,7 +184,7 @@ fn try_fuse_node(
         let inner_needs_hash = parent_requires_hash && !inner_had_coalesce;
         if let Some(agg) = inner_node.downcast_ref::<AggregateExec>()
             && let Some(fused) =
-                try_fuse_aggregate(agg, None, Some(filter.predicate()), inner_needs_hash)
+                try_fuse_aggregate(agg, None, Some(filter.predicate()), inner_needs_hash, None)
         {
             return if inner_had_coalesce {
                 Some(Arc::new(CoalescePartitionsExec::new(fused)))
@@ -183,14 +195,54 @@ fn try_fuse_node(
     }
 
     // 3. Standalone AggregateExec (Final, Single, or follower Partial) without
-    //    `fetch` (unordered grouped LIMIT is owned by `oracle/fused/`).
+    //    `fetch`.
     if let Some(agg) = node.downcast_ref::<AggregateExec>()
         && agg.fetch().is_none()
     {
-        return try_fuse_aggregate(agg, None, None, parent_requires_hash);
+        return try_fuse_aggregate(agg, None, None, parent_requires_hash, None);
     }
 
     None
+}
+
+/// Follows only a bounded, unordered path to a final aggregate. Keep every
+/// wrapper, including partition coalescing and the fallback LIMIT. A filter,
+/// ordering, OFFSET or computed projection is a semantic boundary.
+fn try_fuse_limit(
+    node: &Arc<dyn ExecutionPlan>,
+    bound: Option<usize>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let (child, fetch) = if let Some(limit) = node.downcast_ref::<GlobalLimitExec>() {
+        if limit.skip() != 0 {
+            return None;
+        }
+        (limit.input(), Some(limit.fetch()?))
+    } else if let Some(limit) = node.downcast_ref::<LocalLimitExec>() {
+        (limit.input(), Some(limit.fetch()))
+    } else if let Some(coalesce) = node.downcast_ref::<CoalescePartitionsExec>() {
+        (coalesce.input(), coalesce.fetch())
+    } else if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
+        if projection
+            .expr()
+            .iter()
+            .any(|p| !(p.expr.as_ref() as &dyn Any).is::<Column>())
+        {
+            return None;
+        }
+        (projection.input(), None)
+    } else {
+        let limit = bound?;
+        let agg = node.downcast_ref::<AggregateExec>()?;
+        return try_fuse_aggregate(agg, None, None, false, Some(limit));
+    };
+    let limit = bound.into_iter().chain(fetch).min()?;
+    let rewritten = try_fuse_limit(child, Some(limit))?;
+    node.clone()
+        .replace_children(
+            vec![rewritten],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .ok()
 }
 
 /// Pass-through wrappers allowed between `SortExec(fetch=K)` and `AggregateExec`
@@ -802,6 +854,7 @@ fn try_fuse_aggregate(
     top_k: Option<TopKSpec>,
     having_expr: Option<&Arc<dyn PhysicalExpr>>,
     parent_requires_hash: bool,
+    unordered_limit: Option<usize>,
 ) -> Option<Arc<dyn ExecutionPlan>> {
     if has_unsupported_agg_clauses(outer, false) {
         return None;
@@ -829,7 +882,7 @@ fn try_fuse_aggregate(
         }
         AggregateMode::Partial => {
             // Distributed follower Partial mode: no TopK or HAVING pushdown.
-            if top_k.is_some() || having_expr.is_some() {
+            if top_k.is_some() || having_expr.is_some() || unordered_limit.is_some() {
                 return None;
             }
             (AggregateOutputMode::Partial, outer)
@@ -1000,6 +1053,15 @@ fn try_fuse_aggregate(
         None => Vec::new(),
     };
     let mut layout = KeyLayout::choose_with_case(&key_cols, &case_selects);
+    if unordered_limit.is_some()
+        && (matches!(layout, KeyLayout::Empty | KeyLayout::RowBytes(_))
+            || has_trimmed_keys
+            || !builder.computed_cols.is_empty()
+            || (bottom_agg.aggr_expr().len() == 1
+                && is_count_star_aggr(&bottom_agg.aggr_expr()[0])))
+    {
+        return None;
+    }
 
     // Remap `top_k` sort column indices from `outer.schema()` to the trimmed
     // aggregate output schema when redundant dependent keys were removed.
@@ -1051,7 +1113,7 @@ fn try_fuse_aggregate(
             output_mode,
             having,
             top_k: effective_top_k,
-            unordered_limit: None,
+            unordered_limit,
             output_partitions,
             output_schema: Arc::clone(&agg_output_schema),
         }));
@@ -1710,6 +1772,116 @@ mod tests {
             }
         }
         None
+    }
+
+    /// Exercises the production rewrite and final aggregation over multiple files.
+    /// Both locked key choices have the same complete sum.
+    #[tokio::test]
+    async fn byte_governed_morsel_limit_and_dict_eval_contract_unordered_limit_sum() {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "k",
+                Arc::new(Int32Array::from(vec![1, 2])) as arrow::array::ArrayRef,
+            ),
+            (
+                "v",
+                Arc::new(Int32Array::from(vec![3, 3])) as arrow::array::ArrayRef,
+            ),
+        ])
+        .expect("batch");
+        let ctx = super::super::tests::setup_vortex_table(&[batch.clone(), batch], 2, None).await;
+        let plan = ctx
+            .sql("SELECT k, SUM(v) FROM t GROUP BY k LIMIT 1")
+            .await
+            .expect("sort-free aggregate")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = crate::oracle::fused::fuse_vortex_plans(plan);
+        let agg = find_vortex_agg(&fused).expect("Vortex aggregate");
+        assert_eq!(
+            agg.spec.unordered_limit,
+            Some(1),
+            "{}",
+            displayable(fused.as_ref()).indent(true)
+        );
+        let rows = collect(fused, ctx.task_ctx()).await.expect("execute");
+        let result = concat_batches(&rows[0].schema(), &rows).expect("concatenate");
+        assert_eq!(result.num_rows(), 1);
+        assert_eq!(
+            result
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("sum")
+                .value(0),
+            6
+        );
+        assert!(ctx.runtime_env().memory_pool.reserved() > 0);
+        drop(result);
+        drop(rows);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+
+    /// A stalled pilot must still apply LIMIT after ordinary grouping. HAVING
+    /// must see complete groups before any keys can be discarded.
+    #[tokio::test]
+    async fn unordered_limit_preserves_fallback_bound_and_having() {
+        let batches = [1, 1, 2, 3].map(|key| {
+            RecordBatch::try_from_iter([
+                (
+                    "k",
+                    Arc::new(Int32Array::from(vec![key])) as arrow::array::ArrayRef,
+                ),
+                (
+                    "v",
+                    Arc::new(Int32Array::from(vec![3])) as arrow::array::ArrayRef,
+                ),
+            ])
+            .expect("batch")
+        });
+        let ctx = super::super::tests::setup_vortex_table(&batches, 1, None).await;
+        for (clause, limit, expected_rows) in [("", Some(2), 2), ("HAVING SUM(v) > 3", None, 1)] {
+            let plan = ctx
+                .sql(&format!(
+                    "SELECT k, SUM(v) FROM t GROUP BY k {clause} LIMIT 2"
+                ))
+                .await
+                .expect("SQL")
+                .create_physical_plan()
+                .await
+                .expect("plan");
+            let fused = crate::oracle::fused::fuse_vortex_plans(plan);
+            let agg = find_vortex_agg(&fused).expect("aggregate");
+            assert_eq!(
+                agg.spec.unordered_limit,
+                limit,
+                "{}",
+                displayable(fused.as_ref()).indent(true)
+            );
+            let rows = collect(fused, ctx.task_ctx()).await.expect("execute");
+            let result = concat_batches(&rows[0].schema(), &rows).expect("concatenate");
+            assert_eq!(result.num_rows(), expected_rows);
+            let keys = result
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("keys");
+            let sums = result
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("sum");
+            for row in 0..expected_rows {
+                assert_eq!(sums.value(row), if keys.value(row) == 1 { 6 } else { 3 });
+                if limit.is_none() {
+                    assert_eq!(keys.value(row), 1);
+                }
+            }
+            drop(result);
+            drop(rows);
+            assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+        }
     }
 
     /// Proves Q35 redundant dependent integer-offset key trimming:

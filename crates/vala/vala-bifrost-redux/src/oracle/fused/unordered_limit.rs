@@ -1,75 +1,12 @@
-//! Morsel-0 semi-join pilot for unordered grouped `LIMIT K` queries in `oracle/fused/`.
-//!
-//! When an unordered `GlobalLimitExec(skip = 0, fetch = Some(K))` or
-//! `LocalLimitExec(fetch = K)` sits directly above a grouped aggregate (with no
-//! `SortExec`, no `FilterExec`/`HAVING`, and a non-`Empty` key layout),
-//! [`run_unordered_limit_pilot`] scans the first morsel(s) up to a small row
-//! budget until `K` distinct keys are observed:
-//!
-//! - **`LIMIT 0`:** immediately returns [`LockedKeys::Empty`] without opening
-//!   any morsel.
-//! - **Locked (`>= K` distinct keys found):** builds a tiny L1-resident
-//!   [`LockedKeys`] set (`Arc<LockedKeys>`) broadcast to all workers. Every
-//!   worker then aggregates ALL contributing selected rows across BOTH
-//!   [`PilotResult::replayed_batches`] (including any trailing batches drained
-//!   from the pilot morsel) AND all remaining morsels in `scheduler` for the `K`
-//!   locked keys, producing **exact** complete group aggregates across the full
-//!   table (never partial first-span counts).
-//! - **Fallback (`< K` distinct keys found):** returns all already-read
-//!   [`VortexScanBatch`]es (accounted against the [`MemoryPool`]) so normal
-//!   full aggregation replays them without losing or double-counting a single row.
+//! Work diagnostics for unordered grouped LIMIT.
 
-#[cfg(test)]
-use std::sync::Arc;
-
-#[cfg(test)]
-use datafusion::common::hash_utils::LocalByteHasher;
-#[cfg(test)]
-use datafusion::datasource::physical_plan::FileScanConfig;
-#[cfg(test)]
-use datafusion::error::Result as DataFusionResult;
-#[cfg(test)]
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
-#[cfg(test)]
-use datafusion::object_store::ObjectStore;
-#[cfg(test)]
-use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
-#[cfg(test)]
-use futures_util::StreamExt as _;
-#[cfg(test)]
-use vortex::array::VortexSessionExecute as _;
-#[cfg(test)]
-use vortex_datafusion::{VortexScanBatch, VortexSource};
 
-#[cfg(test)]
-use super::memory::FusedReservation;
 use super::work_diagnostics_enabled;
-#[cfg(test)]
-use crate::oracle::vortex_engine::dict_eval::{
-    ComputedColSpec, DictEvalCache, DictEvalCtx, SharedDictEvalRegistry, materialize_computed_cols,
-};
-#[cfg(test)]
-use crate::oracle::vortex_engine::german_str::{
-    BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore, mix_u128,
-    table_hash,
-};
-#[cfg(test)]
-use crate::oracle::vortex_engine::key_layout::{GroupKey, KeyLayout};
-#[cfg(test)]
-use crate::oracle::vortex_engine::morsel::MorselScheduler;
-#[cfg(test)]
-use crate::oracle::vortex_engine::vector::{
-    DictValuesCache, WorkerScratch, peel_scan_batch, resolve_str_segment,
-};
 
 /// Pinned DataFusion `MetricValue::Count` name for locked unordered-LIMIT
 /// pilot groups when work diagnostics are explicitly enabled.
 pub(crate) const UNORDERED_LIMIT_LOCKED_GROUPS_METRIC: &str = "unordered_limit_locked_groups";
-
-/// Maximum rows scanned by the Morsel-0 pilot before falling back to full aggregation.
-#[cfg(test)]
-const PILOT_MAX_ROWS: usize = 65_536;
 
 /// Records `locked_groups` under [`UNORDERED_LIMIT_LOCKED_GROUPS_METRIC`] on
 /// `metrics` ONLY when [`work_diagnostics_enabled`] is `true`.
@@ -88,616 +25,16 @@ pub(crate) fn record_unordered_limit_locked_groups(
     }
 }
 
-/// Generic L1-resident lookup table for fixed-width locked keys (`u32`, `u64`, `u128`),
-/// supporting single-column `NULL` side-accumulator keys via `null_slot`.
-#[cfg(test)]
-pub(crate) struct LockedFixedTable<K: GroupKey> {
-    /// Probe table mapping key hash -> slot index `0..keys.len()`.
-    pub(crate) table: FlatTagTable<u32>,
-    /// Locked keys in slot order (`None` represents the single-column `NULL` key).
-    pub(crate) keys: Vec<Option<K>>,
-    /// Dedicated slot index for the single-column `NULL` key when present.
-    pub(crate) null_slot: Option<usize>,
-}
-
-#[cfg(test)]
-impl<K: GroupKey> LockedFixedTable<K> {
-    /// Inserts a non-null `key` if not already present, returning `true` when `keys.len() >= limit`.
-    #[inline]
-    fn insert_up_to(&mut self, key: K, limit: usize) -> bool {
-        let empty_store = StrStore::new(&[], &[]);
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let th = table_hash(key.hash_key(&empty_store, &hasher));
-        let next_idx = u32::try_from(self.keys.len()).expect("pilot keys fit in u32");
-        let keys_ref = &self.keys;
-        let (_, ins) = self.table.get_or_insert_with(
-            th,
-            |&i| keys_ref[i as usize].is_some_and(|k| k.eq_key(key, &empty_store)),
-            |&i| {
-                let k = keys_ref[i as usize].expect("non-null key in table");
-                table_hash(k.hash_key(&empty_store, &hasher))
-            },
-            || next_idx,
-        );
-        if ins {
-            self.keys.push(Some(key));
-            return self.keys.len() >= limit;
-        }
-        false
-    }
-
-    /// Inserts the single-column `NULL` key if not already present, returning `true` when `keys.len() >= limit`.
-    #[inline]
-    fn insert_null_up_to(&mut self, limit: usize) -> bool {
-        if self.null_slot.is_some() {
-            return false;
-        }
-        let slot = self.keys.len();
-        self.keys.push(None);
-        self.null_slot = Some(slot);
-        self.keys.len() >= limit
-    }
-}
-
-/// L1-resident lookup table for locked [`GermanStr`] keys backed by an owned
-/// pilot byte arena.
-#[cfg(test)]
-pub(crate) struct LockedStrTable {
-    /// Probe table mapping key hash -> slot index `0..keys.len()`.
-    pub(crate) table: FlatTagTable<u32>,
-    /// Locked string keys (inline or referencing `arena`).
-    pub(crate) keys: Vec<GermanStr>,
-    /// Precomputed hashes aligned with `keys`.
-    pub(crate) hashes: Vec<u64>,
-    /// Owned pilot byte arena for locked strings `> 12 B`.
-    pub(crate) arena: Vec<u8>,
-}
-
-#[cfg(test)]
-impl LockedStrTable {
-    /// Looks up a [`GermanStr`] key with precomputed `hash` against `worker_store`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn lookup(
-        &self,
-        hash: u64,
-        key: GermanStr,
-        worker_store: &StrStore<'_>,
-    ) -> Option<usize> {
-        let locked_store = StrStore::single(&[], &self.arena);
-        let th = table_hash(hash);
-        self.table
-            .find(th, |&idx| {
-                let i = idx as usize;
-                self.hashes[i] == hash
-                    && worker_store.with_bytes(key, |wb| {
-                        locked_store.with_bytes(self.keys[i], |lb| wb == lb)
-                    })
-            })
-            .map(|&idx| idx as usize)
-    }
-}
-
-/// L1-resident lookup table for locked `(u128, GermanStr)` keys with a compact
-/// fixed-key pre-filter so non-matching rows skip string resolution.
-#[cfg(test)]
-pub(crate) struct LockedFixedPlusStrTable {
-    /// Locked `(fixed, str)` keys.
-    pub(crate) keys: Vec<(u128, GermanStr)>,
-    /// Precomputed combined hashes aligned with `keys`.
-    pub(crate) hashes: Vec<u64>,
-    /// Owned pilot byte arena for locked strings `> 12 B`.
-    pub(crate) arena: Vec<u8>,
-    /// Distinct locked fixed-width key words for O(1) fixed-first short-circuit.
-    pub(crate) fixed_filter: Vec<u128>,
-}
-
-/// Immutable L1-resident set of `K` locked keys broadcast to all workers.
-#[cfg(test)]
-pub(crate) enum LockedKeys {
-    /// Zero locked keys (`LIMIT 0` short-circuit).
-    Empty,
-    /// Locked `u32` fixed-width keys.
-    U32(LockedFixedTable<u32>),
-    /// Locked `u64` fixed-width keys.
-    U64(LockedFixedTable<u64>),
-    /// Locked `u128` fixed-width keys.
-    U128(LockedFixedTable<u128>),
-    /// Locked [`GermanStr`] keys backed by owned pilot byte arena.
-    Str(LockedStrTable),
-    /// Locked `(u128, GermanStr)` keys backed by owned pilot byte arena.
-    FixedPlusStr(LockedFixedPlusStrTable),
-}
-
-#[cfg(test)]
-impl LockedKeys {
-    /// Returns the number of locked keys (`K`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::U32(t) => t.keys.len(),
-            Self::U64(t) => t.keys.len(),
-            Self::U128(t) => t.keys.len(),
-            Self::Str(t) => t.keys.len(),
-            Self::FixedPlusStr(t) => t.keys.len(),
-        }
-    }
-
-    /// Estimates heap bytes retained by the locked key table and arena.
-    #[must_use]
-    pub(crate) fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::U32(t) => t.keys.capacity().saturating_mul(size_of::<Option<u32>>()),
-            Self::U64(t) => t.keys.capacity().saturating_mul(size_of::<Option<u64>>()),
-            Self::U128(t) => t.keys.capacity().saturating_mul(size_of::<Option<u128>>()),
-            Self::Str(t) => t
-                .keys
-                .capacity()
-                .saturating_mul(size_of::<GermanStr>())
-                .saturating_add(t.hashes.capacity().saturating_mul(size_of::<u64>()))
-                .saturating_add(t.arena.capacity()),
-            Self::FixedPlusStr(t) => t
-                .keys
-                .capacity()
-                .saturating_mul(size_of::<(u128, GermanStr)>())
-                .saturating_add(t.hashes.capacity().saturating_mul(size_of::<u64>()))
-                .saturating_add(t.arena.capacity())
-                .saturating_add(t.fixed_filter.capacity().saturating_mul(size_of::<u128>())),
-        }
-    }
-}
-
-/// Result of running the Morsel-0 unordered-LIMIT pilot.
-#[cfg(test)]
-pub(crate) struct PilotResult {
-    /// Locked `K` keys if the pilot found `>= K` distinct keys (or `LIMIT 0`), else `None`.
-    pub(crate) locked: Option<Arc<LockedKeys>>,
-    /// Memory reservation accounting for `locked` (released when the result drops).
-    pub(crate) locked_reservation: FusedReservation,
-    /// All batches read by the pilot (must be processed by workers alongside all
-    /// remaining morsels so no contributing rows for locked groups are ever lost).
-    pub(crate) replayed_batches: Vec<VortexScanBatch>,
-    /// Memory reservation accounting for `replayed_batches` (released once workers drain them).
-    pub(crate) replayed_reservation: MemoryReservation,
-}
-
-/// Parameters for running the Morsel-0 unordered-LIMIT pilot.
-#[cfg(test)]
-pub(crate) struct PilotContext<'a> {
-    /// Target number of distinct keys `K`.
-    pub(crate) limit: usize,
-    /// Key layout.
-    pub(crate) layout: &'a KeyLayout,
-    /// Scan column projection indices.
-    pub(crate) needed_cols: &'a [usize],
-    /// Computed columns materialized onto `DecodedSegment::columns`.
-    pub(crate) computed_cols: &'a [ComputedColSpec],
-    /// Work-stealing scheduler to pop the pilot morsel from.
-    pub(crate) scheduler: &'a MorselScheduler,
-    /// Underlying Vortex source.
-    pub(crate) vortex_source: &'a VortexSource,
-    /// File scan configuration.
-    pub(crate) file_scan_config: &'a FileScanConfig,
-    /// Object store backing the files.
-    pub(crate) object_store: &'a Arc<dyn ObjectStore>,
-    /// Shared borrowed dictionary registry.
-    pub(crate) shared_dicts: &'a SharedBorrowedDictRegistry,
-    /// Query-scoped single-flight dictionary evaluation registry.
-    pub(crate) shared_eval: &'a SharedDictEvalRegistry,
-    /// Vortex session.
-    pub(crate) session: &'a vortex::session::VortexSession,
-    /// Task memory pool for accounting `replayed_batches`.
-    pub(crate) memory_pool: &'a Arc<dyn MemoryPool>,
-}
-
-/// Runs the Morsel-0 pilot over `scheduler` to discover `limit` distinct keys.
-///
-/// Always returns every batch read during the pilot (including any remaining
-/// batches drained from the popped pilot morsel) in
-/// [`PilotResult::replayed_batches`] so workers consume all contributing
-/// selected rows across every span and file whether locking succeeds or falls
-/// back.
-///
-/// # Errors
-///
-/// Returns a [`datafusion::error::DataFusionError`] if opening/scanning fails
-/// or memory reservation hits the pool limit.
-#[cfg(test)]
-pub(crate) async fn run_unordered_limit_pilot(
-    pctx: PilotContext<'_>,
-) -> DataFusionResult<PilotResult> {
-    let PilotContext {
-        limit,
-        layout,
-        needed_cols,
-        computed_cols,
-        scheduler,
-        vortex_source,
-        file_scan_config,
-        object_store,
-        shared_dicts,
-        shared_eval,
-        session,
-        memory_pool,
-    } = pctx;
-    let replayed_reservation =
-        MemoryConsumer::new("FusedAggregateExec::pilot_replay").register(memory_pool);
-    let mut locked_reservation =
-        FusedReservation::new("FusedAggregateExec::pilot_locked", memory_pool);
-
-    if limit == 0 {
-        return Ok(PilotResult {
-            locked: Some(Arc::new(LockedKeys::Empty)),
-            locked_reservation,
-            replayed_batches: Vec::new(),
-            replayed_reservation,
-        });
-    }
-    if matches!(layout, KeyLayout::Empty | KeyLayout::RowBytes(_)) {
-        return Ok(PilotResult {
-            locked: None,
-            locked_reservation,
-            replayed_batches: Vec::new(),
-            replayed_reservation,
-        });
-    }
-
-    let mut replayed_batches = Vec::new();
-    let mut rows_seen = 0usize;
-    let mut dict_cache = DictValuesCache::default();
-    let mut eval_cache = DictEvalCache::default();
-    let mut pilot_scratch_res =
-        FusedReservation::new("FusedAggregateExec::pilot_scratch", memory_pool);
-    let mut local_dicts = shared_dicts.snapshot();
-    let mut scratch_arena = StrArena::new();
-    let mut locked_arena = StrArena::new();
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let mut ctx = session.create_execution_ctx();
-
-    let init_cap = limit.min(1024);
-    let mut u32_tbl = LockedFixedTable::<u32> {
-        table: FlatTagTable::with_capacity(init_cap),
-        keys: Vec::new(),
-        null_slot: None,
-    };
-    let mut u64_tbl = LockedFixedTable::<u64> {
-        table: FlatTagTable::with_capacity(init_cap),
-        keys: Vec::new(),
-        null_slot: None,
-    };
-    let mut u128_tbl = LockedFixedTable::<u128> {
-        table: FlatTagTable::with_capacity(init_cap),
-        keys: Vec::new(),
-        null_slot: None,
-    };
-    let mut str_table: FlatTagTable<u32> = FlatTagTable::with_capacity(init_cap);
-    let mut str_keys: Vec<GermanStr> = Vec::new();
-    let mut fps_keys: Vec<(u128, GermanStr)> = Vec::new();
-    let mut str_hashes: Vec<u64> = Vec::new();
-    let mut fixed_buf: Vec<u128> = Vec::new();
-    let mut valid_buf: Vec<u8> = Vec::new();
-    let mut str_buf: Vec<(GermanStr, u64)> = Vec::new();
-
-    let mut found_k = false;
-
-    while rows_seen < PILOT_MAX_ROWS && !found_k {
-        let Some(morsel) = scheduler.pop_pilot() else {
-            break;
-        };
-        let open_fut = vortex_source.open_scan_batches(
-            Arc::clone(object_store),
-            file_scan_config,
-            morsel.group_idx,
-            morsel.file,
-        )?;
-        let mut stream = open_fut.await?;
-        while let Some(item) = stream.next().await {
-            let batch = item?;
-            replayed_reservation.try_grow(estimate_scan_batch_bytes(&batch))?;
-            let batch_for_peel = match &batch {
-                VortexScanBatch::Vortex(a) => VortexScanBatch::Vortex(a.clone()),
-                VortexScanBatch::Arrow(b) => VortexScanBatch::Arrow(b.clone()),
-            };
-            replayed_batches.push(batch);
-
-            let mut segments = peel_scan_batch(batch_for_peel, needed_cols, &mut ctx)?;
-            for seg in &mut segments {
-                let mut eval_ctx = DictEvalCtx {
-                    cache: &mut eval_cache,
-                    shared_eval,
-                    shared_dicts: Some(shared_dicts),
-                    session,
-                    ctx: &mut ctx,
-                };
-                materialize_computed_cols(seg, computed_cols, &mut eval_ctx)?;
-                pilot_scratch_res.sync(
-                    eval_cache
-                        .allocated_bytes()
-                        .saturating_add(dict_cache.allocated_bytes())
-                        .saturating_add(scratch_arena.allocated_bytes()),
-                )?;
-                rows_seen += seg.len;
-                match layout {
-                    KeyLayout::FixedU32(schema) => {
-                        let has_nulls = schema.pack_segment_u128_with_nulls(
-                            seg,
-                            &mut dict_cache,
-                            &mut ctx,
-                            &mut fixed_buf,
-                            &mut valid_buf,
-                        )?;
-                        if has_nulls {
-                            for (r, &w) in fixed_buf.iter().enumerate() {
-                                let hit = if valid_buf[r] != 0 {
-                                    let k = u32::try_from(w).expect("FixedU32 fits in u32");
-                                    u32_tbl.insert_up_to(k, limit)
-                                } else {
-                                    u32_tbl.insert_null_up_to(limit)
-                                };
-                                if hit {
-                                    found_k = true;
-                                    break;
-                                }
-                            }
-                        } else {
-                            for &w in &fixed_buf {
-                                let k = u32::try_from(w).expect("FixedU32 fits in u32");
-                                if u32_tbl.insert_up_to(k, limit) {
-                                    found_k = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    KeyLayout::FixedU64(schema) => {
-                        let has_nulls = schema.pack_segment_u128_with_nulls(
-                            seg,
-                            &mut dict_cache,
-                            &mut ctx,
-                            &mut fixed_buf,
-                            &mut valid_buf,
-                        )?;
-                        if has_nulls {
-                            for (r, &w) in fixed_buf.iter().enumerate() {
-                                let hit = if valid_buf[r] != 0 {
-                                    let k = u64::try_from(w).expect("FixedU64 fits in u64");
-                                    u64_tbl.insert_up_to(k, limit)
-                                } else {
-                                    u64_tbl.insert_null_up_to(limit)
-                                };
-                                if hit {
-                                    found_k = true;
-                                    break;
-                                }
-                            }
-                        } else {
-                            for &w in &fixed_buf {
-                                let k = u64::try_from(w).expect("FixedU64 fits in u64");
-                                if u64_tbl.insert_up_to(k, limit) {
-                                    found_k = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    KeyLayout::FixedU128(schema) => {
-                        schema.pack_segment_u128(seg, &mut dict_cache, &mut ctx, &mut fixed_buf)?;
-                        for &k in &fixed_buf {
-                            if u128_tbl.insert_up_to(k, limit) {
-                                found_k = true;
-                                break;
-                            }
-                        }
-                    }
-                    KeyLayout::GermanStr(schema) => {
-                        let mut scratch = WorkerScratch {
-                            dict_cache: &mut dict_cache,
-                            shared_dicts,
-                            shared_eval: Some(shared_eval),
-                            local_dicts: &mut local_dicts,
-                            arena: &mut scratch_arena,
-                            hasher: &hasher,
-                            ctx: &mut ctx,
-                        };
-                        resolve_str_segment(
-                            &seg.columns[schema.proj_col],
-                            seg.len,
-                            &mut scratch,
-                            &mut str_buf,
-                        )?;
-                        let wstore = StrStore::single(&local_dicts, scratch_arena.as_slice());
-                        for &(gs, h) in &str_buf {
-                            let lstore = StrStore::single(&[], locked_arena.as_slice());
-                            let th = table_hash(h);
-                            let next_idx =
-                                u32::try_from(str_keys.len()).expect("pilot keys fit in u32");
-                            let (_, ins) = str_table.get_or_insert_with(
-                                th,
-                                |&i| {
-                                    let idx = i as usize;
-                                    str_hashes[idx] == h
-                                        && wstore.with_bytes(gs, |wb| {
-                                            lstore.with_bytes(str_keys[idx], |lb| wb == lb)
-                                        })
-                                },
-                                |&i| table_hash(str_hashes[i as usize]),
-                                || next_idx,
-                            );
-                            if ins {
-                                let extra_bytes = wstore
-                                    .with_bytes(gs, |opt| opt.map_or(0, <[u8]>::len))
-                                    .saturating_add(size_of::<GermanStr>() + size_of::<u64>());
-                                let projected_locked = locked_arena
-                                    .allocated_bytes()
-                                    .saturating_add(
-                                        str_keys.capacity().saturating_mul(size_of::<GermanStr>()),
-                                    )
-                                    .saturating_add(
-                                        str_hashes.capacity().saturating_mul(size_of::<u64>()),
-                                    )
-                                    .saturating_add(extra_bytes);
-                                locked_reservation.sync(projected_locked)?;
-                                let stored = wstore.with_bytes(gs, |opt| {
-                                    GermanStr::from_opt_bytes_in_arena(opt, &mut locked_arena)
-                                });
-                                str_keys.push(stored);
-                                str_hashes.push(h);
-                                if str_keys.len() >= limit {
-                                    found_k = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    KeyLayout::FixedPlusStr(schema) => {
-                        schema.fixed_schema.pack_segment_u128(
-                            seg,
-                            &mut dict_cache,
-                            &mut ctx,
-                            &mut fixed_buf,
-                        )?;
-                        let mut scratch = WorkerScratch {
-                            dict_cache: &mut dict_cache,
-                            shared_dicts,
-                            shared_eval: Some(shared_eval),
-                            local_dicts: &mut local_dicts,
-                            arena: &mut scratch_arena,
-                            hasher: &hasher,
-                            ctx: &mut ctx,
-                        };
-                        resolve_str_segment(
-                            &seg.columns[schema.str_col.proj_col],
-                            seg.len,
-                            &mut scratch,
-                            &mut str_buf,
-                        )?;
-                        let wstore = StrStore::single(&local_dicts, scratch_arena.as_slice());
-                        for (&fixed, &(gs, sh)) in fixed_buf.iter().zip(&str_buf) {
-                            let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                            let lstore = StrStore::single(&[], locked_arena.as_slice());
-                            let th = table_hash(h);
-                            let next_idx =
-                                u32::try_from(fps_keys.len()).expect("pilot keys fit in u32");
-                            let (_, ins) = str_table.get_or_insert_with(
-                                th,
-                                |&i| {
-                                    let idx = i as usize;
-                                    str_hashes[idx] == h
-                                        && fps_keys[idx].0 == fixed
-                                        && wstore.with_bytes(gs, |wb| {
-                                            lstore.with_bytes(fps_keys[idx].1, |lb| wb == lb)
-                                        })
-                                },
-                                |&i| table_hash(str_hashes[i as usize]),
-                                || next_idx,
-                            );
-                            if ins {
-                                let extra_bytes = wstore
-                                    .with_bytes(gs, |opt| opt.map_or(0, <[u8]>::len))
-                                    .saturating_add(
-                                        size_of::<(u128, GermanStr)>() + size_of::<u64>(),
-                                    );
-                                let projected_locked = locked_arena
-                                    .allocated_bytes()
-                                    .saturating_add(fps_keys.capacity().saturating_mul(size_of::<(
-                                        u128,
-                                        GermanStr,
-                                    )>(
-                                    )))
-                                    .saturating_add(
-                                        str_hashes.capacity().saturating_mul(size_of::<u64>()),
-                                    )
-                                    .saturating_add(extra_bytes);
-                                locked_reservation.sync(projected_locked)?;
-                                let stored = wstore.with_bytes(gs, |opt| {
-                                    GermanStr::from_opt_bytes_in_arena(opt, &mut locked_arena)
-                                });
-                                fps_keys.push((fixed, stored));
-                                str_hashes.push(h);
-                                if fps_keys.len() >= limit {
-                                    found_k = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    KeyLayout::Empty | KeyLayout::RowBytes(_) => {}
-                }
-                if found_k {
-                    break;
-                }
-            }
-            if found_k || rows_seen >= PILOT_MAX_ROWS {
-                break;
-            }
-        }
-        // Drain any remaining batches from this popped morsel so no contributing
-        // rows for locked pilot groups are ever dropped.
-        while let Some(item) = stream.next().await {
-            let batch = item?;
-            replayed_reservation.try_grow(estimate_scan_batch_bytes(&batch))?;
-            replayed_batches.push(batch);
-        }
-    }
-
-    let locked = if found_k {
-        Some(Arc::new(match layout {
-            KeyLayout::FixedU32(_) => LockedKeys::U32(u32_tbl),
-            KeyLayout::FixedU64(_) => LockedKeys::U64(u64_tbl),
-            KeyLayout::FixedU128(_) => LockedKeys::U128(u128_tbl),
-            KeyLayout::GermanStr(_) => LockedKeys::Str(LockedStrTable {
-                table: str_table,
-                keys: str_keys,
-                hashes: str_hashes,
-                arena: locked_arena.into_vec(),
-            }),
-            KeyLayout::FixedPlusStr(_) => {
-                let mut fixed_filter: Vec<u128> = Vec::with_capacity(fps_keys.len());
-                for &(f, _) in &fps_keys {
-                    if !fixed_filter.contains(&f) {
-                        fixed_filter.push(f);
-                    }
-                }
-                LockedKeys::FixedPlusStr(LockedFixedPlusStrTable {
-                    keys: fps_keys,
-                    hashes: str_hashes,
-                    arena: locked_arena.into_vec(),
-                    fixed_filter,
-                })
-            }
-            KeyLayout::Empty | KeyLayout::RowBytes(_) => unreachable!(),
-        }))
-    } else {
-        None
-    };
-
-    let locked_bytes = locked.as_deref().map_or(0, LockedKeys::retained_bytes);
-    locked_reservation.sync_exact(locked_bytes)?;
-
-    Ok(PilotResult {
-        locked,
-        locked_reservation,
-        replayed_batches,
-        replayed_reservation,
-    })
-}
-
-/// Estimates heap bytes retained by a buffered [`VortexScanBatch`].
-#[cfg(test)]
-#[inline]
-fn estimate_scan_batch_bytes(batch: &VortexScanBatch) -> usize {
-    match batch {
-        VortexScanBatch::Vortex(arr) => usize::try_from(arr.nbytes()).unwrap_or(0),
-        VortexScanBatch::Arrow(rb) => rb.get_array_memory_size(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oracle::vortex_engine::{
+        dict_eval::SharedDictEvalRegistry,
+        german_str::SharedBorrowedDictRegistry,
+        key_layout::KeyLayout,
+        morsel::MorselScheduler,
+        unordered_limit::{LockedKeys, PilotContext, run_unordered_limit_pilot},
+    };
     use arrow::array::StringArray;
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
@@ -705,23 +42,30 @@ mod tests {
         ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
     };
     use datafusion::datasource::memory::DataSourceExec;
+    use datafusion::datasource::physical_plan::FileScanConfig;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::object_store::ObjectStore;
+    use datafusion::physical_plan::collect;
     use datafusion::physical_plan::metrics::MetricValue;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjPath;
+    use std::sync::Arc;
     use url::Url;
     use vortex::arrow::ArrowSessionExt as _;
     use vortex::file::WriteOptionsSessionExt as _;
     use vortex::io::object_store::ObjectStoreWrite;
     use vortex_datafusion::VortexFormat;
+    use vortex_datafusion::VortexSource;
 
     use crate::oracle::vortex_engine::key_layout::StrKeySchema;
 
+    /// Writes each input partition as one independently schedulable Vortex file.
     async fn build_multi_part_string_fixture(
         parts: &[Vec<&str>],
     ) -> (
+        SessionContext,
         Arc<dyn ObjectStore>,
         FileScanConfig,
         VortexSource,
@@ -796,7 +140,7 @@ mod tests {
             .downcast_ref::<VortexSource>()
             .expect("VortexSource")
             .clone();
-        (store, fsc, vs, session)
+        (ctx, store, fsc, vs, session)
     }
 
     /// Required Acceptance 3.6 (unordered grouped LIMIT):
@@ -807,54 +151,53 @@ mod tests {
     /// fails). Also verifies `unordered_limit_locked_groups` metric gating.
     #[tokio::test]
     async fn unordered_limit_pilot_completes_all_contributing_rows_across_spans_and_files() {
-        let (object_store, fsc, vs, session) = build_multi_part_string_fixture(&[
+        let (ctx, ..) = build_multi_part_string_fixture(&[
             vec!["alpha", "beta"],
             vec!["alpha", "beta", "gamma"],
             vec!["alpha", "beta", "delta"],
         ])
         .await;
 
-        let layout = KeyLayout::GermanStr(StrKeySchema {
-            proj_col: 0,
-            data_type: DataType::Utf8,
-            nullable: false,
-        });
-        let scheduler = MorselScheduler::new(&fsc, 1);
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-        let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
-        let shared_eval = SharedDictEvalRegistry::new(&pool);
-
-        let pilot = run_unordered_limit_pilot(PilotContext {
-            limit: 1,
-            layout: &layout,
-            needed_cols: &[0],
-            computed_cols: &[],
-            scheduler: &scheduler,
-            vortex_source: &vs,
-            file_scan_config: &fsc,
-            object_store: &object_store,
-            shared_dicts: &shared_dicts,
-            shared_eval: &shared_eval,
-            session: &session,
-            memory_pool: &pool,
-        })
-        .await
-        .expect("pilot run");
-
-        let locked = pilot.locked.expect("pilot must lock 1 group");
-        assert_eq!(locked.len(), 1);
-        let LockedKeys::Str(str_tbl) = locked.as_ref() else {
-            panic!("expected LockedKeys::Str");
-        };
-
-        // Record locked groups metric under work diagnostics and verify value == 1.
-        let metrics = ExecutionPlanMetricsSet::new();
+        let plan = ctx
+            .sql("SELECT key, COUNT(*) FROM t GROUP BY key LIMIT 1")
+            .await
+            .expect("SQL")
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let fused = super::super::fuse_vortex_plans(plan);
+        let _diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let batches = collect(Arc::clone(&fused), ctx.task_ctx())
+            .await
+            .expect("execute");
+        let batch = arrow::compute::concat_batches(&fused.schema(), &batches).expect("output");
+        assert_eq!(batch.num_rows(), 1);
+        let locked_name =
+            arrow::util::display::array_value_to_string(batch.column(0), 0).expect("key");
+        let locked_count = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("count")
+            .value(0);
+        let count = if fused
+            .downcast_ref::<super::super::FusedUnorderedLimitExec>()
+            .is_some()
         {
-            let _diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
-            record_unordered_limit_locked_groups(&metrics, 0, locked.len());
-        }
+            &fused
+        } else {
+            fused
+                .children()
+                .into_iter()
+                .find(|child| {
+                    child
+                        .downcast_ref::<super::super::FusedUnorderedLimitExec>()
+                        .is_some()
+                })
+                .expect("count-only LIMIT operator")
+        };
+        let metrics = count.metrics().expect("fused operator metrics");
         let recorded = metrics
-            .clone_inner()
             .iter()
             .find_map(|m| match m.value() {
                 MetricValue::Count { name, count }
@@ -867,64 +210,6 @@ mod tests {
             .expect("metric recorded when work diagnostics enabled");
         assert_eq!(recorded, 1);
 
-        // Now accumulate ALL contributing rows for the locked group across BOTH
-        // `pilot.replayed_batches` AND all remaining morsels in `scheduler`.
-        let mut ctx = session.create_execution_ctx();
-        let mut dict_cache = DictValuesCache::default();
-        let mut local_dicts = shared_dicts.snapshot();
-        let mut arena = StrArena::new();
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let mut str_buf: Vec<(GermanStr, u64)> = Vec::new();
-        let mut locked_count: u64 = 0;
-
-        let mut all_batches: Vec<VortexScanBatch> = pilot.replayed_batches;
-        drop(pilot.replayed_reservation);
-        drop(pilot.locked_reservation);
-        while let Some(morsel) = scheduler.next_for_worker(0) {
-            let mut stream = vs
-                .open_scan_batches(
-                    Arc::clone(&object_store),
-                    &fsc,
-                    morsel.group_idx,
-                    morsel.file,
-                )
-                .expect("open")
-                .await
-                .expect("stream");
-            while let Some(item) = stream.next().await {
-                all_batches.push(item.expect("batch"));
-            }
-        }
-
-        for batch in all_batches {
-            let segs = peel_scan_batch(batch, &[0], &mut ctx).expect("peel");
-            for seg in &segs {
-                let mut scratch = WorkerScratch {
-                    dict_cache: &mut dict_cache,
-                    shared_dicts: &shared_dicts,
-                    shared_eval: Some(&shared_eval),
-                    local_dicts: &mut local_dicts,
-                    arena: &mut arena,
-                    hasher: &hasher,
-                    ctx: &mut ctx,
-                };
-                resolve_str_segment(&seg.columns[0], seg.len, &mut scratch, &mut str_buf)
-                    .expect("resolve");
-                let wstore = StrStore::single(&local_dicts, arena.as_slice());
-                for &(gs, h) in &str_buf {
-                    if str_tbl.lookup(h, gs, &wstore).is_some() {
-                        locked_count += 1;
-                    }
-                }
-            }
-        }
-
-        let locked_store = StrStore::single(&[], &str_tbl.arena);
-        let locked_name = locked_store.with_bytes(str_tbl.keys[0], |b| {
-            std::str::from_utf8(b.expect("non-null key"))
-                .expect("utf8")
-                .to_owned()
-        });
         assert!(
             locked_name == "alpha" || locked_name == "beta",
             "locked pilot key must be one of the two early pilot groups, got {locked_name}"
@@ -933,13 +218,13 @@ mod tests {
             locked_count, 3,
             "locked group '{locked_name}' must complete all 3 contributing rows across spans/files (never partial count 1)"
         );
-        assert_eq!(pool.reserved(), 0);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
     }
 
     /// Verifies `LIMIT 0` short-circuits without opening any morsels.
     #[tokio::test]
     async fn unordered_limit_zero_short_circuits_without_scanning() {
-        let (object_store, fsc, vs, session) =
+        let (_, object_store, fsc, vs, session) =
             build_multi_part_string_fixture(&[vec!["alpha", "beta"]]).await;
         let layout = KeyLayout::GermanStr(StrKeySchema {
             proj_col: 0,
@@ -969,6 +254,8 @@ mod tests {
         .expect("limit 0");
         assert!(matches!(pilot.locked.as_deref(), Some(LockedKeys::Empty)));
         assert!(pilot.replayed_batches.is_empty());
+        assert_eq!(pilot.files_opened, 0);
+        assert!(scheduler.pop_pilot().is_some());
         drop(pilot);
         assert_eq!(pool.reserved(), 0);
     }

@@ -8,6 +8,7 @@ use datafusion::error::Result as DataFusionResult;
 use super::super::agg_state::{AccSlot, AggKind};
 use super::super::german_str::{StrStore, mix_u128};
 use super::super::key_layout::KeyLayout;
+use super::super::memory::TrackedReservation;
 use super::super::unordered_limit::LockedKeys;
 use super::super::vector::{DecodedSegment, WorkerScratch, read_str_col_row, resolve_str_segment};
 use super::SegmentScratchBufs;
@@ -26,21 +27,41 @@ pub(crate) struct LockedAggState {
 }
 
 impl LockedAggState {
-    /// Creates a new [`LockedAggState`] for `locked`, `layout`, and `aggs`.
-    pub(crate) fn new(locked: Arc<LockedKeys>, layout: &KeyLayout, aggs: &[AggKind]) -> Self {
+    /// Charges both fixed buffers to this worker before allocating either.
+    /// The reservation follows the state through ingest and the final fold.
+    ///
+    /// # Errors
+    /// Returns resource exhaustion if the slot count overflows or the grant is full.
+    pub(crate) fn new(
+        locked: Arc<LockedKeys>,
+        layout: &KeyLayout,
+        aggs: &[AggKind],
+        tracked: &mut TrackedReservation,
+    ) -> DataFusionResult<Self> {
         let k = locked.len();
-        let mut accs = Vec::with_capacity(k * aggs.len());
+        let slots = k.saturating_mul(aggs.len());
+        let bytes = slots
+            .checked_mul(size_of::<AccSlot>())
+            .and_then(|accs| accs.checked_add(k))
+            .filter(|&n| isize::try_from(n).is_ok())
+            .ok_or_else(|| {
+                datafusion::error::DataFusionError::ResourcesExhausted(
+                    "Locked aggregate buffers exceed addressable memory".into(),
+                )
+            })?;
+        tracked.try_grow_to(bytes)?;
+        let mut accs = Vec::with_capacity(slots);
         for _ in 0..k {
             for a in aggs {
                 accs.push(AccSlot::init(a));
             }
         }
-        Self {
+        Ok(Self {
             locked,
             layout: layout.clone(),
             accs,
             seen: vec![false; k],
-        }
+        })
     }
 
     /// Estimates heap bytes retained by this locked worker state.

@@ -51,7 +51,7 @@ pub(crate) mod vector;
 
 use std::fmt::{self, Debug, Formatter};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use arrow::datatypes::SchemaRef;
@@ -121,11 +121,14 @@ enum IngestError {
 
 impl IngestError {
     /// Converts a [`DataFusionError`] into a cloneable [`IngestError`],
-    /// preserving the original error chain (such as
+    /// preserving the originating error variant and chain (such as
+    /// [`DataFusionError::ResourcesExhausted`] or
     /// [`DataFusionError::External`] tenant-invariant failures).
     fn from_df(err: DataFusionError) -> Self {
         match err {
             DataFusionError::ResourcesExhausted(msg) => Self::ResourcesExhausted(msg),
+            DataFusionError::Execution(msg) => Self::Execution(msg),
+            DataFusionError::Shared(err) => Self::Shared(err),
             other => Self::Shared(Arc::new(other)),
         }
     }
@@ -220,6 +223,8 @@ pub(crate) struct VortexAggregateExec {
     metrics: ExecutionPlanMetricsSet,
     /// Records cancellation even when ingest has yet to publish its grant.
     aborted: Arc<AtomicBool>,
+    /// Originating execution error recorded on abort, preserved for unstarted siblings.
+    abort_error: Arc<OnceLock<IngestError>>,
     /// Output partitions yet to retire in this execution.
     remaining: Arc<AtomicUsize>,
     /// Shared once-cell executing the ingest stage once across all output partitions.
@@ -236,25 +241,47 @@ struct MergeStreamDropGuard {
     ingest: SharedIngest,
     /// Cancellation visible to the ingest initializer.
     aborted: Arc<AtomicBool>,
+    /// Originating execution error recorded on abort, preserved for unstarted siblings.
+    abort_error: Arc<OnceLock<IngestError>>,
     /// Output partitions yet to retire in this execution.
     remaining: Arc<AtomicUsize>,
 }
 
 impl MergeStreamDropGuard {
-    /// Fail all siblings only on a real execution error.
-    fn abort(&self) {
+    /// Records the first execution failure and releases cached ingest state
+    /// so unstarted siblings observe the originating error while reservations
+    /// settle to zero.
+    fn abort(&self, err: IngestError) {
+        let _ = self.abort_error.set(err);
         self.aborted.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
-        self.release("query cancelled");
+        let preserved = self
+            .abort_error
+            .get()
+            .cloned()
+            .unwrap_or_else(|| IngestError::Execution("query cancelled".to_owned()));
+        self.release(preserved);
+    }
+
+    /// Records the first [`DataFusionError`] failure, aborts sibling streams
+    /// with the preserved error, and returns the originating error.
+    fn abort_df(&self, err: DataFusionError) -> DataFusionError {
+        let abort_err = IngestError::from_df(err);
+        self.abort(abort_err.clone());
+        abort_err.into_df()
+    }
+
+    /// Returns the recorded abort error when this execution has been aborted.
+    fn abort_error(&self) -> Option<DataFusionError> {
+        self.abort_error.get().cloned().map(IngestError::into_df)
     }
 
     /// Release the plan's grant while active folds retain their own references.
-    fn release(&self, reason: &str) {
+    fn release(&self, err: IngestError) {
         if let Some(cell) = self.ingest.get() {
             *cell
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Err(IngestError::Execution(reason.to_owned()));
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Err(err);
         }
     }
 }
@@ -263,7 +290,11 @@ impl Drop for MergeStreamDropGuard {
     /// EOF and early consumer drop both retire just this output.
     fn drop(&mut self) {
         if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.release("output already consumed");
+            let err =
+                self.abort_error.get().cloned().unwrap_or_else(|| {
+                    IngestError::Execution("output already consumed".to_owned())
+                });
+            self.release(err);
         }
     }
 }
@@ -288,6 +319,7 @@ impl VortexAggregateExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             aborted: Arc::new(AtomicBool::new(false)),
+            abort_error: Arc::new(OnceLock::new()),
             remaining: Arc::new(AtomicUsize::new(output_partitions)),
             ingest: Arc::new(OnceCell::new()),
         }
@@ -325,6 +357,7 @@ impl VortexAggregateExec {
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             aborted: Arc::new(AtomicBool::new(false)),
+            abort_error: Arc::new(OnceLock::new()),
             remaining: Arc::new(AtomicUsize::new(self.spec.output_partitions)),
             ingest: Arc::new(OnceCell::new()),
         })
@@ -1388,6 +1421,7 @@ impl ExecutionPlan for VortexAggregateExec {
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             aborted: Arc::new(AtomicBool::new(false)),
+            abort_error: Arc::new(OnceLock::new()),
             remaining: Arc::new(AtomicUsize::new(self.spec.output_partitions)),
             ingest: Arc::new(OnceCell::new()),
         }))
@@ -1423,6 +1457,7 @@ impl ExecutionPlan for VortexAggregateExec {
         let drop_guard = MergeStreamDropGuard {
             ingest: Arc::clone(&self.ingest),
             aborted: Arc::clone(&self.aborted),
+            abort_error: Arc::clone(&self.abort_error),
             remaining: Arc::clone(&self.remaining),
         };
         let stream = async_stream::try_stream! {
@@ -1442,11 +1477,16 @@ impl ExecutionPlan for VortexAggregateExec {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            let ingest = ingest.inspect_err(|_| guard.abort()).map_err(IngestError::into_df)?;
+            let ingest = ingest
+                .inspect_err(|err| guard.abort(err.clone()))
+                .map_err(IngestError::into_df)?;
             // Close the gap between grant acquisition and OnceCell publication.
             fence(Ordering::SeqCst);
             if guard.aborted.load(Ordering::Acquire) {
-                Err(DataFusionError::Execution("query cancelled".to_owned()))?;
+                let err = guard
+                    .abort_error()
+                    .unwrap_or_else(|| DataFusionError::Execution("query cancelled".to_owned()));
+                Err(err)?;
             }
 
             let timer = baseline.elapsed_compute().timer();
@@ -1468,7 +1508,8 @@ impl ExecutionPlan for VortexAggregateExec {
                     memory_pool: context.memory_pool(),
                 },
                 merge_cancel.as_ref(),
-            ).inspect_err(|_| guard.abort())?;
+            )
+            .map_err(|err| guard.abort_df(err))?;
             if let (Some(start), Some(counter)) = (merge_start, merge_ns_metric) {
                 counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
             }

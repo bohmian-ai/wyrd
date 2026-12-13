@@ -2018,6 +2018,235 @@ async fn compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity(
     );
 }
 
+#[tokio::test]
+async fn vortex_aggregate_exec_abort_preserves_originating_error_for_unstarted_siblings() {
+    use std::sync::Mutex;
+
+    use datafusion::execution::memory_pool::MemoryConsumer;
+    use futures_util::TryStreamExt as _;
+
+    use super::agg_state::AggregateOutputMode;
+    use super::key_layout::FixedKeySchema;
+    use super::merge::MergeAdmission;
+    use super::partitions::{FlushedPart, IngestOutput};
+    use super::top_k::{TopKSortCol, TopKSpec};
+    use super::{IngestError, VortexAggregateSpec};
+    use crate::oracle::hash_partition::PartitionPlan;
+    use crate::oracle::memory::{IngestReservationPool, TrackedReservation};
+
+    const NUM_OUT: usize = 4;
+    const POOL_LIMIT: usize = 8 << 20;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL_LIMIT));
+    let aggs = vec![AggKind::CountStar];
+    let scatter_spec = ScatterSpec::build(&aggs);
+    let fixed_schema = FixedKeySchema::try_new(&[(0, DataType::Int64, false)], 64, false)
+        .expect("fixed u64 key schema");
+    let layout = KeyLayout::FixedU64(fixed_schema.clone());
+    let output_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let plan = PartitionPlan::with_bits(2);
+    let ingest_reservations = IngestReservationPool::with_capacity(&pool, 4).expect("pool");
+    let frozen_dicts = SharedBorrowedDictRegistry::new(&pool, false)
+        .freeze()
+        .expect("freeze dicts");
+    let empty_arena = StrArena::new();
+    let store = StrStore::single(&[], empty_arena.as_slice());
+
+    let mut state =
+        super::ingest::WorkerKeyState::new_with_plan(&aggs, &scatter_spec, Some(&pool), plan)
+            .expect("worker");
+    let mut slot = AccSlot::init(&AggKind::CountStar);
+    slot.add_count(5);
+    state.push_flushed_parts(vec![
+        FlushedPart {
+            keys: vec![42],
+            accs: vec![slot],
+            depot: None,
+        },
+        FlushedPart {
+            keys: vec![43],
+            accs: vec![slot],
+            depot: None,
+        },
+    ]);
+    let mut charge = TrackedReservation::new("worker payload", &pool);
+    charge
+        .sync_exact(state.allocated_bytes() - state.scatter_preadmit_bytes())
+        .expect("payload");
+    ingest_reservations
+        .push_reservation(charge)
+        .expect("worker slot");
+    let worker = WorkerState::FixedU64 {
+        schema: fixed_schema.clone(),
+        state,
+    };
+    let mut data = super::assemble_ingest_partitions(
+        vec![worker],
+        &layout,
+        &aggs,
+        &store,
+        plan.num_partitions(),
+        &pool,
+        &ingest_reservations,
+    )
+    .expect("assemble ingest partitions");
+
+    let top_k = TopKSpec {
+        limit: 1_000_000,
+        sort_cols: Arc::from([TopKSortCol {
+            output_col: 1,
+            descending: true,
+            nulls_first: false,
+        }]),
+    };
+    let merge_grant =
+        MergeAdmission::acquire(&mut data, &aggs, Some(&top_k), &pool, NUM_OUT).expect("grant");
+    assert!(pool.reserved() > 0, "phase grant and ingest must be live");
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .expect("runtime");
+    let context = SessionContext::new_with_config_rt(SessionConfig::new(), runtime).task_ctx();
+    let source = Arc::new(VortexSource::new(
+        datafusion_datasource::TableSchema::from(Arc::new(Schema::new(vec![Field::new(
+            "k",
+            DataType::Int64,
+            false,
+        )]))),
+        vortex::session::VortexSession::empty(),
+    ));
+    let exec = Arc::new(VortexAggregateExec::from_spec(VortexAggregateSpec {
+        file_scan_config: FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            source.clone(),
+        )
+        .build(),
+        vortex_source: source.clone(),
+        needed_scan_cols: vec![0],
+        computed_cols: Vec::new(),
+        layout: KeyLayout::FixedU64(fixed_schema.clone()),
+        aggs: aggs.clone(),
+        scatter_spec: scatter_spec.clone(),
+        output_mode: AggregateOutputMode::Final,
+        having: Vec::new(),
+        top_k: Some(top_k),
+        unordered_limit: None,
+        output_partitions: NUM_OUT,
+        output_schema: Arc::clone(&output_schema),
+    }));
+    let retained_ingest = Arc::new(IngestOutput {
+        borrowed_dicts: frozen_dicts,
+        worker_arenas: Vec::new(),
+        partition_plan: plan,
+        data,
+        total_rows: 2,
+        ingest_reservations,
+        merge_grant,
+    });
+    assert!(exec.ingest.set(Mutex::new(Ok(retained_ingest))).is_ok());
+
+    let mut streams: Vec<_> = (0..NUM_OUT)
+        .map(|part| exec.execute(part, Arc::clone(&context)).expect("execute"))
+        .collect();
+
+    // Exhaust the remaining pool so partition 0 fails during merge output reservation.
+    let pressure = MemoryConsumer::new("remaining space").register(&pool);
+    pressure
+        .try_grow(POOL_LIMIT - pool.reserved())
+        .expect("fill remaining pool");
+
+    let first_err = streams
+        .remove(0)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect_err("partition 0 must fail with ResourcesExhausted");
+    let DataFusionError::ResourcesExhausted(originating_msg) = first_err else {
+        panic!("expected ResourcesExhausted from partition 0, got: {first_err:?}");
+    };
+
+    // Releasing pressure must leave zero retained ingest/merge reservations even
+    // while unstarted sibling streams have not yet been polled or dropped.
+    drop(pressure);
+    assert_eq!(pool.reserved(), 0);
+
+    // Every unstarted sibling stream must observe the originating ResourcesExhausted
+    // error rather than "query cancelled" or "merge phase already drained".
+    for (idx, sibling) in streams.into_iter().enumerate() {
+        let sibling_err = sibling
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("unstarted sibling must fail with originating error");
+        match sibling_err {
+            DataFusionError::ResourcesExhausted(msg) => {
+                assert_eq!(
+                    msg, originating_msg,
+                    "sibling {idx} must preserve originating message"
+                );
+            }
+            other => {
+                panic!("sibling {idx} expected ResourcesExhausted, got: {other:?}");
+            }
+        }
+    }
+    assert_eq!(pool.reserved(), 0);
+
+    // Also verify ingest failure preserves its originating error across unstarted siblings.
+    let ingest_fail_exec = Arc::new(VortexAggregateExec::from_spec(VortexAggregateSpec {
+        file_scan_config: FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            source.clone(),
+        )
+        .build(),
+        vortex_source: source,
+        needed_scan_cols: vec![0],
+        computed_cols: Vec::new(),
+        layout: KeyLayout::FixedU64(fixed_schema),
+        aggs,
+        scatter_spec,
+        output_mode: AggregateOutputMode::Final,
+        having: Vec::new(),
+        top_k: None,
+        unordered_limit: None,
+        output_partitions: 2,
+        output_schema,
+    }));
+    assert!(
+        ingest_fail_exec
+            .ingest
+            .set(Mutex::new(Err(IngestError::ResourcesExhausted(
+                "ingest budget exhausted".to_owned()
+            ))))
+            .is_ok()
+    );
+    let mut ingest_streams: Vec<_> = (0..2)
+        .map(|part| {
+            ingest_fail_exec
+                .execute(part, Arc::clone(&context))
+                .expect("execute")
+        })
+        .collect();
+    for (part, stream) in ingest_streams.drain(..).enumerate() {
+        let err = stream
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("ingest failure must surface on all partitions");
+        match err {
+            DataFusionError::ResourcesExhausted(msg) => {
+                assert_eq!(
+                    msg, "ingest budget exhausted",
+                    "partition {part} must preserve ingest error"
+                );
+            }
+            other => panic!("partition {part} expected ResourcesExhausted, got: {other:?}"),
+        }
+    }
+    assert_eq!(pool.reserved(), 0);
+}
+
 include!("tests/scatter.rs");
 include!("tests/dictionary.rs");
 include!("tests/layouts.rs");

@@ -46,6 +46,45 @@ use super::unordered_limit::emit_locked_results;
 use crate::oracle::hash_partition::PartitionPlan;
 use crate::oracle::memory::{MergePhaseGrant, RetainedBatches};
 
+/// Cloneable failure state preserved across sibling merge workers when one
+/// worker aborts or the query is cancelled before all output partitions start.
+#[derive(Clone)]
+enum MergeAbortError {
+    /// Memory pool or phase grant limit exceeded.
+    ResourcesExhausted(String),
+    /// Execution failure or query cancellation.
+    Execution(String),
+    /// Any other [`DataFusionError`] variant preserved via shared reference.
+    Shared(Arc<DataFusionError>),
+}
+
+impl MergeAbortError {
+    /// Reconstructs a [`DataFusionError`] preserving the originating variant.
+    fn to_df(&self) -> DataFusionError {
+        match self {
+            Self::ResourcesExhausted(msg) => DataFusionError::ResourcesExhausted(msg.clone()),
+            Self::Execution(msg) => DataFusionError::Execution(msg.clone()),
+            Self::Shared(err) => DataFusionError::Shared(Arc::clone(err)),
+        }
+    }
+}
+
+/// Lifecycle state of a [`MergeAdmission`] shared across output partitions.
+enum MergeAdmissionState {
+    /// Unstarted output owners still remain and hold the shared phase grant.
+    Active {
+        /// Output partitions yet to claim their worker grant handle.
+        remaining: usize,
+        /// Shared phase grant retained until the last owner starts or aborts.
+        grant: Arc<MergePhaseGrant>,
+    },
+    /// A worker failed or the merge phase was cancelled before all siblings
+    /// started; the unstarted phase grant reference has been retired.
+    Aborted(MergeAbortError),
+    /// All output owners legitimately claimed their grant handles.
+    Drained,
+}
+
 /// One phase grant retained until its last worker starts. Active workers then
 /// own its lifetime independently of the cached ingest result.
 pub(super) struct MergeAdmission {
@@ -56,8 +95,8 @@ pub(super) struct MergeAdmission {
     /// Contiguous `[start, end)` partition batches packed by actual partition
     /// byte weights within the available merge memory budget.
     batches: Vec<(u32, u32)>,
-    /// Remaining output owners and their single shared grant.
-    pending: Mutex<Option<(usize, Arc<MergePhaseGrant>)>>,
+    /// Shared lifecycle state tracking unstarted owners, drain, or abort.
+    state: Mutex<MergeAdmissionState>,
 }
 
 impl MergeAdmission {
@@ -163,8 +202,7 @@ impl MergeAdmission {
         };
         let packed = super::ingest::plan_merge_partition_batches(&part_bytes, 1, 0, avail_budget);
         let active_stripes = populated.iter().filter(|&&used| used).count().max(1);
-        let active = active_stripes.min(packed.len().max(1));
-        let requested = (bytes.saturating_add(7) & !7).saturating_mul(active);
+        let requested = (bytes.saturating_add(7) & !7).saturating_mul(active_stripes);
         let requested = match pool.memory_limit() {
             datafusion::execution::memory_pool::MemoryLimit::Finite(limit) => {
                 requested.min(limit.saturating_sub(pool.reserved()) / 2)
@@ -174,7 +212,7 @@ impl MergeAdmission {
         let grant = MergePhaseGrant::acquire(
             pool,
             "VortexAggregateExec::merge",
-            active,
+            active_stripes,
             0,
             Some(requested),
         )?;
@@ -182,7 +220,10 @@ impl MergeAdmission {
             selector_rows,
             empty_selector_rows,
             batches: packed,
-            pending: Mutex::new(Some((owners, Arc::new(grant)))),
+            state: Mutex::new(MergeAdmissionState::Active {
+                remaining: owners,
+                grant: Arc::new(grant),
+            }),
         })
     }
 
@@ -190,30 +231,72 @@ impl MergeAdmission {
     ///
     /// # Errors
     ///
-    /// Rejects attempts to reuse drained or aborted ingest data.
+    /// Propagates the originating failure if a sibling aborted, or rejects
+    /// attempts to reuse legitimately drained ingest data.
     fn worker(&self) -> DataFusionResult<Arc<MergePhaseGrant>> {
-        let mut pending = self
-            .pending
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (remaining, grant) = pending
-            .as_mut()
-            .ok_or_else(|| DataFusionError::Execution("merge phase already drained".into()))?;
-        let worker = Arc::clone(grant);
-        *remaining -= 1;
-        if *remaining == 0 {
-            *pending = None;
+        match &mut *state {
+            MergeAdmissionState::Active { remaining, grant } => {
+                let worker = Arc::clone(grant);
+                *remaining -= 1;
+                if *remaining == 0 {
+                    *state = MergeAdmissionState::Drained;
+                }
+                Ok(worker)
+            }
+            MergeAdmissionState::Aborted(err) => Err(err.to_df()),
+            MergeAdmissionState::Drained => Err(DataFusionError::Execution(
+                "merge phase already drained".into(),
+            )),
         }
-        Ok(worker)
+    }
+
+    /// Records the first worker failure and retires any unstarted phase grant
+    /// reference so unstarted siblings observe the originating error instead
+    /// of a drained-phase error and all unstarted reservations settle to zero.
+    fn record_failure(&self, err: DataFusionError) -> DataFusionError {
+        let (abort_err, ret_err) = match err {
+            DataFusionError::ResourcesExhausted(msg) => (
+                MergeAbortError::ResourcesExhausted(msg.clone()),
+                DataFusionError::ResourcesExhausted(msg),
+            ),
+            DataFusionError::Execution(msg) => (
+                MergeAbortError::Execution(msg.clone()),
+                DataFusionError::Execution(msg),
+            ),
+            other => {
+                let shared = Arc::new(other);
+                (
+                    MergeAbortError::Shared(Arc::clone(&shared)),
+                    DataFusionError::Shared(shared),
+                )
+            }
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(*state, MergeAdmissionState::Aborted(_)) {
+            *state = MergeAdmissionState::Aborted(abort_err);
+        }
+        ret_err
     }
 
     /// Releases any unstarted phase grant ownership immediately (used when an
     /// output stream is dropped or cancelled before all sibling partitions start).
     pub(super) fn release_pending(&self) {
-        self.pending
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*state, MergeAdmissionState::Active { .. }) {
+            *state = MergeAdmissionState::Aborted(MergeAbortError::Execution(
+                "query cancelled".to_owned(),
+            ));
+        }
     }
 }
 
@@ -398,14 +481,10 @@ pub(crate) fn aggregate_output_partition_with_cancel(
     let mut output = MemoryConsumer::new("VortexAggregateExec::output").register(req.memory_pool);
     let result = merge_output(req, cancel, &grant, &mut output)
         .map(|batches| RetainedBatches::from_parts(batches, Vec::new()));
-    if result.is_err() {
-        admission
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+    match result {
+        Ok(batches) => Ok(batches),
+        Err(err) => Err(admission.record_failure(err)),
     }
-    result
 }
 
 /// Charges only worker state to the phase. Emitted arrays outlive that phase.
@@ -6378,5 +6457,262 @@ mod tests {
             assert_eq!(pool.reserved(), 0);
             assert!(exec.ingest.get().is_some());
         }
+    }
+
+    #[test]
+    fn merge_admission_funds_all_populated_concurrent_stripes_in_single_batch() {
+        use super::super::key_layout::FixedKeySchema;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use std::sync::Barrier;
+
+        const NUM_PARTS: usize = 16;
+        const NUM_STRIPES: usize = 8;
+        const KEYS_PER_PART: usize = 512;
+
+        let aggs = [AggKind::CountStar];
+        let scatter_spec = ScatterSpec::build(&aggs);
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let plan = PartitionPlan::with_bits(4);
+        assert_eq!(plan.num_partitions(), NUM_PARTS);
+
+        let build_partitions = || {
+            let schema = FixedKeySchema::try_new(&[(0, DataType::Int64, false)], 64, false)
+                .expect("fixed u64 key schema");
+            let parts = (0..NUM_PARTS)
+                .map(|p| {
+                    let base = (p as u64) * (KEYS_PER_PART as u64);
+                    let keys: Vec<u64> = (0..KEYS_PER_PART as u64).map(|i| base + i).collect();
+                    let accs = vec![AccSlot { lo: 1, hi: 0 }; KEYS_PER_PART];
+                    Mutex::new(Some(PartitionInput {
+                        flushed: vec![FlushedPart {
+                            keys,
+                            accs,
+                            depot: None,
+                        }],
+                        ..Default::default()
+                    }))
+                })
+                .collect();
+            IngestPartitions::FixedU64 { schema, parts }
+        };
+
+        // Phase A: verify 8 populated stripes packed into 1 batch can all charge
+        // their full per-owner share simultaneously without grant exhaustion.
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+            let mut data = build_partitions();
+            let admission =
+                super::MergeAdmission::acquire(&mut data, &aggs, None, &pool, NUM_STRIPES)
+                    .expect("admit 8 concurrent stripes");
+            assert_eq!(
+                admission.batches.len(),
+                1,
+                "all 16 partitions should pack into one batch on a 64 MiB pool"
+            );
+            let grants: Vec<_> = (0..NUM_STRIPES)
+                .map(|_| admission.worker().expect("claim stripe grant"))
+                .collect();
+            assert_eq!(grants[0].active_owners(), NUM_STRIPES);
+            let owner_bytes = grants[0].owner_share().bytes();
+            assert!(owner_bytes > 0);
+            assert_eq!(grants[0].admitted_bytes(), owner_bytes * NUM_STRIPES);
+
+            let mut reservations: Vec<TrackedReservation> = grants
+                .iter()
+                .map(|grant| TrackedReservation::within_grant(Arc::clone(grant)))
+                .collect();
+            for res in &mut reservations {
+                res.sync_exact(owner_bytes)
+                    .expect("all 8 concurrent stripes must fit inside the admitted grant");
+            }
+            assert_eq!(grants[0].charged_bytes(), owner_bytes * NUM_STRIPES);
+            drop(reservations);
+            drop(grants);
+            drop(admission);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // Phase B: run all 8 output workers concurrently through
+        // `aggregate_output_partition_with_cancel` synchronized at a barrier.
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+            let mut data = build_partitions();
+            let merge_grant =
+                super::MergeAdmission::acquire(&mut data, &aggs, None, &pool, NUM_STRIPES)
+                    .expect("admit 8 concurrent stripes");
+            assert_eq!(merge_grant.batches.len(), 1);
+            let frozen_dicts =
+                super::super::german_str::SharedBorrowedDictRegistry::new(&pool, false)
+                    .freeze()
+                    .expect("freeze empty dicts");
+            let ingest = IngestOutput {
+                borrowed_dicts: frozen_dicts,
+                worker_arenas: Vec::new(),
+                partition_plan: plan,
+                data,
+                total_rows: (NUM_PARTS * KEYS_PER_PART) as u64,
+                ingest_reservations: IngestReservationPool::default(),
+                merge_grant,
+            };
+
+            let barrier = Barrier::new(NUM_STRIPES);
+            let total_rows: usize = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..NUM_STRIPES)
+                    .map(|out_part| {
+                        let ingest = &ingest;
+                        let aggs = &aggs;
+                        let scatter_spec = &scatter_spec;
+                        let output_schema = &output_schema;
+                        let pool = &pool;
+                        let barrier = &barrier;
+                        s.spawn(move || {
+                            barrier.wait();
+                            super::aggregate_output_partition_with_cancel(
+                                super::MergeRunRequest {
+                                    out_part,
+                                    num_out_parts: NUM_STRIPES,
+                                    ingest,
+                                    aggs,
+                                    scatter_spec,
+                                    mode: AggregateOutputMode::Final,
+                                    having: &[],
+                                    top_k: None,
+                                    output_schema,
+                                    memory_pool: pool,
+                                },
+                                None,
+                            )
+                            .expect("concurrent stripe merge must succeed")
+                            .total_rows()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("worker thread"))
+                    .sum()
+            });
+            assert_eq!(total_rows, NUM_PARTS * KEYS_PER_PART);
+            drop(ingest);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    #[test]
+    fn merge_admission_preserves_originating_error_for_unstarted_siblings() {
+        use super::super::key_layout::FixedKeySchema;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+        const NUM_STRIPES: usize = 4;
+        const POOL_LIMIT: usize = 8 << 20;
+
+        let aggs = [AggKind::CountStar];
+        let scatter_spec = ScatterSpec::build(&aggs);
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let plan = PartitionPlan::with_bits(2);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL_LIMIT));
+        let schema = FixedKeySchema::try_new(&[(0, DataType::Int64, false)], 64, false)
+            .expect("fixed u64 key schema");
+        let parts = (0..NUM_STRIPES)
+            .map(|p| {
+                Mutex::new(Some(PartitionInput {
+                    flushed: vec![FlushedPart {
+                        keys: vec![p as u64 + 1],
+                        accs: vec![AccSlot { lo: 1, hi: 0 }],
+                        depot: None,
+                    }],
+                    ..Default::default()
+                }))
+            })
+            .collect();
+        let mut data = IngestPartitions::FixedU64 { schema, parts };
+        let merge_grant =
+            super::MergeAdmission::acquire(&mut data, &aggs, None, &pool, NUM_STRIPES)
+                .expect("admit 4 stripes");
+        let frozen_dicts = super::super::german_str::SharedBorrowedDictRegistry::new(&pool, false)
+            .freeze()
+            .expect("freeze empty dicts");
+        let ingest = IngestOutput {
+            borrowed_dicts: frozen_dicts,
+            worker_arenas: Vec::new(),
+            partition_plan: plan,
+            data,
+            total_rows: NUM_STRIPES as u64,
+            ingest_reservations: IngestReservationPool::default(),
+            merge_grant,
+        };
+
+        // Exhaust all remaining pool headroom so worker 0 fails during output
+        // emission with ResourcesExhausted before any sibling starts.
+        let pressure = super::MemoryConsumer::new("exhaust remaining pool").register(&pool);
+        pressure
+            .try_grow(POOL_LIMIT - pool.reserved())
+            .expect("fill remaining headroom");
+
+        let err0 = super::aggregate_output_partition_with_cancel(
+            super::MergeRunRequest {
+                out_part: 0,
+                num_out_parts: NUM_STRIPES,
+                ingest: &ingest,
+                aggs: &aggs,
+                scatter_spec: &scatter_spec,
+                mode: AggregateOutputMode::Final,
+                having: &[],
+                top_k: None,
+                output_schema: &output_schema,
+                memory_pool: &pool,
+            },
+            None,
+        )
+        .expect_err("worker 0 must fail when output memory is exhausted");
+        let msg0 = match err0 {
+            datafusion::error::DataFusionError::ResourcesExhausted(msg) => msg,
+            other => panic!("expected ResourcesExhausted from worker 0, got {other:?}"),
+        };
+
+        // Unstarted siblings' phase grant must be retired immediately on failure.
+        drop(pressure);
+        assert_eq!(pool.reserved(), 0);
+
+        // Unstarted siblings calling worker() after worker 0's failure must
+        // observe the originating error rather than "merge phase already drained".
+        for sibling in 1..NUM_STRIPES {
+            let err = super::aggregate_output_partition_with_cancel(
+                super::MergeRunRequest {
+                    out_part: sibling,
+                    num_out_parts: NUM_STRIPES,
+                    ingest: &ingest,
+                    aggs: &aggs,
+                    scatter_spec: &scatter_spec,
+                    mode: AggregateOutputMode::Final,
+                    having: &[],
+                    top_k: None,
+                    output_schema: &output_schema,
+                    memory_pool: &pool,
+                },
+                None,
+            )
+            .expect_err("unstarted sibling must observe originating failure");
+            match err {
+                datafusion::error::DataFusionError::ResourcesExhausted(msg) => {
+                    assert_eq!(msg, msg0);
+                }
+                other => panic!(
+                    "sibling {sibling} should preserve originating ResourcesExhausted error, got {other:?}"
+                ),
+            }
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        drop(ingest);
+        assert_eq!(pool.reserved(), 0);
     }
 }

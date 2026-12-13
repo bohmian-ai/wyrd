@@ -177,7 +177,8 @@ Recorded commands run at the repository root unless otherwise stated.
    derived decoding can allocate before the caller regains control.
    `wyrd-spec` enables ordered JSON objects. Their accounting uses the locked
    IndexMap entry and hashbrown bucket layout. Third-party parser scratch
-   and the XML part tree remain outside the output charge. The initial
+   remains outside the output charge. [R3](../review/offline-ece03d373f/TASK-001-R3-memory.md)
+   accounts separately for live XML parts and their trees. The initial
    510 KB test also passed with the old estimator. The revised test uses
    the size of the required array slots. Its attempted baseline encountered
    E0061 when the caller changed during compilation of the two-argument

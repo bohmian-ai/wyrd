@@ -36,6 +36,16 @@ use super::swwc::{
 };
 use super::{FinishedWorkerParts, SegmentWorkBufs, l2_max_entries_for_budget};
 
+/// Outcome of probing a worker's L2 pre-aggregation table.
+enum L2Probe {
+    /// Key matched an existing L2 slot.
+    Hit(usize),
+    /// Key was absent from L2.
+    Miss,
+    /// Front-coded resolution failed and was recorded on the worker.
+    Error,
+}
+
 /// Fixed-width integer [`GroupKey`] supporting static extraction from packed
 /// `u128` words and register-only hashing.
 pub trait FixedIntKey: GroupKey + Eq {
@@ -170,6 +180,8 @@ pub struct WorkerKeyState<K: GroupKey> {
     l2_max_entries: usize,
     /// Byte budget governing worker-local L2 and dense pre-aggregation.
     l2_budget_bytes: usize,
+    /// Optional byte ceiling for in-memory L2 compaction before scatter (`0` disables).
+    compact_in_memory_budget: usize,
     /// Bytes currently charged in [`Self::scatter_res`] for pre-admitted L2
     /// table/vector capacity, released when L2 storage is dropped on flush.
     l2_reserved_bytes: usize,
@@ -192,6 +204,8 @@ pub struct WorkerKeyState<K: GroupKey> {
     /// Deferred `ResourcesExhausted` or cancellation error recorded when
     /// spill or scatter admission fails inside an infallible inner row loop.
     oom_err: Option<DataFusionError>,
+    /// Reusable left/right front-coded comparison scratch shared across probes.
+    pub(super) cmp_scratch: super::super::german_str::StrComparisonScratch,
 }
 
 impl<K: GroupKey> WorkerKeyState<K> {
@@ -339,6 +353,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
             num_aggs: aggs.len(),
             l2_max_entries,
             l2_budget_bytes: l2_budget,
+            compact_in_memory_budget: 0,
             l2_reserved_bytes: 0,
             depot,
             pool: pool.cloned(),
@@ -347,6 +362,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
             spill_store: None,
             scatter_res,
             oom_err: None,
+            cmp_scratch: super::super::german_str::StrComparisonScratch::default(),
         })
     }
 
@@ -474,42 +490,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
     #[inline]
     pub(super) fn return_swwc_heap(&mut self, scratch: SwwcHeapScratch<K>) {
         self.swwc_heap = Some(scratch);
-    }
-
-    /// Overrides the worker-local L2 hash table entry bound, allowing sparse
-    /// fixed-width numeric keys to stay in direct bounded-hash L2 mode within
-    /// the per-worker dense memory budget before transitioning to radix
-    /// scatter. When `max_entries == 0`, transitions immediately to scatter
-    /// mode so even a single oversized group is never forced into L2.
-    #[inline]
-    #[must_use]
-    pub fn with_l2_max_entries(mut self, max_entries: usize) -> Self {
-        self.l2_max_entries = max_entries;
-        self.scattered_mode = max_entries == 0;
-        self
-    }
-
-    /// Recomputes the worker's L2 distinct-entry threshold from an explicit
-    /// admitted byte budget `budget_bytes` using [`l2_max_entries_for_budget`].
-    #[inline]
-    #[must_use]
-    pub fn with_l2_budget_bytes(mut self, budget_bytes: usize) -> Self {
-        let cap = l2_max_entries_for_budget(
-            size_of::<K>(),
-            self.num_aggs,
-            self.partition_plan.num_partitions(),
-            budget_bytes,
-        );
-        self.l2_max_entries = cap;
-        self.scattered_mode = cap == 0;
-        self
-    }
-
-    /// Returns the currently configured L2 distinct-entry capacity.
-    #[inline]
-    #[must_use]
-    pub const fn l2_max_entries(&self) -> usize {
-        self.l2_max_entries
     }
 
     /// Pre-allocates L2 hash-table, key, hash, and accumulator capacity for up
@@ -809,6 +789,82 @@ impl<K: GroupKey> WorkerKeyState<K> {
         }
     }
 
+    /// Records a deferred worker error without overwriting an earlier failure.
+    #[inline]
+    pub(super) fn record_err(&mut self, err: DataFusionError) {
+        if self.oom_err.is_none() {
+            self.oom_err = Some(err);
+        }
+    }
+
+    /// Compares two keys using [`Self::cmp_scratch`], recording any front-coded
+    /// resolution error into [`Self::oom_err`] and returning `None` on failure.
+    #[inline]
+    fn eq_key_or_record(&mut self, a: K, b: K, store: &StrStore<'_>) -> Option<bool> {
+        match a.try_eq_key(b, store, &mut self.cmp_scratch) {
+            Ok(eq) => Some(eq),
+            Err(err) => {
+                self.record_err(err);
+                None
+            }
+        }
+    }
+
+    /// Probes L2 (RLE cache then hash table) for `(key, hash)`, recording any
+    /// front-coded resolution error into [`Self::oom_err`].
+    #[inline]
+    fn probe_l2_or_record(&mut self, key: K, hash: u64, store: &StrStore<'_>) -> L2Probe {
+        if let Some((last_k, last_slot)) = self.rle_last {
+            match self.eq_key_or_record(last_k, key, store) {
+                Some(true) => return L2Probe::Hit(last_slot),
+                Some(false) => {}
+                None => return L2Probe::Error,
+            }
+        }
+        match super::super::key_layout::try_find_group_key(
+            &self.l2_table,
+            table_hash(hash),
+            key,
+            &self.l2_keys,
+            Some((&self.l2_hashes, hash)),
+            store,
+            &mut self.cmp_scratch,
+        ) {
+            Ok(Some(slot)) => L2Probe::Hit(slot),
+            Ok(None) => L2Probe::Miss,
+            Err(err) => {
+                self.record_err(err);
+                L2Probe::Error
+            }
+        }
+    }
+
+    /// Compacts L2 into each partition's reusable [`FlushedPart`] while within budget.
+    fn try_compact_l2_in_memory(&mut self, store: &StrStore<'_>) -> bool {
+        match super::try_flush_and_compact_l2_count_only(
+            &mut self.flushed_parts,
+            (&self.l2_keys, &self.l2_hashes, &self.l2_accs),
+            self.num_aggs,
+            self.compact_in_memory_budget,
+            &self.partition_plan,
+            self.depot.as_ref(),
+            (store, &mut self.cmp_scratch),
+        ) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(err) => {
+                self.record_err(err);
+                return false;
+            }
+        }
+        self.l2_table.clear();
+        self.l2_keys.clear();
+        self.l2_hashes.clear();
+        self.l2_accs.clear();
+        self.rle_last = None;
+        true
+    }
+
     /// Flushes the L2 table into per-partition [`FlushedPart`] chunks and
     /// transitions this worker into partitioned scatter mode.
     ///
@@ -826,17 +882,24 @@ impl<K: GroupKey> WorkerKeyState<K> {
     #[inline]
     pub(crate) fn scatter_count_only_row(&mut self, key: K, hash: u64, store: &StrStore<'_>) {
         let p = self.partition_plan.partition_for_hash(hash);
-        let part = &mut self.scatter_parts[p];
-        if let Some(&last_k) = part.keys.last()
-            && !part.run_lens.is_empty()
-            && last_k.eq_key(key, store)
+        if let Some(&last_k) = self.scatter_parts[p].keys.last()
+            && !self.scatter_parts[p].run_lens.is_empty()
         {
-            let last_rl = part.run_lens.last_mut().expect("non-empty run_lens");
-            if *last_rl < u16::MAX {
-                *last_rl += 1;
+            let Some(eq) = self.eq_key_or_record(last_k, key, store) else {
                 return;
+            };
+            if eq {
+                let last_rl = self.scatter_parts[p]
+                    .run_lens
+                    .last_mut()
+                    .expect("non-empty run_lens");
+                if *last_rl < u16::MAX {
+                    *last_rl += 1;
+                    return;
+                }
             }
         }
+        let part = &self.scatter_parts[p];
         if (part.keys.len() == self.block_records[1].min(part.keys.capacity())
             || (!part.keys.is_empty() && part.run_lens.is_empty()))
             && !self.roll_scatter_block(p, 1, true)
@@ -904,24 +967,25 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     return;
                 }
                 let store = StrStore::single(local_dicts, arena.as_slice());
-                let existing = if let Some((last_k, last_slot)) = self.rle_last
-                    && last_k.eq_key(key, &store)
-                {
-                    Some(last_slot)
-                } else {
-                    let th = table_hash(hash);
-                    let keys_ref: &[K] = &self.l2_keys;
-                    let hashes_ref: &[u64] = &self.l2_hashes;
-                    self.l2_table
-                        .find(th, |&slot| {
-                            let s = slot as usize;
-                            hashes_ref[s] == hash && keys_ref[s].eq_key(key, &store)
-                        })
-                        .map(|&slot| slot as usize)
-                };
-                if let Some(slot_idx) = existing {
-                    self.rle_last = Some((key, slot_idx));
-                    if self.num_aggs > 0 {
+                match self.probe_l2_or_record(key, hash, &store) {
+                    L2Probe::Error => return,
+                    L2Probe::Hit(slot_idx) => {
+                        self.rle_last = Some((key, slot_idx));
+                        if self.num_aggs > 0 {
+                            let base = slot_idx * self.num_aggs;
+                            for ai in 0..self.num_aggs {
+                                self.l2_accs[base + ai].add_count(1);
+                            }
+                        }
+                        return;
+                    }
+                    L2Probe::Miss => {}
+                }
+                if self.compact_in_memory_budget > 0 && self.try_compact_l2_in_memory(&store) {
+                    if let Some(slot_idx) =
+                        self.l2_get_or_insert(key, hash, aggs, local_dicts, arena)
+                        && self.num_aggs > 0
+                    {
                         let base = slot_idx * self.num_aggs;
                         for ai in 0..self.num_aggs {
                             self.l2_accs[base + ai].add_count(1);
@@ -996,17 +1060,21 @@ impl<K: GroupKey> WorkerKeyState<K> {
         let p = self.partition_plan.partition_for_hash(hash);
         if let Some(&last_k) = self.scatter_parts[p].keys.last()
             && !self.scatter_parts[p].run_lens.is_empty()
-            && last_k.eq_key(key, &store)
         {
-            let last_rl = self.scatter_parts[p]
-                .run_lens
-                .last_mut()
-                .expect("non-empty run_lens");
-            let room = u64::from(u16::MAX - *last_rl);
-            let absorb = run_len.min(room);
-            if absorb > 0 {
-                *last_rl += u16::try_from(absorb).expect("clamped to u16");
-                run_len -= absorb;
+            let Some(eq) = self.eq_key_or_record(last_k, key, &store) else {
+                return;
+            };
+            if eq {
+                let last_rl = self.scatter_parts[p]
+                    .run_lens
+                    .last_mut()
+                    .expect("non-empty run_lens");
+                let room = u64::from(u16::MAX - *last_rl);
+                let absorb = run_len.min(room);
+                if absorb > 0 {
+                    *last_rl += u16::try_from(absorb).expect("clamped to u16");
+                    run_len -= absorb;
+                }
             }
         }
         while run_len > 0 {
@@ -1079,24 +1147,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
             res.shrink(needed - actual);
         }
         true
-    }
-
-    /// Returns total logical bytes written to the worker's temporary spill file.
-    #[inline]
-    #[must_use]
-    pub fn spilled_bytes(&self) -> u64 {
-        self.spill_store
-            .as_ref()
-            .map_or(0, SpillStore::bytes_written)
-    }
-
-    /// Returns total logical records written to the worker's temporary spill file.
-    #[inline]
-    #[must_use]
-    pub fn spilled_records(&self) -> u64 {
-        self.spill_store
-            .as_ref()
-            .map_or(0, SpillStore::records_spilled)
     }
 
     /// Pre-admits [`SPILL_IO_BUF_BYTES`] and opens [`Self::spill_store`] lazily
@@ -1228,20 +1278,20 @@ impl<K: GroupKey> WorkerKeyState<K> {
         if self.oom_err.is_some() {
             return false;
         }
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            self.oom_err = Some(DataFusionError::Execution("query cancelled".to_owned()));
-            return false;
-        }
         let cur_empty = self.scatter_parts[p].keys.is_empty();
         let mode_mismatch = !cur_empty && (self.scatter_parts[p].run_lens.is_empty() == with_rle);
         let cap = self.block_records[usize::from(with_rle)];
         let cur_len = self.scatter_parts[p].keys.len();
         let cur_cap = self.scatter_parts[p].keys.capacity();
         if mode_mismatch || cur_len.saturating_add(needed) > cap.min(cur_cap) {
+            if let Some(cancel) = self.cancel.as_ref() {
+                #[cfg(any(test, feature = "test-support"))]
+                SCATTER_CANCEL_POLLS.with(|polls| polls.set(polls.get() + 1));
+                if cancel.is_cancelled() {
+                    self.oom_err = Some(DataFusionError::Execution("query cancelled".to_owned()));
+                    return false;
+                }
+            }
             let additional = 1 + usize::from(!cur_empty);
             let growth = vec_growth_bytes_for(&self.completed_scatter_parts[p], additional);
             let overlap = if growth > 0 {
@@ -1801,49 +1851,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
         }
     }
 
-    /// Probes or inserts `(key, hash)` in the worker's L2 table without
-    /// exceeding [`Self::l2_max_entries`], returning a mutable slice over the
-    /// group's [`AccSlot`]s on hit or admitted insert, or `None` when the L2
-    /// table is at capacity and `key` is not already resident (leaving all
-    /// existing entries intact).
-    pub fn try_l2_find_or_insert(
-        &mut self,
-        key: K,
-        hash: u64,
-        aggs: &[AggKind],
-        dicts: &[BorrowedDict],
-        arena: &StrArena,
-    ) -> Option<&mut [AccSlot]> {
-        if self.oom_err.is_some() {
-            return None;
-        }
-        let store = StrStore::single(dicts, arena.as_slice());
-        if let Some((last_k, last_slot)) = self.rle_last
-            && last_k.eq_key(key, &store)
-        {
-            let base = last_slot.saturating_mul(self.num_aggs);
-            return Some(&mut self.l2_accs[base..base + self.num_aggs]);
-        }
-        let th = table_hash(hash);
-        if self.l2_keys.len() >= self.l2_max_entries {
-            let keys_ref: &[K] = &self.l2_keys;
-            let hashes_ref: &[u64] = &self.l2_hashes;
-            let slot = self
-                .l2_table
-                .find(th, |&idx| {
-                    let s = idx as usize;
-                    hashes_ref[s] == hash && keys_ref[s].eq_key(key, &store)
-                })
-                .copied()? as usize;
-            self.rle_last = Some((key, slot));
-            let base = slot.saturating_mul(self.num_aggs);
-            return Some(&mut self.l2_accs[base..base + self.num_aggs]);
-        }
-        let slot = self.l2_get_or_insert(key, hash, aggs, dicts, arena)?;
-        let base = slot.saturating_mul(self.num_aggs);
-        Some(&mut self.l2_accs[base..base + self.num_aggs])
-    }
-
     /// Probes or inserts `(key, hash)` in the worker's L2 pre-aggregation table,
     /// using the RLE cache first. A pending refusal prevents even cached updates.
     #[inline]
@@ -1862,40 +1869,34 @@ impl<K: GroupKey> WorkerKeyState<K> {
             self.reserve_l2(self.l2_max_entries.min(512));
         }
         let store = StrStore::single(dicts, arena.as_slice());
-        if let Some((last_k, last_slot)) = self.rle_last
-            && last_k.eq_key(key, &store)
-        {
-            return Some(last_slot);
+        match self.probe_l2_or_record(key, hash, &store) {
+            L2Probe::Error => return None,
+            L2Probe::Hit(slot) => {
+                self.rle_last = Some((key, slot));
+                return Some(slot);
+            }
+            L2Probe::Miss => {}
         }
         let th = table_hash(hash);
         let next_idx = u32::try_from(self.l2_keys.len()).expect("L2 keys fit in u32");
-        let keys_ref: &[K] = &self.l2_keys;
         let hashes_ref: &[u64] = &self.l2_hashes;
-        let (&mut idx, inserted) = self.l2_table.get_or_insert_with(
+        let _ = self.l2_table.get_or_insert_with(
             th,
-            |&slot| {
-                let s = slot as usize;
-                hashes_ref[s] == hash && keys_ref[s].eq_key(key, &store)
-            },
+            |_| false,
             |&slot| table_hash(hashes_ref[slot as usize]),
             || next_idx,
         );
-        if inserted {
-            self.l2_keys.push(key);
-            self.l2_hashes.push(hash);
-            if self.num_aggs > 0
-                && self.l2_accs.len().saturating_add(self.num_aggs) > self.l2_accs.capacity()
-            {
-                // Reserve once before pushing all aggregates so `Vec::reserve`
-                // matches `vec_growth_bytes_for(&self.l2_accs, self.num_aggs)`
-                // without per-push power-of-two overshoot.
-                self.l2_accs.reserve(self.num_aggs);
-            }
-            for kind in aggs {
-                self.l2_accs.push(AccSlot::init(kind));
-            }
+        self.l2_keys.push(key);
+        self.l2_hashes.push(hash);
+        if self.num_aggs > 0
+            && self.l2_accs.len().saturating_add(self.num_aggs) > self.l2_accs.capacity()
+        {
+            self.l2_accs.reserve(self.num_aggs);
         }
-        let slot = idx as usize;
+        for kind in aggs {
+            self.l2_accs.push(AccSlot::init(kind));
+        }
+        let slot = next_idx as usize;
         self.rle_last = Some((key, slot));
         Some(slot)
     }
@@ -2403,30 +2404,49 @@ impl WorkerKeyState<HashedGermanStr> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl<K: GroupKey> WorkerKeyState<K> {
-    /// Returns the L2-resident distinct keys and their flat row-major accumulators.
+    /// Enables in-memory L2 compaction up to `budget_bytes` before scattering.
     #[must_use]
-    pub fn l2_keys_and_accs(&self) -> (&[K], &[AccSlot]) {
-        (&self.l2_keys, &self.l2_accs)
+    pub fn with_compact_in_memory_budget(mut self, budget_bytes: usize) -> Self {
+        self.compact_in_memory_budget = budget_bytes;
+        self
     }
-}
 
-#[cfg(test)]
-impl<K: GroupKey> WorkerKeyState<K> {
-    /// Returns the total rows retained in raw scatter buffers and flushed parts
-    /// are not counted; only raw (unaggregated) scattered keys are returned.
-    pub(crate) fn scattered_key_count(&self) -> usize {
-        let done: usize = self
-            .completed_scatter_parts
-            .iter()
-            .flat_map(|v| v.iter())
-            .map(|p| p.keys.len())
-            .sum();
-        done + self
-            .scatter_parts
-            .iter()
-            .map(|p| p.keys.len())
-            .sum::<usize>()
+    /// Overrides the worker-local L2 hash table entry bound, allowing sparse
+    /// fixed-width numeric keys to stay in direct bounded-hash L2 mode within
+    /// the per-worker dense memory budget before transitioning to radix
+    /// scatter. When `max_entries == 0`, transitions immediately to scatter
+    /// mode so even a single oversized group is never forced into L2.
+    #[inline]
+    #[must_use]
+    pub fn with_l2_max_entries(mut self, max_entries: usize) -> Self {
+        self.l2_max_entries = max_entries;
+        self.scattered_mode = max_entries == 0;
+        self
+    }
+
+    /// Recomputes the worker's L2 distinct-entry threshold from an explicit
+    /// admitted byte budget `budget_bytes` using [`l2_max_entries_for_budget`].
+    #[inline]
+    #[must_use]
+    pub fn with_l2_budget_bytes(mut self, budget_bytes: usize) -> Self {
+        let cap = l2_max_entries_for_budget(
+            size_of::<K>(),
+            self.num_aggs,
+            self.partition_plan.num_partitions(),
+            budget_bytes,
+        );
+        self.l2_max_entries = cap;
+        self.scattered_mode = cap == 0;
+        self
+    }
+
+    /// Returns the currently configured L2 distinct-entry capacity.
+    #[inline]
+    #[must_use]
+    pub const fn l2_max_entries(&self) -> usize {
+        self.l2_max_entries
     }
 }
 
@@ -2435,6 +2455,17 @@ thread_local! {
     /// Directory entries initialized for staging or revisited by full worker accounting.
     static ACCOUNTING_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Cancellation-token polls evaluated at scatter block rollover boundaries.
+    static SCATTER_CANCEL_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+mod test_support_entry;
+#[cfg(feature = "test-support")]
+pub use test_support_entry::{ScatterCancellationObservation, observe_scatter_cancellation};
 
 #[cfg(test)]
 mod tests;

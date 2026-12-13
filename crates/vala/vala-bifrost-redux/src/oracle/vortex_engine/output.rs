@@ -570,9 +570,13 @@ pub(super) fn emit_admitted(
     // Columns decode sequentially. One reusable row buffer coexists with
     // the destination, including when a compressed value fits inline.
     let mut scratch = 0usize;
+    let mut fp_scratch = ctx.store.resolution_scratch();
     let mut scalar_bytes =
-        |key: GermanStr, blocks: &mut Option<ViewBlocks>| -> DataFusionResult<usize> {
-            let len = ctx.store.output_len(key)?;
+        |key: GermanStr,
+         blocks: &mut Option<ViewBlocks>,
+         fp_scratch: &mut crate::oracle::vortex_scan::FrontCodedResolveScratch|
+         -> DataFusionResult<usize> {
+            let len = ctx.store.output_len(key, fp_scratch)?;
             if key.is_compressed_ref() {
                 scratch = scratch.max(len);
             }
@@ -613,9 +617,9 @@ pub(super) fn emit_admitted(
     for key in keys {
         if ctx.arrow_rows {
             let len = if payloads.is_empty() {
-                ctx.store.output_len(key)?
+                ctx.store.output_len(key, &mut fp_scratch)?
             } else {
-                ctx.store.try_with_bytes(key, |row| {
+                ctx.store.try_with_bytes(key, &mut fp_scratch, |row| {
                     let Some(row) = row else { return 0 };
                     EncodedRow {
                         byte: &|i| row[i],
@@ -636,7 +640,7 @@ pub(super) fn emit_admitted(
                 payload = payload.saturating_add(ViewBlocks::append(&mut columns[i], len));
             });
         } else {
-            payload = payload.saturating_add(scalar_bytes(key, &mut columns[0])?);
+            payload = payload.saturating_add(scalar_bytes(key, &mut columns[0], &mut fp_scratch)?);
         }
     }
     // String keys gather one handle per row. Mixed layouts also gather
@@ -657,7 +661,7 @@ pub(super) fn emit_admitted(
             let mut blocks = ViewBlocks::for_type(data_type);
             for slot in slots.iter().skip(i).step_by(ctx.aggs.len()) {
                 let key = GermanStr::from_u64_pair(slot.lo, slot.hi);
-                payload = payload.saturating_add(scalar_bytes(key, &mut blocks)?);
+                payload = payload.saturating_add(scalar_bytes(key, &mut blocks, &mut fp_scratch)?);
             }
         }
     }

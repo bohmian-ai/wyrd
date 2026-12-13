@@ -188,7 +188,7 @@ fn retained_flat_dict_skips_sparse_take_and_reuses_entry_hashes() {
             gs.is_dict_ref(),
             "long FlatDict string (> 12B) must remain a zero-copy dict ref"
         );
-        store.with_bytes(gs, |opt| {
+        store.resolve_resident_bytes(gs, |opt| {
             assert_eq!(opt, Some(expected_bytes));
         });
         assert_eq!(h, expected_hashes[code as usize]);

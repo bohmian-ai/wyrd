@@ -177,7 +177,7 @@ impl LockedAggState {
                     let found = {
                         let wstore =
                             StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                        tbl.lookup(h, gs, &wstore)
+                        tbl.lookup(h, gs, &wstore, &mut bufs.fp_scratch)?
                     };
                     if let Some(slot) = found {
                         self.update_slot(slot, aggs, seg, r, scratch)?;
@@ -201,7 +201,7 @@ impl LockedAggState {
                     let found = {
                         let wstore =
                             StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                        tbl.lookup(h, fixed, gs, &wstore)
+                        tbl.lookup(h, fixed, gs, &wstore, &mut bufs.fp_scratch)?
                     };
                     if let Some(slot) = found {
                         self.update_slot(slot, aggs, seg, r, scratch)?;

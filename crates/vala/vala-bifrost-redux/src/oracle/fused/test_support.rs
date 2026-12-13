@@ -478,7 +478,7 @@ pub(crate) struct AllocStats {
 
 impl AllocStats {
     /// All-zero statistics.
-    const ZERO: Self = Self {
+    pub(crate) const ZERO: Self = Self {
         alloc_calls: 0,
         realloc_calls: 0,
         allocated_bytes: 0,
@@ -493,7 +493,7 @@ impl AllocStats {
     }
 
     /// Returns the component-wise saturating sum of `self` and `other`.
-    const fn saturating_add(self, other: Self) -> Self {
+    pub(crate) const fn saturating_add(self, other: Self) -> Self {
         Self {
             alloc_calls: self.alloc_calls.saturating_add(other.alloc_calls),
             realloc_calls: self.realloc_calls.saturating_add(other.realloc_calls),

@@ -1,8 +1,8 @@
 use super::{
     ARC_OWNER_RUN_VEC_INNER_BYTES, AggregateOutputMode, Arc, ArenaStr, BYTE_HASHER_SEED,
     BoundedTopKHeap, ByteArena, CancelOnDropGuard, CancellationToken, DENSE_INT_GROUP_LIMIT,
-    DataFusionError, DataFusionResult, DedupContext, DictDistinctPartitionChunks, DictOwnerRuns,
-    DictRegistry, DictRiderChunk, DictScatterSlab, DistinctLayout, DistinctPair,
+    DataFusionError, DataFusionResult, DedupContext, DictDistinctPair, DictDistinctPartitionChunks,
+    DictOwnerRuns, DictRegistry, DictRiderChunk, DistinctLayout, DistinctPair,
     DistinctPartitionChunks, DistinctScalar, DistinctStreamSet, DistinctTopKSpec,
     FusedDistinctAggregator, FusedDistinctSpec, FusedGroupKey, FusedReservation, GlobalDictEntry,
     GroupFoldScratch, GroupReservations, GroupedMergePlan, GroupedMergeResources, GroupedMergeSpec,
@@ -18,8 +18,10 @@ use super::{
     merge_directory, merge_partition, merged_groups_bytes, owner_region_retained_bytes_for_sizes,
     push_admitted_vec_with, run_dict_grouped_merge, schedule_vec, vec_growth_bytes_for,
 };
+#[cfg(any(test, feature = "test-support"))]
+use super::{AtomicUsize, Ordering};
 #[cfg(test)]
-use super::{AtomicUsize, ORDINARY_FOLDS, Ordering, SCRATCH_BUILDS};
+use super::{ORDINARY_FOLDS, SCRATCH_BUILDS};
 
 /// One global distinct partition work item for parallel merge.
 pub(super) enum GlobalDistinctWorkItem {
@@ -176,19 +178,35 @@ where
 }
 
 /// Observes partition admission and worker scratch reuse in grouped merges.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub(crate) struct GroupedMergeDiagnostics {
     /// Actual working bytes granted to the dictionary phase before workers start.
+    #[cfg(test)]
     pub(super) dict_grant_bytes: AtomicUsize,
     /// Completed dictionary leaves offered to the worker heap.
+    #[cfg(test)]
     pub(super) dict_top_k_leaves: AtomicUsize,
     /// Populated partitions claimed by workers.
-    pub(super) partitions: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) partitions: AtomicUsize,
     /// Workers funded for independent partitions.
     pub(super) owners: AtomicUsize,
     /// Pair tables constructed while folding partitions.
+    #[cfg(test)]
     pub(super) scratch_builds: AtomicUsize,
+    /// Composite groups folded across completed prefixes.
+    pub(crate) composite_groups_folded: AtomicUsize,
+    /// Composite unique non-null `(group, value)` pairs folded across owners.
+    pub(crate) composite_unique_pairs: AtomicUsize,
+    /// Global allocator calls observed during compact composite candidate visits.
+    pub(crate) composite_candidate_allocations: AtomicUsize,
+    /// Maximum worker-local compact Top-K heap length observed.
+    pub(crate) composite_max_worker_heap_len: AtomicUsize,
+    /// Maximum final compact Top-K heap length observed.
+    pub(crate) composite_max_final_heap_len: AtomicUsize,
+    /// Winning composite string representatives materialized at output.
+    pub(crate) composite_winner_strings: AtomicUsize,
 }
 
 /// Schedules whole partitions largest first. A worker folds the root before
@@ -218,7 +236,7 @@ pub(super) fn run_grouped_merge<K: MergeGroupKey>(
         ingest_pool,
         cpu_budget,
         cancel,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         diagnostics,
     } = merge_resources;
     let mut schedule = TrackedReservation::new("FusedDistinct::schedule", &memory_pool);
@@ -267,7 +285,7 @@ pub(super) fn run_grouped_merge<K: MergeGroupKey>(
         ),
         effective_top_k.map(|tk| (tk, BoundedTopKHeap::<K>::entry_bytes())),
     )?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(diag) = &diagnostics {
         diag.owners
             .store(phase_grant.active_owners(), Ordering::Relaxed);
@@ -484,7 +502,7 @@ pub(crate) async fn merge_workers_parallel(
         target_partitions,
         cancel,
         top_k,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         None,
     )
     .await
@@ -500,13 +518,13 @@ pub(crate) async fn merge_workers_parallel(
 /// Returns [`DataFusionError`] on cancellation, OOM, task join failure, UTF-8
 /// validation error, or Arrow batch construction error.
 #[cfg_attr(
-    test,
+    any(test, feature = "test-support"),
     expect(
         clippy::too_many_arguments,
         reason = "internal parallel merge implementation passing spec, workers, mode, pool, parallelism, cancel, Top-K, and test-only skew hooks"
     )
 )]
-pub(super) async fn merge_workers_parallel_impl(
+pub(crate) async fn merge_workers_parallel_impl(
     spec: FusedDistinctSpec,
     workers: Vec<FusedDistinctAggregator>,
     mode: AggregateOutputMode,
@@ -514,7 +532,7 @@ pub(super) async fn merge_workers_parallel_impl(
     target_partitions: usize,
     cancel: Option<&CancellationToken>,
     top_k: Option<DistinctTopKSpec>,
-    #[cfg(test)] diagnostics: Option<Arc<GroupedMergeDiagnostics>>,
+    #[cfg(any(test, feature = "test-support"))] diagnostics: Option<Arc<GroupedMergeDiagnostics>>,
 ) -> DataFusionResult<(RecordBatch, FusedReservation)> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -528,6 +546,8 @@ pub(super) async fn merge_workers_parallel_impl(
 
     let mut handle = tokio::task::spawn_blocking(
         move || -> DataFusionResult<(RecordBatch, FusedReservation)> {
+            #[cfg(any(test, feature = "test-support"))]
+            let diag_for_emit = diagnostics.clone();
             let output = merge_workers_to_retained(
                 spec.clone(),
                 workers,
@@ -536,7 +556,7 @@ pub(super) async fn merge_workers_parallel_impl(
                 target_partitions,
                 Some(&cancel_for_task),
                 top_k,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 diagnostics,
             )?;
             let (batch, output_res) = match &output.groups {
@@ -555,6 +575,8 @@ pub(super) async fn merge_workers_parallel_impl(
                     gs,
                     &memory_pool,
                     Some(&cancel_for_task),
+                    #[cfg(any(test, feature = "test-support"))]
+                    diag_for_emit.as_deref(),
                 )?,
             };
             drop(output);
@@ -588,7 +610,7 @@ pub(super) async fn merge_workers_parallel_impl(
 ///
 /// Returns [`DataFusionError`] on cancellation, OOM, or merge failure.
 #[cfg_attr(
-    test,
+    any(test, feature = "test-support"),
     expect(
         clippy::too_many_arguments,
         reason = "canonical merge implementation passing spec, workers, mode, pool, parallelism, cancel, Top-K, and test-only skew hooks"
@@ -602,7 +624,7 @@ pub(super) fn merge_workers_to_retained(
     target_partitions: usize,
     cancel: Option<&CancellationToken>,
     top_k: Option<DistinctTopKSpec>,
-    #[cfg(test)] diagnostics: Option<Arc<GroupedMergeDiagnostics>>,
+    #[cfg(any(test, feature = "test-support"))] diagnostics: Option<Arc<GroupedMergeDiagnostics>>,
 ) -> DataFusionResult<RetainedMergeOutput> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -702,7 +724,7 @@ pub(super) fn merge_workers_to_retained(
     }
 
     let mut handoff = TrackedReservation::new("FusedDistinct::merge directories", &memory_pool);
-    if spec.group_col.is_none() {
+    if spec.is_global() {
         if effective_top_k.is_some_and(|tk| tk.offset >= 1) {
             drop(worker_sets);
             ingest_pool.shrink_to(retained_backing_bytes);
@@ -1228,7 +1250,7 @@ pub(super) fn merge_workers_to_retained(
         ingest_pool: Arc::clone(&ingest_pool),
         cpu_budget,
         cancel,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         diagnostics,
     };
 
@@ -1272,7 +1294,9 @@ pub(super) fn merge_workers_to_retained(
                     }
                     Ok(())
                 })?;
-                ingest_pool.release(IngestBudget::directory_bytes::<DictScatterSlab<i64>>(n));
+                ingest_pool.release(IngestBudget::directory_bytes::<Vec<DictDistinctPair<i64>>>(
+                    n,
+                ));
             }
         }
 
@@ -1429,7 +1453,9 @@ pub(super) fn merge_workers_to_retained(
                     }
                     Ok(())
                 })?;
-                ingest_pool.release(IngestBudget::directory_bytes::<DictScatterSlab<i64>>(n));
+                ingest_pool.release(IngestBudget::directory_bytes::<Vec<DictDistinctPair<i64>>>(
+                    n,
+                ));
             }
             ingest_pool.release(stream_bytes);
         }

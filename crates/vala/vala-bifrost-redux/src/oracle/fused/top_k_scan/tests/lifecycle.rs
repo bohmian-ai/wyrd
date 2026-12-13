@@ -384,6 +384,57 @@ async fn top_k_scan_live_boundary_oom_and_in_flight_cancellation_settle_to_zero(
     );
 }
 
+/// Verifies tight-grant uncached replacement and primitive dictionary slot
+/// admission/retirement on `resolver`.
+fn assert_tight_grant_and_prim_dict_retirement(
+    resolver: &mut SpanProbeDictResolver,
+    pool: &Arc<dyn MemoryPool>,
+    ctx: &mut ExecutionCtx,
+) {
+    // Only the decoded payload and its handle fit. The shared gate and
+    // optional indexes must not displace them from the worker grant.
+    let tiny = VarBinViewArray::from_iter_str(["a"]).into_array();
+    let decode_grant =
+        RetiringProbeDict::HANDLE_BYTES + usize::try_from(tiny.nbytes()).expect("tiny dictionary");
+    let limited: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(decode_grant),
+    );
+    let registry = Arc::new(SharedProbeDictCache::new(&limited, None, None));
+    let mut uncached = SpanProbeDictResolver::new(registry, &limited, "tight_probe");
+    let entry = uncached
+        .get_str_dict(&tiny, ctx)
+        .expect("uncached probe");
+    assert_eq!(entry.bytes_opt(0), Some(b"a".as_slice()));
+    assert_eq!(uncached.str_entries.bytes(), 0);
+    assert_eq!(limited.reserved(), decode_grant);
+    let other = VarBinViewArray::from_iter_str(["b"]).into_array();
+    let next = uncached
+        .get_str_dict(&other, ctx)
+        .expect("replace decode");
+    assert_eq!(next.bytes_opt(0), Some(b"b".as_slice()));
+    uncached.retire_span();
+    assert_eq!(limited.reserved(), 0);
+
+    let make_col = |vals: [i64; 2]| VortexColumn::Dict {
+        codes: DictCodes::Primitive(vortex::array::arrays::PrimitiveArray::from_iter([1_u32])),
+        codes_validity: Mask::new_true(1),
+        values: vortex::array::arrays::PrimitiveArray::from_iter(vals).into_array(),
+        compacted: None,
+        offset: 0,
+        len: 1,
+    };
+    let col1 = make_col([11_i64, 17]);
+    let col2 = make_col([23_i64, 29]);
+    assert_eq!(resolver.read_i64(&col1, 0, ctx).expect("numeric 1"), Some(17));
+    assert_eq!(resolver.read_i64(&col2, 0, ctx).expect("numeric 2"), Some(29));
+    assert!(
+        pool.reserved() > 4 * size_of::<i64>() + 2,
+        "promoted primitive cache slots must be admitted"
+    );
+    resolver.retire_span();
+    assert_eq!(pool.reserved(), 0);
+}
+
 /// Span-local string and primitive indexes retire with their span. A shared
 /// string dictionary and its index remain charged until the last alias drops.
 ///
@@ -401,109 +452,58 @@ fn span_probe_dict_resolver_retires_decoded_dicts_after_span() {
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let mut ctx = session.create_execution_ctx();
 
-    let dict_vals: Vec<String> = (0..128)
-        .map(|i| format!("dict_entry_{i:04}_{}", "a".repeat(64)))
-        .collect();
-    // Use `VarBinArray` (not `VarBinViewArray`) so `get_str_dict` genuinely
-    // decodes into a newly allocated `VarBinViewArray` and charges it.
-    let arr = vortex::array::arrays::VarBinArray::from_iter(
-        dict_vals.iter().map(|s| Some(s.as_str())),
-        vortex::dtype::DType::Utf8(vortex::dtype::Nullability::NonNullable),
-    )
-    .into_array();
+    let make_dict = |prefix: &str| {
+        let vals: Vec<String> = (0..128)
+            .map(|i| format!("{prefix}_{i:04}_{}", "a".repeat(64)))
+            .collect();
+        let arr = vortex::array::arrays::VarBinArray::from_iter(
+            vals.iter().map(|s| Some(s.as_str())),
+            vortex::dtype::DType::Utf8(vortex::dtype::Nullability::NonNullable),
+        )
+        .into_array();
+        let decoded_bytes = RetiringProbeDict::HANDLE_BYTES
+            + vals.len() * size_of::<vortex::array::arrays::varbinview::BinaryView>()
+            + vals.iter().map(String::len).sum::<usize>();
+        (arr, decoded_bytes)
+    };
+    let (arr1, decoded1) = make_dict("dict_a");
+    let (arr2, decoded2) = make_dict("dict_b");
 
-    let entry = resolver.get_str_dict(&arr, &mut ctx).expect("decode dict");
-    assert_eq!(
-        entry.bytes_opt(0).expect("row 0").len(),
-        "dict_entry_0000_".len() + 64
-    );
-    assert!(
-        pool.reserved() > 0,
-        "active span must charge decoded dictionary against MemoryPool"
-    );
+    // First distinct dictionary uses inline CacheMap storage (zero slot overhead).
+    let entry1 = resolver.get_str_dict(&arr1, &mut ctx).expect("decode dict 1");
+    assert_eq!(entry1.bytes_opt(0).expect("row 0").len(), "dict_a_0000_".len() + 64);
+    assert_eq!(pool.reserved(), decoded1);
+    assert_eq!(resolver.str_entries.bytes(), 0);
+    assert_eq!(shared.slots.size(), 0);
 
-    // All strings are non-null and out of line. Each native view borrows
-    // its bytes from the original contiguous payload.
-    let decoded_bytes = RetiringProbeDict::HANDLE_BYTES
-        + dict_vals.len() * size_of::<vortex::array::arrays::varbinview::BinaryView>()
-        + dict_vals.iter().map(String::len).sum::<usize>();
+    // Second distinct dictionary promotes both CacheMaps to admitted HashMaps.
+    let _ = resolver.get_str_dict(&arr2, &mut ctx).expect("decode dict 2");
+    let total_decoded = decoded1 + decoded2;
     assert!(
-        pool.reserved() >= decoded_bytes + size_of::<(VortexArrayRef, Arc<RetiringProbeDict>)>(),
-        "span handles require storage beyond the dictionary payload"
+        pool.reserved() >= total_decoded + size_of::<(VortexArrayRef, Arc<RetiringProbeDict>)>(),
+        "promoted span handles require storage beyond the dictionary payloads"
     );
     assert_eq!(
         pool.reserved(),
-        decoded_bytes + resolver.str_entries.bytes() + shared.slots.size(),
-        "both indexes must be charged in addition to the decoded payload"
+        total_decoded + resolver.str_entries.bytes() + shared.slots.size(),
+        "both indexes must be charged in addition to the decoded payloads"
     );
     resolver.retire_span();
-    assert_eq!(
-        pool.reserved(),
-        0,
-        "retire_span() must release decoded dictionary and settle MemoryPool to 0"
-    );
+    assert_eq!(pool.reserved(), 0, "retire_span() must settle MemoryPool to 0");
     assert_eq!(resolver.str_entries.bytes(), 0);
 
-    let alias = resolver
-        .get_str_dict_shared(&arr, &mut ctx)
-        .expect("share dict");
+    let alias1 = resolver.get_str_dict_shared(&arr1, &mut ctx).expect("share 1");
+    let alias2 = resolver.get_str_dict_shared(&arr2, &mut ctx).expect("share 2");
     let active_bytes = pool.reserved();
     resolver.retire_span();
-    assert!(
-        pool.reserved() < active_bytes,
-        "span slots must retire independently"
-    );
-    assert_eq!(
-        pool.reserved(),
-        decoded_bytes + shared.slots.size(),
-        "shared slots remain charged"
-    );
+    assert!(pool.reserved() < active_bytes, "span slots must retire independently");
+    assert_eq!(pool.reserved(), total_decoded + shared.slots.size());
     assert!(shared.slots.size() > 0);
-    drop(alias);
+    drop(alias1);
+    drop(alias2);
     assert_eq!(pool.reserved(), 0, "last alias releases the shared slots");
 
-    // Only the decoded payload and its handle fit. The shared gate and
-    // optional indexes must not displace them from the worker grant.
-    let tiny = VarBinViewArray::from_iter_str(["a"]).into_array();
-    let decode_grant =
-        RetiringProbeDict::HANDLE_BYTES + usize::try_from(tiny.nbytes()).expect("tiny dictionary");
-    let limited: Arc<dyn MemoryPool> = Arc::new(
-        datafusion::execution::memory_pool::GreedyMemoryPool::new(decode_grant),
-    );
-    let registry = Arc::new(SharedProbeDictCache::new(&limited, None, None));
-    let mut uncached = SpanProbeDictResolver::new(registry, &limited, "tight_probe");
-    let entry = uncached
-        .get_str_dict(&tiny, &mut ctx)
-        .expect("uncached probe");
-    assert_eq!(entry.bytes_opt(0), Some(b"a".as_slice()));
-    assert_eq!(uncached.str_entries.bytes(), 0);
-    assert_eq!(limited.reserved(), decode_grant);
-    let other = VarBinViewArray::from_iter_str(["b"]).into_array();
-    let next = uncached
-        .get_str_dict(&other, &mut ctx)
-        .expect("replace decode");
-    assert_eq!(next.bytes_opt(0), Some(b"b".as_slice()));
-    uncached.retire_span();
-    assert_eq!(limited.reserved(), 0);
-
-    let col = VortexColumn::Dict {
-        codes: DictCodes::Primitive(vortex::array::arrays::PrimitiveArray::from_iter([1_u32])),
-        codes_validity: Mask::new_true(1),
-        values: vortex::array::arrays::PrimitiveArray::from_iter([11_i64, 17]).into_array(),
-        compacted: None,
-        offset: 0,
-        len: 1,
-    };
-    assert_eq!(
-        resolver.read_i64(&col, 0, &mut ctx).expect("numeric probe"),
-        Some(17)
-    );
-    assert!(
-        pool.reserved() > 2 * size_of::<i64>() + 1,
-        "primitive cache slots must be admitted"
-    );
-    resolver.retire_span();
-    assert_eq!(pool.reserved(), 0);
+    assert_tight_grant_and_prim_dict_retirement(&mut resolver, &pool, &mut ctx);
 }
 
 /// Proves that the early-stop ordered ZoneWalk terminates claiming

@@ -16,7 +16,7 @@ use super::{
 /// Outcome of attempting to insert one pair into a bounded
 /// [`DistinctDedupScratch`] without exceeding its owner-region pair cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BoundedPairInsert {
+pub enum BoundedPairInsert {
     /// Pair was already present in the active dedup table.
     Duplicate,
     /// Pair was newly inserted within the bounded capacity.
@@ -47,13 +47,179 @@ pub(super) struct OwnerFoldConfig<'a> {
     pub(super) partial_region_bytes: Option<usize>,
 }
 
+/// Maximum entry count using the compact 128-slot `u16` open-addressed index
+/// (`256` bytes, 87.5% load factor) before switching to [`FlatTagTable<u32>`].
+const COMPACT_DEDUP_MAX_ENTRIES: usize = 112;
+
+/// Sentinel value marking an empty slot in [`CompactU16Index`].
+const COMPACT_EMPTY: u16 = u16::MAX;
+
+/// Backing hash index for [`DistinctDedupScratch`]: uses a 16..=128-slot `u16`
+/// linear-probing array (`<= 256` bytes) for small bounded tables (`<= 112`
+/// entries) and [`FlatTagTable<u32>`] for larger tables.
+enum DedupIndex {
+    /// Compact power-of-two `u16` slot array (`slots.len() <= 128`, 7/8 load).
+    Compact {
+        /// Open-addressed slot indices into `seen` (`COMPACT_EMPTY` = vacant).
+        slots: Vec<u16>,
+        /// Maximum entries before promoting to [`Self::Flat`].
+        limit: usize,
+    },
+    /// SIMD open-addressed tag table for tables above [`COMPACT_DEDUP_MAX_ENTRIES`].
+    Flat(FlatTagTable<u32>),
+}
+
+impl DedupIndex {
+    /// Computes the exact heap bytes for an initial index sized for `init_cap`.
+    #[inline]
+    const fn estimate_bytes(init_cap: usize) -> usize {
+        if init_cap == 0 {
+            return 0;
+        }
+        if init_cap <= COMPACT_DEDUP_MAX_ENTRIES {
+            let scaled = init_cap.saturating_mul(8).div_ceil(7);
+            let min_slots = if scaled < 16 { 16 } else { scaled };
+            let slots = min_slots.next_power_of_two();
+            return slots * size_of::<u16>();
+        }
+        estimate_flat_tag_table_bytes(init_cap)
+    }
+
+    /// Creates a new index pre-sized for `init_cap` distinct entries.
+    fn with_capacity(init_cap: usize) -> Self {
+        if init_cap == 0 {
+            return Self::Flat(FlatTagTable::new());
+        }
+        if init_cap <= COMPACT_DEDUP_MAX_ENTRIES {
+            let scaled = init_cap.saturating_mul(8).div_ceil(7);
+            let slots_len = scaled.max(16).next_power_of_two();
+            let limit = slots_len - (slots_len >> 3);
+            return Self::Compact {
+                slots: vec![COMPACT_EMPTY; slots_len],
+                limit,
+            };
+        }
+        Self::Flat(FlatTagTable::with_capacity(init_cap))
+    }
+
+    /// Clears all entries while retaining backing storage.
+    #[inline]
+    fn clear(&mut self) {
+        match self {
+            Self::Compact { slots, .. } => slots.fill(COMPACT_EMPTY),
+            Self::Flat(t) => t.clear(),
+        }
+    }
+
+    /// Returns exact heap bytes currently owned by this index.
+    #[inline]
+    fn allocation_size(&self) -> usize {
+        match self {
+            Self::Compact { slots, .. } => slots.capacity() * size_of::<u16>(),
+            Self::Flat(t) => t.allocation_size(),
+        }
+    }
+
+    /// Returns remaining insert headroom before the next growth/promotion.
+    #[inline]
+    fn headroom(&self, cur_len: usize) -> usize {
+        match self {
+            Self::Compact { limit, .. } => limit.saturating_sub(cur_len),
+            Self::Flat(t) => flat_tag_table_insert_headroom(t),
+        }
+    }
+
+    /// Estimates simultaneous incoming allocation bytes if the next insert
+    /// requires growing or promoting this index.
+    #[inline]
+    fn next_growth_peak(&self, cur_len: usize) -> usize {
+        match self {
+            Self::Compact { limit, .. } => {
+                if cur_len < *limit {
+                    0
+                } else {
+                    estimate_flat_tag_table_bytes(cur_len.saturating_mul(2).max(16))
+                }
+            }
+            Self::Flat(t) => flat_tag_table_next_growth_peak(t),
+        }
+    }
+
+    /// Finds an existing entry index matching `eq`.
+    #[inline]
+    fn find(&self, th: u64, mut eq: impl FnMut(&u32) -> bool) -> Option<u32> {
+        match self {
+            Self::Compact { slots, .. } => {
+                let mask = slots.len() - 1;
+                let mut pos = usize::try_from(th & (mask as u64)).unwrap_or(0);
+                loop {
+                    let s = slots[pos];
+                    if s == COMPACT_EMPTY {
+                        return None;
+                    }
+                    let idx = u32::from(s);
+                    if eq(&idx) {
+                        return Some(idx);
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+            Self::Flat(t) => t.find(th, eq).copied(),
+        }
+    }
+
+    /// Inserts `next_idx` if absent, promoting from [`Self::Compact`] to
+    /// [`Self::Flat`] when `cur_len >= limit`. Returns `true` if newly inserted.
+    #[inline]
+    fn get_or_insert_with(
+        &mut self,
+        th: u64,
+        cur_len: usize,
+        mut eq: impl FnMut(&u32) -> bool,
+        hasher: impl Fn(&u32) -> u64,
+        next_idx: u32,
+    ) -> bool {
+        if let Self::Compact { slots, limit } = self {
+            if cur_len < *limit {
+                let mask = slots.len() - 1;
+                let mut pos = usize::try_from(th & (mask as u64)).unwrap_or(0);
+                loop {
+                    let s = slots[pos];
+                    if s == COMPACT_EMPTY {
+                        slots[pos] = u16::try_from(next_idx).expect("compact index fits u16");
+                        return true;
+                    }
+                    let idx = u32::from(s);
+                    if eq(&idx) {
+                        return false;
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+            // Promote compact index to FlatTagTable before inserting.
+            let mut flat = FlatTagTable::with_capacity(cur_len.saturating_mul(2).max(16));
+            for i in 0..cur_len {
+                let idx = u32::try_from(i).expect("compact index fits u32");
+                let h = hasher(&idx);
+                let _ = flat.get_or_insert_with(h, |_| false, &hasher, || idx);
+            }
+            *self = Self::Flat(flat);
+        }
+        let Self::Flat(t) = self else {
+            unreachable!("compact index promoted above");
+        };
+        let (_, inserted) = t.get_or_insert_with(th, eq, hasher, || next_idx);
+        inserted
+    }
+}
+
 /// Reusable deduplication scratch owning the open-addressed pair table and
 /// distinct-pair vector with carried 64-bit pair hashes.
-pub(super) struct DistinctDedupScratch<K: MergeGroupKey, V: DistinctValue> {
-    /// Open-addressed hash table mapping `table_hash(pair_hash)` to index in `seen`.
-    table: FlatTagTable<u32>,
+pub struct DistinctDedupScratch<K: MergeGroupKey, V: DistinctValue> {
+    /// Open-addressed hash index mapping `table_hash(pair_hash)` to index in `seen`.
+    table: DedupIndex,
     /// Distinct [`DistinctPair<K, V>`] entries observed in the active bucket.
-    pub(super) seen: Vec<DistinctPair<K, V>>,
+    pub seen: Vec<DistinctPair<K, V>>,
     /// Inserts remaining before the table's next growth; `0` forces the
     /// admission-checked slow path in `try_insert_pair`.
     headroom: usize,
@@ -64,7 +230,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
     #[cfg(test)]
     pub(super) fn new() -> Self {
         Self {
-            table: FlatTagTable::new(),
+            table: DedupIndex::Flat(FlatTagTable::new()),
             seen: Vec::new(),
             headroom: 0,
         }
@@ -72,18 +238,52 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
 
     /// Estimates heap bytes required by [`Self::with_capacity`] so callers can
     /// reserve memory against the query pool before allocating.
-    pub(super) fn estimate_capacity_bytes(init_cap: usize) -> usize {
-        let table_est = estimate_flat_tag_table_bytes(init_cap);
+    pub fn estimate_capacity_bytes(init_cap: usize) -> usize {
+        let table_est = DedupIndex::estimate_bytes(init_cap);
         let seen_bytes = init_cap.saturating_mul(size_of::<DistinctPair<K, V>>());
         table_est.saturating_add(seen_bytes)
     }
 
+    /// Computes the largest distinct-pair capacity whose total table and pair
+    /// backing ([`Self::estimate_capacity_bytes`]) fits within `budget_bytes`
+    /// using actual physical [`DistinctPair<K, V>`] width.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn max_entries_for_bytes(budget_bytes: usize) -> usize {
+        let pair_w = size_of::<DistinctPair<K, V>>().max(1);
+        let mut lo = 0usize;
+        let mut hi = budget_bytes / pair_w;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if Self::estimate_capacity_bytes(mid) <= budget_bytes {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    }
+
+    /// Creates a [`DistinctDedupScratch`] sized for a requested power-of-two
+    /// bucket table (`buckets >= 16`) at its 75% load factor (`buckets * 3 / 4`
+    /// entries) so `FlatTagTable` allocates `buckets` slots without doubling.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_bucket_capacity(buckets: usize) -> Self {
+        let entries = if buckets >= 16 && buckets.is_power_of_two() {
+            buckets - (buckets >> 2)
+        } else {
+            buckets
+        };
+        Self::with_capacity(entries)
+    }
+
     /// Creates a [`DistinctDedupScratch`] pre-sized for `init_cap` distinct pairs.
-    pub(super) fn with_capacity(init_cap: usize) -> Self {
+    pub fn with_capacity(init_cap: usize) -> Self {
         #[cfg(test)]
         SCRATCH_BUILDS.with(|n| n.set(n.get() + 1));
-        let table = FlatTagTable::with_capacity(init_cap);
-        let headroom = flat_tag_table_insert_headroom(&table);
+        let table = DedupIndex::with_capacity(init_cap);
+        let headroom = table.headroom(0);
         Self {
             table,
             seen: Vec::with_capacity(init_cap),
@@ -92,15 +292,15 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
     }
 
     /// Clears all buffered entries while retaining capacities.
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.table.clear();
         self.seen.clear();
-        self.headroom = flat_tag_table_insert_headroom(&self.table);
+        self.headroom = self.table.headroom(0);
     }
 
     /// Estimates heap bytes currently retained by this scratch owner.
     #[inline]
-    pub(super) fn allocated_bytes(&self) -> usize {
+    pub fn allocated_bytes(&self) -> usize {
         self.table.allocation_size().saturating_add(
             self.seen
                 .capacity()
@@ -109,14 +309,10 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
     }
 
     /// Estimates `(table_peak, vec_next_bytes, next_vec_cap)` if inserting one
-    /// new pair triggers [`FlatTagTable::grow`] or `self.seen` reallocation.
-    ///
-    /// Both `table_peak` and `vec_next_bytes` represent the full incoming
-    /// replacement allocation held simultaneously alongside the existing live
-    /// allocation (`old + next` overlap peak) before the old buffer is freed.
+    /// new pair triggers index growth or `self.seen` reallocation.
     #[inline]
     fn next_insert_peak_growth_bytes(&self) -> (usize, usize, usize) {
-        let table_peak = flat_tag_table_next_growth_peak(&self.table);
+        let table_peak = self.table.next_growth_peak(self.seen.len());
         let (vec_next_bytes, next_vec_cap) = if self.seen.len() == self.seen.capacity() {
             let next_cap = self.seen.capacity().saturating_mul(2).max(4);
             (
@@ -132,7 +328,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
     /// Probes or inserts `pair` (using its carried canonical 64-bit
     /// `pair.pair_hash`) into the pair table, strictly pre-admitting the full
     /// simultaneous `old + next` reallocation overlap peak for both
-    /// [`FlatTagTable`] and `self.seen` against `tracked` BEFORE mutating
+    /// the hash index and `self.seen` against `tracked` BEFORE mutating
     /// state, and settling back to exact post-reallocation bytes afterward.
     ///
     /// At capacity boundaries (`total_peak > 0`), probes first so duplicate
@@ -147,7 +343,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
     ///
     /// Panics if the number of distinct pairs exceeds `u32::MAX`.
     #[inline]
-    pub(super) fn try_insert_pair(
+    pub fn try_insert_pair(
         &mut self,
         pair: DistinctPair<K, V>,
         arena: &ByteArena,
@@ -157,10 +353,12 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
         let h = pair.pair_hash;
         let th = table_hash(h);
         if self.headroom > 0 && self.seen.len() < self.seen.capacity() {
-            let next_idx = u32::try_from(self.seen.len()).expect("distinct count fits in u32");
+            let cur_len = self.seen.len();
+            let next_idx = u32::try_from(cur_len).expect("distinct count fits in u32");
             let seen_ref = &self.seen;
-            let (_, inserted) = self.table.get_or_insert_with(
+            let inserted = self.table.get_or_insert_with(
                 th,
+                cur_len,
                 |&idx| {
                     let existing = seen_ref[idx as usize];
                     existing.pair_hash == h
@@ -168,7 +366,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
                         && existing.val.eq_val(pair.val, arena)
                 },
                 |&idx| table_hash(seen_ref[idx as usize].pair_hash),
-                || next_idx,
+                next_idx,
             );
             if inserted {
                 self.seen.push(pair);
@@ -209,10 +407,12 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
             }
         }
 
-        let next_idx = u32::try_from(self.seen.len()).expect("distinct count fits in u32");
+        let cur_len = self.seen.len();
+        let next_idx = u32::try_from(cur_len).expect("distinct count fits in u32");
         let seen_ref: &[DistinctPair<K, V>] = &self.seen;
-        let (_, inserted) = self.table.get_or_insert_with(
+        let inserted = self.table.get_or_insert_with(
             th,
+            cur_len,
             |&idx| {
                 let existing = seen_ref[idx as usize];
                 existing.pair_hash == h
@@ -220,14 +420,14 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
                     && existing.val.eq_val(pair.val, arena)
             },
             |&idx| table_hash(seen_ref[idx as usize].pair_hash),
-            || next_idx,
+            next_idx,
         );
         if inserted {
             self.seen.push(pair);
             if total_peak > 0 {
                 tracked.sync_exact(base_bytes.saturating_add(self.allocated_bytes()))?;
             }
-            self.headroom = flat_tag_table_insert_headroom(&self.table);
+            self.headroom = self.table.headroom(self.seen.len());
         }
         Ok(inserted)
     }
@@ -262,7 +462,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
     ///
     /// Panics if the number of distinct pairs exceeds `u32::MAX`.
     #[inline]
-    pub(super) fn try_insert_pair_bounded(
+    pub fn try_insert_pair_bounded(
         &mut self,
         pair: DistinctPair<K, V>,
         max_pairs: usize,

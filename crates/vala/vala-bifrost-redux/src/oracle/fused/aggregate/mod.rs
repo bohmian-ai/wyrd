@@ -10,7 +10,7 @@ use super::spec::ScalarAggKind;
 
 /// Single scalar accumulator state for one zero-group-key aggregate expression.
 #[derive(Debug, Clone)]
-pub(crate) enum ScalarAggState {
+pub enum ScalarAggState {
     /// Non-null row count for `COUNT(*)` or `COUNT(col)`.
     Count(i64),
     /// Signed 64-bit integer sum with explicit non-empty flag.
@@ -97,7 +97,7 @@ pub(crate) enum ScalarAggState {
 impl ScalarAggState {
     /// Creates an initial empty accumulator state for `kind`.
     #[must_use]
-    pub(crate) fn for_kind(kind: &ScalarAggKind) -> Self {
+    pub fn for_kind(kind: &ScalarAggKind) -> Self {
         match kind {
             ScalarAggKind::CountStar | ScalarAggKind::Count { .. } => Self::Count(0),
             ScalarAggKind::Sum { output_type, .. } => match output_type {
@@ -154,7 +154,7 @@ impl ScalarAggState {
 
     /// Merges `other` into `self` for combining per-file or per-worker scalar
     /// states.
-    pub(crate) fn merge_from(&mut self, other: &Self) {
+    pub fn merge_from(&mut self, other: &Self) {
         match (self, other) {
             (Self::Count(dst), Self::Count(src)) => {
                 *dst = dst.wrapping_add(*src);
@@ -333,49 +333,88 @@ impl ScalarAggState {
     }
 }
 
+/// Maximum number of scalar aggregate states stored inline without heap
+/// allocation.
+const INLINE_SCALAR_STATES: usize = 5;
+
+/// Inline-or-heap storage for [`ScalarAggAccumulator`] states.
+#[derive(Debug, Clone)]
+enum ScalarStates {
+    /// Inline fixed buffer for queries with at most [`INLINE_SCALAR_STATES`]
+    /// scalar aggregates (zero heap allocations).
+    Inline {
+        /// Fixed-size inline state slots; indices `0..len` are active.
+        buf: [ScalarAggState; INLINE_SCALAR_STATES],
+        /// Number of active scalar states (`<= INLINE_SCALAR_STATES`).
+        len: usize,
+    },
+    /// Heap-backed storage for queries with more than [`INLINE_SCALAR_STATES`]
+    /// scalar aggregates.
+    Heap(Vec<ScalarAggState>),
+}
+
 /// Complete per-execution scalar aggregate accumulator vector aligned 1:1 with
 /// [`super::spec::FusedScalarSpec::aggs`].
 #[derive(Debug, Clone)]
-pub(crate) struct ScalarAggAccumulator {
+pub struct ScalarAggAccumulator {
     /// Per-aggregate accumulator states.
-    states: Vec<ScalarAggState>,
+    states: ScalarStates,
 }
 
 impl ScalarAggAccumulator {
     /// Initializes a fresh accumulator for `aggs`.
     #[must_use]
-    pub(crate) fn new(aggs: &[ScalarAggKind]) -> Self {
-        Self {
-            states: aggs.iter().map(ScalarAggState::for_kind).collect(),
-        }
+    pub fn new(aggs: &[ScalarAggKind]) -> Self {
+        let states = if aggs.len() <= INLINE_SCALAR_STATES {
+            let buf = std::array::from_fn(|idx| {
+                aggs.get(idx)
+                    .map_or(ScalarAggState::Count(0), ScalarAggState::for_kind)
+            });
+            ScalarStates::Inline {
+                buf,
+                len: aggs.len(),
+            }
+        } else {
+            ScalarStates::Heap(aggs.iter().map(ScalarAggState::for_kind).collect())
+        };
+        Self { states }
     }
 
     /// Returns a shared slice of all accumulator states.
     #[inline]
     #[must_use]
-    pub(crate) fn states(&self) -> &[ScalarAggState] {
-        &self.states
+    pub fn states(&self) -> &[ScalarAggState] {
+        match &self.states {
+            ScalarStates::Inline { buf, len } => &buf[..*len],
+            ScalarStates::Heap(v) => v.as_slice(),
+        }
     }
 
     /// Returns a mutable slice of all accumulator states.
     #[inline]
     #[must_use]
-    pub(crate) fn states_mut(&mut self) -> &mut [ScalarAggState] {
-        &mut self.states
+    pub fn states_mut(&mut self) -> &mut [ScalarAggState] {
+        match &mut self.states {
+            ScalarStates::Inline { buf, len } => &mut buf[..*len],
+            ScalarStates::Heap(v) => v.as_mut_slice(),
+        }
     }
 
     /// Merges `other` into `self`.
-    pub(crate) fn merge_from(&mut self, other: &Self) {
-        for (dst, src) in self.states.iter_mut().zip(other.states.iter()) {
+    pub fn merge_from(&mut self, other: &Self) {
+        for (dst, src) in self.states_mut().iter_mut().zip(other.states().iter()) {
             dst.merge_from(src);
         }
     }
 
     /// Returns the total heap bytes currently owned by this accumulator.
     #[must_use]
-    pub(crate) fn allocated_bytes(&self) -> usize {
-        let vec_bytes = self.states.capacity() * size_of::<ScalarAggState>();
-        let extra: usize = self.states.iter().map(ScalarAggState::heap_bytes).sum();
+    pub fn allocated_bytes(&self) -> usize {
+        let vec_bytes = match &self.states {
+            ScalarStates::Inline { .. } => 0,
+            ScalarStates::Heap(v) => v.capacity() * size_of::<ScalarAggState>(),
+        };
+        let extra: usize = self.states().iter().map(ScalarAggState::heap_bytes).sum();
         vec_bytes.saturating_add(extra)
     }
 }

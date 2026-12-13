@@ -183,7 +183,7 @@ fn ingest_dict_fixture_tiles(
 /// two `COUNT(DISTINCT Int64)` lanes plus one `COUNT(*)` ordinary rider.
 fn dict_distinct_131k_spec() -> FusedDistinctSpec {
     FusedDistinctSpec {
-        group_col: Some((0, DataType::Utf8)),
+        group_cols: vec![(0, DataType::Utf8)],
         distincts: vec![
             DistinctColSpec {
                 col_idx: 1,
@@ -643,7 +643,7 @@ async fn cost_contract_distinct_merge_131k_groups_bounded_reservations_and_alloc
     // block rolls), re-probing every single group performs 0 pool growth calls,
     // 0 mutex lock acquisitions, and 0 heap allocations.
     let rider_only_spec = FusedDistinctSpec {
-        group_col: Some((0, DataType::Utf8)),
+        group_cols: vec![(0, DataType::Utf8)],
         distincts: Vec::new(),
         riders: vec![RiderColSpec {
             col_idx: None,

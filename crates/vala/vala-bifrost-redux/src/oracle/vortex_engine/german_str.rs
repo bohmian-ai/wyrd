@@ -1487,6 +1487,9 @@ pub struct StrOutputDecoder {
     first_compressed_slot: Option<usize>,
     /// Reusable output scratch buffer for single-entry decompression.
     scratch: Vec<u8>,
+    /// Lazily initialized front-coded dictionary resolution scratch reused
+    /// across all fingerprint-backed entries in the decoding loop.
+    front_coded: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
 }
 
 impl StrOutputDecoder {
@@ -1501,6 +1504,7 @@ impl StrOutputDecoder {
         Self {
             first_compressed_slot: None,
             scratch: Vec::with_capacity(bytes),
+            front_coded: None,
         }
     }
 
@@ -1528,21 +1532,14 @@ impl StrOutputDecoder {
                 let code_u32 = u32::try_from(code).map_err(|_| {
                     DataFusionError::Execution("fp128 dict code exceeds u32".to_owned())
                 })?;
-                return entry.with_resolved_entry_bytes(code_u32, f).map_err(|err| {
-                    let msg = err.to_string();
-                    if msg.contains("ResourcesExhausted")
-                        || msg.contains("memory pool exhausted")
-                        || msg.contains("Failed to allocate additional")
-                    {
-                        DataFusionError::ResourcesExhausted(msg)
-                    } else {
-                        DataFusionError::External(Box::new(err))
-                    }
-                });
+                let scratch = self
+                    .front_coded
+                    .get_or_insert_with(|| entry.resolution_scratch());
+                return entry.with_resolved_entry_bytes(code_u32, scratch, f);
             }
         }
         if !s.is_compressed_ref() {
-            return store.try_with_bytes(s, f);
+            return Ok(store.resolve_resident_bytes(s, f));
         }
         if s.is_compressed_inline() {
             let slot = if let Some(slot) = self.first_compressed_slot {
@@ -1600,10 +1597,20 @@ pub struct StrStore<'a> {
     arenas: StrArenas<'a>,
 }
 
+/// Reusable left/right front-coded restart-block resolution scratch pair shared
+/// across repeated [`StrStore`] equality and ordering comparisons.
+#[derive(Default)]
+pub struct StrComparisonScratch {
+    /// Reusable left-operand front-coded decode scratch.
+    pub(crate) left: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    /// Reusable right-operand front-coded decode scratch.
+    pub(crate) right: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+}
+
 impl<'a> StrStore<'a> {
     /// Creates a Phase 2 store referencing `dicts` and all workers' `arenas`.
     #[inline]
-    pub(crate) const fn new(dicts: &'a [BorrowedDict], arenas: &'a [Vec<u8>]) -> Self {
+    pub const fn new(dicts: &'a [BorrowedDict], arenas: &'a [Vec<u8>]) -> Self {
         Self {
             dicts,
             arenas: StrArenas::Multi(arenas),
@@ -1644,11 +1651,29 @@ impl<'a> StrStore<'a> {
         }
     }
 
+    /// Constructs one reusable [`FrontCodedResolveScratch`] bound to the first
+    /// front-coded dictionary entry's memory pool (or unpooled when none exists).
+    #[must_use]
+    pub(crate) fn resolution_scratch(
+        &self,
+    ) -> crate::oracle::vortex_scan::FrontCodedResolveScratch {
+        for dict in self.dicts {
+            if let BorrowedDict::FrontCodedFingerprints(entry) = dict {
+                return entry.resolution_scratch();
+            }
+        }
+        crate::oracle::vortex_scan::FrontCodedResolveScratch::new(None)
+    }
+
     /// Counts one scalar string's decoded bytes without expanding its payload.
     ///
     /// # Errors
     /// Propagates dictionary resolution failures and malformed compressed references.
-    pub(super) fn output_len(&self, key: GermanStr) -> DataFusionResult<usize> {
+    pub(super) fn output_len(
+        &self,
+        key: GermanStr,
+        scratch: &mut crate::oracle::vortex_scan::FrontCodedResolveScratch,
+    ) -> DataFusionResult<usize> {
         if key.is_null() {
             return Ok(0);
         }
@@ -1680,7 +1705,7 @@ impl<'a> StrStore<'a> {
             return Ok(dict.decoded_row_len(row));
         }
         if key.is_fp128() {
-            return self.try_with_bytes(key, |bytes| bytes.map_or(0, <[u8]>::len));
+            return self.try_with_bytes(key, scratch, |bytes| bytes.map_or(0, <[u8]>::len));
         }
         Ok(key.len as usize)
     }
@@ -1809,9 +1834,30 @@ impl<'a> StrStore<'a> {
         true
     }
 
-    /// Fallibly resolves `s` to its `Option<&[u8]>` slice and invokes `f`,
-    /// propagating memory-pool exhaustion or corrupt front-coded block errors
-    /// instead of suppressing them into `None`.
+    /// Resolves any non-front-coded [`GermanStr`] directly from resident
+    /// inline, arena, or dictionary storage without touching lazy scratch.
+    #[inline]
+    pub(crate) fn resolve_resident_bytes<R>(
+        &self,
+        s: GermanStr,
+        f: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> R {
+        if s.is_null() {
+            f(None)
+        } else if s.is_inline_or_null() {
+            let (buf, len) = s.inline_bytes();
+            f(Some(&buf[..len]))
+        } else if s.is_fp128() {
+            let (slot, code) = s.fp128_coords();
+            f(Some(self.dicts[slot].bytes_at(code)))
+        } else {
+            f(Some(self.resolve_out_of_line(s)))
+        }
+    }
+
+    /// Invokes `f` with the resolved `Option<&[u8]>` of `s` without heap allocation
+    /// for resident dictionaries, or lazily decodes the enclosing restart block
+    /// into caller-owned `scratch` for [`BorrowedDict::FrontCodedFingerprints`].
     ///
     /// # Errors
     ///
@@ -1822,6 +1868,7 @@ impl<'a> StrStore<'a> {
     pub(crate) fn try_with_bytes<R>(
         &self,
         s: GermanStr,
+        scratch: &mut crate::oracle::vortex_scan::FrontCodedResolveScratch,
         f: impl FnOnce(Option<&[u8]>) -> R,
     ) -> DataFusionResult<R> {
         if s.is_null() {
@@ -1835,17 +1882,7 @@ impl<'a> StrStore<'a> {
                 let code_u32 = u32::try_from(code).map_err(|_| {
                     DataFusionError::Execution("fp128 dict code exceeds u32".to_owned())
                 })?;
-                entry.with_resolved_entry_bytes(code_u32, f).map_err(|err| {
-                    let msg = err.to_string();
-                    if msg.contains("ResourcesExhausted")
-                        || msg.contains("memory pool exhausted")
-                        || msg.contains("Failed to allocate additional")
-                    {
-                        DataFusionError::ResourcesExhausted(msg)
-                    } else {
-                        DataFusionError::External(Box::new(err))
-                    }
-                })
+                entry.with_resolved_entry_bytes(code_u32, scratch, f)
             } else {
                 Ok(f(Some(self.dicts[slot].bytes_at(code))))
             }
@@ -1854,25 +1891,38 @@ impl<'a> StrStore<'a> {
         }
     }
 
-    /// Invokes `f` with the resolved `Option<&[u8]>` of `s` without heap allocation
-    /// for resident dictionaries, or lazily decodes the enclosing restart block for
-    /// [`BorrowedDict::FrontCodedFingerprints`].
+    /// Invokes `f` with the resolved `Option<&[u8]>` of `s`, lazily initializing
+    /// caller-owned `scratch` only when `s` references a
+    /// [`BorrowedDict::FrontCodedFingerprints`] dictionary.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if lazy front-coded restart-block resolution fails (corrupt data
-    /// or memory-pool refusal), never silently coercing a decode fault into
-    /// SQL `NULL`.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if lazy restart-block
+    /// scratch reservation is refused, or [`DataFusionError::External`] if
+    /// decoding a front-coded restart block fails.
     #[inline]
-    pub(crate) fn with_bytes<R>(&self, s: GermanStr, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
-        self.try_with_bytes(s, f)
-            .expect("front-coded dictionary entry resolution must not fail silently")
+    pub(crate) fn try_with_opt_bytes<R>(
+        &self,
+        s: GermanStr,
+        scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        f: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> DataFusionResult<R> {
+        if s.is_fp128() && !s.is_fp128_null() {
+            let (slot, code) = s.fp128_coords();
+            if let BorrowedDict::FrontCodedFingerprints(entry) = &self.dicts[slot] {
+                let code_u32 = u32::try_from(code).map_err(|_| {
+                    DataFusionError::Execution("fp128 dict code exceeds u32".to_owned())
+                })?;
+                let sc = scratch.get_or_insert_with(|| entry.resolution_scratch());
+                return entry.with_resolved_entry_bytes(code_u32, sc, f);
+            }
+        }
+        Ok(self.resolve_resident_bytes(s, f))
     }
 
     /// Fallibly returns `true` when `a` and `b` represent identical SQL string
-    /// values (treating `NULL == NULL` for grouping equality), propagating
-    /// front-coded restart-block decode or memory-pool errors instead of
-    /// panicking.
+    /// values (treating `NULL == NULL` for grouping equality), reusing
+    /// caller-owned `left_scratch` and `right_scratch` across calls.
     ///
     /// # Errors
     ///
@@ -1881,11 +1931,25 @@ impl<'a> StrStore<'a> {
     /// [`DataFusionError::External`] if the underlying front-coded block is
     /// corrupt.
     #[inline]
-    pub(crate) fn try_eq(&self, a: GermanStr, b: GermanStr) -> DataFusionResult<bool> {
+    pub(crate) fn try_eq_with_scratch(
+        &self,
+        a: GermanStr,
+        b: GermanStr,
+        left_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        right_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<bool> {
         #[cfg(test)]
         super::partitions::record_str_store_eq_call();
+        if a.is_null() || b.is_null() {
+            return Ok(a.is_null() && b.is_null());
+        }
         if a.is_fp128() || b.is_fp128() {
-            return self.try_with_bytes(a, |ab| self.try_with_bytes(b, |bb| ab == bb))?;
+            if a.len == b.len && a.prefix4 == b.prefix4 && a.payload == b.payload {
+                return Ok(true);
+            }
+            return self.try_with_opt_bytes(a, left_scratch, |ab| {
+                self.try_with_opt_bytes(b, right_scratch, |bb| ab == bb)
+            })?;
         }
         if a.len != b.len || a.prefix4 != b.prefix4 {
             return Ok(false);
@@ -1902,23 +1966,9 @@ impl<'a> StrStore<'a> {
         Ok(self.resolve_out_of_line(a) == self.resolve_out_of_line(b))
     }
 
-    /// Returns `true` when `a` and `b` represent identical SQL string values
-    /// (treating `NULL == NULL` for grouping equality).
-    ///
-    /// # Panics
-    ///
-    /// Panics if lazy front-coded restart-block resolution fails; fallible
-    /// callers should prefer [`Self::try_eq`].
-    #[inline]
-    pub(crate) fn eq(&self, a: GermanStr, b: GermanStr) -> bool {
-        self.try_eq(a, b)
-            .expect("front-coded dictionary entry equality resolution must not fail silently")
-    }
-
     /// Fallibly compares two non-null [`GermanStr`] values lexicographically,
-    /// checking `prefix4` first, then bytes `4..12` in registers before falling
-    /// back to full slice comparison, propagating any lazy front-coded
-    /// restart-block decode or memory-pool errors.
+    /// reusing caller-owned `left_scratch` and `right_scratch` for lazy
+    /// front-coded resolution.
     ///
     /// # Errors
     ///
@@ -1927,33 +1977,46 @@ impl<'a> StrStore<'a> {
     /// [`DataFusionError::External`] if the underlying front-coded block is
     /// corrupt.
     #[inline]
-    pub(crate) fn try_cmp_non_null(
+    pub(crate) fn try_cmp_non_null_with_scratch(
         &self,
         a: GermanStr,
         b: GermanStr,
+        left_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        right_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
     ) -> DataFusionResult<Ordering> {
         debug_assert!(!a.is_null() && !b.is_null());
         if a.is_fp128() || b.is_fp128() {
             if a.is_fp128() && b.is_fp128() && a.len == b.len && a.prefix4 == b.prefix4 {
                 return Ok(Ordering::Equal);
             }
-            return self.try_with_bytes(a, |ab| {
-                self.try_with_bytes(b, |bb| ab.unwrap_or_default().cmp(bb.unwrap_or_default()))
+            return self.try_with_opt_bytes(a, left_scratch, |ab| {
+                self.try_with_opt_bytes(b, right_scratch, |bb| {
+                    ab.unwrap_or_default().cmp(bb.unwrap_or_default())
+                })
             })?;
         }
+        Ok(self.cmp_non_null(a, b))
+    }
+
+    /// Compares two non-null resident (non-`fp128`) [`GermanStr`] values
+    /// lexicographically, checking `prefix4` first, then bytes `4..12` in
+    /// registers before falling back to full slice comparison.
+    #[inline]
+    pub(crate) fn cmp_non_null(&self, a: GermanStr, b: GermanStr) -> Ordering {
+        debug_assert!(!a.is_null() && !b.is_null() && !a.is_fp128() && !b.is_fp128());
         let min_prefix = (a.len.min(b.len) as usize).min(4);
         let p_ord = a.prefix4[..min_prefix].cmp(&b.prefix4[..min_prefix]);
         if p_ord != Ordering::Equal {
-            return Ok(p_ord);
+            return p_ord;
         }
         if a.len <= 4 || b.len <= 4 {
-            return Ok(a.len.cmp(&b.len));
+            return a.len.cmp(&b.len);
         }
         if !a.is_inline_or_null() && !b.is_inline_or_null() && a.payload == b.payload {
-            return Ok(Ordering::Equal);
+            return Ordering::Equal;
         }
-        self.try_with_bytes(a, |ab| {
-            self.try_with_bytes(b, |bb| {
+        self.resolve_resident_bytes(a, |ab| {
+            self.resolve_resident_bytes(b, |bb| {
                 let ab = ab.unwrap_or_default();
                 let bb = bb.unwrap_or_default();
                 let b4 = ab[4].cmp(&bb[4]);
@@ -1975,28 +2038,14 @@ impl<'a> StrStore<'a> {
                 }
                 ab[4..].cmp(&bb[4..])
             })
-        })?
+        })
     }
 
-    /// Compares two non-null [`GermanStr`] values lexicographically, checking
-    /// `prefix4` first, then bytes `4..12` in registers before falling back to
-    /// full slice comparison so common-prefix URLs (`"http://"`, `"https://"`)
-    /// diverge without a `libc::memcmp` call.
-    ///
-    /// # Panics
-    ///
-    /// Panics if lazy front-coded restart-block resolution fails; fallible
-    /// callers should prefer [`Self::try_cmp_non_null`].
+    /// Hashes a resident (non-front-coded) [`GermanStr`] with `hasher`,
+    /// returning [`STR_NULL_HASH`] for SQL `NULL`.
     #[inline]
-    pub(crate) fn cmp_non_null(&self, a: GermanStr, b: GermanStr) -> Ordering {
-        self.try_cmp_non_null(a, b)
-            .expect("front-coded dictionary entry comparison resolution must not fail silently")
-    }
-
-    /// Hashes `s` with `hasher`, returning [`STR_NULL_HASH`] for SQL `NULL`.
-    #[inline]
-    pub(crate) fn hash_with(&self, s: GermanStr, hasher: &LocalByteHasher) -> u64 {
-        self.with_bytes(s, |opt| {
+    pub(crate) fn hash_resident_with(&self, s: GermanStr, hasher: &LocalByteHasher) -> u64 {
+        self.resolve_resident_bytes(s, |opt| {
             #[cfg(test)]
             if let Some(b) = opt {
                 super::partitions::record_merge_string_bytes_hashed(b.len());
@@ -2151,7 +2200,7 @@ pub(super) mod tests {
         for (row, &gs) in handles.iter().enumerate() {
             scratch.clear();
             dict.decode_row_into(row, &mut scratch);
-            store.with_bytes(gs, |resolved| {
+            store.resolve_resident_bytes(gs, |resolved| {
                 assert_eq!(
                     resolved,
                     Some(scratch.as_slice()),
@@ -2353,8 +2402,11 @@ pub(super) mod tests {
             slot_b,
             u32::try_from(shared_idx).expect("fits u32"),
         );
+        let mut cmp_scratch = StrComparisonScratch::default();
         assert!(
-            store.eq(gs_a, gs_b),
+            store
+                .try_eq_with_scratch(gs_a, gs_b, &mut cmp_scratch.left, &mut cmp_scratch.right)
+                .expect("eq"),
             "equal strings across heterogeneous OnPair dicts must compare equal"
         );
 

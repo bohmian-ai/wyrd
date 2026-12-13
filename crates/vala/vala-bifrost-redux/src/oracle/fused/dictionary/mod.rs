@@ -9,8 +9,8 @@
 //! ([`countwalk`]). Non-dict flat-string inputs fall back cleanly to Arrow
 //! evaluation while accounting for `full_string_fallback_rows`.
 
-pub(crate) mod countwalk;
-pub(crate) mod front_light;
+pub mod countwalk;
+pub mod front_light;
 
 use std::sync::Arc;
 

@@ -77,6 +77,8 @@ pub(crate) use self::swwc::IngestSwwcRunStage;
 pub(crate) use self::swwc::IngestSwwcStage;
 use self::worker::FixedIntKey;
 pub use self::worker::WorkerKeyState;
+#[cfg(feature = "test-support")]
+pub use self::worker::{ScatterCancellationObservation, observe_scatter_cancellation};
 
 /// Computes the peak byte footprint of an L2 pre-aggregation table holding
 /// `entries` distinct keys of width `key_bytes` with `num_aggs` accumulators
@@ -137,6 +139,7 @@ pub struct FinishedWorkerParts<K: GroupKey> {
     pub null_acc: Option<Vec<AccSlot>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl<K: GroupKey> FinishedWorkerParts<K> {
     /// Streams all in-memory and disk-spilled `(key, count)` records for a
     /// single partition `p` using the production 4 KiB [`spill::SealedSpillRun`]
@@ -349,6 +352,8 @@ pub(crate) struct SegmentScratchBufs {
     pub(crate) composite_rows: composite::CompositeRows,
     /// Composite direct-ingest work counters (probes, hashes, arena records).
     pub(crate) composite_stats: composite::CompositeIngestStats,
+    /// Reusable front-coded dictionary resolution scratch shared across segments.
+    pub(crate) fp_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
 }
 
 impl SegmentScratchBufs {
@@ -1559,7 +1564,7 @@ impl WorkerState {
                         khs.reserve(keys.len());
                         let empty_store = StrStore::single(&[], scratch.arena.as_slice());
                         for gs in keys {
-                            let h = empty_store.hash_with(gs, scratch.hasher);
+                            let h = empty_store.hash_resident_with(gs, scratch.hasher);
                             khs.push((HashedGermanStr::new(gs, h), h));
                         }
                         bufs.hashes_computed = bufs.hashes_computed.saturating_add(khs.len());
@@ -1934,7 +1939,11 @@ impl WorkerState {
                     let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
                     for (gs, sh) in &mut bufs.str_keys {
                         if !gs.is_empty_non_null() {
-                            *sh = store.try_with_bytes(*gs, fp128_opt_lo)?;
+                            *sh = store.try_with_opt_bytes(
+                                *gs,
+                                &mut bufs.fp_scratch,
+                                fp128_opt_lo,
+                            )?;
                         }
                     }
                 }
@@ -2213,6 +2222,144 @@ pub(crate) fn hash_only_col_ids_for_vortex_agg(
     } else {
         (vec![col_id], Vec::new())
     }
+}
+
+/// Flushes L2 count-only entries into each partition's single reusable
+/// [`FlushedPart`] when compacted bytes fit within `budget_bytes`, compacting
+/// duplicate keys in place before falling back to scatter (`false`).
+pub(super) fn try_flush_and_compact_l2_count_only<K: GroupKey>(
+    flushed_parts: &mut [Vec<super::partitions::FlushedPart<K>>],
+    l2: (&[K], &[u64], &[AccSlot]),
+    num_aggs: usize,
+    budget_bytes: usize,
+    partition_plan: &PartitionPlan,
+    depot: Option<&Arc<crate::oracle::memory::RegionDepot>>,
+    cmp_ctx: (&StrStore<'_>, &mut super::german_str::StrComparisonScratch),
+) -> DataFusionResult<bool> {
+    let (l2_keys, l2_hashes, l2_accs) = l2;
+    let (store, cmp_scratch) = cmp_ctx;
+    let row_bytes = size_of::<K>() + num_aggs * size_of::<AccSlot>();
+    let parts = flushed_parts.len().max(1);
+    let per_part = (budget_bytes / (parts * row_bytes)).max(8);
+    let mut existing: usize = flushed_parts.iter().flatten().map(|fp| fp.keys.len()).sum();
+    let part_full = flushed_parts
+        .iter()
+        .flatten()
+        .any(|fp| fp.keys.len() + 16 > fp.keys.capacity());
+    if part_full
+        || existing
+            .saturating_add(l2_keys.len())
+            .saturating_mul(row_bytes)
+            > budget_bytes
+    {
+        existing = compact_flushed_parts_count_only(flushed_parts, num_aggs, store, cmp_scratch)?;
+        if existing
+            .saturating_add(l2_keys.len())
+            .saturating_mul(row_bytes)
+            > budget_bytes
+        {
+            return Ok(false);
+        }
+    }
+    for (i, (&k, &h)) in l2_keys.iter().zip(l2_hashes).enumerate() {
+        let list = &mut flushed_parts[partition_plan.partition_for_hash(h)];
+        if list.is_empty() {
+            list.push(super::partitions::FlushedPart::new(
+                Vec::with_capacity(per_part),
+                Vec::with_capacity(per_part * num_aggs),
+                depot.cloned(),
+            ));
+        }
+        list[0].keys.push(k);
+        if num_aggs > 0 {
+            let base = i * num_aggs;
+            list[0]
+                .accs
+                .extend_from_slice(&l2_accs[base..base + num_aggs]);
+        }
+    }
+    Ok(true)
+}
+
+/// Compacts duplicate count-only keys in place across each partition's active
+/// [`FlushedPart`] using one reusable open-addressed index table, folding
+/// `AccSlot::lo` counts and returning the total unique row count remaining.
+///
+/// # Errors
+///
+/// Propagates lazy front-coded dictionary resolution errors.
+pub(super) fn compact_flushed_parts_count_only<K: GroupKey>(
+    flushed_parts: &mut [Vec<super::partitions::FlushedPart<K>>],
+    num_aggs: usize,
+    store: &StrStore<'_>,
+    cmp_scratch: &mut super::german_str::StrComparisonScratch,
+) -> DataFusionResult<usize> {
+    use super::german_str::{BYTE_HASHER_SEED, table_hash};
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let max_part = flushed_parts
+        .iter()
+        .filter_map(|l| l.first())
+        .map(|fp| fp.keys.len())
+        .max()
+        .unwrap_or(0);
+    let mut table: FlatTagTable<u32> = FlatTagTable::with_capacity(max_part);
+    let mut total_unique = 0usize;
+    for list in flushed_parts.iter_mut() {
+        let Some(fp) = list.first_mut() else {
+            continue;
+        };
+        let n = fp.keys.len();
+        if n <= 1 {
+            total_unique = total_unique.saturating_add(n);
+            continue;
+        }
+        table.clear();
+        let mut write = 0usize;
+        for read in 0..n {
+            let k = fp.keys[read];
+            let th = table_hash(k.hash_key(store, &hasher));
+            if let Some(dst_slot) = super::key_layout::try_find_group_key(
+                &table,
+                th,
+                k,
+                &fp.keys[..write],
+                None,
+                store,
+                cmp_scratch,
+            )? {
+                let dst = dst_slot * num_aggs;
+                let src = read * num_aggs;
+                for ai in 0..num_aggs {
+                    let delta = fp.accs[src + ai].lo;
+                    fp.accs[dst + ai].add_count(delta);
+                }
+            } else {
+                let dst_idx = u32::try_from(write).expect("compacted partition fits u32");
+                if write != read {
+                    fp.keys[write] = k;
+                    let dst = write * num_aggs;
+                    let src = read * num_aggs;
+                    for ai in 0..num_aggs {
+                        fp.accs[dst + ai] = fp.accs[src + ai];
+                    }
+                }
+                let keys_for_rehash: &[K] = &fp.keys[..=write];
+                let _ = table.get_or_insert_with(
+                    th,
+                    |_| false,
+                    |&slot| table_hash(keys_for_rehash[slot as usize].hash_key(store, &hasher)),
+                    || dst_idx,
+                );
+                write += 1;
+            }
+        }
+        fp.keys.truncate(write);
+        fp.accs.truncate(write * num_aggs);
+        total_unique = total_unique.saturating_add(write);
+    }
+    Ok(total_unique)
 }
 
 #[cfg(test)]

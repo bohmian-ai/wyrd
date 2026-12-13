@@ -348,6 +348,243 @@ impl Drop for PendingRestartBlockGuard<'_> {
     }
 }
 
+/// Thread-local test counters for [`FrontCodedResolveScratch`] resolution work.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FrontCodedResolveMetrics {
+    /// Number of valid restart-block memo misses resolved.
+    pub(crate) valid_misses: usize,
+    /// Number of valid restart-block memo hits resolved.
+    pub(crate) memo_hits: usize,
+    /// Number of [`FrontCodedResolveScratch`] instances constructed.
+    pub(crate) scratch_constructions: usize,
+    /// Number of memory-pool consumers registered during scratch construction.
+    pub(crate) consumer_registrations: usize,
+    /// Number of times `FrontCodedResolveScratch::output` capacity increased.
+    pub(crate) scratch_growths: usize,
+    /// Global allocator `alloc`+`alloc_zeroed`+`realloc` calls on warm misses.
+    pub(crate) warm_resolution_alloc_calls: usize,
+    /// Global allocator `realloc` calls on warm misses.
+    pub(crate) warm_resolution_realloc_calls: usize,
+    /// Global allocator requested bytes on warm misses.
+    pub(crate) warm_resolution_allocated_bytes: usize,
+    /// Global allocator calls on memo hits.
+    pub(crate) memo_hit_alloc_calls: usize,
+    /// Global allocator `realloc` calls on memo hits.
+    pub(crate) memo_hit_realloc_calls: usize,
+    /// Global allocator requested bytes on memo hits.
+    pub(crate) memo_hit_allocated_bytes: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRONT_CODED_RESOLVE_METRICS: std::cell::Cell<FrontCodedResolveMetrics> =
+        const { std::cell::Cell::new(FrontCodedResolveMetrics {
+            valid_misses: 0,
+            memo_hits: 0,
+            scratch_constructions: 0,
+            consumer_registrations: 0,
+            scratch_growths: 0,
+            warm_resolution_alloc_calls: 0,
+            warm_resolution_realloc_calls: 0,
+            warm_resolution_allocated_bytes: 0,
+            memo_hit_alloc_calls: 0,
+            memo_hit_realloc_calls: 0,
+            memo_hit_allocated_bytes: 0,
+        }) };
+}
+
+/// Resets thread-local [`FrontCodedResolveMetrics`] counters to zero.
+#[cfg(test)]
+pub(crate) fn reset_front_coded_resolve_metrics() {
+    FRONT_CODED_RESOLVE_METRICS.with(|m| m.set(FrontCodedResolveMetrics::default()));
+}
+
+/// Snapshots thread-local [`FrontCodedResolveMetrics`] counters.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn snapshot_front_coded_resolve_metrics() -> FrontCodedResolveMetrics {
+    FRONT_CODED_RESOLVE_METRICS.with(std::cell::Cell::get)
+}
+
+/// Caller-owned reusable scratch buffer, Vortex execution context, and
+/// grow-only query memory reservation for repeated deferred front-coded
+/// dictionary entry resolution.
+pub(crate) struct FrontCodedResolveScratch {
+    /// Reusable decoded entry byte buffer retained at high-water capacity.
+    output: Vec<u8>,
+    /// Reusable Vortex execution context bound to the shared Oracle session.
+    exec: vortex::array::ExecutionCtx,
+    /// Grow-only query memory reservation governing `output` and transient decode.
+    reservation: Option<MemoryReservation>,
+    /// Test-only marker set after this scratch completes its first valid miss.
+    #[cfg(test)]
+    resolved_any_miss: bool,
+}
+
+impl FrontCodedResolveScratch {
+    /// Constructs one reusable front-coded resolution scratch bound to `pool`,
+    /// creating a single Vortex execution context and registering one memory
+    /// consumer when `pool` is present.
+    #[must_use]
+    pub(crate) fn new(pool: Option<&Arc<dyn MemoryPool>>) -> Self {
+        use vortex::array::VortexSessionExecute as _;
+        #[cfg(test)]
+        FRONT_CODED_RESOLVE_METRICS.with(|cell| {
+            let mut m = cell.get();
+            m.scratch_constructions = m.scratch_constructions.saturating_add(1);
+            if pool.is_some() {
+                m.consumer_registrations = m.consumer_registrations.saturating_add(1);
+            }
+            cell.set(m);
+        });
+        Self {
+            output: Vec::new(),
+            exec: ORACLE_VORTEX_SESSION.create_execution_ctx(),
+            reservation: pool.map(|p| {
+                MemoryConsumer::new("bifrost-vortex-front-coded-lazy-resolve").register(p)
+            }),
+            #[cfg(test)]
+            resolved_any_miss: false,
+        }
+    }
+
+    /// Resolves `code` from `entry` into this reusable scratch (or borrows a
+    /// cached restart block on memo hit) and invokes `f` with the resolved
+    /// `Option<&[u8]>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
+    /// refuses grow-only scratch admission, or [`DataFusionError::External`] if
+    /// decoding the enclosing front-coded restart block fails.
+    pub(crate) fn with_entry<R>(
+        &mut self,
+        entry: &CachedFrontCodedFingerprintsEntry,
+        code: u32,
+        f: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> DataFusionResult<R> {
+        use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+        let Ok(target_idx) = usize::try_from(code) else {
+            return Ok(f(None));
+        };
+        if !entry.table.is_valid(code) || target_idx >= entry.raw_encoded.len() {
+            return Ok(f(None));
+        }
+        let block_idx_usize = target_idx / FRONT_CODE_BLOCK_SIZE;
+        let offset_in_block = target_idx - block_idx_usize * FRONT_CODE_BLOCK_SIZE;
+        if let Ok(block_idx) = u32::try_from(block_idx_usize) {
+            #[cfg(test)]
+            let (cached_block, memo_stats) =
+                crate::oracle::fused::test_support::count_thread_allocation_stats(|| {
+                    entry
+                        .block_memo
+                        .lock()
+                        .ok()
+                        .and_then(|memo| memo.get(block_idx))
+                });
+            #[cfg(not(test))]
+            let cached_block = entry
+                .block_memo
+                .lock()
+                .ok()
+                .and_then(|memo| memo.get(block_idx));
+            if let Some(block) = cached_block {
+                #[cfg(test)]
+                {
+                    entry
+                        .resolve_block_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    FRONT_CODED_RESOLVE_METRICS.with(|cell| {
+                        let mut m = cell.get();
+                        m.memo_hits = m.memo_hits.saturating_add(1);
+                        m.memo_hit_alloc_calls = m
+                            .memo_hit_alloc_calls
+                            .saturating_add(memo_stats.total_calls());
+                        m.memo_hit_realloc_calls = m
+                            .memo_hit_realloc_calls
+                            .saturating_add(memo_stats.realloc_calls);
+                        m.memo_hit_allocated_bytes = m.memo_hit_allocated_bytes.saturating_add(
+                            memo_stats
+                                .allocated_bytes
+                                .saturating_add(memo_stats.reallocated_bytes),
+                        );
+                        cell.set(m);
+                    });
+                }
+                return Ok(f(block.entry(offset_in_block)));
+            }
+        }
+
+        let before_cap = self.allocated_bytes();
+        let mut admit_err: Option<DataFusionError> = None;
+        let mut admit = |peak_bytes: usize| -> VortexResult<()> {
+            if let Some(ref mut res) = self.reservation
+                && peak_bytes > res.size()
+                && let Err(err) = res.try_grow(peak_bytes.saturating_sub(res.size()))
+            {
+                admit_err = Some(err);
+                return Err(vortex::error::vortex_err!(
+                    "query memory pool exhausted growing lazy front-coded resolve scratch"
+                ));
+            }
+            Ok(())
+        };
+
+        #[cfg(test)]
+        let (resolved, miss_stats) =
+            crate::oracle::fused::test_support::count_thread_allocation_stats(|| {
+                entry.resolve_entry_bytes_into(code, &mut self.output, &mut self.exec, &mut admit)
+            });
+        #[cfg(not(test))]
+        let resolved =
+            entry.resolve_entry_bytes_into(code, &mut self.output, &mut self.exec, &mut admit);
+
+        if let Some(err) = admit_err {
+            return Err(err);
+        }
+        let valid = resolved.map_err(|err| DataFusionError::External(Box::new(err)))?;
+        #[cfg(test)]
+        {
+            let grew = self.allocated_bytes() > before_cap;
+            let is_warm = self.resolved_any_miss;
+            self.resolved_any_miss = true;
+            FRONT_CODED_RESOLVE_METRICS.with(|cell| {
+                let mut m = cell.get();
+                m.valid_misses = m.valid_misses.saturating_add(1);
+                if grew {
+                    m.scratch_growths = m.scratch_growths.saturating_add(1);
+                }
+                if is_warm {
+                    m.warm_resolution_alloc_calls = m
+                        .warm_resolution_alloc_calls
+                        .saturating_add(miss_stats.total_calls());
+                    m.warm_resolution_realloc_calls = m
+                        .warm_resolution_realloc_calls
+                        .saturating_add(miss_stats.realloc_calls);
+                    m.warm_resolution_allocated_bytes = m
+                        .warm_resolution_allocated_bytes
+                        .saturating_add(
+                            miss_stats
+                                .allocated_bytes
+                                .saturating_add(miss_stats.reallocated_bytes),
+                        );
+                }
+                cell.set(m);
+            });
+        }
+        let _ = before_cap;
+        Ok(f(valid.then_some(self.output.as_slice())))
+    }
+
+    /// Returns the retained byte capacity of the reusable output buffer.
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.output.capacity()
+    }
+}
+
 /// Retained compact front-coded dictionary fingerprint entry pairing an exact
 /// 16-byte-per-code [`DictFingerprintTable`], the lightweight front-coded
 /// source handle for deferred single-block exact-byte resolution, a bounded
@@ -466,51 +703,30 @@ impl CachedFrontCodedFingerprintsEntry {
         }
     }
 
+    /// Constructs a reusable [`FrontCodedResolveScratch`] bound to this
+    /// entry's query execution memory pool.
+    #[must_use]
+    pub(crate) fn resolution_scratch(&self) -> FrontCodedResolveScratch {
+        FrontCodedResolveScratch::new(self.pool.as_ref())
+    }
+
     /// Resolves the exact UTF-8/binary bytes of dictionary entry `code` using
-    /// the shared Oracle [`VortexSession`] and invokes `f` with the resolved
-    /// `Option<&[u8]>` while the scratch reservation remains live, decoding
-    /// only the enclosing `<= 32`-entry restart block without expanding the
-    /// full dictionary.
-    ///
-    /// Governs transient decode and scratch growth (using the exact `old + next`
-    /// peak already computed by [`Self::resolve_entry_bytes_into`]) against
-    /// `self.pool` when bound, and drops the scratch buffer BEFORE releasing
-    /// its memory reservation.
+    /// caller-owned `scratch` and invokes `f` with the resolved
+    /// `Option<&[u8]>`, decoding only the enclosing `<= 32`-entry restart block
+    /// without expanding the full dictionary.
     ///
     /// # Errors
     ///
-    /// Returns a Vortex error if the memory pool refuses scratch growth or if
-    /// the front-coded restart block cannot be decoded.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
+    /// refuses scratch growth, or [`DataFusionError::External`] if the
+    /// front-coded restart block cannot be decoded.
     pub(crate) fn with_resolved_entry_bytes<R>(
         &self,
         code: u32,
+        scratch: &mut FrontCodedResolveScratch,
         f: impl FnOnce(Option<&[u8]>) -> R,
-    ) -> VortexResult<R> {
-        use vortex::array::VortexSessionExecute as _;
-        let mut exec_ctx = ORACLE_VORTEX_SESSION.create_execution_ctx();
-        let mut scratch_res = self.pool.as_ref().map(|pool| {
-            MemoryConsumer::new("bifrost-vortex-front-coded-lazy-resolve").register(pool)
-        });
-        let mut out = Vec::<u8>::new();
-        let mut admit = |peak_bytes: usize| -> VortexResult<()> {
-            if let Some(ref mut res) = scratch_res {
-                if peak_bytes > res.size() {
-                    res.try_grow(peak_bytes.saturating_sub(res.size())).map_err(|err| {
-                        vortex::error::vortex_err!(
-                            "query memory pool exhausted growing lazy front-coded resolve scratch: {err}"
-                        )
-                    })?;
-                } else if peak_bytes < res.size() {
-                    res.shrink(res.size().saturating_sub(peak_bytes));
-                }
-            }
-            Ok(())
-        };
-        let valid = self.resolve_entry_bytes_into(code, &mut out, &mut exec_ctx, &mut admit)?;
-        let result = f(valid.then_some(out.as_slice()));
-        drop(out);
-        drop(scratch_res);
-        Ok(result)
+    ) -> DataFusionResult<R> {
+        scratch.with_entry(self, code, f)
     }
 
     /// Streams every entry `(code, Option<&[u8]>)` of this front-coded
@@ -555,12 +771,7 @@ impl CachedFrontCodedFingerprintsEntry {
                 .clone()
                 .execute::<VarBinViewArray>(&mut exec_ctx)
                 .map_err(|err| DataFusionError::External(Box::new(err)))?;
-            let buffers = vbv
-                .data_buffers()
-                .iter()
-                .map(|handle| handle.as_host().clone())
-                .collect();
-            FrontCodedEncodedSource::VarBinView { vbv, buffers }
+            FrontCodedEncodedSource::VarBinView { vbv }
         };
 
         let initial_cap = 128_usize;
@@ -791,13 +1002,8 @@ impl CachedFrontCodedFingerprintsEntry {
                 self.max_decoded_compressed_views_per_call
                     .fetch_max(view_count, std::sync::atomic::Ordering::Relaxed);
             }
-            let buffers = vbv
-                .data_buffers()
-                .iter()
-                .map(|handle| handle.as_host().clone())
-                .collect();
             (
-                FrontCodedEncodedSource::VarBinView { vbv, buffers },
+                FrontCodedEncodedSource::VarBinView { vbv },
                 block_start,
                 block_full_end,
                 true,
@@ -1123,15 +1329,7 @@ fn build_front_coded_fingerprints_direct(
                 .clone()
                 .execute::<VarBinViewArray>(exec_ctx)
                 .map_err(FrontCodedDecodeErr::Vortex)?;
-            let buffers = vbv
-                .data_buffers()
-                .iter()
-                .map(|handle| handle.as_host().clone())
-                .collect();
-            (
-                FrontCodedEncodedSource::VarBinView { vbv, buffers },
-                staging_res,
-            )
+            (FrontCodedEncodedSource::VarBinView { vbv }, staging_res)
         };
 
     let mask = source

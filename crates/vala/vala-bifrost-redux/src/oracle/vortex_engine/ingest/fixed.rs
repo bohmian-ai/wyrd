@@ -1348,18 +1348,26 @@ impl<W: FixedPlusStrWord> FixedPlusStrCountSink<W> for ScatteredCountSink<'_, W>
     fn push_main(&mut self, fixed: W, gs: GermanStr, sh: u64) {
         let key = fixed.make_main_key(gs, sh);
         if let Some((prev_k, _)) = self.main_prev
-            && prev_k.eq_key(key, &self.store)
             && self.main_run < u16::MAX
         {
-            self.main_run += 1;
-        } else {
-            if let Some((prev_k, prev_h)) = self.main_prev {
-                self.main_stage
-                    .push_run(prev_k, prev_h, self.main_run, self.main);
+            match prev_k.try_eq_key(key, &self.store, &mut self.main.cmp_scratch) {
+                Ok(true) => {
+                    self.main_run += 1;
+                    return;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.main.record_err(err);
+                    return;
+                }
             }
-            self.main_prev = Some((key, fixed.hash_main(sh)));
-            self.main_run = 1;
         }
+        if let Some((prev_k, prev_h)) = self.main_prev {
+            self.main_stage
+                .push_run(prev_k, prev_h, self.main_run, self.main);
+        }
+        self.main_prev = Some((key, fixed.hash_main(sh)));
+        self.main_run = 1;
     }
 }
 
@@ -1484,25 +1492,32 @@ impl<W: FixedPlusStrWord> FixedPlusStrCountSink<W> for DirectCountSink<'_, W> {
     #[inline]
     fn push_main(&mut self, fixed: W, gs: GermanStr, sh: u64) {
         let key = fixed.make_main_key(gs, sh);
-        if let Some((prev_k, _)) = self.main_prev
-            && prev_k.eq_key(key, &self.store)
-        {
-            self.main_run += 1;
-        } else {
-            if let Some((prev_k, prev_h)) = self.main_prev {
-                Self::flush_run(
-                    self.main,
-                    prev_k,
-                    prev_h,
-                    self.main_run,
-                    self.aggs,
-                    self.local_dicts,
-                    self.arena,
-                );
+        if let Some((prev_k, _)) = self.main_prev {
+            match prev_k.try_eq_key(key, &self.store, &mut self.main.cmp_scratch) {
+                Ok(true) => {
+                    self.main_run += 1;
+                    return;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.main.record_err(err);
+                    return;
+                }
             }
-            self.main_prev = Some((key, fixed.hash_main(sh)));
-            self.main_run = 1;
         }
+        if let Some((prev_k, prev_h)) = self.main_prev {
+            Self::flush_run(
+                self.main,
+                prev_k,
+                prev_h,
+                self.main_run,
+                self.aggs,
+                self.local_dicts,
+                self.arena,
+            );
+        }
+        self.main_prev = Some((key, fixed.hash_main(sh)));
+        self.main_run = 1;
     }
 }
 

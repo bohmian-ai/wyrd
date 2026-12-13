@@ -1717,7 +1717,7 @@ pub(crate) struct CompactHashBucketTableCounters {
 
 /// Tight, memory-reserved open-addressed `(hash -> total_count)` aggregation
 /// table reused across owner radix partitions on one merge worker.
-pub(crate) struct CompactHashBucketTable {
+pub struct CompactHashBucketTable {
     /// Power-of-two slot array (`len == 0` until pre-sized or first insert).
     slots: Vec<CompactHashBucket>,
     /// Number of occupied slots (`slot.generation == self.current_gen`).

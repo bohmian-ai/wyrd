@@ -299,13 +299,13 @@ pub(crate) const fn combine_pair_hash(group_hash: u64, val_hash: u64) -> u64 {
 /// rehashes while keeping grouped partition ownership strictly anchored on
 /// `group_hash`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DistinctPair<K: MergeGroupKey, V: DistinctValue> {
+pub struct DistinctPair<K: MergeGroupKey, V: DistinctValue> {
     /// Group key (`()` for global distinct).
-    pub(crate) key: K,
+    pub key: K,
     /// Distinct argument value.
-    pub(crate) val: V,
+    pub val: V,
     /// Precomputed canonical 64-bit hash of `(key, val)`.
-    pub(crate) pair_hash: u64,
+    pub pair_hash: u64,
 }
 
 impl<K: MergeGroupKey, V: DistinctValue> DistinctPair<K, V> {

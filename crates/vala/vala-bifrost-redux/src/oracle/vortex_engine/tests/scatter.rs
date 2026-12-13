@@ -1245,8 +1245,8 @@ fn sparse_dict_active_code_take_parity() {
         let (gs_s, h_s) = out_sparse[r];
         let (gs_f, h_f) = out_full[r];
         assert_eq!(h_s, h_f, "hash mismatch at row {r}");
-        let bs_s = store_sparse.with_bytes(gs_s, |b| b.map(<[u8]>::to_vec));
-        let bs_f = store_full.with_bytes(gs_f, |b| b.map(<[u8]>::to_vec));
+        let bs_s = store_sparse.resolve_resident_bytes(gs_s, |b| b.map(<[u8]>::to_vec));
+        let bs_f = store_full.resolve_resident_bytes(gs_f, |b| b.map(<[u8]>::to_vec));
         assert_eq!(bs_s, bs_f, "string bytes mismatch at row {r}");
     }
 }
@@ -1600,9 +1600,15 @@ fn inline_compressed_onpair_single_and_mixed_parity() {
     let mut redecode_arena = StrArena::new();
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
 
+    let mut cmp_scratch = crate::oracle::vortex_engine::german_str::StrComparisonScratch::default();
     for (idx, (&gs, expected_opt)) in handles.iter().zip(dict1_rows.iter()).enumerate() {
         // Reflexive equality (2-instruction inline register compare for inline compressed!).
-        assert!(store.eq(gs, gs), "reflexive eq failed at {idx}");
+        assert!(
+            store
+                .try_eq_with_scratch(gs, gs, &mut cmp_scratch.left, &mut cmp_scratch.right)
+                .expect("eq"),
+            "reflexive eq failed at {idx}"
+        );
         let decoded: Option<String> = decoder
             .with_decoded_bytes(&store, gs, |opt| {
                 opt.map(|b| String::from_utf8(b.to_vec()).expect("utf8"))

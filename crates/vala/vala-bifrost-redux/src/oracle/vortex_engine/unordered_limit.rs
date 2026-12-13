@@ -25,7 +25,7 @@ use arrow::array::ArrayRef;
 use arrow::record_batch::RecordBatch;
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::datasource::physical_plan::FileScanConfig;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::object_store::ObjectStore;
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
@@ -87,7 +87,7 @@ pub(crate) struct LockedFixedTable<K: GroupKey> {
     pub(crate) null_slot: Option<usize>,
 }
 
-impl<K: GroupKey> LockedFixedTable<K> {
+impl<K: GroupKey + Eq> LockedFixedTable<K> {
     /// Takes the admitted storage only for the active fixed layout.
     fn new(capacity: usize, charge: &MemoryReservation) -> Self {
         Self {
@@ -128,9 +128,7 @@ impl<K: GroupKey> LockedFixedTable<K> {
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let th = table_hash(key.hash_key(&empty_store, &hasher));
         self.table
-            .find(th, |&idx| {
-                self.keys[idx as usize].is_some_and(|k| k.eq_key(key, &empty_store))
-            })
+            .find(th, |&idx| self.keys[idx as usize].is_some_and(|k| k == key))
             .map(|&idx| idx as usize)
     }
 
@@ -144,7 +142,7 @@ impl<K: GroupKey> LockedFixedTable<K> {
         let keys_ref = &self.keys;
         let (_, ins) = self.table.get_or_insert_with(
             th,
-            |&i| keys_ref[i as usize].is_some_and(|k| k.eq_key(key, &empty_store)),
+            |&i| keys_ref[i as usize].is_some_and(|k| k == key),
             |&i| {
                 let k = keys_ref[i as usize].expect("non-null key in table");
                 table_hash(k.hash_key(&empty_store, &hasher))
@@ -187,25 +185,45 @@ pub(crate) struct LockedStrTable {
 }
 
 impl LockedStrTable {
-    /// Looks up a [`GermanStr`] key with precomputed `hash` against `worker_store`.
+    /// Looks up a [`GermanStr`] key with precomputed `hash` against `worker_store`,
+    /// reusing `scratch` across repeated front-coded lookups.
+    ///
+    /// # Errors
+    ///
+    /// Propagates lazy front-coded dictionary resolution errors.
     #[inline]
     pub(crate) fn lookup(
         &self,
         hash: u64,
         key: GermanStr,
         worker_store: &StrStore<'_>,
-    ) -> Option<usize> {
+        scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<Option<usize>> {
         let locked_store = StrStore::single(&[], self.arena.as_slice());
         let th = table_hash(hash);
-        self.table
-            .find(th, |&idx| {
-                let i = idx as usize;
-                self.hashes[i] == hash
-                    && worker_store.with_bytes(key, |wb| {
-                        locked_store.with_bytes(self.keys[i], |lb| wb == lb)
-                    })
-            })
-            .map(|&idx| idx as usize)
+        let mut eq_err: Option<DataFusionError> = None;
+        let found = self.table.find(th, |&idx| {
+            if eq_err.is_some() {
+                return false;
+            }
+            let i = idx as usize;
+            if self.hashes[i] != hash {
+                return false;
+            }
+            match worker_store.try_with_opt_bytes(key, scratch, |wb| {
+                locked_store.resolve_resident_bytes(self.keys[i], |lb| wb == lb)
+            }) {
+                Ok(eq) => eq,
+                Err(err) => {
+                    eq_err = Some(err);
+                    false
+                }
+            }
+        });
+        if let Some(err) = eq_err {
+            return Err(err);
+        }
+        Ok(found.map(|&idx| idx as usize))
     }
 }
 
@@ -238,7 +256,12 @@ impl LockedFixedPlusStrTable {
             .is_some()
     }
 
-    /// Looks up a `(u128, GermanStr)` key with precomputed `combined_hash`.
+    /// Looks up a `(u128, GermanStr)` key with precomputed `combined_hash`,
+    /// reusing `scratch` across repeated front-coded lookups.
+    ///
+    /// # Errors
+    ///
+    /// Propagates lazy front-coded dictionary resolution errors.
     #[inline]
     pub(crate) fn lookup(
         &self,
@@ -246,19 +269,33 @@ impl LockedFixedPlusStrTable {
         fixed: u128,
         s: GermanStr,
         worker_store: &StrStore<'_>,
-    ) -> Option<usize> {
+        scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<Option<usize>> {
         let locked_store = StrStore::single(&[], self.arena.as_slice());
         let th = table_hash(combined_hash);
-        self.table
-            .find(th, |&idx| {
-                let i = idx as usize;
-                self.hashes[i] == combined_hash
-                    && self.keys[i].0 == fixed
-                    && worker_store.with_bytes(s, |wb| {
-                        locked_store.with_bytes(self.keys[i].1, |lb| wb == lb)
-                    })
-            })
-            .map(|&idx| idx as usize)
+        let mut eq_err: Option<DataFusionError> = None;
+        let found = self.table.find(th, |&idx| {
+            if eq_err.is_some() {
+                return false;
+            }
+            let i = idx as usize;
+            if self.hashes[i] != combined_hash || self.keys[i].0 != fixed {
+                return false;
+            }
+            match worker_store.try_with_opt_bytes(s, scratch, |wb| {
+                locked_store.resolve_resident_bytes(self.keys[i].1, |lb| wb == lb)
+            }) {
+                Ok(eq) => eq,
+                Err(err) => {
+                    eq_err = Some(err);
+                    false
+                }
+            }
+        });
+        if let Some(err) = eq_err {
+            return Err(err);
+        }
+        Ok(found.map(|&idx| idx as usize))
     }
 }
 
@@ -583,31 +620,49 @@ pub(crate) async fn run_unordered_limit_pilot(
                         &mut str_buf,
                     )?;
                     let wstore = StrStore::single(&local_dicts, scratch_arena.as_slice());
+                    let mut fp_scratch = None;
                     for &(gs, h) in &str_buf {
                         let lstore = StrStore::single(&[], locked_arena.as_slice());
                         let th = table_hash(h);
-                        let next_idx =
-                            u32::try_from(str_keys.len()).expect("pilot keys fit in u32");
-                        let (_, ins) = str_table.get_or_insert_with(
-                            th,
-                            |&i| {
-                                let idx = i as usize;
-                                str_hashes[idx] == h
-                                    && wstore.with_bytes(gs, |wb| {
-                                        lstore.with_bytes(str_keys[idx], |lb| wb == lb)
-                                    })
-                            },
-                            |&i| table_hash(str_hashes[i as usize]),
-                            || next_idx,
-                        );
-                        if ins {
-                            let stored = wstore.with_bytes(gs, |opt| {
-                                GermanStr::try_from_opt_bytes_in_arena(
-                                    opt,
-                                    &mut locked_arena,
-                                    memory_pool,
-                                )
-                            })?;
+                        let mut eq_err: Option<DataFusionError> = None;
+                        let found = str_table.find(th, |&i| {
+                            if eq_err.is_some() {
+                                return false;
+                            }
+                            let idx = i as usize;
+                            if str_hashes[idx] != h {
+                                return false;
+                            }
+                            match wstore.try_with_opt_bytes(gs, &mut fp_scratch, |wb| {
+                                lstore.resolve_resident_bytes(str_keys[idx], |lb| wb == lb)
+                            }) {
+                                Ok(eq) => eq,
+                                Err(err) => {
+                                    eq_err = Some(err);
+                                    false
+                                }
+                            }
+                        });
+                        if let Some(err) = eq_err {
+                            return Err(err);
+                        }
+                        if found.is_none() {
+                            let stored =
+                                wstore.try_with_opt_bytes(gs, &mut fp_scratch, |opt| {
+                                    GermanStr::try_from_opt_bytes_in_arena(
+                                        opt,
+                                        &mut locked_arena,
+                                        memory_pool,
+                                    )
+                                })??;
+                            let next_idx =
+                                u32::try_from(str_keys.len()).expect("pilot keys fit in u32");
+                            let _ = str_table.get_or_insert_with(
+                                th,
+                                |_| false,
+                                |&i| table_hash(str_hashes[i as usize]),
+                                || next_idx,
+                            );
                             str_keys.push(stored);
                             str_hashes.push(h);
                             if str_keys.len() >= limit {
@@ -640,33 +695,50 @@ pub(crate) async fn run_unordered_limit_pilot(
                         &mut str_buf,
                     )?;
                     let wstore = StrStore::single(&local_dicts, scratch_arena.as_slice());
+                    let mut fp_scratch = None;
                     for (&fixed, &(gs, sh)) in fixed_buf.iter().zip(&str_buf) {
                         let h = mix_u128(fixed) ^ sh.rotate_left(17);
                         let lstore = StrStore::single(&[], locked_arena.as_slice());
                         let th = table_hash(h);
-                        let next_idx =
-                            u32::try_from(fps_keys.len()).expect("pilot keys fit in u32");
-                        let (_, ins) = str_table.get_or_insert_with(
-                            th,
-                            |&i| {
-                                let idx = i as usize;
-                                str_hashes[idx] == h
-                                    && fps_keys[idx].0 == fixed
-                                    && wstore.with_bytes(gs, |wb| {
-                                        lstore.with_bytes(fps_keys[idx].1, |lb| wb == lb)
-                                    })
-                            },
-                            |&i| table_hash(str_hashes[i as usize]),
-                            || next_idx,
-                        );
-                        if ins {
-                            let stored = wstore.with_bytes(gs, |opt| {
-                                GermanStr::try_from_opt_bytes_in_arena(
-                                    opt,
-                                    &mut locked_arena,
-                                    memory_pool,
-                                )
-                            })?;
+                        let mut eq_err: Option<DataFusionError> = None;
+                        let found = str_table.find(th, |&i| {
+                            if eq_err.is_some() {
+                                return false;
+                            }
+                            let idx = i as usize;
+                            if str_hashes[idx] != h || fps_keys[idx].0 != fixed {
+                                return false;
+                            }
+                            match wstore.try_with_opt_bytes(gs, &mut fp_scratch, |wb| {
+                                lstore.resolve_resident_bytes(fps_keys[idx].1, |lb| wb == lb)
+                            }) {
+                                Ok(eq) => eq,
+                                Err(err) => {
+                                    eq_err = Some(err);
+                                    false
+                                }
+                            }
+                        });
+                        if let Some(err) = eq_err {
+                            return Err(err);
+                        }
+                        if found.is_none() {
+                            let stored =
+                                wstore.try_with_opt_bytes(gs, &mut fp_scratch, |opt| {
+                                    GermanStr::try_from_opt_bytes_in_arena(
+                                        opt,
+                                        &mut locked_arena,
+                                        memory_pool,
+                                    )
+                                })??;
+                            let next_idx =
+                                u32::try_from(fps_keys.len()).expect("pilot keys fit in u32");
+                            let _ = str_table.get_or_insert_with(
+                                th,
+                                |_| false,
+                                |&i| table_hash(str_hashes[i as usize]),
+                                || next_idx,
+                            );
                             fps_keys.push((fixed, stored));
                             str_hashes.push(h);
                             if fps_keys.len() >= limit {

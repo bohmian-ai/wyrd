@@ -117,6 +117,7 @@ struct PartitionSpillStats {
     /// Total spilled logical key records for this partition.
     records: u64,
     /// Total spilled logical payload bytes for this partition.
+    #[cfg(any(test, feature = "test-support"))]
     bytes: u64,
 }
 
@@ -127,6 +128,7 @@ impl Default for PartitionSpillStats {
             first_frame: NO_FRAME,
             last_frame: NO_FRAME,
             records: 0,
+            #[cfg(any(test, feature = "test-support"))]
             bytes: 0,
         }
     }
@@ -210,6 +212,7 @@ pub(crate) struct SpillStore<K: GroupKey> {
     /// Total payload bytes written across all partitions.
     bytes_written: u64,
     /// Total logical key records written across all partitions.
+    #[cfg(any(test, feature = "test-support"))]
     records_spilled: u64,
     /// Total frames written across all partitions.
     frames_written: u64,
@@ -237,8 +240,10 @@ pub struct SealedSpillRun<K: GroupKey> {
     /// [`Self::frame_index`].
     _index_res: Option<MemoryReservation>,
     /// Total logical bytes written across all partitions.
+    #[cfg(any(test, feature = "test-support"))]
     bytes_written: u64,
     /// Total logical key records written across all partitions.
+    #[cfg(any(test, feature = "test-support"))]
     records_spilled: u64,
     /// Marker tying the binary frame layout to key type `K`.
     _key: PhantomData<K>,
@@ -301,6 +306,7 @@ impl<K: GroupKey> SpillStore<K> {
             frame_index: Vec::new(),
             index_reserved_bytes,
             bytes_written: 0,
+            #[cfg(any(test, feature = "test-support"))]
             records_spilled: 0,
             frames_written: 0,
             _key: PhantomData,
@@ -371,6 +377,7 @@ impl<K: GroupKey> SpillStore<K> {
     }
 
     /// Returns total logical bytes written to the spill file.
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub(super) const fn bytes_written(&self) -> u64 {
@@ -378,6 +385,7 @@ impl<K: GroupKey> SpillStore<K> {
     }
 
     /// Returns total key records written to the spill file.
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub(super) const fn records_spilled(&self) -> u64 {
@@ -665,9 +673,15 @@ impl<K: GroupKey> SpillStore<K> {
         slot.last_frame = idx;
         slot.frames = slot.frames.saturating_add(1);
         slot.records = slot.records.saturating_add(records);
-        slot.bytes = slot.bytes.saturating_add(frame_bytes);
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            slot.bytes = slot.bytes.saturating_add(frame_bytes);
+        }
         self.bytes_written = self.bytes_written.saturating_add(frame_bytes);
-        self.records_spilled = self.records_spilled.saturating_add(records);
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.records_spilled = self.records_spilled.saturating_add(records);
+        }
         self.frames_written = self.frames_written.saturating_add(1);
         Ok(())
     }
@@ -702,7 +716,9 @@ impl<K: GroupKey> SpillStore<K> {
             partition_stats: self.partition_stats,
             frame_index: self.frame_index,
             _index_res: index_res,
+            #[cfg(any(test, feature = "test-support"))]
             bytes_written: self.bytes_written,
+            #[cfg(any(test, feature = "test-support"))]
             records_spilled: self.records_spilled,
             _key: PhantomData,
         })
@@ -727,6 +743,7 @@ impl<K: GroupKey> SealedSpillRun<K> {
     }
 
     /// Returns total spilled bytes stored for `partition`.
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub fn partition_bytes(&self, partition: usize) -> u64 {
@@ -734,6 +751,7 @@ impl<K: GroupKey> SealedSpillRun<K> {
     }
 
     /// Returns total logical bytes written across all partitions.
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub const fn bytes_written(&self) -> u64 {
@@ -741,6 +759,7 @@ impl<K: GroupKey> SealedSpillRun<K> {
     }
 
     /// Returns total spilled records written across all partitions.
+    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub const fn records_spilled(&self) -> u64 {

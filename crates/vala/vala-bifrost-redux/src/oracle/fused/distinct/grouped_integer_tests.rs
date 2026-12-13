@@ -1039,12 +1039,15 @@ fn grouped_integer_distinct_uses_bounded_owner_storage_without_repartition_copie
                 .register_flat(&flat_dict, &mut reg_budget)
                 .expect("register near-limit dict");
             let mut dict_near_block = Vec::with_capacity(2_049);
+            let mut hash_scratch = DictComparisonScratch::new();
             let dk0 = DictCodeRef::new(dict_id, 0);
             dict_near_block.push(DictDistinctPair {
                 key: dk0,
                 val: near_ref,
                 pair_hash: combine_pair_hash(
-                    dict_reg.hash_ref(dk0, &hasher),
+                    dict_reg
+                        .try_hash_ref(dk0, &hasher, &mut hash_scratch)
+                        .expect("hash"),
                     near_ref.hash_val(&near_arena, &hasher),
                 ),
             });
@@ -1054,7 +1057,9 @@ fn grouped_integer_distinct_uses_bounded_owner_storage_without_repartition_copie
                     key: dk,
                     val: empty_ref,
                     pair_hash: combine_pair_hash(
-                        dict_reg.hash_ref(dk, &hasher),
+                        dict_reg
+                            .try_hash_ref(dk, &hasher, &mut hash_scratch)
+                            .expect("hash"),
                         empty_ref.hash_val(&near_arena, &hasher),
                     ),
                 });
@@ -1090,7 +1095,7 @@ fn grouped_integer_distinct_uses_bounded_owner_storage_without_repartition_copie
                 &mut dict_near_dedup,
                 &mut dict_near_tracked,
                 &mut dict_near_acc,
-                &mut |pairs, tr, dedup_bytes| {
+                &mut |pairs, cmp_scratch, tr, dedup_bytes| {
                     let mut leaf_vals = DictLocalGroupValues::new();
                     for &entry in pairs {
                         let payload = entry.val.scalar_extra_heap_bytes(&near_arena);
@@ -1100,6 +1105,7 @@ fn grouped_integer_distinct_uses_bounded_owner_storage_without_repartition_copie
                             || entry.val.to_scalar(&near_arena),
                             &dict_reg,
                             &hasher,
+                            cmp_scratch,
                             tr,
                             dedup_bytes,
                         )?;

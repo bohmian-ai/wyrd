@@ -288,7 +288,7 @@ fn pending_dict_pre_agg_admits_large_compacted_sorted_flat_dict_with_exact_parit
         for fp in part {
             for (i, hk) in fp.keys.iter().enumerate() {
                 let mut key_str = String::new();
-                store.with_bytes(hk.str, |opt| {
+                store.resolve_resident_bytes(hk.str, |opt| {
                     key_str = std::str::from_utf8(opt.expect("non-null domain"))
                         .expect("utf8")
                         .to_owned();
@@ -301,7 +301,7 @@ fn pending_dict_pre_agg_admits_large_compacted_sorted_flat_dict_with_exact_parit
                 let min_slot = fp.accs[base + 2];
                 let min_gs = GermanStr::from_u64_pair(min_slot.lo, min_slot.hi);
                 let mut min_str = String::new();
-                store.with_bytes(min_gs, |opt| {
+                store.resolve_resident_bytes(min_gs, |opt| {
                     min_str = std::str::from_utf8(opt.expect("non-null min"))
                         .expect("utf8")
                         .to_owned();
@@ -794,7 +794,7 @@ fn pending_dict_pre_agg_fallback_compacted_to_direct_compacted_exact_parity() {
         for fp in part {
             for (i, hk) in fp.keys.iter().enumerate() {
                 let mut key_opt = None;
-                store.with_bytes(hk.str, |opt| {
+                store.resolve_resident_bytes(hk.str, |opt| {
                     key_opt = opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned());
                 });
                 let base = i * aggs.len();
@@ -806,7 +806,7 @@ fn pending_dict_pre_agg_fallback_compacted_to_direct_compacted_exact_parity() {
                 let min_slot = fp.accs[base + 3];
                 let min_gs = GermanStr::from_u64_pair(min_slot.lo, min_slot.hi);
                 let mut min_str = String::new();
-                store.with_bytes(min_gs, |opt| {
+                store.resolve_resident_bytes(min_gs, |opt| {
                     min_str = std::str::from_utf8(opt.expect("non-null min"))
                         .expect("utf8")
                         .to_owned();
@@ -1030,26 +1030,82 @@ fn dict_handle_cross_slot_constant_uniqueness_and_forced_hash_collision() {
     ));
 
     // Composite equality across slots, duplicate codes, and constants.
-    assert!(store.eq(k_slot0_c1, k_slot0_c3));
-    assert!(store.eq(k_slot0_c1, k_slot1_const));
-    assert!(store.eq(k_slot0_c1, k_const_shared));
+    let mut cmp_scratch = crate::oracle::vortex_engine::german_str::StrComparisonScratch::default();
+    assert!(
+        store
+            .try_eq_with_scratch(
+                k_slot0_c1,
+                k_slot0_c3,
+                &mut cmp_scratch.left,
+                &mut cmp_scratch.right
+            )
+            .expect("eq")
+    );
+    assert!(
+        store
+            .try_eq_with_scratch(
+                k_slot0_c1,
+                k_slot1_const,
+                &mut cmp_scratch.left,
+                &mut cmp_scratch.right
+            )
+            .expect("eq")
+    );
+    assert!(
+        store
+            .try_eq_with_scratch(
+                k_slot0_c1,
+                k_const_shared,
+                &mut cmp_scratch.left,
+                &mut cmp_scratch.right
+            )
+            .expect("eq")
+    );
 
     // Forced hash collision: identical 64-bit hash on HashedGermanStr must still reject unequal bytes.
     let forced_hash = 0xDEAD_BEEF_CAFE_BABEu64;
     let hk_alpha = HashedGermanStr::new(k_alpha, forced_hash);
     let hk_beta = HashedGermanStr::new(k_beta, forced_hash);
-    assert!(!hk_alpha.eq_key(hk_beta, &store));
+    assert!(
+        !hk_alpha
+            .try_eq_key(hk_beta, &store, &mut cmp_scratch)
+            .expect("eq")
+    );
     assert!(
         HashedGermanStr::new(k_slot0_c1, forced_hash)
-            .eq_key(HashedGermanStr::new(k_slot1_const, forced_hash), &store)
+            .try_eq_key(
+                HashedGermanStr::new(k_slot1_const, forced_hash),
+                &store,
+                &mut cmp_scratch
+            )
+            .expect("eq")
     );
 
     // NULL vs "" separation.
     let four = [k_null_empty, k_empty_null, k_null_null, k_empty_empty];
     for i in 0..four.len() {
-        assert!(store.eq(four[i], four[i]));
+        assert!(
+            store
+                .try_eq_with_scratch(
+                    four[i],
+                    four[i],
+                    &mut cmp_scratch.left,
+                    &mut cmp_scratch.right
+                )
+                .expect("eq")
+        );
         for j in (i + 1)..four.len() {
-            assert!(!store.eq(four[i], four[j]), "pair ({i}, {j}) must differ");
+            assert!(
+                !store
+                    .try_eq_with_scratch(
+                        four[i],
+                        four[j],
+                        &mut cmp_scratch.left,
+                        &mut cmp_scratch.right
+                    )
+                    .expect("eq"),
+                "pair ({i}, {j}) must differ"
+            );
         }
     }
 

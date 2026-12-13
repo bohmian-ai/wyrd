@@ -791,6 +791,7 @@ impl DictGroupAccumulator {
         let is_sorted = dict_slice.is_sorted();
         let local_bytes = valid_touched.capacity().saturating_mul(size_of::<u32>());
         let mut dict_slot: Option<u32> = None;
+        let mut fp_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
         let mut offset = 0_usize;
 
         while offset < valid_touched.len() {
@@ -860,11 +861,13 @@ impl DictGroupAccumulator {
                     if let Some(fp) = first_fp {
                         let (blen, clen) = if needs_len {
                             if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice {
-                                let Some(lens) = fp_entry
-                                    .with_resolved_entry_bytes(first_code, |opt| {
-                                        opt.map(|bytes| self.orig_lens(bytes))
-                                    })
-                                    .map_err(|err| DataFusionError::External(Box::new(err)))?
+                                let scratch =
+                                    fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
+                                let Some(lens) = fp_entry.with_resolved_entry_bytes(
+                                    first_code,
+                                    scratch,
+                                    |opt| opt.map(|bytes| self.orig_lens(bytes)),
+                                )?
                                 else {
                                     run_start += 1;
                                     continue;
@@ -893,8 +896,10 @@ impl DictGroupAccumulator {
                             (p_fp, p_blen, p_clen)
                         } else if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice
                         {
-                            let Some(resolved) = fp_entry
-                                .with_resolved_entry_bytes(first_code, |opt| {
+                            let scratch =
+                                fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
+                            let Some(resolved) =
+                                fp_entry.with_resolved_entry_bytes(first_code, scratch, |opt| {
                                     opt.map(|bytes| {
                                         let (out, _) = extract_prefix_delim_bytes(
                                             bytes,
@@ -909,8 +914,7 @@ impl DictGroupAccumulator {
                                         };
                                         (fp, blen, clen)
                                     })
-                                })
-                                .map_err(|err| DataFusionError::External(Box::new(err)))?
+                                })?
                             else {
                                 run_start += 1;
                                 continue;
@@ -973,11 +977,12 @@ impl DictGroupAccumulator {
                                 if let DictValuesSlice::FrontCodedFingerprints(fp_entry) =
                                     dict_slice
                                 {
-                                    let Some(lens) = fp_entry
-                                        .with_resolved_entry_bytes(c, |opt| {
+                                    let scratch = fp_scratch
+                                        .get_or_insert_with(|| fp_entry.resolution_scratch());
+                                    let Some(lens) =
+                                        fp_entry.with_resolved_entry_bytes(c, scratch, |opt| {
                                             opt.map(|bytes| self.orig_lens(bytes))
-                                        })
-                                        .map_err(|err| DataFusionError::External(Box::new(err)))?
+                                        })?
                                     else {
                                         break;
                                     };
@@ -997,8 +1002,10 @@ impl DictGroupAccumulator {
                     } else {
                         let (next_fp, next_blen, next_clen) =
                             if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice {
-                                let Some(resolved) = fp_entry
-                                    .with_resolved_entry_bytes(c, |opt| {
+                                let scratch =
+                                    fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
+                                let Some(resolved) =
+                                    fp_entry.with_resolved_entry_bytes(c, scratch, |opt| {
                                         opt.map(|bytes| {
                                             let (out, _) = extract_prefix_delim_bytes(
                                                 bytes,
@@ -1013,8 +1020,7 @@ impl DictGroupAccumulator {
                                             };
                                             (fp, bl, cl)
                                         })
-                                    })
-                                    .map_err(|err| DataFusionError::External(Box::new(err)))?
+                                    })?
                                 else {
                                     break;
                                 };

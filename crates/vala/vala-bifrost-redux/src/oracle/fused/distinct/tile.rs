@@ -128,6 +128,30 @@ pub(crate) enum TileColumn<'a> {
         /// Prepared `u8` code tile (validity already conjoined with ancestor struct).
         codes: PrimitiveTile<'a, u8>,
     },
+    /// Dictionary-encoded string/binary column backed by a retained
+    /// [`CachedFrontCodedFingerprintsEntry`] and prepared `u32` codes.
+    DictFrontCodedU32 {
+        /// Front-coded dictionary fingerprint entry resolved lazily on demand.
+        dict: &'a Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        /// Prepared `u32` code tile.
+        codes: PrimitiveTile<'a, u32>,
+    },
+    /// Dictionary-encoded string/binary column backed by a retained
+    /// [`CachedFrontCodedFingerprintsEntry`] and prepared `u16` codes.
+    DictFrontCodedU16 {
+        /// Front-coded dictionary fingerprint entry resolved lazily on demand.
+        dict: &'a Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        /// Prepared `u16` code tile.
+        codes: PrimitiveTile<'a, u16>,
+    },
+    /// Dictionary-encoded string/binary column backed by a retained
+    /// [`CachedFrontCodedFingerprintsEntry`] and prepared `u8` codes.
+    DictFrontCodedU8 {
+        /// Front-coded dictionary fingerprint entry resolved lazily on demand.
+        dict: &'a Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        /// Prepared `u8` code tile.
+        codes: PrimitiveTile<'a, u8>,
+    },
     /// Generic Arrow fallback slice for unsupported encodings or floating-point
     /// columns, preserving optional ancestor `StructArray` validity.
     Arrow {
@@ -242,6 +266,18 @@ impl TileColumn<'_> {
             } => {
                 !tile_validity_is_valid(codes.validity, row)
                     || !validity.value(usize::from(codes.values[row]))
+            }
+            Self::DictFrontCodedU32 { dict, codes } => {
+                !tile_validity_is_valid(codes.validity, row)
+                    || !dict.table.is_valid(codes.values[row])
+            }
+            Self::DictFrontCodedU16 { dict, codes } => {
+                !tile_validity_is_valid(codes.validity, row)
+                    || !dict.table.is_valid(u32::from(codes.values[row]))
+            }
+            Self::DictFrontCodedU8 { dict, codes } => {
+                !tile_validity_is_valid(codes.validity, row)
+                    || !dict.table.is_valid(u32::from(codes.values[row]))
             }
             Self::Arrow {
                 array,
@@ -1180,6 +1216,12 @@ impl TileColumn<'_> {
                 ))),
                 None => Ok(FusedGroupKey::Str(None)),
             },
+            Self::DictFrontCodedU32 { .. }
+            | Self::DictFrontCodedU16 { .. }
+            | Self::DictFrontCodedU8 { .. } => Err(DataFusionError::Internal(
+                "front-coded dictionary column must flow through composite DictCodeRef path"
+                    .to_owned(),
+            )),
             Self::Arrow {
                 array,
                 offset,

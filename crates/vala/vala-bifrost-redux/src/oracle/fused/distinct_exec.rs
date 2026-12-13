@@ -10,7 +10,7 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::fmt::{self, Debug, Formatter};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
@@ -137,7 +137,7 @@ pub(crate) struct FusedDistinctRidersSpec {
 
 /// Query-local test probe recording spawned worker count and genuine
 /// concurrent worker overlap (peak simultaneous in-flight workers).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct ParallelScanProbe {
     /// Number of worker tasks actually spawned for this execution.
@@ -156,12 +156,115 @@ struct ParallelScanProbe {
     scan_opens: AtomicUsize,
     /// Physical fallback files, deduplicated across concurrent range claims.
     scan_fallback_files: Mutex<std::collections::HashSet<object_store::path::Path>>,
+    /// Composite grouped rows ingested across all workers.
+    composite_rows: AtomicUsize,
+    /// Composite grouped rows resolved from dictionary-encoded string columns.
+    composite_dictionary_rows: AtomicUsize,
+    /// Composite unique non-null `(group, value)` pairs folded across owners.
+    composite_unique_pairs: AtomicUsize,
+    /// Composite groups folded across completed prefixes.
+    composite_groups_folded: AtomicUsize,
+    /// Winning composite string representatives materialized at output.
+    composite_winner_strings: AtomicUsize,
+    /// Composite grouped rows that entered the plain-string fallback path.
+    composite_fallback_rows: AtomicUsize,
+    /// Global allocator calls observed during compact composite candidate visits.
+    composite_candidate_allocations: AtomicUsize,
+    /// Maximum worker-local compact Top-K heap length observed.
+    composite_max_worker_heap_len: AtomicUsize,
+    /// Maximum final compact Top-K heap length observed.
+    composite_max_final_heap_len: AtomicUsize,
+    /// Arena payload bytes copied across all workers.
+    arena_copied_bytes: AtomicUsize,
+    /// Composite grouped rows resolved directly from lazy front-coded fingerprints.
+    #[cfg(test)]
+    composite_front_coded_rows: AtomicUsize,
+    /// Number of composite dictionary rows whose hash was overridden by `forced_composite_hash`.
+    #[cfg(test)]
+    forced_composite_hash_hits: AtomicUsize,
+    /// Optional query-local forced composite component hash (collision tests).
+    #[cfg(test)]
+    forced_composite_hash: Option<u64>,
 }
 
-#[cfg(test)]
+/// Returns `true` when `col_idx` in `agg_spec` is eligible for lazy
+/// 16-byte-per-code front-coded fingerprint consumption (two-column composite
+/// grouping column not also read as a DISTINCT argument or rider input).
+#[inline]
+#[must_use]
+fn allow_composite_front_coded_col(agg_spec: &FusedDistinctSpec, col_idx: usize) -> bool {
+    agg_spec.group_width() == 2
+        && agg_spec.group_cols.iter().any(|&(g, _)| g == col_idx)
+        && !agg_spec.distincts.iter().any(|d| d.col_idx == col_idx)
+        && !agg_spec.riders.iter().any(|r| r.col_idx == Some(col_idx))
+}
+
+/// Proves the file-schema column IDs eligible for hash-only lazy front-coded
+/// fingerprint loading in [`FusedDistinctRidersExec`].
+#[must_use]
+fn composite_front_coded_hash_only_col_ids(spec: &FusedDistinctRidersSpec) -> Vec<u32> {
+    use datafusion::physical_expr::expressions::Column;
+
+    if spec.distinct_spec.group_width() != 2
+        || spec.has_filter
+        || spec.vortex_source.predicate().is_some()
+        || !spec.file_scan_config.table_partition_cols().is_empty()
+    {
+        return Vec::new();
+    }
+    let file_schema = spec.file_scan_config.file_schema();
+    let num_file_cols = file_schema.fields().len();
+    let proj = spec.file_scan_config.file_source().projection();
+    let mut out = Vec::new();
+    for &(scan_col_idx, ref dt) in &spec.distinct_spec.group_cols {
+        let logical_dt = match dt {
+            DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
+            other => other,
+        };
+        if !matches!(
+            logical_dt,
+            DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+        ) || !allow_composite_front_coded_col(&spec.distinct_spec, scan_col_idx)
+        {
+            continue;
+        }
+        let table_col_idx = match proj {
+            None => scan_col_idx,
+            Some(proj_exprs) => {
+                let Some(pexpr) = proj_exprs.as_ref().get(scan_col_idx) else {
+                    continue;
+                };
+                let Some(col) =
+                    (pexpr.expr.as_ref() as &dyn std::any::Any).downcast_ref::<Column>()
+                else {
+                    continue;
+                };
+                let idx = col.index();
+                if idx >= num_file_cols || file_schema.field(idx).name() != col.name() {
+                    continue;
+                }
+                idx
+            }
+        };
+        if table_col_idx < num_file_cols
+            && let Ok(col_id) = u32::try_from(table_col_idx)
+        {
+            out.push(col_id);
+        }
+    }
+    out
+}
+
+#[cfg(any(test, feature = "test-support"))]
 impl ParallelScanProbe {
     /// Creates a probe that requires `barrier_count` workers to overlap when
     /// `barrier_count > 1`.
+    #[cfg(test)]
     fn with_overlap_barrier(barrier_count: usize) -> Arc<Self> {
         Arc::new(Self {
             overlap_barrier: (barrier_count > 1)
@@ -179,6 +282,7 @@ impl ParallelScanProbe {
     }
 
     /// Counts physical files for the dictionary-domain admission assertions.
+    #[cfg(test)]
     fn fallback_file_count(&self) -> usize {
         self.scan_fallback_files.lock().expect("probe lock").len()
     }
@@ -195,11 +299,13 @@ impl ParallelScanProbe {
     }
 
     /// Returns the number of worker tasks spawned for this query.
+    #[cfg(test)]
     fn workers_spawned(&self) -> usize {
         self.workers_spawned.load(AtomicOrdering::SeqCst)
     }
 
     /// Returns peak simultaneous in-flight workers observed for this query.
+    #[cfg(test)]
     fn peak_concurrent(&self) -> usize {
         self.peak_concurrent.load(AtomicOrdering::SeqCst)
     }
@@ -226,7 +332,7 @@ pub(crate) struct FusedDistinctRidersExec {
     /// metric folding matches the serialized stage plan node count.
     metric_topology_child: Option<Arc<dyn ExecutionPlan>>,
     /// Optional query-local concurrency probe (tests only).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     scan_probe: Option<Arc<ParallelScanProbe>>,
 }
 
@@ -250,7 +356,7 @@ impl FusedDistinctRidersExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             scan_probe: None,
         }
     }
@@ -281,7 +387,7 @@ impl FusedDistinctRidersExec {
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             scan_probe: self.scan_probe.clone(),
         }
     }
@@ -306,7 +412,7 @@ impl FusedDistinctRidersExec {
 
     /// Attaches a query-local [`ParallelScanProbe`] for testing concurrent
     /// worker overlap and exact worker count bounds.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     fn with_scan_probe(&self, probe: Arc<ParallelScanProbe>) -> Arc<Self> {
         Arc::new(Self {
@@ -332,7 +438,7 @@ impl FusedDistinctRidersExec {
     #[inline]
     #[must_use]
     pub(crate) fn is_scalar_aggregate(&self) -> bool {
-        self.spec.distinct_spec.group_col.is_none()
+        self.spec.distinct_spec.is_global()
     }
 
     /// Returns the underlying [`FileScanConfig`] for
@@ -365,7 +471,7 @@ impl FusedDistinctRidersExec {
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             scan_probe: self.scan_probe.clone(),
         })
     }
@@ -375,7 +481,8 @@ impl Debug for FusedDistinctRidersExec {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("FusedDistinctRidersExec")
             .field("mode", &self.spec.distinct_spec.output_mode)
-            .field("grouped", &self.spec.distinct_spec.group_col.is_some())
+            .field("grouped", &(!self.spec.distinct_spec.is_global()))
+            .field("group_width", &self.spec.distinct_spec.group_width())
             .field("distincts", &self.spec.distinct_spec.distincts.len())
             .field("riders", &self.spec.distinct_spec.riders.len())
             .field("has_filter", &self.spec.has_filter)
@@ -390,7 +497,7 @@ impl DisplayAs for FusedDistinctRidersExec {
             f,
             "FusedDistinctRidersExec: mode={:?}, grouped={}, distincts={}, riders={}, filter={}",
             self.spec.distinct_spec.output_mode,
-            self.spec.distinct_spec.group_col.is_some(),
+            !self.spec.distinct_spec.is_global(),
             self.spec.distinct_spec.distincts.len(),
             self.spec.distinct_spec.riders.len(),
             self.spec.has_filter,
@@ -447,7 +554,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             scan_probe: self.scan_probe.clone(),
         }))
     }
@@ -459,7 +566,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             metric_topology_child: self.metric_topology_child.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             scan_probe: self.scan_probe.clone(),
         }))
     }
@@ -523,7 +630,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
                 .then(|| MetricBuilder::new(&self.metrics).counter(MERGE_NS_METRIC, partition)),
         };
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let scan_probe = self.scan_probe.clone();
 
         let fut = async move {
@@ -535,7 +642,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
                 partition_filter,
                 diag_rider_rows,
                 substrate,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 scan_probe,
             )
             .await?;
@@ -579,6 +686,26 @@ include!("distinct_exec/tiles.rs");
 /// dictionary-encoded string/binary columns (including `Filter(Dict)`), and
 /// generic Arrow fallback only for unsupported encodings.
 ///
+/// Borrowed preparation context shared across columns in one Vortex span.
+struct SpanPrepareCtx<'a> {
+    /// Span start offset within each field array.
+    base_off: usize,
+    /// Span row length.
+    base_len: usize,
+    /// Ancestor struct validity for this span.
+    ancestor: &'a Validity,
+    /// Base scratch bytes retained across columns.
+    live_base_bytes: usize,
+    /// Running auxiliary prepared bytes for this span.
+    prepared_aux_total: &'a mut usize,
+    /// Query-governed scratch reservation.
+    scratch_res: &'a mut FusedReservation,
+    /// Vortex execution context.
+    ctx: &'a mut ExecutionCtx,
+    /// Optional cancellation token.
+    cancel: Option<&'a CancellationToken>,
+}
+
 /// Pre-admits [`prepared_aux_bytes`] against `scratch_res` via
 /// [`reserve_high_water`] BEFORE [`PreparedPrimitive::try_new`] allocates any
 /// auxiliary buffers.
@@ -604,18 +731,17 @@ fn prepare_column_span(
     scratch_res: &mut FusedReservation,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<PreparedDistinctCol> {
-    prepare_column_span_with_cancel(
-        field_arr,
+    let mut prep_ctx = SpanPrepareCtx {
         base_off,
         base_len,
         ancestor,
-        target_field,
         live_base_bytes,
         prepared_aux_total,
         scratch_res,
         ctx,
-        None,
-    )
+        cancel: None,
+    };
+    prepare_column_span_with_cancel(field_arr, target_field, &mut prep_ctx, false)
 }
 
 /// Cancellation-aware implementation of [`prepare_column_span`].
@@ -625,22 +751,20 @@ fn prepare_column_span(
 /// Returns [`DataFusionError::ResourcesExhausted`] on OOM,
 /// [`DataFusionError::Execution`] on cancellation, or
 /// [`DataFusionError::External`] if Vortex slicing or preparation fails.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal span preparation helper passing field array, slice bounds, ancestor validity, target field, live scratch accounting, reservation, execution context, and cancel token"
-)]
 fn prepare_column_span_with_cancel(
     field_arr: &VortexArrayRef,
-    base_off: usize,
-    base_len: usize,
-    ancestor: &Validity,
     target_field: &arrow::datatypes::Field,
-    live_base_bytes: usize,
-    prepared_aux_total: &mut usize,
-    scratch_res: &mut FusedReservation,
-    ctx: &mut ExecutionCtx,
-    cancel: Option<&CancellationToken>,
+    prep_ctx: &mut SpanPrepareCtx<'_>,
+    allow_front_coded: bool,
 ) -> DataFusionResult<PreparedDistinctCol> {
+    let base_off = prep_ctx.base_off;
+    let base_len = prep_ctx.base_len;
+    let ancestor = prep_ctx.ancestor;
+    let live_base_bytes = prep_ctx.live_base_bytes;
+    let prepared_aux_total = &mut *prep_ctx.prepared_aux_total;
+    let scratch_res = &mut *prep_ctx.scratch_res;
+    let ctx = &mut *prep_ctx.ctx;
+    let cancel = prep_ctx.cancel;
     let mut peeled = Vec::new();
     peel_chunked_and_slice(field_arr, base_off, base_len, 0, &mut peeled);
 
@@ -692,11 +816,14 @@ fn prepare_column_span_with_cancel(
             && let Some(backing) = resolve_dict_values_backing(
                 &values,
                 target_field,
-                live_base_bytes,
-                prepared_aux_total,
-                scratch_res,
+                &mut DictBackingBudget {
+                    live_base_bytes,
+                    prepared_aux_total,
+                    scratch_res,
+                },
                 ctx,
                 cancel,
+                allow_front_coded,
             )?
         {
             match ptype {
@@ -719,6 +846,9 @@ fn prepare_column_span_with_cancel(
                                     validity,
                                     codes,
                                 }
+                            }
+                            ResolvedDictBacking::FrontCoded(dict) => {
+                                PreparedDistinctCol::DictFrontCodedU32 { dict, codes }
                             }
                         });
                     }
@@ -743,6 +873,9 @@ fn prepare_column_span_with_cancel(
                                     codes,
                                 }
                             }
+                            ResolvedDictBacking::FrontCoded(dict) => {
+                                PreparedDistinctCol::DictFrontCodedU16 { dict, codes }
+                            }
                         });
                     }
                 }
@@ -765,6 +898,9 @@ fn prepare_column_span_with_cancel(
                                     validity,
                                     codes,
                                 }
+                            }
+                            ResolvedDictBacking::FrontCoded(dict) => {
+                                PreparedDistinctCol::DictFrontCodedU8 { dict, codes }
                             }
                         });
                     }
@@ -1567,11 +1703,14 @@ fn consume_distinct_scan_batch_inner(
                             } else if let Some(backing) = resolve_dict_values_backing(
                                 &values_arr,
                                 col_field,
-                                prior_scratch,
-                                &mut prepared_aux_total,
-                                scratch_res,
+                                &mut DictBackingBudget {
+                                    live_base_bytes: prior_scratch,
+                                    prepared_aux_total: &mut prepared_aux_total,
+                                    scratch_res,
+                                },
                                 ctx,
                                 cancel,
+                                false,
                             )? {
                                 resolved_leaves.push((backing, leaf_len));
                             } else {
@@ -1603,6 +1742,12 @@ fn consume_distinct_scan_batch_inner(
                                             precomputed_hashes,
                                             leaf_len,
                                         )?;
+                                    }
+                                    ResolvedDictBacking::FrontCoded(_) => {
+                                        return Err(DataFusionError::Internal(
+                                            "front-coded dictionary not supported in whole-dict global path"
+                                                .to_owned(),
+                                        ));
                                     }
                                 }
                             }
@@ -1680,17 +1825,23 @@ fn consume_distinct_scan_batch_inner(
                     let mut prepared_cols = Vec::with_capacity(needed_cols.len());
                     let mut any_arrow_fallback = false;
                     for &col_idx in needed_cols {
-                        let prep = prepare_column_span_with_cancel(
-                            struct_arr.unmasked_field(col_idx),
-                            span_off,
-                            span_len,
-                            &span_ancestor,
-                            raw_schema.field(col_idx),
-                            base_scratch,
-                            &mut prepared_aux_total,
+                        let allow_front_coded =
+                            allow_composite_front_coded_col(aggregator.spec(), col_idx);
+                        let mut prep_ctx = SpanPrepareCtx {
+                            base_off: span_off,
+                            base_len: span_len,
+                            ancestor: &span_ancestor,
+                            live_base_bytes: base_scratch,
+                            prepared_aux_total: &mut prepared_aux_total,
                             scratch_res,
                             ctx,
                             cancel,
+                        };
+                        let prep = prepare_column_span_with_cancel(
+                            struct_arr.unmasked_field(col_idx),
+                            raw_schema.field(col_idx),
+                            &mut prep_ctx,
+                            allow_front_coded,
                         )?;
                         if matches!(prep, PreparedDistinctCol::ArrowFallback { .. }) {
                             any_arrow_fallback = true;
@@ -1856,6 +2007,15 @@ fn consume_distinct_scan_batch_inner(
         }
     }
 }
+
+#[cfg(feature = "test-support")]
+mod test_support_entry;
+#[cfg(feature = "test-support")]
+pub use test_support_entry::{
+    CompositeDistinctObservation, TopKMultiRunMergeObservation, observe_composite_distinct_topk,
+    observe_top_k_multi_run_merge, observe_top_k_scan_plan_admission,
+    warm_composite_distinct_fixtures,
+};
 
 #[cfg(test)]
 mod tests;

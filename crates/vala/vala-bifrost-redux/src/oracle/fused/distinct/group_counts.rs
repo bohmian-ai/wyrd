@@ -3,8 +3,8 @@ use super::{AtomicUsize, Ordering};
 use super::{
     ByteArena, CancellationToken, DENSE_INT_GROUP_LIMIT, DICT_LOCAL_SLOT_CACHE_SLOTS,
     DataFusionError, DataFusionResult, DictCodeRef, DictCodeSlotEntry, DictDistinctPair,
-    DistinctPair, DistinctScalar, DistinctValue, FlatTagTable, FusedGroupKey, Int64GroupKey,
-    LocalByteHasher, MergeGroupKey, SPARSE_INT_SLOT_CACHE_SLOTS, TrackedReservation,
+    DistinctDedupScratch, DistinctPair, DistinctScalar, DistinctValue, FlatTagTable, FusedGroupKey,
+    Int64GroupKey, LocalByteHasher, MergeGroupKey, SPARSE_INT_SLOT_CACHE_SLOTS, TrackedReservation,
     flat_tag_table_next_growth_peak, table_hash, vec_realloc_peak_bytes_for,
 };
 
@@ -492,6 +492,8 @@ pub(super) fn max_fitting_owner_entries(
 pub(super) fn split_owner_region_pair_cap<K: MergeGroupKey, V: DistinctValue>(
     region_bytes: usize,
 ) -> Option<usize> {
+    const GROUP_WIDTH: usize = 16;
+    const BYTES_PER_SLOT: usize = size_of::<u8>() + size_of::<u32>();
     let full_cache_bytes = DENSE_INT_GROUP_LIMIT.saturating_mul(size_of::<u32>());
     let cache_bytes = if region_bytes >= full_cache_bytes.saturating_mul(2) {
         full_cache_bytes
@@ -500,12 +502,25 @@ pub(super) fn split_owner_region_pair_cap<K: MergeGroupKey, V: DistinctValue>(
     };
     let hi = region_bytes / size_of::<DistinctPair<K, V>>().max(1);
     max_fitting_owner_entries(region_bytes, hi, |n| {
-        owner_region_retained_bytes_for_sizes(
-            n,
-            size_of::<DistinctPair<K, V>>(),
-            size_of::<K>(),
-            cache_bytes,
-        )
+        let pair_bytes = DistinctDedupScratch::<K, V>::estimate_capacity_bytes(n);
+        let vec_cap = n.next_power_of_two().max(4);
+        let mut table_cap = n
+            .saturating_mul(4)
+            .div_ceil(3)
+            .next_power_of_two()
+            .max(GROUP_WIDTH);
+        while table_cap.saturating_sub(table_cap >> 2) < n {
+            table_cap = table_cap.saturating_mul(2);
+        }
+        let table_bytes = table_cap
+            .saturating_mul(BYTES_PER_SLOT)
+            .saturating_add(GROUP_WIDTH);
+        let acc_bytes = table_bytes
+            .saturating_add(vec_cap.saturating_mul(size_of::<K>()))
+            .saturating_add(vec_cap.saturating_mul(size_of::<u64>()))
+            .saturating_add(vec_cap.saturating_mul(size_of::<u64>()))
+            .saturating_add(cache_bytes);
+        pair_bytes.saturating_add(acc_bytes)
     })
 }
 
@@ -610,14 +625,37 @@ pub(super) fn owner_region_partial_retained_bytes_for_sizes(
 pub(super) fn split_owner_region_partial_pair_cap<K: MergeGroupKey, V: DistinctValue>(
     region_bytes: usize,
 ) -> Option<usize> {
+    const GROUP_WIDTH: usize = 16;
+    const BYTES_PER_SLOT: usize = size_of::<u8>() + size_of::<u32>();
     let hi = region_bytes / size_of::<DistinctPair<K, V>>().max(1);
     max_fitting_owner_entries(region_bytes, hi, |n| {
-        owner_region_partial_retained_bytes_for_sizes(
-            n,
-            size_of::<DistinctPair<K, V>>(),
-            size_of::<K>(),
-            0,
-        )
+        let pair_bytes = DistinctDedupScratch::<K, V>::estimate_capacity_bytes(n);
+        let vec_cap = n.next_power_of_two().max(4);
+        let mut table_cap = n
+            .saturating_mul(4)
+            .div_ceil(3)
+            .next_power_of_two()
+            .max(GROUP_WIDTH);
+        while table_cap.saturating_sub(table_cap >> 2) < n {
+            table_cap = table_cap.saturating_mul(2);
+        }
+        let table_bytes = table_cap
+            .saturating_mul(BYTES_PER_SLOT)
+            .saturating_add(GROUP_WIDTH);
+        let inner_min_cap = if size_of::<DistinctScalar>() <= 1_024 {
+            4usize
+        } else {
+            1usize
+        };
+        let worst_inner_bytes = n
+            .saturating_mul(inner_min_cap)
+            .saturating_mul(size_of::<DistinctScalar>());
+        let acc_bytes = table_bytes
+            .saturating_add(vec_cap.saturating_mul(size_of::<K>()))
+            .saturating_add(vec_cap.saturating_mul(size_of::<u64>()))
+            .saturating_add(vec_cap.saturating_mul(size_of::<Vec<DistinctScalar>>()))
+            .saturating_add(worst_inner_bytes);
+        pair_bytes.saturating_add(acc_bytes)
     })
 }
 

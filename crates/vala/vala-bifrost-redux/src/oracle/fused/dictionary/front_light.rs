@@ -26,7 +26,92 @@ use vortex::encodings::fastlanes::{
 /// Sequential dictionary-order traversal improves hardware prefetching, clears
 /// `cnt` with a single vectorized fill, and visits sorted dictionary codes in
 /// ascending lexicographical order so adjacent equal derived keys collapse.
-pub(crate) const DENSE_WALK_DENSITY_DENOM: usize = 4;
+pub const DENSE_WALK_DENSITY_DENOM: usize = 4;
+
+/// Maximum number of sparse touched dictionary codes stored inline inside
+/// [`SliceCodeCounter`] without heap allocation.
+const INLINE_TOUCHED_CAP: usize = 64;
+
+/// Inline-or-heap list of touched dictionary codes for sparse Pass-2 traversal
+/// and clearing.
+struct TouchedCodes {
+    /// Inline touched code slots used while `heap.is_empty()`; indices
+    /// `0..inline_len` are active.
+    inline_buf: [u32; INLINE_TOUCHED_CAP],
+    /// Number of active inline touched codes (`<= INLINE_TOUCHED_CAP`).
+    inline_len: usize,
+    /// Heap-backed storage used once sparse live codes exceed
+    /// [`INLINE_TOUCHED_CAP`].
+    heap: Vec<u32>,
+}
+
+impl Default for TouchedCodes {
+    fn default() -> Self {
+        Self {
+            inline_buf: [0; INLINE_TOUCHED_CAP],
+            inline_len: 0,
+            heap: Vec::new(),
+        }
+    }
+}
+
+impl TouchedCodes {
+    /// Appends one newly live code, spilling to heap only after
+    /// [`INLINE_TOUCHED_CAP`] entries.
+    #[inline]
+    fn push(&mut self, code: u32) {
+        if self.heap.capacity() > 0 {
+            self.heap.push(code);
+        } else if self.inline_len < INLINE_TOUCHED_CAP {
+            self.inline_buf[self.inline_len] = code;
+            self.inline_len += 1;
+        } else {
+            self.heap.reserve(INLINE_TOUCHED_CAP * 2);
+            self.heap.extend_from_slice(&self.inline_buf);
+            self.heap.push(code);
+            self.inline_len = 0;
+        }
+    }
+
+    /// Clears all recorded codes while retaining any allocated backing buffer.
+    #[inline]
+    fn clear(&mut self) {
+        self.inline_len = 0;
+        self.heap.clear();
+    }
+
+    /// Returns the active slice of touched codes.
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        if self.heap.capacity() > 0 {
+            self.heap.as_slice()
+        } else {
+            &self.inline_buf[..self.inline_len]
+        }
+    }
+
+    /// Returns the number of currently recorded touched codes.
+    #[inline]
+    fn len(&self) -> usize {
+        if self.heap.capacity() > 0 {
+            self.heap.len()
+        } else {
+            self.inline_len
+        }
+    }
+
+    /// Returns `true` when no touched codes are recorded.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the heap capacity in elements (zero when inline).
+    #[inline]
+    fn heap_capacity(&self) -> usize {
+        self.heap.capacity()
+    }
+}
 
 /// Worker-retained dense code frequency table `(cnt, touched)` with adaptive
 /// sparse vs dense ordered traversal and a `NULL` counter.
@@ -40,7 +125,7 @@ pub(crate) const DENSE_WALK_DENSITY_DENOM: usize = 4;
 /// `touched` stops growing and both Pass 2 and clearing run sequentially over
 /// `0..active_dict_len`.
 #[derive(Default)]
-pub(crate) struct SliceCodeCounter {
+pub struct SliceCodeCounter {
     /// Reusable dense per-code `u32` counts; every inactive slot is guaranteed
     /// to be `0`.
     cnt: Vec<u32>,
@@ -48,7 +133,7 @@ pub(crate) struct SliceCodeCounter {
     active_dict_len: usize,
     /// Distinct local codes with `cnt[code] > 0` in first-seen order while
     /// operating in sparse mode (`!self.is_dense()`).
-    touched: Vec<u32>,
+    touched: TouchedCodes,
     /// Exact count of distinct live codes (`cnt[code] > 0`) since the last
     /// [`Self::clear_touched`], maintained in both sparse and dense modes.
     live_code_count: usize,
@@ -68,7 +153,7 @@ impl SliceCodeCounter {
     ///
     /// Callers must call [`Self::clear_touched`] before switching to a new
     /// dictionary so all existing slots in `cnt` are zero.
-    pub(crate) fn prepare_for_dict(&mut self, dict_len: usize) {
+    pub fn prepare_for_dict(&mut self, dict_len: usize) {
         debug_assert!(
             self.live_code_count == 0 && self.touched.is_empty(),
             "clear_touched must be called before binding a new dictionary"
@@ -91,7 +176,7 @@ impl SliceCodeCounter {
     /// so Pass 2 and clearing should scan `0..active_dict_len` sequentially.
     #[inline]
     #[must_use]
-    pub(crate) fn is_dense(&self) -> bool {
+    pub fn is_dense(&self) -> bool {
         self.active_dict_len > 0
             && self
                 .live_code_count
@@ -111,7 +196,7 @@ impl SliceCodeCounter {
     /// accumulated since the last [`Self::clear_touched`].
     #[inline]
     #[must_use]
-    pub(crate) const fn live_code_count(&self) -> usize {
+    pub const fn live_code_count(&self) -> usize {
         self.live_code_count
     }
 
@@ -119,18 +204,18 @@ impl SliceCodeCounter {
     /// sequential dense Pass-2 traversal.
     #[inline]
     #[must_use]
-    pub(crate) fn counts(&self) -> &[u32] {
+    pub fn counts(&self) -> &[u32] {
         &self.cnt[..self.active_dict_len]
     }
 
     /// Zeroes active count slots (vectorized fill in dense mode; touched-slot
     /// scatter in sparse mode) and resets counters while retaining the `cnt`
     /// allocation.
-    pub(crate) fn clear_touched(&mut self) {
+    pub fn clear_touched(&mut self) {
         if self.is_dense() {
             self.cnt[..self.active_dict_len].fill(0);
         } else {
-            for &code in &self.touched {
+            for &code in self.touched.as_slice() {
                 self.cnt[code as usize] = 0;
             }
         }
@@ -194,7 +279,15 @@ impl SliceCodeCounter {
             .len()
             .saturating_add(extra_touched)
             .min(max_sparse_touched);
-        let touched_cap = Self::next_doubling_cap(self.touched.capacity(), needed_touched);
+        let touched_cap =
+            if needed_touched <= INLINE_TOUCHED_CAP && self.touched.heap_capacity() == 0 {
+                0
+            } else {
+                Self::next_doubling_cap(
+                    self.touched.heap_capacity().max(INLINE_TOUCHED_CAP),
+                    needed_touched,
+                )
+            };
         let touched_bytes = touched_cap.saturating_mul(size_of::<u32>());
         cnt_bytes.saturating_add(touched_bytes)
     }
@@ -202,11 +295,15 @@ impl SliceCodeCounter {
     /// Estimates heap bytes currently allocated by `cnt` and `touched`.
     #[inline]
     #[must_use]
-    pub(crate) fn allocated_bytes(&self) -> usize {
+    pub fn allocated_bytes(&self) -> usize {
         self.cnt
             .capacity()
             .saturating_mul(size_of::<u32>())
-            .saturating_add(self.touched.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(
+                self.touched
+                    .heap_capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
     }
 
     /// Maximum dictionary length for the tiny 4-lane stack accumulator
@@ -235,7 +332,7 @@ impl SliceCodeCounter {
     fn accumulate_4lane<const N: usize, T: Copy + Into<u32>>(
         values: &[T],
         cnt: &mut [u32],
-        touched: &mut Vec<u32>,
+        touched: &mut TouchedCodes,
         live_code_count: &mut usize,
         active_len: usize,
     ) {
@@ -288,7 +385,7 @@ impl SliceCodeCounter {
     ///
     /// Returns [`DataFusionError::Internal`] if a decoded dictionary code is
     /// out of bounds for the active dictionary or overflows `u32`.
-    pub(crate) fn consume_tile<T: Copy + Into<u32>>(
+    pub fn consume_tile<T: Copy + Into<u32>>(
         &mut self,
         tile: PrimitiveTile<'_, T>,
     ) -> DataFusionResult<()> {
@@ -474,28 +571,28 @@ impl SliceCodeCounter {
     /// since the last flush.
     #[inline]
     #[must_use]
-    pub(crate) fn touched(&self) -> &[u32] {
-        &self.touched
+    pub fn touched(&self) -> &[u32] {
+        self.touched.as_slice()
     }
 
     /// Returns the widened `u64` count for `code`.
     #[inline]
     #[must_use]
-    pub(crate) fn count_of(&self, code: u32) -> u64 {
+    pub fn count_of(&self, code: u32) -> u64 {
         u64::from(self.cnt[code as usize])
     }
 
     /// Returns the count of selected `NULL` rows accumulated since the last flush.
     #[inline]
     #[must_use]
-    pub(crate) const fn null_count(&self) -> u64 {
+    pub const fn null_count(&self) -> u64 {
         self.null_count
     }
 
     /// Returns the total selected rows counted since the last flush.
     #[inline]
     #[must_use]
-    pub(crate) const fn selected_rows(&self) -> u64 {
+    pub const fn selected_rows(&self) -> u64 {
         self.selected_rows
     }
 

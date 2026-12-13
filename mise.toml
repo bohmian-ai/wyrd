@@ -713,6 +713,7 @@ description = "Deterministic Oracle executable cost contracts in release profile
 run = [
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(byte_governed_morsel_limit_and_dict_eval_contract)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(byte_governed_memory_depot_and_engine_ingest_contract)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(distinct_countwalk_topk_and_scalar_agg_contract)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/cost_contracts::|oracle::fused::contract_tests::/)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_front_coded_direct_decode_and_scan_reuse_budget|test_native_fingerprint_collector_and_predicate_pushdown_contract/)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_wave_r2_compact_fixed64_carried_hash_zero_rehash_budget|test_wave_s4_fixed_plus_str_fp128_zero_byte_eq_and_zero_arena_copy|fixed_plus_str_compact_scatter/)'",
@@ -731,6 +732,12 @@ run = [
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::dictionary::countwalk::tests::derived_dictionary_keys_build_images_in_one_pass)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct::owner_region_distinct_tests::grouped_integer_distinct_uses_bounded_owner_storage_without_repartition_copies)'",
   "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct::tests::runtime_partition_distinct_owner_fold_100m_rows)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::vortex_engine::ingest::worker::tests::scatter_cancellation_polls_only_at_block_boundaries)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::dictionary::countwalk::tests::grouping_reuses_resolution_scratch_on_hits_and_misses)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct_exec::tests::composite_grouped_distinct_materializes_only_winners)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct_exec::tests::plan_admission_and_live_parallel_morsel_scan_width_invariance)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct::owner_region_distinct_tests::distinct_scatter_amortizes_backing_across_streams)'",
+  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=resources::tests::memory_transitions_reuse_handles_and_preserve_accounting)'",
 ]
 
 [tasks."verify:python-sdk"]

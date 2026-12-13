@@ -1135,8 +1135,8 @@ fn region_classes_span_40_minus_min_shift_without_1gib_cap() {
         1usize << 39,
         (1usize << 39) + 4096,
     ] {
-        let tc = RegionDepot::take_class_of(sz).expect("valid take class");
-        let pc = RegionDepot::park_class_of(sz).expect("valid park class");
+        let tc = RegionDepot::take_class_of(sz);
+        let pc = RegionDepot::park_class_of(sz);
         assert!(tc < super::REGION_CLASSES);
         assert!(pc < super::REGION_CLASSES);
         assert!(RegionDepot::region_bytes(sz) >= sz);

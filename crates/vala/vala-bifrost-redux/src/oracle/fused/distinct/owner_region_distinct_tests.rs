@@ -147,7 +147,7 @@ fn grouped_grant_keeps_only_populated_columns_and_staging() {
         let observed = Arc::new(GlobalPool::finite(32 << 20));
         let pool: Arc<dyn MemoryPool> = observed.clone();
         let spec = FusedDistinctSpec {
-            group_col: Some((0, ty)),
+            group_cols: vec![(0, ty)],
             distincts: vec![DistinctColSpec {
                 col_idx: 1,
                 data_type: DataType::Int64,
@@ -188,7 +188,8 @@ fn grouped_grant_keeps_only_populated_columns_and_staging() {
                 size_of::<(usize, DistinctPartitionChunks<FusedGroupKey>)>(),
             ),
             DistinctStreamSet::GroupedDict { groups, .. } => (
-                IngestBudget::directory_bytes::<DictScatterSlab<i64>>(n) + groups.allocated_bytes(),
+                IngestBudget::directory_bytes::<Vec<DictDistinctPair<i64>>>(n)
+                    + groups.allocated_bytes(),
                 size_of::<(usize, DictDistinctPartitionChunks)>(),
             ),
             DistinctStreamSet::Global { .. } => unreachable!(),
@@ -270,7 +271,7 @@ fn maximum_fanout_grouped_rider_handoff() {
         let observed = Arc::new(GlobalPool::finite(8 << 20));
         let pool: Arc<dyn MemoryPool> = observed.clone();
         let spec = FusedDistinctSpec {
-            group_col: Some((0, ty)),
+            group_cols: vec![(0, ty)],
             distincts: vec![DistinctColSpec {
                 col_idx: 1,
                 data_type: DataType::Int64,
@@ -423,7 +424,7 @@ fn global_partial_consolidates_after_worker_grant_retires() {
     let observed = Arc::new(GlobalPool::finite(limit));
     let pool: Arc<dyn MemoryPool> = observed.clone();
     let spec = FusedDistinctSpec {
-        group_col: None,
+        group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
             col_idx: 0,
             data_type: DataType::Int64,
@@ -479,7 +480,7 @@ fn global_owner_schedule_and_handoff() {
     let handles = 2 * size_of::<std::thread::ScopedJoinHandle<'_, DataFusionResult<()>>>();
     let plan = PartitionPlan::with_bits(3);
     let spec = FusedDistinctSpec {
-        group_col: None,
+        group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
             col_idx: 0,
             data_type: DataType::Int64,
@@ -668,7 +669,7 @@ fn global_i64_skew_uses_small_positive_owner_capacities() {
         for width in [1, 4, 128, 256] {
             for mode in [AggregateOutputMode::Single, AggregateOutputMode::Partial] {
                 let spec = FusedDistinctSpec {
-                    group_col: None,
+                    group_cols: Vec::new(),
                     distincts: vec![DistinctColSpec {
                         col_idx: 0,
                         data_type: DataType::Int64,
@@ -751,7 +752,10 @@ fn grouped_schedulers_fold_overlapping_runs_once() {
         .map(|(key, v)| DistinctPair::from_key_val(key, v, &arena, &hasher))
         .collect();
     let dicts = Arc::new(DictRegistry::for_worker(0));
-    let hash = dicts.hash_ref(DictCodeRef::NULL, &hasher);
+    let mut hash_scratch = DictComparisonScratch::new();
+    let hash = dicts
+        .try_hash_ref(DictCodeRef::NULL, &hasher, &mut hash_scratch)
+        .expect("hash");
     let codes: Vec<_> = (0_i64..256)
         .map(|v| {
             DictDistinctPair::new(
@@ -979,7 +983,7 @@ fn global_partial_string_retains_reservation_directory() {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     let mode = AggregateOutputMode::Partial;
     let spec = FusedDistinctSpec {
-        group_col: None,
+        group_cols: Vec::new(),
         distincts: vec![DistinctColSpec {
             col_idx: 0,
             data_type: DataType::Utf8,
@@ -1287,7 +1291,11 @@ fn ordinary_partitions_reuse_worker_scratch() {
     ] {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
         let spec = FusedDistinctSpec {
-            group_col: group.as_ref().map(|col| (1, col.data_type().clone())),
+            group_cols: group
+                .as_ref()
+                .map(|col| (1, col.data_type().clone()))
+                .into_iter()
+                .collect(),
             distincts: vec![DistinctColSpec {
                 col_idx: 0,
                 data_type: values.data_type().clone(),
@@ -1353,7 +1361,7 @@ fn direct_presence_and_pair_share_route_zero() {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
     let spec = FusedDistinctSpec {
-        group_col: Some((0, DataType::Int64)),
+        group_cols: vec![(0, DataType::Int64)],
         distincts: vec![DistinctColSpec {
             col_idx: 1,
             data_type: DataType::Int64,
@@ -1475,14 +1483,14 @@ fn grouped_partial_retains_cumulative_strings() {
             let ingest: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes));
             let spec = FusedDistinctSpec {
-                group_col: Some((
+                group_cols: vec![(
                     0,
                     if dictionary {
                         DataType::Utf8
                     } else {
                         DataType::Int64
                     },
-                )),
+                )],
                 distincts: vec![DistinctColSpec {
                     col_idx: 1,
                     data_type: DataType::Utf8,
@@ -1781,7 +1789,7 @@ fn maximum_fanout_distinct_handoff() {
         let ingest: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
         let spec = FusedDistinctSpec {
-            group_col: None,
+            group_cols: Vec::new(),
             distincts: vec![DistinctColSpec {
                 col_idx: 0,
                 data_type: DataType::Int64,
@@ -1871,7 +1879,10 @@ fn partial_global_large_string_admission() {
             let ingest: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes));
             let spec = FusedDistinctSpec {
-                group_col: grouped.then_some((1, DataType::Int64)),
+                group_cols: grouped
+                    .then_some((1, DataType::Int64))
+                    .into_iter()
+                    .collect(),
                 distincts: vec![DistinctColSpec {
                     col_idx: 0,
                     data_type: DataType::Utf8,
@@ -1921,6 +1932,365 @@ fn partial_global_large_string_admission() {
             }
             assert_eq!(pool.reserved(), 0);
             assert_eq!(ingest.reserved(), 0);
+        }
+    }
+}
+
+/// Proves all three DISTINCT scatter streams amortize continuing backing
+/// allocations into 8-block slabs through the single shared `append_scatter_burst`
+/// owner, handles oversized bursts without wasting archived slabs, preserves
+/// refusal atomicity, and matches typed compact owner-fold capacity bounds.
+#[test]
+fn distinct_scatter_amortizes_backing_across_streams() {
+    use crate::oracle::fused::test_support::count_thread_allocation_stats;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let (_, control) = count_thread_allocation_stats(|| std::hint::black_box(vec![0_u8; 4096]));
+    assert!(control.total_calls() >= 1);
+    assert!(control.allocated_bytes >= 4096);
+
+    let plan = PartitionPlan::with_bits(3);
+
+    // 1. DistinctWorkerStream<Int64GroupKey, i64> through DistinctSwwcStage::try_push.
+    {
+        type Rec = DistinctPair<Int64GroupKey, i64>;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let b = plan.block_records(size_of::<Rec>());
+        let n = 65 * b;
+        let block_bytes = b * size_of::<Rec>();
+        let mut res = TrackedReservation::new("scatter_typed", &pool);
+        let mut stream = DistinctWorkerStream::<Int64GroupKey, i64>::new(plan, false);
+        let arena = ByteArena::for_worker(0);
+        let accounted = stream.allocated_bytes();
+        let mut budget = IngestBudget::new(&mut res, accounted);
+        let mut stage =
+            DistinctSwwcStage::from_stream(stream.prepare_stage(&mut budget).expect("stage"));
+        // Reusable 8-block headroom plus dedup front and descriptor room.
+        budget
+            .reservation
+            .try_grow_to(budget.accounted + (n + 16 * b) * size_of::<Rec>() + (8 << 20))
+            .expect("headroom");
+
+        reset_thread_scatter_metrics();
+        for i in 0..n {
+            let v = i64::try_from(i).expect("i64");
+            stage
+                .try_push(
+                    (Int64GroupKey(Some(0)), 0),
+                    (v, mix_u64(v.cast_unsigned())),
+                    &arena,
+                    &mut stream,
+                    &mut budget,
+                )
+                .expect("push typed");
+        }
+        stage
+            .try_flush(&mut stream, &mut budget)
+            .expect("flush typed");
+        let (physical_writes, alloc_stats) = snapshot_thread_scatter_metrics();
+        let stream_alloc_before_finish = stream.allocated_bytes();
+        let (parts, finish_stats) = count_thread_allocation_stats(|| stream.finish());
+        assert_eq!(finish_stats.total_calls(), 0);
+
+        let p0 = &parts[0];
+        let payload_slabs = p0.len();
+        let scattered: usize = p0.iter().map(Vec::len).sum();
+        assert_eq!(scattered, n);
+        assert_eq!(physical_writes, n);
+        assert_eq!(payload_slabs, 9);
+        assert_eq!(alloc_stats.total_calls(), 9);
+        assert_eq!(alloc_stats.realloc_calls, 0);
+        assert_eq!(
+            alloc_stats.allocated_bytes + alloc_stats.reallocated_bytes,
+            n * size_of::<Rec>()
+        );
+        let expected_cap_bytes: usize = p0
+            .iter()
+            .map(|v| v.capacity() * size_of::<Rec>())
+            .sum::<usize>()
+            + p0.capacity() * size_of::<Vec<Rec>>();
+        assert!(stream_alloc_before_finish >= expected_cap_bytes);
+        let flat: Vec<i64> = p0
+            .iter()
+            .flat_map(|blk| blk.iter().map(|r| r.val))
+            .collect();
+        assert_eq!(flat.len(), n);
+        for (idx, &v) in flat.iter().enumerate() {
+            assert_eq!(v, i64::try_from(idx).expect("i64"));
+        }
+        drop(parts);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(block_bytes, b * size_of::<Rec>());
+    }
+
+    // 2. DictDistinctWorkerStream<i64> through DictDistinctSwwcStage::try_push.
+    {
+        type Rec = DictDistinctPair<i64>;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let b = plan.block_records(size_of::<Rec>());
+        let n = 65 * b;
+        let mut res = TrackedReservation::new("scatter_dict", &pool);
+        let mut stream = DictDistinctWorkerStream::<i64>::new(plan);
+        let arena = ByteArena::for_worker(0);
+        let mut dicts = DictRegistry::for_worker(0);
+        let accounted = stream.allocated_bytes();
+        let mut budget = IngestBudget::new(&mut res, accounted);
+        let owned_id = dicts.register_owned_bytes_dict(&mut budget).expect("dict");
+        let gk = dicts
+            .try_register_owned_bytes(owned_id, b"group-0", &mut budget)
+            .expect("key");
+        let mut stage =
+            DictDistinctSwwcStage::from_stream(stream.prepare_stage(&mut budget).expect("stage"));
+        budget
+            .reservation
+            .try_grow_to(budget.accounted + (n + 16 * b) * size_of::<Rec>() + (8 << 20))
+            .expect("headroom");
+
+        reset_thread_scatter_metrics();
+        for i in 0..n {
+            let v = i64::try_from(i).expect("i64");
+            stage
+                .try_push(
+                    (gk, 0),
+                    (v, mix_u64(v.cast_unsigned())),
+                    &arena,
+                    &dicts,
+                    &mut stream,
+                    &mut budget,
+                )
+                .expect("push dict");
+        }
+        stage
+            .try_flush(&mut stream, &mut budget)
+            .expect("flush dict");
+        let (physical_writes, alloc_stats) = snapshot_thread_scatter_metrics();
+        let stream_alloc_before_finish = stream.allocated_bytes();
+        let (parts, finish_stats) = count_thread_allocation_stats(|| stream.finish());
+        assert_eq!(finish_stats.total_calls(), 0);
+
+        let p0 = &parts[0];
+        let payload_slabs = p0.len();
+        let scattered: usize = p0.iter().map(Vec::len).sum();
+        assert_eq!(scattered, n);
+        assert_eq!(physical_writes, n);
+        assert_eq!(payload_slabs, 9);
+        assert_eq!(alloc_stats.total_calls(), 9);
+        assert_eq!(alloc_stats.realloc_calls, 0);
+        assert_eq!(
+            alloc_stats.allocated_bytes + alloc_stats.reallocated_bytes,
+            n * size_of::<Rec>()
+        );
+        let expected_cap_bytes: usize = p0
+            .iter()
+            .map(|v| v.capacity() * size_of::<Rec>())
+            .sum::<usize>()
+            + p0.capacity() * size_of::<Vec<Rec>>();
+        assert!(stream_alloc_before_finish >= expected_cap_bytes);
+        let flat: Vec<i64> = p0
+            .iter()
+            .flat_map(|blk| blk.iter().map(|r| r.val))
+            .collect();
+        assert_eq!(flat.len(), n);
+        for (idx, &v) in flat.iter().enumerate() {
+            assert_eq!(v, i64::try_from(idx).expect("i64"));
+        }
+        drop(parts);
+        drop(dicts);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // 3. GlobalDictStream through GlobalDictSwwcStage::try_push.
+    {
+        type Rec = GlobalDictEntry;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let b = plan.block_records(size_of::<Rec>());
+        let n = 65 * b;
+        let mut res = TrackedReservation::new("scatter_global_dict", &pool);
+        let mut stream = GlobalDictStream::new(plan);
+        let mut dicts = DictRegistry::for_worker(0);
+        let accounted = stream.allocated_bytes();
+        let mut budget = IngestBudget::new(&mut res, accounted);
+        let owned_id = dicts.register_owned_bytes_dict(&mut budget).expect("dict");
+        let mut stage =
+            GlobalDictSwwcStage::from_stream(stream.prepare_stage(&mut budget).expect("stage"));
+        budget
+            .reservation
+            .try_grow_to(budget.accounted + (n + 16 * b) * size_of::<Rec>() + (16 << 20))
+            .expect("headroom");
+        let mut code_refs = Vec::with_capacity(n);
+        for i in 0..n {
+            let bytes = (i as u64).to_le_bytes();
+            let cr = dicts
+                .try_register_owned_bytes(owned_id, &bytes, &mut budget)
+                .expect("owned dict entry");
+            code_refs.push(cr);
+        }
+
+        reset_thread_scatter_metrics();
+        for (i, &code_ref) in code_refs.iter().enumerate() {
+            let entry = GlobalDictEntry {
+                val_hash: ((i as u64) + 1) << 3,
+                code_ref,
+            };
+            stage
+                .try_push(entry, &dicts, &mut stream, &mut budget)
+                .expect("push global dict");
+        }
+        stage
+            .try_flush(&mut stream, &mut budget)
+            .expect("flush global dict");
+        let (physical_writes, alloc_stats) = snapshot_thread_scatter_metrics();
+        let stream_alloc_before_finish = stream.allocated_bytes();
+        let ((parts, _owner_runs), finish_stats) =
+            count_thread_allocation_stats(|| stream.finish());
+        assert_eq!(finish_stats.total_calls(), 0);
+
+        let p0 = &parts[0];
+        let payload_slabs = p0.len();
+        let scattered: usize = p0.iter().map(Vec::len).sum();
+        assert_eq!(scattered, n);
+        assert_eq!(physical_writes, n);
+        assert_eq!(payload_slabs, 9);
+        assert_eq!(alloc_stats.total_calls(), 9);
+        assert_eq!(alloc_stats.realloc_calls, 0);
+        assert_eq!(
+            alloc_stats.allocated_bytes + alloc_stats.reallocated_bytes,
+            n * size_of::<Rec>()
+        );
+        let expected_cap_bytes: usize = p0
+            .iter()
+            .map(|v| v.capacity() * size_of::<Rec>())
+            .sum::<usize>()
+            + p0.capacity() * size_of::<Vec<Rec>>();
+        assert!(stream_alloc_before_finish >= expected_cap_bytes);
+        let flat: Vec<u32> = p0
+            .iter()
+            .flat_map(|blk| blk.iter().map(|r| r.code_ref.code))
+            .collect();
+        assert_eq!(flat.len(), n);
+        for (idx, &code) in flat.iter().enumerate() {
+            assert_eq!(code, u32::try_from(idx).expect("u32"));
+        }
+        drop(parts);
+        drop(dicts);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // 4. Oversized append containing 17 * B records -> [B, 8*B, 8*B] with no unused archived payload.
+    {
+        type Rec = u64;
+        let b = plan.block_records(size_of::<Rec>());
+        let burst: Vec<Rec> = (0..(17 * b) as u64).collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let mut res = TrackedReservation::new("oversized", &pool);
+        let accounted = 0usize;
+        let mut budget = IngestBudget::new(&mut res, accounted);
+        let mut active: Vec<Rec> = Vec::new();
+        let mut completed: Vec<Vec<Rec>> = Vec::new();
+        append_scatter_burst(&mut active, &mut completed, b, &burst, Some(&mut budget))
+            .expect("oversized append");
+        assert_eq!(completed.len(), 2);
+        assert_eq!(completed[0].capacity(), b);
+        assert_eq!(completed[0].len(), b);
+        assert_eq!(completed[1].capacity(), 8 * b);
+        assert_eq!(completed[1].len(), 8 * b);
+        assert_eq!(active.capacity(), 8 * b);
+        assert_eq!(active.len(), 8 * b);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // 5. Exact one-block pool: no speculative extra block.
+    {
+        type Rec = u64;
+        let b = plan.block_records(size_of::<Rec>());
+        let block_bytes = b * size_of::<Rec>();
+        let mut active: Vec<Rec> = Vec::new();
+        let mut completed: Vec<Vec<Rec>> = Vec::new();
+        let desc_peak = vec_realloc_peak_bytes_for(&completed, 1);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(block_bytes + desc_peak));
+        let mut res = TrackedReservation::new("exact_one_block", &pool);
+        let accounted = 0usize;
+        let mut budget = IngestBudget::new(&mut res, accounted);
+        append_scatter_burst(&mut active, &mut completed, b, &[42], Some(&mut budget))
+            .expect("exact 1 block fits");
+        assert_eq!(active.capacity(), b);
+        assert_eq!(active.len(), 1);
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // 6. One-byte-short replacement peak: ResourcesExhausted + atomic state preservation.
+    {
+        type Rec = u64;
+        let b = plan.block_records(size_of::<Rec>());
+        let block_bytes = b * size_of::<Rec>();
+        let mut active: Vec<Rec> = Vec::with_capacity(b);
+        active.extend(0..(b as u64 - 2));
+        let mut completed: Vec<Vec<Rec>> = Vec::new();
+        let desc_peak = vec_realloc_peak_bytes_for(&completed, 2);
+        let needed_peak = block_bytes + desc_peak;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(needed_peak - 1));
+        let mut res = TrackedReservation::new("short_peak", &pool);
+        let accounted = 0usize;
+        let mut budget = IngestBudget::new(&mut res, accounted);
+        let before_active = active.clone();
+        let err = append_scatter_burst(
+            &mut active,
+            &mut completed,
+            b,
+            &[999, 1000, 1001, 1002],
+            Some(&mut budget),
+        )
+        .expect_err("1-byte-short peak must refuse");
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(active, before_active);
+        assert!(completed.is_empty());
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // 7. Typed owner capacity: estimate == actual, zero growth on bounded insert, atomic overflow.
+    {
+        let arena = ByteArena::for_worker(0);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        for n in [1_usize, 14, 15, 28, 29, 56, 57, 112, 113] {
+            let est = DistinctDedupScratch::<Int64GroupKey, i64>::estimate_capacity_bytes(n);
+            let mut scratch = DistinctDedupScratch::<Int64GroupKey, i64>::with_capacity(n);
+            assert_eq!(
+                scratch.allocated_bytes(),
+                est,
+                "estimate must equal actual initialized bytes for n={n}"
+            );
+            let mut tracked = TrackedReservation::new("typed_owner_cap", &pool);
+            tracked.sync_exact(est).expect("sync");
+            for i in 0..n {
+                let v = i64::try_from(i).expect("i64");
+                let pair = DistinctPair::new(Int64GroupKey(Some(v)), v, mix_u64(v.cast_unsigned()));
+                let res = scratch
+                    .try_insert_pair_bounded(pair, n, &arena, &mut tracked, 0)
+                    .expect("bounded insert");
+                assert!(matches!(res, BoundedPairInsert::Inserted));
+            }
+            assert_eq!(
+                scratch.allocated_bytes(),
+                est,
+                "bounded insert of n={n} pairs must perform zero growth"
+            );
+            assert_eq!(scratch.seen.len(), n);
+            let overflow_pair =
+                DistinctPair::new(Int64GroupKey(Some(i64::MAX)), i64::MAX, mix_u64(u64::MAX));
+            let ov = scratch
+                .try_insert_pair_bounded(overflow_pair, n, &arena, &mut tracked, 0)
+                .expect("overflow check");
+            assert!(matches!(ov, BoundedPairInsert::Overflow));
+            assert_eq!(scratch.seen.len(), n);
+            assert_eq!(scratch.allocated_bytes(), est);
+            drop(tracked);
+            assert_eq!(pool.reserved(), 0);
         }
     }
 }

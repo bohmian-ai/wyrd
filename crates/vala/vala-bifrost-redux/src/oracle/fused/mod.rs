@@ -7,32 +7,38 @@
 //! allocations.
 
 pub(crate) mod admission;
-pub(crate) mod aggregate;
+pub mod aggregate;
 pub(crate) mod aggregate_exec;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
 mod cost_contracts;
-pub(crate) mod dictionary;
-pub(crate) mod distinct;
+pub mod dictionary;
+pub mod distinct;
 pub(crate) mod distinct_exec;
 pub(crate) mod grouped_exec;
 pub(crate) mod keys;
 pub(crate) mod memory;
-pub(crate) mod merge;
+pub mod merge;
 pub(crate) mod planner;
 pub(crate) mod scan;
-pub(crate) mod spec;
+pub mod spec;
 #[cfg(test)]
 pub(crate) mod test_support;
-pub(crate) mod top_k;
-pub(crate) mod top_k_scan;
+pub mod top_k;
+pub mod top_k_scan;
 pub(crate) mod two_pass_exec;
 pub(crate) mod unordered_limit;
 pub(crate) mod unordered_limit_exec;
 
 pub(crate) use self::aggregate_exec::FusedScalarAggregateExec;
 pub(crate) use self::distinct_exec::FusedDistinctRidersExec;
+#[cfg(feature = "test-support")]
+pub use self::distinct_exec::{
+    CompositeDistinctObservation, TopKMultiRunMergeObservation, observe_composite_distinct_topk,
+    observe_top_k_multi_run_merge, observe_top_k_scan_plan_admission,
+    warm_composite_distinct_fixtures,
+};
 pub(crate) use self::grouped_exec::FusedDictGroupExec;
 pub(crate) use self::planner::{fuse_vortex_plans, fuse_worker_vortex_plans};
 pub(crate) use self::top_k_scan::VortexTopKScanExec;
@@ -71,3 +77,6 @@ pub(crate) const FULL_STRING_FALLBACK_ROWS_METRIC: &str = "full_string_fallback_
 pub(crate) fn work_diagnostics_enabled() -> bool {
     super::profile::work_diagnostics_enabled()
 }
+
+#[cfg(test)]
+mod distinct_topk_contract_tests;

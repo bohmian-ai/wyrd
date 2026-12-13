@@ -37,7 +37,7 @@ impl AggregateOutputMode {
 
 /// Supported zero-group-key scalar aggregate operations for Journey 3.2.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ScalarAggKind {
+pub enum ScalarAggKind {
     /// `COUNT(*)` or `COUNT(<non-null literal>)`.
     CountStar,
     /// `COUNT(col)` counting non-null values of any column type.

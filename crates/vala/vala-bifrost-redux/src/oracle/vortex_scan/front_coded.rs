@@ -6,8 +6,6 @@ enum FrontCodedEncodedSource {
     VarBinView {
         /// Owned `VarBinViewArray` handle keeping host buffers alive.
         vbv: vortex::array::arrays::VarBinViewArray,
-        /// Cached host-buffer slices matching `vbv.data_buffers()`.
-        buffers: Vec<ByteBuffer>,
     },
     /// Direct host-buffer view over a `VarBinArray` (`offsets + bytes`) with
     /// zero `VarBinViewArray` staging copy.
@@ -32,15 +30,8 @@ impl FrontCodedEncodedSource {
         use vortex::array::arrays::{Primitive, PrimitiveArray, VarBin, VarBinView};
 
         if let Some(vbv) = values.as_opt::<VarBinView>() {
-            let owned = vbv.into_owned();
-            let buffers = owned
-                .data_buffers()
-                .iter()
-                .map(|handle| handle.as_host().clone())
-                .collect();
             return Some(Self::VarBinView {
-                vbv: owned,
-                buffers,
+                vbv: vbv.into_owned(),
             });
         }
         if let Some(vb) = values.as_opt::<VarBin>() {
@@ -105,14 +96,15 @@ impl FrontCodedEncodedSource {
         use vortex::array::dtype::PType;
 
         match self {
-            Self::VarBinView { vbv, buffers } => {
+            Self::VarBinView { vbv } => {
                 let view = vbv.views().get(idx)?;
                 if view.is_inlined() {
                     Some(view.as_inlined().value())
                 } else {
                     let vref = view.as_view();
-                    buffers
+                    vbv.data_buffers()
                         .get(vref.buffer_index as usize)?
+                        .as_host()
                         .get(vref.as_range())
                 }
             }
@@ -227,12 +219,7 @@ fn build_flat_dict_parts_from_front_coded(
             .clone()
             .execute::<VarBinViewArray>(exec_ctx)
             .map_err(FrontCodedDecodeErr::Vortex)?;
-        let buffers = vbv
-            .data_buffers()
-            .iter()
-            .map(|handle| handle.as_host().clone())
-            .collect();
-        FrontCodedEncodedSource::VarBinView { vbv, buffers }
+        FrontCodedEncodedSource::VarBinView { vbv }
     };
     let n = source.len();
     let owned_mask;

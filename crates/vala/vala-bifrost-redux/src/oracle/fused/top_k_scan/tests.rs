@@ -1084,6 +1084,137 @@ async fn capability_admission_admits_q24_q25_q26_q23_and_deferred_payload() {
     }
 }
 
+/// Polls `exec` step-by-step via `RetainedBatchStream`, asserting exact
+/// `expected_batch_lens`, step-by-step retained `MemoryPool` accounting, and
+/// exact ascending `k` values starting at `expected_start` (plus optional
+/// payload column `k * 10`).
+async fn assert_top_k_batch_stream_drains(
+    exec: Arc<VortexTopKScanExec>,
+    ctx: &datafusion::prelude::SessionContext,
+    expected_batch_lens: &[usize],
+    expected_start: i64,
+    check_payload: bool,
+) {
+    let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+    assert_eq!(pool.reserved(), 0);
+    let mut stream = exec.execute(0, ctx.task_ctx()).expect("execute top-k");
+    let mut batches = Vec::new();
+    let mut reserved_after_poll = Vec::new();
+    while let Some(item) = stream.next().await {
+        let batch = item.expect("top-k batch");
+        reserved_after_poll.push(pool.reserved());
+        batches.push(batch);
+    }
+    assert_eq!(pool.reserved(), 0, "EOF must release retained output bytes");
+
+    let lens: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+    assert_eq!(lens, expected_batch_lens);
+    let b0_bytes = batches[0].get_array_memory_size();
+    let b1_bytes = batches[1].get_array_memory_size();
+    assert_eq!(reserved_after_poll[0], b0_bytes + b1_bytes);
+    assert_eq!(reserved_after_poll[1], b1_bytes);
+
+    let mut expected = expected_start;
+    for batch in &batches {
+        let ks = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("k col");
+        let ps = check_payload.then(|| {
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("payload col")
+        });
+        for row in 0..batch.num_rows() {
+            assert_eq!(ks.value(row), expected);
+            if let Some(p_arr) = ps {
+                assert_eq!(p_arr.value(row), expected * 10);
+            }
+            expected += 1;
+        }
+    }
+}
+
+/// Verifies production [`VortexTopKScanExec`] drains 10,000 winners through
+/// [`TOP_K_DRAIN_BATCH_ROWS`] (`[8192, 1808]`) on both direct-emit and Phase-2
+/// late-materialization paths while preserving ordering, `OFFSET`, `LIMIT`, and
+/// retained-output `MemoryReservation` accounting.
+#[tokio::test]
+async fn top_k_scan_drains_10k_winners_in_8192_row_batches() {
+    let total_rows = 10_020_i64;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("payload", DataType::Int64, false),
+    ]));
+    let even_k: Vec<i64> = (0..total_rows).rev().filter(|k| k % 2 == 0).collect();
+    let odd_k: Vec<i64> = (0..total_rows).rev().filter(|k| k % 2 != 0).collect();
+    let make_batch = |ks: Vec<i64>| {
+        let ps: Vec<i64> = ks.iter().map(|&k| k * 10).collect();
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ks)),
+                Arc::new(Int64Array::from(ps)),
+            ],
+        )
+        .expect("batch")
+    };
+    let (ctx, fsc, vs, scan_schema) =
+        setup_vortex_scan_fixture(&[make_batch(even_k), make_batch(odd_k)], None).await;
+    let sort_exprs = LexOrdering::new(vec![PhysicalSortExpr::new(
+        Arc::new(Column::new("k", 0)),
+        SortOptions {
+            descending: false,
+            nulls_first: false,
+        },
+    )])
+    .expect("lex ordering");
+
+    // 1. Direct-emit path (projected_cols == sort_cols), 10,000 winners -> [8192, 1808].
+    let direct_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let direct_exec = Arc::new(
+        VortexTopKScanExec::try_new(
+            sort_exprs.clone(),
+            0,
+            10_000,
+            fsc.clone(),
+            vs.clone(),
+            Arc::clone(&scan_schema),
+            Some((direct_schema, vec![0])),
+        )
+        .expect("direct-emit 10k top-k"),
+    );
+    assert!(direct_exec.skips_phase2());
+    assert_top_k_batch_stream_drains(direct_exec, &ctx, &[8_192, 1_808], 0, false).await;
+
+    // 2. Phase-2 gather path, 10,000 winners -> [8192, 1808].
+    let gather_exec = Arc::new(
+        VortexTopKScanExec::try_new(
+            sort_exprs.clone(),
+            0,
+            10_000,
+            fsc.clone(),
+            vs.clone(),
+            Arc::clone(&scan_schema),
+            None,
+        )
+        .expect("phase-2 10k top-k"),
+    );
+    assert!(!gather_exec.skips_phase2());
+    assert_top_k_batch_stream_drains(gather_exec, &ctx, &[8_192, 1_808], 0, true).await;
+
+    // 3. Phase-2 gather path with OFFSET 5, LIMIT 9995 -> [8192, 1803] starting at k=5.
+    let offset_exec = Arc::new(
+        VortexTopKScanExec::try_new(sort_exprs, 5, 9_995, fsc, vs, scan_schema, None)
+            .expect("phase-2 offset 10k top-k"),
+    );
+    assert!(!offset_exec.skips_phase2());
+    assert_top_k_batch_stream_drains(offset_exec, &ctx, &[8_192, 1_803], 5, true).await;
+}
+
 include!("tests/dictionary.rs");
 
 include!("tests/lifecycle.rs");

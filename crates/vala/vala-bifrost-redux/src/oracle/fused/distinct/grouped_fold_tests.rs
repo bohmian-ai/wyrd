@@ -124,7 +124,7 @@ fn grouped_distinct_single_hash_sparse_batch_fold_budget() {
             cancel: None,
             top_k: None,
             partition_plan: PartitionPlan::with_bits(5),
-            owner_share: bounded_test_share(&pool, 5200 * 1024),
+            owner_share: bounded_test_share(&pool, 4096 * 1024),
             phase_grant: None,
         };
         let workers_probe = AtomicUsize::new(0);
@@ -276,7 +276,7 @@ fn grouped_distinct_single_hash_sparse_batch_fold_budget() {
             cancel: None,
             top_k: None,
             partition_plan: PartitionPlan::with_bits(5),
-            owner_share: bounded_test_share(&pool, 5200 * 1024),
+            owner_share: bounded_test_share(&pool, 4096 * 1024),
             phase_grant: None,
         };
         let workers_probe = AtomicUsize::new(0);
@@ -468,7 +468,10 @@ fn grouped_distinct_single_hash_sparse_batch_fold_budget() {
         let mut pairs: Vec<DictDistinctPair<i64>> = Vec::with_capacity(50_000);
         let mut expected: HashMap<Option<String>, HashSet<i64>> = HashMap::new();
         for (gi, &code) in dict_codes.iter().enumerate() {
-            let gh = dict_reg.hash_ref(code, &hasher);
+            let mut hash_scratch = DictComparisonScratch::new();
+            let gh = dict_reg
+                .try_hash_ref(code, &hasher, &mut hash_scratch)
+                .expect("hash");
             let label = if code.is_null() {
                 None
             } else {
@@ -548,7 +551,10 @@ fn grouped_distinct_single_hash_sparse_batch_fold_budget() {
             .sync_exact(rider_dict_table.allocated_bytes())
             .expect("init rider dict table");
         for &code in &dict_codes {
-            let gh = dict_reg.hash_ref(code, &hasher);
+            let mut hash_scratch = DictComparisonScratch::new();
+            let gh = dict_reg
+                .try_hash_ref(code, &hasher, &mut hash_scratch)
+                .expect("hash");
             let _ = rider_dict_table
                 .try_probe_or_insert(
                     code,
@@ -636,7 +642,10 @@ fn grouped_distinct_single_hash_sparse_batch_fold_budget() {
         let mut partial_pairs: Vec<DictDistinctPair<i32>> = Vec::with_capacity(40_000);
         let mut exp_partial: HashMap<Option<String>, HashSet<i32>> = HashMap::new();
         for (gi, &code) in dict_codes.iter().enumerate() {
-            let gh = dict_reg.hash_ref(code, &hasher);
+            let mut hash_scratch = DictComparisonScratch::new();
+            let gh = dict_reg
+                .try_hash_ref(code, &hasher, &mut hash_scratch)
+                .expect("hash");
             let label = if code.is_null() {
                 None
             } else {

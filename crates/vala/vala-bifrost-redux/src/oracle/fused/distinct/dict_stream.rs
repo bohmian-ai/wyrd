@@ -1,10 +1,9 @@
 use super::{
     ArenaStr, ByteArena, DISTINCT_SWWC_BURST, DataFusionError, DataFusionResult, DataType,
-    DictCodeRef, DictRegistry, DistinctValKind, DistinctValue, IngestBudget, IngestReservationPool,
-    InlineOrHeap, LOCAL_DEDUP_BYPASS_MISS_STREAK, LOCAL_DEDUP_DIRECT_SLOTS,
+    DictCodeRef, DictComparisonScratch, DictRegistry, DistinctValKind, DistinctValue, IngestBudget,
+    IngestReservationPool, InlineOrHeap, LOCAL_DEDUP_BYPASS_MISS_STREAK, LOCAL_DEDUP_DIRECT_SLOTS,
     LOCAL_DEDUP_REPROBE_INTERVAL, LOCAL_DEDUP_REPROBE_WINDOW, PartitionPlan, SWWC_STACK_PARTITIONS,
-    TrackedReservation, admit_blocks, append_blocks, block_list_bytes, combine_pair_hash,
-    write_block,
+    TrackedReservation, append_blocks, block_list_bytes, combine_pair_hash,
 };
 
 /// Returns `true` when a group column of Arrow type `dt` is string or binary
@@ -84,6 +83,8 @@ struct DictLocalDedupFront<V: DistinctValue> {
     miss_streak: u32,
     /// Remaining pairs to skip probing while in adaptive bypass mode.
     bypass_remaining: u32,
+    /// Reusable left/right front-coded comparison scratch owned by this stream.
+    cmp_scratch: DictComparisonScratch,
     /// Duplicates absorbed before SWWC scatter.
     #[cfg(test)]
     hits: usize,
@@ -107,6 +108,7 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
             slots: Vec::new(),
             miss_streak: 0,
             bypass_remaining: 0,
+            cmp_scratch: DictComparisonScratch::new(),
             #[cfg(test)]
             hits: 0,
             #[cfg(test)]
@@ -189,8 +191,8 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
 
         let slot = &mut self.slots[slot_idx];
         if slot.hash == nz_hash
-            && dicts.eq_ref(slot.key, pair.key)
             && slot.val.eq_val(pair.val, arena)
+            && dicts.try_eq_ref(slot.key, pair.key, &mut self.cmp_scratch)?
         {
             self.miss_streak = 0;
             #[cfg(test)]
@@ -237,25 +239,6 @@ impl<V: DistinctValue> DictLocalDedupFront<V> {
     }
 }
 
-/// Contiguous backing for adjacent blocks in one dictionary partition.
-/// Only the current block is writable. Full blocks stay in place for merge.
-pub(super) struct DictScatterSlab<V: DistinctValue> {
-    /// Pairs in block order, including the partially filled tail.
-    pub(super) pairs: Vec<DictDistinctPair<V>>,
-    /// Exclusive record limit of the current block.
-    pub(super) block_end: usize,
-}
-
-impl<V: DistinctValue> Default for DictScatterSlab<V> {
-    /// Empty slabs acquire their first block on demand.
-    fn default() -> Self {
-        Self {
-            pairs: Vec::new(),
-            block_end: 0,
-        }
-    }
-}
-
 /// Variable-width values surviving the ingest dedup front.
 #[derive(Default, Clone, Copy)]
 pub(super) struct PayloadStats {
@@ -291,7 +274,7 @@ pub(super) struct DictDistinctWorkerStream<V: DistinctValue> {
     /// Completed slabs per radix partition.
     completed_parts: Vec<Vec<Vec<DictDistinctPair<V>>>>,
     /// Active slab per radix partition.
-    pub(super) active_parts: Vec<DictScatterSlab<V>>,
+    pub(super) active_parts: Vec<Vec<DictDistinctPair<V>>>,
     /// Running total of heap bytes in `completed_parts`.
     completed_bytes: usize,
     /// Total pairs scattered into partition blocks.
@@ -347,7 +330,7 @@ impl<V: DistinctValue> DictDistinctWorkerStream<V> {
     /// Returns `true` when this stream contains zero pairs across all partitions.
     #[must_use]
     fn is_empty(&self) -> bool {
-        self.completed_bytes == 0 && self.active_parts.iter().all(|slab| slab.pairs.is_empty())
+        self.completed_bytes == 0 && self.active_parts.iter().all(Vec::is_empty)
     }
 
     /// Appends a burst of [`DictDistinctPair<V>`] entries to partition
@@ -363,48 +346,14 @@ impl<V: DistinctValue> DictDistinctWorkerStream<V> {
         pairs: &[DictDistinctPair<V>],
         budget: &mut IngestBudget<'_>,
     ) -> DataFusionResult<()> {
-        let slab = &mut self.active_parts[part_idx];
-        let width = size_of::<DictDistinctPair<V>>();
-        let mut remaining = pairs;
-        while !remaining.is_empty() {
-            if slab.pairs.len() == slab.block_end {
-                let records = self.plan.block_records(width);
-                if slab.block_end == slab.pairs.capacity() {
-                    let bytes = records * width;
-                    self.completed_bytes += admit_blocks(
-                        &mut self.completed_parts[part_idx],
-                        1 + usize::from(!slab.pairs.is_empty()),
-                        bytes,
-                        Some(budget),
-                    )?;
-                    // Keep sparse chains cheap. For a continuing chain, use
-                    // only headroom already admitted by the ingest reservation.
-                    let extra = if slab.pairs.is_empty() {
-                        0
-                    } else {
-                        (budget
-                            .reservation
-                            .reserved()
-                            .saturating_sub(budget.accounted)
-                            / bytes)
-                            .min(7)
-                    };
-                    budget.pre_admit(extra * bytes)?;
-                    let fresh = Vec::with_capacity(records * (1 + extra));
-                    let prev = std::mem::replace(&mut slab.pairs, fresh);
-                    if !prev.is_empty() {
-                        self.completed_bytes += prev.capacity() * width;
-                        self.completed_parts[part_idx].push(prev);
-                    }
-                    slab.block_end = 0;
-                }
-                slab.block_end += records;
-            }
-            let take = remaining.len().min(slab.block_end - slab.pairs.len());
-            let (head, tail) = remaining.split_at(take);
-            write_block(&mut slab.pairs, head);
-            remaining = tail;
-        }
+        let records = self.plan.block_records(size_of::<DictDistinctPair<V>>());
+        self.completed_bytes += super::append_scatter_burst(
+            &mut self.active_parts[part_idx],
+            &mut self.completed_parts[part_idx],
+            records,
+            pairs,
+            Some(budget),
+        )?;
         #[cfg(test)]
         {
             self.scattered_pairs = self.scattered_pairs.saturating_add(pairs.len());
@@ -420,8 +369,7 @@ impl<V: DistinctValue> DictDistinctWorkerStream<V> {
             .active_parts
             .iter()
             .map(|b| {
-                b.pairs
-                    .capacity()
+                b.capacity()
                     .saturating_mul(size_of::<DictDistinctPair<V>>())
             })
             .sum();
@@ -439,8 +387,8 @@ impl<V: DistinctValue> DictDistinctWorkerStream<V> {
     /// Finalizes all partitions and returns their block lists for merge handoff.
     pub(super) fn finish(mut self) -> Vec<Vec<Vec<DictDistinctPair<V>>>> {
         for (p, active) in self.active_parts.into_iter().enumerate() {
-            if !active.pairs.is_empty() {
-                self.completed_parts[p].push(active.pairs);
+            if !active.is_empty() {
+                self.completed_parts[p].push(active);
             }
         }
         self.completed_parts
@@ -503,8 +451,8 @@ impl<V: DistinctValue> DictDistinctSwwcStage<V> {
         let (gk, gh) = group;
         let (val, vh) = value;
         if let Some((lk, lv)) = self.staged_last
-            && dicts.eq_ref(lk, gk)
             && lv.eq_val(val, arena)
+            && dicts.try_eq_ref(lk, gk, &mut stream.dedup_front.cmp_scratch)?
         {
             return Ok(());
         }
@@ -535,11 +483,8 @@ impl<V: DistinctValue> DictDistinctSwwcStage<V> {
         let pair = DictDistinctPair::new(gk, val, ph);
         let part_idx = self.plan.partition_for_hash(gh);
         let cur = usize::from(self.lens[part_idx]);
-        let pending_block_bytes = if stream.active_parts[part_idx]
-            .pairs
-            .len()
-            .saturating_add(cur + 1)
-            > stream.active_parts[part_idx].pairs.capacity()
+        let pending_block_bytes = if stream.active_parts[part_idx].len().saturating_add(cur + 1)
+            > stream.active_parts[part_idx].capacity()
         {
             self.plan
                 .block_records(size_of::<DictDistinctPair<V>>())

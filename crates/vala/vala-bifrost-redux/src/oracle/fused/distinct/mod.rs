@@ -18,7 +18,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -96,7 +96,7 @@ pub(super) fn bounded_test_share(pool: &Arc<dyn MemoryPool>, bytes: usize) -> Ow
 const DISTINCT_SWWC_BURST: usize = 4;
 
 /// Each exhausted route exposes one independent leaf per child prefix.
-const OWNER_CHILDREN: usize = 1 << SUB_SPLIT_STEP_BITS;
+pub const OWNER_CHILDREN: usize = 1 << SUB_SPLIT_STEP_BITS;
 
 /// Acquires a [`MergePhaseGrant`] for a distinct merge phase, capping working
 /// set admission to at most half of currently available finite pool headroom
@@ -500,14 +500,14 @@ mod dict_stream;
 mod global_dict;
 mod group_counts;
 mod grouped_ingest;
-mod grouped_stream;
+pub mod grouped_stream;
 mod key_ingest;
 mod merge_fold;
 mod merge_workers;
 mod output;
-mod owner_fold;
+pub mod owner_fold;
 mod partition;
-mod registry;
+pub mod registry;
 mod specification;
 mod tile;
 mod worker;
@@ -529,12 +529,14 @@ use dict_fold::{
     vec_realloc_peak_bytes_for,
 };
 use dict_grouped::{
-    DictBoundedTopKHeap, DictGroupCodeCache, DictMergedGroup, DictRiderChunk, DictTileRef,
-    DictWorkerGroupTable, MergedGroupView, dict_merged_groups_bytes,
+    BorrowedCompositePart, CompositeInternState, DictBoundedTopKHeap, DictGroupCodeCache,
+    DictMergedGroup, DictRiderChunk, DictTileRef, DictWorkerGroupTable, MergedGroupView,
+    dict_merged_groups_bytes,
 };
 use dict_ingest::{
-    extract_tile_dict_ref_keys, extract_tile_dict_ref_keys_with_slots,
-    ingest_dict_grouped_single_prim_distinct, ingest_dict_grouped_tile_for_keys,
+    CompositeExtractState, extract_composite_group_keys, extract_tile_dict_ref_keys,
+    extract_tile_dict_ref_keys_with_slots, ingest_dict_grouped_single_prim_distinct,
+    ingest_dict_grouped_tile_for_keys,
 };
 #[cfg(test)]
 use dict_merge::{
@@ -545,17 +547,16 @@ use dict_merge::{GroupedMergeResources, GroupedMergeSpec, run_dict_grouped_merge
 use dict_stream::DictDistinctWorkerStream;
 pub(crate) use dict_stream::{DictDistinctPair, DictDistinctPartitionChunks};
 use dict_stream::{
-    DictDistinctSwwcStage, DictScatterSlab, PayloadStats, TypedDictDistinctStream,
-    is_str_group_type,
+    DictDistinctSwwcStage, PayloadStats, TypedDictDistinctStream, is_str_group_type,
 };
-#[cfg(test)]
-use global_dict::BLOCK_WRITES;
 use global_dict::{
     ARC_OWNER_RUN_VEC_INNER_BYTES, GlobalDictEntry, GlobalDictStream, GlobalDictSwwcStage,
-    OwnerRunRef, admit_blocks, append_blocks, append_scatter_burst, block_list_bytes,
+    OwnerRunRef, append_blocks, append_scatter_burst, block_list_bytes,
     count_owner_run_entries_for_partition, dedup_global_dict_with_owner_runs,
-    dedup_global_mixed_bytes, hashset_owner_run_key_bytes, release_blocks, write_block,
+    dedup_global_mixed_bytes, hashset_owner_run_key_bytes, release_blocks,
 };
+#[cfg(test)]
+use global_dict::{BLOCK_WRITES, reset_thread_scatter_metrics, snapshot_thread_scatter_metrics};
 #[cfg(test)]
 use global_dict::{GlobalDictDedupScratch, visit_owner_run_entries_for_partition};
 #[cfg(test)]
@@ -603,15 +604,15 @@ use merge_fold::{
     DistinctPairBuckets, dedup_partition_counts, dedup_partition_values,
     fold_filtered_pairs_into_merge_table, fold_partition_into_merge_table,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) use merge_workers::GroupedMergeDiagnostics;
-pub(crate) use merge_workers::merge_workers_parallel;
 #[cfg(test)]
 use merge_workers::{
-    GlobalDistinctWorkItem, GlobalMergeWorkerOut, GroupedPartitionWork,
-    merge_workers_parallel_impl, merge_workers_to_retained, run_grouped_merge,
+    GlobalDistinctWorkItem, GlobalMergeWorkerOut, GroupedPartitionWork, merge_workers_to_retained,
+    run_grouped_merge,
 };
 use merge_workers::{MergeQueue, run_bounded_merge_workers_sync};
+pub(crate) use merge_workers::{merge_workers_parallel, merge_workers_parallel_impl};
 use output::{emit_dict_merged_batch, emit_merged_batch};
 #[cfg(test)]
 use output::{estimate_dict_merged_batch_bytes, estimate_merged_batch_bytes};
@@ -623,7 +624,8 @@ use owner_fold::{
 pub(super) use partition::GroupFoldScratch;
 pub(crate) use partition::{DedupContext, DistinctPartitionChunks, MixedColumn};
 use partition::{DictFoldScratch, PairScratch, PairSource};
-use registry::RetainedDict;
+pub(crate) use registry::DictComparisonScratch;
+use registry::{CompositeIdentity, CompositePart, RetainedDict, composite_group_hash};
 pub(crate) use registry::{
     DictCodeRef, DictRegistry, DistinctScalar, DistinctValKind, DistinctValue,
 };
@@ -635,6 +637,8 @@ use tile::{ContiguousIntSlice, ContiguousU64Slice, tile_validity_is_valid};
 pub(crate) use tile::{OwnedGroupKey, PartialDistinctGroup, PartialDistinctState};
 use worker::{DistinctStreamSet, WorkerGroupTable, WorkerRiderCol};
 
+#[cfg(test)]
+mod composite_distinct_tests;
 #[cfg(test)]
 mod grouped_fold_tests;
 #[cfg(test)]

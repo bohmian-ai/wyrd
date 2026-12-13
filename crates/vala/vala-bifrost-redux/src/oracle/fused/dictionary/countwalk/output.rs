@@ -62,6 +62,8 @@ impl DictGroupAccumulator {
         let mut heap: Vec<TopKHeapEntry<'_>> = heap_buf;
         let mut threshold_count: u64 = 0;
 
+        let mut left_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
+        let mut right_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
         for (part_idx, part) in parts.iter().enumerate() {
             let count_lane = match part.agg_slots.get(spec.count_agg_idx) {
                 Some(AggLaneSlot::Count(lane_idx)) => &part.count_lanes[*lane_idx],
@@ -107,16 +109,21 @@ impl DictGroupAccumulator {
                     key_nulls_first,
                 };
                 if heap.len() < limit {
-                    try_top_k_heap_push(&mut heap, cand)?;
+                    try_top_k_heap_push(&mut heap, cand, &mut left_scratch, &mut right_scratch)?;
                     if heap.len() == limit
                         && let Some(worst) = heap.first()
                     {
                         threshold_count = worst.count;
                     }
                 } else if let Some(worst) = heap.first()
-                    && cand.try_is_better_than(worst)?
+                    && cand.try_is_better_than(worst, &mut left_scratch, &mut right_scratch)?
                 {
-                    try_top_k_heap_replace_root(&mut heap, cand)?;
+                    try_top_k_heap_replace_root(
+                        &mut heap,
+                        cand,
+                        &mut left_scratch,
+                        &mut right_scratch,
+                    )?;
                     if let Some(new_worst) = heap.first() {
                         threshold_count = new_worst.count;
                     }
@@ -128,7 +135,7 @@ impl DictGroupAccumulator {
         // best-first order while propagating any lazy key-decode error.
         for end in (1..heap.len()).rev() {
             heap.swap(0, end);
-            try_top_k_heap_sift_down(&mut heap[..end], 0)?;
+            try_top_k_heap_sift_down(&mut heap[..end], 0, &mut left_scratch, &mut right_scratch)?;
         }
         let out: Vec<(usize, usize)> = heap
             .into_iter()
@@ -171,6 +178,7 @@ impl DictGroupAccumulator {
         );
         let key_bytes = if is_var_bytes_key {
             let mut payload = 0_usize;
+            let mut fp_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
             for (p_idx, g_idx) in rows.clone() {
                 let part = &parts[p_idx];
                 let row_len = if let Some(ref dfp) = part.derived_fp_keys {
@@ -181,13 +189,15 @@ impl DictGroupAccumulator {
                             slot,
                             code: rep_code,
                         } => match part.registry.get(slot) {
-                            DictValuesSlice::FrontCodedFingerprints(fp_entry) => fp_entry
-                                .with_resolved_entry_bytes(rep_code, |opt| {
+                            DictValuesSlice::FrontCodedFingerprints(fp_entry) => {
+                                let scratch =
+                                    fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
+                                fp_entry.with_resolved_entry_bytes(rep_code, scratch, |opt| {
                                     opt.map_or(0, |b| {
                                         extract_prefix_delim_bytes(b, dfp.pattern, true).0.len()
                                     })
-                                })
-                                .map_err(|err| DataFusionError::External(Box::new(err)))?,
+                                })?
+                            }
                             other => other.get_opt_bytes(rep_code)?.map_or(0, |b| {
                                 extract_prefix_delim_bytes(b, dfp.pattern, true).0.len()
                             }),
@@ -679,49 +689,40 @@ impl DictGroupAccumulator {
         };
 
         let num_rows = rows.len();
-        let resolve_derived = |p_idx: usize, g_idx: usize| -> DataFusionResult<Option<Vec<u8>>> {
-            let part = &parts[p_idx];
-            let Some(ref dfp) = part.derived_fp_keys else {
-                return Err(DataFusionError::Internal(
-                    "mixed derived_fp_keys and generic keys in emit_derived_fp_key_column"
-                        .to_owned(),
-                ));
-            };
-            let (dict_slot, rep_code) = match dfp.reps[g_idx] {
-                DerivedFpRep::Null => return Ok(None),
-                DerivedFpRep::Owned { offset, len } => {
-                    return Ok(Some(dfp.owned_slice(offset, len).to_vec()));
-                }
-                DerivedFpRep::DictCode { slot, code } => (slot, code),
-            };
-            let slice = part.registry.get(dict_slot);
-            if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = slice {
-                fp_entry
-                    .with_resolved_entry_bytes(rep_code, |opt| {
+        let mut fp_scratch: Option<crate::oracle::vortex_scan::FrontCodedResolveScratch> = None;
+        let mut resolve_derived =
+            |p_idx: usize, g_idx: usize| -> DataFusionResult<Option<Vec<u8>>> {
+                let part = &parts[p_idx];
+                let Some(ref dfp) = part.derived_fp_keys else {
+                    return Err(DataFusionError::Internal(
+                        "mixed derived_fp_keys and generic keys in emit_derived_fp_key_column"
+                            .to_owned(),
+                    ));
+                };
+                let (dict_slot, rep_code) = match dfp.reps[g_idx] {
+                    DerivedFpRep::Null => return Ok(None),
+                    DerivedFpRep::Owned { offset, len } => {
+                        return Ok(Some(dfp.owned_slice(offset, len).to_vec()));
+                    }
+                    DerivedFpRep::DictCode { slot, code } => (slot, code),
+                };
+                let slice = part.registry.get(dict_slot);
+                if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = slice {
+                    let scratch = fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
+                    fp_entry.with_resolved_entry_bytes(rep_code, scratch, |opt| {
                         opt.map(|bytes| {
                             let (derived, _) = extract_prefix_delim_bytes(bytes, dfp.pattern, true);
                             derived.to_vec()
                         })
                     })
-                    .map_err(|err| {
-                        let msg = err.to_string();
-                        if msg.contains("ResourcesExhausted")
-                            || msg.contains("memory pool exhausted")
-                            || msg.contains("Failed to allocate additional")
-                        {
-                            DataFusionError::ResourcesExhausted(msg)
-                        } else {
-                            DataFusionError::External(Box::new(err))
-                        }
-                    })
-            } else {
-                let Some(orig) = slice.get_opt_bytes(rep_code)? else {
-                    return Ok(None);
-                };
-                let (derived, _) = extract_prefix_delim_bytes(orig, dfp.pattern, true);
-                Ok(Some(derived.to_vec()))
-            }
-        };
+                } else {
+                    let Some(orig) = slice.get_opt_bytes(rep_code)? else {
+                        return Ok(None);
+                    };
+                    let (derived, _) = extract_prefix_delim_bytes(orig, dfp.pattern, true);
+                    Ok(Some(derived.to_vec()))
+                }
+            };
 
         match key_output_type {
             DataType::Utf8 => {
@@ -980,6 +981,7 @@ impl TopKKeyRef<'_> {
     /// reading dictionary entry bytes fails.
     fn with_derived_bytes<R>(
         &self,
+        fp_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
         f: impl FnOnce(Option<&[u8]>) -> DataFusionResult<R>,
     ) -> DataFusionResult<R> {
         let Self::DerivedFp {
@@ -1001,13 +1003,11 @@ impl TopKKeyRef<'_> {
         };
         let slice = registry.get(dict_slot);
         if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = slice {
-            fp_entry
-                .with_resolved_entry_bytes(rep_code, |opt| {
-                    let derived =
-                        opt.map(|bytes| extract_prefix_delim_bytes(bytes, *pattern, true).0);
-                    f(derived)
-                })
-                .map_err(|err| DataFusionError::External(Box::new(err)))?
+            let scratch = fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
+            fp_entry.with_resolved_entry_bytes(rep_code, scratch, |opt| {
+                let derived = opt.map(|bytes| extract_prefix_delim_bytes(bytes, *pattern, true).0);
+                f(derived)
+            })?
         } else {
             let opt = slice.get_opt_bytes(rep_code)?;
             let derived = opt.map(|orig| extract_prefix_delim_bytes(orig, *pattern, true).0);
@@ -1028,6 +1028,8 @@ impl TopKKeyRef<'_> {
         other: &Self,
         key_descending: bool,
         key_nulls_first: bool,
+        left_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        right_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
     ) -> DataFusionResult<Ordering> {
         if let (
             Self::Standard {
@@ -1050,8 +1052,8 @@ impl TopKKeyRef<'_> {
                 key_nulls_first,
             ))
         } else {
-            self.with_derived_bytes(|a| {
-                other.with_derived_bytes(|b| {
+            self.with_derived_bytes(left_scratch, |a| {
+                other.with_derived_bytes(right_scratch, |b| {
                     Ok(match (a, b) {
                         (None, None) => Ordering::Equal,
                         (None, Some(_)) => {
@@ -1109,13 +1111,23 @@ impl TopKHeapEntry<'_> {
     /// Returns a [`DataFusionError`] if resolving a derived tie-break key
     /// fails.
     #[inline]
-    fn try_cmp_best_first(&self, other: &Self) -> DataFusionResult<Ordering> {
+    fn try_cmp_best_first(
+        &self,
+        other: &Self,
+        left_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        right_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<Ordering> {
         let count_ord = other.count.cmp(&self.count);
         if count_ord != Ordering::Equal {
             return Ok(count_ord);
         }
-        self.key_ref
-            .try_cmp_with_order(&other.key_ref, self.key_descending, self.key_nulls_first)
+        self.key_ref.try_cmp_with_order(
+            &other.key_ref,
+            self.key_descending,
+            self.key_nulls_first,
+            left_scratch,
+            right_scratch,
+        )
     }
 
     /// Returns `true` if `self` ranks strictly better than `other` in
@@ -1126,8 +1138,13 @@ impl TopKHeapEntry<'_> {
     /// Returns a [`DataFusionError`] if resolving a derived tie-break key
     /// fails.
     #[inline]
-    fn try_is_better_than(&self, other: &Self) -> DataFusionResult<bool> {
-        Ok(self.try_cmp_best_first(other)? == Ordering::Less)
+    fn try_is_better_than(
+        &self,
+        other: &Self,
+        left_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+        right_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    ) -> DataFusionResult<bool> {
+        Ok(self.try_cmp_best_first(other, left_scratch, right_scratch)? == Ordering::Less)
     }
 }
 
@@ -1141,12 +1158,16 @@ impl TopKHeapEntry<'_> {
 fn try_top_k_heap_push<'a>(
     heap: &mut Vec<TopKHeapEntry<'a>>,
     entry: TopKHeapEntry<'a>,
+    left_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    right_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
 ) -> DataFusionResult<()> {
     let mut idx = heap.len();
     heap.push(entry);
     while idx > 0 {
         let parent = (idx - 1) / 2;
-        if heap[idx].try_cmp_best_first(&heap[parent])? == Ordering::Greater {
+        if heap[idx].try_cmp_best_first(&heap[parent], left_scratch, right_scratch)?
+            == Ordering::Greater
+        {
             heap.swap(idx, parent);
             idx = parent;
         } else {
@@ -1166,6 +1187,8 @@ fn try_top_k_heap_push<'a>(
 fn try_top_k_heap_sift_down(
     heap: &mut [TopKHeapEntry<'_>],
     mut idx: usize,
+    left_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    right_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
 ) -> DataFusionResult<()> {
     let len = heap.len();
     loop {
@@ -1175,10 +1198,15 @@ fn try_top_k_heap_sift_down(
         }
         let right = left + 1;
         let mut worst = left;
-        if right < len && heap[right].try_cmp_best_first(&heap[left])? == Ordering::Greater {
+        if right < len
+            && heap[right].try_cmp_best_first(&heap[left], left_scratch, right_scratch)?
+                == Ordering::Greater
+        {
             worst = right;
         }
-        if heap[worst].try_cmp_best_first(&heap[idx])? == Ordering::Greater {
+        if heap[worst].try_cmp_best_first(&heap[idx], left_scratch, right_scratch)?
+            == Ordering::Greater
+        {
             heap.swap(idx, worst);
             idx = worst;
         } else {
@@ -1197,9 +1225,11 @@ fn try_top_k_heap_sift_down(
 fn try_top_k_heap_replace_root<'a>(
     heap: &mut [TopKHeapEntry<'a>],
     entry: TopKHeapEntry<'a>,
+    left_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    right_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
 ) -> DataFusionResult<()> {
     heap[0] = entry;
-    try_top_k_heap_sift_down(heap, 0)
+    try_top_k_heap_sift_down(heap, 0, left_scratch, right_scratch)
 }
 
 /// Emits one deferred `MIN`/`MAX` output column from an iterator of

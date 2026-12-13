@@ -1860,3 +1860,353 @@ fn derived_fp_keys_mixed_dict_and_fallback_arrow_preserves_counts_and_avg_length
     assert_eq!(n_cnt, 1);
     assert!(n_avg.is_none());
 }
+
+/// Front-coded grouping, memo-hit lookups, output sizing/decoding, and pool
+fn encode_front_coded_test_strings(entries: &[String]) -> vortex::array::ArrayRef {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinArray;
+
+    let mut fc_encoded: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
+    let mut prev_plain: &[u8] = &[];
+    for (idx, s) in entries.iter().enumerate() {
+        let bytes = s.as_bytes();
+        if idx % 32 == 0 {
+            fc_encoded.push(bytes.to_vec());
+        } else {
+            let shared = prev_plain
+                .iter()
+                .zip(bytes.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(127);
+            let mut enc = Vec::with_capacity(1 + bytes.len() - shared);
+            enc.push(u8::try_from(shared).expect("shared fits u7"));
+            enc.extend_from_slice(&bytes[shared..]);
+            fc_encoded.push(enc);
+        }
+        prev_plain = bytes;
+    }
+    VarBinArray::from_iter(
+        fc_encoded.iter().map(|v| Some(v.as_slice())),
+        vortex::array::dtype::DType::Utf8(vortex::array::dtype::Nullability::NonNullable),
+    )
+    .into_array()
+}
+
+fn assert_uncached_miss_scratch_reuse(
+    fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    flush_ctx: &crate::oracle::fused::dictionary::DictFlushCtx<'_>,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    n: usize,
+) {
+    use crate::oracle::fused::memory::FusedReservation;
+    use crate::oracle::vortex_scan::{
+        reset_front_coded_resolve_metrics, snapshot_front_coded_resolve_metrics,
+    };
+    use arrow::array::{Array as _, Int64Array, StringArray};
+    use std::collections::HashMap;
+
+    let aggs = vec![DictGroupAggKind::CountStar];
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, true),
+        Field::new("c", DataType::Int64, false),
+    ]));
+    let mut counter = SliceCodeCounter::default();
+    counter.prepare_for_dict(n);
+    let tile_codes: Vec<u32> = (0..u32::try_from(n).expect("fits")).collect();
+    counter
+        .consume_tile(PrimitiveTile {
+            values: &tile_codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("consume tile");
+
+    let mut acc = DictGroupAccumulator::new(&aggs);
+    let mut res = FusedReservation::new("uncached_front_coded_flush", pool);
+    reset_front_coded_resolve_metrics();
+    acc.consume_live_codes_with_reservation(
+        DictValuesSlice::FrontCodedFingerprints(Arc::clone(fp_entry)),
+        &counter,
+        flush_ctx,
+        Some((&mut res, 0)),
+    )
+    .expect("uncached front-coded flush");
+    let miss_metrics = snapshot_front_coded_resolve_metrics();
+    assert_eq!(miss_metrics.valid_misses, n);
+    assert_eq!(miss_metrics.memo_hits, 0);
+    assert_eq!(miss_metrics.scratch_constructions, 1);
+    assert_eq!(miss_metrics.consumer_registrations, 1);
+    assert!(miss_metrics.scratch_growths <= 1);
+    assert_eq!(miss_metrics.warm_resolution_alloc_calls, 0);
+    assert_eq!(miss_metrics.warm_resolution_realloc_calls, 0);
+    assert_eq!(miss_metrics.warm_resolution_allocated_bytes, 0);
+    assert_eq!(acc.keys().arena().slab_bytes(), 0);
+
+    let batch = acc
+        .emit_batch(
+            &out_schema,
+            &DataType::Utf8,
+            AggregateOutputMode::Single,
+            None,
+            None,
+        )
+        .expect("emit batch");
+    let keys_col = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("utf8 key column");
+    let counts_col = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("i64 count column");
+    assert_eq!(batch.num_rows(), n);
+    let mut host_counts = HashMap::with_capacity(n);
+    for row in 0..batch.num_rows() {
+        assert!(!keys_col.is_null(row));
+        host_counts.insert(keys_col.value(row).to_owned(), counts_col.value(row));
+    }
+    assert_eq!(host_counts.len(), n);
+    for i in 0..n {
+        let host = format!("h{i:04}.example");
+        assert_eq!(host_counts.get(&host).copied(), Some(1), "missing {host}");
+    }
+}
+
+fn assert_memo_hit_scratch_reuse(
+    raw_entries: &[String],
+    fp_table: &[[u64; 2]],
+    flush_ctx: &crate::oracle::fused::dictionary::DictFlushCtx<'_>,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) {
+    use crate::oracle::fused::memory::FusedReservation;
+    use crate::oracle::vortex_scan::{
+        CachedFrontCodedFingerprintsEntry, reset_front_coded_resolve_metrics,
+        snapshot_front_coded_resolve_metrics,
+    };
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::encodings::pco::Pco;
+    use vortex_onpair::{OnPair, OnPairArrayExt as _, OnPairArraySlotsExt as _};
+
+    const MEMO_N: usize = 1_024;
+    let fc_1024 = encode_front_coded_test_strings(&raw_entries[..MEMO_N]);
+    let mut build_ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let onpair_raw =
+        vortex_onpair::onpair_compress(&fc_1024, vortex_onpair::DEFAULT_CONFIG, &mut build_ctx)
+            .expect("onpair compress");
+    let op = onpair_raw.as_opt::<OnPair>().expect("onpair array");
+    let codes_prim = op
+        .codes()
+        .clone()
+        .execute::<PrimitiveArray>(&mut build_ctx)
+        .expect("codes");
+    let offsets_prim = op
+        .codes_offsets()
+        .clone()
+        .execute::<PrimitiveArray>(&mut build_ctx)
+        .expect("offsets");
+    let lengths_prim = op
+        .uncompressed_lengths()
+        .clone()
+        .execute::<PrimitiveArray>(&mut build_ctx)
+        .expect("lengths");
+    let compressed_arr = OnPair::try_new(
+        op.dtype().clone(),
+        op.dict_bytes_handle().clone(),
+        op.dict_offsets().clone(),
+        Pco::from_primitive(codes_prim.as_view(), 3, 256, &mut build_ctx)
+            .expect("pco codes")
+            .into_array(),
+        Pco::from_primitive(offsets_prim.as_view(), 3, 256, &mut build_ctx)
+            .expect("pco offsets")
+            .into_array(),
+        Pco::from_primitive(lengths_prim.as_view(), 3, 256, &mut build_ctx)
+            .expect("pco lengths")
+            .into_array(),
+        op.array_validity().clone(),
+    )
+    .expect("onpair pco")
+    .into_array();
+
+    let compressed_entry = Arc::new(
+        CachedFrontCodedFingerprintsEntry::new_for_test(
+            crate::storage::file_cache::DictFingerprintTable {
+                fingerprints: fp_table[..MEMO_N].to_vec().into_boxed_slice(),
+                validity: None,
+            },
+            compressed_arr,
+        )
+        .with_pool_for_test(Arc::clone(pool)),
+    );
+    {
+        let mut prime_scratch = compressed_entry.resolution_scratch();
+        for blk in 0..32_u32 {
+            compressed_entry
+                .with_resolved_entry_bytes(blk * 32, &mut prime_scratch, |opt| {
+                    assert!(opt.is_some());
+                })
+                .expect("prime restart block");
+        }
+    }
+    let views_before = compressed_entry.decoded_compressed_views();
+    assert!(views_before > 0);
+
+    let mut memo_counter = SliceCodeCounter::default();
+    memo_counter.prepare_for_dict(MEMO_N);
+    let memo_codes: Vec<u32> = (0..u32::try_from(MEMO_N).expect("fits")).collect();
+    memo_counter
+        .consume_tile(PrimitiveTile {
+            values: &memo_codes,
+            validity: TileValidity::AllValid,
+        })
+        .expect("memo tile");
+    let aggs = vec![DictGroupAggKind::CountStar];
+    let mut memo_acc = DictGroupAccumulator::new(&aggs);
+    let mut memo_res = FusedReservation::new("memo_hit_front_coded_flush", pool);
+    reset_front_coded_resolve_metrics();
+    memo_acc
+        .consume_live_codes_with_reservation(
+            DictValuesSlice::FrontCodedFingerprints(Arc::clone(&compressed_entry)),
+            &memo_counter,
+            flush_ctx,
+            Some((&mut memo_res, 0)),
+        )
+        .expect("memo hit flush");
+    let hit_metrics = snapshot_front_coded_resolve_metrics();
+    assert_eq!(hit_metrics.memo_hits, MEMO_N);
+    assert_eq!(hit_metrics.valid_misses, 0);
+    assert_eq!(compressed_entry.decoded_compressed_views(), views_before);
+    assert_eq!(hit_metrics.scratch_growths, 0);
+    assert_eq!(hit_metrics.memo_hit_alloc_calls, 0);
+    assert_eq!(hit_metrics.memo_hit_realloc_calls, 0);
+    assert_eq!(hit_metrics.memo_hit_allocated_bytes, 0);
+}
+
+fn assert_decode_and_tight_pool_refusal(
+    raw_entries: &[String],
+    fp_table: &[[u64; 2]],
+    fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    fc_arr: vortex::array::ArrayRef,
+) {
+    use crate::oracle::vortex_engine::german_str::{BorrowedDict, GermanStr, StrStore};
+    use crate::oracle::vortex_engine::key_layout::decode_german_str_array;
+    use crate::oracle::vortex_scan::{
+        CachedFrontCodedFingerprintsEntry, reset_front_coded_resolve_metrics,
+        snapshot_front_coded_resolve_metrics,
+    };
+    use arrow::array::{Array as _, StringArray};
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let n = raw_entries.len();
+    let dicts = [BorrowedDict::FrontCodedFingerprints(Arc::clone(fp_entry))];
+    let store = StrStore::new(&dicts, &[]);
+    let german_keys: Vec<GermanStr> = (0..n)
+        .map(|i| {
+            GermanStr::from_fp128_dict_entry(0, u32::try_from(i).expect("u32"), fp_table[i][0])
+        })
+        .collect();
+    reset_front_coded_resolve_metrics();
+    let decoded_arr =
+        decode_german_str_array(&DataType::Utf8, &german_keys, &store).expect("decode array");
+    let decode_metrics = snapshot_front_coded_resolve_metrics();
+    assert_eq!(decode_metrics.valid_misses, 2 * n);
+    assert_eq!(decode_metrics.scratch_constructions, 2);
+    assert_eq!(decode_metrics.warm_resolution_alloc_calls, 0);
+    assert_eq!(decode_metrics.warm_resolution_realloc_calls, 0);
+    assert_eq!(decode_metrics.warm_resolution_allocated_bytes, 0);
+    let decoded_utf8 = decoded_arr
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("decoded utf8");
+    assert_eq!(decoded_utf8.len(), n);
+    for (i, expected) in raw_entries.iter().enumerate() {
+        assert_eq!(decoded_utf8.value(i), expected.as_str());
+    }
+
+    let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8));
+    let tight_entry = CachedFrontCodedFingerprintsEntry::new_for_test(
+        crate::storage::file_cache::DictFingerprintTable {
+            fingerprints: fp_table[..1].to_vec().into_boxed_slice(),
+            validity: None,
+        },
+        fc_arr,
+    )
+    .with_pool_for_test(Arc::clone(&tight_pool));
+    let mut tight_scratch = tight_entry.resolution_scratch();
+    let err = tight_entry
+        .with_resolved_entry_bytes(0, &mut tight_scratch, |_| ())
+        .expect_err("8-byte pool must refuse first decoded entry");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(tight_scratch.allocated_bytes(), 0);
+    drop(tight_scratch);
+    drop(tight_entry);
+    assert_eq!(tight_pool.reserved(), 0);
+}
+
+/// refusal reuse one caller-owned resolution scratch with zero warm per-entry
+/// allocations.
+#[test]
+fn grouping_reuses_resolution_scratch_on_hits_and_misses() {
+    use crate::oracle::fused::dictionary::DictFlushCtx;
+    use crate::oracle::fused::test_support::count_thread_allocation_stats;
+    use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+    use arrow::datatypes::FieldRef;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::functions::regex::regexp_replace;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use datafusion::scalar::ScalarValue;
+
+    const N: usize = 4_096;
+    let (_, control) = count_thread_allocation_stats(|| std::hint::black_box(vec![0_u8; 4096]));
+    assert!(control.total_calls() >= 1);
+    assert!(control.allocated_bytes >= 4096);
+
+    let raw_entries: Vec<String> = (0..N)
+        .map(|i| format!("http://h{i:04}.example/a"))
+        .collect();
+    let fc_arr = encode_front_coded_test_strings(&raw_entries);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let fp_table: Vec<[u64; 2]> = raw_entries
+        .iter()
+        .map(|s| crate::oracle::vortex_scan::fp128_bytes(s.as_bytes()))
+        .collect();
+    let fp_entry = Arc::new(
+        CachedFrontCodedFingerprintsEntry::new_for_test(
+            crate::storage::file_cache::DictFingerprintTable {
+                fingerprints: fp_table.clone().into_boxed_slice(),
+                validity: None,
+            },
+            fc_arr.clone(),
+        )
+        .with_pool_for_test(Arc::clone(&pool)),
+    );
+
+    let source_field: FieldRef = Arc::new(Field::new("referer", DataType::Utf8View, true));
+    let regex_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "regexp_replace",
+        regexp_replace(),
+        vec![
+            Arc::new(Column::new("referer", 0)),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                r"^https?://(?:www\.)?([^/]+)/.*$".to_owned(),
+            )))),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
+        ],
+        Arc::new(Field::new("k", DataType::Utf8View, true)),
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    ));
+    let flush_ctx = DictFlushCtx {
+        source_field: &source_field,
+        key_expr: Some(&regex_expr),
+        work_diag: None,
+        cancel: None,
+    };
+
+    assert_uncached_miss_scratch_reuse(&fp_entry, &flush_ctx, &pool, N);
+    assert_memo_hit_scratch_reuse(&raw_entries, &fp_table, &flush_ctx, &pool);
+    assert_decode_and_tight_pool_refusal(&raw_entries, &fp_table, &fp_entry, fc_arr);
+}

@@ -269,6 +269,30 @@ enum PreparedDistinctCol {
         /// Prepared `u8` codes with ancestor validity conjoined.
         codes: PreparedPrimitive<u8>,
     },
+    /// Dictionary-encoded string/binary column backed by a retained
+    /// [`CachedFrontCodedFingerprintsEntry`] and prepared `u32` codes.
+    DictFrontCodedU32 {
+        /// Front-coded dictionary fingerprint entry resolved lazily on demand.
+        dict: Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        /// Prepared `u32` codes with ancestor validity conjoined.
+        codes: PreparedPrimitive<u32>,
+    },
+    /// Dictionary-encoded string/binary column backed by a retained
+    /// [`CachedFrontCodedFingerprintsEntry`] and prepared `u16` codes.
+    DictFrontCodedU16 {
+        /// Front-coded dictionary fingerprint entry resolved lazily on demand.
+        dict: Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        /// Prepared `u16` codes with ancestor validity conjoined.
+        codes: PreparedPrimitive<u16>,
+    },
+    /// Dictionary-encoded string/binary column backed by a retained
+    /// [`CachedFrontCodedFingerprintsEntry`] and prepared `u8` codes.
+    DictFrontCodedU8 {
+        /// Front-coded dictionary fingerprint entry resolved lazily on demand.
+        dict: Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+        /// Prepared `u8` codes with ancestor validity conjoined.
+        codes: PreparedPrimitive<u8>,
+    },
     /// Generic Arrow fallback for unsupported encodings or floating-point
     /// columns, tiled into `<= FL_CHUNK_SIZE`-row Arrow slices so fallback
     /// conversion never materializes a whole span outside scratch accounting.
@@ -317,13 +341,22 @@ impl PreparedDistinctCol {
             Self::I64(_) => {
                 let _ = scratch.i64.get_or_insert_with(Box::default);
             }
-            Self::U8(_) | Self::DictFlatU8 { .. } | Self::DictVarBinViewU8 { .. } => {
+            Self::U8(_)
+            | Self::DictFlatU8 { .. }
+            | Self::DictVarBinViewU8 { .. }
+            | Self::DictFrontCodedU8 { .. } => {
                 let _ = scratch.u8.get_or_insert_with(Box::default);
             }
-            Self::U16(_) | Self::DictFlatU16 { .. } | Self::DictVarBinViewU16 { .. } => {
+            Self::U16(_)
+            | Self::DictFlatU16 { .. }
+            | Self::DictVarBinViewU16 { .. }
+            | Self::DictFrontCodedU16 { .. } => {
                 let _ = scratch.u16.get_or_insert_with(Box::default);
             }
-            Self::U32(_) | Self::DictFlatU32 { .. } | Self::DictVarBinViewU32 { .. } => {
+            Self::U32(_)
+            | Self::DictFlatU32 { .. }
+            | Self::DictVarBinViewU32 { .. }
+            | Self::DictFrontCodedU32 { .. } => {
                 let _ = scratch.u32.get_or_insert_with(Box::default);
             }
             Self::U64(_) => {
@@ -448,6 +481,27 @@ impl PreparedDistinctCol {
                     codes: codes.decode_tile(range, buf).map_err(map_err)?,
                 })
             }
+            Self::DictFrontCodedU32 { dict, codes } => {
+                let buf = scratch.u32.get_or_insert_with(Box::default);
+                Ok(TileColumn::DictFrontCodedU32 {
+                    dict,
+                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
+                })
+            }
+            Self::DictFrontCodedU16 { dict, codes } => {
+                let buf = scratch.u16.get_or_insert_with(Box::default);
+                Ok(TileColumn::DictFrontCodedU16 {
+                    dict,
+                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
+                })
+            }
+            Self::DictFrontCodedU8 { dict, codes } => {
+                let buf = scratch.u8.get_or_insert_with(Box::default);
+                Ok(TileColumn::DictFrontCodedU8 {
+                    dict,
+                    codes: codes.decode_tile(range, buf).map_err(map_err)?,
+                })
+            }
             Self::ArrowFallback { .. } => {
                 let arr_ref: &'a ArrayRef = scratch.fallback_arrow.as_ref().ok_or_else(|| {
                     DataFusionError::Internal(
@@ -508,7 +562,7 @@ impl PreparedDistinctCol {
 /// by `spec`.
 fn collect_needed_columns(spec: &FusedDistinctSpec) -> Vec<usize> {
     let mut cols = Vec::new();
-    if let Some((g_idx, _)) = spec.group_col {
+    for &(g_idx, _) in &spec.group_cols {
         cols.push(g_idx);
     }
     for d in &spec.distincts {
@@ -737,11 +791,24 @@ enum ResolvedDictBacking {
         /// Pre-executed validity mask for dictionary entries.
         validity: Mask,
     },
+    /// Retained front-coded fingerprint dictionary resolved lazily on demand.
+    FrontCoded(Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>),
 }
 
-/// Resolves a Vortex `Dict` array's string/binary `values` table into either a
-/// [`RetainedFlatDict`] or a shared [`CachedDecodedVarBinView`] once per span,
-/// pre-admitting any uncached decode bytes against `scratch_res`.
+/// Mutable scratch-accounting bundle for [`resolve_dict_values_backing`].
+struct DictBackingBudget<'a> {
+    /// Already-reserved base scratch bytes.
+    live_base_bytes: usize,
+    /// Running auxiliary prepared-column bytes across the current span.
+    prepared_aux_total: &'a mut usize,
+    /// Shared query scratch reservation.
+    scratch_res: &'a mut FusedReservation,
+}
+
+/// Resolves a Vortex `Dict` array's string/binary `values` table into a
+/// [`RetainedFlatDict`], a lazy [`CachedFrontCodedFingerprintsEntry`], or a
+/// shared [`CachedDecodedVarBinView`] once per span, pre-admitting any uncached
+/// decode bytes against `budget.scratch_res`.
 ///
 /// # Errors
 ///
@@ -751,16 +818,24 @@ enum ResolvedDictBacking {
 fn resolve_dict_values_backing(
     values: &VortexArrayRef,
     target_field: &arrow::datatypes::Field,
-    live_base_bytes: usize,
-    prepared_aux_total: &mut usize,
-    scratch_res: &mut FusedReservation,
+    budget: &mut DictBackingBudget<'_>,
     ctx: &mut ExecutionCtx,
     cancel: Option<&CancellationToken>,
+    allow_front_coded: bool,
 ) -> DataFusionResult<Option<ResolvedDictBacking>> {
+    let live_base_bytes = budget.live_base_bytes;
+    let prepared_aux_total = &mut *budget.prepared_aux_total;
+    let scratch_res = &mut *budget.scratch_res;
     if let Some(retained) = extract_retained_flat_dict(values)
         && !retained.has_nulls()
     {
         return Ok(Some(ResolvedDictBacking::Flat(retained)));
+    }
+    if allow_front_coded
+        && let Some(fp_entry) =
+            crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(values, ctx)?
+    {
+        return Ok(Some(ResolvedDictBacking::FrontCoded(fp_entry)));
     }
     if !matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
         return Ok(None);
